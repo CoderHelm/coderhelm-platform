@@ -44,6 +44,62 @@ pub async fn allow_new_team(state: &AppState, ip: &str) -> Result<(), StatusCode
     rate_limit::allow_shared(state, "signup_all", "all", ALL_PER_HOUR, HOUR).await
 }
 
+/// The public list of disposable email domains (spec 7.7), vendored from
+/// the disposable-email-domains project (CC0): not customer data. Lines
+/// starting with `#` are its header.
+const DISPOSABLE_DOMAINS: &str = include_str!("../disposable_domains.txt");
+
+/// The words a sign-up with a disposable address gets.
+pub const DISPOSABLE_REFUSED: &str =
+    "Sign up with your work email. Temporary email addresses can't start a team.";
+
+fn disposable_set() -> &'static std::collections::HashSet<&'static str> {
+    static SET: std::sync::OnceLock<std::collections::HashSet<&'static str>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        DISPOSABLE_DOMAINS
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect()
+    })
+}
+
+/// Whether `email`'s domain, or any domain it sits under, is on the list
+/// (`x@inbox.mailinator.com` is). A string with no domain is not.
+pub fn is_disposable(email: &str) -> bool {
+    let Some((_, domain)) = email.trim().rsplit_once('@') else {
+        return false;
+    };
+    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let set = disposable_set();
+    let mut rest = domain.as_str();
+    loop {
+        if set.contains(rest) {
+            return true;
+        }
+        match rest.split_once('.') {
+            Some((_, parent)) if parent.contains('.') => rest = parent,
+            _ => return false,
+        }
+    }
+}
+
+/// Whether open sign-up refuses `email` now: a disposable address, on the
+/// hosted deployment, while billing is enforced (nothing changes before
+/// go-live). A self-hosted install never asks (`sign_in::applies`). The
+/// flags read is bounded and fails open.
+pub async fn refuses_email(email: &str) -> bool {
+    if crate::routes::sign_in::applies() || !is_disposable(email) {
+        return false;
+    }
+    let refused = common::billing::gate::enforced_here().await;
+    if refused {
+        info!("Open sign-up refused: a disposable email domain");
+    }
+    refused
+}
+
 /// The settings item a new team starts with (`SETTINGS#TOKEN_LIMIT`).
 pub fn default_limits(team_id: &str) -> HashMap<String, AttributeValue> {
     let n = |v: u64| AttributeValue::N(v.to_string());
@@ -230,6 +286,44 @@ mod tests {
         assert_eq!(code.matches("open_signup::allow_new_team(").count(), 4);
         // Invites from moved teams are dropped on every way in.
         assert_eq!(code.matches("open_signup::drop_moved_invites(").count(), 4);
+    }
+
+    #[test]
+    fn disposable_addresses_are_known_and_work_addresses_are_not() {
+        // The vendored list is there and read, header lines left out.
+        assert!(disposable_set().len() > 1_000, "{}", disposable_set().len());
+        assert!(!disposable_set().iter().any(|d| d.starts_with('#')));
+        assert!(is_disposable("dana@mailinator.com"));
+        assert!(is_disposable("Dana@10MinuteMail.com"));
+        // A subdomain of a listed domain is the same service.
+        assert!(is_disposable("x@inbox.mailinator.com"));
+        assert!(is_disposable("x@mailinator.com."));
+        for ok in [
+            "dana@example.com",
+            "dana@gmail.com",
+            "sam@outlook.com",
+            "a@acme.co.uk",
+            "no-at-sign",
+            "",
+        ] {
+            assert!(!is_disposable(ok), "{ok}");
+        }
+        // A listed domain doesn't make its parent listed.
+        assert!(!is_disposable("a@or.at"));
+    }
+
+    #[test]
+    fn every_way_a_team_starts_checks_the_address() {
+        let code = hosted_part(AUTH);
+        // Password sign-up, and a first Google, GitHub or Microsoft sign-in.
+        assert_eq!(code.matches("open_signup::refuses_email(").count(), 4);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_refused_while_billing_is_off() {
+        // No billing runtime (self-hosted, tests, or before it loads): the
+        // flags read answers "not enforced", so sign-up goes on.
+        assert!(!refuses_email("dana@mailinator.com").await);
     }
 
     #[test]

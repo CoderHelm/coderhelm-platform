@@ -1418,8 +1418,7 @@ pub async fn address_notices(
         return facts;
     };
     let release = until + Duration::days(RELEASE_DAYS);
-    facts.ending_sent =
-        notice_sent_at(t, row, Template::RelayAddressEnding, &fmt(until)).await;
+    facts.ending_sent = notice_sent_at(t, row, Template::RelayAddressEnding, &fmt(until)).await;
     facts.releasing_sent =
         notice_sent_at(t, row, Template::RelayAddressReleasing, &fmt(release)).await;
     let Some((template, key)) = address_notice(row, enforced, now, &facts) else {
@@ -1703,14 +1702,12 @@ pub async fn change_on_schedule(
     }
     // The invoice the change made (`always_invoice`): read like the
     // subscribe's.
-    let v: Value = c
-        .get(
-            &format!("/v1/subscriptions/{subscription}"),
-            Params::new().expand(&["latest_invoice.confirmation_secret"]),
-        )
-        .await?;
+    let v = c.subscription_invoice(subscription).await?;
     let invoice = v.get("latest_invoice").cloned().unwrap_or(Value::Null);
-    let id = invoice.get("id").and_then(Value::as_str).unwrap_or_default();
+    let id = invoice
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     if id.is_empty() || invoice_before.as_deref() == Some(id) {
         // Nothing to charge today (no new invoice).
         return Ok(Some(RelayCharge::Paid));
@@ -1729,8 +1726,14 @@ async fn settle_step_invoice(
     charge: ScheduleCharge<'_>,
     client_key: &str,
 ) -> Result<Option<RelayCharge>, StripeError> {
-    let id = invoice.get("id").and_then(Value::as_str).unwrap_or_default();
-    let status = invoice.get("status").and_then(Value::as_str).unwrap_or_default();
+    let id = invoice
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let status = invoice
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let total = invoice.get("total").and_then(Value::as_i64);
     if let (Some(want), Some(total)) = (charge.expected_total, total) {
         if want != total {
@@ -1745,9 +1748,7 @@ async fn settle_step_invoice(
     if invoice.get("amount_due").and_then(Value::as_i64) == Some(0) {
         return Ok(Some(RelayCharge::Paid));
     }
-    let confirm = || {
-        secret_of(sub).map(|client_secret| RelayCharge::Confirm { client_secret })
-    };
+    let confirm = || secret_of(sub).map(|client_secret| RelayCharge::Confirm { client_secret });
     let Some(pm) = charge.payment_method else {
         return Ok(Some(confirm().unwrap_or(RelayCharge::Paid)));
     };

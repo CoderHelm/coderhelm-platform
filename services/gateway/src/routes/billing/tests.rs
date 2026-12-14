@@ -870,6 +870,8 @@ fn app() -> Router {
         .route("/billing/stop", post(b::stop))
         .route("/billing/refund-request", post(b::refund_request))
         .route("/admin/billing/teams", get(s::list_teams))
+        .route("/admin/billing/teams/:team", get(s::get_team))
+        .route("/admin/billing/installs", get(s::list_installs))
         .route("/admin/billing/teams/:team/internal", post(s::set_internal))
         .route("/admin/billing/teams/:team/refund", post(s::refund))
         .route("/admin/billing/teams/:team/cancel-now", post(s::cancel_now))
@@ -2021,7 +2023,10 @@ fn money_actions_need_a_fresh_second_factor() {
     for (_, _, h) in crate::routes::billing_admin::ROUTES {
         let free = matches!(
             *h,
-            "billing_admin::list_teams" | "billing_admin::reconcile_team"
+            "billing_admin::list_teams"
+                | "billing_admin::get_team"
+                | "billing_admin::list_installs"
+                | "billing_admin::reconcile_team"
         );
         assert_eq!(
             crate::routes::billing_admin::STEP_UP.contains(h),
@@ -2788,4 +2793,147 @@ async fn the_relay_preview_never_asks_stripe_for_an_internal_team_or_an_unlinked
     .unwrap_err();
     assert_eq!(e.status, 403);
     assert_eq!(w.sim.calls().len(), before);
+}
+
+#[tokio::test]
+async fn staff_reads_show_a_team_from_our_rows_and_never_ask_stripe() {
+    use crate::routes::billing_admin as s;
+    let w = world();
+    w.paying(BState::Active).await;
+    let calls = w.sim.calls().len();
+    let d = s::staff_team(&w.ctx, TEAM).await.unwrap();
+    assert_eq!(w.sim.calls().len(), calls, "a staff read called Stripe");
+    assert_eq!(d.plan, common::billing::types::Plan::Team);
+    assert_eq!(d.state, BState::Active);
+    let card = d.default_pm.as_ref().unwrap();
+    assert_eq!(card.last4, "4242");
+    let json = serde_json::to_value(&d).unwrap();
+    // Display card fields only; never a payment method id.
+    assert!(json["default_pm"].get("id").is_none());
+    let cus = d.stripe.customer_id.clone().unwrap();
+    assert_eq!(
+        d.stripe.dashboard_url.as_deref(),
+        Some(format!("https://dashboard.stripe.com/test/customers/{cus}").as_str())
+    );
+    assert_eq!(d.tax.exempt, "none");
+    for t in &d.tax.tax_ids {
+        assert!(t.value_masked.contains('\u{2022}') || t.value_masked.len() <= 4);
+    }
+    // An internal team: read, and still not one Stripe call.
+    s::staff_internal(
+        &w.ctx,
+        TEAM,
+        "staff@example.com",
+        &s::InternalRequest {
+            internal: true,
+            reason: Some("Our own team".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let calls = w.sim.calls().len();
+    let d = s::staff_team(&w.ctx, TEAM).await.unwrap();
+    assert!(d.internal);
+    let _ = s::staff_installs(&w.ctx).await.unwrap();
+    let _ = s::staff_list(&w.ctx, &s::TeamsQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        w.sim.calls().len(),
+        calls,
+        "an internal team reached Stripe"
+    );
+}
+
+#[tokio::test]
+async fn staff_installs_say_which_releases_are_too_old_to_refuse() {
+    use crate::routes::billing_admin as s;
+    let w = world();
+    let mut row = common::billing::relay::RelayBill::new(
+        "inst1",
+        common::billing::types::RelayState::FreeMonth,
+    );
+    row.free_until = Some("2027-01-10T00:00:00Z".into());
+    w.table
+        .put(row.to_item(), common::billing::store::Cond::Any)
+        .await
+        .unwrap();
+    let out = s::staff_installs(&w.ctx).await.unwrap();
+    assert_eq!(
+        out.min_version,
+        common::billing::relay::RELAY_BILLING_MIN_VERSION
+    );
+    assert_eq!(out.installs.len(), 1);
+    let i = &out.installs[0];
+    assert_eq!(i.install_id, "inst1");
+    assert_eq!(i.free_until.as_deref(), Some("2027-01-10T00:00:00Z"));
+    // No release on record: too old to be refused, so it is always served.
+    assert!(i.too_old);
+}
+
+#[test]
+fn staff_reads_are_never_reachable_by_api_keys_or_connected_apps() {
+    let scopes: std::collections::BTreeSet<&'static str> = [
+        crate::mcp_oauth::READ_SCOPE,
+        crate::mcp_oauth::WRITE_SCOPE,
+        crate::mcp_oauth::CODE_SCOPE,
+        crate::mcp_oauth::KNOWLEDGE_SCOPE,
+    ]
+    .into_iter()
+    .collect();
+    for (method, _, h) in crate::routes::billing_admin::ROUTES {
+        assert!(!crate::openapi::is_key_route(method, Some(h)), "{h}");
+        let tools = [*h];
+        assert!(
+            crate::mcp_server::decide(&scopes, &tools, &Holder::builtin("owner"), Some(h)).is_err(),
+            "an app reached {h}"
+        );
+    }
+}
+
+#[test]
+fn a_coupon_reads_as_plain_words() {
+    use crate::routes::billing_admin::label_of_coupon;
+    assert_eq!(
+        label_of_coupon(
+            &json!({"percent_off": 50.0, "duration": "repeating", "duration_in_months": 6})
+        ),
+        Some("50% off for 6 months".into())
+    );
+    assert_eq!(
+        label_of_coupon(&json!({"amount_off": 2000, "duration": "forever"})),
+        Some("$20.00 off forever".into())
+    );
+    assert_eq!(label_of_coupon(&json!({"duration": "once"})), None);
+}
+
+#[tokio::test]
+async fn staff_events_come_from_the_teams_index_not_a_scan() {
+    use crate::routes::billing_admin as s;
+    let w = world();
+    let mk = |id: &str, team: &str, indexed: bool| {
+        let mut v = json!({"pk": format!("STRIPEEVT#{id}"), "sk": "EVT", "type": "invoice.paid",
+            "received_at": "2026-12-12T15:00:00Z", "status": "done", "team_id": team, "ttl": 1});
+        if indexed {
+            v["gsi1pk"] = json!(common::billing::webhook::event_index_key(team));
+            v["gsi1sk"] = json!("2026-12-12T15:00:00Z");
+        }
+        v.as_object().cloned().unwrap()
+    };
+    w.table
+        .put(mk("evt_TEST_A", TEAM, true), store::Cond::Any)
+        .await
+        .unwrap();
+    // A marker the index doesn't hold is never found by scanning for it.
+    w.table
+        .put(mk("evt_TEST_B", TEAM, false), store::Cond::Any)
+        .await
+        .unwrap();
+    w.table
+        .put(mk("evt_TEST_C", "TEAM#globex", true), store::Cond::Any)
+        .await
+        .unwrap();
+    let d = s::staff_team(&w.ctx, TEAM).await.unwrap();
+    let ids: Vec<&str> = d.events.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, vec!["evt_TEST_A"]);
 }

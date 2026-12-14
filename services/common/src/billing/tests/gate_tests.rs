@@ -755,3 +755,52 @@ impl crate::billing::store::Table for HangingTable {
         std::future::pending().await
     }
 }
+
+#[test]
+fn provider_waits_start_when_the_provider_answers_again() {
+    let n = at("2026-12-12T10:00:00Z");
+    let busy = Waiter {
+        run_id: "busy".into(),
+        since: "2026-12-12T09:50:00Z".into(),
+        pause: Pause::provider_busy(at("2026-12-12T09:50:00Z")),
+    };
+    let refused = Waiter {
+        run_id: "refused".into(),
+        since: "2026-12-12T09:00:00Z".into(),
+        pause: Pause::provider_refused("Your credit balance is too low."),
+    };
+    let heavy = Waiter {
+        run_id: "heavy".into(),
+        since: "2026-12-12T09:10:00Z".into(),
+        pause: Pause::provider_refused("No access to this model.").for_model("claude-opus-4-8"),
+    };
+    let plan = waiter(
+        "plan",
+        "2026-12-01T00:00:00Z",
+        "2026-12-01T00:00:00Z",
+        PauseKind::PlanLimit,
+    );
+    let all = vec![busy.clone(), refused.clone(), heavy, plan];
+    let none: Vec<String> = vec![];
+    // Ten minutes in: the busy wait isn't due, the key still refused.
+    assert!(provider_wakes(&all, &none, n).is_empty());
+    // Its time has come.
+    let later = n + Duration::minutes(6);
+    assert_eq!(provider_wakes(&all, &none, later), vec!["busy"]);
+    // The primary model answers again: its refused run starts too, oldest
+    // first; the run refused on another model still waits on that model;
+    // a plan wait is never the provider's to start.
+    let primary = vec![String::new()];
+    assert_eq!(
+        provider_wakes(&all, &primary, later),
+        vec!["refused", "busy"]
+    );
+    let both = vec![String::new(), "claude-opus-4-8".to_string()];
+    assert_eq!(
+        provider_wakes(&all, &both, later),
+        vec!["refused", "heavy", "busy"]
+    );
+    // The plan's own wake leaves provider waits alone.
+    let w = plan_wakes(&all, None, 0, true, later);
+    assert_eq!(w.start, vec!["plan"]);
+}

@@ -1,0 +1,17 @@
+From: "CoderHelm Billing" <noreply@coderhelm.com>
+Reply-To: support@coderhelm.com
+Subject: Anthropic refused CoderHelm's calls for Acme
+
+Anthropic refused CoderHelm's calls for Acme
+
+Your Anthropic account refused CoderHelm's calls for Acme:
+
+Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.
+
+Runs are paused and resume by themselves when it works again. CoderHelm checks every 15 minutes, and right away when a key is saved. This is between Acme and Anthropic: your CoderHelm plan is unchanged.
+
+Check your key: https://app.coderhelm.com/settings/models/
+
+--
+You get this because you can change Acme's model provider on CoderHelm.
+Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

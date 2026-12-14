@@ -471,7 +471,10 @@ struct Zone {
 /// Where the name's install stands on relay billing (8.5): its address is
 /// kept, held on the holding page, or released; the email due a week
 /// before each step goes from here. Anything unread keeps the address.
-async fn relay_stage(state: &WorkerState, install_id: &str) -> common::billing::relay::AddressStage {
+async fn relay_stage(
+    state: &WorkerState,
+    install_id: &str,
+) -> common::billing::relay::AddressStage {
     use common::billing::relay;
     let Some(rt) = common::billing::runtime() else {
         return relay::AddressStage::Keep;
@@ -490,9 +493,8 @@ async fn relay_stage(state: &WorkerState, install_id: &str) -> common::billing::
     let now = chrono::Utc::now();
     // An install too old to show why its address is held is never held or
     // released (and gets no email about it).
-    let understands = relay::understands_relay_billing(
-        install_version(state, install_id).await.as_deref(),
-    );
+    let understands =
+        relay::understands_relay_billing(install_version(state, install_id).await.as_deref());
     let facts = relay::address_notices(table, rt.effects().as_ref(), &row, now, understands).await;
     relay::address_stage(Some(&row), true, now, &facts)
 }

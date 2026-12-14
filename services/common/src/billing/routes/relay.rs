@@ -17,7 +17,7 @@ use crate::billing::api::{
 };
 use crate::billing::relay::{self, RelayBill, RelayCharge, StopPaying};
 use crate::billing::stripe::{IdemKey, Params, StripeError};
-use crate::billing::types::{RelayState, State};
+use crate::billing::types::{Interval, RelayState, State};
 
 /// The install, when the caller's team is the one linked to pay for it.
 async fn linked(ctx: &Ctx, team: &str, install: &str) -> Result<RelayBill, ApiError> {
@@ -115,8 +115,7 @@ async fn live_schedule(
         return Ok(None);
     };
     let c = ctx.stripe.team(row)?;
-    Ok(c
-        .retrieve_subscription(sub)
+    Ok(c.retrieve_subscription(sub)
         .await?
         .schedule
         .and_then(|s| s.object().cloned()))
@@ -181,7 +180,10 @@ pub async fn preview(
                 "This team's plan has a change waiting for the end of its period. Add the relay after it, or ask support.",
             ));
         };
-        let p = p.add("customer", row.stripe_customer_id.clone().unwrap_or_default());
+        let p = p.add(
+            "customer",
+            row.stripe_customer_id.clone().unwrap_or_default(),
+        );
         let v = super::team::create_preview(ctx, &row, p).await?;
         let then = Then {
             amount: ctx.price(price).await?.unit_amount.unwrap_or(0),

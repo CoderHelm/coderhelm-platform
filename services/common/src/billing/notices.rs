@@ -209,7 +209,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            sent_at(&m, "TEAM#t1", "team_restricted", "k").await.unwrap(),
+            sent_at(&m, "TEAM#t1", "team_restricted", "k")
+                .await
+                .unwrap(),
             Some(later)
         );
         let much_later = at("2026-12-12T12:00:00Z");

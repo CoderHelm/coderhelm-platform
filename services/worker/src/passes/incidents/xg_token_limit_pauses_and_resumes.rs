@@ -152,6 +152,7 @@ fn a_refused_call_mid_run_is_a_typed_pause_that_resumes_from_its_step_after_the_
                    limit."
                 .into(),
             settings_path: "/settings/budget".into(),
+            model: String::new(),
         }
     );
     assert_eq!(wait.action, p.line);

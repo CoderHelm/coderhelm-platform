@@ -965,14 +965,26 @@ fn step_invoice(status: &str, total: i64) -> Value {
 #[tokio::test]
 async fn adding_an_install_while_a_schedule_waits_edits_its_steps() {
     let fake = Arc::new(Fake::new());
-    fake.script("/v1/subscriptions/sub_TEST_ACME", ok(sub_with_schedule(json!({}))));
-    fake.script("/v1/invoices/create_preview", ok(json!({"id": "upcoming", "amount_due": 1900})));
+    fake.script(
+        "/v1/subscriptions/sub_TEST_ACME",
+        ok(sub_with_schedule(json!({}))),
+    );
+    fake.script(
+        "/v1/invoices/create_preview",
+        ok(json!({"id": "upcoming", "amount_due": 1900})),
+    );
     fake.script(
         "/v1/subscription_schedules/sub_sched_TEST_1",
         ok(serde_json::to_value(annual_to_monthly(Some(2))).unwrap()),
     );
-    fake.script("/v1/subscriptions/sub_TEST_ACME", ok(json!({"id": "sub_TEST_ACME"})));
-    fake.script("/v1/subscriptions/sub_TEST_ACME", ok(step_invoice("paid", 1900)));
+    fake.script(
+        "/v1/subscriptions/sub_TEST_ACME",
+        ok(json!({"id": "sub_TEST_ACME"})),
+    );
+    fake.script(
+        "/v1/subscriptions/sub_TEST_ACME",
+        ok(step_invoice("paid", 1900)),
+    );
     let client = Client::new(fake.clone(), test_key());
     let team = team_row(State::Active, Some("active"), 1, true);
     let c = client.team(&team).unwrap();
@@ -980,16 +992,32 @@ async fn adding_an_install_while_a_schedule_waits_edits_its_steps() {
         expected_total: Some(1900),
         payment_method: None,
     };
-    let done = change_on_schedule(&c, "TEAM#acme", "sub_TEST_ACME", prices(), "i1", 1, "key-9", charge)
-        .await
-        .unwrap();
+    let done = change_on_schedule(
+        &c,
+        "TEAM#acme",
+        "sub_TEST_ACME",
+        prices(),
+        "i1",
+        1,
+        "key-9",
+        charge,
+    )
+    .await
+    .unwrap();
     assert_eq!(done, Some(RelayCharge::Paid));
     let w = fake.writes();
-    assert_eq!(w.len(), 3, "the preview, the schedule, then the installs list");
+    assert_eq!(
+        w.len(),
+        3,
+        "the preview, the schedule, then the installs list"
+    );
     assert_eq!(w[0].path, "/v1/invoices/create_preview");
     assert_eq!(param(&w[0].params, "schedule"), Some("sub_sched_TEST_1"));
     assert_eq!(
-        param(&w[0].params, "schedule_details[phases][0][items][1][quantity]"),
+        param(
+            &w[0].params,
+            "schedule_details[phases][0][items][1][quantity]"
+        ),
         Some("2")
     );
     assert_eq!(w[1].path, "/v1/subscription_schedules/sub_sched_TEST_1");
@@ -1019,8 +1047,14 @@ async fn a_retry_after_the_schedule_changed_never_adds_or_charges_again() {
         "/v1/subscriptions/sub_TEST_ACME",
         ok(sub_with_schedule(json!({"relay_change": mark}))),
     );
-    fake.script("/v1/subscriptions/sub_TEST_ACME", ok(json!({"id": "sub_TEST_ACME"})));
-    fake.script("/v1/subscriptions/sub_TEST_ACME", ok(step_invoice("paid", 1900)));
+    fake.script(
+        "/v1/subscriptions/sub_TEST_ACME",
+        ok(json!({"id": "sub_TEST_ACME"})),
+    );
+    fake.script(
+        "/v1/subscriptions/sub_TEST_ACME",
+        ok(step_invoice("paid", 1900)),
+    );
     let client = Client::new(fake.clone(), test_key());
     let team = team_row(State::Active, Some("active"), 1, true);
     let c = client.team(&team).unwrap();
@@ -1028,9 +1062,18 @@ async fn a_retry_after_the_schedule_changed_never_adds_or_charges_again() {
         expected_total: Some(1900),
         payment_method: None,
     };
-    let done = change_on_schedule(&c, "TEAM#acme", "sub_TEST_ACME", prices(), "i1", 1, "key-9", charge)
-        .await
-        .unwrap();
+    let done = change_on_schedule(
+        &c,
+        "TEAM#acme",
+        "sub_TEST_ACME",
+        prices(),
+        "i1",
+        1,
+        "key-9",
+        charge,
+    )
+    .await
+    .unwrap();
     assert_eq!(done, Some(RelayCharge::Paid));
     let w = fake.writes();
     assert_eq!(w.len(), 1, "only the installs list: {w:?}");
@@ -1040,8 +1083,14 @@ async fn a_retry_after_the_schedule_changed_never_adds_or_charges_again() {
 #[tokio::test]
 async fn a_schedule_change_whose_total_differs_charges_nothing() {
     let fake = Arc::new(Fake::new());
-    fake.script("/v1/subscriptions/sub_TEST_ACME", ok(sub_with_schedule(json!({}))));
-    fake.script("/v1/invoices/create_preview", ok(json!({"id": "upcoming", "amount_due": 2300})));
+    fake.script(
+        "/v1/subscriptions/sub_TEST_ACME",
+        ok(sub_with_schedule(json!({}))),
+    );
+    fake.script(
+        "/v1/invoices/create_preview",
+        ok(json!({"id": "upcoming", "amount_due": 2300})),
+    );
     let client = Client::new(fake.clone(), test_key());
     let team = team_row(State::Active, Some("active"), 1, true);
     let c = client.team(&team).unwrap();
@@ -1049,9 +1098,18 @@ async fn a_schedule_change_whose_total_differs_charges_nothing() {
         expected_total: Some(1900),
         payment_method: None,
     };
-    let done = change_on_schedule(&c, "TEAM#acme", "sub_TEST_ACME", prices(), "i1", 1, "key-9", charge)
-        .await
-        .unwrap();
+    let done = change_on_schedule(
+        &c,
+        "TEAM#acme",
+        "sub_TEST_ACME",
+        prices(),
+        "i1",
+        1,
+        "key-9",
+        charge,
+    )
+    .await
+    .unwrap();
     assert_eq!(done, Some(RelayCharge::TotalChanged { total: 2300 }));
     let w = fake.writes();
     assert_eq!(w.len(), 1, "only the preview");
@@ -1062,14 +1120,26 @@ async fn a_schedule_change_whose_total_differs_charges_nothing() {
 async fn a_schedule_change_invoice_is_paid_with_the_card_or_confirmed() {
     let run = |pay: Result<Response, String>, pm: Option<&'static str>| async move {
         let fake = Arc::new(Fake::new());
-        fake.script("/v1/subscriptions/sub_TEST_ACME", ok(sub_with_schedule(json!({}))));
-        fake.script("/v1/invoices/create_preview", ok(json!({"id": "upcoming", "amount_due": 1900})));
+        fake.script(
+            "/v1/subscriptions/sub_TEST_ACME",
+            ok(sub_with_schedule(json!({}))),
+        );
+        fake.script(
+            "/v1/invoices/create_preview",
+            ok(json!({"id": "upcoming", "amount_due": 1900})),
+        );
         fake.script(
             "/v1/subscription_schedules/sub_sched_TEST_1",
             ok(serde_json::to_value(annual_to_monthly(Some(2))).unwrap()),
         );
-        fake.script("/v1/subscriptions/sub_TEST_ACME", ok(json!({"id": "sub_TEST_ACME"})));
-        fake.script("/v1/subscriptions/sub_TEST_ACME", ok(step_invoice("open", 1900)));
+        fake.script(
+            "/v1/subscriptions/sub_TEST_ACME",
+            ok(json!({"id": "sub_TEST_ACME"})),
+        );
+        fake.script(
+            "/v1/subscriptions/sub_TEST_ACME",
+            ok(step_invoice("open", 1900)),
+        );
         fake.script("/v1/invoices/in_TEST_STEP/pay", pay);
         let client = Client::new(fake.clone(), test_key());
         let team = team_row(State::Active, Some("active"), 1, true);
@@ -1078,8 +1148,17 @@ async fn a_schedule_change_invoice_is_paid_with_the_card_or_confirmed() {
             expected_total: Some(1900),
             payment_method: pm,
         };
-        let r = change_on_schedule(&c, "TEAM#acme", "sub_TEST_ACME", prices(), "i1", 1, "key-9", charge)
-            .await;
+        let r = change_on_schedule(
+            &c,
+            "TEAM#acme",
+            "sub_TEST_ACME",
+            prices(),
+            "i1",
+            1,
+            "key-9",
+            charge,
+        )
+        .await;
         let paid_with = fake
             .writes()
             .iter()
@@ -1095,11 +1174,19 @@ async fn a_schedule_change_invoice_is_paid_with_the_card_or_confirmed() {
         })
     };
     // The saved card pays it.
-    let (r, with) = run(ok(json!({"id": "in_TEST_STEP", "status": "paid"})), Some("pm_TEST_SAVED")).await;
+    let (r, with) = run(
+        ok(json!({"id": "in_TEST_STEP", "status": "paid"})),
+        Some("pm_TEST_SAVED"),
+    )
+    .await;
     assert_eq!(r.unwrap(), Some(RelayCharge::Paid));
     assert_eq!(with.as_deref(), Some("pm_TEST_SAVED"));
     // 3DS: the client confirms.
-    let (r, _) = run(stripe_err("invoice_payment_intent_requires_action"), Some("pm_TEST_SAVED")).await;
+    let (r, _) = run(
+        stripe_err("invoice_payment_intent_requires_action"),
+        Some("pm_TEST_SAVED"),
+    )
+    .await;
     assert_eq!(
         r.unwrap(),
         Some(RelayCharge::Confirm {
@@ -1127,8 +1214,14 @@ fn a_schedule_rewrite_keeps_each_steps_discounts_tax_and_metadata() {
     sched["phases"][1]["automatic_tax"] = json!({"enabled": true});
     let sched: crate::billing::stripe::Schedule = serde_json::from_value(sched).unwrap();
     let p = schedule_relay_params(&sched, prices(), 1, "always_invoice").unwrap();
-    assert_eq!(param(&p, "phases[0][discounts][0][coupon]"), Some("TEST_COUPON"));
-    assert_eq!(param(&p, "phases[0][discounts][1][discount]"), Some("di_TEST_1"));
+    assert_eq!(
+        param(&p, "phases[0][discounts][0][coupon]"),
+        Some("TEST_COUPON")
+    );
+    assert_eq!(
+        param(&p, "phases[0][discounts][1][discount]"),
+        Some("di_TEST_1")
+    );
     assert_eq!(param(&p, "phases[0][automatic_tax][enabled]"), Some("true"));
     assert_eq!(param(&p, "phases[1][automatic_tax][enabled]"), Some("true"));
     assert_eq!(param(&p, "phases[0][metadata][team_id]"), Some("TEAM#acme"));
@@ -1241,9 +1334,18 @@ fn an_unpaid_address_holds_after_30_days_and_is_released_after_60_more() {
         address_stage(Some(&row), false, day(200), &f),
         AddressStage::Keep
     );
-    assert_eq!(address_stage(Some(&row), true, day(29), &f), AddressStage::Keep);
-    assert_eq!(address_stage(Some(&row), true, day(30), &f), AddressStage::Hold);
-    assert_eq!(address_stage(Some(&row), true, day(89), &f), AddressStage::Hold);
+    assert_eq!(
+        address_stage(Some(&row), true, day(29), &f),
+        AddressStage::Keep
+    );
+    assert_eq!(
+        address_stage(Some(&row), true, day(30), &f),
+        AddressStage::Hold
+    );
+    assert_eq!(
+        address_stage(Some(&row), true, day(89), &f),
+        AddressStage::Hold
+    );
     assert_eq!(
         address_stage(Some(&row), true, day(90), &f),
         AddressStage::Release
@@ -1251,8 +1353,14 @@ fn an_unpaid_address_holds_after_30_days_and_is_released_after_60_more() {
     // The row's own address date wins.
     row.address_until = Some(fmt(day(40)));
     let f40 = facts_at(stopped, Some(33), Some(93));
-    assert_eq!(address_stage(Some(&row), true, day(35), &f40), AddressStage::Keep);
-    assert_eq!(address_stage(Some(&row), true, day(40), &f40), AddressStage::Hold);
+    assert_eq!(
+        address_stage(Some(&row), true, day(35), &f40),
+        AddressStage::Keep
+    );
+    assert_eq!(
+        address_stage(Some(&row), true, day(40), &f40),
+        AddressStage::Hold
+    );
     // No row, a working relay, and grandfathered installs: always kept.
     assert_eq!(address_stage(None, true, day(200), &f), AddressStage::Keep);
     for s in [R::Paid, R::Included, R::Grandfathered, R::PastDue] {
@@ -1286,7 +1394,10 @@ fn an_install_too_old_for_relay_billing_keeps_its_address() {
             address_stage(Some(&row), true, stopped + Duration::days(d), &f),
             AddressStage::Keep
         );
-        assert_eq!(address_notice(&row, true, stopped + Duration::days(d), &f), None);
+        assert_eq!(
+            address_notice(&row, true, stopped + Duration::days(d), &f),
+            None
+        );
     }
 }
 
@@ -1298,17 +1409,35 @@ fn an_address_step_waits_a_full_week_after_its_email_went() {
     let day = |n: i64| stopped + Duration::days(n);
     // No email went: never held, never released.
     let none = facts_at(stopped, None, None);
-    assert_eq!(address_stage(Some(&row), true, day(200), &none), AddressStage::Keep);
+    assert_eq!(
+        address_stage(Some(&row), true, day(200), &none),
+        AddressStage::Keep
+    );
     // The ending email went late (day 40): held from day 47, not before.
     let late = facts_at(stopped, Some(40), None);
-    assert_eq!(address_stage(Some(&row), true, day(46), &late), AddressStage::Keep);
-    assert_eq!(address_stage(Some(&row), true, day(47), &late), AddressStage::Hold);
+    assert_eq!(
+        address_stage(Some(&row), true, day(46), &late),
+        AddressStage::Keep
+    );
+    assert_eq!(
+        address_stage(Some(&row), true, day(47), &late),
+        AddressStage::Hold
+    );
     // Past day 90 but the release email never went: still held.
-    assert_eq!(address_stage(Some(&row), true, day(120), &late), AddressStage::Hold);
+    assert_eq!(
+        address_stage(Some(&row), true, day(120), &late),
+        AddressStage::Hold
+    );
     // It went on day 100: released from day 107.
     let rel = facts_at(stopped, Some(40), Some(100));
-    assert_eq!(address_stage(Some(&row), true, day(106), &rel), AddressStage::Hold);
-    assert_eq!(address_stage(Some(&row), true, day(107), &rel), AddressStage::Release);
+    assert_eq!(
+        address_stage(Some(&row), true, day(106), &rel),
+        AddressStage::Hold
+    );
+    assert_eq!(
+        address_stage(Some(&row), true, day(107), &rel),
+        AddressStage::Release
+    );
 }
 
 #[test]
@@ -1350,7 +1479,11 @@ impl BillingEffects for NoOneToEmail {
     async fn wake_plan_waiters(&self, _: &str) -> Result<(), String> {
         Ok(())
     }
-    async fn pause_repos(&self, _: &str, _: Vec<crate::billing::effects::RepoId>) -> Result<(), String> {
+    async fn pause_repos(
+        &self,
+        _: &str,
+        _: Vec<crate::billing::effects::RepoId>,
+    ) -> Result<(), String> {
         Ok(())
     }
     async fn resume_repos(&self, _: &str) -> Result<(), String> {

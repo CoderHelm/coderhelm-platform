@@ -582,8 +582,10 @@ pub fn stale_checkpoint_note(branch: &str, owner: &str, repo: &str) -> String {
     )
 }
 
-/// What [`after_error`] did.
+/// What [`after_error`] did. Made once per failed step, never kept in a
+/// collection, so its size doesn't matter.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum AfterError {
     /// The same run goes on in a fresh step (after a backoff or a repair).
     Continued,

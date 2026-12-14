@@ -210,6 +210,7 @@ pub async fn summary(ctx: &Ctx, caller: &Caller) -> Result<Summary, ApiError> {
         row.tax_ids
             .iter()
             .map(|t| crate::billing::api::TaxIdView {
+                id: t.id.clone(),
                 kind: t.kind.clone(),
                 value_masked: t.value_masked.clone(),
                 verification: t.verification.clone(),
@@ -277,8 +278,7 @@ pub async fn usage(
         Some(_) => return Err(ApiError::bad_request("month is YYYY-MM")),
         None => this_month.clone(),
     };
-    let item = ctx.usage.month_item(team, &month).await.unwrap_or_default();
-    let get = |k: &str| item.get(k).copied().unwrap_or(0);
+    let mut item = ctx.usage.month_item(team, &month).await.unwrap_or_default();
     let ent = crate::billing::entitlements::entitlements_with(
         &crate::billing::entitlements::Sources {
             table: ctx.table.as_ref(),
@@ -289,6 +289,20 @@ pub async fn usage(
         now,
     )
     .await;
+    // A Free team's meter reads what its gate holds it to (7.3): the
+    // larger of its own and its linked GitHub accounts' counts.
+    if ent.plan == crate::billing::Plan::Free && !ent.internal {
+        let accounts = crate::billing::gate::bounded(
+            "account usage",
+            Err("timed out".to_string()),
+            crate::billing::usage::accounts_item(ctx.table.as_ref(), team, &month),
+        )
+        .await;
+        if let Ok(a) = accounts {
+            item = crate::billing::usage::max_item(item, &a);
+        }
+    }
+    let get = |k: &str| item.get(k).copied().unwrap_or(0);
     let resets_at = if month == this_month {
         fmt(crate::billing::usage::resets_at(now))
     } else {

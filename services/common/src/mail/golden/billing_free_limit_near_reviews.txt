@@ -10,5 +10,4 @@ Upgrade to Team: https://app.coderhelm.com/settings/billing/upgrade/
 
 --
 You get this because you manage billing for Acme on CoderHelm.
-Choose billing emails: https://app.coderhelm.com/settings/notifications/
 Sent by CoderHelm. CoderHelm never asks for your password or sign-in codes by email.

@@ -12081,6 +12081,24 @@ async fn end_with(
     }
     let delta = usage.unrecorded();
 
+    // The team's model provider refused its key or stayed busy (hosted,
+    // while billing is enforced): the run pauses with the provider's words
+    // and goes on by itself (`plan_wake`), never failing on the team's own
+    // Anthropic account.
+    let provider_wait = match &cause {
+        common::run_fail::Cause::Error(e) => {
+            plan_wake::provider_pause(state, &msg.team_id, run_id, e).await
+        }
+        _ => None,
+    };
+    let cause = match &provider_wait {
+        Some(needs) => common::run_fail::Cause::NeedsYou {
+            reason: cause.reason(),
+            needs,
+        },
+        None => cause,
+    };
+
     // The one failed-status write: reason, and the pass the record names.
     // A tooling failure (the run's own environment) also records its kind
     // and the exact command and error, for the run page.
@@ -13982,6 +14000,26 @@ pub fn truncate_tree(paths: &[&str]) -> String {
 
 /// Load a text content field from single-table DynamoDB (voice, agents, etc.).
 pub(crate) async fn load_content(state: &WorkerState, team_id: &str, sk: &str) -> String {
+    let content = load_saved_content(state, team_id, sk).await;
+    if !common::team_rules::adds_rules(sk) {
+        return content;
+    }
+    // The rules people stated (in Chat, from an app, from a review) are part
+    // of the team's instructions: every agent that reads them reads these.
+    match common::team_rules::load(&state.dynamo, &state.config.settings_table_name, team_id).await
+    {
+        Ok(rules) => common::team_rules::with_rules(sk, &content, &rules),
+        Err(e) => {
+            warn!(error = %e, "Failed to load the team's stated rules");
+            content
+        }
+    }
+}
+
+/// A saved text setting exactly as people wrote it, without the stated rules
+/// (the agent file is written from it, and agents read the rules with the
+/// instructions themselves).
+pub(crate) async fn load_saved_content(state: &WorkerState, team_id: &str, sk: &str) -> String {
     match state
         .dynamo
         .get_item()

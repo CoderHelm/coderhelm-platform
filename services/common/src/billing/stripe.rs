@@ -971,6 +971,16 @@ impl TeamClient<'_> {
         .await
     }
 
+    /// The subscription as JSON with its latest invoice and that invoice's
+    /// confirmation secret (what a client confirms a payment with).
+    pub async fn subscription_invoice(&self, id: &str) -> Result<Value, StripeError> {
+        self.get(
+            &format!("/v1/subscriptions/{id}"),
+            Params::new().expand(&["latest_invoice.confirmation_secret"]),
+        )
+        .await
+    }
+
     /// The customer's subscriptions, newest first (status `all`, at most 3).
     pub async fn list_subscriptions(
         &self,

@@ -62,10 +62,12 @@ pub enum Template {
     RelayAddressEnding,
     /// A week before that address is released.
     RelayAddressReleasing,
+    /// The team's model provider refused its key (spec 6.4).
+    ModelKeyRefused,
 }
 
 impl Template {
-    pub const ALL: [Template; 33] = [
+    pub const ALL: [Template; 34] = [
         Template::SubscriptionStarted,
         Template::PaymentReceipt,
         Template::AnnualRenewalUpcoming,
@@ -99,6 +101,7 @@ impl Template {
         Template::RelayRestored,
         Template::RelayAddressEnding,
         Template::RelayAddressReleasing,
+        Template::ModelKeyRefused,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -117,7 +120,7 @@ impl Template {
     }
 }
 
-const TEMPLATE_NAMES: [&str; 33] = [
+const TEMPLATE_NAMES: [&str; 34] = [
     "subscription_started",
     "payment_receipt",
     "annual_renewal_upcoming",
@@ -151,6 +154,7 @@ const TEMPLATE_NAMES: [&str; 33] = [
     "relay_restored",
     "relay_address_ending",
     "relay_address_releasing",
+    "model_key_refused",
 ];
 
 /// One side effect, typed. Stored in the outbox as [`PendingEffect`].

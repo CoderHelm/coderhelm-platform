@@ -242,7 +242,10 @@ async fn take_replay_lease(state: &WorkerState, install_id: &str) -> Result<Opti
         .item("pk", AttributeValue::S(relay::install_pk(install_id)))
         .item("sk", AttributeValue::S(REPLAY_LEASE_SK.into()))
         .item("owner", AttributeValue::S(me.clone()))
-        .item("until", AttributeValue::N((now + REPLAY_LEASE_SECS).to_string()))
+        .item(
+            "until",
+            AttributeValue::N((now + REPLAY_LEASE_SECS).to_string()),
+        )
         .item("ttl", AttributeValue::N((now + 86_400).to_string()))
         .condition_expression("attribute_not_exists(pk) OR #u < :now")
         .expression_attribute_names("#u", "until")
@@ -447,7 +450,7 @@ async fn replay_held(state: &WorkerState, install_id: &str) -> Result<(), Error>
         match next {
             relay::Next::RetryIn(secs) => {
                 // Keep the order: this one and everything after it wait.
-                requeue_replay(state, install_id, secs).await?;
+                requeue_replay(state, install_id, secs.max(0) as u64).await?;
                 break;
             }
             _ => {
@@ -476,7 +479,7 @@ mod tests {
         // In order, from replay_order; a failure stops the rest.
         assert!(body.contains("relay::replay_order(held"));
         let retry = &body[body.find("relay::Next::RetryIn(secs) =>").unwrap()..];
-        assert!(retry.contains("requeue_replay(state, install_id, secs)"));
+        assert!(retry.contains("requeue_replay(state, install_id, secs.max(0) as u64)"));
         assert!(retry[..retry.find("_ =>").unwrap()].contains("break;"));
     }
 
@@ -489,7 +492,9 @@ mod tests {
         // back whatever the replay did.
         let lease = body.find("take_replay_lease(state, install_id)").unwrap();
         let work = body.find("replay_held(state, install_id)").unwrap();
-        let back = body.find("release_replay_lease(state, install_id, &lease)").unwrap();
+        let back = body
+            .find("release_replay_lease(state, install_id, &lease)")
+            .unwrap();
         assert!(lease < work && work < back);
         assert!(body.contains("requeue_replay(state, install_id, REPLAY_BUSY_SECS)"));
         let take = &src[src.find("async fn take_replay_lease(").unwrap()..];

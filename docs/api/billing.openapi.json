@@ -1262,6 +1262,169 @@
           }
         }
       }
+    },
+    "/api/admin/billing/teams": {
+      "get": {
+        "tags": [
+          "Billing staff"
+        ],
+        "summary": "Every billed team, for staff (platform admins). A read: no second\nfactor, and no Stripe call beyond the cached prices.",
+        "operationId": "list_teams",
+        "parameters": [
+          {
+            "name": "plan",
+            "in": "query",
+            "description": "free or team",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "description": "a billing state",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "part of a team id or billing email",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StaffTeamList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/billing/teams/{team}": {
+      "get": {
+        "tags": [
+          "Billing staff"
+        ],
+        "summary": "One team's billing for staff, read from CoderHelm's own rows only:\nnever a Stripe call, so an internal team never reaches Stripe from here.",
+        "operationId": "get_team",
+        "parameters": [
+          {
+            "name": "team",
+            "in": "path",
+            "description": "TEAM#<id>, URL-encoded",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StaffTeamDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/billing/installs": {
+      "get": {
+        "tags": [
+          "Billing staff"
+        ],
+        "summary": "Every install with relay billing, for staff, with whether its release\nis too old to be refused.",
+        "operationId": "list_installs",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StaffInstalls"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2235,6 +2398,496 @@
           }
         }
       },
+      "StaffCard": {
+        "type": "object",
+        "required": [
+          "brand",
+          "last4",
+          "exp_month",
+          "exp_year"
+        ],
+        "properties": {
+          "brand": {
+            "type": "string"
+          },
+          "last4": {
+            "type": "string"
+          },
+          "exp_month": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "exp_year": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "StaffCertificate": {
+        "type": "object",
+        "required": [
+          "kind",
+          "received_at",
+          "staff"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "received_at": {
+            "type": "string"
+          },
+          "staff": {
+            "type": "string"
+          }
+        }
+      },
+      "StaffDiscount": {
+        "type": "object",
+        "required": [
+          "coupon_id",
+          "label"
+        ],
+        "properties": {
+          "coupon_id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          }
+        }
+      },
+      "StaffEvent": {
+        "type": "object",
+        "required": [
+          "id",
+          "type",
+          "at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string"
+          }
+        }
+      },
+      "StaffInstallRow": {
+        "type": "object",
+        "required": [
+          "install_id",
+          "address",
+          "cloudfront",
+          "state",
+          "version",
+          "too_old",
+          "since"
+        ],
+        "properties": {
+          "install_id": {
+            "type": "string"
+          },
+          "address": {
+            "type": "string"
+          },
+          "cloudfront": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/RelayState"
+          },
+          "billing_team": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "billing_team_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "string"
+          },
+          "too_old": {
+            "type": "boolean",
+            "description": "Below the release that reads `relay_unpaid` as held: never refused."
+          },
+          "free_until": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "since": {
+            "type": "string",
+            "description": "When it came to its state (stopped, linked, or first billed call)."
+          }
+        }
+      },
+      "StaffInstalls": {
+        "type": "object",
+        "description": "`GET /api/admin/billing/installs`",
+        "required": [
+          "min_version",
+          "installs"
+        ],
+        "properties": {
+          "min_version": {
+            "type": "string"
+          },
+          "installs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StaffInstallRow"
+            }
+          }
+        }
+      },
+      "StaffInvoice": {
+        "type": "object",
+        "required": [
+          "id",
+          "created",
+          "total",
+          "amount_paid",
+          "refunded",
+          "status_chip"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "number": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created": {
+            "type": "string"
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "amount_paid": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "refunded": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "status_chip": {
+            "type": "string"
+          },
+          "pdf_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "StaffStripe": {
+        "type": "object",
+        "properties": {
+          "customer_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subscription_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dashboard_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The customer in Stripe's Dashboard, in the row's mode."
+          }
+        }
+      },
+      "StaffTax": {
+        "type": "object",
+        "required": [
+          "tax_ids",
+          "exempt",
+          "hold_override"
+        ],
+        "properties": {
+          "country": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tax_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TaxIdDisplay"
+            }
+          },
+          "exempt": {
+            "type": "string",
+            "description": "`none`, `exempt` or `reverse`."
+          },
+          "certificate": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StaffCertificate"
+              }
+            ]
+          },
+          "hold_override": {
+            "type": "boolean"
+          },
+          "held_country": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The billing country, when it is held for review."
+          }
+        }
+      },
+      "StaffTeamDetail": {
+        "type": "object",
+        "description": "`GET /api/admin/billing/teams/:team`",
+        "required": [
+          "team_id",
+          "name",
+          "plan",
+          "state",
+          "internal",
+          "version",
+          "dispute_block",
+          "cancel_at_period_end",
+          "runs",
+          "build_minutes",
+          "stripe",
+          "invoices",
+          "events",
+          "relay_installs",
+          "tax"
+        ],
+        "properties": {
+          "team_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "plan": {
+            "$ref": "#/components/schemas/Plan"
+          },
+          "state": {
+            "$ref": "#/components/schemas/State"
+          },
+          "internal": {
+            "type": "boolean"
+          },
+          "interval": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Interval"
+              }
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "dispute_block": {
+            "type": "boolean"
+          },
+          "current_period_end": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cancel_at_period_end": {
+            "type": "boolean"
+          },
+          "past_due_since": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "restricted_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Day 44: the last day a restricted team can restore Team."
+          },
+          "billing_email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "billing_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "build_minutes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "stripe": {
+            "$ref": "#/components/schemas/StaffStripe"
+          },
+          "default_pm": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StaffCard"
+              }
+            ]
+          },
+          "discount": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StaffDiscount"
+              }
+            ]
+          },
+          "invoices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StaffInvoice"
+            }
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StaffEvent"
+            },
+            "description": "The newest Stripe events for the team (at most 50)."
+          },
+          "relay_installs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RelayInstallView"
+            }
+          },
+          "tax": {
+            "$ref": "#/components/schemas/StaffTax"
+          }
+        }
+      },
+      "StaffTeamList": {
+        "type": "object",
+        "description": "`GET /api/admin/billing/teams`",
+        "required": [
+          "teams"
+        ],
+        "properties": {
+          "teams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StaffTeamRow"
+            }
+          }
+        }
+      },
+      "StaffTeamRow": {
+        "type": "object",
+        "required": [
+          "team_id",
+          "name",
+          "plan",
+          "state",
+          "internal",
+          "monthly_amount",
+          "runs",
+          "build_minutes",
+          "dispute_block"
+        ],
+        "properties": {
+          "team_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "description": "The team's name as people know it (empty when unknown)."
+          },
+          "plan": {
+            "$ref": "#/components/schemas/Plan"
+          },
+          "state": {
+            "$ref": "#/components/schemas/State"
+          },
+          "internal": {
+            "type": "boolean"
+          },
+          "interval": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Interval"
+              }
+            ]
+          },
+          "monthly_amount": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The Team price per month in cents (annual divided by 12); 0 when\nnot paying."
+          },
+          "runs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "build_minutes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "dispute_block": {
+            "type": "boolean"
+          }
+        }
+      },
       "State": {
         "type": "string",
         "description": "The billing state (spec 11.1). Stored lowercase in `state`.",
@@ -2552,6 +3205,35 @@
           }
         }
       },
+      "TaxIdDisplay": {
+        "type": "object",
+        "description": "A tax id as shown: type and a masked value.",
+        "required": [
+          "type",
+          "value_masked"
+        ],
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stripe's id for the tax id, for `DELETE /api/billing/tax-ids/{id}`."
+          },
+          "type": {
+            "type": "string"
+          },
+          "value_masked": {
+            "type": "string"
+          },
+          "verification": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "TaxIdInput": {
         "type": "object",
         "required": [
@@ -2574,6 +3256,13 @@
           "value_masked"
         ],
         "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stripe's id for the tax id: what `DELETE /api/billing/tax-ids/{id}`\ntakes. Missing on rows written before it was kept."
+          },
           "type": {
             "type": "string"
           },
@@ -2736,6 +3425,10 @@
     {
       "name": "Billing",
       "description": "The team's plan, card, invoices and details."
+    },
+    {
+      "name": "Billing staff",
+      "description": "CoderHelm staff (platform admins) only: reads for the staff billing screens."
     }
   ]
 }

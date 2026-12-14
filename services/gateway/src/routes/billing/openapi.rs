@@ -52,6 +52,9 @@ integers in cents, USD. Errors are `{code, message}`."
         super::stop,
         super::refund_request,
         crate::routes::hybrid_billing::relay_preview,
+        crate::routes::billing_admin::list_teams,
+        crate::routes::billing_admin::get_team,
+        crate::routes::billing_admin::list_installs,
     ),
     components(schemas(
         common::billing::api::ErrorBody,
@@ -63,7 +66,10 @@ integers in cents, USD. Errors are `{code, message}`."
         common::billing::api::RelayPreviewRequest,
         common::billing::api::RelayPreviewResponse,
     )),
-    tags((name = "Billing", description = "The team's plan, card, invoices and details.")),
+    tags(
+        (name = "Billing", description = "The team's plan, card, invoices and details."),
+        (name = "Billing staff", description = "CoderHelm staff (platform admins) only: reads for the staff billing screens."),
+    ),
 )]
 pub struct BillingApiDoc;
 
@@ -100,7 +106,16 @@ mod tests {
         );
     }
 
-    /// Every team billing route is documented, and nothing else.
+    /// The staff reads the staff screens call (the actions are not part of
+    /// the dashboard's contract).
+    const STAFF_READS: &[&str] = &[
+        "billing_admin::list_teams",
+        "billing_admin::get_team",
+        "billing_admin::list_installs",
+    ];
+
+    /// Every team billing route and the staff reads are documented, and
+    /// nothing else.
     #[test]
     fn billing_openapi_documents_exactly_the_team_routes() {
         let doc: serde_json::Value = serde_json::from_str(&document_json()).unwrap();
@@ -117,6 +132,11 @@ mod tests {
         let routes: std::collections::BTreeSet<(String, String)> = super::super::ROUTES
             .iter()
             .chain(relay_preview.iter())
+            .chain(
+                crate::routes::billing_admin::ROUTES
+                    .iter()
+                    .filter(|(_, _, h)| STAFF_READS.contains(h)),
+            )
             .map(|(m, p, _)| {
                 let p = p
                     .split('/')

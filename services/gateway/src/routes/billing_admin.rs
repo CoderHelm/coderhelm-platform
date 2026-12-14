@@ -113,7 +113,16 @@ fn key_of(headers: &HeaderMap) -> String {
     ctx::client_key(headers)
 }
 
-/// GET /api/admin/billing/teams
+/// Every billed team, for staff (platform admins). A read: no second
+/// factor, and no Stripe call beyond the cached prices.
+#[utoipa::path(get, path = "/api/admin/billing/teams", tag = "Billing staff",
+    params(
+        ("plan" = Option<String>, Query, description = "free or team"),
+        ("state" = Option<String>, Query, description = "a billing state"),
+        ("q" = Option<String>, Query, description = "part of a team id or billing email"),
+    ),
+    responses((status = 200, body = StaffTeamList), (status = 403, body = common::billing::api::ErrorBody),
+        (status = 404, body = common::billing::api::ErrorBody)))]
 pub async fn list_teams(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
@@ -121,7 +130,42 @@ pub async fn list_teams(
 ) -> Response {
     let (_staff, c) = staff_ctx!(state, claims);
     match staff_list(&c, &q).await {
-        Ok(rows) => Json(json!({ "teams": rows })).into_response(),
+        Ok(teams) => Json(StaffTeamList { teams }).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// One team's billing for staff, read from CoderHelm's own rows only:
+/// never a Stripe call, so an internal team never reaches Stripe from here.
+#[utoipa::path(get, path = "/api/admin/billing/teams/{team}", tag = "Billing staff",
+    params(("team" = String, Path, description = "TEAM#<id>, URL-encoded")),
+    responses((status = 200, body = StaffTeamDetail), (status = 403, body = common::billing::api::ErrorBody),
+        (status = 404, body = common::billing::api::ErrorBody)))]
+pub async fn get_team(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Path(raw): Path<String>,
+) -> Response {
+    let (_staff, c) = staff_ctx!(state, claims);
+    let team = team_or!(raw);
+    match staff_team(&c, &team).await {
+        Ok(d) => Json(d).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// Every install with relay billing, for staff, with whether its release
+/// is too old to be refused.
+#[utoipa::path(get, path = "/api/admin/billing/installs", tag = "Billing staff",
+    responses((status = 200, body = StaffInstalls), (status = 403, body = common::billing::api::ErrorBody),
+        (status = 404, body = common::billing::api::ErrorBody)))]
+pub async fn list_installs(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+) -> Response {
+    let (_staff, c) = staff_ctx!(state, claims);
+    match staff_installs(&c).await {
+        Ok(d) => Json(d).into_response(),
         Err(e) => e.into_response(),
     }
 }
@@ -416,6 +460,16 @@ pub async fn restore_from_payment(
 #[cfg(test)]
 pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/admin/billing/teams", "billing_admin::list_teams"),
+    (
+        "GET",
+        "/admin/billing/teams/:team",
+        "billing_admin::get_team",
+    ),
+    (
+        "GET",
+        "/admin/billing/installs",
+        "billing_admin::list_installs",
+    ),
     (
         "POST",
         "/admin/billing/teams/:team/internal",

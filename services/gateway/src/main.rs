@@ -974,6 +974,15 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/instructions/repo/:owner/:name",
             get(routes::api::get_repo_instructions).put(routes::api::update_repo_instructions),
         )
+        // Rules people stated (Chat, apps, reviews): common::team_rules
+        .route(
+            "/team-rules",
+            get(routes::team_rules::list).post(routes::team_rules::add),
+        )
+        .route(
+            "/team-rules/:id",
+            axum::routing::patch(routes::team_rules::update).delete(routes::team_rules::remove),
+        )
         // Must-rules endpoints
         .route(
             "/rules/global",
@@ -1978,6 +1987,14 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/admin/billing/teams",
             get(routes::billing_admin::list_teams),
+        )
+        .route(
+            "/admin/billing/teams/:team",
+            get(routes::billing_admin::get_team),
+        )
+        .route(
+            "/admin/billing/installs",
+            get(routes::billing_admin::list_installs),
         )
         .route(
             "/admin/billing/teams/:team/internal",

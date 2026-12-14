@@ -216,8 +216,16 @@ async fn schedule_rewrites_keep_discounts_and_tax() {
     assert!(has(&p, "phases[0][discounts][0][coupon]", "TEST_COUPON"));
     assert!(has(&p, "phases[0][automatic_tax][enabled]", "true"));
     let pp = schedule_preview_params(&sched, prices, 1).unwrap();
-    assert!(has(&pp, "schedule_details[phases][0][discounts][0][coupon]", "TEST_COUPON"));
-    assert!(has(&pp, "schedule_details[phases][0][automatic_tax][enabled]", "true"));
+    assert!(has(
+        &pp,
+        "schedule_details[phases][0][discounts][0][coupon]",
+        "TEST_COUPON"
+    ));
+    assert!(has(
+        &pp,
+        "schedule_details[phases][0][automatic_tax][enabled]",
+        "true"
+    ));
     // Against Stripe's API shape, when the mock runs.
     let c = mock_or_skip!();
     let r = row();
