@@ -1,0 +1,27 @@
+#!/bin/sh
+# A stand-in for `claude` in tests (point CODERHELM_CLAUDE_BIN at it).
+# Answers --version and `auth status` (exit 0, JSON) and `auth login`.
+# For -p it reads the prompt from stdin, makes one commit-worthy edit in its
+# working directory, and prints a recorded stream-json fixture as
+# `claude -p --output-format stream-json --verbose` would.
+# CODERHELM_STUB_FIXTURE names the fixture (default: fixtures/run_success.jsonl
+# next to this script).
+here=$(cd "$(dirname "$0")" && pwd)
+case "$1" in
+  --version) echo "2.1.352 (Claude Code)"; exit 0 ;;
+  auth)
+    case "$2" in
+      status)
+        echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"team"}'
+        exit 0 ;;
+      login) exit 0 ;;
+    esac
+    exit 1 ;;
+  update) exit 0 ;;
+esac
+fixture="${CODERHELM_STUB_FIXTURE:-$here/fixtures/run_success.jsonl}"
+cat > /dev/null
+mkdir -p src/address
+printf 'export const keepPostcode = true;\n' > src/address/postcode.ts
+cat "$fixture"
+exit 0
