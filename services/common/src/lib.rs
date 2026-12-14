@@ -135,6 +135,7 @@ pub mod base_images;
 pub mod billing;
 pub mod browser_suite;
 pub mod connected_access;
+pub mod data_writer;
 /// The repository's deploy label as a verification gate: its workflow's
 /// runs on a head, the wait before ready, and putting the label back once
 /// per head.
@@ -183,6 +184,7 @@ pub mod security_release;
 pub mod settings_index;
 /// Setup: the settings registry, the repo analysis, runs, apply and undo.
 pub mod setup;
+pub mod team_rules;
 /// Two attempts at one ticket: the link between the runs, the guards, the
 /// selection and what is said.
 pub mod two_attempts;
