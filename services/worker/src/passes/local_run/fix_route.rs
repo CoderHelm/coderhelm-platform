@@ -316,11 +316,9 @@ pub(crate) async fn to_cloud(state: &WorkerState, team: &str, run_id: &str) {
         .ok()
         .flatten();
     match again {
-        Some(WorkerMessage::Resume(m)) => {
-            crate::passes::resume::send_delayed_resume(state, &m, 5).await
-        }
+        Some(WorkerMessage::Resume(m)) => crate::passes::resume::resume_again(state, &m, 5).await,
         Some(WorkerMessage::Feedback(m)) => {
-            let _ = crate::passes::feedback::send_delayed_feedback(state, &m, 5).await;
+            let _ = crate::passes::feedback::feedback_again(state, &m, 5).await;
         }
         _ => warn!(
             run_id,
