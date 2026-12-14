@@ -4,6 +4,7 @@ members = [
     "gateway",
     "worker",
     "runner-api",
+    "runner",
 ]
 resolver = "2"
 

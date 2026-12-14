@@ -1,0 +1,383 @@
+//! The runner's own git: the managed clone, one worktree per run, and
+//! reading a run's commits. Every command runs with repository-controlled
+//! code switched off (hooks, fsmonitor, file-protocol submodules) and with
+//! no global, system or user git configuration.
+//!
+//! The clone token reaches git only through `GIT_ASKPASS` (a tiny script
+//! that echoes environment variables the runner sets on that one git
+//! process); it is never in a URL, a file Claude can read, or Claude's
+//! environment.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use crate::home;
+
+/// The `-c` settings every runner git command carries.
+pub const SAFE_CONFIG: &[&str] = &[
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    "protocol.file.allow=never",
+    "submodule.recurse=false",
+];
+
+/// A git command with the safe flags and environment.
+pub fn cmd(dir: Option<&Path>) -> Command {
+    let mut c = Command::new("git");
+    for kv in SAFE_CONFIG {
+        c.arg("-c").arg(kv);
+    }
+    if let Some(d) = dir {
+        c.arg("-C").arg(d);
+    }
+    c.env("GIT_CONFIG_GLOBAL", home::empty_gitconfig())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "/bin/false")
+        .env("SSH_ASKPASS", "/bin/false")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_CONFIG")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_EXEC_PATH")
+        .env_remove("GIT_SSH")
+        .env_remove("GIT_SSH_COMMAND")
+        .env_remove("GIT_PROXY_COMMAND")
+        .stdin(Stdio::null());
+    c
+}
+
+/// The argument list of [`cmd`] (for tests and logs).
+pub fn safe_args(dir: Option<&Path>, args: &[&str]) -> Vec<String> {
+    let c = {
+        let mut c = cmd(dir);
+        c.args(args);
+        c
+    };
+    c.get_args()
+        .map(|a| a.to_string_lossy().to_string())
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitError {
+    /// `clone_403`, `clone_404`, `network`, `git_missing`, `failed`.
+    pub class: &'static str,
+}
+
+fn run(mut c: Command) -> Result<Output, GitError> {
+    let out = c.output().map_err(|_| GitError {
+        class: "git_missing",
+    })?;
+    if out.status.success() {
+        Ok(out)
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+        let class = if err.contains("403") || err.contains("sso") {
+            "clone_403"
+        } else if err.contains("not found") || err.contains("404") {
+            "clone_404"
+        } else if err.contains("could not resolve")
+            || err.contains("timed out")
+            || err.contains("unable to access")
+        {
+            "network"
+        } else {
+            "failed"
+        };
+        Err(GitError { class })
+    }
+}
+
+/// Runs git in `dir` and returns stdout as text.
+pub fn out(dir: &Path, args: &[&str]) -> Result<String, GitError> {
+    let mut c = cmd(Some(dir));
+    c.args(args);
+    run(c).map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+}
+
+/// Runs git in `dir` and returns stdout bytes.
+pub fn out_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
+    let mut c = cmd(Some(dir));
+    c.args(args);
+    run(c).map(|o| o.stdout)
+}
+
+/// The credential for one fetch: a script that answers git's prompts from
+/// two environment variables set only on that git process.
+pub struct Askpass {
+    pub script: PathBuf,
+    pub username: String,
+    pub token: String,
+}
+
+impl Askpass {
+    pub fn new(username: &str, token: &str) -> std::io::Result<Askpass> {
+        let script = home::state_dir().join("askpass.sh");
+        let body = "#!/bin/sh\ncase \"$1\" in\n  Username*) printf '%s\\n' \"$CODERHELM_GIT_USER\" ;;\n  *) printf '%s\\n' \"$CODERHELM_GIT_TOKEN\" ;;\nesac\n";
+        home::write_private(&script, body.as_bytes())?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+        Ok(Askpass {
+            script,
+            username: username.to_string(),
+            token: token.to_string(),
+        })
+    }
+
+    fn apply(&self, c: &mut Command) {
+        c.env("GIT_ASKPASS", &self.script)
+            .env("CODERHELM_GIT_USER", &self.username)
+            .env("CODERHELM_GIT_TOKEN", &self.token);
+    }
+}
+
+/// A clone URL the runner accepts: `https://github.com/<owner>/<name>.git`
+/// for exactly the run's repository.
+pub fn url_ok(url: &str, repo: &str) -> bool {
+    url == format!("https://github.com/{repo}.git") || url == format!("https://github.com/{repo}")
+}
+
+/// Makes or refreshes the managed clone of `repo` and fetches `base_sha`.
+pub fn ensure_clone(
+    repo: &str,
+    url: &str,
+    pass: &Askpass,
+    base_sha: &str,
+) -> Result<PathBuf, GitError> {
+    let dir = home::clone_dir(repo);
+    if !dir.join(".git").exists() {
+        if let Some(parent) = dir.parent() {
+            home::private_dir(parent).map_err(|_| GitError { class: "failed" })?;
+        }
+        home::remove(&dir);
+        let mut c = cmd(None);
+        c.args(["clone", "--no-checkout", "--no-recurse-submodules", url])
+            .arg(&dir);
+        pass.apply(&mut c);
+        run(c)?;
+    }
+    // The clone's own config: hooks off for Claude's git calls in its
+    // worktrees too, and the remote pinned to the run's repository.
+    for (k, v) in [
+        ("core.hooksPath", "/dev/null"),
+        ("core.fsmonitor", "false"),
+        ("protocol.file.allow", "never"),
+        ("submodule.recurse", "false"),
+        ("remote.origin.url", url),
+        ("remote.origin.pushurl", "no-push://coderhelm"),
+        ("user.name", "CoderHelm run"),
+        ("user.email", "run@coderhelm.invalid"),
+        ("commit.gpgsign", "false"),
+    ] {
+        out(&dir, &["config", "--local", k, v])?;
+    }
+    let mut c = cmd(Some(&dir));
+    c.args([
+        "fetch",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "origin",
+        base_sha,
+    ]);
+    pass.apply(&mut c);
+    run(c)?;
+    Ok(dir)
+}
+
+/// A new worktree for the run at `base_sha`, on a local branch named for it.
+pub fn add_worktree(
+    clone: &Path,
+    worktree: &Path,
+    branch: &str,
+    base_sha: &str,
+) -> Result<(), GitError> {
+    let _ = remove_worktree(clone, worktree);
+    if let Some(parent) = worktree.parent() {
+        home::private_dir(parent).map_err(|_| GitError { class: "failed" })?;
+    }
+    let wt = worktree.to_string_lossy().to_string();
+    out(
+        clone,
+        &["worktree", "add", "--force", "-B", branch, &wt, base_sha],
+    )?;
+    Ok(())
+}
+
+pub fn remove_worktree(clone: &Path, worktree: &Path) -> Result<(), GitError> {
+    let wt = worktree.to_string_lossy().to_string();
+    let r = out(clone, &["worktree", "remove", "--force", &wt]);
+    home::remove(worktree);
+    let _ = out(clone, &["worktree", "prune"]);
+    r.map(|_| ())
+}
+
+/// Commits whatever Claude left uncommitted (a checkpoint, or the end of a
+/// round). Returns whether a commit was made.
+pub fn commit_all(worktree: &Path, message: &str) -> Result<bool, GitError> {
+    out(worktree, &["add", "-A"])?;
+    let status = out(worktree, &["status", "--porcelain"])?;
+    if status.trim().is_empty() {
+        return Ok(false);
+    }
+    out(worktree, &["commit", "-q", "--no-verify", "-m", message])?;
+    Ok(true)
+}
+
+/// The commits from `base` to HEAD, oldest first.
+pub fn commits_since(worktree: &Path, base: &str) -> Result<Vec<String>, GitError> {
+    let range = format!("{base}..HEAD");
+    let text = out(
+        worktree,
+        &["rev-list", "--reverse", "--first-parent", &range],
+    )?;
+    Ok(text.lines().map(str::to_string).collect())
+}
+
+/// One changed file of a commit against its parent: status letter, mode,
+/// path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub status: char,
+    pub mode: String,
+    pub path: String,
+}
+
+/// The files `commit` changed against its first parent (renames split into
+/// a deletion and an addition).
+pub fn changes(worktree: &Path, commit: &str) -> Result<Vec<Change>, GitError> {
+    let parent = format!("{commit}^");
+    let raw = out_bytes(
+        worktree,
+        &[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--raw",
+            "--no-commit-id",
+            &parent,
+            commit,
+        ],
+    )?;
+    let mut v = Vec::new();
+    let mut parts = raw.split(|b| *b == 0).filter(|p| !p.is_empty());
+    while let Some(meta) = parts.next() {
+        let meta = String::from_utf8_lossy(meta);
+        let Some(path) = parts.next() else { break };
+        // ":old_mode new_mode old_sha new_sha status"
+        let f: Vec<&str> = meta.trim_start_matches(':').split_whitespace().collect();
+        if f.len() < 5 {
+            continue;
+        }
+        v.push(Change {
+            status: f[4].chars().next().unwrap_or('M'),
+            mode: f[1].to_string(),
+            path: String::from_utf8_lossy(path).to_string(),
+        });
+    }
+    Ok(v)
+}
+
+/// A file's bytes at `commit`.
+pub fn blob(worktree: &Path, commit: &str, path: &str) -> Result<Vec<u8>, GitError> {
+    out_bytes(worktree, &["show", &format!("{commit}:{path}")])
+}
+
+/// A commit's message.
+pub fn message(worktree: &Path, commit: &str) -> Result<String, GitError> {
+    out(worktree, &["log", "-1", "--format=%B", commit]).map(|s| s.trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_command_carries_the_safe_flags() {
+        let _h = home::testenv::home("git");
+        let a = safe_args(Some(Path::new("/w")), &["status"]);
+        for kv in SAFE_CONFIG {
+            let i = a.iter().position(|x| x == kv).expect(kv);
+            assert_eq!(a[i - 1], "-c");
+        }
+        assert_eq!(a.last().unwrap(), "status");
+        let c = cmd(None);
+        let envs: Vec<(String, Option<String>)> = c
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_string(),
+                    v.map(|v| v.to_string_lossy().to_string()),
+                )
+            })
+            .collect();
+        let get = |k: &str| {
+            envs.iter()
+                .find(|(n, _)| n == k)
+                .and_then(|(_, v)| v.clone())
+        };
+        assert_eq!(get("GIT_CONFIG_NOSYSTEM").as_deref(), Some("1"));
+        assert!(get("GIT_CONFIG_GLOBAL")
+            .unwrap()
+            .ends_with("empty.gitconfig"));
+        assert_eq!(get("GIT_TERMINAL_PROMPT").as_deref(), Some("0"));
+        assert!(envs
+            .iter()
+            .any(|(k, v)| k == "GIT_CONFIG_PARAMETERS" && v.is_none()));
+    }
+
+    #[test]
+    fn only_the_runs_repository_is_cloned() {
+        assert!(url_ok(
+            "https://github.com/larkspur/checkout.git",
+            "larkspur/checkout"
+        ));
+        assert!(!url_ok(
+            "https://evil.example/larkspur/checkout.git",
+            "larkspur/checkout"
+        ));
+        assert!(!url_ok("file:///etc", "larkspur/checkout"));
+    }
+
+    #[test]
+    fn a_worktree_commit_is_read_back() {
+        let _h = home::testenv::home("gitwt");
+        home::ensure().unwrap();
+        let origin = home::root().join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        out(&origin, &["init", "-q", "-b", "main"]).unwrap();
+        out(&origin, &["config", "user.email", "priya@larkspur.example"]).unwrap();
+        out(&origin, &["config", "user.name", "Priya Raman"]).unwrap();
+        // A hook in the repository must never run.
+        std::fs::write(origin.join("README.md"), "hi\n").unwrap();
+        out(&origin, &["add", "-A"]).unwrap();
+        out(&origin, &["commit", "-q", "-m", "base"]).unwrap();
+        let base = out(&origin, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let hook = origin.join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\ntouch \"$HOME/hook-ran\"\nexit 1\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wt = home::work_dir().join("run_1");
+        add_worktree(&origin, &wt, "coderhelm/run_1", &base).unwrap();
+        std::fs::write(wt.join("src.txt"), "new\n").unwrap();
+        std::fs::remove_file(wt.join("README.md")).unwrap();
+        assert!(commit_all(&wt, "work").unwrap());
+        let commits = commits_since(&wt, &base).unwrap();
+        assert_eq!(commits.len(), 1);
+        let mut ch = changes(&wt, &commits[0]).unwrap();
+        ch.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(ch[0].path, "README.md");
+        assert_eq!(ch[0].status, 'D');
+        assert_eq!(ch[1].path, "src.txt");
+        assert_eq!(ch[1].mode, "100644");
+        assert_eq!(blob(&wt, &commits[0], "src.txt").unwrap(), b"new\n");
+        remove_worktree(&origin, &wt).unwrap();
+        assert!(!wt.exists());
+    }
+}
