@@ -1147,3 +1147,47 @@ async fn a_relay_paid_again_asks_for_its_held_events() {
     assert!(!restores(R::Stopped, R::Stopped));
     assert!(!restores(R::Paid, R::Included));
 }
+
+#[test]
+fn the_relay_preview_prices_one_more_install_the_way_the_charge_will() {
+    let req = crate::billing::api::RelayPreviewRequest {
+        install_id: "i1".into(),
+        interval: Interval::Month,
+        address: None,
+        tax_id: None,
+    };
+    let has = |p: &Params, k: &str, v: &str| p.0.iter().any(|(a, b)| a == k && b == v);
+    // On the team's subscription with two installs: three, prorated now,
+    // on the team's own customer.
+    let p = crate::billing::routes::relay::preview_params(
+        &team_row(State::Free, Some("active"), 2, false),
+        "price_TEST_RELAY_MONTH",
+        &req,
+    );
+    assert!(has(&p, "subscription", "sub_TEST_ACME"));
+    assert!(has(
+        &p,
+        "subscription_details[items][0][id]",
+        "si_TEST_RELAY"
+    ));
+    assert!(has(&p, "subscription_details[items][0][quantity]", "3"));
+    assert!(has(
+        &p,
+        "subscription_details[proration_behavior]",
+        "always_invoice"
+    ));
+    assert!(has(&p, "customer", "cus_TEST_ACME"));
+    assert!(has(&p, "automatic_tax[enabled]", "true"));
+    // No subscription yet: a relay-only one.
+    let p = crate::billing::routes::relay::preview_params(
+        &team_row(State::Free, None, 0, false),
+        "price_TEST_RELAY_MONTH",
+        &req,
+    );
+    assert!(!p.0.iter().any(|(k, _)| k == "subscription"));
+    assert!(has(
+        &p,
+        "subscription_details[items][0][price]",
+        "price_TEST_RELAY_MONTH"
+    ));
+}

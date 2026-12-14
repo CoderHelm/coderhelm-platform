@@ -469,6 +469,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "billing::stop",
             "billing::refund_request",
             "hybrid_billing::link_confirm",
+            "hybrid_billing::relay_preview",
             "hybrid_billing::relay_subscribe",
             "hybrid_billing::relay_confirm",
             "hybrid_billing::relay_remove",

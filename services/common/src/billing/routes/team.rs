@@ -333,7 +333,7 @@ pub fn status() -> StatusResponse {
 
 // ── Preview ─────────────────────────────────────────────────────────────────
 
-fn address_params(mut p: Params, prefix: &str, a: &Address) -> Params {
+pub(crate) fn address_params(mut p: Params, prefix: &str, a: &Address) -> Params {
     for (k, v) in [
         ("line1", &a.line1),
         ("line2", &a.line2),
@@ -374,7 +374,7 @@ pub fn check_address(a: &Address) -> Result<String, ApiError> {
     Ok(country)
 }
 
-fn preview_from(v: &Value, then: Then) -> PreviewResponse {
+pub(crate) fn preview_from(v: &Value, then: Then) -> PreviewResponse {
     let total = n(v, "/total");
     let subtotal = n(v, "/subtotal");
     let tax = match v.get("total_excluding_tax").and_then(Value::as_i64) {
@@ -464,7 +464,11 @@ pub async fn preview(
 
 /// `invoices.create_preview`, with no idempotency key: a preview is a read,
 /// and a key would replay an old answer for a day.
-async fn create_preview(ctx: &Ctx, row: &BillingRow, p: Params) -> Result<Value, ApiError> {
+pub(crate) async fn create_preview(
+    ctx: &Ctx,
+    row: &BillingRow,
+    p: Params,
+) -> Result<Value, ApiError> {
     ctx.stripe.team(row)?;
     Ok(ctx
         .stripe

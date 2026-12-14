@@ -364,6 +364,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             get(routes::hybrid_billing::link_view).post(routes::hybrid_billing::link_confirm),
         )
         .route(
+            "/relay/preview",
+            post(routes::hybrid_billing::relay_preview),
+        )
+        .route(
             "/relay/subscribe",
             post(routes::hybrid_billing::relay_subscribe),
         )

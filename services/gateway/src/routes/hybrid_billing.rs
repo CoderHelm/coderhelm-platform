@@ -689,6 +689,39 @@ fn billing_caller(claims: &Claims) -> Result<billing_routes::ctx::Caller, Respon
     Ok(caller)
 }
 
+/// The exact total of adding an install today, tax included, so the relay
+/// checkout shows it before anyone pays. A read: no mutation headers, no
+/// idempotency key; `billing.manage` on the session's team.
+#[utoipa::path(post, path = "/api/relay/preview", tag = "Billing",
+    request_body = common::billing::api::RelayPreviewRequest,
+    responses(
+        (status = 200, body = common::billing::api::RelayPreviewResponse),
+        (status = 403, body = common::billing::api::ErrorBody),
+        (status = 404, body = common::billing::api::ErrorBody),
+        (status = 409, body = common::billing::api::ErrorBody),
+    ))]
+pub async fn relay_preview(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<common::billing::api::RelayPreviewRequest>,
+) -> Response {
+    let ctx = match super::billing::ctx::ctx(&state).await {
+        Ok(c) => c,
+        Err(e) => return super::billing::IntoResp::into_response(e),
+    };
+    if claims.require_role(2).is_err() {
+        return forbidden().into_response();
+    }
+    let caller = match billing_caller(&claims) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    match billing_routes::relay::preview(&ctx, &caller, &body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => super::billing::IntoResp::into_response(e),
+    }
+}
+
 /// POST /api/relay/subscribe (15.2, 12.10).
 pub async fn relay_subscribe(
     State(state): State<Arc<AppState>>,
