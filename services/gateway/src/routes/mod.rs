@@ -144,6 +144,7 @@ pub mod security;
 pub mod setup;
 pub mod setup_checks;
 pub mod sign_in;
+pub mod site_traffic;
 pub mod skill_runs;
 pub mod skills;
 pub mod sns;

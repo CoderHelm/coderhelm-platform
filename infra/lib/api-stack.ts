@@ -1085,6 +1085,22 @@ export class ApiStack extends cdk.Stack {
       integration: lambdaIntegration,
     });
 
+    // The hosted deployment only: Admin, Site traffic reads the visit counts
+    // for coderhelm.com and the docs (routes/site_traffic.rs). They are made
+    // in the CoderHelm/coderhelm repository (infra/lib/site-traffic-stack.ts)
+    // from CloudFront's access logs; the gateway may read the one counts
+    // file, never the raw lines next to it. Nothing on a self-hosted install.
+    if (cfg.hybrid) {
+      const siteLogs = `coderhelm-${cfg.stage}-site-logs`;
+      this.gatewayFunction.addEnvironment("SITE_TRAFFIC_BUCKET", siteLogs);
+      this.gatewayFunction.addToRolePolicy(
+        new iam.PolicyStatement({
+          actions: ["s3:GetObject"],
+          resources: [`arn:${this.partition}:s3:::${siteLogs}/counts/summary.json`],
+        }),
+      );
+    }
+
     // The hosted side of hybrid: Route 53 rights for {name}.<zone> and the
     // fallback page for every unclaimed name (lib/hybrid.ts).
     if (cfg.hybrid) {

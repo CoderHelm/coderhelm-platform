@@ -48,6 +48,7 @@ mod tests {
             "/admin/dlq",
             "/admin/dlq/delete",
             "/admin/usage-check",
+            "/admin/site-traffic",
             "/admin/hybrid/summary",
             "/admin/installations/1/release-stale",
             "/admin/",

@@ -458,6 +458,11 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/admin/dlq", get(routes::admin::admin_dlq))
         // The daily check of recorded usage against Anthropic's report
         .route("/admin/usage-check", get(routes::admin::admin_usage_check))
+        // Visits to coderhelm.com and the docs (hosted only; routes::site_traffic)
+        .route(
+            "/admin/site-traffic",
+            get(routes::site_traffic::site_traffic),
+        )
         // Which sign-in apps (Notion, Atlassian, Google Drive) the install has
         .route(
             "/admin/sign-in-apps",

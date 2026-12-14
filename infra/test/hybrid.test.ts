@@ -209,6 +209,21 @@ test("a self-hosted install: relay intake, its own 404, no hosted-side parts", (
   assert.equal(stEnv.HYBRID_URL, "https://api.staging.example.org");
 });
 
+test("the hosted gateway may read the site traffic counts file and nothing else there; an install gets neither", () => {
+  const gatewayEnv = (t: Record<string, Template>) =>
+    Object.values(t["coderhelm-prod-api"].findResources("AWS::Lambda::Function")).map((r: any) => r.Properties).find((p) => p.FunctionName === "coderhelm-prod-gateway").Environment.Variables;
+  const reads = (t: Record<string, Template>) => statements(t["coderhelm-prod-api"]).filter((s) => str(s.Resource).includes("site-logs"));
+  assert.equal(gatewayEnv(hosted()).SITE_TRAFFIC_BUCKET, "coderhelm-prod-site-logs");
+  const hostedReads = reads(hosted());
+  assert.equal(hostedReads.length, 1);
+  assert.deepEqual([].concat(hostedReads[0].Action), ["s3:GetObject"]);
+  assert.match(str(hostedReads[0].Resource), /coderhelm-prod-site-logs\/counts\/summary\.json/);
+  assert.doesNotMatch(str(hostedReads[0].Resource), /\*/);
+  const self = synth(resolveConfig({ account: "111122223333", region: "us-west-2", stage: "prod", email: { from: "coderhelm@example.org" }, admins: ["owner@example.org"] }));
+  assert.equal(gatewayEnv(self).SITE_TRAFFIC_BUCKET, undefined);
+  assert.equal(reads(self).length, 0);
+});
+
 test("hybrid config is checked", () => {
   assert.throws(() => resolveConfig({ account: "111122223333", region: "us-west-2", stage: "prod", email: { from: "a@example.org" }, hybrid: { zone: "coderhelm.com" } }), /layout split/);
   assert.throws(() => resolveConfig({ account: "111122223333", region: "us-east-1", stage: "prod", email: { from: "a@example.org" }, hybridUrl: "http://insecure.example.org" }), /hybridUrl/);
