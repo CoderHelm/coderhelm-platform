@@ -92,12 +92,16 @@ pub fn install_command() -> String {
     install_command_for(
         common::public_urls::self_hosted(),
         common::public_urls::api_url_from_env(),
+        common::public_urls::site_url(),
     )
 }
 
-pub fn install_command_for(self_hosted: bool, api: &str) -> String {
-    if !self_hosted {
-        return "curl -fsSL https://coderhelm.com/install | sh".into();
+/// The site's short install line on the hosted deployment (the marketing
+/// site serves this repository's install script); on a self-hosted install
+/// (or with no site), the install's own copy, pointed at its own server.
+pub fn install_command_for(self_hosted: bool, api: &str, site: Option<&str>) -> String {
+    if let (false, Some(site)) = (self_hosted, site) {
+        return format!("curl -fsSL {}/install | sh", site.trim_end_matches('/'));
     }
     let api = api.trim_end_matches('/');
     format!("curl -fsSL {api}/runner/install.sh | sh -s -- --server {api}")
@@ -2270,11 +2274,19 @@ mod unit {
     #[test]
     fn install_command_by_deployment() {
         assert_eq!(
-            install_command_for(false, "https://api.example.org"),
-            "curl -fsSL https://coderhelm.com/install | sh"
+            install_command_for(
+                false,
+                "https://api.example.org",
+                Some("https://www.example.org/")
+            ),
+            "curl -fsSL https://www.example.org/install | sh"
         );
         assert_eq!(
-            install_command_for(true, "https://coderhelm.larkspur.example/"),
+            install_command_for(false, "https://api.example.org", None),
+            "curl -fsSL https://api.example.org/runner/install.sh | sh -s -- --server https://api.example.org"
+        );
+        assert_eq!(
+            install_command_for(true, "https://coderhelm.larkspur.example/", Some("https://www.example.org")),
             "curl -fsSL https://coderhelm.larkspur.example/runner/install.sh | sh -s -- --server https://coderhelm.larkspur.example"
         );
     }

@@ -199,9 +199,6 @@ jobs:
             targets: "--bin gateway"
           - leg: worker
             targets: "--bin worker"
-          # The CoderHelm runner's binary (`coderhelm`).
-          - leg: runner
-            targets: "--bin coderhelm"
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       # Word-split in the scripts below with globbing off (set -f), so
@@ -251,13 +248,14 @@ jobs:
         uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-nextest@0.9.151
-      # gateway, worker and coderhelm (the runner) are binaries; the libraries
-      # and tests/ files run on --lib and --test *, so one --bin per binary and those are
-      # every test target. A new binary or test target kind needs a leg.
+      # gateway and worker are binaries with tests; the libraries and tests/
+      # files run on --lib and --test *, so one --bin per binary and those
+      # are every test target. A new binary or test target kind needs a leg.
+      # (The runner's `coderhelm` binary has no tests of its own: test = false.)
       - name: Every test target has a leg
         if: steps.changes.outputs.run == 'true' && matrix.leg == 'common-integration'
         env:
-          BIN_LEGS: coderhelm gateway worker
+          BIN_LEGS: gateway worker
         run: |
           rest=$(cargo metadata --no-deps --format-version 1 | jq -r '[.packages[].targets[] | select(.test and (.kind | index("lib") | not) and (.kind | index("test") | not)) | .name] | sort | join(" ")')
           echo "Test targets beyond --lib and --test *: $rest"
@@ -309,6 +307,14 @@ jobs:
       # Includes the reviewer evals (worker passes::review_eval): recorded
       # review histories replayed through the real decision code, no model.
       # The incident and replay suites already ran above, on the same build.
+      # The local runs end-to-end test (gateway leg) drives the real runner
+      # binary, which no other step of this leg builds.
+      - name: Runner binary for the end-to-end test
+        if: steps.changes.outputs.run == 'true' && matrix.leg == 'gateway'
+        timeout-minutes: 15
+        run: |
+          cargo build -p coderhelm-runner --bin coderhelm
+          echo "CODERHELM_E2E_RUNNER=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)/debug/coderhelm" >> "$GITHUB_ENV"
       - name: Leg tests
         if: steps.changes.outputs.run == 'true'
         timeout-minutes: 15

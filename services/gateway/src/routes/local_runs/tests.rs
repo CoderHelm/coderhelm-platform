@@ -611,10 +611,7 @@ async fn a_runner_connects_claims_reports_uploads_and_finishes() {
     assert_eq!(me["machines"][0]["device_id"], device.as_str());
     assert_eq!(me["machines"][0]["state"], "ready");
     assert_eq!(me["github_linked"], true);
-    assert_eq!(
-        me["install_command"],
-        "curl -fsSL https://coderhelm.com/install | sh"
-    );
+    assert_eq!(me["install_command"], super::dash::install_command());
 }
 
 #[tokio::test]

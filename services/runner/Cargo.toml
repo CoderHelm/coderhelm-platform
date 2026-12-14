@@ -8,6 +8,9 @@ description = "The CoderHelm runner: takes the tickets CoderHelm offers this mac
 [[bin]]
 name = "coderhelm"
 path = "src/main.rs"
+# main.rs only parses arguments and calls the library; the library's unit
+# tests run in CI's --lib leg and tests/ in its --test * leg.
+test = false
 
 [lib]
 name = "coderhelm_runner"
