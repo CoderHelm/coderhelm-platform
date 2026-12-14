@@ -5,9 +5,9 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
-sha2 = "0.10"
+sha2 = "0.11"
 # unsubscribe: signed links in emails
-hmac = "0.12"
+hmac = "0.13"
 # memlock: the shared memory fencing lock (worker runs + gateway deletes)
 aws-sdk-dynamodb = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 # mail: one send layer for SES and the hybrid email relay
@@ -15,7 +15,7 @@ aws-sdk-sesv2 = { version = "1", default-features = false, features = ["default-
 chrono = "0.4"
 # skill_runs: a schedule's cron line read in the team's time zone
 chrono-tz = "0.10"
-ulid = "1"
+ulid = "3"
 tracing = "0.1"
 # alert_notify: Teams cards for alerts
 serde_json = "1"
@@ -43,10 +43,10 @@ aws-sdk-kms = { version = "1", default-features = false, features = ["default-ht
 # envelope: AES-256-GCM for sealed values larger than KMS encrypts directly
 ring = "0.17"
 zeroize = "1"
-base64 = "0.22"
+base64 = "0.23"
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 # mcp_remote: PKCE verifiers and OAuth state values
-rand = "0.9"
+rand = "0.10"
 serde = { version = "1", features = ["derive"] }
 # live: a team's AWS account (logs and databases), through a role it creates
 aws-sdk-sts = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
@@ -78,7 +78,7 @@ aws-smithy-types = "1"
 aws-smithy-runtime-api = { version = "1", features = ["client"] }
 # live: fakes stand in for the HTTP and AWS calls in tests
 async-trait = "0.1"
-sqlparser = { version = "0.59", features = ["visitor"] }
+sqlparser = { version = "0.64", features = ["visitor"] }
 regex = "1"
 # agent_policy: links in approval and sign-in messages
 urlencoding = "2"
@@ -87,7 +87,7 @@ zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2
 # live::tools: tool definitions written as YAML in a repo
 serde_yaml = "0.9"
 # e2e: JUnit XML test reports
-quick-xml = "0.41"
+quick-xml = "0.42"
 aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "sigv4a", "http-1x"] }
 # waf_logs: a web ACL's log objects (gzip JSON lines) read straight from its bucket
 flate2 = "1"
@@ -95,8 +95,8 @@ flate2 = "1"
 # every 10 minutes (billing::config)
 aws-sdk-secretsmanager = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 # billing: the API request and response types the dashboard codes against
-utoipa = { version = "5.5", features = ["preserve_order", "preserve_path_order"] }
-lopdf = { version = "0.46", default-features = false }
+utoipa = { version = "6.0", features = ["preserve_order", "preserve_path_order"] }
+lopdf = { version = "0.48", default-features = false }
 yaml-rust2 = "0.13"
 
 [dev-dependencies]
