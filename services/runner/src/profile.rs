@@ -649,3 +649,48 @@ mod tests {
         assert!(!a.contains(&"--model".to_string()));
     }
 }
+
+#[cfg(test)]
+mod live {
+    /// Writes a real profile to `CODERHELM_PROFILE_OUT` for checking it
+    /// with an installed `claude` (`cargo test -- --ignored`).
+    #[test]
+    #[ignore]
+    fn write_profile_for_a_live_check() {
+        let Ok(out) = std::env::var("CODERHELM_PROFILE_OUT") else {
+            return;
+        };
+        let out = std::path::PathBuf::from(out);
+        std::fs::create_dir_all(&out).unwrap();
+        let p = super::RunProfile {
+            worktree: out.join("wt"),
+            root: out.clone(),
+            user_home: crate::home::user_home(),
+            limits: runner_api::run::Limits {
+                max_turns: 2,
+                wall_minutes: 5,
+                stall_minutes: 5,
+                model: String::new(),
+                commands: vec!["npm test".into()],
+            },
+            keep_sessions: false,
+        };
+        std::fs::write(out.join("settings.json"), p.settings().to_string()).unwrap();
+        std::fs::write(
+            out.join("mcp.json"),
+            p.mcp_config(std::path::Path::new("/bin/cat"), "run_1", "n")
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            out.join("args"),
+            p.args(
+                &out.join("settings.json"),
+                &out.join("mcp.json"),
+                "Reply with OK.",
+            )
+            .join("\n"),
+        )
+        .unwrap();
+    }
+}
