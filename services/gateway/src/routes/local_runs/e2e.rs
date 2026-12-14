@@ -1,0 +1,1457 @@
+//! Local runs end to end: the real `coderhelm` runner binary against this
+//! gateway, served on a local port with every AWS call going to the
+//! stand-in (`crate::fake_aws`), GitHub's API and git answered by a small
+//! local stand-in, and a stub `claude` that prints the runner's recorded
+//! stream-json (`services/runner/tests/fixtures/run_success.jsonl`).
+//!
+//! What runs for real: `coderhelm setup` (the device consent, allowed here
+//! through `POST /api/local-runs/enrol/{request_id}` with Priya's signed-in
+//! session), `coderhelm daemon --once` (poll, offer, claim, the clone with
+//! the clone token through `GIT_ASKPASS`, the worktree, the locked profile,
+//! the MCP bridge, the stream parser, the commit, the upload and the
+//! finish), and every gateway route they call, against records seeded the
+//! way the worker's hand-off writes them (`common::local_runs::store`).
+//!
+//! Two rules make it a test of the real thing and not of a stand-in:
+//! - the clone goes through git's smart HTTP (`git http-backend`), with the
+//!   runner's own safe flags; only the host is mapped, by a `git` on the
+//!   runner's PATH that adds `url.<local>.insteadOf=https://github.com/`
+//!   (the runner fetches only `https://github.com/<repo>.git` and refuses
+//!   `file://` on purpose);
+//! - the binary is the one cargo built (`target/debug/coderhelm`): when it
+//!   is missing the test fails and says how to build it, it never passes
+//!   without running.
+//!
+//! The runner's home is `$HOME/.coderhelm` under a fresh `HOME`, not
+//! `CODERHELM_HOME`: Claude starts with a cleared environment (HOME, PATH
+//! and a few more), and the MCP child it starts finds the run's socket
+//! from `HOME`.
+//!
+//! Invented data only: Larkspur, Priya Raman, larkspur/checkout, SHOP-412.
+
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader, Read, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::Router;
+use base64::Engine;
+use common::agent_policy::store::PolicyStore;
+use common::local_runs::store::{Tables, Work};
+use common::messages::WorkerMessage;
+use runner_api::machines::{Executor, LocalState, PersonSettings, RouteReason};
+use runner_api::run::{Brief, Limits, PlanTask, RoundKind};
+use serde_json::{json, Value};
+
+use crate::auth::jwt::{self, SignInProof};
+use crate::fake_aws::{self, Fake};
+use crate::middleware::auth::SESSION_TTL_SECS;
+use crate::AppState;
+
+const TEAM: &str = "TEAM#larkspur";
+const USER: &str = "USER#priya";
+const EMAIL: &str = "priya.raman@larkspur.example";
+const LOGIN: &str = "priya-raman";
+const REPO: &str = "larkspur/checkout";
+const TICKET: &str = "SHOP-412";
+const INSTALLATION: u64 = 4242;
+/// What the gateway hands the runner as the clone token
+/// (`CODERHELM_TEST_CLONE_TOKEN`); the git stand-in takes only this.
+const CLONE_TOKEN: &str = "e2e-clone-token-larkspur";
+/// The installation token the gateway's GitHub calls carry in tests
+/// (`CODERHELM_TEST_INSTALLATION_TOKEN`); the API stand-in takes only this.
+const INSTALLATION_TOKEN: &str = "e2e-installation-token-larkspur";
+/// The secrets in the recorded stream's tool inputs, outputs and text.
+const FIXTURE_SECRETS: &[&str] = &[
+    "AKIAQWERTYUIOPASDFGH",
+    "AKIAZXCVBNMASDFGHJKL",
+    "ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5",
+];
+/// A whole run on a machine, from the first poll: the first long poll can
+/// pass without an offer, and the round itself takes seconds.
+const DAEMON_LIMIT: Duration = Duration::from_secs(150);
+
+// ── Scratch folders ──────────────────────────────────────────────────────
+
+/// A fresh folder under `/tmp` (short: a run's Unix socket path must stay
+/// under 104 bytes on macOS), removed when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let p = PathBuf::from("/tmp").join(format!(
+            "che2e-{}-{name}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Scratch(p)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write_exec(p: &Path, body: &str) {
+    std::fs::write(p, body).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A program on this process's PATH.
+fn on_path(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+// ── git, as the test uses it ─────────────────────────────────────────────
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let o = Command::new("git")
+        .args([
+            "-c",
+            "user.name=Priya Raman",
+            "-c",
+            &format!("user.email={EMAIL}"),
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(Stdio::null())
+        .output()
+        .expect("git runs");
+    assert!(
+        o.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+/// `larkspur/checkout` as a bare repository under `root` (git's project
+/// root for `git http-backend`); answers the base commit.
+fn make_repo(root: &Path) -> String {
+    let seed = root.join("seed");
+    std::fs::create_dir_all(seed.join("src/address")).unwrap();
+    git(&seed, &["init", "-q"]);
+    std::fs::write(
+        seed.join("src/address/Form.tsx"),
+        "export function Form(props) {\n  const postcode = '';\n  return postcode;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        seed.join("README.md"),
+        "# Larkspur checkout\n\nThe checkout pages of the Larkspur shop.\n",
+    )
+    .unwrap();
+    git(&seed, &["add", "-A"]);
+    git(&seed, &["commit", "-q", "-m", "The address form"]);
+    let sha = git(&seed, &["rev-parse", "HEAD"]);
+    let projects = root.join("projects/larkspur");
+    std::fs::create_dir_all(&projects).unwrap();
+    git(
+        &projects,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            seed.to_str().unwrap(),
+            "checkout.git",
+        ],
+    );
+    let bare = projects.join("checkout.git");
+    // The runner fetches the base commit by its id.
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    git(&bare, &["config", "http.receivepack", "false"]);
+    sha
+}
+
+// ── GitHub's stand-in: the REST calls the gateway makes, and git ─────────
+
+struct GitHub {
+    url: String,
+    /// `GIT_PROJECT_ROOT`.
+    projects: PathBuf,
+    base_sha: String,
+    /// What it was asked, in order.
+    seen: Mutex<Vec<String>>,
+}
+
+impl GitHub {
+    fn note(&self, s: String) {
+        self.seen.lock().unwrap().push(s);
+    }
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+static GITHUB: OnceLock<Arc<GitHub>> = OnceLock::new();
+
+/// The one stand-in for the whole test process (the gateway finds it
+/// through process-wide variables), on its own runtime so it outlives
+/// each test's.
+fn github() -> Arc<GitHub> {
+    GITHUB
+        .get_or_init(|| {
+            let root = PathBuf::from("/tmp").join(format!("che2e-{}-github", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let base_sha = make_repo(&root);
+            let projects = root.join("projects");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let gh = Arc::new(GitHub {
+                        url: format!("http://{}", listener.local_addr().unwrap()),
+                        projects,
+                        base_sha,
+                        seen: Mutex::new(Vec::new()),
+                    });
+                    tx.send(gh.clone()).unwrap();
+                    let app = Router::new().fallback(github_answer).with_state(gh);
+                    let _ = axum::serve(listener, app).await;
+                });
+            });
+            let gh = rx.recv().expect("the GitHub stand-in started");
+            std::env::set_var("CODERHELM_GITHUB_API", &gh.url);
+            std::env::set_var("CODERHELM_TEST_CLONE_TOKEN", CLONE_TOKEN);
+            std::env::set_var("CODERHELM_TEST_INSTALLATION_TOKEN", INSTALLATION_TOKEN);
+            gh
+        })
+        .clone()
+}
+
+async fn github_answer(
+    State(gh): State<Arc<GitHub>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let path = uri.path().to_string();
+    if let Some(rest) = path.strip_prefix("/git/") {
+        return git_http(gh, method, &uri, rest.to_string(), &headers, body).await;
+    }
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if auth != format!("Bearer {INSTALLATION_TOKEN}") {
+        gh.note(format!("refused {method} {path}"));
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if let Some(rest) = path.strip_prefix(&format!("/repos/{REPO}/")) {
+        if let Some(login) = rest
+            .strip_prefix("collaborators/")
+            .and_then(|r| r.strip_suffix("/permission"))
+        {
+            gh.note(format!("permission {login}"));
+            if login == LOGIN {
+                return axum::Json(json!({"permission": "write", "role_name": "write"}))
+                    .into_response();
+            }
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        if let Some(file) = rest.strip_prefix("contents/") {
+            let file = urlencoding::decode(file)
+                .map(|f| f.into_owned())
+                .unwrap_or_default();
+            let at = uri
+                .query()
+                .unwrap_or("")
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("ref="))
+                .unwrap_or("")
+                .to_string();
+            gh.note(format!("contents {file}@{at}"));
+            let out = Command::new("git")
+                .arg("--git-dir")
+                .arg(gh.projects.join(format!("{REPO}.git")))
+                .args(["show", &format!("{at}:{file}")])
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output();
+            return match out {
+                Ok(o) if o.status.success() => (StatusCode::OK, o.stdout).into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            };
+        }
+    }
+    gh.note(format!("unexpected {method} {path}"));
+    StatusCode::NOT_FOUND.into_response()
+}
+
+/// git's smart HTTP through `git http-backend`, behind Basic auth that
+/// takes only `x-access-token:<clone token>` (git sends it after the 401,
+/// from the runner's `GIT_ASKPASS`).
+async fn git_http(
+    gh: Arc<GitHub>,
+    method: Method,
+    uri: &Uri,
+    rest: String,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response {
+    let want = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{CLONE_TOKEN}"))
+    );
+    match headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        None => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Basic realm=\"larkspur\"")],
+            )
+                .into_response()
+        }
+        Some(a) if a != want => {
+            gh.note(format!("git refused {method} /{rest}"));
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        Some(_) => {}
+    }
+    gh.note(format!("git {method} /{rest}"));
+    let h = |k: &str| {
+        headers
+            .get(k)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    let env = vec![
+        (
+            "GIT_PROJECT_ROOT",
+            gh.projects.to_string_lossy().to_string(),
+        ),
+        ("GIT_HTTP_EXPORT_ALL", "1".to_string()),
+        ("REQUEST_METHOD", method.to_string()),
+        ("PATH_INFO", format!("/{rest}")),
+        ("QUERY_STRING", uri.query().unwrap_or("").to_string()),
+        ("CONTENT_TYPE", h("content-type")),
+        ("CONTENT_LENGTH", body.len().to_string()),
+        ("HTTP_CONTENT_ENCODING", h("content-encoding")),
+        ("GIT_PROTOCOL", h("git-protocol")),
+        ("REMOTE_USER", "x-access-token".to_string()),
+        ("REMOTE_ADDR", "127.0.0.1".to_string()),
+        ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()),
+        ("GIT_CONFIG_NOSYSTEM", "1".to_string()),
+        ("PATH", std::env::var("PATH").unwrap_or_default()),
+    ];
+    tokio::task::spawn_blocking(move || cgi(env, body))
+        .await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn cgi(env: Vec<(&'static str, String)>, body: Bytes) -> Response {
+    let mut c = Command::new("git");
+    c.arg("http-backend")
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env.iter().filter(|(_, v)| !v.is_empty()) {
+        c.env(k, v);
+    }
+    let Ok(mut child) = c.spawn() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let mut stdin = child.stdin.take().unwrap();
+    let feed = std::thread::spawn(move || {
+        let _ = stdin.write_all(&body);
+    });
+    let out = child.wait_with_output().unwrap();
+    let _ = feed.join();
+    let raw = out.stdout;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| (i, 4))
+        .or_else(|| raw.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2)));
+    let Some((at, sep)) = split else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+            .into_response();
+    };
+    let mut status = StatusCode::OK;
+    let mut r = Response::builder();
+    for line in String::from_utf8_lossy(&raw[..at]).lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let v = v.trim();
+        if k.eq_ignore_ascii_case("status") {
+            status = v
+                .split_whitespace()
+                .next()
+                .and_then(|c| c.parse::<u16>().ok())
+                .and_then(|c| StatusCode::from_u16(c).ok())
+                .unwrap_or(StatusCode::OK);
+        } else {
+            r = r.header(k.trim(), v);
+        }
+    }
+    r.status(status)
+        .body(axum::body::Body::from(raw[at + sep..].to_vec()))
+        .unwrap()
+}
+
+// ── The gateway, served ─────────────────────────────────────────────────
+
+/// What the runner sent the gateway: request lines and the bearer tokens
+/// of the runner routes and of the MCP server (the run token).
+#[derive(Default)]
+struct Wire {
+    lines: Vec<String>,
+    runner_tokens: BTreeSet<String>,
+    run_tokens: BTreeSet<String>,
+}
+
+async fn record(State(w): State<Arc<Mutex<Wire>>>, req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let bearer = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_string);
+    let method = req.method().clone();
+    let r = next.run(req).await;
+    let mut g = w.lock().unwrap();
+    g.lines
+        .push(format!("{method} {path} {}", r.status().as_u16()));
+    if let Some(b) = bearer {
+        if path == "/mcp" {
+            g.run_tokens.insert(b);
+        } else if path.starts_with("/api/runner/") {
+            g.runner_tokens.insert(b);
+        }
+    }
+    r
+}
+
+struct World {
+    f: Fake,
+    state: Arc<AppState>,
+    server: String,
+    wire: Arc<Mutex<Wire>>,
+    gh: Arc<GitHub>,
+    run_id: String,
+    /// Everything on the machine: HOME (the runner keeps `.coderhelm` in
+    /// it), the stub's output, the PATH additions.
+    scratch: Scratch,
+}
+
+/// What the stub `claude` does to the worktree besides printing the
+/// recorded stream.
+enum Edit {
+    /// The plan's files only.
+    Plan,
+    /// The plan's files and a CI workflow, a path the gate refuses.
+    Workflow,
+}
+
+impl World {
+    async fn new(name: &str, run_id: &str, edit: Edit) -> World {
+        let gh = github();
+        let f = fake_aws::start().await;
+        let state = fake_aws::state_all_tables(&f.url);
+        let w = World {
+            f,
+            state,
+            server: String::new(),
+            wire: Arc::new(Mutex::new(Wire::default())),
+            gh,
+            run_id: run_id.to_string(),
+            scratch: Scratch::new(name),
+        };
+        w.seed().await;
+        w.machine(edit);
+        w.serve().await
+    }
+
+    fn tables(&self) -> Tables {
+        super::tables(&self.state)
+    }
+
+    /// The team, Priya, the policy, her settings, and a round
+    /// waiting for her machine, as the worker's hand-off leaves them.
+    async fn seed(&self) {
+        let s = &self.f.store;
+        s.put(
+            "teams",
+            &[
+                ("team_id", json!(TEAM)),
+                ("sk", json!("META")),
+                ("name", json!("Larkspur")),
+                ("github_installation_id", json!(INSTALLATION)),
+                ("github_org", json!("larkspur")),
+            ],
+        );
+        s.put(
+            "main",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!("META")),
+                ("name", json!("Larkspur")),
+                ("github_install_id", json!(INSTALLATION)),
+                ("github_org", json!("larkspur")),
+            ],
+        );
+        s.put(
+            "users",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!(USER)),
+                ("email", json!(EMAIL)),
+                ("name", json!("Priya Raman")),
+                ("role", json!("member")),
+                ("status", json!("active")),
+                ("github_login", json!(LOGIN)),
+            ],
+        );
+        let store = common::agent_policy::store::DynamoStore::new(
+            self.state.dynamo.clone(),
+            self.state.config.settings_table_name.clone(),
+        );
+        let mut p = store.load(TEAM).await.expect("the policy reads");
+        let before = p.version;
+        p.local_runs.mode = runner_api::policy::Mode::Allow;
+        p.local_runs.require_disk_encryption = false;
+        p.version = before + 1;
+        store
+            .save(TEAM, &p, before)
+            .await
+            .expect("the policy is saved");
+
+        let t = self.tables();
+        let settings = PersonSettings {
+            on: true,
+            repos: vec![REPO.into()],
+            slots: 1,
+            pause_on_low_battery: false,
+            ..serde_json::from_value(json!({})).unwrap()
+        };
+        t.save_settings(TEAM, USER, &settings, 0)
+            .await
+            .expect("Priya's settings are saved");
+
+        // The run record, routed to Priya's machine.
+        let now = super::now();
+        self.state
+            .dynamo
+            .put_item()
+            .table_name(&self.state.config.runs_table_name)
+            .item("team_id", s_attr(TEAM))
+            .item("run_id", s_attr(&self.run_id))
+            .item("status", s_attr("running"))
+            .item("ticket_id", s_attr(TICKET))
+            .item(
+                "title",
+                s_attr("Keep the postcode when the address form re-renders"),
+            )
+            .item("repo_owner", s_attr("larkspur"))
+            .item("repo_name", s_attr("checkout"))
+            .item("assignee_id", s_attr(USER))
+            .item("created_at", s_attr(&super::rfc(now)))
+            .send()
+            .await
+            .expect("the run record is written");
+        t.set_route(
+            TEAM,
+            &self.run_id,
+            Executor::Local,
+            RouteReason::AssigneeRunner,
+            Some(LocalState::Queued),
+        )
+        .await
+        .expect("the run is routed");
+        t.put_work(&Work {
+            team_id: TEAM.into(),
+            person_id: USER.into(),
+            run_id: self.run_id.clone(),
+            round: 1,
+            kind: Some(RoundKind::Initial),
+            repo: REPO.into(),
+            ticket_key: TICKET.into(),
+            installation_id: INSTALLATION,
+            state: "queued".into(),
+            created_at: super::rfc(now),
+            fallback_at: now + 600,
+            ..Default::default()
+        })
+        .await
+        .expect("the waiting round is written");
+        let brief = Brief {
+            run_id: self.run_id.clone(),
+            round: 1,
+            kind: RoundKind::Initial,
+            ticket_key: TICKET.into(),
+            ticket_title: "Keep the postcode when the address form re-renders".into(),
+            ticket_body: "The postcode field empties when the country changes.".into(),
+            repo: REPO.into(),
+            base_branch: "main".into(),
+            base_sha: self.gh.base_sha.clone(),
+            plan_summary: "Keep the postcode in the form's state.".into(),
+            plan: vec![PlanTask {
+                id: "t1".into(),
+                title: "Keep the postcode".into(),
+                detail: String::new(),
+                files: vec![
+                    "src/address/Form.tsx".into(),
+                    "src/address/postcode.ts".into(),
+                ],
+                done: false,
+            }],
+            fix: None,
+            answers: Vec::new(),
+            team_rules: Vec::new(),
+            scope: Vec::new(),
+            limits: Limits {
+                max_turns: 40,
+                wall_minutes: 10,
+                stall_minutes: 5,
+                model: String::new(),
+                commands: vec!["npx jest".into(), "npm run lint".into()],
+            },
+        };
+        t.put_blob(&Tables::blob_key(TEAM, &self.run_id, 1, "brief"), &brief)
+            .await
+            .expect("the brief is kept");
+    }
+
+    fn home(&self) -> PathBuf {
+        self.scratch.0.join("h")
+    }
+    fn out(&self) -> PathBuf {
+        self.scratch.0.join("claude-saw")
+    }
+    fn bin_dir(&self) -> PathBuf {
+        self.scratch.0.join("bin")
+    }
+    fn stub(&self) -> PathBuf {
+        self.scratch.0.join("claude")
+    }
+
+    /// The machine: a home, `git` mapped to the stand-in, the sandbox's
+    /// helpers where the system has none (Linux CI), and the stub `claude`.
+    fn machine(&self, edit: Edit) {
+        for d in [
+            self.home(),
+            self.out(),
+            self.bin_dir(),
+            self.scratch.0.join("tmp"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let real_git = on_path("git").expect("git is installed");
+        write_exec(
+            &self.bin_dir().join("git"),
+            &format!(
+                "#!/bin/sh\n# GitHub is the local stand-in for this test.\nexec {} -c {} \"$@\"\n",
+                sh_quote(&real_git.to_string_lossy()),
+                sh_quote(&format!(
+                    "url.{}/git/.insteadOf=https://github.com/",
+                    self.gh.url
+                )),
+            ),
+        );
+        if cfg!(target_os = "linux") {
+            for tool in ["bwrap", "socat"] {
+                if on_path(tool).is_none() {
+                    write_exec(&self.bin_dir().join(tool), "#!/bin/sh\nexit 0\n");
+                }
+            }
+        }
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../runner/tests/fixtures/run_success.jsonl");
+        let recorded = std::fs::read_to_string(&fixture).expect("the recorded stream is there");
+        for s in FIXTURE_SECRETS {
+            assert!(
+                recorded.contains(s),
+                "the recorded stream still carries {s}"
+            );
+        }
+        let workflow = match edit {
+            Edit::Plan => "",
+            Edit::Workflow => {
+                "mkdir -p .github/workflows\nprintf '%s\\n' 'name: deploy' 'on: push' 'jobs: {}' > .github/workflows/x.yml\n"
+            }
+        };
+        let rpc = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "claude-code", "version": "2.1.400"}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "report_step", "arguments": {"task_id": "t1", "status": "started",
+                "note": format!("Reading the form; the old key was {}", FIXTURE_SECRETS[2])}}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "report_step", "arguments": {"task_id": "t1", "status": "done",
+                "note": "The postcode is kept"}}}),
+        ]
+        .iter()
+        .map(|m| sh_quote(&m.to_string()))
+        .collect::<Vec<_>>()
+        .join(" \\\n  ");
+        let out = sh_quote(&self.out().to_string_lossy());
+        let script = format!(
+            r#"#!/bin/sh
+# A stand-in for `claude`: what it was given goes to {out}; it calls
+# CoderHelm's MCP server through the runner's bridge, edits the worktree and
+# prints the runner's recorded stream-json.
+out={out}
+case "$1" in
+  --version) echo "2.1.400 (Claude Code)"; exit 0 ;;
+  auth)
+    case "$2" in
+      status) echo '{{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"team"}}'; exit 0 ;;
+      login) exit 0 ;;
+    esac
+    exit 1 ;;
+esac
+env > "$out/env.txt"
+printf '%s\n' "$@" > "$out/args.txt"
+mcp=''
+prev=''
+for a in "$@"; do
+  if [ "$prev" = "--mcp-config" ]; then mcp="$a"; fi
+  prev="$a"
+done
+cp "$mcp" "$out/mcp.json"
+cat > "$out/prompt.txt"
+cmd=$(sed -n 's/.*"command":"\([^"]*\)".*/\1/p' "$mcp")
+run=$(sed -n 's/.*"--run","\([^"]*\)".*/\1/p' "$mcp")
+nonce=$(sed -n 's/.*"--nonce","\([^"]*\)".*/\1/p' "$mcp")
+printf '%s\n' \
+  {rpc} \
+  | "$cmd" mcp --run "$run" --nonce "$nonce" > "$out/mcp_answers.txt" 2>&1
+mkdir -p src/address
+printf '%s\n' 'export function Form(props) {{' '  const postcode = props.postcode;' '  return postcode;' '}}' > src/address/Form.tsx
+printf '%s\n' 'export const keepPostcode = true;' > src/address/postcode.ts
+{workflow}cat {fixture}
+exit 0
+"#,
+            fixture = sh_quote(&fixture.to_string_lossy()),
+        );
+        write_exec(&self.stub(), &script);
+    }
+
+    /// The real gateway router with a recorder in front, on a local port.
+    async fn serve(mut self) -> World {
+        let app = crate::build_app(self.state.clone()).layer(axum::middleware::from_fn_with_state(
+            self.wire.clone(),
+            record,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        self.server = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        self
+    }
+
+    /// The runner with the machine's environment and nothing else.
+    fn runner(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(runner_bin());
+        let path = std::env::join_paths(std::iter::once(self.bin_dir()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .unwrap();
+        c.args(args)
+            .env_clear()
+            .env("PATH", path)
+            .env("HOME", self.home())
+            .env("USER", "priya")
+            .env("LOGNAME", "priya")
+            .env("LANG", "C.UTF-8")
+            .env("TMPDIR", self.scratch.0.join("tmp"))
+            .env("CODERHELM_KEYSTORE", "file")
+            .env("CODERHELM_KEYSTORE_KEY", "e2e-keystore-key-not-secret")
+            .env("CODERHELM_CLAUDE_BIN", self.stub())
+            .env("CODERHELM_NOTIFY", "off")
+            .env("CODERHELM_NO_UNIT", "1")
+            .env("CODERHELM_NO_BROWSER", "1")
+            .env("RUST_BACKTRACE", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c
+    }
+
+    fn session_cookie(&self) -> String {
+        let t = jwt::create_session_token(
+            USER,
+            TEAM,
+            EMAIL,
+            "member",
+            Some(LOGIN),
+            &SignInProof::new(false, "password"),
+            &self.state.secrets.jwt_secret,
+            SESSION_TTL_SECS,
+        )
+        .unwrap();
+        format!("__Host-coderhelm_session={t}")
+    }
+
+    /// `coderhelm setup`, with Priya allowing the machine on the consent
+    /// page when the terminal shows its link.
+    async fn setup(&self) {
+        let mut child = self
+            .runner(&["setup", "--server", &self.server])
+            .spawn()
+            .unwrap_or_else(|e| panic!("{} didn't start: {e}", runner_bin().display()));
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut said = Vec::new();
+        let started = Instant::now();
+        let request_id = loop {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(line) => {
+                    let id = line
+                        .split("request=")
+                        .nth(1)
+                        .map(|r| {
+                            r.split(|c: char| !c.is_ascii_alphanumeric())
+                                .next()
+                                .unwrap_or("")
+                        })
+                        .filter(|r| !r.is_empty())
+                        .map(str::to_string);
+                    said.push(line);
+                    if let Some(id) = id {
+                        break id;
+                    }
+                }
+                Err(_) if started.elapsed() > Duration::from_secs(30) => {
+                    let _ = child.kill();
+                    panic!(
+                        "setup showed no consent link: {said:?}\n{}\n{}",
+                        stderr_of(&mut child),
+                        self.dump()
+                    );
+                }
+                Err(_) => {
+                    if let Ok(Some(st)) = child.try_wait() {
+                        panic!(
+                            "setup ended ({st}) before its consent link: {said:?}\n{}\n{}",
+                            stderr_of(&mut child),
+                            self.dump()
+                        );
+                    }
+                }
+            }
+        };
+        let r = reqwest::Client::new()
+            .post(format!("{}/api/local-runs/enrol/{request_id}", self.server))
+            .header(header::COOKIE, self.session_cookie())
+            .header("x-forwarded-for", "203.0.113.9")
+            .json(&json!({"allow": true}))
+            .send()
+            .await
+            .expect("the consent answer was sent");
+        let status = r.status();
+        let body = r.text().await.unwrap_or_default();
+        assert!(
+            status.is_success(),
+            "Priya's allow was answered {status}: {body}\n{}",
+            self.dump()
+        );
+        let code = wait(child, Duration::from_secs(60)).await;
+        let mut rest = Vec::new();
+        while let Ok(l) = rx.try_recv() {
+            rest.push(l);
+        }
+        said.extend(rest);
+        assert_eq!(
+            code.status,
+            Some(0),
+            "setup failed: {said:?}\n{}\n{}",
+            code.stderr,
+            self.dump()
+        );
+        assert!(
+            said.iter().any(|l| l.contains("Connected as")),
+            "setup didn't say it connected: {said:?}"
+        );
+    }
+
+    /// `coderhelm daemon --once`, while the run record's states are
+    /// watched. Answers the states seen, in order.
+    async fn daemon_once(&self) -> Vec<String> {
+        let child = self.runner(&["daemon", "--once"]).spawn().unwrap();
+        let t = self.tables();
+        let run = self.run_id.clone();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d2 = done.clone();
+        let watcher = tokio::spawn(async move {
+            let mut seen: Vec<String> = Vec::new();
+            loop {
+                if let Ok(Some(r)) = t.run_local(TEAM, &run).await {
+                    let st = r
+                        .state
+                        .map(common::local_runs::store::state_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if seen.last() != Some(&st) {
+                        seen.push(st);
+                    }
+                }
+                if d2.load(std::sync::atomic::Ordering::SeqCst) {
+                    return seen;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let code = wait(child, DAEMON_LIMIT).await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let states = watcher.await.unwrap();
+        assert_eq!(
+            code.status,
+            Some(0),
+            "the daemon didn't end its one run (states {states:?}): {}\n{}\n{}",
+            code.stdout,
+            code.stderr,
+            self.dump()
+        );
+        states
+    }
+
+    async fn record(&self) -> common::local_runs::store::RunRecord {
+        self.tables()
+            .run_local(TEAM, &self.run_id)
+            .await
+            .unwrap()
+            .expect("the run record is there")
+    }
+
+    fn sent(&self) -> Vec<WorkerMessage> {
+        self.f
+            .store
+            .sent()
+            .iter()
+            .filter_map(|b| serde_json::from_str(b).ok())
+            .collect()
+    }
+
+    /// The machine's files, the gateway's requests, the stand-in's calls:
+    /// for a failure's message.
+    fn dump(&self) -> String {
+        let mut out = String::new();
+        out.push_str("gateway requests:\n");
+        for l in &self.wire.lock().unwrap().lines {
+            out.push_str(&format!("  {l}\n"));
+        }
+        out.push_str(&format!("GitHub stand-in: {:?}\n", self.gh.seen()));
+        for f in files_under(&self.home().join(".coderhelm/logs")) {
+            out.push_str(&format!(
+                "--- {}\n{}\n",
+                f.display(),
+                String::from_utf8_lossy(&std::fs::read(&f).unwrap_or_default())
+            ));
+        }
+        for name in ["mcp_answers.txt", "args.txt"] {
+            if let Ok(s) = std::fs::read_to_string(self.out().join(name)) {
+                out.push_str(&format!("--- stub {name}\n{s}\n"));
+            }
+        }
+        out
+    }
+
+    /// Everything stored about the run, as text: the run record, the
+    /// team's settings records (machines, work, settings, audit), the
+    /// progress rows, the blobs, the queue, and every file the runner
+    /// kept on the machine.
+    async fn everything_stored(&self) -> String {
+        let mut all = String::new();
+        let rec = self
+            .state
+            .dynamo
+            .get_item()
+            .table_name(&self.state.config.runs_table_name)
+            .key("team_id", s_attr(TEAM))
+            .key("run_id", s_attr(&self.run_id))
+            .send()
+            .await
+            .unwrap();
+        all.push_str(&format!("{:?}\n", rec.item()));
+        for table in ["settings", "main", "teams", "users"] {
+            for i in self.f.store.items(table, TEAM) {
+                all.push_str(&i.to_string());
+            }
+        }
+        for e in self.tables().events(TEAM, &self.run_id, 1).await.unwrap() {
+            all.push_str(&serde_json::to_string(&e).unwrap());
+        }
+        for b in self.f.store.sent() {
+            all.push_str(&b);
+        }
+        for m in self.sent() {
+            if let WorkerMessage::LocalLand(l) = m {
+                if let Some(o) = self.f.store.object("bucket", &l.upload_key) {
+                    all.push_str(&String::from_utf8_lossy(&o.body));
+                }
+            }
+        }
+        for f in files_under(&self.home().join(".coderhelm")) {
+            all.push_str(&String::from_utf8_lossy(
+                &std::fs::read(&f).unwrap_or_default(),
+            ));
+        }
+        all
+    }
+
+    /// What the stub `claude` was given must hold none of the run's
+    /// credentials, and its only MCP server must be CoderHelm's.
+    fn check_claude_saw(&self) {
+        let env = std::fs::read_to_string(self.out().join("env.txt"))
+            .unwrap_or_else(|_| panic!("the stub claude never ran\n{}", self.dump()));
+        let args = std::fs::read_to_string(self.out().join("args.txt")).unwrap();
+        let prompt = std::fs::read_to_string(self.out().join("prompt.txt")).unwrap();
+        let mcp: Value =
+            serde_json::from_str(&std::fs::read_to_string(self.out().join("mcp.json")).unwrap())
+                .unwrap();
+        let wire = self.wire.lock().unwrap();
+        assert!(
+            !wire.run_tokens.is_empty(),
+            "the bridge never called CoderHelm's MCP server with the run token\n{}",
+            self.dump()
+        );
+        assert!(!wire.runner_tokens.is_empty());
+        let mut secrets: Vec<&str> = vec![CLONE_TOKEN, INSTALLATION_TOKEN];
+        secrets.extend(wire.run_tokens.iter().map(String::as_str));
+        secrets.extend(wire.runner_tokens.iter().map(String::as_str));
+        for (what, text) in [
+            ("environment", &env),
+            ("arguments", &args),
+            ("prompt", &prompt),
+        ] {
+            for s in &secrets {
+                assert!(!text.contains(s), "Claude's {what} held a credential");
+            }
+            assert!(
+                !text.contains("eyJ"),
+                "Claude's {what} held a token: {text}"
+            );
+            assert!(
+                !text.contains("chr_"),
+                "Claude's {what} held a refresh token"
+            );
+        }
+        for line in env.lines() {
+            let key = line.split('=').next().unwrap_or("");
+            assert!(
+                !key.starts_with("CODERHELM_"),
+                "Claude's environment held {key}"
+            );
+        }
+        let servers = mcp["mcpServers"].as_object().expect("an MCP config");
+        assert_eq!(
+            servers.keys().collect::<Vec<_>>(),
+            vec!["coderhelm"],
+            "CoderHelm's is the only MCP server: {mcp}"
+        );
+        assert_eq!(
+            servers["coderhelm"]["command"].as_str().map(PathBuf::from),
+            Some(runner_bin()),
+            "the MCP server is the runner itself: {mcp}"
+        );
+        assert_eq!(servers["coderhelm"]["args"][0], "mcp");
+        assert!(
+            args.lines().any(|a| a == "--strict-mcp-config"),
+            "Claude was told to use no other MCP config: {args}"
+        );
+    }
+
+    fn check_clone(&self) {
+        let seen = self.gh.seen();
+        assert!(
+            seen.iter().any(|s| s == &format!("permission {LOGIN}")),
+            "the gateway checked Priya's GitHub access: {seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|s| s.starts_with(&format!("git GET /{REPO}.git/info/refs"))),
+            "the runner cloned with the clone token: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|s| s.starts_with("refused")),
+            "a GitHub API call carried the wrong token: {seen:?}"
+        );
+    }
+
+    async fn check_no_secret_stored(&self) {
+        let all = self.everything_stored().await;
+        assert!(all.len() > 1000, "the stored text was read");
+        for s in FIXTURE_SECRETS {
+            assert!(
+                !all.contains(s),
+                "a secret from the recorded stream was stored: {s}"
+            );
+        }
+    }
+}
+
+fn s_attr(v: &str) -> aws_sdk_dynamodb::types::AttributeValue {
+    aws_sdk_dynamodb::types::AttributeValue::S(v.to_string())
+}
+
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(m) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if m.is_dir() {
+            out.extend(files_under(&p));
+        } else if m.is_file() {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The runner cargo built beside this test (`target/debug/coderhelm`), or
+/// `CODERHELM_E2E_RUNNER`.
+fn runner_bin() -> PathBuf {
+    if let Some(p) = std::env::var_os("CODERHELM_E2E_RUNNER") {
+        return PathBuf::from(p);
+    }
+    let exe = std::env::current_exe().unwrap();
+    // target/debug/deps/gateway-<hash>
+    let debug = exe.parent().and_then(Path::parent).unwrap().to_path_buf();
+    debug.join("coderhelm")
+}
+
+fn require_runner() {
+    let bin = runner_bin();
+    assert!(
+        bin.is_file(),
+        "The runner binary isn't built at {}. Build it first: cargo build -p coderhelm-runner \
+         (cargo test --workspace builds it), or point CODERHELM_E2E_RUNNER at one.",
+        bin.display()
+    );
+}
+
+struct Exit {
+    status: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+fn stderr_of(child: &mut Child) -> String {
+    let mut s = String::new();
+    if let Some(mut e) = child.stderr.take() {
+        let _ = e.read_to_string(&mut s);
+    }
+    s
+}
+
+/// Waits for a child at most `limit`; kills it after.
+async fn wait(mut child: Child, limit: Duration) -> Exit {
+    tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st.code(),
+                Ok(None) if started.elapsed() > limit => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                Err(_) => break None,
+            }
+        };
+        let mut stdout = String::new();
+        if let Some(mut o) = child.stdout.take() {
+            let _ = o.read_to_string(&mut stdout);
+        }
+        Exit {
+            status,
+            stdout,
+            stderr: stderr_of(&mut child),
+        }
+    })
+    .await
+    .unwrap()
+}
+
+fn kinds(events: &[runner_api::progress::Event]) -> BTreeSet<String> {
+    events
+        .iter()
+        .filter_map(|e| serde_json::to_value(e).ok())
+        .filter_map(|v| v["kind"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn position(states: &[String], s: &str) -> Option<usize> {
+    states.iter().position(|x| x == s)
+}
+
+// ── The cases ───────────────────────────────────────────────────────────
+
+/// The harness itself: git, mapped to the stand-in, clones and fetches the
+/// base commit over smart HTTP only with the clone token, as the runner's
+/// own git does (askpass answering git's prompt).
+#[test]
+fn the_git_stand_in_serves_the_repository_only_with_the_clone_token() {
+    let gh = github();
+    let dir = Scratch::new("git");
+    let bin = dir.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let real_git = on_path("git").expect("git is installed");
+    write_exec(
+        &bin.join("git"),
+        &format!(
+            "#!/bin/sh\nexec {} -c {} \"$@\"\n",
+            sh_quote(&real_git.to_string_lossy()),
+            sh_quote(&format!(
+                "url.{}/git/.insteadOf=https://github.com/",
+                gh.url
+            )),
+        ),
+    );
+    let clone = |token: &str, to: &str| {
+        let pass = dir.0.join(format!("askpass-{to}"));
+        write_exec(
+            &pass,
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\n  Username*) echo x-access-token ;;\n  *) echo {} ;;\nesac\n",
+                sh_quote(token)
+            ),
+        );
+        let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        )))
+        .unwrap();
+        Command::new(bin.join("git"))
+            .args([
+                "-c",
+                "protocol.file.allow=never",
+                "clone",
+                "-q",
+                "--no-checkout",
+            ])
+            .arg(format!("https://github.com/{REPO}.git"))
+            .arg(dir.0.join(to))
+            .env_clear()
+            .env("PATH", path)
+            .env("HOME", &dir.0)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", &pass)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let wrong = clone("not-the-clone-token", "wrong");
+    assert!(!wrong.status.success(), "a wrong token clones nothing");
+    let ok = clone(CLONE_TOKEN, "ok");
+    assert!(
+        ok.status.success(),
+        "the clone token clones: {}\n{:?}",
+        String::from_utf8_lossy(&ok.stderr),
+        gh.seen()
+    );
+    let head = git(&dir.0.join("ok"), &["rev-parse", "HEAD"]);
+    assert_eq!(head, gh.base_sha);
+    let tree = git(&dir.0.join("ok"), &["ls-tree", "-r", "--name-only", "HEAD"]);
+    assert!(tree.lines().any(|l| l == "src/address/Form.tsx"), "{tree}");
+}
+
+/// A round from enrolment to the landing message: claimed at epoch 1,
+/// progress from the recorded stream, the upload through the gate, a
+/// `LocalLand` naming the run, round 1 and epoch 1, and the finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_runs_on_priyas_machine_end_to_end() {
+    require_runner();
+    let w = World::new("ok", "run_412", Edit::Plan).await;
+    w.setup().await;
+    let states = w.daemon_once().await;
+
+    // Claimed: offered, then running under the first lease.
+    let offered = position(&states, "offered");
+    let running = position(&states, "running");
+    let checking = position(&states, "checking");
+    assert!(
+        offered.is_some() && running.is_some() && checking.is_some(),
+        "the run went offered, running, checking: {states:?}\n{}",
+        w.dump()
+    );
+    assert!(offered < running && running < checking, "{states:?}");
+    let rec = w.record().await;
+    assert_eq!(rec.lease.epoch, 1, "one claim, epoch 1");
+    assert_eq!(rec.round, 1);
+    assert_eq!(rec.executor, Executor::Local);
+    assert_eq!(
+        rec.state,
+        Some(LocalState::Checking),
+        "the finish set the state"
+    );
+    assert_eq!(rec.base_sha, w.gh.base_sha);
+    assert_eq!(rec.person, USER);
+    assert!(!rec.device.is_empty());
+
+    // Progress, from the stub's stream and its MCP calls.
+    let events = w.tables().events(TEAM, &w.run_id, 1).await.unwrap();
+    let got = kinds(&events);
+    for k in ["started", "plan_task", "editing", "tests", "usage", "diff"] {
+        assert!(
+            got.contains(k),
+            "no {k} summary arrived: {got:?}\n{}",
+            w.dump()
+        );
+    }
+    let started = events
+        .iter()
+        .filter_map(|e| serde_json::to_value(e).ok())
+        .find(|v| v["kind"] == "started")
+        .unwrap();
+    assert_eq!(started["only_coderhelm_mcp"], true, "{started}");
+
+    // The upload passed the gate and the landing is queued.
+    let lands: Vec<_> = w
+        .sent()
+        .into_iter()
+        .filter_map(|m| match m {
+            WorkerMessage::LocalLand(l) => Some(l),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lands.len(), 1, "one landing queued\n{}", w.dump());
+    let land = &lands[0];
+    assert_eq!(land.team_id, TEAM);
+    assert_eq!(land.run_id, w.run_id);
+    assert_eq!(land.round, 1);
+    assert_eq!(land.epoch, 1);
+    let kept =
+        w.f.store
+            .object("bucket", &land.upload_key)
+            .expect("the accepted commits are kept");
+    let kept: Value = serde_json::from_slice(&kept.body).unwrap();
+    let paths: BTreeSet<String> = kept["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|c| c["files"].as_array().cloned().unwrap_or_default())
+        .filter_map(|f| f["path"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        paths,
+        ["src/address/Form.tsx", "src/address/postcode.ts"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        "the round's files, and only those"
+    );
+    assert_eq!(kept["base_sha"], w.gh.base_sha.as_str());
+
+    // The round is over on the server: no waiting work for Priya.
+    assert!(
+        !w.f.store.items("settings", TEAM).iter().any(|i| i["sk"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("LOCAL_WORK#"))),
+        "the waiting round is gone after the finish"
+    );
+
+    w.check_clone();
+    w.check_claude_saw();
+    w.check_no_secret_stored().await;
+}
+
+/// The same round with a CI workflow in the edit: the gate refuses the
+/// upload, nothing is queued to land, and the run moves to the cloud.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_path_refuses_the_upload_and_queues_nothing() {
+    require_runner();
+    let w = World::new("refused", "run_413", Edit::Workflow).await;
+    w.setup().await;
+    let states = w.daemon_once().await;
+
+    let refused = position(&states, "refused");
+    assert!(
+        position(&states, "running").is_some() && refused.is_some(),
+        "the upload was refused: {states:?}\n{}",
+        w.dump()
+    );
+    let rec = w.record().await;
+    assert_eq!(rec.lease.epoch, 1);
+    assert_eq!(
+        rec.state,
+        Some(LocalState::MovedToCloud),
+        "a refused upload ends the round; the cloud goes on: {states:?}"
+    );
+    assert!(
+        rec.gate.iter().any(|n| n.path == ".github/workflows/x.yml"),
+        "the gate named the workflow: {:?}",
+        rec.gate
+    );
+    let sent = w.sent();
+    assert!(
+        !sent
+            .iter()
+            .any(|m| matches!(m, WorkerMessage::LocalLand(_))),
+        "nothing was queued to land\n{}",
+        w.dump()
+    );
+    assert!(
+        sent.iter().any(|m| matches!(
+            m,
+            WorkerMessage::LocalTick(t)
+                if t.run_id == w.run_id
+                    && matches!(t.tick, common::local_runs::Tick::ToCloud { .. })
+        )),
+        "the run was sent to the cloud"
+    );
+
+    w.check_clone();
+    w.check_claude_saw();
+    w.check_no_secret_stored().await;
+}

@@ -10,6 +10,8 @@
 pub mod dash;
 pub mod mcp;
 #[cfg(test)]
+mod e2e;
+#[cfg(test)]
 pub mod openapi;
 pub mod runner;
 #[cfg(test)]
