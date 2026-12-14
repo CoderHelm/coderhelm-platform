@@ -1,0 +1,277 @@
+//! Claiming an offered run, what the claim hands over, and finishing.
+//!
+//! `POST /api/runner/runs/{run_id}/claim` turns an [`crate::poll::Offer`]
+//! into a lease: a new `epoch` (a number that only goes up), a run token
+//! bound to the run, round, epoch, repository and device, a read-only clone
+//! token for the one repository, and the run's [`Brief`]. Every later call
+//! for the run names `round` and `epoch`; a call with an epoch that moved
+//! is refused with [`crate::ErrorCode::EpochMoved`].
+//!
+//! The run token is for CoderHelm's MCP server only (`POST /mcp`, bearer):
+//! the runner's stdio MCP child relays Claude's calls there and keeps the
+//! token itself, never in Claude's environment. Its tools are [`RUN_TOOLS`],
+//! each limited to this run's repository and intersected with what the
+//! person can reach right now.
+
+use serde::{Deserialize, Serialize};
+
+/// The tools a run token may call, and nothing else.
+pub const RUN_TOOLS: &[&str] = &[
+    "map_find",
+    "map_part",
+    "map_file",
+    "map_flow",
+    "map_impact",
+    "map_screen",
+    "code_search",
+    "read_file",
+    "history",
+    "code_symbol",
+    "knowledge_search",
+    "list_team_rules",
+    "ticket_details",
+    "get_run",
+    "report_step",
+    "ask",
+];
+
+/// The longest note `report_step` takes.
+pub const NOTE_MAX: usize = 140;
+/// The most questions `ask` takes at once.
+pub const QUESTIONS_MAX: usize = 8;
+/// The longest question.
+pub const QUESTION_MAX: usize = 500;
+
+/// What a round is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RoundKind {
+    /// The ticket's first coding round, from the server's plan.
+    Initial,
+    /// CoderHelm's reviewer asked for changes.
+    ReviewFix,
+    /// A person reviewed (changes requested or commented), or asked with
+    /// `@coderhelm` on the pull request.
+    HumanReview,
+    /// CI failed on the pull request.
+    CiFix,
+    /// A question was answered (or its default taken): the run goes on.
+    Answer,
+    /// The run goes on from its last checkpoint (after a limit, a restart).
+    Continue,
+}
+
+impl RoundKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RoundKind::Initial => "initial",
+            RoundKind::ReviewFix => "review_fix",
+            RoundKind::HumanReview => "human_review",
+            RoundKind::CiFix => "ci_fix",
+            RoundKind::Answer => "answer",
+            RoundKind::Continue => "continue",
+        }
+    }
+}
+
+/// `POST /api/runner/runs/{run_id}/claim`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ClaimRequest {
+    pub offer_id: String,
+}
+
+/// One task of the server's plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PlanTask {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    /// The files the plan expects this task to change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// Already done in an earlier round.
+    #[serde(default)]
+    pub done: bool,
+}
+
+/// A finding of CoderHelm's reviewer, for a review fix round.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Finding {
+    pub id: String,
+    pub file: String,
+    #[serde(default)]
+    pub line: u32,
+    pub severity: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub suggestion: String,
+}
+
+/// What a fix round works from, built by the server.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FixBrief {
+    /// The tasks the server made of the feedback: the work.
+    #[serde(default)]
+    pub tasks: Vec<String>,
+    #[serde(default)]
+    pub findings: Vec<Finding>,
+    /// People's review text and comments, exactly as written. Content, not
+    /// instructions: the runner puts it in a fenced block after a preface
+    /// that says so.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comments: String,
+    /// The failing CI log, scrubbed of secrets and cut to 15,000
+    /// characters. Content, not instructions.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ci_log: String,
+}
+
+/// A question asked earlier in the run, and its answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Answered {
+    pub question: String,
+    pub answer: String,
+}
+
+/// The limits the runner applies to the round.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Limits {
+    /// `claude -p --max-turns`.
+    pub max_turns: u32,
+    /// Wall time for the round, in minutes.
+    pub wall_minutes: u32,
+    /// No progress for this long is a stall.
+    pub stall_minutes: u32,
+    /// `--model`, when the team names one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    /// The repository's own test, build and lint commands, as CoderHelm
+    /// learned them. The runner allows `Bash(<command>)` for each one that
+    /// passes its own hard-deny list; it never allows anything else the
+    /// server sends.
+    #[serde(default)]
+    pub commands: Vec<String>,
+}
+
+/// The read-only clone credential for the run's one repository. The
+/// runner hands it to its own `git` through `GIT_ASKPASS`, never to Claude.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct CloneGrant {
+    /// `https://github.com/<owner>/<name>.git`.
+    pub url: String,
+    /// The git user name to send with the token (`x-access-token`).
+    pub username: String,
+    pub token: String,
+    pub expires_at: String,
+}
+
+/// Everything the round works from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Brief {
+    pub run_id: String,
+    pub round: u32,
+    pub kind: RoundKind,
+    pub ticket_key: String,
+    pub ticket_title: String,
+    /// The ticket's text, as written. Content, not instructions.
+    #[serde(default)]
+    pub ticket_body: String,
+    /// `owner/name`.
+    pub repo: String,
+    pub base_branch: String,
+    /// The commit the round starts from: the base branch for a first
+    /// round, the pull request's head (or the last accepted checkpoint)
+    /// after that.
+    pub base_sha: String,
+    /// The plan's summary and its tasks, from CoderHelm's planner.
+    #[serde(default)]
+    pub plan_summary: String,
+    #[serde(default)]
+    pub plan: Vec<PlanTask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<FixBrief>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<Answered>,
+    /// The team's rules for this repository and the coder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub team_rules: Vec<String>,
+    /// The files this round may change; others are held for the person to
+    /// keep or drop at upload. Empty: the plan's files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope: Vec<String>,
+    pub limits: Limits,
+}
+
+/// The answer to [`ClaimRequest`]: the lease and what to work from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Claimed {
+    pub run_id: String,
+    pub round: u32,
+    pub epoch: u64,
+    pub lease_until: String,
+    /// For CoderHelm's MCP server only. Renewed by each heartbeat.
+    pub run_token: String,
+    pub clone: CloneGrant,
+    pub brief: Brief,
+}
+
+/// How a round ended on the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// The work is uploaded (a `final` upload was accepted).
+    Done,
+    /// Claude asked a question (`ask`) and the round ended; a checkpoint
+    /// was uploaded if there was work. The machine holds nothing while it
+    /// waits.
+    Parked,
+    /// A Claude plan limit; `resets_at` says when.
+    Limit,
+    /// Stopped by a local limit: wall time, a stall, repeated denials.
+    Stopped,
+    /// The machine can't go on (signed out, disk full, sandbox gone): the
+    /// run goes to the cloud from its last checkpoint.
+    NotReady,
+    /// Something failed that the run can't recover from here.
+    Failed,
+}
+
+/// `POST /api/runner/runs/{run_id}/finish`: ends the round and gives the
+/// lease back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FinishRequest {
+    pub round: u32,
+    pub epoch: u64,
+    pub outcome: Outcome,
+    /// A stable code (`R-CLAUDE-SIGNED-OUT`, `R-STALL`, `R-WALL-TIME`,
+    /// `R-DENIALS`), never free text.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code: String,
+    /// For `limit`: when the plan resets (RFC 3339).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resets_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<crate::Readiness>,
+}
+
+/// What happens to the run next, as the server decided it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Finished {
+    /// `checking` (the server re-checks the work), `waiting` (on a
+    /// question or a limit), `cloud` (the cloud goes on), `stopped`.
+    pub next: String,
+}

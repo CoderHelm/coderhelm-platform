@@ -1,0 +1,229 @@
+//! The long poll, `POST /api/runner/poll`, which is also the heartbeat.
+//!
+//! The runner posts its state; the server renews the leases of the runs it
+//! names (each renewal answers a fresh run token), says what changed for
+//! each, and offers new work. With nothing to say the server holds the
+//! request up to [`crate::LONG_POLL_SECS`] (or `wait_secs`, if smaller) and
+//! answers empty. While a run is in flight the runner polls with
+//! `wait_secs: 0` every [`crate::HEARTBEAT_SECS`] so its leases renew.
+
+use serde::{Deserialize, Serialize};
+
+use crate::run::RoundKind;
+use crate::{AuthKind, Os, Readiness};
+
+/// What `claude` the runner found.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ClaudeInfo {
+    /// `claude --version`, or empty when missing.
+    #[serde(default)]
+    pub version: String,
+    /// How the CoderHelm config folder is signed in.
+    #[serde(default)]
+    pub auth: AuthKind,
+}
+
+/// One repository the person picked for this machine, and whether it can
+/// take a run here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RepoReadiness {
+    /// `owner/name`.
+    pub repo: String,
+    pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<Readiness>,
+    /// For `toolchain_missing`: the tool, as `node 20`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool: String,
+}
+
+/// A run the runner holds (or thinks it holds), named so its lease renews.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct HeldRun {
+    pub run_id: String,
+    pub round: u32,
+    pub epoch: u64,
+    /// The last progress `seq` the server acknowledged.
+    #[serde(default)]
+    pub acked_seq: u64,
+    /// Claude is still running for it.
+    #[serde(default)]
+    pub alive: bool,
+}
+
+/// `POST /api/runner/poll`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PollRequest {
+    pub protocol: u32,
+    pub runner_version: String,
+    #[serde(default)]
+    pub os: Os,
+    #[serde(default)]
+    pub claude: ClaudeInfo,
+    /// Machine-wide problems; empty when ready.
+    #[serde(default)]
+    pub readiness: Vec<Readiness>,
+    /// The repositories picked for this machine.
+    #[serde(default)]
+    pub repos: Vec<RepoReadiness>,
+    /// Runs it can take now (0 while busy or paused).
+    #[serde(default)]
+    pub free_slots: u32,
+    /// Paused by the person on this machine (`coderhelm pause`).
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub on_battery: bool,
+    /// Sent only when the person turned on "Only while I'm active": they
+    /// used this computer in the last 15 minutes. Nothing else about use
+    /// is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_active: Option<bool>,
+    #[serde(default)]
+    pub disk_free_mb: u64,
+    /// Toolchain versions (`node`, `python3`, `go`, `cargo`), to show next
+    /// to the server's when a check passes here and fails there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub toolchain: Vec<(String, String)>,
+    #[serde(default)]
+    pub held: Vec<HeldRun>,
+    /// How long the server may hold the poll (at most
+    /// [`crate::LONG_POLL_SECS`]); 0 answers at once.
+    #[serde(default)]
+    pub wait_secs: u64,
+}
+
+/// Work offered to this machine. Claim it within `expires_at`
+/// (`POST /api/runner/runs/{run_id}/claim`) or it goes elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Offer {
+    pub offer_id: String,
+    pub run_id: String,
+    pub round: u32,
+    pub round_kind: RoundKind,
+    /// The ticket's key only (notifications show nothing else).
+    pub ticket_key: String,
+    /// `owner/name`.
+    pub repo: String,
+    pub expires_at: String,
+}
+
+/// What the server says about one held run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseVerdict {
+    /// Still this machine's: renewed.
+    Held,
+    /// Moved on (the cloud took it, or a newer round): stop Claude, delete
+    /// the worktree, send nothing more.
+    EpochMoved,
+    /// The team or the person stopped it: stop Claude, upload a checkpoint
+    /// if the lease still allows, then finish as `stopped`.
+    Stop,
+}
+
+/// One held run's answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct LeaseAnswer {
+    pub run_id: String,
+    pub verdict: LeaseVerdict,
+    pub epoch: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lease_until: String,
+    /// A fresh run token when renewed (the old one dies with the old
+    /// lease).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub run_token: String,
+    /// Why, for `epoch_moved` and `stop`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
+/// What the machine must do, beyond its runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum Command {
+    /// Delete every clone, worktree, buffer and the CoderHelm Claude
+    /// folder, forget the tokens, and stop. Sent when the machine was
+    /// removed, the person left the team, or local runs were turned off.
+    Wipe { reason: WipeReason },
+    /// Stop every Claude process within 30 seconds (the team's kill
+    /// switch); take no new work until it lifts.
+    StopAll,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum WipeReason {
+    DeviceRevoked,
+    MemberRemoved,
+    LocalRunsOff,
+}
+
+/// The team's switches, as this machine must follow them.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct TeamState {
+    /// The feature flag and the policy both allow local runs.
+    pub local_runs_on: bool,
+    /// The kill switch.
+    pub paused: bool,
+    /// Keep Claude sessions on disk (off: `--no-session-persistence`).
+    pub keep_sessions: bool,
+    /// Keep clones between runs.
+    pub keep_clones: bool,
+    pub require_disk_encryption: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub min_claude_version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub min_runner_version: String,
+    /// Credential kinds the team allows (empty: any).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_auth: Vec<AuthKind>,
+}
+
+/// The answer to [`PollRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PollResponse {
+    #[serde(default)]
+    pub offers: Vec<Offer>,
+    #[serde(default)]
+    pub leases: Vec<LeaseAnswer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Command>,
+    pub team: TeamState,
+    /// The person's own switches, set on the dashboard.
+    pub person: PersonState,
+    /// Desktop notifications to show once each (deduplicated by `id`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<crate::machines::Notice>,
+    /// When to poll again at the latest, in milliseconds.
+    pub next_poll_ms: u64,
+}
+
+/// The person's settings this machine follows.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PersonState {
+    /// "Run my tickets on my machine".
+    pub on: bool,
+    /// Paused from the dashboard (the same as `coderhelm pause`).
+    pub paused: bool,
+    /// Repositories picked for this machine (`owner/name`).
+    #[serde(default)]
+    pub repos: Vec<String>,
+    /// Runs at once (1 to 3).
+    pub slots: u32,
+    /// Pause on battery below 20%.
+    pub pause_on_low_battery: bool,
+}
