@@ -191,6 +191,24 @@ fn cases() -> Vec<(&'static str, &'static str, Value, Option<&'static str>)> {
             Some("Acme"),
         ),
         ("weekly_summary", "weekly_summary", weekly(), Some("Acme")),
+        (
+            "local_run",
+            "local_run",
+            json!({"ticket": "SHOP-412", "what": "needs your answer", "link": format!("{APP}/runs/detail?id=r1")}),
+            Some("Acme"),
+        ),
+        (
+            "local_runs_link",
+            "local_runs_link",
+            json!({"link": format!("{APP}/settings/local-runs")}),
+            Some("Acme"),
+        ),
+        (
+            "local_runs_ask",
+            "local_runs_ask",
+            json!({"person": "Priya Raman", "link": format!("{APP}/settings/local-runs/team")}),
+            Some("Acme"),
+        ),
         // What an install older than the summary's items still sends.
         (
             "weekly_summary_legacy",

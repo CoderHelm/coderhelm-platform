@@ -1429,6 +1429,11 @@ pub async fn remove_user(
 
     info!(user_id = %sk, team_id = %claims.team_id, "User removed");
 
+    // Their machines' grants end now: each is removed, its runs go to the
+    // cloud, and it deletes CoderHelm's copies at its next contact.
+    super::local_runs::runner::remove_person_devices(&state, &claims.team_id, &sk, &claims.email)
+        .await;
+
     // Off every plugin's approvers, unless another record of theirs stays.
     let email = s(target, "email");
     if !email.is_empty()

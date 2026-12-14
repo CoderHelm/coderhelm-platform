@@ -62,6 +62,11 @@ pub fn local_minutes(time_zone: &str, now: DateTime<Utc>) -> u32 {
     }
 }
 
+/// An IANA time zone CoderHelm knows (`Europe/Madrid`).
+pub fn known_zone(time_zone: &str) -> bool {
+    time_zone.parse::<chrono_tz::Tz>().is_ok()
+}
+
 /// In quiet hours at `local` (minutes after midnight); the span may cross
 /// midnight (19:00 to 08:00).
 pub fn quiet_now(n: &LocalNotify, local: u32) -> bool {

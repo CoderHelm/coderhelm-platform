@@ -1,0 +1,2121 @@
+//! The dashboard's local runs routes, with a signed-in session: a person's
+//! own machines and settings, the consent page, the admin's list, policy
+//! and kill switch, a run's local side, For you, Learning's "Where it ran",
+//! notification choices, and the notification hook ([`notify`]) the runner
+//! routes and these call.
+//!
+//! Members manage their own machines; admins see, pause and remove anyone's.
+//! Learning reads only what the server saw happen (merges, CI on GitHub, fix
+//! rounds, reverts, time to the pull request), never what a machine said
+//! about itself.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use aws_sdk_dynamodb::types::AttributeValue;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::{Extension, Json};
+use chrono::Utc;
+use common::agent_policy::model::Pause;
+use common::agent_policy::store::{PolicyStore, StoreError};
+use common::local_runs::notify as nt;
+use common::local_runs::store::{action, Accepted, Device, RunRecord, Work};
+use runner_api::enrol::{ConsentAnswer, ConsentView};
+use runner_api::machines::{
+    Channel, Executor, KillSwitch, LearningFinding, LocalForYou, LocalForYouRun, LocalLearning,
+    LocalNotify, LocalState, Machine, MachinePool, Me, Moment, Notice, PersonSettings, PoolStats,
+    PoolStatus, QueueItem, RecentOutcome, RecentRun, RouteReason, RunLocal, RunRef, Stats,
+    TeamSide, Where, WhereRequest,
+};
+use runner_api::policy::LocalRunsPolicy;
+use runner_api::{ErrorBody, ErrorCode};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tracing::warn;
+
+use super::{fail, now, ok, rfc, tables, unavailable, Shared};
+use crate::models::Claims;
+use crate::AppState;
+
+type Item = HashMap<String, AttributeValue>;
+
+fn s(v: &str) -> AttributeValue {
+    AttributeValue::S(v.to_string())
+}
+fn gs(i: &Item, k: &str) -> String {
+    i.get(k)
+        .and_then(|v| v.as_s().ok())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn forbidden(msg: &str) -> Response {
+    fail(StatusCode::FORBIDDEN, ErrorCode::NotYours, msg)
+}
+fn not_found(msg: &str) -> Response {
+    fail(StatusCode::NOT_FOUND, ErrorCode::Invalid, msg)
+}
+fn invalid(msg: &str) -> Response {
+    fail(StatusCode::BAD_REQUEST, ErrorCode::Invalid, msg)
+}
+fn conflict(msg: &str) -> Response {
+    fail(StatusCode::CONFLICT, ErrorCode::Invalid, msg)
+}
+fn role_refused(_: StatusCode) -> Response {
+    forbidden("Your role can't do that.")
+}
+
+fn is_admin(c: &Claims) -> bool {
+    c.role_level() >= 3
+}
+
+/// The app page a run's notice or email links to.
+pub fn run_link(run_id: &str) -> String {
+    format!(
+        "{}/runs/detail?id={}",
+        common::public_urls::app_url_from_env().trim_end_matches('/'),
+        urlencoding::encode(run_id)
+    )
+}
+
+fn app_page(path: &str) -> String {
+    format!(
+        "{}{path}",
+        common::public_urls::app_url_from_env().trim_end_matches('/')
+    )
+}
+
+/// `curl ... | sh` for this install: CoderHelm's own on hosted, this
+/// install's script (and server) on a self-hosted one.
+pub fn install_command() -> String {
+    install_command_for(
+        common::public_urls::self_hosted(),
+        common::public_urls::api_url_from_env(),
+    )
+}
+
+pub fn install_command_for(self_hosted: bool, api: &str) -> String {
+    if !self_hosted {
+        return "curl -fsSL https://coderhelm.com/install | sh".into();
+    }
+    let api = api.trim_end_matches('/');
+    format!("curl -fsSL {api}/runner/install.sh | sh -s -- --server {api}")
+}
+
+// ── Team members ───────────────────────────────────────────────────────
+
+/// One member as the pages name them.
+#[derive(Debug, Clone, Default)]
+pub struct Person {
+    pub id: String,
+    pub role: String,
+    pub email: String,
+    pub name: String,
+}
+
+async fn people(state: &AppState, team: &str) -> Result<Vec<Person>, String> {
+    let mut out = Vec::new();
+    let mut start = None;
+    loop {
+        let r = state
+            .dynamo
+            .query()
+            .table_name(&state.config.users_table_name)
+            .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
+            .expression_attribute_values(":pk", s(team))
+            .expression_attribute_values(":p", s("USER#"))
+            .set_exclusive_start_key(start)
+            .send()
+            .await
+            .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())?;
+        for i in r.items() {
+            if gs(i, "status") == "invited" {
+                continue;
+            }
+            let login = gs(i, "github_login");
+            let name = [gs(i, "name"), login.clone(), gs(i, "email")]
+                .into_iter()
+                .find(|v| !v.is_empty())
+                .unwrap_or_default();
+            out.push(Person {
+                id: gs(i, "sk"),
+                role: match gs(i, "role").as_str() {
+                    "" => "member".into(),
+                    r => r.into(),
+                },
+                email: gs(i, "email"),
+                name,
+            });
+        }
+        start = r.last_evaluated_key().cloned();
+        if start.is_none() {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn admins(people: &[Person]) -> Vec<&Person> {
+    let mut v: Vec<&Person> = people
+        .iter()
+        .filter(|p| matches!(p.role.as_str(), "owner" | "admin"))
+        .collect();
+    v.sort_by_key(|p| if p.role == "owner" { 0 } else { 1 });
+    v
+}
+
+/// The person's member record now (their GitHub login, email).
+async fn me_member(state: &AppState, c: &Claims) -> Result<Claims, Response> {
+    match super::member(state, &c.team_id, &c.sub).await {
+        Ok(Some(m)) => Ok(m),
+        Ok(None) => Err(forbidden("You're no longer on this team.")),
+        Err(e) => Err(unavailable("Member record not read", e)),
+    }
+}
+
+fn linked(m: &Claims) -> bool {
+    m.github_login
+        .as_deref()
+        .is_some_and(|l| !l.trim().is_empty())
+}
+
+// ── Machines ───────────────────────────────────────────────────────────
+
+/// A machine is offline when it hasn't polled for this long.
+pub const OFFLINE_SECS: i64 = 120;
+
+pub fn machine_view(d: &Device, member_live: bool, works: &[Work], t_now: i64) -> Machine {
+    let beat = d.beat.clone().unwrap_or_default();
+    let state = if !d.active() {
+        "removed"
+    } else if !member_live {
+        "left"
+    } else if d.paused || beat.paused {
+        "paused"
+    } else if t_now - d.last_seen > OFFLINE_SECS {
+        "offline"
+    } else if !beat.readiness.is_empty() {
+        "not_ready"
+    } else {
+        "ready"
+    };
+    Machine {
+        device_id: d.device_id.clone(),
+        machine_name: d.machine_name.clone(),
+        os: d.os,
+        os_user: d.os_user.clone(),
+        person_id: d.person_id.clone(),
+        person_name: d.person_name.clone(),
+        runner_version: beat.runner_version.clone(),
+        claude_version: beat.claude.version.clone(),
+        auth: beat.claude.auth,
+        state: state.into(),
+        readiness: beat.readiness.clone(),
+        repos: beat.repos.clone(),
+        last_seen: if d.last_seen > 0 {
+            rfc(d.last_seen)
+        } else {
+            String::new()
+        },
+        running: works
+            .iter()
+            .filter(|w| w.state == "claimed" && w.device == d.device_id)
+            .map(|w| RunRef {
+                run_id: w.run_id.clone(),
+                ticket_key: w.ticket_key.clone(),
+            })
+            .collect(),
+        created_at: d.created_at.clone(),
+    }
+}
+
+async fn machines_of(
+    state: &AppState,
+    team: &str,
+    only: Option<&str>,
+) -> Result<Vec<Machine>, Response> {
+    let t = tables(state);
+    let devices = t
+        .devices(team)
+        .await
+        .map_err(|e| unavailable("Machines not read", e))?;
+    let members: BTreeSet<String> = people(state, team)
+        .await
+        .map_err(|e| unavailable("Members not read", e))?
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    let works = t
+        .team_works(team)
+        .await
+        .map_err(|e| unavailable("Waiting rounds not read", e))?;
+    let t_now = now();
+    let mut out: Vec<Machine> = devices
+        .iter()
+        .filter(|d| only.is_none_or(|p| d.person_id == p))
+        .map(|d| machine_view(d, members.contains(&d.person_id), &works, t_now))
+        .collect();
+    out.sort_by(|a, b| {
+        (a.state == "removed")
+            .cmp(&(b.state == "removed"))
+            .then(b.last_seen.cmp(&a.last_seen))
+    });
+    Ok(out)
+}
+
+/// `GET /api/local-runs/machines`: an admin's list of every machine, or the
+/// person's own.
+#[utoipa::path(get, path = "/api/local-runs/machines", tag = "Local runs",
+    responses((status = 200, body = Vec<Machine>)))]
+pub async fn machines(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+) -> Response {
+    let only = (!is_admin(&claims)).then_some(claims.sub.as_str());
+    match machines_of(&state, &claims.team_id, only).await {
+        Ok(v) => ok(v),
+        Err(r) => r,
+    }
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct PauseBody {
+    pub paused: bool,
+}
+
+async fn own_or_admin(
+    state: &AppState,
+    claims: &Claims,
+    device_id: &str,
+) -> Result<Device, Response> {
+    match tables(state).device(&claims.team_id, device_id).await {
+        Ok(Some(d)) if d.person_id == claims.sub || is_admin(claims) => Ok(d),
+        Ok(_) => Err(not_found("There's no such machine on your team.")),
+        Err(e) => Err(unavailable("Machine not read", e)),
+    }
+}
+
+/// `POST /api/local-runs/machines/{device_id}/pause`: the person's own
+/// machine, or any (admins).
+#[utoipa::path(post, path = "/api/local-runs/machines/{device_id}/pause", tag = "Local runs",
+    params(("device_id" = String, Path)), request_body = PauseBody,
+    responses((status = 200, body = Machine), (status = 404, body = ErrorBody)))]
+pub async fn pause_machine(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Path(device_id): Path<String>,
+    Json(body): Json<PauseBody>,
+) -> Response {
+    if let Err(r) = claims.require_role(1).map_err(role_refused) {
+        return r;
+    }
+    let d = match own_or_admin(&state, &claims, &device_id).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let t = tables(&state);
+    match t
+        .set_device_paused(&claims.team_id, &device_id, body.paused)
+        .await
+    {
+        Ok(common::local_runs::store::Write::Done) => {}
+        Ok(_) => return conflict("That machine was removed."),
+        Err(e) => return unavailable("Machine not paused", e),
+    }
+    t.audit(
+        &claims.team_id,
+        &claims.email,
+        action::RUNNER_PAUSED,
+        "",
+        &format!(
+            "{} {}",
+            d.machine_name,
+            if body.paused { "paused" } else { "resumed" }
+        ),
+    )
+    .await;
+    match machines_of(&state, &claims.team_id, None).await {
+        Ok(v) => match v.into_iter().find(|m| m.device_id == device_id) {
+            Some(m) => ok(m),
+            None => not_found("There's no such machine on your team."),
+        },
+        Err(r) => r,
+    }
+}
+
+/// `DELETE /api/local-runs/machines/{device_id}`: the machine's grant ends,
+/// its runs go to the cloud, and it deletes CoderHelm's copies at its next
+/// contact.
+#[utoipa::path(delete, path = "/api/local-runs/machines/{device_id}", tag = "Local runs",
+    params(("device_id" = String, Path)),
+    responses((status = 200, description = "{removed: true}"), (status = 404, body = ErrorBody)))]
+pub async fn remove_machine(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Path(device_id): Path<String>,
+) -> Response {
+    if let Err(r) = claims.require_role(1).map_err(role_refused) {
+        return r;
+    }
+    let d = match own_or_admin(&state, &claims, &device_id).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    if d.active() {
+        let reason = if d.person_id == claims.sub {
+            "removed_by_person"
+        } else {
+            "removed_by_admin"
+        };
+        super::runner::remove_device(&state, &d, reason, &claims.email).await;
+    }
+    ok(json!({ "removed": true }))
+}
+
+// ── Me ─────────────────────────────────────────────────────────────────
+
+fn team_side(team: &super::Team) -> TeamSide {
+    let p = &team.policy.local_runs;
+    TeamSide {
+        policy_on: p.on(),
+        paused: team.paused(),
+        paused_by: team
+            .policy
+            .local_runs_pause
+            .as_ref()
+            .filter(|_| team.paused())
+            .map(|p| p.by.clone())
+            .unwrap_or_default(),
+        fallback_minutes: p.wait_minutes(),
+    }
+}
+
+/// The team's runs started in the last `days` days, newest first (run ids
+/// are ULIDs, so the key orders them by time).
+pub async fn recent_runs(state: &AppState, team: &str, days: i64) -> Result<Vec<Item>, String> {
+    let since = (Utc::now().timestamp_millis() - days * 86_400_000).max(0) as u64;
+    let from = ulid::Ulid::from_parts(since, 0).to_string();
+    let mut out = Vec::new();
+    let mut start = None;
+    for _ in 0..10 {
+        let r = state
+            .dynamo
+            .query()
+            .table_name(&state.config.runs_table_name)
+            .key_condition_expression("team_id = :t AND run_id >= :r")
+            .expression_attribute_values(":t", s(team))
+            .expression_attribute_values(":r", s(&from))
+            .scan_index_forward(false)
+            .set_exclusive_start_key(start)
+            .send()
+            .await
+            .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())?;
+        out.extend(r.items().iter().cloned());
+        start = r.last_evaluated_key().cloned();
+        if start.is_none() {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn merged(i: &Item) -> bool {
+    gs(i, "status") == common::run_status::MERGED || gs(i, "pr_outcome") == "merged"
+}
+
+fn reverted(i: &Item) -> bool {
+    i.get("reverted").is_some_and(|v| {
+        v.as_bool().copied().unwrap_or(false) || v.as_s().is_ok_and(|x| x == "true")
+    }) || !gs(i, "reverted_at").is_empty()
+}
+
+fn first_try(i: &Item) -> bool {
+    let f = common::pr_runs::facts_of(i);
+    merged(i) && common::pr_runs::outcome(&f).is_some_and(|(o, _)| o == "first_try")
+}
+
+fn has_pr(i: &Item) -> bool {
+    i.get("pr_number")
+        .and_then(|v| v.as_n().ok())
+        .is_some_and(|n| n != "0")
+        || !gs(i, "pr_url").is_empty()
+}
+
+fn time_of(v: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(v)
+        .map(|d| d.timestamp())
+        .ok()
+        .or_else(|| v.parse::<i64>().ok())
+}
+
+fn recent_outcome(i: &Item, rec: &RunRecord) -> RecentOutcome {
+    let status = gs(i, "status");
+    if merged(i) {
+        RecentOutcome::Merged
+    } else if rec.state == Some(LocalState::MovedToCloud) {
+        RecentOutcome::Moved
+    } else if matches!(status.as_str(), "closed" | "cancelled" | "archived")
+        || gs(i, "pr_outcome") == "closed"
+    {
+        RecentOutcome::Closed
+    } else if has_pr(i) {
+        RecentOutcome::PrOpen
+    } else {
+        RecentOutcome::Failed
+    }
+}
+
+/// Plan progress of a round from its summaries: (done tasks, current task
+/// title) against the brief's plan.
+async fn progress_of(
+    state: &AppState,
+    team: &str,
+    run: &str,
+    round: u32,
+) -> (u32, u32, Option<String>) {
+    let t = tables(state);
+    let brief: Option<runner_api::run::Brief> = t
+        .blob(&common::local_runs::store::Tables::blob_key(
+            team, run, round, "brief",
+        ))
+        .await
+        .unwrap_or(None);
+    let Some(b) = brief else { return (0, 0, None) };
+    let events = t.events(team, run, round).await.unwrap_or_default();
+    let mut done: BTreeSet<String> = b
+        .plan
+        .iter()
+        .filter(|p| p.done)
+        .map(|p| p.id.clone())
+        .collect();
+    let mut current = None;
+    for e in &events {
+        if let runner_api::progress::Summary::PlanTask {
+            task_id, status, ..
+        } = &e.summary
+        {
+            match status {
+                runner_api::progress::StepStatus::Done
+                | runner_api::progress::StepStatus::Skipped => {
+                    done.insert(task_id.clone());
+                }
+                runner_api::progress::StepStatus::Started => current = Some(task_id.clone()),
+                _ => {}
+            }
+        }
+    }
+    let title = current.and_then(|c| b.plan.iter().find(|p| p.id == c).map(|p| p.title.clone()));
+    (done.len() as u32, b.plan.len() as u32, title)
+}
+
+/// `GET /api/local-runs/me`: the person's card.
+#[utoipa::path(get, path = "/api/local-runs/me", tag = "Local runs",
+    responses((status = 200, body = Me)))]
+pub async fn me(State(state): State<Shared>, Extension(claims): Extension<Claims>) -> Response {
+    let team = match super::team(&state, &claims.team_id).await {
+        Ok(t) => t,
+        Err(e) => return unavailable("Team policy not read", e),
+    };
+    let member = match me_member(&state, &claims).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let t = tables(&state);
+    let settings = t
+        .settings_of(&claims.team_id, &claims.sub)
+        .await
+        .unwrap_or_default();
+    let machines = match machines_of(&state, &claims.team_id, Some(&claims.sub)).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let works = t
+        .works(&claims.team_id, &claims.sub)
+        .await
+        .unwrap_or_default();
+    let runs = recent_runs(&state, &claims.team_id, 30)
+        .await
+        .unwrap_or_default();
+    let titles: HashMap<String, String> = runs
+        .iter()
+        .map(|i| (gs(i, "run_id"), gs(i, "title")))
+        .collect();
+    let t_now = now();
+    let mut queue = Vec::new();
+    let mut ordered: Vec<&Work> = works.iter().collect();
+    ordered.sort_by_key(|w| if w.state == "claimed" { 0 } else { 1 });
+    for w in ordered {
+        let mut q = QueueItem {
+            run_id: w.run_id.clone(),
+            ticket_key: w.ticket_key.clone(),
+            title: titles.get(&w.run_id).cloned().unwrap_or_default(),
+            task: None,
+            of: None,
+            task_title: None,
+            minutes: None,
+        };
+        if w.state == "claimed" {
+            let (done, of, title) = progress_of(&state, &claims.team_id, &w.run_id, w.round).await;
+            q.task = Some((done + 1).min(of.max(1)));
+            q.of = Some(of);
+            q.task_title = title;
+            q.minutes = time_of(&w.created_at).map(|c| ((t_now - c).max(0) / 60) as u32);
+        }
+        queue.push(q);
+    }
+    let mine: Vec<(&Item, RunRecord)> = runs
+        .iter()
+        .map(|i| (i, RunRecord::from_item(i)))
+        .filter(|(_, r)| r.executor == Executor::Local && r.person == claims.sub)
+        .collect();
+    let recent: Vec<RecentRun> = mine
+        .iter()
+        .take(10)
+        .map(|(i, r)| RecentRun {
+            run_id: r.run_id.clone(),
+            ticket_key: r.ticket_key.clone(),
+            title: gs(i, "title"),
+            outcome: recent_outcome(i, r),
+            at: [gs(i, "updated_at"), gs(i, "created_at")]
+                .into_iter()
+                .find(|v| !v.is_empty())
+                .unwrap_or_default(),
+        })
+        .collect();
+    let stats = (!mine.is_empty()).then(|| Stats {
+        runs_30d: mine.len() as u32,
+        merged_30d: mine.iter().filter(|(i, _)| merged(i)).count() as u32,
+        first_try: mine.iter().filter(|(i, _)| first_try(i)).count() as u32,
+    });
+    let admin_name = if team.on() {
+        String::new()
+    } else {
+        people(&state, &claims.team_id)
+            .await
+            .ok()
+            .and_then(|p| admins(&p).first().map(|a| a.name.clone()))
+            .unwrap_or_default()
+    };
+    ok(Me {
+        team: team_side(&team),
+        settings,
+        machines,
+        github_linked: linked(&member),
+        install_command: install_command(),
+        queue,
+        recent,
+        stats,
+        admin_name,
+        email: member.email.clone(),
+    })
+}
+
+fn if_match(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(axum::http::header::IF_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().trim_matches('"'))
+        .and_then(|v| v.parse().ok())
+}
+
+/// Why the person's settings can't be saved.
+pub fn settings_invalid(set: &PersonSettings) -> Option<&'static str> {
+    if !(1..=3).contains(&set.slots) {
+        return Some("Run 1 to 3 tickets at a time.");
+    }
+    if set.repos.len() > 200 || set.repos.iter().any(|r| r.len() > 200 || !r.contains('/')) {
+        return Some("Repositories are written as owner/name.");
+    }
+    if set.allowed_commands.values().map(Vec::len).sum::<usize>() > 200
+        || set
+            .allowed_commands
+            .values()
+            .flatten()
+            .any(|c| c.shape.len() > 200 || c.repo.len() > 200 || c.note.len() > 200)
+    {
+        return Some("Too many commands, or one too long.");
+    }
+    None
+}
+
+/// `PUT /api/local-runs/me/settings`, with `If-Match` the version read.
+#[utoipa::path(put, path = "/api/local-runs/me/settings", tag = "Local runs",
+    request_body = PersonSettings,
+    params(("If-Match" = String, Header, description = "The settings' version as read")),
+    responses((status = 200, body = PersonSettings), (status = 409, body = ErrorBody)))]
+pub async fn save_settings(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    headers: HeaderMap,
+    Json(mut set): Json<PersonSettings>,
+) -> Response {
+    if let Err(r) = claims.require_role(1).map_err(role_refused) {
+        return r;
+    }
+    if let Some(why) = settings_invalid(&set) {
+        return invalid(why);
+    }
+    // Commands only for the person's own machines.
+    if !set.allowed_commands.is_empty() || !set.machine_offline.is_empty() {
+        let mine: BTreeSet<String> = tables(&state)
+            .devices(&claims.team_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| d.person_id == claims.sub && d.active())
+            .map(|d| d.device_id)
+            .collect();
+        set.allowed_commands.retain(|k, _| mine.contains(k));
+        set.machine_offline.retain(|k, _| mine.contains(k));
+    }
+    let expect = if_match(&headers).unwrap_or(set.version);
+    let t = tables(&state);
+    match t
+        .save_settings(&claims.team_id, &claims.sub, &set, expect)
+        .await
+    {
+        Ok(common::local_runs::store::Write::Done) => {
+            set.version = expect + 1;
+            ok(set)
+        }
+        Ok(_) => conflict("Your settings changed somewhere else. Load them again."),
+        Err(e) => unavailable("Settings not saved", e),
+    }
+}
+
+// ── Consent ────────────────────────────────────────────────────────────
+
+fn consent_view(
+    e: &common::local_runs::store::Enrol,
+    team_name: &str,
+    github: bool,
+    on: bool,
+) -> ConsentView {
+    let state = match e.state.as_str() {
+        "allowed" | "taken" => "allowed",
+        "denied" => "denied",
+        _ if e.expires < now() => "expired",
+        _ => "pending",
+    };
+    ConsentView {
+        request_id: e.request_id.clone(),
+        machine_name: e.machine_name.clone(),
+        os_user: e.os_user.clone(),
+        os: e.os,
+        match_code: e.match_code.clone(),
+        team_name: team_name.into(),
+        github_linked: github,
+        local_runs_on: on,
+        state: state.into(),
+        expires_at: rfc(e.expires),
+    }
+}
+
+async fn enrol_or_404(
+    state: &AppState,
+    id: &str,
+) -> Result<common::local_runs::store::Enrol, Response> {
+    if id.len() > 64 {
+        return Err(not_found(
+            "That connection request isn't there. Start again: coderhelm setup",
+        ));
+    }
+    match tables(state).enrol(id).await {
+        Ok(Some(e)) => Ok(e),
+        Ok(None) => Err(not_found(
+            "That connection request isn't there. Start again: coderhelm setup",
+        )),
+        Err(e) => Err(unavailable("Consent request not read", e)),
+    }
+}
+
+/// `GET /api/local-runs/enrol/{request_id}`: the consent page.
+#[utoipa::path(get, path = "/api/local-runs/enrol/{request_id}", tag = "Local runs",
+    params(("request_id" = String, Path)),
+    responses((status = 200, body = ConsentView), (status = 404, body = ErrorBody)))]
+pub async fn consent(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Path(request_id): Path<String>,
+) -> Response {
+    let e = match enrol_or_404(&state, &request_id).await {
+        Ok(e) => e,
+        Err(r) => return r,
+    };
+    // A request someone else allowed isn't shown to anyone else.
+    if !e.person_id.is_empty() && e.person_id != claims.sub {
+        return not_found("That connection request isn't there. Start again: coderhelm setup");
+    }
+    let team = match super::team(&state, &claims.team_id).await {
+        Ok(t) => t,
+        Err(e) => return unavailable("Team policy not read", e),
+    };
+    let member = match me_member(&state, &claims).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let name = crate::routes::support::team_name(&state, &claims.team_id).await;
+    ok(consent_view(&e, &name, linked(&member), team.on()))
+}
+
+/// `POST /api/local-runs/enrol/{request_id}`: allow or decline. Allowing
+/// needs a linked GitHub login and local runs on for the team; it binds the
+/// machine to the person and the team.
+#[utoipa::path(post, path = "/api/local-runs/enrol/{request_id}", tag = "Local runs",
+    params(("request_id" = String, Path)), request_body = ConsentAnswer,
+    responses((status = 200, body = ConsentView), (status = 400, body = ErrorBody, description = "no_github_link"),
+        (status = 403, body = ErrorBody), (status = 409, body = ErrorBody)))]
+pub async fn answer_consent(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Path(request_id): Path<String>,
+    Json(body): Json<ConsentAnswer>,
+) -> Response {
+    if let Err(r) = claims.require_role(1).map_err(role_refused) {
+        return r;
+    }
+    if claims.support_view.is_some() || claims.api_key.is_some() {
+        return forbidden("Only the person themselves can connect their machine.");
+    }
+    let e = match enrol_or_404(&state, &request_id).await {
+        Ok(e) => e,
+        Err(r) => return r,
+    };
+    if e.state != "pending" || e.expires < now() {
+        return fail(
+            StatusCode::CONFLICT,
+            ErrorCode::ExpiredToken,
+            "That request was already answered or expired. Start again: coderhelm setup",
+        );
+    }
+    let team = match super::team(&state, &claims.team_id).await {
+        Ok(t) => t,
+        Err(e) => return unavailable("Team policy not read", e),
+    };
+    let member = match me_member(&state, &claims).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let t = tables(&state);
+    let name = crate::routes::support::team_name(&state, &claims.team_id).await;
+    let mut next = e.clone();
+    if body.allow {
+        if !linked(&member) {
+            return fail(StatusCode::BAD_REQUEST, ErrorCode::NoGithubLink, "Link your GitHub account first: CoderHelm checks your GitHub access to each repository before a run.");
+        }
+        if !team.on() {
+            return fail(
+                StatusCode::FORBIDDEN,
+                ErrorCode::LocalRunsOff,
+                "Your team doesn't run tickets on people's machines.",
+            );
+        }
+        if !team
+            .policy
+            .local_runs
+            .person_allowed(&claims.sub, member.session_role())
+        {
+            return fail(
+                StatusCode::FORBIDDEN,
+                ErrorCode::LocalRunsOff,
+                "Your team's policy keeps your tickets in CoderHelm's cloud.",
+            );
+        }
+        next.state = "allowed".into();
+        next.team_id = claims.team_id.clone();
+        next.team_name = name.clone();
+        next.person_id = claims.sub.clone();
+        next.person_name = super::display_name(&member);
+        next.session = common::local_runs::store::ConsentSession {
+            since: now() as u64,
+            via_okta: claims.via_okta,
+            okta_sub: claims.okta_sub.clone(),
+            entra: claims.entra.clone(),
+        };
+    } else {
+        next.state = "denied".into();
+    }
+    match t.update_enrol(&next, "pending").await {
+        Ok(common::local_runs::store::Write::Done) => {}
+        Ok(_) => {
+            return fail(
+                StatusCode::CONFLICT,
+                ErrorCode::ExpiredToken,
+                "That request was already answered.",
+            )
+        }
+        Err(e) => return unavailable("Consent not saved", e),
+    }
+    t.audit(
+        &claims.team_id,
+        &claims.email,
+        if body.allow {
+            action::RUNNER_ALLOWED
+        } else {
+            action::RUNNER_DENIED
+        },
+        "",
+        &format!("{} ({})", e.machine_name, e.os_user),
+    )
+    .await;
+    ok(consent_view(&next, &name, linked(&member), team.on()))
+}
+
+// ── Policy and the kill switch ─────────────────────────────────────────
+
+fn policy_store(state: &AppState) -> common::agent_policy::store::DynamoStore {
+    common::agent_policy::store::DynamoStore::new(
+        state.dynamo.clone(),
+        state.config.settings_table_name.clone(),
+    )
+}
+
+/// `GET /api/local-runs/policy`.
+#[utoipa::path(get, path = "/api/local-runs/policy", tag = "Local runs",
+    responses((status = 200, body = LocalRunsPolicy)))]
+pub async fn policy(State(state): State<Shared>, Extension(claims): Extension<Claims>) -> Response {
+    match super::team_policy(&state, &claims.team_id).await {
+        Ok(p) => ok(p.local_runs),
+        Err(e) => unavailable("Team policy not read", e),
+    }
+}
+
+/// Change the team policy once, from what is stored now.
+async fn change_policy(
+    state: &AppState,
+    team: &str,
+    by: &str,
+    f: impl Fn(&mut common::agent_policy::model::TeamPolicy),
+) -> Result<common::agent_policy::model::TeamPolicy, Response> {
+    let st = policy_store(state);
+    for _ in 0..3 {
+        let mut p = st
+            .load(team)
+            .await
+            .map_err(|e| unavailable("Team policy not read", e))?;
+        let read = p.version;
+        f(&mut p);
+        p.version = read + 1;
+        p.updated_by = by.to_string();
+        p.updated_at = Utc::now().to_rfc3339();
+        match st.save(team, &p, read).await {
+            Ok(()) => return Ok(p),
+            Err(StoreError::Conflict) => continue,
+            Err(e) => return Err(unavailable("Team policy not saved", format!("{e:?}"))),
+        }
+    }
+    Err(conflict("The policy changed while saving. Try again."))
+}
+
+/// `PUT /api/local-runs/policy` (admins).
+#[utoipa::path(put, path = "/api/local-runs/policy", tag = "Local runs",
+    request_body = LocalRunsPolicy,
+    responses((status = 200, body = LocalRunsPolicy), (status = 400, body = ErrorBody), (status = 403, body = ErrorBody)))]
+pub async fn save_policy(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Json(p): Json<LocalRunsPolicy>,
+) -> Response {
+    if let Err(r) = claims.require_role(3).map_err(role_refused) {
+        return r;
+    }
+    if let Some(why) = p.invalid() {
+        return invalid(why);
+    }
+    if !p.isolation.available() {
+        return invalid(
+            "Containers on the machine aren't available yet; use Claude Code's sandbox.",
+        );
+    }
+    let saved = match change_policy(&state, &claims.team_id, &claims.email, |tp| {
+        tp.local_runs = p.clone()
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    tables(&state)
+        .audit(
+            &claims.team_id,
+            &claims.email,
+            action::POLICY_CHANGED,
+            "",
+            &format!("mode {:?}", saved.local_runs.mode),
+        )
+        .await;
+    ok(saved.local_runs)
+}
+
+/// `POST /api/local-runs/kill` (admins): every machine stops its Claude at
+/// its next poll and takes nothing new; uploads are refused.
+#[utoipa::path(post, path = "/api/local-runs/kill", tag = "Local runs",
+    request_body = KillSwitch,
+    responses((status = 200, body = TeamSide), (status = 403, body = ErrorBody)))]
+pub async fn kill(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<KillSwitch>,
+) -> Response {
+    if let Err(r) = claims.require_role(3).map_err(role_refused) {
+        return r;
+    }
+    let by = claims.email.clone();
+    let paused = body.paused;
+    if let Err(r) = change_policy(&state, &claims.team_id, &claims.email, move |tp| {
+        tp.local_runs_pause = paused.then(|| Pause {
+            reason: "Runs on people's machines are paused.".into(),
+            by: by.clone(),
+            at: Utc::now().to_rfc3339(),
+            until: None,
+        });
+    })
+    .await
+    {
+        return r;
+    }
+    tables(&state)
+        .audit(
+            &claims.team_id,
+            &claims.email,
+            action::KILL_SWITCH,
+            "",
+            if paused { "on" } else { "off" },
+        )
+        .await;
+    match super::team(&state, &claims.team_id).await {
+        Ok(t) => ok(team_side(&t)),
+        Err(e) => unavailable("Team policy not read", e),
+    }
+}
+
+// ── A run's local side ─────────────────────────────────────────────────
+
+async fn run_item(state: &AppState, team: &str, run: &str) -> Result<Item, Response> {
+    let r = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", s(team))
+        .key("run_id", s(run))
+        .consistent_read(true)
+        .send()
+        .await
+        .map_err(|e| {
+            unavailable(
+                "Run not read",
+                aws_sdk_dynamodb::error::DisplayErrorContext(&e),
+            )
+        })?;
+    r.item()
+        .cloned()
+        .ok_or_else(|| not_found("There's no such run on your team."))
+}
+
+/// The run's assignee: the member it was routed for, or whose machine has
+/// (had) it.
+fn assignee_of(rec: &RunRecord) -> &str {
+    if rec.assignee_id.is_empty() {
+        &rec.person
+    } else {
+        &rec.assignee_id
+    }
+}
+
+async fn run_view(
+    state: &AppState,
+    claims: &Claims,
+    team: &str,
+    run_id: &str,
+) -> Result<RunLocal, Response> {
+    let item = run_item(state, team, run_id).await?;
+    let rec = RunRecord::from_item(&item);
+    let local_ever =
+        rec.executor == Executor::Local || rec.route_reason.is_some() || rec.state.is_some();
+    if !local_ever {
+        return Err(not_found("Local runs don't apply to this run."));
+    }
+    let progress = if rec.round > 0 {
+        tables(state)
+            .events(team, run_id, rec.round)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let assignee = assignee_of(&rec).to_string();
+    let mine = assignee == claims.sub;
+    let fallback = if rec.fallback_at > 0 {
+        rfc(rec.fallback_at)
+    } else {
+        String::new()
+    };
+    let lease_until = if rec.lease.until > 0 && !rec.lease.holder.is_empty() {
+        rfc(rec.lease.until)
+    } else {
+        String::new()
+    };
+    Ok(RunLocal {
+        run_id: rec.run_id.clone(),
+        executor: rec.executor,
+        route_reason: rec.route_reason.unwrap_or(RouteReason::NoRunner),
+        state: rec.state,
+        person_name: rec.person_name.clone(),
+        // The machine's own name only to its person and admins.
+        machine_name: if mine || is_admin(claims) {
+            rec.machine_name.clone()
+        } else {
+            String::new()
+        },
+        round: rec.round,
+        epoch: rec.lease.epoch,
+        lease_until,
+        fallback_at: fallback,
+        resets_at: rec.resets_at.clone(),
+        progress,
+        gate: rec.gate.clone(),
+        trust: rec.trust.clone(),
+        rounds: rec.rounds.clone(),
+        can_choose_local: mine && !assignee.is_empty(),
+    })
+}
+
+/// `GET /api/runs/{run_id}/local`: 404 when local runs never applied.
+#[utoipa::path(get, path = "/api/runs/{run_id}/local", tag = "Local runs",
+    params(("run_id" = String, Path)),
+    responses((status = 200, body = RunLocal), (status = 404, body = ErrorBody)))]
+pub async fn run_local(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Path(run_id): Path<String>,
+) -> Response {
+    match run_view(&state, &claims, &claims.team_id, &run_id).await {
+        Ok(v) => ok(v),
+        Err(r) => r,
+    }
+}
+
+/// `POST /api/runs/{run_id}/local/where`: "Run in cloud" (anyone with run
+/// rights), "Run on my machine" or "Wait for my machine" (the assignee).
+#[utoipa::path(post, path = "/api/runs/{run_id}/local/where", tag = "Local runs",
+    params(("run_id" = String, Path)), request_body = WhereRequest,
+    responses((status = 200, body = RunLocal), (status = 403, body = ErrorBody), (status = 409, body = ErrorBody)))]
+pub async fn run_where(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Path(run_id): Path<String>,
+    Json(body): Json<WhereRequest>,
+) -> Response {
+    if let Err(r) = claims.require_role(1).map_err(role_refused) {
+        return r;
+    }
+    let team = claims.team_id.clone();
+    let item = match run_item(&state, &team, &run_id).await {
+        Ok(i) => i,
+        Err(r) => return r,
+    };
+    let rec = RunRecord::from_item(&item);
+    let t = tables(&state);
+    let assignee = assignee_of(&rec).to_string();
+    match body.to {
+        Where::Cloud => {
+            if rec.executor == Executor::Cloud
+                && rec.state.is_none_or(|s| s == LocalState::MovedToCloud)
+            {
+                return conflict("It already runs in CoderHelm's cloud.");
+            }
+            if let Err(e) = super::send_to_cloud(
+                &state,
+                &team,
+                &run_id,
+                rec.round,
+                RouteReason::OverrideCloud.as_str(),
+            )
+            .await
+            {
+                return unavailable("Run not moved to the cloud", e);
+            }
+        }
+        Where::Local | Where::WaitForMachine => {
+            if assignee != claims.sub {
+                return forbidden("Only the person it's assigned to can run it on their machine.");
+            }
+            let mut w = match t.work(&team, &claims.sub, &run_id).await {
+                Ok(Some(w)) => w,
+                Ok(None) => return conflict("It already went on in CoderHelm's cloud."),
+                Err(e) => return unavailable("Waiting round not read", e),
+            };
+            let pol = match super::team_policy(&state, &team).await {
+                Ok(p) => p,
+                Err(e) => return unavailable("Team policy not read", e),
+            };
+            let mut sets = vec![("route_reason", s(RouteReason::OverrideLocal.as_str()))];
+            if body.to == Where::WaitForMachine {
+                // Bounded by the team's longest hold.
+                let until = now() + pol.local_runs.max_hold_hours as i64 * 3600;
+                w.fallback_at = until;
+                sets.push(("local_fallback_at", AttributeValue::N(until.to_string())));
+                sets.push(("local_state", s("waiting_for_machine")));
+            } else {
+                w.hold_until = 0;
+                if w.state != "claimed" {
+                    w.state = "queued".into();
+                }
+            }
+            if let Err(e) = t.put_work(&w).await {
+                return unavailable("Waiting round not saved", e);
+            }
+            if let Err(e) = t.set_run(&team, &run_id, &sets).await {
+                return unavailable("Run not updated", e);
+            }
+        }
+    }
+    t.audit(
+        &team,
+        &claims.email,
+        action::WHERE_CHOSEN,
+        &run_id,
+        &format!("{:?}", body.to),
+    )
+    .await;
+    match run_view(&state, &claims, &team, &run_id).await {
+        Ok(v) => ok(v),
+        Err(r) => r,
+    }
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct HeldBody {
+    #[serde(default)]
+    pub keep: Vec<String>,
+    #[serde(default)]
+    pub drop: Vec<String>,
+}
+
+/// The kept upload with the dropped files taken out; `None` when nothing
+/// is left to push.
+pub fn drop_held(a: &Accepted, drop: &BTreeSet<String>) -> Option<Accepted> {
+    let commits: Vec<_> = a
+        .commits
+        .iter()
+        .map(|c| common::local_runs::store::AcceptedCommit {
+            message: c.message.clone(),
+            files: c
+                .files
+                .iter()
+                .filter(|f| !drop.contains(&f.path))
+                .cloned()
+                .collect(),
+        })
+        .filter(|c| !c.files.is_empty())
+        .collect();
+    (!commits.is_empty()).then(|| Accepted {
+        commits,
+        ..a.clone()
+    })
+}
+
+/// `POST /api/runs/{run_id}/local/held`: keep or drop the files the gate
+/// held (outside the plan); then the work is checked and pushed.
+#[utoipa::path(post, path = "/api/runs/{run_id}/local/held", tag = "Local runs",
+    params(("run_id" = String, Path)), request_body = HeldBody,
+    responses((status = 200, body = RunLocal), (status = 400, body = ErrorBody), (status = 403, body = ErrorBody), (status = 409, body = ErrorBody)))]
+pub async fn run_held(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Path(run_id): Path<String>,
+    Json(body): Json<HeldBody>,
+) -> Response {
+    if let Err(r) = claims.require_role(1).map_err(role_refused) {
+        return r;
+    }
+    let team = claims.team_id.clone();
+    let item = match run_item(&state, &team, &run_id).await {
+        Ok(i) => i,
+        Err(r) => return r,
+    };
+    let rec = RunRecord::from_item(&item);
+    if assignee_of(&rec) != claims.sub && rec.person != claims.sub {
+        return forbidden("Only the person whose machine did the work decides on its held files.");
+    }
+    if rec.state != Some(LocalState::HeldFiles) || rec.held_upload.is_empty() {
+        return conflict("No files are waiting for you on this run.");
+    }
+    let held: BTreeSet<String> = rec
+        .gate
+        .iter()
+        .filter(|n| n.code == "out_of_scope" && !n.path.is_empty())
+        .map(|n| n.path.clone())
+        .collect();
+    let keep: BTreeSet<String> = body.keep.iter().cloned().collect();
+    let drop: BTreeSet<String> = body.drop.iter().cloned().collect();
+    if !keep.is_disjoint(&drop) || keep.union(&drop).cloned().collect::<BTreeSet<_>>() != held {
+        return invalid("Say keep or drop for each held file, once.");
+    }
+    let t = tables(&state);
+    let kept: Accepted = match t.blob(&rec.held_upload).await {
+        Ok(Some(a)) => a,
+        Ok(None) => return conflict("The held work is gone; the run goes on in the cloud."),
+        Err(e) => return unavailable("Held upload not read", e),
+    };
+    let Some(next) = drop_held(&kept, &drop) else {
+        if let Err(e) = super::send_to_cloud(&state, &team, &run_id, rec.round, "failed").await {
+            return unavailable("Run not moved to the cloud", e);
+        }
+        return match run_view(&state, &claims, &team, &run_id).await {
+            Ok(v) => ok(v),
+            Err(r) => r,
+        };
+    };
+    let key = rec.held_upload.replace(".json", "-decided.json");
+    if let Err(e) = t.put_blob(&key, &next).await {
+        return unavailable("Upload not kept", e);
+    }
+    if let Err(e) = t
+        .set_run(
+            &team,
+            &run_id,
+            &[
+                ("local_state", s("uploading")),
+                ("local_held_upload", s("")),
+            ],
+        )
+        .await
+    {
+        return unavailable("Run not updated", e);
+    }
+    let flags: Vec<_> = rec
+        .gate
+        .iter()
+        .filter(|n| n.code != "out_of_scope")
+        .cloned()
+        .collect();
+    let msg = common::messages::WorkerMessage::LocalLand(common::local_runs::LandMessage {
+        team_id: team.clone(),
+        run_id: run_id.clone(),
+        round: rec.round,
+        epoch: rec.lease.epoch,
+        upload_key: key,
+        regenerate: Vec::new(),
+        flags,
+    });
+    if let Err(e) = super::to_worker(&state, &msg).await {
+        return unavailable("Landing not queued", e);
+    }
+    t.audit(
+        &team,
+        &claims.email,
+        action::HELD_DECIDED,
+        &run_id,
+        &format!("kept {} dropped {}", keep.len(), drop.len()),
+    )
+    .await;
+    match run_view(&state, &claims, &team, &run_id).await {
+        Ok(v) => ok(v),
+        Err(r) => r,
+    }
+}
+
+/// `POST /api/runs/{run_id}/local/start`: the assignee says yes to a round
+/// held for them (they ask before each start); the next offer is claimed
+/// without asking.
+#[utoipa::path(post, path = "/api/runs/{run_id}/local/start", tag = "Local runs",
+    params(("run_id" = String, Path)),
+    responses((status = 200, body = RunLocal), (status = 409, body = ErrorBody)))]
+pub async fn run_start(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Path(run_id): Path<String>,
+) -> Response {
+    if let Err(r) = claims.require_role(1).map_err(role_refused) {
+        return r;
+    }
+    let team = claims.team_id.clone();
+    let t = tables(&state);
+    let mut w = match t.work(&team, &claims.sub, &run_id).await {
+        Ok(Some(w)) => w,
+        Ok(None) => return conflict("Nothing of yours waits to start on this run."),
+        Err(e) => return unavailable("Waiting round not read", e),
+    };
+    let rec = match t.run_local(&team, &run_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return not_found("There's no such run on your team."),
+        Err(e) => return unavailable("Run not read", e),
+    };
+    let settings = t.settings_of(&team, &claims.sub).await.unwrap_or_default();
+    let waiting = rec.state == Some(LocalState::AwaitingStart)
+        || (matches!(w.state.as_str(), "queued" | "offered") && settings.ask_before_start);
+    if !waiting || w.state == "claimed" {
+        return conflict("This run isn't waiting for your start.");
+    }
+    w.start_approved = true;
+    if let Err(e) = t.put_work(&w).await {
+        return unavailable("Waiting round not saved", e);
+    }
+    let next = if w.state == "offered" {
+        "offered"
+    } else {
+        "queued"
+    };
+    if let Err(e) = t.set_run(&team, &run_id, &[("local_state", s(next))]).await {
+        return unavailable("Run not updated", e);
+    }
+    t.audit(
+        &team,
+        &claims.email,
+        action::START_APPROVED,
+        &run_id,
+        &w.ticket_key,
+    )
+    .await;
+    match run_view(&state, &claims, &team, &run_id).await {
+        Ok(v) => ok(v),
+        Err(r) => r,
+    }
+}
+
+// ── For you ────────────────────────────────────────────────────────────
+
+fn line_of(state: Option<LocalState>, machine: &str, task_title: Option<&str>) -> String {
+    let on = if machine.is_empty() {
+        "your machine".to_string()
+    } else {
+        machine.to_string()
+    };
+    match state {
+        Some(LocalState::Running) => match task_title {
+            Some(t) => format!("On {on}: {t}"),
+            None => format!("Working on {on}"),
+        },
+        Some(LocalState::AwaitingStart) => "Waiting for you to start it".into(),
+        Some(LocalState::Offered) | Some(LocalState::Queued) | None => format!("Next on {on}"),
+        Some(LocalState::WaitingForMachine) | Some(LocalState::StoppedReporting) => {
+            format!("Waiting for {on}")
+        }
+        Some(LocalState::Uploading) | Some(LocalState::Checking) => {
+            "CoderHelm is checking the work".into()
+        }
+        Some(LocalState::CheckFailed) => "CoderHelm's check failed".into(),
+        Some(LocalState::NeedsAnswer) => "Waiting for your answer".into(),
+        Some(LocalState::Limit) => "Waiting for your Claude plan to reset".into(),
+        Some(LocalState::HeldFiles) => "Some files wait for you to keep or drop".into(),
+        Some(LocalState::Refused) => "The upload was refused".into(),
+        Some(LocalState::MovedToCloud) => "Moved to CoderHelm's cloud".into(),
+        Some(LocalState::Pushed) => "Pushed".into(),
+    }
+}
+
+/// `GET /api/local-runs/foryou`: the person's local queue, with progress.
+#[utoipa::path(get, path = "/api/local-runs/foryou", tag = "Local runs",
+    responses((status = 200, body = LocalForYou)))]
+pub async fn foryou(State(state): State<Shared>, Extension(claims): Extension<Claims>) -> Response {
+    let team = claims.team_id.clone();
+    let t = tables(&state);
+    let works = t.works(&team, &claims.sub).await.unwrap_or_default();
+    let runs = recent_runs(&state, &team, 7).await.unwrap_or_default();
+    let by_id: HashMap<String, &Item> = runs.iter().map(|i| (gs(i, "run_id"), i)).collect();
+    let mut out = LocalForYou::default();
+    let in_queue: BTreeSet<String> = works.iter().map(|w| w.run_id.clone()).collect();
+    for w in &works {
+        let rec = t
+            .run_local(&team, &w.run_id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let (done, of, title) = if w.state == "claimed" {
+            progress_of(&state, &team, &w.run_id, w.round).await
+        } else {
+            (0, 0, None)
+        };
+        let state_now = rec.state.or(match w.state.as_str() {
+            "claimed" => Some(LocalState::Running),
+            "offered" => Some(LocalState::Offered),
+            _ => Some(LocalState::Queued),
+        });
+        out.running.push(LocalForYouRun {
+            run_id: w.run_id.clone(),
+            ticket_key: w.ticket_key.clone(),
+            title: by_id
+                .get(&w.run_id)
+                .map(|i| gs(i, "title"))
+                .unwrap_or_default(),
+            task: if of > 0 { (done + 1).min(of) } else { 0 },
+            of,
+            line: line_of(state_now, &rec.machine_name, title.as_deref()),
+            executor: Executor::Local,
+            machine_name: rec.machine_name.clone(),
+            fallback_at: if w.fallback_at > 0 {
+                rfc(w.fallback_at)
+            } else {
+                String::new()
+            },
+            awaiting_start: rec.state == Some(LocalState::AwaitingStart),
+        });
+    }
+    for i in &runs {
+        let rec = RunRecord::from_item(i);
+        if rec.assignee_id != claims.sub
+            || in_queue.contains(&rec.run_id)
+            || rec.executor != Executor::Cloud
+        {
+            continue;
+        }
+        if rec.route_reason.is_none_or(|r| {
+            matches!(
+                r,
+                RouteReason::CoderhelmAssignee | RouteReason::LocalRunsOff
+            )
+        }) {
+            continue;
+        }
+        if !common::pr_view::RUN_ACTIVE.contains(&gs(i, "status").as_str()) {
+            continue;
+        }
+        out.elsewhere.push(LocalForYouRun {
+            run_id: rec.run_id.clone(),
+            ticket_key: rec.ticket_key.clone(),
+            title: gs(i, "title"),
+            task: 0,
+            of: 0,
+            line: "In CoderHelm's cloud".into(),
+            executor: Executor::Cloud,
+            machine_name: String::new(),
+            fallback_at: String::new(),
+            awaiting_start: false,
+        });
+    }
+    ok(out)
+}
+
+// ── Learning ───────────────────────────────────────────────────────────
+
+/// One run as Learning counts it: only what the server saw.
+#[derive(Debug, Clone, Default)]
+pub struct Observed {
+    pub executor: Executor,
+    pub machine: String,
+    pub person: String,
+    pub merged: bool,
+    pub first_try: bool,
+    pub fix_rounds: u32,
+    pub reverted: bool,
+    pub minutes_to_pr: Option<u32>,
+    pub tokens: u64,
+    pub ended: bool,
+}
+
+fn observe(i: &Item) -> Observed {
+    let rec = RunRecord::from_item(i);
+    let facts = common::pr_runs::facts_of(i);
+    let fix_rounds = rec
+        .rounds
+        .iter()
+        .filter(|r| r.kind != runner_api::run::RoundKind::Initial)
+        .count()
+        .max(facts.fix_commits as usize) as u32;
+    let minutes_to_pr = match (
+        time_of(&gs(i, "created_at")),
+        time_of(&gs(i, "pr_opened_at")),
+    ) {
+        (Some(a), Some(b)) if b >= a => Some(((b - a) / 60) as u32),
+        _ => None,
+    };
+    Observed {
+        executor: rec.executor,
+        machine: rec.machine_name.clone(),
+        person: rec.person_name.clone(),
+        merged: merged(i),
+        first_try: first_try(i),
+        fix_rounds,
+        reverted: reverted(i),
+        minutes_to_pr,
+        tokens: facts.tokens,
+        ended: common::pr_runs::is_over(&facts) || merged(i),
+    }
+}
+
+fn median(mut v: Vec<u32>) -> u32 {
+    if v.is_empty() {
+        return 0;
+    }
+    v.sort_unstable();
+    v[v.len() / 2]
+}
+
+/// One pool's numbers.
+pub fn pool(runs: &[&Observed], cloud: bool) -> PoolStats {
+    let n = runs.len() as u32;
+    let merged = runs.iter().filter(|r| r.merged).count() as u32;
+    let with_pr: Vec<&&Observed> = runs.iter().filter(|r| r.minutes_to_pr.is_some()).collect();
+    let rounds = if with_pr.is_empty() {
+        0.0
+    } else {
+        let sum: u32 = with_pr.iter().map(|r| r.fix_rounds).sum();
+        (sum as f64 / with_pr.len() as f64 * 10.0).round() / 10.0
+    };
+    let tokens: u64 = runs.iter().map(|r| r.tokens).sum();
+    PoolStats {
+        runs: n,
+        merged,
+        first_try: runs.iter().filter(|r| r.first_try).count() as u32,
+        rounds,
+        minutes_to_pr: median(with_pr.iter().filter_map(|r| r.minutes_to_pr).collect()),
+        reverted: runs.iter().filter(|r| r.reverted).count() as u32,
+        tokens_per_merge: (cloud && merged > 0).then(|| tokens / merged as u64),
+        status: PoolStatus::Even,
+        note: String::new(),
+        machines: (!cloud).then(|| {
+            runs.iter()
+                .map(|r| r.machine.as_str())
+                .filter(|m| !m.is_empty())
+                .collect::<BTreeSet<_>>()
+                .len() as u32
+        }),
+        local_pass: None,
+    }
+}
+
+fn rate(p: &PoolStats) -> f64 {
+    if p.runs == 0 {
+        0.0
+    } else {
+        p.merged as f64 / p.runs as f64
+    }
+}
+
+/// Fewer than this many finished runs in a pool and it's still trying.
+pub const ENOUGH: u32 = 5;
+
+/// Where each pool stands against the other, and why.
+pub fn compare(cloud: &mut PoolStats, local: &mut PoolStats) -> Vec<LearningFinding> {
+    let mut findings = Vec::new();
+    if local.runs < ENOUGH || cloud.runs < ENOUGH {
+        local.status = PoolStatus::Trying;
+        cloud.status = PoolStatus::Trying;
+        local.note = format!(
+            "{} runs on machines so far; {ENOUGH} are needed to compare.",
+            local.runs
+        );
+        cloud.note = format!("{} runs in the cloud.", cloud.runs);
+        return findings;
+    }
+    let (l, c) = (rate(local), rate(cloud));
+    let (ls, cs) = if l > c + 0.1 {
+        (PoolStatus::Ahead, PoolStatus::Behind)
+    } else if c > l + 0.1 {
+        (PoolStatus::Behind, PoolStatus::Ahead)
+    } else {
+        (PoolStatus::Even, PoolStatus::Even)
+    };
+    local.status = ls;
+    cloud.status = cs;
+    let pct = |x: f64| (x * 100.0).round() as u32;
+    local.note = format!("{}% merged over 30 days.", pct(l));
+    cloud.note = format!("{}% merged over 30 days.", pct(c));
+    if ls != PoolStatus::Even {
+        let (better, worse) = if ls == PoolStatus::Ahead {
+            ("on people's machines", "in the cloud")
+        } else {
+            ("in the cloud", "on people's machines")
+        };
+        findings.push(LearningFinding {
+            title: format!("Runs {better} merge more often"),
+            body: format!("{}% of runs on machines merged against {}% in the cloud, from the merges GitHub recorded. Runs {worse} may need a look.", pct(l), pct(c)),
+        });
+    }
+    if local.reverted > 0 && local.reverted * 10 >= local.merged.max(1) {
+        findings.push(LearningFinding {
+            title: "Reverts after runs on machines".into(),
+            body: format!(
+                "{} of {} merged pull requests from machines were reverted.",
+                local.reverted, local.merged
+            ),
+        });
+    }
+    findings
+}
+
+/// `GET /api/local-runs/learning`: the cloud coder against the local pool,
+/// over 30 days, from server-observed outcomes only.
+#[utoipa::path(get, path = "/api/local-runs/learning", tag = "Local runs",
+    responses((status = 200, body = LocalLearning)))]
+pub async fn learning(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+) -> Response {
+    let runs = match recent_runs(&state, &claims.team_id, 30).await {
+        Ok(v) => v,
+        Err(e) => return unavailable("Runs not read", e),
+    };
+    let seen: Vec<Observed> = runs.iter().map(observe).filter(|o| o.ended).collect();
+    let cloud_runs: Vec<&Observed> = seen
+        .iter()
+        .filter(|o| o.executor == Executor::Cloud)
+        .collect();
+    let local_runs: Vec<&Observed> = seen
+        .iter()
+        .filter(|o| o.executor == Executor::Local)
+        .collect();
+    let mut cloud = pool(&cloud_runs, true);
+    let mut local = pool(&local_runs, false);
+    let findings = compare(&mut cloud, &mut local);
+    let mut by: BTreeMap<(String, String), MachinePool> = BTreeMap::new();
+    for o in &local_runs {
+        let e = by
+            .entry((o.machine.clone(), o.person.clone()))
+            .or_insert_with(|| MachinePool {
+                machine_name: o.machine.clone(),
+                person_name: o.person.clone(),
+                runs: 0,
+                merged: 0,
+                first_try: 0,
+                rounds: 0,
+                reverted: 0,
+            });
+        e.runs += 1;
+        e.merged += o.merged as u32;
+        e.first_try += o.first_try as u32;
+        e.rounds += o.fix_rounds;
+        e.reverted += o.reverted as u32;
+    }
+    ok(LocalLearning {
+        cloud,
+        local,
+        by_machine: by.into_values().collect(),
+        findings,
+    })
+}
+
+// ── Notification choices ───────────────────────────────────────────────
+
+/// The person's notification choices, or the defaults.
+pub async fn notify_of(
+    state: &AppState,
+    team: &str,
+    person: &str,
+    max_hold_hours: u32,
+) -> LocalNotify {
+    let r = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", s(team))
+        .key("sk", s(&format!("{}{person}", nt::NOTIFY_PREFIX)))
+        .consistent_read(true)
+        .send()
+        .await;
+    let mut n = r
+        .ok()
+        .and_then(|o| o.item().cloned())
+        .and_then(|i| serde_json::from_str::<LocalNotify>(&gs(&i, "data")).ok())
+        .unwrap_or_else(|| LocalNotify::defaults(max_hold_hours));
+    n.max_hold_hours = max_hold_hours;
+    n
+}
+
+/// `GET /api/local-runs/notifications`.
+#[utoipa::path(get, path = "/api/local-runs/notifications", tag = "Local runs",
+    responses((status = 200, body = LocalNotify)))]
+pub async fn notifications(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+) -> Response {
+    let pol = match super::team_policy(&state, &claims.team_id).await {
+        Ok(p) => p,
+        Err(e) => return unavailable("Team policy not read", e),
+    };
+    ok(notify_of(
+        &state,
+        &claims.team_id,
+        &claims.sub,
+        pol.local_runs.max_hold_hours,
+    )
+    .await)
+}
+
+/// `PUT /api/local-runs/notifications`, with `If-Match` the `version` read
+/// (or the body's `version`).
+#[utoipa::path(put, path = "/api/local-runs/notifications", tag = "Local runs",
+    request_body = LocalNotify,
+    params(("If-Match" = Option<String>, Header, description = "The choices' version as read")),
+    responses((status = 200, body = LocalNotify), (status = 400, body = ErrorBody), (status = 409, body = ErrorBody)))]
+pub async fn save_notifications(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    headers: HeaderMap,
+    Json(mut n): Json<LocalNotify>,
+) -> Response {
+    if let Err(r) = claims.require_role(1).map_err(role_refused) {
+        return r;
+    }
+    if let Some(why) = n.invalid() {
+        return invalid(why);
+    }
+    if !n.time_zone.is_empty() && !nt::known_zone(&n.time_zone) {
+        return invalid("That time zone isn't one CoderHelm knows.");
+    }
+    let pol = match super::team_policy(&state, &claims.team_id).await {
+        Ok(p) => p,
+        Err(e) => return unavailable("Team policy not read", e),
+    };
+    let expect = if_match(&headers).unwrap_or(n.version);
+    n.max_hold_hours = pol.local_runs.max_hold_hours;
+    n.version = expect + 1;
+    let data = match serde_json::to_string(&n) {
+        Ok(d) => d,
+        Err(e) => return unavailable("Choices not written", e),
+    };
+    let mut q = state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.settings_table_name)
+        .item("pk", s(&claims.team_id))
+        .item("sk", s(&format!("{}{}", nt::NOTIFY_PREFIX, claims.sub)))
+        .item("data", s(&data))
+        .item("version", AttributeValue::N(n.version.to_string()));
+    q = if expect == 0 {
+        q.condition_expression("attribute_not_exists(pk) OR version = :v")
+    } else {
+        q.condition_expression("version = :v")
+    }
+    .expression_attribute_values(":v", AttributeValue::N(expect.to_string()));
+    match q.send().await {
+        Ok(_) => ok(n),
+        Err(e) if format!("{e:?}").contains("ConditionalCheckFailed") => {
+            conflict("Your choices changed somewhere else. Load them again.")
+        }
+        Err(e) => unavailable(
+            "Choices not saved",
+            aws_sdk_dynamodb::error::DisplayErrorContext(&e),
+        ),
+    }
+}
+
+// ── Mail: the setup link, asking an admin ──────────────────────────────
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct Sent {
+    pub sent: bool,
+    pub to: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_mail(
+    state: &AppState,
+    team: &str,
+    kind: &str,
+    to: &str,
+    template: &'static str,
+    params: serde_json::Value,
+    subject: &str,
+    text: &str,
+) -> bool {
+    use common::mail;
+    let m = mail::Mail {
+        kind: kind.into(),
+        to: to.into(),
+        template,
+        params: params.as_object().cloned().unwrap_or_default(),
+        ses: mail::SesBody::Simple {
+            subject: subject.into(),
+            text: text.into(),
+            html: None,
+            headers: vec![],
+        },
+    };
+    let result = mail::send(&crate::routes::email_settings::sender(state), &m).await;
+    crate::routes::deliveries::record_mail(state, team, kind, to, &result, None).await;
+    match result {
+        Ok(_) => true,
+        Err(e) => {
+            warn!(code = %e.code, "Local runs email not sent");
+            false
+        }
+    }
+}
+
+/// `POST /api/local-runs/send-link`: emails the person the setup page
+/// (from a phone, to open on their computer). Three an hour.
+#[utoipa::path(post, path = "/api/local-runs/send-link", tag = "Local runs",
+    responses((status = 200, body = Sent), (status = 429, body = ErrorBody)))]
+pub async fn send_link(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+) -> Response {
+    if let Err(r) = claims.require_role(1).map_err(role_refused) {
+        return r;
+    }
+    if crate::middleware::rate_limit::allow_shared(&state, "local_send_link", &claims.sub, 3, 3600)
+        .await
+        .is_err()
+    {
+        return fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RateLimited,
+            "The link was sent a few times already. Check your inbox.",
+        );
+    }
+    let member = match me_member(&state, &claims).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    if member.email.is_empty() {
+        return invalid("Your account has no email address.");
+    }
+    let link = app_page("/settings/local-runs");
+    let sent = send_mail(
+        &state,
+        &claims.team_id,
+        "local_runs_link",
+        &member.email,
+        "local_runs_link",
+        json!({ "link": link }),
+        "Set up CoderHelm on your computer",
+        &format!("Open this on the computer you code on to run your tickets there:\n\n{link}\n"),
+    )
+    .await;
+    ok(Sent {
+        sent,
+        to: member.email,
+    })
+}
+
+/// `POST /api/local-runs/ask-admin`: tells the team's admins the person
+/// wants runs on their machine. Once per person per day.
+#[utoipa::path(post, path = "/api/local-runs/ask-admin", tag = "Local runs",
+    responses((status = 200, body = Sent)))]
+pub async fn ask_admin(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+) -> Response {
+    if let Err(r) = claims.require_role(1).map_err(role_refused) {
+        return r;
+    }
+    let all = match people(&state, &claims.team_id).await {
+        Ok(p) => p,
+        Err(e) => return unavailable("Members not read", e),
+    };
+    let to = admins(&all);
+    let first = to.first().map(|a| a.name.clone()).unwrap_or_default();
+    if to.is_empty() {
+        return ok(Sent {
+            sent: false,
+            to: first,
+        });
+    }
+    let day = Utc::now().format("%Y-%m-%d");
+    let marked = state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.settings_table_name)
+        .item("pk", s(&claims.team_id))
+        .item("sk", s(&format!("LOCAL_ASK#{}#{day}", claims.sub)))
+        .item("ttl", AttributeValue::N((now() + 2 * 86_400).to_string()))
+        .condition_expression("attribute_not_exists(pk)")
+        .send()
+        .await;
+    if marked.is_err() {
+        // Asked today already (or the mark failed): nothing sent twice.
+        return ok(Sent {
+            sent: false,
+            to: first,
+        });
+    }
+    let who = all
+        .iter()
+        .find(|p| p.id == claims.sub)
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| claims.display_name());
+    let link = app_page("/settings/local-runs/team");
+    let mut any = false;
+    for a in to.iter().filter(|a| !a.email.is_empty()).take(10) {
+        any |= send_mail(
+            &state,
+            &claims.team_id,
+            "local_runs_ask",
+            &a.email,
+            "local_runs_ask",
+            json!({ "person": common::mail::templates::fit(&who, 80), "link": link }),
+            "A teammate asks to run tickets on their machine",
+            &format!("{who} asks to run their CoderHelm tickets on their own machine. Turn it on for the team here:\n\n{link}\n"),
+        )
+        .await;
+    }
+    ok(Sent {
+        sent: any,
+        to: first,
+    })
+}
+
+// ── The notification hook ──────────────────────────────────────────────
+
+/// The phrase each notice kind shows (never the ticket's text).
+pub fn phrase(kind: &str) -> &'static str {
+    match kind {
+        "needs_answer" => "needs your answer",
+        "limit" => "paused on your Claude plan's limit",
+        "upload_refused" => "upload refused; nothing was pushed",
+        "check_failed" => "CoderHelm's check failed",
+        "moved_to_cloud" => "moved to CoderHelm's cloud",
+        "finished" => "finished on your machine",
+        "started" => "started on your machine",
+        "pr_ready" => "pull request is ready",
+        "removed" => "this machine was removed",
+        _ => "has news",
+    }
+}
+
+/// Tell the person about a local-run moment, as their choices say: a
+/// desktop notice for their machines, an email, or a record for the digest
+/// (and for push, which waits for a sender).
+#[allow(clippy::too_many_arguments)]
+pub async fn notify(
+    state: &AppState,
+    team: &str,
+    person: &str,
+    moment: Moment,
+    kind: &str,
+    ticket_key: &str,
+    run_id: &str,
+) {
+    let max_hold = super::team_policy(state, team)
+        .await
+        .map(|p| p.local_runs.max_hold_hours)
+        .unwrap_or(16);
+    let choices = notify_of(state, team, person, max_hold).await;
+    let link = run_link(run_id);
+    let table = &state.config.settings_table_name;
+    for c in nt::channels(&choices, moment, Utc::now()) {
+        match c {
+            Channel::Desktop => {
+                let n = Notice {
+                    id: ulid::Ulid::new().to_string(),
+                    kind: kind.to_string(),
+                    ticket_key: ticket_key.to_string(),
+                    run_id: run_id.to_string(),
+                    link: link.clone(),
+                };
+                if let Err(e) = nt::put_notice(&state.dynamo, table, team, person, &n).await {
+                    warn!(error = %e, "Desktop notice not kept");
+                }
+            }
+            Channel::Email => {
+                let Ok(Some(m)) = super::member(state, team, person).await else {
+                    continue;
+                };
+                if m.email.is_empty() {
+                    continue;
+                }
+                let what = phrase(kind);
+                send_mail(
+                    state,
+                    team,
+                    "local_run",
+                    &m.email,
+                    "local_run",
+                    json!({ "ticket": common::mail::templates::fit(ticket_key, 40), "what": what, "link": link }),
+                    &format!("{ticket_key}: {what}"),
+                    &format!("{ticket_key}: {what}.\n\n{link}\n"),
+                )
+                .await;
+            }
+            Channel::Digest | Channel::Push => {
+                let p = nt::Pending {
+                    id: ulid::Ulid::new().to_string(),
+                    person_id: person.to_string(),
+                    moment,
+                    channel: c,
+                    kind: kind.to_string(),
+                    ticket_key: ticket_key.to_string(),
+                    run_id: run_id.to_string(),
+                    link: link.clone(),
+                    at: now(),
+                };
+                if let Err(e) = nt::put_pending(&state.dynamo, table, team, &p).await {
+                    warn!(error = %e, "Pending notice not kept");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod unit {
+    use super::*;
+
+    #[test]
+    fn install_command_by_deployment() {
+        assert_eq!(
+            install_command_for(false, "https://api.example.org"),
+            "curl -fsSL https://coderhelm.com/install | sh"
+        );
+        assert_eq!(
+            install_command_for(true, "https://coderhelm.larkspur.example/"),
+            "curl -fsSL https://coderhelm.larkspur.example/runner/install.sh | sh -s -- --server https://coderhelm.larkspur.example"
+        );
+    }
+
+    fn o(executor: Executor, merged: bool, first: bool) -> Observed {
+        Observed {
+            executor,
+            merged,
+            first_try: first,
+            minutes_to_pr: Some(30),
+            tokens: 1000,
+            ended: true,
+            machine: "MacBook".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pools_compare_merges_and_hide_local_tokens() {
+        let cloud: Vec<Observed> = (0..10).map(|i| o(Executor::Cloud, i < 5, i < 3)).collect();
+        let local: Vec<Observed> = (0..10).map(|i| o(Executor::Local, i < 8, i < 6)).collect();
+        let mut c = pool(&cloud.iter().collect::<Vec<_>>(), true);
+        let mut l = pool(&local.iter().collect::<Vec<_>>(), false);
+        assert_eq!(c.tokens_per_merge, Some(2000));
+        assert_eq!(l.tokens_per_merge, None);
+        assert_eq!(l.machines, Some(1));
+        let f = compare(&mut c, &mut l);
+        assert_eq!(
+            (l.status, c.status),
+            (PoolStatus::Ahead, PoolStatus::Behind)
+        );
+        assert_eq!(f.len(), 1);
+        let mut few = pool(&local[..2].iter().collect::<Vec<_>>(), false);
+        compare(&mut c, &mut few);
+        assert_eq!(few.status, PoolStatus::Trying);
+    }
+
+    #[test]
+    fn held_files_dropped_leave_the_rest() {
+        use runner_api::upload::FileChange;
+        let f = |p: &str| FileChange {
+            path: p.into(),
+            mode: "100644".into(),
+            content_b64: Some("eA==".into()),
+        };
+        let a = Accepted {
+            commits: vec![
+                common::local_runs::store::AcceptedCommit {
+                    message: "one".into(),
+                    files: vec![f("src/a.ts"), f("README.md")],
+                },
+                common::local_runs::store::AcceptedCommit {
+                    message: "two".into(),
+                    files: vec![f("README.md")],
+                },
+            ],
+            ..Default::default()
+        };
+        let drop = BTreeSet::from(["README.md".to_string()]);
+        let kept = drop_held(&a, &drop).unwrap();
+        assert_eq!(kept.commits.len(), 1);
+        assert_eq!(kept.commits[0].files.len(), 1);
+        let all = BTreeSet::from(["README.md".to_string(), "src/a.ts".to_string()]);
+        assert!(drop_held(&a, &all).is_none());
+    }
+}

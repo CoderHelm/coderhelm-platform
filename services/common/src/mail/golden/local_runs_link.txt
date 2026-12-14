@@ -1,0 +1,13 @@
+From: "Acme CoderHelm" <notifications@notify.coderhelm.com>
+Subject: Acme CoderHelm: set up CoderHelm on your computer
+
+Set up CoderHelm on your computer
+
+You asked for the link to run your CoderHelm tickets on your own computer.
+
+Open it on the computer you code on: it shows the one command that installs CoderHelm there.
+
+Open the setup page: https://helm.example.org/settings/local-runs
+
+--
+Sent for the self-hosted CoderHelm install at helm.example.org; its links go only there. Questions go to its admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.

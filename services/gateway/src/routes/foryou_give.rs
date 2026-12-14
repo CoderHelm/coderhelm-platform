@@ -218,6 +218,10 @@ pub struct GiveBody {
     /// `start_after`: the order stands as it is.
     #[serde(default)]
     pub start_now: bool,
+    /// Where this one ticket runs: `local` (its assignee's machine, only
+    /// the assignee may pick it) or `cloud`. Absent: the usual rule.
+    #[serde(default, rename = "where")]
+    pub run_where: Option<String>,
 }
 
 /// POST /api/foryou/give — start CoderHelm on one of your sprint tickets.
@@ -229,6 +233,13 @@ pub async fn give(
     let allowed = claims.require_role(1);
     allowed.map_err(|_| refuse(StatusCode::FORBIDDEN, "Your role can't start runs."))?;
     let key = body.key.trim().to_string();
+    if body
+        .run_where
+        .as_deref()
+        .is_some_and(|w| !matches!(w, "local" | "cloud"))
+    {
+        return Err(refuse(StatusCode::BAD_REQUEST, "Where is local or cloud."));
+    }
     let (_, account, r) = own_ticket(&state, &claims, &key).await?;
     // A run already working on it: nothing doubles.
     let busy = r.runs.iter().any(|i| {
@@ -336,6 +347,11 @@ pub async fn give(
         })
         .await?
     };
+    // The one-off choice of where it runs, read when its Jira event starts
+    // the run (the ticket is the giver's own: they are its assignee).
+    if let Some(w) = body.run_where.as_deref() {
+        super::local_runs::remember_give_route(&state, team, &key, &claims.sub, w).await;
+    }
     // The run reads the order when it starts, which is after this.
     give_start::links_ignored(&state, team, &changed.change).await;
     give_start::links_written(&state, &claims, &changed.change).await;

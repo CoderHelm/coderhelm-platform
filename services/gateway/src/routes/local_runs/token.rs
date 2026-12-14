@@ -57,14 +57,15 @@ pub struct RunClaims {
 }
 
 fn sign<T: Serialize>(c: &T, secret: &str) -> String {
-    encode(&Header::default(), c, &EncodingKey::from_secret(secret.as_bytes()))
-        .expect("HS256 signing does not fail")
+    encode(
+        &Header::default(),
+        c,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .expect("HS256 signing does not fail")
 }
 
-fn read<T: for<'de> Deserialize<'de>>(token: &str, aud: &str, secret: &str, now: u64) -> Option<T>
-where
-    T: Expiring,
-{
+fn read<T: for<'de> Deserialize<'de> + Expiring>(token: &str, aud: &str, secret: &str, now: u64) -> Option<T> {
     let mut v = Validation::default();
     v.set_audience(&[aud]);
     v.validate_exp = false;
@@ -104,7 +105,8 @@ pub fn issue_runner(person: &str, team: &str, device: &str, secret: &str, now: u
 }
 
 pub fn read_runner(token: &str, secret: &str, now: u64) -> Option<RunnerClaims> {
-    read::<RunnerClaims>(token, RUNNER_AUDIENCE, secret, now).filter(|c| c.scope == runner_api::SCOPE)
+    read::<RunnerClaims>(token, RUNNER_AUDIENCE, secret, now)
+        .filter(|c| c.scope == runner_api::SCOPE)
 }
 
 /// A run token that expires with the lease (`lease_until`).
@@ -202,15 +204,19 @@ mod tests {
             NOW,
         );
         let c = read_run(&t, S, NOW + 1).unwrap();
-        assert_eq!((c.round, c.epoch, c.repo.as_str()), (2, 7, "larkspur/checkout"));
+        assert_eq!(
+            (c.round, c.epoch, c.repo.as_str()),
+            (2, 7, "larkspur/checkout")
+        );
         assert!(c.tools.iter().any(|t| t == "report_step"));
         assert!(!c.tools.iter().any(|t| t == "start_run"));
         assert!(read_runner(&t, S, NOW).is_none());
         // It dies with the lease.
         assert!(read_run(&t, S, NOW + 180).is_none());
         // A session or MCP token is neither.
+        let grant = super::super::mcp::run_grant(&c, "priya@larkspur.example", &Default::default());
         let mcp = crate::mcp_oauth::issue_access(
-            &crate::mcp_oauth::StoredGrant::default(),
+            &grant,
             &Default::default(),
             "https://api.example.org",
             S,

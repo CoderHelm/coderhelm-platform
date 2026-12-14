@@ -341,6 +341,16 @@ fn labels_of(issue: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The Jira account a Jira issue is assigned to.
+fn assignee_account_of(issue: &Value) -> &str {
+    issue
+        .get("fields")
+        .and_then(|f| f.get("assignee"))
+        .and_then(|a| a.get("accountId"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+}
+
 /// Who a Jira issue is assigned to, as the site shows them.
 fn assignee_of(issue: &Value) -> &str {
     issue
@@ -957,6 +967,12 @@ async fn process_jira_payload(
     // with the event) is kept, so the run reads it before it plans.
     super::ticket_comments::keep_jira_existing(state, team_id, ticket_key, payload).await;
 
+    // Who it's assigned to decides where it runs (local runs); a give may
+    // choose once. Assigning alone never reaches here: only the label or a
+    // give starts a run.
+    let (assignee_id, route_override) =
+        super::local_runs::ticket_route(state, team_id, ticket_key, assignee_account_of(issue))
+            .await;
     let message = WorkerMessage::Ticket(TicketMessage {
         team_id: team_id.to_string(),
         installation_id,
@@ -964,6 +980,8 @@ async fn process_jira_payload(
         ticket_id: ticket_key.to_string(),
         title: title.clone(),
         body: body_text,
+        assignee_id,
+        route_override,
         repo_owner: repo_owner.clone(),
         repo_name: repo_name.clone(),
         issue_number: 0,
@@ -1506,6 +1524,12 @@ async fn handle_jira_comment(
                     .unwrap_or_default()
             },
             ticket_type: common::messages::ticket_type_of_jira(issue),
+            assignee_id: super::local_runs::member_of_jira_account(
+                state,
+                team_id,
+                assignee_account_of(issue),
+            )
+            .await,
             resume_from: if resumes {
                 super::run_wake::resumed_from(run_item)
             } else {

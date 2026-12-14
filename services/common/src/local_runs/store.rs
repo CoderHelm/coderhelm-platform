@@ -114,6 +114,24 @@ pub struct Device {
     pub last_seen: i64,
     /// The last heartbeat as sent.
     pub beat: Option<PollRequest>,
+    #[serde(default)]
+    pub session: ConsentSession,
+}
+
+/// How the person was signed in when they allowed the machine: the
+/// machine's calls get the same member checks a session of theirs gets
+/// (sessions ended after `since`, their Okta or Microsoft link).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ConsentSession {
+    /// Epoch seconds of the consent.
+    #[serde(default)]
+    pub since: u64,
+    #[serde(default)]
+    pub via_okta: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub okta_sub: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entra: Option<String>,
 }
 
 impl Device {
@@ -662,6 +680,7 @@ impl Tables {
 
     /// A round's claim: the epoch goes up by one, only while nobody holds
     /// a live lease. Answers the new lease.
+    #[allow(clippy::too_many_arguments)]
     pub async fn claim_lease(
         &self,
         team: &str,
@@ -1011,6 +1030,13 @@ pub mod action {
     pub const RUN_TOKEN_CALL: &str = "run_token_call";
     pub const POLICY_CHANGED: &str = "local_runs_policy_changed";
     pub const KILL_SWITCH: &str = "local_runs_paused";
+    pub const RUNNER_ALLOWED: &str = "runner_allowed";
+    pub const RUNNER_DENIED: &str = "runner_denied";
+    pub const RUNNER_PAUSED: &str = "runner_paused";
+    pub const START_APPROVED: &str = "local_run_start_approved";
+    pub const WHERE_CHOSEN: &str = "local_run_where";
+    pub const HELD_DECIDED: &str = "local_run_held_files";
+    pub const RUNNER_REPORT: &str = "runner_report";
 }
 
 fn cond<T, E: std::fmt::Debug + std::fmt::Display + std::error::Error + 'static>(
@@ -1100,6 +1126,8 @@ pub struct Enrol {
     pub person_id: String,
     pub person_name: String,
     pub device_id: String,
+    #[serde(default)]
+    pub session: ConsentSession,
 }
 
 /// The gate's accepted commits, kept in the bucket for the landing (a

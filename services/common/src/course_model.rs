@@ -147,6 +147,59 @@ pub struct RunFact {
     /// Unix seconds since a question to a person has gone unanswered, 0 when none.
     #[serde(default)]
     pub asked_at: i64,
+    /// Where it runs, once local runs applied to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_on: Option<RunsOn>,
+}
+
+/// Where a run runs: a person's machine or CoderHelm's cloud.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunsOn {
+    /// `local` or `cloud`.
+    pub executor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<u32>,
+    /// Waiting for a machine that is offline.
+    #[serde(default)]
+    pub offline: bool,
+}
+
+impl RunsOn {
+    /// From a run record's local fields; `None` when local runs never
+    /// applied to it.
+    pub fn of_record(
+        executor: &str,
+        route_reason: &str,
+        local_state: &str,
+        machine: &str,
+        person: &str,
+        step: u32,
+        steps_total: u32,
+    ) -> Option<Self> {
+        if executor.is_empty() && route_reason.is_empty() {
+            return None;
+        }
+        let local = executor == "local";
+        let some = |v: &str| (!v.is_empty()).then(|| v.to_string());
+        Some(RunsOn {
+            executor: if local {
+                "local".into()
+            } else {
+                "cloud".into()
+            },
+            machine_name: if local { some(machine) } else { None },
+            person_name: if local { some(person) } else { None },
+            task: (local && steps_total > 0).then_some(step.max(1).min(steps_total)),
+            of: (local && steps_total > 0).then_some(steps_total),
+            offline: matches!(local_state, "waiting_for_machine" | "stopped_reporting"),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

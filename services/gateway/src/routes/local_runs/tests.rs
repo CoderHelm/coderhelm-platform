@@ -1,0 +1,973 @@
+//! Local runs end to end against the AWS stand-in and a GitHub stand-in: a
+//! runner connects, polls, claims, reports, uploads and finishes; a stale
+//! epoch is refused everywhere; the kill switch stops every machine; a
+//! removed machine or member is wiped. Invented data only.
+
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::Response;
+use axum::{Extension, Json};
+use common::local_runs::store::{Tables, Work, Write};
+use runner_api::enrol::{ConsentAnswer, EnrolStart, EnrolToken, Refresh};
+use runner_api::poll::{ClaudeInfo, PollRequest, RepoReadiness};
+use runner_api::progress::{Event, EventsPost, Summary};
+use runner_api::run::{Brief, ClaimRequest, FinishRequest, Limits, Outcome, PlanTask, RoundKind};
+use runner_api::upload::{diff_hash, encode, FileChange, UploadCommit, UploadKind, UploadRequest};
+use serde_json::{json, Value};
+
+use super::{dash, runner, tables};
+use crate::fake_aws;
+use crate::middleware::rate_limit::ClientIp;
+use crate::models::Claims;
+use crate::AppState;
+
+const TEAM: &str = "TEAM#larkspur";
+const PRIYA: &str = "USER#priya";
+const SAM: &str = "USER#sam";
+const ADMIN: &str = "USER#dana";
+const REPO: &str = "larkspur/checkout";
+const BASE: &str = "1111111111111111111111111111111111111111";
+
+async fn read(r: Response) -> (StatusCode, Value) {
+    let status = r.status();
+    let b = axum::body::to_bytes(r.into_body(), 4 << 20).await.unwrap();
+    (status, serde_json::from_slice(&b).unwrap_or(Value::Null))
+}
+
+fn claims(sub: &str, role: &str, login: Option<&str>) -> Claims {
+    serde_json::from_value(json!({
+        "sub": sub, "team_id": TEAM, "email": format!("{}@larkspur.example", &sub[5..]),
+        "role": role, "github_login": login, "exp": 4_000_000_000u64, "iat": 1u64,
+    }))
+    .unwrap()
+}
+
+fn member(f: &fake_aws::Fake, sub: &str, role: &str, login: Option<&str>, status: &str) {
+    let mut item = vec![
+        ("pk", json!(TEAM)),
+        ("sk", json!(sub)),
+        ("role", json!(role)),
+        ("status", json!(status)),
+        ("email", json!(format!("{}@larkspur.example", &sub[5..]))),
+    ];
+    if let Some(l) = login {
+        item.push(("github_login", json!(l)));
+    }
+    f.store.put("users", &item);
+}
+
+/// GitHub's permission and contents reads, answered here.
+async fn github(permission: Arc<Mutex<String>>) -> String {
+    use axum::routing::get;
+    let app = axum::Router::new()
+        .route(
+            "/repos/:o/:r/collaborators/:login/permission",
+            get(move || {
+                let p = permission.lock().unwrap().clone();
+                async move { Json(json!({ "role_name": p, "permission": p })) }
+            }),
+        )
+        .fallback(|| async { (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))) });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    url
+}
+
+fn bearer(tok: &str) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert(
+        axum::http::header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {tok}")).unwrap(),
+    );
+    h
+}
+
+fn beat() -> PollRequest {
+    PollRequest {
+        protocol: runner_api::PROTOCOL,
+        runner_version: "0.1.0".into(),
+        claude: ClaudeInfo {
+            version: "2.1.345".into(),
+            auth: runner_api::AuthKind::OrgPlan,
+        },
+        repos: vec![RepoReadiness {
+            repo: REPO.into(),
+            ready: true,
+            code: None,
+            tool: String::new(),
+        }],
+        free_slots: 1,
+        ..Default::default()
+    }
+}
+
+async fn seed_run(f: &fake_aws::Fake, state: &Arc<AppState>, run: &str, ticket: &str) {
+    f.store.put(
+        "runs",
+        &[
+            ("team_id", json!(TEAM)),
+            ("run_id", json!(run)),
+            ("repo_owner", json!("larkspur")),
+            ("repo_name", json!("checkout")),
+            ("ticket_id", json!(ticket)),
+            ("installation_id", json!(7)),
+            ("status", json!("running")),
+            ("title", json!("Show the order total")),
+            ("assignee_id", json!(PRIYA)),
+        ],
+    );
+    let t = tables(state);
+    t.put_work(&Work {
+        team_id: TEAM.into(),
+        person_id: PRIYA.into(),
+        run_id: run.into(),
+        round: 1,
+        kind: Some(RoundKind::Initial),
+        repo: REPO.into(),
+        ticket_key: ticket.into(),
+        installation_id: 7,
+        state: "queued".into(),
+        created_at: super::rfc(super::now()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let brief = Brief {
+        run_id: run.into(),
+        round: 1,
+        kind: RoundKind::Initial,
+        ticket_key: ticket.into(),
+        ticket_title: "Show the order total".into(),
+        ticket_body: String::new(),
+        repo: REPO.into(),
+        base_branch: "main".into(),
+        base_sha: BASE.into(),
+        plan_summary: "Add the total.".into(),
+        plan: vec![PlanTask {
+            id: "t1".into(),
+            title: "Total in the cart".into(),
+            detail: String::new(),
+            files: vec!["src/cart.ts".into()],
+            done: false,
+        }],
+        fix: None,
+        answers: vec![],
+        team_rules: vec![],
+        scope: vec![],
+        limits: Limits {
+            max_turns: 50,
+            wall_minutes: 30,
+            stall_minutes: 10,
+            model: String::new(),
+            commands: vec![],
+        },
+    };
+    t.put_blob(&Tables::blob_key(TEAM, run, 1, "brief"), &brief)
+        .await
+        .unwrap();
+}
+
+fn commit(path: &str, body: &str) -> Vec<UploadCommit> {
+    vec![UploadCommit {
+        message: "Show the order total".into(),
+        files: vec![FileChange {
+            path: path.into(),
+            mode: "100644".into(),
+            content_b64: Some(encode(body.as_bytes())),
+        }],
+    }]
+}
+
+fn diff_event(seq: u64, commits: &[UploadCommit]) -> Event {
+    Event {
+        seq,
+        at: super::rfc(super::now()),
+        summary: Summary::Diff {
+            hash: diff_hash(commits),
+            files: 1,
+        },
+    }
+}
+
+async fn post_events(
+    state: &Arc<AppState>,
+    tok: &str,
+    run: &str,
+    epoch: u64,
+    events: Vec<Event>,
+) -> (StatusCode, Value) {
+    read(
+        runner::events(
+            State(state.clone()),
+            bearer(tok),
+            Path(run.into()),
+            Json(EventsPost {
+                round: 1,
+                epoch,
+                events,
+            }),
+        )
+        .await,
+    )
+    .await
+}
+
+async fn upload(
+    state: &Arc<AppState>,
+    tok: &str,
+    run: &str,
+    epoch: u64,
+    commits: Vec<UploadCommit>,
+    hash: Option<String>,
+) -> (StatusCode, Value) {
+    let req = UploadRequest {
+        round: 1,
+        epoch,
+        kind: UploadKind::Final,
+        base_sha: BASE.into(),
+        diff_hash: hash.unwrap_or_else(|| diff_hash(&commits)),
+        commits,
+    };
+    read(
+        runner::upload(
+            State(state.clone()),
+            bearer(tok),
+            Path(run.into()),
+            Json(req),
+        )
+        .await,
+    )
+    .await
+}
+
+async fn poll(state: &Arc<AppState>, tok: &str, req: PollRequest) -> (StatusCode, Value) {
+    read(runner::poll(State(state.clone()), bearer(tok), Json(req)).await).await
+}
+
+/// Enrol a machine for Priya: start, consent, token. Answers (access,
+/// refresh, device id).
+async fn enrol(state: &Arc<AppState>, name: &str) -> (String, String, String) {
+    let start = EnrolStart {
+        machine_name: name.into(),
+        os_user: "priya".into(),
+        os: runner_api::Os::Macos,
+        arch: "arm64".into(),
+        runner_version: "0.1.0".into(),
+        server: String::new(),
+    };
+    let (s, started) = read(
+        runner::enrol_start(
+            State(state.clone()),
+            ClientIp("10.0.0.1".into()),
+            Json(start),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{started}");
+    let code = started["device_code"].as_str().unwrap().to_string();
+    let request = started["request_id"].as_str().unwrap().to_string();
+    // Before the person says yes: pending.
+    let (s, v) = read(
+        runner::enrol_token(
+            State(state.clone()),
+            Json(EnrolToken {
+                device_code: code.clone(),
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("authorization_pending"))
+    );
+    let priya = claims(PRIYA, "member", Some("priya-raman"));
+    let (s, view) = read(
+        dash::consent(
+            State(state.clone()),
+            Extension(priya.clone()),
+            Path(request.clone()),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        (s, view["state"].as_str(), view["github_linked"].as_bool()),
+        (StatusCode::OK, Some("pending"), Some(true))
+    );
+    assert_eq!(view["match_code"], started["match_code"]);
+    let (s, v) = read(
+        dash::answer_consent(
+            State(state.clone()),
+            Extension(priya),
+            Path(request),
+            Json(ConsentAnswer { allow: true }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        (s, v["state"].as_str()),
+        (StatusCode::OK, Some("allowed")),
+        "{v}"
+    );
+    let (s, tokens) = read(
+        runner::enrol_token(
+            State(state.clone()),
+            Json(EnrolToken {
+                device_code: code.clone(),
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{tokens}");
+    // Handed out once.
+    let (s, v) = read(
+        runner::enrol_token(State(state.clone()), Json(EnrolToken { device_code: code })).await,
+    )
+    .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("expired_token"))
+    );
+    (
+        tokens["access_token"].as_str().unwrap().into(),
+        tokens["refresh_token"].as_str().unwrap().into(),
+        tokens["device_id"].as_str().unwrap().into(),
+    )
+}
+
+async fn setup() -> (fake_aws::Fake, Arc<AppState>, Arc<Mutex<String>>) {
+    let f = fake_aws::start().await;
+    let state = fake_aws::state_all_tables(&f.url);
+    let permission = Arc::new(Mutex::new("write".to_string()));
+    let gh = github(permission.clone()).await;
+    std::env::set_var("CODERHELM_TEST_CLONE_TOKEN", "ghs_test_clone_token");
+    std::env::set_var("CODERHELM_TEST_INSTALLATION_TOKEN", "e2e-installation-token-larkspur");
+    std::env::set_var("CODERHELM_GITHUB_API", gh);
+    member(&f, PRIYA, "member", Some("priya-raman"), "active");
+    member(&f, SAM, "member", None, "active");
+    member(&f, ADMIN, "admin", Some("dana-k"), "active");
+    let on = runner_api::machines::PersonSettings {
+        on: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        tables(&state)
+            .save_settings(TEAM, PRIYA, &on, 0)
+            .await
+            .unwrap(),
+        Write::Done
+    );
+    (f, state, permission)
+}
+
+#[tokio::test]
+async fn a_runner_connects_claims_reports_uploads_and_finishes() {
+    let (f, state, _gh) = setup().await;
+    // No linked GitHub login: no machine.
+    {
+        let start = EnrolStart {
+            machine_name: "Sam's Laptop".into(),
+            os_user: "sam".into(),
+            os: runner_api::Os::Linux,
+            arch: "x86_64".into(),
+            runner_version: "0.1.0".into(),
+            server: String::new(),
+        };
+        let (_, started) = read(
+            runner::enrol_start(
+                State(state.clone()),
+                ClientIp("10.0.0.2".into()),
+                Json(start),
+            )
+            .await,
+        )
+        .await;
+        let request = started["request_id"].as_str().unwrap().to_string();
+        let (s, v) = read(
+            dash::answer_consent(
+                State(state.clone()),
+                Extension(claims(SAM, "member", None)),
+                Path(request),
+                Json(ConsentAnswer { allow: true }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("no_github_link"))
+        );
+    }
+    let (tok, _refresh, device) = enrol(&state, "Priya's MacBook").await;
+    seed_run(&f, &state, "RUN1", "SHOP-412").await;
+
+    // The poll offers the round to the ready machine.
+    let (s, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let offer = v["offers"][0].clone();
+    assert_eq!(
+        (offer["run_id"].as_str(), offer["ticket_key"].as_str()),
+        (Some("RUN1"), Some("SHOP-412"))
+    );
+    assert!(v["command"].is_null());
+
+    // Claim: epoch 1, a run token, a read-only clone grant, the brief.
+    let (s, claimed) = read(
+        runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN1".into()),
+            Json(ClaimRequest {
+                offer_id: offer["offer_id"].as_str().unwrap().into(),
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{claimed}");
+    assert_eq!(claimed["epoch"], 1);
+    assert_eq!(claimed["clone"]["token"], "ghs_test_clone_token");
+    assert_eq!(claimed["brief"]["plan"][0]["id"], "t1");
+    let run_token = claimed["run_token"].as_str().unwrap();
+    let rc =
+        super::token::read_run(run_token, &state.secrets.jwt_secret, super::now() as u64).unwrap();
+    assert_eq!(
+        (
+            rc.run.as_str(),
+            rc.epoch,
+            rc.device.as_str(),
+            rc.repo.as_str()
+        ),
+        ("RUN1", 1, device.as_str(), REPO)
+    );
+    // Claimed once.
+    let (s, _) = read(
+        runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN1".into()),
+            Json(ClaimRequest {
+                offer_id: offer["offer_id"].as_str().unwrap().into(),
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+
+    // Progress: each seq taken once; the wrong epoch is refused.
+    let good = commit(
+        "src/cart.ts",
+        "export const total = (xs: number[]) => xs.reduce((a, b) => a + b, 0);\n",
+    );
+    let start = Event {
+        seq: 1,
+        at: super::rfc(super::now()),
+        summary: Summary::Started {
+            claude_version: "2.1.345".into(),
+            model: "opus".into(),
+            only_coderhelm_mcp: true,
+        },
+    };
+    let (s, ack) = post_events(&state, &tok, "RUN1", 1, vec![start, diff_event(2, &good)]).await;
+    assert_eq!(
+        (s, ack["acked_seq"].as_u64(), ack["taken"].as_u64()),
+        (StatusCode::OK, Some(2), Some(2)),
+        "{ack}"
+    );
+    let (_, ack) = post_events(&state, &tok, "RUN1", 1, vec![diff_event(2, &good)]).await;
+    assert_eq!(ack["taken"], 0);
+    let (s, v) = post_events(&state, &tok, "RUN1", 5, vec![diff_event(3, &good)]).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::CONFLICT, Some("epoch_moved"))
+    );
+
+    // A path that is never uploaded, and a secret: refused, nothing queued.
+    let bad = commit(".github/workflows/ci.yml", "on: push\n");
+    post_events(&state, &tok, "RUN1", 1, vec![diff_event(3, &bad)]).await;
+    let (s, v) = upload(&state, &tok, "RUN1", 1, bad, None).await;
+    assert_eq!(
+        (s, v["verdict"].as_str()),
+        (StatusCode::OK, Some("refused")),
+        "{v}"
+    );
+    assert!(
+        v["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["code"] == "refused_path"),
+        "{v}"
+    );
+    let secret = commit("src/cart.ts", "const key = 'AKIAQWERTYUIOPASDFGH';\n");
+    post_events(&state, &tok, "RUN1", 1, vec![diff_event(4, &secret)]).await;
+    let (_, v) = upload(&state, &tok, "RUN1", 1, secret, None).await;
+    assert_eq!(v["verdict"], "refused");
+    assert!(
+        v["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["code"] == "secret"),
+        "{v}"
+    );
+    assert!(
+        !v.to_string().contains("AKIA"),
+        "the value is never said back"
+    );
+    // Not what the run reported: refused.
+    let (_, v) = upload(&state, &tok, "RUN1", 1, good.clone(), None).await;
+    assert!(
+        v["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["code"] == "hash_mismatch"),
+        "{v}"
+    );
+    assert!(
+        !f.store.sent().iter().any(|m| m.contains("\"LocalLand\"")),
+        "nothing landed yet"
+    );
+
+    // The reported work: accepted, and its landing is queued.
+    post_events(&state, &tok, "RUN1", 1, vec![diff_event(5, &good)]).await;
+    let (s, v) = upload(&state, &tok, "RUN1", 1, good, None).await;
+    assert_eq!(
+        (s, v["verdict"].as_str()),
+        (StatusCode::OK, Some("accepted")),
+        "{v}"
+    );
+    let landed: Vec<Value> = f
+        .store
+        .sent()
+        .iter()
+        .filter_map(|m| serde_json::from_str::<Value>(m).ok())
+        .filter(|m| m["type"] == "LocalLand")
+        .collect();
+    assert_eq!(landed.len(), 1, "{:?}", f.store.sent());
+    assert_eq!(landed[0]["epoch"], 1);
+    let key = landed[0]["upload_key"].as_str().unwrap();
+    assert!(f.store.object("bucket", key).is_some());
+
+    // The run page shows it.
+    let (s, view) = read(
+        dash::run_local(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+            Path("RUN1".into()),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        (s, view["executor"].as_str(), view["state"].as_str()),
+        (StatusCode::OK, Some("local"), Some("uploading")),
+        "{view}"
+    );
+    assert_eq!(view["machine_name"], "Priya's MacBook");
+    assert_eq!(view["can_choose_local"], true);
+    // A teammate sees the person, not the machine's own name.
+    let (_, other) = read(
+        dash::run_local(
+            State(state.clone()),
+            Extension(claims(SAM, "member", None)),
+            Path("RUN1".into()),
+        )
+        .await,
+    )
+    .await;
+    assert!(other.get("machine_name").is_none(), "{other}");
+
+    // Finish: the server checks the work; the lease is given back.
+    let (s, v) = read(
+        runner::finish(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN1".into()),
+            Json(FinishRequest {
+                round: 1,
+                epoch: 1,
+                outcome: Outcome::Done,
+                code: String::new(),
+                resets_at: String::new(),
+                readiness: None,
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        (s, v["next"].as_str()),
+        (StatusCode::OK, Some("checking")),
+        "{v}"
+    );
+    // The run token's lease is gone: it ends.
+    let rec = tables(&state)
+        .run_local(TEAM, "RUN1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(super::mcp::gate(&rc, Some(&rec), None, None).is_err());
+
+    // The person's card: their machine and the runs it did.
+    let (s, me) = read(
+        dash::me(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{me}");
+    assert_eq!(me["machines"][0]["device_id"], device.as_str());
+    assert_eq!(me["machines"][0]["state"], "ready");
+    assert_eq!(me["github_linked"], true);
+    assert_eq!(
+        me["install_command"],
+        "curl -fsSL https://coderhelm.com/install | sh"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_epoch_is_refused_everywhere_after_a_take_over() {
+    let (f, state, _gh) = setup().await;
+    let (tok, _refresh, _device) = enrol(&state, "Priya's MacBook").await;
+    seed_run(&f, &state, "RUN2", "SHOP-413").await;
+    let (_, v) = poll(&state, &tok, beat()).await;
+    let offer = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+    let (_, claimed) = read(
+        runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN2".into()),
+            Json(ClaimRequest { offer_id: offer }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(claimed["epoch"], 1);
+    // The cloud takes it: the epoch moves on.
+    let t = tables(&state);
+    assert_eq!(
+        t.take_over(TEAM, "RUN2", 1, "cloud:w", super::now(), &[])
+            .await
+            .unwrap(),
+        Write::Done
+    );
+    let good = commit("src/cart.ts", "x\n");
+    let (s, v) = post_events(&state, &tok, "RUN2", 1, vec![diff_event(1, &good)]).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::CONFLICT, Some("epoch_moved"))
+    );
+    let (s, _) = upload(&state, &tok, "RUN2", 1, good, None).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = read(
+        runner::finish(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN2".into()),
+            Json(FinishRequest {
+                round: 1,
+                epoch: 1,
+                outcome: Outcome::Done,
+                code: String::new(),
+                resets_at: String::new(),
+                readiness: None,
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    // Its heartbeat is told the run moved on, with no fresh token.
+    let mut b = beat();
+    b.held = vec![runner_api::poll::HeldRun {
+        run_id: "RUN2".into(),
+        round: 1,
+        epoch: 1,
+        acked_seq: 0,
+        alive: true,
+    }];
+    let (_, v) = poll(&state, &tok, b).await;
+    assert_eq!(v["leases"][0]["verdict"], "epoch_moved", "{v}");
+    assert!(v["leases"][0].get("run_token").is_none());
+    // And its run token is dead.
+    let rec = t.run_local(TEAM, "RUN2").await.unwrap().unwrap();
+    let rc = super::token::read_run(
+        claimed["run_token"].as_str().unwrap(),
+        &state.secrets.jwt_secret,
+        super::now() as u64,
+    )
+    .unwrap();
+    assert_eq!(
+        super::mcp::gate(&rc, Some(&rec), None, None),
+        Err(super::mcp::Gate::EpochMoved)
+    );
+}
+
+#[tokio::test]
+async fn the_kill_switch_stops_every_machine_and_refuses_uploads() {
+    let (f, state, _gh) = setup().await;
+    let (tok, _refresh, _device) = enrol(&state, "Priya's MacBook").await;
+    seed_run(&f, &state, "RUN3", "SHOP-414").await;
+    let (_, v) = poll(&state, &tok, beat()).await;
+    let offer = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+    read(
+        runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN3".into()),
+            Json(ClaimRequest { offer_id: offer }),
+        )
+        .await,
+    )
+    .await;
+    // A member can't pull it.
+    let (s, _) = read(
+        dash::kill(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", None)),
+            Json(runner_api::machines::KillSwitch { paused: true }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, v) = read(
+        dash::kill(
+            State(state.clone()),
+            Extension(claims(ADMIN, "admin", Some("dana-k"))),
+            Json(runner_api::machines::KillSwitch { paused: true }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        (s, v["paused"].as_bool()),
+        (StatusCode::OK, Some(true)),
+        "{v}"
+    );
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(v["command"]["do"], "stop_all", "{v}");
+    assert!(v["offers"].as_array().unwrap().is_empty());
+    let good = commit("src/cart.ts", "x\n");
+    post_events(&state, &tok, "RUN3", 1, vec![diff_event(1, &good)]).await;
+    let (s, v) = upload(&state, &tok, "RUN3", 1, good, None).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("paused"))
+    );
+    let audit = f
+        .store
+        .items("settings", TEAM)
+        .iter()
+        .any(|i| i.to_string().contains("local_runs_paused"));
+    assert!(audit, "the kill switch is in the audit log");
+    // Lifted: offers again.
+    read(
+        dash::kill(
+            State(state.clone()),
+            Extension(claims(ADMIN, "admin", Some("dana-k"))),
+            Json(runner_api::machines::KillSwitch { paused: false }),
+        )
+        .await,
+    )
+    .await;
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert!(v["command"].is_null(), "{v}");
+}
+
+#[tokio::test]
+async fn policy_saves_are_checked_and_versioned() {
+    use common::agent_policy::store::{PolicyStore, StoreError};
+    let (_f, state, _gh) = setup().await;
+    let admin = claims(ADMIN, "admin", Some("dana-k"));
+    let bad = runner_api::policy::LocalRunsPolicy {
+        fallback_minutes: 0,
+        ..Default::default()
+    };
+    let (s, _) =
+        read(dash::save_policy(State(state.clone()), Extension(admin.clone()), Json(bad)).await)
+            .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = read(
+        dash::save_policy(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", None)),
+            Json(Default::default()),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let good = runner_api::policy::LocalRunsPolicy {
+        fallback_minutes: 20,
+        repos: vec![REPO.into()],
+        ..Default::default()
+    };
+    let (s, v) =
+        read(dash::save_policy(State(state.clone()), Extension(admin), Json(good)).await).await;
+    assert_eq!(
+        (s, v["fallback_minutes"].as_u64()),
+        (StatusCode::OK, Some(20)),
+        "{v}"
+    );
+    // The stored policy moved on a version; a save over an older one is refused.
+    let st = common::agent_policy::store::DynamoStore::new(
+        state.dynamo.clone(),
+        state.config.settings_table_name.clone(),
+    );
+    let p = st.load(TEAM).await.unwrap();
+    assert!(p.version >= 1);
+    assert!(matches!(
+        st.save(TEAM, &p, p.version.saturating_sub(1)).await,
+        Err(StoreError::Conflict)
+    ));
+}
+
+#[tokio::test]
+async fn removed_machines_and_members_are_wiped() {
+    let (f, state, _gh) = setup().await;
+    let (tok, refresh, device) = enrol(&state, "Priya's MacBook").await;
+    // A refresh swaps both tokens; the replaced refresh used again removes
+    // the machine.
+    let (s, next) = read(
+        runner::refresh(
+            State(state.clone()),
+            Json(Refresh {
+                device_id: device.clone(),
+                refresh_token: refresh.clone(),
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{next}");
+    let (s, v) = read(
+        runner::refresh(
+            State(state.clone()),
+            Json(Refresh {
+                device_id: device.clone(),
+                refresh_token: refresh,
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("device_revoked"))
+    );
+    let (s, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("device_revoked"))
+    );
+    let d = tables(&state).device(TEAM, &device).await.unwrap().unwrap();
+    assert!(!d.active());
+
+    // A second machine; its person leaves the team.
+    let (tok2, _, device2) = enrol(&state, "Priya's Linux box").await;
+    let (s, _) = poll(&state, &tok2, beat()).await;
+    assert_eq!(s, StatusCode::OK);
+    super::runner::remove_person_devices(&state, TEAM, PRIYA, "dana@larkspur.example").await;
+    member(&f, PRIYA, "member", Some("priya-raman"), "invited");
+    let (s, v) = poll(&state, &tok2, beat()).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("device_revoked"))
+    );
+    assert!(!tables(&state)
+        .device(TEAM, &device2)
+        .await
+        .unwrap()
+        .unwrap()
+        .active());
+    let audit = f
+        .store
+        .items("settings", TEAM)
+        .iter()
+        .filter(|i| i.to_string().contains("runner_revoked"))
+        .count();
+    assert!(audit >= 2, "each removal is in the audit log");
+}
+
+#[tokio::test]
+async fn a_member_gone_from_the_team_is_answered_member_removed() {
+    let (f, state, _gh) = setup().await;
+    let (tok, _, device) = enrol(&state, "Priya's MacBook").await;
+    member(&f, PRIYA, "member", Some("priya-raman"), "invited");
+    let (s, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("member_removed"))
+    );
+    assert!(!tables(&state)
+        .device(TEAM, &device)
+        .await
+        .unwrap()
+        .unwrap()
+        .active());
+}
+
+#[tokio::test]
+async fn a_held_round_starts_when_its_person_says_yes() {
+    let (f, state, _gh) = setup().await;
+    let t = tables(&state);
+    let ask = runner_api::machines::PersonSettings {
+        on: true,
+        ask_before_start: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        t.save_settings(TEAM, PRIYA, &ask, 1).await.unwrap(),
+        Write::Done
+    );
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    seed_run(&f, &state, "RUN4", "SHOP-415").await;
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(v["offers"][0]["approved"], false, "{v}");
+    assert_eq!(
+        t.run_local(TEAM, "RUN4").await.unwrap().unwrap().state,
+        Some(runner_api::machines::LocalState::AwaitingStart)
+    );
+    // Only the person's own round.
+    let (s, _) = read(
+        dash::run_start(
+            State(state.clone()),
+            Extension(claims(SAM, "member", None)),
+            Path("RUN4".into()),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, v) = read(
+        dash::run_start(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+            Path("RUN4".into()),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(v["offers"][0]["approved"], true, "{v}");
+    let audit = f
+        .store
+        .items("settings", TEAM)
+        .iter()
+        .any(|i| i.to_string().contains("local_run_start_approved"));
+    assert!(audit);
+}

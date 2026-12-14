@@ -10,18 +10,18 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use aws_sdk_dynamodb::types::AttributeValue;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
-use aws_sdk_dynamodb::types::AttributeValue;
 use common::local_runs::gate;
 use common::local_runs::lease::local_holder;
 use common::local_runs::store::{
     action, Accepted, AcceptedCommit, Device, Enrol, RunRecord, Tables, Work, Write,
 };
 use runner_api::enrol::{EnrolStart, EnrolStarted, EnrolToken, Refresh, Tokens};
-use runner_api::machines::{Executor, LocalState, Notice};
+use runner_api::machines::{LocalState, Notice};
 use runner_api::poll::{
     Command, LeaseAnswer, LeaseVerdict, Offer, PersonState, PollRequest, PollResponse, WipeReason,
 };
@@ -58,10 +58,18 @@ fn n(v: impl ToString) -> AttributeValue {
 /// Read and check the runner's token, the device and the member.
 pub async fn caller(state: &AppState, headers: &HeaderMap) -> Result<Caller, Response> {
     let Some(tok) = super::bearer(headers) else {
-        return Err(fail(StatusCode::UNAUTHORIZED, ErrorCode::Unauthorized, "Sign this machine in: coderhelm setup"));
+        return Err(fail(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::Unauthorized,
+            "Sign this machine in: coderhelm setup",
+        ));
     };
     let Some(c) = token::read_runner(tok, &state.secrets.jwt_secret, now() as u64) else {
-        return Err(fail(StatusCode::UNAUTHORIZED, ErrorCode::Unauthorized, "The token isn't valid or has expired."));
+        return Err(fail(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::Unauthorized,
+            "The token isn't valid or has expired.",
+        ));
     };
     let t = tables(state);
     let device = match t.device(&c.team_id, &c.device).await {
@@ -72,21 +80,24 @@ pub async fn caller(state: &AppState, headers: &HeaderMap) -> Result<Caller, Res
     if !device.active() || device.person_id != c.sub {
         return Err(revoked());
     }
-    let member = match super::member(state, &c.team_id, &c.sub).await {
-        Ok(Some(m)) => m,
-        Ok(None) => {
-            // Gone from the team: the machine is removed, its runs go to
-            // the cloud, and it wipes on this answer.
+    // The member record and the session checks of the consent: removed
+    // from the team, sessions ended since, an SSO cut-off or an unlinked
+    // Okta or Microsoft identity all end the machine.
+    match super::live_member(state, &c.team_id, &c.sub, &device.session).await? {
+        Some(member) => Ok(Caller { device, member }),
+        None => {
             remove_device(state, &device, "member_removed", "system").await;
-            return Err(fail(StatusCode::FORBIDDEN, ErrorCode::MemberRemoved, "You're no longer on this team. This machine deletes CoderHelm's copies now."));
+            Err(member_gone())
         }
-        Err(e) => return Err(unavailable("Member record not read for a runner call", e)),
-    };
-    if let Err(r) = crate::routes::sign_in::check_member_session(state, &member).await {
-        drop(r);
-        return Err(fail(StatusCode::FORBIDDEN, ErrorCode::MemberRemoved, "Your CoderHelm access ended. This machine deletes CoderHelm's copies now."));
     }
-    Ok(Caller { device, member })
+}
+
+fn member_gone() -> Response {
+    fail(
+        StatusCode::FORBIDDEN,
+        ErrorCode::MemberRemoved,
+        "Your CoderHelm access ended. This machine deletes CoderHelm's copies now.",
+    )
 }
 
 fn revoked() -> Response {
@@ -106,14 +117,81 @@ pub async fn remove_device(state: &AppState, d: &Device, reason: &str, actor: &s
         return;
     }
     if let Ok(works) = t.works(&d.team_id, &d.person_id).await {
-        for w in works.iter().filter(|w| w.device == d.device_id || w.offer_device == d.device_id) {
-            if let Err(e) = super::send_to_cloud(state, &d.team_id, &w.run_id, w.round, reason).await {
+        for w in works
+            .iter()
+            .filter(|w| w.device == d.device_id || w.offer_device == d.device_id)
+        {
+            if let Err(e) =
+                super::send_to_cloud(state, &d.team_id, &w.run_id, w.round, reason).await
+            {
                 warn!(error = %e, run = %w.run_id, "Run not moved to the cloud after a removal");
             }
         }
     }
-    t.audit(&d.team_id, actor, action::RUNNER_REVOKED, "", &format!("{} ({reason})", d.machine_name))
-        .await;
+    t.audit(
+        &d.team_id,
+        actor,
+        action::RUNNER_REVOKED,
+        "",
+        &format!("{} ({reason})", d.machine_name),
+    )
+    .await;
+}
+
+/// The runner routes' per-address limit: generous for long polls and
+/// heartbeats, counted per instance (enrolment has its own shared limit).
+pub async fn rate_limit_runner(
+    ip: crate::middleware::rate_limit::ClientIp,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if crate::middleware::rate_limit::allow(&ip, "runner", 600, 60).is_err() {
+        return fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RateLimited,
+            "Too many calls from here. Wait a minute.",
+        );
+    }
+    next.run(req).await
+}
+
+/// `GET /runner/install.sh`: the runner's install script, for a
+/// self-hosted install's `curl ... | sh -s -- --server <url>`.
+pub async fn install_script() -> Response {
+    axum::response::IntoResponse::into_response((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/x-shellscript; charset=utf-8",
+        )],
+        INSTALL_SH,
+    ))
+}
+
+pub const INSTALL_SH: &str = include_str!("../../../../../scripts/runner/install.sh");
+
+/// Remove every active machine of a person (they left the team).
+pub async fn remove_person_devices(state: &AppState, team: &str, person: &str, actor: &str) {
+    match tables(state).devices(team).await {
+        Ok(devices) => {
+            for d in devices
+                .iter()
+                .filter(|d| d.person_id == person && d.active())
+            {
+                remove_device(state, d, "member_removed", actor).await;
+            }
+        }
+        Err(e) => warn!(error = %e, "Machines not read after a member was removed"),
+    }
+    // Rounds still waiting for a machine of theirs go to the cloud too.
+    if let Ok(works) = tables(state).works(team, person).await {
+        for w in works.iter().filter(|w| w.state != "claimed") {
+            if let Err(e) =
+                super::send_to_cloud(state, team, &w.run_id, w.round, "member_removed").await
+            {
+                warn!(error = %e, run = %w.run_id, "Run not moved to the cloud after a removal");
+            }
+        }
+    }
 }
 
 // ── Enrolment ───────────────────────────────────────────────────────────
@@ -133,20 +211,34 @@ fn clean(v: &str, max: usize) -> String {
     responses((status = 200, body = EnrolStarted), (status = 400, body = ErrorBody), (status = 429, body = ErrorBody)))]
 pub async fn enrol_start(
     State(state): State<Shared>,
-    headers: HeaderMap,
+    ip: crate::middleware::rate_limit::ClientIp,
     Json(req): Json<EnrolStart>,
 ) -> Response {
-    let ip = crate::middleware::rate_limit::client_ip(&headers);
-    if crate::middleware::rate_limit::allow(&ip, "runner_enrol", 20, 3600).is_err() {
-        return fail(StatusCode::TOO_MANY_REQUESTS, ErrorCode::RateLimited, "Too many machines asked to connect from here. Try again in an hour.");
+    if crate::middleware::rate_limit::allow_shared(&state, "runner_enrol", &ip.0, 20, 3600)
+        .await
+        .is_err()
+    {
+        return fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RateLimited,
+            "Too many machines asked to connect from here. Try again in an hour.",
+        );
     }
     let machine = clean(&req.machine_name, 80);
     let user = clean(&req.os_user, 64);
     if machine.is_empty() || user.is_empty() {
-        return fail(StatusCode::BAD_REQUEST, ErrorCode::Invalid, "Name the machine and its user.");
+        return fail(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::Invalid,
+            "Name the machine and its user.",
+        );
     }
     if user == "root" {
-        return fail(StatusCode::BAD_REQUEST, ErrorCode::Invalid, "Run CoderHelm as your own user, not root.");
+        return fail(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::Invalid,
+            "Run CoderHelm as your own user, not root.",
+        );
     }
     let request_id = ulid::Ulid::new().to_string();
     let secret = token::secret(token::DEVICE_CODE_PREFIX);
@@ -166,7 +258,9 @@ pub async fn enrol_start(
     if let Err(err) = tables(&state).put_enrol(&e).await {
         return unavailable("Consent request not saved", err);
     }
-    let app = common::public_urls::app_url_from_env().trim_end_matches('/').to_string();
+    let app = common::public_urls::app_url_from_env()
+        .trim_end_matches('/')
+        .to_string();
     let uri = format!("{app}/local-runs/connect");
     ok(EnrolStarted {
         device_code: format!("{secret}.{request_id}"),
@@ -203,16 +297,28 @@ pub async fn enrol_token(State(state): State<Shared>, Json(req): Json<EnrolToken
         Err(err) => return unavailable("Consent request not read", err),
     };
     use subtle::ConstantTimeEq;
-    if !bool::from(token::hash(secret).as_bytes().ct_eq(e.secret_hash.as_bytes())) {
+    if !bool::from(
+        token::hash(secret)
+            .as_bytes()
+            .ct_eq(e.secret_hash.as_bytes()),
+    ) {
         return pending(ErrorCode::ExpiredToken, "Start again: coderhelm setup");
     }
     let t_now = now();
     if e.expires < t_now && e.state != "allowed" {
-        return pending(ErrorCode::ExpiredToken, "The request expired. Start again: coderhelm setup");
+        return pending(
+            ErrorCode::ExpiredToken,
+            "The request expired. Start again: coderhelm setup",
+        );
     }
     match e.state.as_str() {
         "denied" => return pending(ErrorCode::AccessDenied, "The connection was declined."),
-        "taken" => return pending(ErrorCode::ExpiredToken, "This request was already used. Start again: coderhelm setup"),
+        "taken" => {
+            return pending(
+                ErrorCode::ExpiredToken,
+                "This request was already used. Start again: coderhelm setup",
+            )
+        }
         "allowed" => {}
         _ => {
             let fast = t_now - e.last_poll < runner_api::enrol::POLL_INTERVAL_SECS as i64 - 1;
@@ -222,7 +328,10 @@ pub async fn enrol_token(State(state): State<Shared>, Json(req): Json<EnrolToken
             return if fast {
                 pending(ErrorCode::SlowDown, "Poll more slowly.")
             } else {
-                pending(ErrorCode::AuthorizationPending, "Waiting for you to allow it in the browser.")
+                pending(
+                    ErrorCode::AuthorizationPending,
+                    "Waiting for you to allow it in the browser.",
+                )
             };
         }
     }
@@ -242,6 +351,7 @@ pub async fn enrol_token(State(state): State<Shared>, Json(req): Json<EnrolToken
         refresh_hash: token::hash(&refresh),
         refresh_until: t_now + runner_api::enrol::REFRESH_DAYS * 86_400,
         last_seen: t_now,
+        session: e.session.clone(),
         ..Default::default()
     };
     let mut taken = e.clone();
@@ -249,17 +359,32 @@ pub async fn enrol_token(State(state): State<Shared>, Json(req): Json<EnrolToken
     taken.device_id = device.device_id.clone();
     match t.update_enrol(&taken, "allowed").await {
         Ok(Write::Done) => {}
-        Ok(Write::Refused) => return pending(ErrorCode::ExpiredToken, "This request was already used."),
+        Ok(Write::Refused) => {
+            return pending(ErrorCode::ExpiredToken, "This request was already used.")
+        }
         Err(err) => return unavailable("Consent request not updated", err),
     }
     if let Err(err) = t.put_device(&device).await {
         return unavailable("Runner device not saved", err);
     }
     e.device_id = device.device_id.clone();
-    t.audit(&e.team_id, &format!("runner:{}", device.device_id), action::RUNNER_REGISTERED, "", &format!("{} ({})", e.machine_name, e.person_name)).await;
+    t.audit(
+        &e.team_id,
+        &format!("runner:{}", device.device_id),
+        action::RUNNER_REGISTERED,
+        "",
+        &format!("{} ({})", e.machine_name, e.person_name),
+    )
+    .await;
     info!(team = %e.team_id, device = %device.device_id, "Runner connected");
     ok(Tokens {
-        access_token: token::issue_runner(&e.person_id, &e.team_id, &device.device_id, &state.secrets.jwt_secret, t_now as u64),
+        access_token: token::issue_runner(
+            &e.person_id,
+            &e.team_id,
+            &device.device_id,
+            &state.secrets.jwt_secret,
+            t_now as u64,
+        ),
         expires_in: runner_api::enrol::ACCESS_SECS,
         refresh_token: refresh,
         device_id: device.device_id,
@@ -296,19 +421,29 @@ pub async fn refresh(State(state): State<Shared>, Json(req): Json<Refresh>) -> R
         return revoked();
     }
     if d.refresh_until < t_now {
-        return fail(StatusCode::UNAUTHORIZED, ErrorCode::Unauthorized, "This machine hasn't checked in for 7 days. Connect it again: coderhelm setup");
+        return fail(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::Unauthorized,
+            "This machine hasn't checked in for 7 days. Connect it again: coderhelm setup",
+        );
     }
-    match super::member(&state, &team, &d.person_id).await {
+    match super::live_member(&state, &team, &d.person_id, &d.session).await {
         Ok(Some(_)) => {}
         Ok(None) => {
             remove_device(&state, &d, "member_removed", "system").await;
-            return fail(StatusCode::FORBIDDEN, ErrorCode::MemberRemoved, "You're no longer on this team.");
+            return member_gone();
         }
-        Err(e) => return unavailable("Member record not read", e),
+        Err(r) => return r,
     }
     let next = token::secret(token::REFRESH_PREFIX);
     match t
-        .rotate_refresh(&team, &d.device_id, &given, &token::hash(&next), t_now + runner_api::enrol::REFRESH_DAYS * 86_400)
+        .rotate_refresh(
+            &team,
+            &d.device_id,
+            &given,
+            &token::hash(&next),
+            t_now + runner_api::enrol::REFRESH_DAYS * 86_400,
+        )
         .await
     {
         Ok(Write::Done) => {}
@@ -317,7 +452,13 @@ pub async fn refresh(State(state): State<Shared>, Json(req): Json<Refresh>) -> R
     }
     let team_name = String::new();
     ok(Tokens {
-        access_token: token::issue_runner(&d.person_id, &team, &d.device_id, &state.secrets.jwt_secret, t_now as u64),
+        access_token: token::issue_runner(
+            &d.person_id,
+            &team,
+            &d.device_id,
+            &state.secrets.jwt_secret,
+            t_now as u64,
+        ),
         expires_in: runner_api::enrol::ACCESS_SECS,
         refresh_token: next,
         device_id: d.device_id,
@@ -337,17 +478,14 @@ pub async fn signout(State(state): State<Shared>, headers: HeaderMap) -> Respons
         Ok(c) => c,
         Err(r) => return r,
     };
-    remove_device(&state, &c.device, "signed_out", &format!("runner:{}", c.device.device_id)).await;
-    axum::http::StatusCode::NO_CONTENT.into_response_ok()
-}
-
-trait NoContent {
-    fn into_response_ok(self) -> Response;
-}
-impl NoContent for StatusCode {
-    fn into_response_ok(self) -> Response {
-        axum::response::IntoResponse::into_response(self)
-    }
+    remove_device(
+        &state,
+        &c.device,
+        "signed_out",
+        &format!("runner:{}", c.device.device_id),
+    )
+    .await;
+    axum::response::IntoResponse::into_response(StatusCode::NO_CONTENT)
 }
 
 // ── The poll ───────────────────────────────────────────────────────────
@@ -379,7 +517,12 @@ pub fn person_state(
     }
 }
 
-async fn renew_held(state: &AppState, c: &Caller, team: &super::Team, req: &PollRequest) -> Vec<LeaseAnswer> {
+async fn renew_held(
+    state: &AppState,
+    c: &Caller,
+    team: &super::Team,
+    req: &PollRequest,
+) -> Vec<LeaseAnswer> {
     let t = tables(state);
     let holder = c.holder();
     let t_now = now();
@@ -411,7 +554,10 @@ async fn renew_held(state: &AppState, c: &Caller, team: &super::Team, req: &Poll
             });
             continue;
         }
-        match t.renew(&c.device.team_id, &h.run_id, &holder, h.epoch, t_now).await {
+        match t
+            .renew(&c.device.team_id, &h.run_id, &holder, h.epoch, t_now)
+            .await
+        {
             Ok(Write::Done) => {
                 let until = t_now + runner_api::LEASE_SECS;
                 out.push(LeaseAnswer {
@@ -441,7 +587,13 @@ fn moved(h: &runner_api::poll::HeldRun, why: &str) -> LeaseAnswer {
     }
 }
 
-fn run_token(state: &AppState, c: &Caller, rec: &RunRecord, team: &super::Team, until: i64) -> String {
+fn run_token(
+    state: &AppState,
+    c: &Caller,
+    rec: &RunRecord,
+    team: &super::Team,
+    until: i64,
+) -> String {
     token::issue_run(
         &c.device.person_id,
         &c.device.team_id,
@@ -459,7 +611,13 @@ fn run_token(state: &AppState, c: &Caller, rec: &RunRecord, team: &super::Team, 
 }
 
 /// Offers for this machine: the person's waiting rounds it can take now.
-async fn make_offers(state: &AppState, c: &Caller, team: &super::Team, req: &PollRequest, person: &PersonState) -> Vec<Offer> {
+async fn make_offers(
+    state: &AppState,
+    c: &Caller,
+    team: &super::Team,
+    req: &PollRequest,
+    person: &PersonState,
+) -> Vec<Offer> {
     let t = tables(state);
     let t_now = now();
     let works = match t.works(&c.device.team_id, &c.device.person_id).await {
@@ -473,43 +631,78 @@ async fn make_offers(state: &AppState, c: &Caller, team: &super::Team, req: &Pol
         .iter()
         .filter(|w| {
             (w.state == "claimed" && w.device == c.device.device_id)
-                || (w.state == "offered" && w.offer_device == c.device.device_id && w.offer_until >= t_now)
+                || (w.state == "offered"
+                    && w.offer_device == c.device.device_id
+                    && w.offer_until >= t_now)
         })
         .count() as u32;
     let mut offers = Vec::new();
     // Offers still open for this machine are said again.
-    for w in works.iter().filter(|w| w.state == "offered" && w.offer_device == c.device.device_id && w.offer_until >= t_now) {
+    for w in works.iter().filter(|w| {
+        w.state == "offered" && w.offer_device == c.device.device_id && w.offer_until >= t_now
+    }) {
         offers.push(offer_of(w));
     }
     if person.paused || !person.on || req.paused || team.paused() || !team.on() {
         return offers;
     }
-    let mut machine = c.device.for_route(busy);
+    // As this poll says it is now (the record holds the previous beat).
+    let mut now_dev = c.device.clone();
+    now_dev.beat = Some(req.clone());
+    let mut machine = now_dev.for_route(busy);
     machine.last_seen = t_now;
     machine.free_slots = req.free_slots.min(person.slots);
-    for w in works.iter().filter(|w| w.state == "queued" || (w.state == "offered" && w.offer_until < t_now)) {
+    for w in works
+        .iter()
+        .filter(|w| w.state == "queued" || (w.state == "offered" && w.offer_until < t_now))
+    {
         if machine.busy >= machine.free_slots {
             break;
         }
         if w.hold_until > t_now {
             continue;
         }
-        if !common::local_runs::route::ready_for(&machine, &w.repo, &team.policy.local_runs, t_now) {
+        if !common::local_runs::route::ready_for(&machine, &w.repo, &team.policy.local_runs, t_now)
+        {
             continue;
         }
         let offer_id = ulid::Ulid::new().to_string();
         let until = t_now + runner_api::OFFER_SECS;
-        match t.offer(w, &c.device.device_id, &offer_id, until, t_now).await {
+        match t
+            .offer(w, &c.device.device_id, &offer_id, until, t_now)
+            .await
+        {
             Ok(Write::Done) => {
                 machine.busy += 1;
                 let mut w2 = w.clone();
                 w2.offer_id = offer_id;
                 w2.offer_device = c.device.device_id.clone();
                 w2.offer_until = until;
+                // Held for the person's yes when they ask before each start.
+                let shown = if person.ask_before_start && !w.start_approved {
+                    "awaiting_start"
+                } else {
+                    "offered"
+                };
                 let _ = t
-                    .set_run(&w.team_id, &w.run_id, &[("local_state", s("offered")), ("runner_device", s(&c.device.device_id)), ("runner_machine", s(&c.device.machine_name))])
+                    .set_run(
+                        &w.team_id,
+                        &w.run_id,
+                        &[
+                            ("local_state", s(shown)),
+                            ("runner_device", s(&c.device.device_id)),
+                            ("runner_machine", s(&c.device.machine_name)),
+                        ],
+                    )
                     .await;
-                t.audit(&w.team_id, &format!("runner:{}", c.device.device_id), action::LOCAL_RUN_OFFERED, &w.run_id, &w.ticket_key).await;
+                t.audit(
+                    &w.team_id,
+                    &format!("runner:{}", c.device.device_id),
+                    action::LOCAL_RUN_OFFERED,
+                    &w.run_id,
+                    &w.ticket_key,
+                )
+                .await;
                 offers.push(offer_of(&w2));
             }
             Ok(Write::Refused) => {}
@@ -528,6 +721,7 @@ fn offer_of(w: &Work) -> Offer {
         ticket_key: w.ticket_key.clone(),
         repo: w.repo.clone(),
         expires_at: rfc(w.offer_until),
+        approved: w.start_approved,
     }
 }
 
@@ -540,15 +734,30 @@ async fn take_notices(state: &AppState, c: &Caller) -> Vec<Notice> {
         .table_name(&state.config.settings_table_name)
         .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
         .expression_attribute_values(":pk", s(&c.device.team_id))
-        .expression_attribute_values(":p", s(&format!("{}{}#", NOTICE_PREFIX, c.device.person_id)))
+        .expression_attribute_values(
+            ":p",
+            s(&format!(
+                "{}{}#",
+                common::local_runs::notify::NOTICE_PREFIX,
+                c.device.person_id
+            )),
+        )
         .limit(20)
         .send()
         .await;
     let Ok(r) = r else { return Vec::new() };
     let mut out = Vec::new();
     for i in r.items() {
-        let sk = i.get("sk").and_then(|v| v.as_s().ok()).cloned().unwrap_or_default();
-        let data = i.get("data").and_then(|v| v.as_s().ok()).cloned().unwrap_or_default();
+        let sk = i
+            .get("sk")
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_default();
+        let data = i
+            .get("data")
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_default();
         if let Ok(nt) = serde_json::from_str::<Notice>(&data) {
             out.push(nt);
         }
@@ -564,13 +773,14 @@ async fn take_notices(state: &AppState, c: &Caller) -> Vec<Notice> {
     out
 }
 
-/// Desktop notices waiting for a person's machines.
-pub const NOTICE_PREFIX: &str = "LOCAL_NOTICE#";
-
 /// The long poll and heartbeat.
 #[utoipa::path(post, path = "/api/runner/poll", tag = "Runner", request_body = PollRequest,
     responses((status = 200, body = PollResponse), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody)))]
-pub async fn poll(State(state): State<Shared>, headers: HeaderMap, Json(req): Json<PollRequest>) -> Response {
+pub async fn poll(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<PollRequest>,
+) -> Response {
     let c = match caller(&state, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
@@ -583,7 +793,10 @@ pub async fn poll(State(state): State<Shared>, headers: HeaderMap, Json(req): Js
     beat.toolchain.truncate(20);
     beat.repos.truncate(100);
     beat.held.truncate(10);
-    if let Ok(Write::Refused) = t.beat(&c.device.team_id, &c.device.device_id, &beat, now()).await {
+    if let Ok(Write::Refused) = t
+        .beat(&c.device.team_id, &c.device.device_id, &beat, now())
+        .await
+    {
         return revoked();
     }
     let team = match super::team(&state, &c.device.team_id).await {
@@ -593,13 +806,18 @@ pub async fn poll(State(state): State<Shared>, headers: HeaderMap, Json(req): Js
     if !team.on() {
         // Turned off for the team: the machine wipes.
         return ok(PollResponse {
-            command: Some(Command::Wipe { reason: WipeReason::LocalRunsOff }),
+            command: Some(Command::Wipe {
+                reason: WipeReason::LocalRunsOff,
+            }),
             team: team.state(),
             next_poll_ms: 300_000,
             ..Default::default()
         });
     }
-    let settings = t.settings_of(&c.device.team_id, &c.device.person_id).await.unwrap_or_default();
+    let settings = t
+        .settings_of(&c.device.team_id, &c.device.person_id)
+        .await
+        .unwrap_or_default();
     let person = person_state(&settings, &c.device, &team);
     let wait = req.wait_secs.min(runner_api::LONG_POLL_SECS);
     let started = std::time::Instant::now();
@@ -608,7 +826,8 @@ pub async fn poll(State(state): State<Shared>, headers: HeaderMap, Json(req): Js
         let offers = make_offers(&state, &c, &team, &req, &person).await;
         let notices = take_notices(&state, &c).await;
         let command = team.paused().then_some(Command::StopAll);
-        let done = !leases.is_empty() || !offers.is_empty() || !notices.is_empty() || command.is_some();
+        let done =
+            !leases.is_empty() || !offers.is_empty() || !notices.is_empty() || command.is_some();
         if done || started.elapsed().as_secs() >= wait {
             return ok(PollResponse {
                 offers,
@@ -617,7 +836,11 @@ pub async fn poll(State(state): State<Shared>, headers: HeaderMap, Json(req): Js
                 team: team.state(),
                 person: person.clone(),
                 notices,
-                next_poll_ms: if req.held.is_empty() { 1000 } else { runner_api::HEARTBEAT_SECS * 1000 },
+                next_poll_ms: if req.held.is_empty() {
+                    1000
+                } else {
+                    runner_api::HEARTBEAT_SECS * 1000
+                },
             });
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -648,17 +871,36 @@ pub async fn claim(
         Err(e) => return unavailable("Team policy not read for a claim", e),
     };
     if !team.on() || team.paused() {
-        return fail(StatusCode::FORBIDDEN, ErrorCode::Paused, "Runs on people's machines are paused for your team.");
+        return fail(
+            StatusCode::FORBIDDEN,
+            ErrorCode::Paused,
+            "Runs on people's machines are paused for your team.",
+        );
     }
     let w = match t.work(&team_id, &c.device.person_id, &run_id).await {
         Ok(Some(w)) => w,
-        Ok(None) => return fail(StatusCode::CONFLICT, ErrorCode::OfferGone, "That offer is gone."),
+        Ok(None) => {
+            return fail(
+                StatusCode::CONFLICT,
+                ErrorCode::OfferGone,
+                "That offer is gone.",
+            )
+        }
         Err(e) => return unavailable("Waiting round not read", e),
     };
     let t_now = now();
-    match t.take_offer(&w, &c.device.device_id, &req.offer_id, t_now).await {
+    match t
+        .take_offer(&w, &c.device.device_id, &req.offer_id, t_now)
+        .await
+    {
         Ok(Write::Done) => {}
-        Ok(Write::Refused) => return fail(StatusCode::CONFLICT, ErrorCode::OfferGone, "That offer is gone."),
+        Ok(Write::Refused) => {
+            return fail(
+                StatusCode::CONFLICT,
+                ErrorCode::OfferGone,
+                "That offer is gone.",
+            )
+        }
         Err(e) => return unavailable("Offer not taken", e),
     }
     let brief_key = Tables::blob_key(&team_id, &run_id, w.round, "brief");
@@ -666,7 +908,11 @@ pub async fn claim(
         Ok(Some(b)) => b,
         Ok(None) => {
             let _ = super::send_to_cloud(&state, &team_id, &run_id, w.round, "no_brief").await;
-            return fail(StatusCode::CONFLICT, ErrorCode::OfferGone, "That run went to the cloud.");
+            return fail(
+                StatusCode::CONFLICT,
+                ErrorCode::OfferGone,
+                "That run went to the cloud.",
+            );
         }
         Err(e) => return unavailable("Run brief not read", e),
     };
@@ -690,24 +936,38 @@ pub async fn claim(
         ("runner_machine", s(&c.device.machine_name)),
         ("local_base_sha", s(&brief.base_sha)),
     ];
-    let lease = match t.claim_lease(&team_id, &run_id, &holder, w.round, w.kind(), t_now, &extra).await {
+    let lease = match t
+        .claim_lease(&team_id, &run_id, &holder, w.round, w.kind(), t_now, &extra)
+        .await
+    {
         Ok(Some(l)) => l,
-        Ok(None) => return fail(StatusCode::CONFLICT, ErrorCode::EpochMoved, "Someone else holds this run."),
+        Ok(None) => {
+            return fail(
+                StatusCode::CONFLICT,
+                ErrorCode::EpochMoved,
+                "Someone else holds this run.",
+            )
+        }
         Err(e) => return unavailable("Lease not claimed", e),
     };
     // A repo-scoped, read-only token for the runner's own git.
     let (owner, name) = w.repo.split_once('/').unwrap_or(("", &w.repo));
     let body = common::hybrid::broker::MintBody {
         repositories: vec![name.to_string()],
-        permissions: [("contents".to_string(), "read".to_string()), ("metadata".to_string(), "read".to_string())]
-            .into_iter()
-            .collect(),
+        permissions: [
+            ("contents".to_string(), "read".to_string()),
+            ("metadata".to_string(), "read".to_string()),
+        ]
+        .into_iter()
+        .collect(),
         withheld: Vec::new(),
     };
     let (clone_token, expires_at) = match mint_read_token(&state, w.installation_id, &body).await {
         Ok(v) => v,
         Err(e) => {
-            let _ = t.release(&team_id, &run_id, &holder, lease.epoch, &[]).await;
+            let _ = t
+                .release(&team_id, &run_id, &holder, lease.epoch, &[])
+                .await;
             return unavailable("Clone token not minted", e);
         }
     };
@@ -719,7 +979,14 @@ pub async fn claim(
         ticket_key: w.ticket_key.clone(),
         ..Default::default()
     };
-    t.audit(&team_id, &format!("runner:{}", c.device.device_id), action::LOCAL_RUN_CLAIMED, &run_id, &format!("round {} epoch {}", w.round, lease.epoch)).await;
+    t.audit(
+        &team_id,
+        &format!("runner:{}", c.device.device_id),
+        action::LOCAL_RUN_CLAIMED,
+        &run_id,
+        &format!("round {} epoch {}", w.round, lease.epoch),
+    )
+    .await;
     schedule_check(&state, &team_id, &run_id, w.round, lease.epoch).await;
     ok(Claimed {
         run_id: run_id.clone(),
@@ -767,7 +1034,9 @@ pub async fn schedule_check(state: &AppState, team: &str, run: &str, round: u32,
         round,
         tick: common::local_runs::Tick::Check { epoch },
     });
-    let Ok(body) = serde_json::to_string(&msg) else { return };
+    let Ok(body) = serde_json::to_string(&msg) else {
+        return;
+    };
     if let Err(e) = state
         .sqs
         .send_message()
@@ -783,10 +1052,20 @@ pub async fn schedule_check(state: &AppState, team: &str, run: &str, round: u32,
 
 // ── Progress ───────────────────────────────────────────────────────────
 
-async fn held_run(state: &AppState, c: &Caller, run_id: &str, round: u32, epoch: u64) -> Result<RunRecord, Response> {
+async fn held_run(
+    state: &AppState,
+    c: &Caller,
+    run_id: &str,
+    round: u32,
+    epoch: u64,
+) -> Result<RunRecord, Response> {
     match tables(state).run_local(&c.device.team_id, run_id).await {
         Ok(Some(r)) if r.lease.is(&c.holder(), epoch) && r.round == round => Ok(r),
-        Ok(Some(_)) | Ok(None) => Err(fail(StatusCode::CONFLICT, ErrorCode::EpochMoved, "This run moved on.")),
+        Ok(Some(_)) | Ok(None) => Err(fail(
+            StatusCode::CONFLICT,
+            ErrorCode::EpochMoved,
+            "This run moved on.",
+        )),
         Err(e) => Err(unavailable("Run not read", e)),
     }
 }
@@ -806,7 +1085,11 @@ pub async fn events(
         Err(r) => return r,
     };
     if req.events.len() > runner_api::progress::MAX_EVENTS {
-        return fail(StatusCode::BAD_REQUEST, ErrorCode::Invalid, "At most 50 summaries a post.");
+        return fail(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::Invalid,
+            "At most 50 summaries a post.",
+        );
     }
     for e in &req.events {
         if let Some(why) = runner_api::progress::check(e) {
@@ -831,7 +1114,9 @@ pub async fn events(
         taken += 1;
         match &e.summary {
             Summary::Diff { hash, .. } => diff = Some(hash.clone()),
-            Summary::Limit { status, resets_at } if status == "rejected" => limit = Some(resets_at.clone()),
+            Summary::Limit { status, resets_at } if status == "rejected" => {
+                limit = Some(resets_at.clone())
+            }
             _ => {}
         }
     }
@@ -842,11 +1127,25 @@ pub async fn events(
         sets.push(("local_resets_at", s(r)));
     }
     match t
-        .fenced(&c.device.team_id, &run_id, &c.holder(), req.epoch, &sets, None)
+        .fenced(
+            &c.device.team_id,
+            &run_id,
+            &c.holder(),
+            req.epoch,
+            &sets,
+            None,
+        )
         .await
     {
-        Ok(Write::Done) => ok(EventsAck { acked_seq: last, taken }),
-        Ok(Write::Refused) => fail(StatusCode::CONFLICT, ErrorCode::EpochMoved, "This run moved on."),
+        Ok(Write::Done) => ok(EventsAck {
+            acked_seq: last,
+            taken,
+        }),
+        Ok(Write::Refused) => fail(
+            StatusCode::CONFLICT,
+            ErrorCode::EpochMoved,
+            "This run moved on.",
+        ),
         Err(e) => unavailable("Progress fence not written", e),
     }
 }
@@ -855,19 +1154,26 @@ pub async fn events(
 
 /// The text of the changed files at `base_sha`, from GitHub, for the secret
 /// scan's "new lines only".
-async fn before_texts(state: &AppState, installation_id: u64, repo: &str, base: &str, paths: &BTreeSet<String>) -> Result<HashMap<String, String>, String> {
+async fn before_texts(
+    state: &AppState,
+    installation_id: u64,
+    repo: &str,
+    base: &str,
+    paths: &BTreeSet<String>,
+) -> Result<HashMap<String, String>, String> {
     let mut out = HashMap::new();
     if paths.is_empty() {
         return Ok(out);
     }
-    let token = crate::auth::github_app::get_installation_token(state, installation_id)
-        .await
-        .map_err(|e| e.to_string())?;
+    let token = super::installation_token(state, installation_id).await?;
     for p in paths.iter().take(runner_api::upload::MAX_FILES) {
         let url = format!(
             "{}/repos/{repo}/contents/{}?ref={base}",
             super::github_api(),
-            p.split('/').map(|x| urlencoding::encode(x).into_owned()).collect::<Vec<_>>().join("/")
+            p.split('/')
+                .map(|x| urlencoding::encode(x).into_owned())
+                .collect::<Vec<_>>()
+                .join("/")
         );
         let r = state
             .http
@@ -881,7 +1187,8 @@ async fn before_texts(state: &AppState, installation_id: u64, repo: &str, base: 
         match r.status().as_u16() {
             200 => {
                 let b = r.bytes().await.map_err(|e| e.without_url().to_string())?;
-                if b.len() <= runner_api::upload::MAX_FILE_BYTES && !runner_api::upload::binary(&b) {
+                if b.len() <= runner_api::upload::MAX_FILE_BYTES && !runner_api::upload::binary(&b)
+                {
                     out.insert(p.clone(), String::from_utf8_lossy(&b).into_owned());
                 }
             }
@@ -937,7 +1244,11 @@ pub async fn upload(
         Err(e) => return unavailable("Team policy not read for an upload", e),
     };
     if !team.on() || team.paused() {
-        return fail(StatusCode::FORBIDDEN, ErrorCode::Paused, "Runs on people's machines are paused for your team; the upload wasn't taken.");
+        return fail(
+            StatusCode::FORBIDDEN,
+            ErrorCode::Paused,
+            "Runs on people's machines are paused for your team; the upload wasn't taken.",
+        );
     }
     let rec = match held_run(&state, &c, &run_id, req.round, req.epoch).await {
         Ok(r) => r,
@@ -946,16 +1257,31 @@ pub async fn upload(
     let t = tables(&state);
     let w = match t.work(&team_id, &c.device.person_id, &run_id).await {
         Ok(Some(w)) => w,
-        Ok(None) => return fail(StatusCode::CONFLICT, ErrorCode::EpochMoved, "This run moved on."),
+        Ok(None) => {
+            return fail(
+                StatusCode::CONFLICT,
+                ErrorCode::EpochMoved,
+                "This run moved on.",
+            )
+        }
         Err(e) => return unavailable("Waiting round not read", e),
     };
     let login = c.member.github_login.clone().unwrap_or_default();
     match super::github_permission(&state, w.installation_id, &w.repo, &login).await {
         Ok(p) if super::can_read(&p) => {}
-        Ok(_) => return fail(StatusCode::FORBIDDEN, ErrorCode::NotYours, "You can't read this repository on GitHub any more; the upload wasn't taken."),
+        Ok(_) => {
+            return fail(
+                StatusCode::FORBIDDEN,
+                ErrorCode::NotYours,
+                "You can't read this repository on GitHub any more; the upload wasn't taken.",
+            )
+        }
         Err(e) => return unavailable("GitHub access not checked", e),
     }
-    let brief: Option<Brief> = t.blob(&Tables::blob_key(&team_id, &run_id, req.round, "brief")).await.unwrap_or(None);
+    let brief: Option<Brief> = t
+        .blob(&Tables::blob_key(&team_id, &run_id, req.round, "brief"))
+        .await
+        .unwrap_or(None);
     let brief = match brief {
         Some(b) => b,
         None => return unavailable("Run brief not read", "missing"),
@@ -967,7 +1293,15 @@ pub async fn upload(
         .flat_map(|c| c.files.iter().map(|f| f.path.clone()))
         .filter_map(|p| runner_api::paths::normal(&p))
         .collect();
-    let before = match before_texts(&state, w.installation_id, &w.repo, &brief.base_sha, &changed).await {
+    let before = match before_texts(
+        &state,
+        w.installation_id,
+        &w.repo,
+        &brief.base_sha,
+        &changed,
+    )
+    .await
+    {
         Ok(b) => b,
         Err(e) => return unavailable("Base files not read for the gate", e),
     };
@@ -985,10 +1319,24 @@ pub async fn upload(
         },
     );
     let holder = c.holder();
-    let gate_json = serde_json::to_string(&outcome.notes.iter().chain(&outcome.flags).collect::<Vec<_>>()).unwrap_or_default();
+    let gate_json = serde_json::to_string(
+        &outcome
+            .notes
+            .iter()
+            .chain(&outcome.flags)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_default();
     if outcome.verdict == Verdict::Refused {
         let _ = t
-            .fenced(&team_id, &run_id, &holder, req.epoch, &[("local_state", s("refused")), ("local_gate", s(&gate_json))], None)
+            .fenced(
+                &team_id,
+                &run_id,
+                &holder,
+                req.epoch,
+                &[("local_state", s("refused")), ("local_gate", s(&gate_json))],
+                None,
+            )
             .await;
         let detail = outcome
             .notes
@@ -996,9 +1344,25 @@ pub async fn upload(
             .map(|n| format!("{}:{}", n.code, n.path))
             .collect::<Vec<_>>()
             .join(", ");
-        t.audit(&team_id, &format!("runner:{}", c.device.device_id), action::UPLOAD_REFUSED, &run_id, &detail).await;
+        t.audit(
+            &team_id,
+            &format!("runner:{}", c.device.device_id),
+            action::UPLOAD_REFUSED,
+            &run_id,
+            &detail,
+        )
+        .await;
         if outcome.notes.iter().any(|n| n.code == "secret") {
-            super::dash::notify(&state, &team_id, &c.device.person_id, runner_api::machines::Moment::Failed, "upload_refused", &w.ticket_key, &run_id).await;
+            super::dash::notify(
+                &state,
+                &team_id,
+                &c.device.person_id,
+                runner_api::machines::Moment::Failed,
+                "upload_refused",
+                &w.ticket_key,
+                &run_id,
+            )
+            .await;
         }
         return ok(UploadAnswer {
             verdict: Verdict::Refused,
@@ -1028,16 +1392,28 @@ pub async fn upload(
         (UploadKind::Final, _) => "uploading",
         (UploadKind::Checkpoint, _) => "running",
     };
-    let mut sets = vec![("local_gate", s(&gate_json)), ("local_state", s(state_word))];
+    let mut sets = vec![
+        ("local_gate", s(&gate_json)),
+        ("local_state", s(state_word)),
+    ];
     if req.kind == UploadKind::Final && outcome.verdict == Verdict::Held {
         sets.push(("local_held_upload", s(&key)));
     }
     if req.kind == UploadKind::Checkpoint {
         sets.push(("local_checkpoint", s(&key)));
     }
-    match t.fenced(&team_id, &run_id, &holder, req.epoch, &sets, None).await {
+    match t
+        .fenced(&team_id, &run_id, &holder, req.epoch, &sets, None)
+        .await
+    {
         Ok(Write::Done) => {}
-        Ok(Write::Refused) => return fail(StatusCode::CONFLICT, ErrorCode::EpochMoved, "This run moved on."),
+        Ok(Write::Refused) => {
+            return fail(
+                StatusCode::CONFLICT,
+                ErrorCode::EpochMoved,
+                "This run moved on.",
+            )
+        }
         Err(e) => return unavailable("Upload state not written", e),
     }
     if req.kind == UploadKind::Final && outcome.verdict == Verdict::Accepted {
@@ -1089,7 +1465,9 @@ pub async fn finish(
     let (next, local_state, to_cloud): (&str, LocalState, Option<&str>) = match req.outcome {
         Outcome::Done => match rec.state {
             Some(LocalState::HeldFiles) => ("waiting", LocalState::HeldFiles, None),
-            Some(LocalState::Uploading) | Some(LocalState::Checking) => ("checking", LocalState::Checking, None),
+            Some(LocalState::Uploading) | Some(LocalState::Checking) => {
+                ("checking", LocalState::Checking, None)
+            }
             // Done without an accepted final upload: nothing to push.
             _ => ("cloud", LocalState::MovedToCloud, Some("no_upload")),
         },
@@ -1097,7 +1475,9 @@ pub async fn finish(
         Outcome::Limit => {
             let set = t.settings_of(&team_id, &person).await.unwrap_or_default();
             match set.limit {
-                runner_api::machines::LimitChoice::Cloud => ("cloud", LocalState::MovedToCloud, Some("plan_limit")),
+                runner_api::machines::LimitChoice::Cloud => {
+                    ("cloud", LocalState::MovedToCloud, Some("plan_limit"))
+                }
                 _ => ("waiting", LocalState::Limit, None),
             }
         }
@@ -1105,13 +1485,28 @@ pub async fn finish(
         Outcome::NotReady => ("cloud", LocalState::MovedToCloud, Some("runner_not_ready")),
         Outcome::Failed => ("cloud", LocalState::MovedToCloud, Some("failed")),
     };
-    let mut sets = vec![("local_state", s(common::local_runs::store::state_str(local_state)))];
+    let mut sets = vec![(
+        "local_state",
+        s(common::local_runs::store::state_str(local_state)),
+    )];
     if !req.resets_at.is_empty() {
-        sets.push(("local_resets_at", s(&common::truncate_str(&req.resets_at, 40))));
+        sets.push((
+            "local_resets_at",
+            s(common::truncate_str(&req.resets_at, 40)),
+        ));
     }
-    match t.release(&team_id, &run_id, &c.holder(), req.epoch, &sets).await {
+    match t
+        .release(&team_id, &run_id, &c.holder(), req.epoch, &sets)
+        .await
+    {
         Ok(Write::Done) => {}
-        Ok(Write::Refused) => return fail(StatusCode::CONFLICT, ErrorCode::EpochMoved, "This run moved on."),
+        Ok(Write::Refused) => {
+            return fail(
+                StatusCode::CONFLICT,
+                ErrorCode::EpochMoved,
+                "This run moved on.",
+            )
+        }
         Err(e) => return unavailable("Lease not released", e),
     }
     match req.outcome {
@@ -1125,26 +1520,154 @@ pub async fn finish(
                     .unwrap_or(now() + 3600);
                 let _ = t.put_work(&w).await;
             }
-            super::dash::notify(&state, &team_id, &person, runner_api::machines::Moment::Limit, "limit", &ticket, &run_id).await;
+            super::dash::notify(
+                &state,
+                &team_id,
+                &person,
+                runner_api::machines::Moment::Limit,
+                "limit",
+                &ticket,
+                &run_id,
+            )
+            .await;
         }
         _ => {
             let _ = t.delete_work(&team_id, &person, &run_id).await;
         }
     }
     if req.outcome == Outcome::Parked {
-        super::dash::notify(&state, &team_id, &person, runner_api::machines::Moment::NeedsAnswer, "needs_answer", &ticket, &run_id).await;
+        super::dash::notify(
+            &state,
+            &team_id,
+            &person,
+            runner_api::machines::Moment::NeedsAnswer,
+            "needs_answer",
+            &ticket,
+            &run_id,
+        )
+        .await;
     }
     if let Some(reason) = to_cloud {
         if let Err(e) = super::send_to_cloud(&state, &team_id, &run_id, req.round, reason).await {
             warn!(error = %e, "Run not sent to the cloud after finish");
         }
     }
-    t.audit(&team_id, &format!("runner:{}", c.device.device_id), action::LOCAL_RUN_FINISHED, &run_id, &format!("{:?} {}", req.outcome, req.code)).await;
-    let _ = json!({});
+    t.audit(
+        &team_id,
+        &format!("runner:{}", c.device.device_id),
+        action::LOCAL_RUN_FINISHED,
+        &run_id,
+        &format!("{:?} {}", req.outcome, req.code),
+    )
+    .await;
     ok(Finished { next: next.into() })
 }
 
-/// Executor words for logs.
-pub fn executor_word(e: Executor) -> &'static str {
-    common::local_runs::store::executor_str(e)
+// ── A problem report ───────────────────────────────────────────────────
+
+/// The largest report taken.
+pub const REPORT_MAX: usize = 256 * 1024;
+
+/// What the support ticket's body holds of a report (the rest is kept with
+/// the team's files).
+const REPORT_IN_TICKET: usize = 7_000;
+
+/// A problem report from `coderhelm report`, sent after the person read the
+/// preview and said yes: scrubbed of secrets, kept for the team's admins,
+/// and filed with CoderHelm support only when they asked for that.
+#[utoipa::path(post, path = "/api/runner/report", tag = "Runner", request_body = runner_api::Report,
+    responses((status = 200, description = "{sent: true}"), (status = 400, body = ErrorBody), (status = 429, body = ErrorBody)))]
+pub async fn report(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<runner_api::Report>,
+) -> Response {
+    let c = match caller(&state, &headers).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if req.report.len() > REPORT_MAX {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::Invalid,
+            "The report is larger than 256 KB.",
+        );
+    }
+    if req.report.trim().is_empty() {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::Invalid,
+            "The report is empty.",
+        );
+    }
+    if crate::middleware::rate_limit::allow_shared(
+        &state,
+        "runner_report",
+        &c.device.device_id,
+        5,
+        3600,
+    )
+    .await
+    .is_err()
+    {
+        return fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RateLimited,
+            "Five reports an hour at most from one machine.",
+        );
+    }
+    let text = runner_api::scan::scrub(&req.report);
+    let team_id = c.device.team_id.clone();
+    let id = ulid::Ulid::new().to_string();
+    let t = tables(&state);
+    let key = format!(
+        "local-runs/{}/reports/{id}.json",
+        team_id.trim_start_matches("TEAM#")
+    );
+    let kept = json!({
+        "device_id": c.device.device_id,
+        "machine_name": c.device.machine_name,
+        "person_id": c.device.person_id,
+        "at": rfc(now()),
+        "forwarded": req.forward_to_coderhelm,
+        "report": text,
+    });
+    if let Err(e) = t.put_blob(&key, &kept).await {
+        return unavailable("Report not kept", e);
+    }
+    if req.forward_to_coderhelm {
+        let mut body: String = text.chars().take(REPORT_IN_TICKET).collect();
+        if body.len() < text.len() {
+            body.push_str("\n\n[The report is longer; the rest is kept with the team's files.]");
+        }
+        let ticket = crate::routes::support::NewTicket {
+            subject: format!(
+                "Runner report from {}",
+                common::truncate_str(&c.device.machine_name, 80)
+            ),
+            body,
+            priority: None,
+            page: Some("/settings/local-runs".into()),
+            item: None,
+            items: Vec::new(),
+            people: Vec::new(),
+        };
+        if let Err(e) = crate::routes::support::open_as(&state, &c.member, &ticket).await {
+            warn!(error = %e, "Runner report not filed with support");
+            return unavailable("Report not filed", e);
+        }
+    }
+    t.audit(
+        &team_id,
+        &format!("runner:{}", c.device.device_id),
+        action::RUNNER_REPORT,
+        "",
+        if req.forward_to_coderhelm {
+            "sent to CoderHelm support"
+        } else {
+            "kept for the team"
+        },
+    )
+    .await;
+    ok(json!({ "sent": true }))
 }

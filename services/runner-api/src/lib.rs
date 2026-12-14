@@ -124,6 +124,18 @@ impl ErrorBody {
     }
 }
 
+/// `POST /api/runner/report`: a problem report the person previewed and
+/// agreed to send (at most 256 KB; the server scrubs it again).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Report {
+    pub report: String,
+    /// Also file it with CoderHelm support; otherwise it is kept for the
+    /// team's admins only.
+    #[serde(default)]
+    pub forward_to_coderhelm: bool,
+}
+
 /// What makes a machine unable to take tickets, one code each (the
 /// dashboard has one line of words per code).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

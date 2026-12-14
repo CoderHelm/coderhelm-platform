@@ -1,13 +1,14 @@
 //! Local runs: the runner API (`/api/runner/*`, a machine's own token) and
 //! the dashboard's routes (`/api/local-runs/*`, `/api/runs/:id/local*`, a
 //! signed-in session). The rules live in `common::local_runs`; the wire
-//! types in the `runner-api` crate. Off for a team until a platform admin
-//! turns its `local_runs` flag on and an admin sets the policy.
+//! types in the `runner-api` crate. A team's policy allows them by default;
+//! each person opts in by installing the runner and turning it on.
 //!
 //! The dashboard's contract is its own OpenAPI document,
 //! `docs/api/local-runs.openapi.json` ([`openapi`]).
 
 pub mod dash;
+pub mod mcp;
 #[cfg(test)]
 pub mod openapi;
 pub mod runner;
@@ -28,8 +29,9 @@ use runner_api::{ErrorBody, ErrorCode};
 use crate::models::Claims;
 use crate::AppState;
 
-/// The routes, for the router and the OpenAPI test: `(method, path,
-/// handler)`, paths under `/api`.
+/// The routes, for the OpenAPI test: `(method, path, handler)`, paths
+/// under `/api`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/runner/enrol/start", "runner::enrol_start"),
     ("POST", "/runner/enrol/token", "runner::enrol_token"),
@@ -40,19 +42,43 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/runner/runs/:run_id/upload", "runner::upload"),
     ("POST", "/runner/runs/:run_id/finish", "runner::finish"),
     ("POST", "/runner/signout", "runner::signout"),
+    ("POST", "/runner/report", "runner::report"),
     ("GET", "/local-runs/me", "dash::me"),
     ("PUT", "/local-runs/me/settings", "dash::save_settings"),
     ("GET", "/local-runs/enrol/:request_id", "dash::consent"),
-    ("POST", "/local-runs/enrol/:request_id", "dash::answer_consent"),
+    (
+        "POST",
+        "/local-runs/enrol/:request_id",
+        "dash::answer_consent",
+    ),
     ("GET", "/local-runs/machines", "dash::machines"),
-    ("POST", "/local-runs/machines/:device_id/pause", "dash::pause_machine"),
-    ("DELETE", "/local-runs/machines/:device_id", "dash::remove_machine"),
+    (
+        "POST",
+        "/local-runs/machines/:device_id/pause",
+        "dash::pause_machine",
+    ),
+    (
+        "DELETE",
+        "/local-runs/machines/:device_id",
+        "dash::remove_machine",
+    ),
     ("GET", "/local-runs/policy", "dash::policy"),
     ("PUT", "/local-runs/policy", "dash::save_policy"),
     ("POST", "/local-runs/kill", "dash::kill"),
     ("GET", "/runs/:run_id/local", "dash::run_local"),
     ("POST", "/runs/:run_id/local/where", "dash::run_where"),
     ("POST", "/runs/:run_id/local/held", "dash::run_held"),
+    ("POST", "/runs/:run_id/local/start", "dash::run_start"),
+    ("GET", "/local-runs/foryou", "dash::foryou"),
+    ("GET", "/local-runs/learning", "dash::learning"),
+    ("GET", "/local-runs/notifications", "dash::notifications"),
+    (
+        "PUT",
+        "/local-runs/notifications",
+        "dash::save_notifications",
+    ),
+    ("POST", "/local-runs/send-link", "dash::send_link"),
+    ("POST", "/local-runs/ask-admin", "dash::ask_admin"),
 ];
 
 /// The tables and bucket.
@@ -105,24 +131,14 @@ pub async fn team_policy(state: &AppState, team: &str) -> Result<TeamPolicy, Str
     .await
 }
 
-/// The team's `local_runs` feature flag. A read failure is off.
-pub async fn flag_on(state: &AppState, team: &str) -> bool {
-    let kv = common::plugins::kv::Dynamo {
-        client: state.dynamo.clone(),
-        table: state.config.settings_table_name.clone(),
-    };
-    common::plugins::flag::local_runs_enabled(&kv, team).await
-}
-
-/// Where the team stands: flag, policy, kill switch.
+/// Where the team stands: its policy and kill switch.
 pub struct Team {
-    pub flag_on: bool,
     pub policy: TeamPolicy,
 }
 
 impl Team {
     pub fn on(&self) -> bool {
-        self.flag_on && self.policy.local_runs.on()
+        self.policy.local_runs.on()
     }
     pub fn paused(&self) -> bool {
         let now = chrono::Utc::now().to_rfc3339();
@@ -147,10 +163,8 @@ impl Team {
 }
 
 pub async fn team(state: &AppState, team_id: &str) -> Result<Team, String> {
-    let policy = team_policy(state, team_id).await?;
     Ok(Team {
-        flag_on: flag_on(state, team_id).await,
-        policy,
+        policy: team_policy(state, team_id).await?,
     })
 }
 
@@ -158,6 +172,33 @@ pub async fn team(state: &AppState, team_id: &str) -> Result<Team, String> {
 /// member of the team.
 pub async fn member(state: &AppState, team: &str, user: &str) -> Result<Option<Claims>, String> {
     crate::mcp_server::member_claims(state, team, user, "", 0).await
+}
+
+/// A member with the session checks of the consent that connected the
+/// machine (`since`, their Okta or Microsoft link): sessions ended since,
+/// an SSO cut-off or an unlinked identity fail as a session would.
+pub async fn live_member(
+    state: &AppState,
+    team: &str,
+    user: &str,
+    session: &common::local_runs::store::ConsentSession,
+) -> Result<Option<Claims>, Response> {
+    let mut m = match member(state, team, user).await {
+        Ok(Some(m)) => m,
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(unavailable("Member record not read", e)),
+    };
+    m.iat = session.since;
+    m.via_okta = session.via_okta;
+    m.okta_sub = session.okta_sub.clone();
+    m.entra = session.entra.clone();
+    if crate::routes::sign_in::check_member_session(state, &m)
+        .await
+        .is_err()
+    {
+        return Ok(None);
+    }
+    Ok(Some(m))
 }
 
 /// The person's display name, as the dashboard shows it.
@@ -176,9 +217,7 @@ pub async fn github_permission(
     if login.trim().is_empty() {
         return Ok("none".into());
     }
-    let token = crate::auth::github_app::get_installation_token(state, installation_id)
-        .await
-        .map_err(|e| e.to_string())?;
+    let token = installation_token(state, installation_id).await?;
     let url = format!(
         "{}/repos/{repo}/collaborators/{}/permission",
         github_api(),
@@ -207,6 +246,19 @@ pub async fn github_permission(
         .to_string())
 }
 
+/// The App's installation token (a test's fixed one, with a stand-in
+/// GitHub).
+pub async fn installation_token(state: &AppState, installation_id: u64) -> Result<String, String> {
+    if let Ok(fixed) = std::env::var("CODERHELM_TEST_INSTALLATION_TOKEN") {
+        if cfg!(test) || std::env::var("CODERHELM_LOCAL_TEST").is_ok() {
+            return Ok(fixed);
+        }
+    }
+    crate::auth::github_app::get_installation_token(state, installation_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// GitHub's API root (a test points it at a stand-in).
 pub fn github_api() -> String {
     std::env::var("CODERHELM_GITHUB_API").unwrap_or_else(|_| "https://api.github.com".into())
@@ -214,7 +266,10 @@ pub fn github_api() -> String {
 
 /// At least read.
 pub fn can_read(permission: &str) -> bool {
-    matches!(permission, "admin" | "maintain" | "write" | "triage" | "read")
+    matches!(
+        permission,
+        "admin" | "maintain" | "write" | "triage" | "read"
+    )
 }
 
 /// The bearer token of a request.
@@ -228,7 +283,10 @@ pub fn bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// Send a message to the worker's queue.
-pub async fn to_worker(state: &AppState, msg: &common::messages::WorkerMessage) -> Result<(), String> {
+pub async fn to_worker(
+    state: &AppState,
+    msg: &common::messages::WorkerMessage,
+) -> Result<(), String> {
     let body = serde_json::to_string(msg).map_err(|e| e.to_string())?;
     state
         .sqs
@@ -242,7 +300,13 @@ pub async fn to_worker(state: &AppState, msg: &common::messages::WorkerMessage) 
 }
 
 /// Ask the worker to move a run to the cloud.
-pub async fn send_to_cloud(state: &AppState, team: &str, run: &str, round: u32, reason: &str) -> Result<(), String> {
+pub async fn send_to_cloud(
+    state: &AppState,
+    team: &str,
+    run: &str,
+    round: u32,
+    reason: &str,
+) -> Result<(), String> {
     to_worker(
         state,
         &common::messages::WorkerMessage::LocalTick(common::local_runs::TickMessage {
@@ -255,6 +319,139 @@ pub async fn send_to_cloud(state: &AppState, team: &str, run: &str, round: u32, 
         }),
     )
     .await
+}
+
+/// A give's one-off choice of where its ticket runs, kept until its Jira
+/// event starts the run (15 minutes, as the give's own window).
+pub const GIVE_ROUTE_PREFIX: &str = "LOCAL_GIVE#";
+
+pub async fn remember_give_route(
+    state: &AppState,
+    team: &str,
+    ticket: &str,
+    owner: &str,
+    route: &str,
+) {
+    use aws_sdk_dynamodb::types::AttributeValue as A;
+    let r = state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.settings_table_name)
+        .item("pk", A::S(team.to_string()))
+        .item("sk", A::S(format!("{GIVE_ROUTE_PREFIX}{ticket}")))
+        .item("owner", A::S(owner.to_string()))
+        .item("route", A::S(route.to_string()))
+        .item(
+            "ttl",
+            A::N((now() + common::foryou::GIVE_WINDOW_SECS).to_string()),
+        )
+        .send()
+        .await;
+    if let Err(e) = r {
+        tracing::warn!(error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "Give route not kept");
+    }
+}
+
+/// The give's choice for `ticket`, taken once: `(owner, route)`.
+pub async fn take_give_route(
+    state: &AppState,
+    team: &str,
+    ticket: &str,
+) -> Option<(String, String)> {
+    use aws_sdk_dynamodb::types::AttributeValue as A;
+    let r = state
+        .dynamo
+        .delete_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", A::S(team.to_string()))
+        .key("sk", A::S(format!("{GIVE_ROUTE_PREFIX}{ticket}")))
+        .return_values(aws_sdk_dynamodb::types::ReturnValue::AllOld)
+        .send()
+        .await
+        .ok()?;
+    let i = r.attributes()?;
+    let g = |k: &str| {
+        i.get(k)
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let ttl: i64 = i
+        .get("ttl")
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    (ttl >= now()).then(|| (g("owner"), g("route")))
+}
+
+/// The member a tracker account is linked to (a proven link), as
+/// `USER#<id>`.
+pub async fn member_of_jira_account(state: &AppState, team: &str, account: &str) -> Option<String> {
+    use aws_sdk_dynamodb::types::AttributeValue as A;
+    if account.is_empty() {
+        return None;
+    }
+    let mut start = None;
+    loop {
+        let r = state
+            .dynamo
+            .query()
+            .table_name(&state.config.settings_table_name)
+            .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
+            .expression_attribute_values(":pk", A::S(team.to_string()))
+            .expression_attribute_values(":p", A::S(common::foryou::JIRA_LINK_PREFIX.to_string()))
+            .set_exclusive_start_key(start)
+            .send()
+            .await
+            .ok()?;
+        for i in r.items() {
+            let g = |k: &str| {
+                i.get(k)
+                    .and_then(|v| v.as_s().ok())
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            if g("account_id") == account
+                && common::foryou::LinkMethod::parse(&g("method")).is_proof()
+            {
+                let user = g("sk");
+                let user = user
+                    .strip_prefix(common::foryou::JIRA_LINK_PREFIX)
+                    .unwrap_or(&user);
+                return Some(format!(
+                    "USER#{}",
+                    user.strip_prefix("USER#").unwrap_or(user)
+                ));
+            }
+        }
+        start = r.last_evaluated_key().cloned();
+        start.as_ref()?;
+    }
+}
+
+/// The ticket's assignee as a member, and the give's one-off route (a
+/// `local` choice only when the giver is the assignee).
+pub async fn ticket_route(
+    state: &AppState,
+    team: &str,
+    ticket: &str,
+    assignee_account: &str,
+) -> (Option<String>, Option<String>) {
+    let assignee = member_of_jira_account(state, team, assignee_account).await;
+    let route = take_give_route(state, team, ticket)
+        .await
+        .and_then(|(owner, route)| route_override_for(&owner, &route, assignee.as_deref()));
+    (assignee, route)
+}
+
+/// A give's route as the run takes it: `cloud` from anyone who gave it,
+/// `local` only from its assignee.
+pub fn route_override_for(owner: &str, route: &str, assignee: Option<&str>) -> Option<String> {
+    match route {
+        "cloud" => Some("cloud".into()),
+        "local" if assignee == Some(owner) => Some("local".into()),
+        _ => None,
+    }
 }
 
 pub type Shared = Arc<AppState>;
