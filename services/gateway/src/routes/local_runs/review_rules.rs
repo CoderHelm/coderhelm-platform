@@ -139,10 +139,9 @@ mod tests {
         let v = fenced(&r);
         assert_eq!(v["note"], NOTE);
         assert_eq!(v["data"]["repo"], "acme/web");
-        assert!(listing()["inputSchema"]["properties"]
-            .as_object()
-            .unwrap()
-            .is_empty());
+        let props = listing()["inputSchema"]["properties"].clone();
+        assert_eq!(props.as_object().unwrap().len(), 1);
+        assert!(props.get("repo").is_some());
     }
 
     #[test]

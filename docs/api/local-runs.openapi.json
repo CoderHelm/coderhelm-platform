@@ -1892,6 +1892,24 @@
           }
         }
       },
+      "Dropped": {
+        "type": "object",
+        "description": "Why a mirrored item is refused.",
+        "required": [
+          "item",
+          "why"
+        ],
+        "properties": {
+          "item": {
+            "type": "string",
+            "description": "The item's name."
+          },
+          "why": {
+            "type": "string",
+            "description": "One plain reason."
+          }
+        }
+      },
       "EarlierStep": {
         "type": "object",
         "description": "An earlier step, as the brief lists it (not run by the runner: the\nworktree is set up by the run's own commands).",
@@ -2508,6 +2526,81 @@
           }
         }
       },
+      "InvItem": {
+        "type": "object",
+        "description": "A skill or helper agent the runner found (names and descriptions only).",
+        "required": [
+          "id",
+          "name",
+          "source"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "`user:acme-migrations` or `plugin:acme-tools:frontend-review`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "description": "`~/.claude/skills`, or the plugin and its version."
+          },
+          "description": {
+            "type": "string"
+          },
+          "has_scripts": {
+            "type": "boolean",
+            "description": "It has a `scripts/` folder."
+          },
+          "refused": {
+            "type": "string",
+            "description": "Why it can't be used (the scan's reason); empty when it can."
+          }
+        }
+      },
+      "InvMcp": {
+        "type": "object",
+        "description": "An MCP server the runner found.",
+        "required": [
+          "name",
+          "place"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "place": {
+            "$ref": "#/components/schemas/McpPlace"
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InvTool"
+            },
+            "description": "Its tools, when the runner could list them."
+          },
+          "needs_login": {
+            "type": "boolean",
+            "description": "A remote server not signed in for CoderHelm runs yet."
+          }
+        }
+      },
+      "InvTool": {
+        "type": "object",
+        "description": "One tool of a server, and whether its author marked it read only.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "read_only": {
+            "type": "boolean"
+          }
+        }
+      },
       "Isolation": {
         "type": "string",
         "description": "How a run is kept apart from the rest of the machine.",
@@ -2652,6 +2745,28 @@
           "file": {
             "type": "string",
             "description": "The name of the post's file part this item describes (refused for\nnow: [`FILES_NOT_TAKEN`])."
+          },
+          "local_review": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LocalReview",
+                "description": "`local_review`: the local self-review before upload (advisory)."
+              }
+            ]
+          },
+          "setup_used": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SetupUsed",
+                "description": "`setup_used`: what of the person's own setup the round used."
+              }
+            ]
           }
         },
         "additionalProperties": false
@@ -2788,6 +2903,48 @@
             "description": "The repository's own test, build and lint commands, as CoderHelm\nlearned them. The runner allows `Bash(<command>)` for each one that\npasses its own hard-deny list; it never allows anything else the\nserver sends."
           }
         }
+      },
+      "LocalFinding": {
+        "type": "object",
+        "description": "One finding of the local review, and what the fix pass did with it.",
+        "required": [
+          "id",
+          "file",
+          "severity",
+          "text"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "`f1`, `f2`, … in the order reported."
+          },
+          "file": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "severity": {
+            "$ref": "#/components/schemas/Severity"
+          },
+          "text": {
+            "type": "string"
+          },
+          "suggestion": {
+            "type": "string"
+          },
+          "fixed": {
+            "type": "boolean",
+            "description": "Fixed by the run before the upload."
+          },
+          "why_left": {
+            "type": "string",
+            "description": "Why Claude left it (`outside the ticket`), when it did."
+          }
+        },
+        "additionalProperties": false
       },
       "LocalForYou": {
         "type": "object",
@@ -2971,6 +3128,35 @@
           }
         }
       },
+      "LocalReview": {
+        "type": "object",
+        "description": "The `local_review` evidence item's body.",
+        "required": [
+          "findings"
+        ],
+        "properties": {
+          "findings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LocalFinding"
+            }
+          },
+          "fixed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ids of the findings fixed."
+          },
+          "tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tokens the review session used, on the person's own Claude plan.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "LocalRunsPolicy": {
         "type": "object",
         "description": "The block.",
@@ -3100,6 +3286,14 @@
             },
             "description": "Command shapes people may allow on their own machines (`make\ntest-integration *`). Empty: none. Never anything on the runner's\nhard-deny list (`crate::commands`): saving one is refused."
           },
+          "local_review": {
+            "type": "boolean",
+            "description": "The local self-review before upload (\"Review my change before it\nuploads\"): on for teams with local runs; each person can turn it\noff. Advisory: it never approves or blocks."
+          },
+          "own_setup": {
+            "$ref": "#/components/schemas/SetupPolicy",
+            "description": "\"People's own setup\": which parts of their own Claude setup people\nmay let runs use. Off until an admin turns it on."
+          },
           "ci_reproduce": {
             "type": "boolean",
             "description": "CI fix rounds on a machine reproduce the failing check first (the\nrunner reads the failing job at the pull request's commit and runs\nits test step; secrets and cloud sign-ins never reach it)."
@@ -3203,6 +3397,17 @@
           },
           "created_at": {
             "type": "string"
+          },
+          "setup": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SetupInventory",
+                "description": "What of the person's own Claude setup the machine has, for \"Use my\nsetup\" (names and descriptions only; shown to the person only)."
+              }
+            ]
           }
         }
       },
@@ -3250,6 +3455,32 @@
             "minimum": 0
           }
         }
+      },
+      "McpPick": {
+        "type": "object",
+        "description": "One MCP server a person picked, and the tools they picked of it.",
+        "required": [
+          "server"
+        ],
+        "properties": {
+          "server": {
+            "type": "string"
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "McpPlace": {
+        "type": "string",
+        "description": "Where an MCP server runs.",
+        "enum": [
+          "local",
+          "remote"
+        ]
       },
       "Me": {
         "type": "object",
@@ -3539,6 +3770,26 @@
           "preferred_machine": {
             "$ref": "#/components/schemas/PreferredMachine",
             "description": "Which machine gets new tickets."
+          },
+          "local_review": {
+            "type": "boolean",
+            "description": "\"Review my change before it uploads\": the local self-review. On\nunless the person turned it off (and the team allows it)."
+          },
+          "setup": {
+            "type": "object",
+            "description": "\"Use my setup\": per machine (device id), per repository\n(`owner/name`), what of the person's own setup runs may use. Off\nuntil they turn each item on.",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/components/schemas/RepoSetup"
+              },
+              "propertyNames": {
+                "type": "string"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         }
       },
@@ -3587,6 +3838,20 @@
               "$ref": "#/components/schemas/AllowedCommand"
             },
             "description": "Commands the person allowed on this machine that the team permits\n(the runner still drops anything on its hard-deny list)."
+          },
+          "local_review": {
+            "type": "boolean",
+            "description": "The local self-review before upload: the person's switch and the\nteam's, both on."
+          },
+          "setup": {
+            "type": "object",
+            "description": "This machine's \"Use my setup\" picks, per repository, within the\nteam's bounds.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/RepoSetup"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         }
       },
@@ -3708,6 +3973,17 @@
             "format": "int64",
             "description": "How long the server may hold the poll (at most\n[`crate::LONG_POLL_SECS`]); 0 answers at once.",
             "minimum": 0
+          },
+          "setup": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SetupInventory",
+                "description": "What of the person's own Claude setup this machine has, for \"Use my\nsetup\": names and descriptions only. Sent when it changed."
+              }
+            ]
           }
         }
       },
@@ -4132,6 +4408,55 @@
           "tool": {
             "type": "string",
             "description": "For `toolchain_missing`: the tool, as `node 20`."
+          }
+        }
+      },
+      "RepoSetup": {
+        "type": "object",
+        "description": "What a person lets runs of one repository use on one machine. All off\nby default.",
+        "properties": {
+          "skills": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Skill ids from the machine's inventory."
+          },
+          "skill_scripts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Skills whose `scripts/` come too (\"and its scripts\")."
+          },
+          "agents": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Helper agent ids."
+          },
+          "mcp": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpPick"
+            }
+          },
+          "claude_md": {
+            "type": "boolean",
+            "description": "The person's own CLAUDE.md, read by Claude before the team's rules."
+          },
+          "toolchain_install": {
+            "type": "boolean",
+            "description": "The runner runs `mise install` before Claude starts."
+          },
+          "private_hosts": {
+            "type": "boolean",
+            "description": "Runs may reach the hosts the team lists."
+          },
+          "auto_memory": {
+            "type": "boolean",
+            "description": "The person's auto memory, read only."
           }
         }
       },
@@ -4619,6 +4944,153 @@
           }
         },
         "additionalProperties": false
+      },
+      "SetupInventory": {
+        "type": "object",
+        "description": "What the machine has, as the runner lists it for \"Use my setup\". Names,\ndescriptions and counts only; never a file's contents.",
+        "properties": {
+          "skills": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InvItem"
+            }
+          },
+          "agents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InvItem"
+            }
+          },
+          "mcp": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InvMcp"
+            }
+          },
+          "claude_md_lines": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Lines in `~/.claude/CLAUDE.md`, when there is one.",
+            "minimum": 0
+          },
+          "memory": {
+            "type": "boolean",
+            "description": "The person has auto memory (`MEMORY.md`)."
+          },
+          "toolchains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Tool versions on the PATH (`node 22`), and whether `mise` is there."
+          },
+          "mise": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SetupKind": {
+        "type": "string",
+        "description": "A kind of item a team may allow.",
+        "enum": [
+          "skills",
+          "agents",
+          "mcp",
+          "claude_md",
+          "toolchains",
+          "memory"
+        ]
+      },
+      "SetupPolicy": {
+        "type": "object",
+        "description": "The team's bounds: \"People may use parts of their own Claude setup\".\nOff until an admin turns it on.",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "kinds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SetupKind"
+            },
+            "description": "Which kinds people may pick. Auto memory only when listed."
+          },
+          "mcp_servers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "MCP server names people may pick (`postgres-dev`); empty: none.\nOnly tools marked read-only are ever offered, whatever is listed."
+          },
+          "private_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Host patterns on the company network (`*.dev.acme.internal`) a\nperson may let runs reach; empty: none. People can't add their own."
+          }
+        }
+      },
+      "SetupUsed": {
+        "type": "object",
+        "description": "The `setup_used` evidence item's body: what of the person's setup the\nround used. No content, only names, hashes and counts.",
+        "properties": {
+          "skills": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsedItem"
+            }
+          },
+          "agents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsedItem"
+            }
+          },
+          "mcp": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsedMcp"
+            }
+          },
+          "private_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Host patterns the run was allowed to reach."
+          },
+          "claude_md": {
+            "type": "boolean"
+          },
+          "auto_memory": {
+            "type": "boolean"
+          },
+          "toolchain_install": {
+            "type": "boolean",
+            "description": "The runner ran `mise install` before Claude started."
+          },
+          "dropped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Dropped"
+            },
+            "description": "Picked items the round went on without, and why (\"linear needed a\nsign in\")."
+          }
+        },
+        "additionalProperties": false
+      },
+      "Severity": {
+        "type": "string",
+        "description": "How much a finding matters.",
+        "enum": [
+          "high",
+          "medium",
+          "low"
+        ]
       },
       "Skip": {
         "type": "object",
@@ -5153,6 +5625,10 @@
               "$ref": "#/components/schemas/AuthKind"
             },
             "description": "Credential kinds the team allows (empty: any)."
+          },
+          "own_setup": {
+            "$ref": "#/components/schemas/SetupPolicy",
+            "description": "\"People's own setup\": what people may let runs use. The runner\napplies it again to every pick."
           }
         }
       },
@@ -5306,6 +5782,66 @@
             }
           }
         }
+      },
+      "UsedItem": {
+        "type": "object",
+        "description": "A mirrored skill or agent, by name and a hash of its content.",
+        "required": [
+          "name",
+          "sha256"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string",
+            "description": "sha256 of the content, the first 16 hex characters."
+          },
+          "changed": {
+            "type": "boolean",
+            "description": "It changed since the person picked it (it still passed the scan)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "UsedMcp": {
+        "type": "object",
+        "description": "A mirrored MCP server, and the tools the round called.",
+        "required": [
+          "server"
+        ],
+        "properties": {
+          "server": {
+            "type": "string"
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsedTool"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "UsedTool": {
+        "type": "object",
+        "description": "An MCP tool called, and how often.",
+        "required": [
+          "name",
+          "calls"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "calls": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "Verdict": {
         "type": "string",
