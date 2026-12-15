@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use common::local_runs::store::Tables;
 use runner_api::run::Brief;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::{tables, Shared};
 use crate::models::Claims;

@@ -3255,7 +3255,8 @@ async fn run_passes(
                 .recall_context(&format!("{} {} {}", msg.title, msg.body, msg.repo_name), 5)
                 .await;
             let coder = record_memory_use(state, msg, run_id, mem).await;
-            (ctx, coder.text, coder.ids())
+            let ids = coder.ids();
+            (ctx, coder.text, ids)
         }
         None => (String::new(), String::new(), Vec::new()),
     };
