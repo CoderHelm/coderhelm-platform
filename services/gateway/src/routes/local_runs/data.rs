@@ -1032,18 +1032,36 @@ mod tests {
     use super::*;
 
     fn source(id: &str, kind: Kind, repos: &[&str]) -> Source {
-        let mut s: Source = serde_json::from_value(json!({
-            "id": id, "kind": kind, "name": id, "url": "",
-        }))
-        .unwrap_or_else(|_| Source::default());
-        s.id = id.into();
-        s.name = id.into();
-        s.kind = kind;
-        s.enabled = true;
-        s.status = "ready".into();
-        s.repos = repos.iter().map(|r| r.to_string()).collect();
-        s.hidden_fields = vec!["email".into()];
-        s
+        Source {
+            id: id.into(),
+            kind,
+            name: id.into(),
+            url: String::new(),
+            auth: common::live::api::AuthStyle::parse(""),
+            key_sealed: String::new(),
+            key_hint: String::new(),
+            enabled: true,
+            setup_complete: true,
+            status: "ready".into(),
+            status_message: String::new(),
+            has_mutations: false,
+            kinds: None,
+            schema_available: false,
+            samples: Vec::new(),
+            hidden_fields: vec!["email".into()],
+            repos: repos.iter().map(|r| r.to_string()).collect(),
+            last_checked_at: String::new(),
+            created_at: String::new(),
+            created_by: String::new(),
+            aws: None,
+            header_name: String::new(),
+            fixed_headers: Vec::new(),
+            paths: Vec::new(),
+            user: String::new(),
+            indexes: Vec::new(),
+            instructions: String::new(),
+            network: String::new(),
+        }
     }
 
     fn claims(data: &DataClaims) -> RunClaims {
@@ -1244,13 +1262,36 @@ mod tests {
     #[test]
     fn an_ask_becomes_an_approval_card_never_a_laptop_prompt() {
         use common::agent_policy::approvals::Approval;
+        use common::agent_policy::approvals::Status;
+        use common::agent_policy::model::{Agent, CallKind, DecidedBy, Risk};
         use common::agent_policy::Outcome;
-        let approval: Approval = serde_json::from_value(json!({
-            "id": "apr_1", "team": "TEAM#acme", "agent": "coder", "tool": "linear__list_issues",
-            "kind": "mcp", "status": "pending", "risk": "read", "created_at": "2026-12-15T10:00:00Z",
-            "expires_at": "2026-12-15T11:00:00Z"
-        }))
-        .unwrap_or_default();
+        let approval = Approval {
+            id: "apr_1".into(),
+            status: Status::Pending,
+            agent: Agent::Coder,
+            kind: CallKind::Mcp,
+            tool: "linear__list_issues".into(),
+            server: Some("linear".into()),
+            repo: Some("acme/web".into()),
+            command: None,
+            run_id: "RUN1".into(),
+            thread_id: String::new(),
+            requested_for: String::new(),
+            args: json!({}),
+            args_hash: "h".into(),
+            risk: Some(Risk::Read),
+            why: String::new(),
+            asked_because: DecidedBy::Default { risk: Risk::Read },
+            reason: "This connection asks first.".into(),
+            created_at: "2026-12-15T10:00:00.000Z".into(),
+            expires_at: "2099-12-15T11:00:00.000Z".into(),
+            decided_by: String::new(),
+            decided_via: None,
+            decided_at: None,
+            choice: None,
+            note: String::new(),
+            rule_id: String::new(),
+        };
         let g = gated(Outcome::Pending {
             approval: Box::new(approval),
             message: "ask".into(),
@@ -1267,10 +1308,11 @@ mod tests {
     #[test]
     fn write_tools_of_a_connection_are_refused() {
         use common::mcp_remote::client::RemoteTool;
-        let s: common::mcp_remote::store::ServerRecord = serde_json::from_value(
-            json!({ "id": "linear", "name": "Linear", "url": "https://mcp.linear.example" }),
-        )
-        .unwrap_or_default();
+        let s = common::mcp_remote::store::ServerRecord::new(
+            "linear",
+            "Linear",
+            "https://mcp.linear.example",
+        );
         let read = RemoteTool {
             name: "list_issues".into(),
             title: None,
