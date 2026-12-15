@@ -416,7 +416,7 @@ pub async fn foryou_rows(
             &v.needs_you,
             &claims.sub,
             viewer_name,
-            &app,
+            app,
         ));
     }
     out
