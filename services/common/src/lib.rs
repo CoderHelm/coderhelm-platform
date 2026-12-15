@@ -916,3 +916,4 @@ mod tests {
 /// code; a plan grown up (milestones, sources, settings, forecast, decisions).
 pub mod voyage;
 pub mod voyage_run;
+pub mod voyage_store;
