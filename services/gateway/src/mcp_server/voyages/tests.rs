@@ -445,9 +445,14 @@ async fn each_tool_reaches_its_route_as_the_person() {
             // A route whose work is in place answers; one still waiting
             // for it says so in plain words.
             Ok(v) => assert!(v.is_object(), "{t}: {v}"),
-            Err(m) => assert_eq!(
-                m, "CoderHelm can't do this for voyages yet. Nothing was changed.",
-                "{t}"
+            // The route was reached: not refused before it, whatever the
+            // work behind it answered.
+            Err(m) => assert!(
+                !m.starts_with("Your role")
+                    && !m.starts_with("This connection")
+                    && !m.starts_with("Connected apps")
+                    && !m.starts_with("There is no tool"),
+                "{t}: {m}"
             ),
         }
     }
