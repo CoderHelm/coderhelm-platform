@@ -89,11 +89,9 @@ pub async fn act(
     Err(StatusCode::NOT_IMPLEMENTED)
 }
 
-/// Fills the project manager's parts of a loaded voyage: forecast, needs you,
-/// lanes, since yesterday, risks, scope and sync. `get` calls it.
-pub async fn enrich(state: &Arc<AppState>, claims: &Claims, voyage: &mut Voyage) {}
-
-/// The capacity strip of the list: the cloud, each laptop, people, tokens.
-pub async fn capacity(state: &Arc<AppState>, claims: &Claims) -> Vec<CapacityTile> {
-    Vec::new()
-}
+/// The project manager's parts (forecast, needs you, lanes, since yesterday,
+/// risks, scope) and the capacity strip live in `pm.rs`, kept beside this
+/// file and re-exported here.
+#[path = "pm.rs"]
+pub mod pm;
+pub use pm::{capacity, enrich};

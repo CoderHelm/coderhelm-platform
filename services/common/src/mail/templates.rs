@@ -483,6 +483,82 @@ const LOCAL_DIGEST_ITEMS: Items = Items {
     extras: false,
 };
 
+/// Why a person gets a voyage's daily digest.
+pub const VOYAGE_DIGEST_REASON: &[&str] = &["owner", "chosen"];
+
+macro_rules! voyage_digest_params {
+    ($($n:literal),*) => {
+        &[
+            p("voyage", Kind::Line(120)),
+            p("date", Kind::Line(40)),
+            p("likely", Kind::Line(40)),
+            optional("p80", Kind::Line(40)),
+            optional("moved", Kind::Line(200)),
+            p("merged", Kind::Number),
+            p("total", Kind::Number),
+            p("tokens", Kind::Line(20)),
+            optional("tokens_yesterday", Kind::Line(20)),
+            optional("budget", Kind::Line(20)),
+            optional("laptop_tokens", Kind::Line(20)),
+            p("needs", Kind::Number),
+            p("stuck", Kind::Number),
+            p("since", Kind::Number),
+            p("reason", Kind::OneOf(VOYAGE_DIGEST_REASON)),
+            p("link", Kind::Link),
+            secret("unsubscribe", Kind::Link),
+            optional("settings", Kind::Link),
+            $(
+                optional(concat!("need", $n, "_title"), Kind::Line(200)),
+                optional(concat!("need", $n, "_repo"), Kind::Line(100)),
+                optional(concat!("need", $n, "_link"), Kind::Link),
+                optional(concat!("need", $n, "_note"), Kind::Line(300)),
+                optional(concat!("need", $n, "_pull"), Kind::PullLink),
+                optional(concat!("stuck", $n, "_title"), Kind::Line(200)),
+                optional(concat!("stuck", $n, "_repo"), Kind::Line(100)),
+                optional(concat!("stuck", $n, "_link"), Kind::Link),
+                optional(concat!("stuck", $n, "_note"), Kind::Line(300)),
+                optional(concat!("stuck", $n, "_pull"), Kind::PullLink),
+                optional(concat!("since", $n, "_title"), Kind::Line(200)),
+                optional(concat!("since", $n, "_repo"), Kind::Line(100)),
+                optional(concat!("since", $n, "_link"), Kind::Link),
+            )*
+        ]
+    };
+}
+
+const fn voyage_list(
+    heading: &'static str,
+    prefix: &'static str,
+    total: &'static str,
+    none: &'static str,
+    extras: bool,
+) -> Items {
+    Items {
+        heading,
+        prefix,
+        max: LIST_MAX,
+        by_repo: false,
+        why: &[],
+        total,
+        more: "link",
+        none,
+        count_only: "",
+        legacy: "",
+        legacy_lead: "",
+        extras,
+    }
+}
+
+const VOYAGE_NEEDS: Items = voyage_list("Needs you", "need", "needs", "Nothing waits on you.", true);
+const VOYAGE_STUCK: Items = voyage_list("Stuck", "stuck", "stuck", "", true);
+const VOYAGE_SINCE: Items = voyage_list(
+    "Since yesterday",
+    "since",
+    "since",
+    "Nothing changed since yesterday.",
+    false,
+);
+
 pub const TEMPLATES: &[Template] = &[
     Template {
         id: "test_email",
@@ -993,6 +1069,40 @@ pub const TEMPLATES: &[Template] = &[
             Part::Button("Open CoderHelm", "link"),
             Part::Why("You get this because the daily digest is on in your choices for runs on your machine."),
             Part::FooterLink("Notification choices", "settings"),
+            Part::FooterLink("Unsubscribe", "unsubscribe"),
+        ],
+        install_may_send: true,
+    },
+    Template {
+        id: "voyage_digest",
+        subject: "your voyage today: {merged} of {total} merged",
+        subject_by: "",
+        subjects: &[],
+        own_subjects: &[("*", "{voyage}: daily digest")],
+        params: voyage_digest_params!("1", "2", "3", "4", "5"),
+        body: &[
+            Part::Preview("Likely done {likely} · {needs|thing needs|things need} you"),
+            Part::Title("Likely done {likely}", "{voyage} · your daily voyage digest · {date}"),
+            Part::Para("{moved}"),
+            Part::Para("8 in 10 by {p80}. {merged} of {total} merged."),
+            Part::Items(&VOYAGE_NEEDS),
+            Part::Items(&VOYAGE_STUCK),
+            Part::Items(&VOYAGE_SINCE),
+            Part::Facts(&[
+                ("Tokens yesterday", "{tokens_yesterday}"),
+                ("Tokens so far", "{tokens}"),
+                ("Budget", "{budget} tokens"),
+                ("On laptops", "{laptop_tokens}, on people's own Claude plans"),
+            ]),
+            Part::Button("Open the voyage", "link"),
+            Part::Case(
+                "reason",
+                &[
+                    ("owner", &[Part::Why("You get this because you own this voyage. Change it in the voyage's Settings, Notifications.")]),
+                    ("*", &[Part::Why("You get this because the voyage's owner added you to its daily digest. They can change it in the voyage's Settings, Notifications.")]),
+                ],
+            ),
+            Part::FooterLink("Notification settings", "settings"),
             Part::FooterLink("Unsubscribe", "unsubscribe"),
         ],
         install_may_send: true,
