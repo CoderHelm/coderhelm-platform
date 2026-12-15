@@ -591,7 +591,7 @@ mod tests {
         );
         let mut outcomes = HashMap::new();
         // Nothing seen yet: nothing promoted.
-        assert_eq!(promotable(&a, &outcomes, &[b.clone()]), None);
+        assert_eq!(promotable(&a, &outcomes, std::slice::from_ref(&b)), None);
         outcomes.insert(
             "RUN1".to_string(),
             Outcome {
@@ -605,7 +605,7 @@ mod tests {
             None
         );
         // A second run agrees but its pull request hasn't merged.
-        assert_eq!(promotable(&a, &outcomes, &[b.clone()]), None);
+        assert_eq!(promotable(&a, &outcomes, std::slice::from_ref(&b)), None);
         outcomes.insert(
             "RUN2".to_string(),
             Outcome {
@@ -625,7 +625,7 @@ mod tests {
                 reverted: true,
             },
         );
-        assert_eq!(promotable(&a, &outcomes, &[b.clone()]), None);
+        assert_eq!(promotable(&a, &outcomes, std::slice::from_ref(&b)), None);
         // A session proposal (no run) is promoted only by a person.
         let mut s = a.clone();
         s.run_id.clear();
