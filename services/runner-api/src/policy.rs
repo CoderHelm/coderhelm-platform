@@ -154,6 +154,19 @@ pub struct LocalRunsPolicy {
     /// hard-deny list (`crate::commands`): saving one is refused.
     #[serde(default)]
     pub allowable_commands: Vec<String>,
+    /// CI fix rounds on a machine reproduce the failing check first (the
+    /// runner reads the failing job at the pull request's commit and runs
+    /// its test step; secrets and cloud sign-ins never reach it).
+    #[serde(default = "yes")]
+    pub ci_reproduce: bool,
+    /// The most a round's evidence may weigh, in MB (0 to 20; 0 takes
+    /// none).
+    #[serde(default = "default_evidence_mb")]
+    pub evidence_max_mb: u32,
+}
+
+fn default_evidence_mb() -> u32 {
+    20
 }
 
 fn yes() -> bool {
@@ -257,6 +270,9 @@ impl LocalRunsPolicy {
         let bad_version = |v: &str| !v.is_empty() && crate::version_tuple(v).is_none();
         if bad_version(&self.min_claude_version) || bad_version(&self.min_runner_version) {
             return Some("Versions are written as 2.1.330.");
+        }
+        if self.evidence_max_mb > 20 {
+            return Some("A round sends back at most 20 MB.");
         }
         if self
             .allowable_commands

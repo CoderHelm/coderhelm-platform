@@ -703,6 +703,28 @@ async fn land(
                         &format!("{files} files"),
                     )
                     .await;
+                    // The round's evidence in the pull request: its clause
+                    // after the where-and-why, and what only the machine saw.
+                    super::evidence::record_pr(
+                        state,
+                        &github,
+                        team,
+                        run_id,
+                        m.round,
+                        &owner,
+                        &repo,
+                        &super::fix_route::machine_line(
+                            m.round,
+                            &label,
+                            match brief.kind {
+                                RoundKind::CiFix => "CI fix",
+                                RoundKind::ReviewFix => "review fix",
+                                _ => "a person's review",
+                            },
+                        ),
+                        &sha,
+                    )
+                    .await;
                     super::notice(
                         state,
                         team,

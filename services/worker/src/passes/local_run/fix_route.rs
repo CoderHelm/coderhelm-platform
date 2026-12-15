@@ -217,7 +217,7 @@ pub(crate) async fn route_round(
         Err(_) => return Routed::Cloud,
     };
     let round = rec.round.max(super::hand_off::FIRST_ROUND) + 1;
-    let brief = Brief {
+    let mut brief = Brief {
         run_id: run_id.to_string(),
         round,
         kind,
@@ -235,6 +235,21 @@ pub(crate) async fn route_round(
         scope,
         limits: super::hand_off::limits(&policy.local_runs, Vec::new()),
     };
+    // Earlier rounds' evidence and, for CI, how to reproduce the check.
+    if super::evidence::enrich(
+        state,
+        github,
+        ticket,
+        run_id,
+        &rec,
+        &mut brief,
+        &policy.local_runs,
+    )
+    .await
+        == super::evidence::Next::Cloud
+    {
+        return Routed::Cloud;
+    }
     if let Err(e) = t
         .put_blob(&Tables::blob_key(team, run_id, round, "message"), again)
         .await

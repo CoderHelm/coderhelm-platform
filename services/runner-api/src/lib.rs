@@ -25,15 +25,19 @@
 //! - [`machines`]: the dashboard's views of machines and local runs.
 //! - [`scan`]: the secret scan both sides run.
 //! - [`paths`]: which paths may be named or written.
+//! - [`evidence`]: typed evidence a machine sends back, never a pass.
+//! - [`repro`]: the brief a CI fix round reproduces the failing check from.
 //! - [`commands`]: the first words no allowed command may start with.
 
 pub mod commands;
 pub mod enrol;
+pub mod evidence;
 pub mod machines;
 pub mod paths;
 pub mod policy;
 pub mod poll;
 pub mod progress;
+pub mod repro;
 pub mod run;
 pub mod scan;
 pub mod upload;

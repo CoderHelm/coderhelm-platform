@@ -1115,6 +1115,9 @@ async fn run_view(
     } else {
         String::new()
     };
+    // Evidence and the repro brief are shown only to people who can read
+    // the run's repository on GitHub now.
+    let sees_repo = super::evidence::sees_repo(state, claims, &item, &rec.repo).await;
     let lease_until = if rec.lease.until > 0 && !rec.lease.holder.is_empty() {
         rfc(rec.lease.until)
     } else {
@@ -1141,6 +1144,17 @@ async fn run_view(
         gate: rec.gate.clone(),
         trust: rec.trust.clone(),
         rounds: rec.rounds.clone(),
+        repro: if sees_repo {
+            super::evidence::repro_of(&tables(state), team, run_id, rec.round).await
+        } else {
+            None
+        },
+        evidence: if sees_repo {
+            super::evidence::rounds_of(&tables(state), team, run_id, &rec.evidence).await
+        } else {
+            Vec::new()
+        },
+        differs: rec.differs.clone().filter(|_| sees_repo),
         can_choose_local: mine && !assignee.is_empty(),
     })
 }

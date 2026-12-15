@@ -23,20 +23,20 @@ use crate::middleware::rate_limit::ClientIp;
 use crate::models::Claims;
 use crate::AppState;
 
-const TEAM: &str = "TEAM#larkspur";
-const PRIYA: &str = "USER#priya";
-const SAM: &str = "USER#sam";
-const ADMIN: &str = "USER#dana";
-const REPO: &str = "larkspur/checkout";
-const BASE: &str = "1111111111111111111111111111111111111111";
+pub(super) const TEAM: &str = "TEAM#larkspur";
+pub(super) const PRIYA: &str = "USER#priya";
+pub(super) const SAM: &str = "USER#sam";
+pub(super) const ADMIN: &str = "USER#dana";
+pub(super) const REPO: &str = "larkspur/checkout";
+pub(super) const BASE: &str = "1111111111111111111111111111111111111111";
 
-async fn read(r: Response) -> (StatusCode, Value) {
+pub(super) async fn read(r: Response) -> (StatusCode, Value) {
     let status = r.status();
     let b = axum::body::to_bytes(r.into_body(), 4 << 20).await.unwrap();
     (status, serde_json::from_slice(&b).unwrap_or(Value::Null))
 }
 
-fn claims(sub: &str, role: &str, login: Option<&str>) -> Claims {
+pub(super) fn claims(sub: &str, role: &str, login: Option<&str>) -> Claims {
     serde_json::from_value(json!({
         "sub": sub, "team_id": TEAM, "email": format!("{}@larkspur.example", &sub[5..]),
         "role": role, "github_login": login, "exp": 4_000_000_000u64, "iat": 1u64,
@@ -44,7 +44,7 @@ fn claims(sub: &str, role: &str, login: Option<&str>) -> Claims {
     .unwrap()
 }
 
-fn member(f: &fake_aws::Fake, sub: &str, role: &str, login: Option<&str>, status: &str) {
+pub(super) fn member(f: &fake_aws::Fake, sub: &str, role: &str, login: Option<&str>, status: &str) {
     let mut item = vec![
         ("pk", json!(TEAM)),
         ("sk", json!(sub)),
@@ -58,7 +58,7 @@ fn member(f: &fake_aws::Fake, sub: &str, role: &str, login: Option<&str>, status
     f.store.put("users", &item);
 }
 
-fn bearer(tok: &str) -> HeaderMap {
+pub(super) fn bearer(tok: &str) -> HeaderMap {
     let mut h = HeaderMap::new();
     h.insert(
         axum::http::header::AUTHORIZATION,
@@ -67,7 +67,7 @@ fn bearer(tok: &str) -> HeaderMap {
     h
 }
 
-fn beat() -> PollRequest {
+pub(super) fn beat() -> PollRequest {
     PollRequest {
         protocol: runner_api::PROTOCOL,
         runner_version: "0.1.0".into(),
@@ -86,7 +86,7 @@ fn beat() -> PollRequest {
     }
 }
 
-async fn seed_run(f: &fake_aws::Fake, state: &Arc<AppState>, run: &str, ticket: &str) {
+pub(super) async fn seed_run(f: &fake_aws::Fake, state: &Arc<AppState>, run: &str, ticket: &str) {
     f.store.put(
         "runs",
         &[
@@ -152,7 +152,7 @@ async fn seed_run(f: &fake_aws::Fake, state: &Arc<AppState>, run: &str, ticket: 
         .unwrap();
 }
 
-fn commit(path: &str, body: &str) -> Vec<UploadCommit> {
+pub(super) fn commit(path: &str, body: &str) -> Vec<UploadCommit> {
     vec![UploadCommit {
         message: "Show the order total".into(),
         files: vec![FileChange {
@@ -163,7 +163,7 @@ fn commit(path: &str, body: &str) -> Vec<UploadCommit> {
     }]
 }
 
-fn diff_event(seq: u64, commits: &[UploadCommit]) -> Event {
+pub(super) fn diff_event(seq: u64, commits: &[UploadCommit]) -> Event {
     Event {
         seq,
         at: super::rfc(super::now()),
@@ -174,7 +174,7 @@ fn diff_event(seq: u64, commits: &[UploadCommit]) -> Event {
     }
 }
 
-async fn post_events(
+pub(super) async fn post_events(
     state: &Arc<AppState>,
     tok: &str,
     run: &str,
@@ -225,13 +225,17 @@ async fn upload(
     .await
 }
 
-async fn poll(state: &Arc<AppState>, tok: &str, req: PollRequest) -> (StatusCode, Value) {
+pub(super) async fn poll(
+    state: &Arc<AppState>,
+    tok: &str,
+    req: PollRequest,
+) -> (StatusCode, Value) {
     read(runner::poll(State(state.clone()), bearer(tok), Json(req)).await).await
 }
 
 /// Enrol a machine for Priya: start, consent, token. Answers (access,
 /// refresh, device id).
-async fn enrol(state: &Arc<AppState>, name: &str) -> (String, String, String) {
+pub(super) async fn enrol(state: &Arc<AppState>, name: &str) -> (String, String, String) {
     let start = EnrolStart {
         machine_name: name.into(),
         os_user: "priya".into(),
@@ -324,7 +328,7 @@ async fn enrol(state: &Arc<AppState>, name: &str) -> (String, String, String) {
     )
 }
 
-async fn setup() -> (fake_aws::Fake, Arc<AppState>) {
+pub(super) async fn setup() -> (fake_aws::Fake, Arc<AppState>) {
     let f = fake_aws::start().await;
     let state = fake_aws::state_all_tables(&f.url);
     // The one GitHub stand-in of the test process (the end-to-end test's):
