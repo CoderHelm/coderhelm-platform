@@ -18,6 +18,7 @@
 //!   attributed to `skill_run`. The dollar limits are the team's daily ones
 //!   on Settings, Budget.
 
+use common::followup_tickets::Tracker;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -589,11 +590,29 @@ impl engine::Notify for Tell<'_> {
         };
         let r = st.repo(repo).await?.ok_or("not connected")?;
         let (owner, name) = repo.split_once('/').ok_or("not owner/name")?;
-        github(self.state, r.installation_id)?
-            .create_issue(owner, name, title, body)
+        let gh = github(self.state, r.installation_id)?;
+        // The team's tracker decides: a team on Jira gets the failure as a
+        // Jira ticket, never a GitHub issue.
+        let (tracker, j) =
+            super::followups::ticket_tracker(self.state, team, repo, Some(&gh)).await;
+        match tracker {
+            Tracker::Jira { project, .. } => super::followups::open_in_jira(
+                self.state,
+                &j,
+                &project,
+                title,
+                body,
+                &["coderhelm-skill-run"],
+            )
             .await
-            .map(|(_, url)| url)
-            .map_err(|e| e.to_string())
+            .map(|(_, url)| url),
+            Tracker::Github { .. } => gh
+                .create_issue(owner, name, title, body)
+                .await
+                .map(|(_, url)| url)
+                .map_err(|e| e.to_string()),
+            Tracker::Comment(why) => Err(why),
+        }
     }
 }
 

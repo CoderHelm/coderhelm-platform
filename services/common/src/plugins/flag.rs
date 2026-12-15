@@ -1,8 +1,13 @@
 //! The team's `plugins` flag and its plugin settings.
 //!
-//! Plugins ship off. A platform admin turns the flag on for a team once the
-//! release check passes on a test team; until then every plugin route,
-//! trigger, sync and run refuses with [`code::FLAG_OFF`](super::code::FLAG_OFF).
+//! Plugins ship off. On the hosted service a CoderHelm platform admin turns
+//! the flag on for a team (Admin, Teams); on a self-hosted install, where
+//! that page doesn't exist, an admin of the install turns it on from the
+//! Plugins page (`PUT /api/plugins/flag`). While the flag is off every plugin
+//! route, trigger, sync and run refuses with
+//! [`code::FLAG_OFF`](super::code::FLAG_OFF). A flag that can't be read is
+//! never reported as off: requests refuse with [`code::STORE`](super::code::STORE)
+//! so the person can try again.
 //!
 //! - `SETTINGS#FLAGS`: `{ "plugins": bool }`.
 //! - `SETTINGS#PLUGINS`: the team's autonomy cap and its chat settings.
@@ -22,20 +27,43 @@ pub struct Flags {
     pub plugins: bool,
 }
 
-/// True when the team's `plugins` flag is on. A read failure is off.
-pub async fn enabled(kv: &dyn Kv, team: &str) -> bool {
-    matches!(get_as::<Flags>(kv, team, FLAGS_SK).await, Ok(Some((f, _))) if f.plugins)
+/// What a person reads when plugins are off for their team: who can turn
+/// them on, on this deployment.
+pub fn off_text() -> &'static str {
+    if crate::public_urls::self_hosted() {
+        "Plugins are off for this organization. An admin of this CoderHelm install can turn them on from the Plugins page."
+    } else {
+        "Plugins are off for this team. Ask CoderHelm support to turn them on."
+    }
 }
 
-/// Refuses when the flag is off.
+/// Whether plugins are on for the team, or why that couldn't be read.
+pub async fn read(kv: &dyn Kv, team: &str) -> Result<bool, Refusal> {
+    match get_as::<Flags>(kv, team, FLAGS_SK).await {
+        Ok(f) => Ok(f.is_some_and(|(f, _)| f.plugins)),
+        Err(e) => {
+            tracing::warn!(team, error = %e, "Couldn't read the team's plugins flag");
+            Err(Refusal::new(
+                code::STORE,
+                "Couldn't check whether plugins are on for this team. Try again.",
+            ))
+        }
+    }
+}
+
+/// True when plugins are on for the team. For background work, which skips
+/// this time when the flag can't be read; a request uses [`read`] or
+/// [`require`] so a failed read is never told to a person as "off".
+pub async fn enabled(kv: &dyn Kv, team: &str) -> bool {
+    read(kv, team).await.unwrap_or(false)
+}
+
+/// Refuses when the flag is off, or with [`code::STORE`] when it can't be read.
 pub async fn require(kv: &dyn Kv, team: &str) -> Result<(), Refusal> {
-    if enabled(kv, team).await {
+    if read(kv, team).await? {
         Ok(())
     } else {
-        Err(Refusal::new(
-            code::FLAG_OFF,
-            "Plugins are not turned on for this team.",
-        ))
+        Err(Refusal::new(code::FLAG_OFF, off_text()))
     }
 }
 
@@ -322,6 +350,70 @@ mod tests {
         assert!(claim_chat(&kv, "TEAM#b", &teams_key(&a.teams_token))
             .await
             .is_err());
+    }
+
+    /// A settings table that can't be read.
+    struct Broken;
+
+    #[async_trait::async_trait]
+    impl Kv for Broken {
+        async fn get(&self, _: &str, _: &str) -> Result<Option<super::super::kv::Rec>, String> {
+            Err("throttled".into())
+        }
+        async fn put(
+            &self,
+            _: &str,
+            _: &str,
+            _: &serde_json::Value,
+            _: Expect,
+        ) -> Result<u64, super::super::kv::KvError> {
+            Err(super::super::kv::KvError::Other("throttled".into()))
+        }
+        async fn query(
+            &self,
+            _: &str,
+            _: &str,
+            _: bool,
+            _: Option<usize>,
+            _: Option<&str>,
+        ) -> Result<Vec<super::super::kv::Rec>, String> {
+            Err("throttled".into())
+        }
+        async fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+            Err("throttled".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_is_never_off() {
+        let err = require(&Broken, "TEAM#a").await.unwrap_err();
+        assert_eq!(err.code, code::STORE, "a blip must not say plugins are off");
+        assert!(read(&Broken, "TEAM#a").await.is_err());
+        // Background work skips this time.
+        assert!(!enabled(&Broken, "TEAM#a").await);
+    }
+
+    #[tokio::test]
+    async fn off_says_who_turns_it_on_and_never_a_rollout() {
+        let err = require(&Memory::new(), "TEAM#a").await.unwrap_err();
+        assert_eq!(err.code, code::FLAG_OFF);
+        assert!(err.error.contains("CoderHelm support"), "{}", err.error);
+        assert!(!err.error.contains("team by team"), "{}", err.error);
+        // A self-hosted install has no CoderHelm support switch: its own
+        // admins turn plugins on, and nothing turns on by itself.
+        crate::public_urls::pretend_self_hosted();
+        let kv = Memory::new();
+        let err = require(&kv, "TEAM#org").await.unwrap_err();
+        assert_eq!(err.code, code::FLAG_OFF);
+        assert!(
+            err.error.contains("admin of this CoderHelm install"),
+            "{}",
+            err.error
+        );
+        assert!(!err.error.contains("support"), "{}", err.error);
+        set(&kv, "TEAM#org", true).await.unwrap();
+        assert!(require(&kv, "TEAM#org").await.is_ok());
+        crate::public_urls::override_for_this_thread(None);
     }
 
     #[tokio::test]

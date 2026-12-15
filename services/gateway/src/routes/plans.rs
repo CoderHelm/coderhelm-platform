@@ -410,6 +410,27 @@ pub enum PlanDestination {
     Jira,
 }
 
+/// Where a plan's tasks go when the request names no destination: the
+/// team's tracker. A team with Jira connected gets Jira tickets; GitHub
+/// issues only for a team without Jira.
+async fn default_destination(state: &AppState, team_id: &str) -> &'static str {
+    let item = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.jira_config_table_name)
+        .key("pk", attr_s(team_id))
+        .key("sk", attr_s(common::live::jira_app::JIRA_CONFIG_SK))
+        .send()
+        .await
+        .ok()
+        .and_then(|o| o.item);
+    if common::jira_connection::Connection::from_config(item.as_ref(), false).connected() {
+        "jira"
+    } else {
+        "github"
+    }
+}
+
 /// A task in a new plan.
 #[derive(serde::Deserialize, utoipa::ToSchema)]
 pub struct NewPlanTask {
@@ -482,7 +503,8 @@ pub async fn create_plan(
     let repo = body.repo.as_deref().unwrap_or("");
     let destination = match body.destination {
         Some(PlanDestination::Jira) => "jira",
-        _ => "github",
+        Some(PlanDestination::Github) => "github",
+        None => default_destination(&state, &claims.team_id).await,
     };
 
     if title.is_empty() || title.len() > 500 {
@@ -2930,7 +2952,8 @@ pub async fn use_template(
     let repo = body["repo"].as_str().unwrap_or("");
     let destination = match body["destination"].as_str() {
         Some("jira") => "jira",
-        _ => "github",
+        Some("github") => "github",
+        _ => default_destination(&state, &claims.team_id).await,
     };
 
     // Create the plan

@@ -167,7 +167,18 @@ fn the_stuck_run_s_seven_drafts_come_from_its_proposal() {
     );
     // In the source ticket's project, labelled like every CoderHelm ticket.
     assert_eq!(
-        ft::tracker("ABC-123", true, SITE, "acme/storefront", Some(true)),
+        ft::tracker(
+            "ABC-123",
+            true,
+            &ft::TeamTracker {
+                jira: true,
+                jira_create: true,
+                site: SITE.into(),
+                ..Default::default()
+            },
+            "acme/storefront",
+            Some(true)
+        ),
         Tracker::Jira {
             project: "ABC".into(),
             site: SITE.into()
@@ -318,12 +329,24 @@ fn the_app_s_refusal_is_named_exactly() {
 #[test]
 fn without_jira_the_drafts_go_to_issues_or_the_comment_and_the_run_completes() {
     assert_eq!(
-        ft::tracker("#41", false, "", "acme/storefront", None),
+        ft::tracker(
+            "#41",
+            false,
+            &ft::TeamTracker::default(),
+            "acme/storefront",
+            None
+        ),
         Tracker::Github {
             repo: "acme/storefront".into()
         }
     );
-    let t = ft::tracker("#41", false, "", "acme/storefront", Some(false));
+    let t = ft::tracker(
+        "#41",
+        false,
+        &ft::TeamTracker::default(),
+        "acme/storefront",
+        Some(false),
+    );
     let drafts = ft::drafts(&[], PROPOSAL);
     let c = ft::comment(&drafts, &[], &t);
     assert!(c.contains("They weren't filed because"), "{c}");
