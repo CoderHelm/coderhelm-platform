@@ -875,7 +875,7 @@ pub fn gated(o: common::agent_policy::Outcome) -> Gated {
         Outcome::Run { .. } => Gated::Run,
         Outcome::Refused { message, .. } => Gated::Say(message),
         Outcome::Pending { approval, .. } => Gated::Say(format!(
-            "A person must approve this first: it is waiting in CoderHelm as \"{}\" on the Agent approvals page (approval {}). Carry on with the rest of the work, and call it again later; once approved, the same call runs.",
+            "This call waits for approval first: it is in CoderHelm as \"{}\" on the Agent approvals page (approval {}). Carry on with the rest of the work, and call it again later; once approved, the same call runs.",
             approval.headline(),
             approval.id
         )),
