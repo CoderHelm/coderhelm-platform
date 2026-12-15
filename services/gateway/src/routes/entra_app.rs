@@ -632,6 +632,10 @@ pub async fn test_return(
     match record_test(state, &draft, &claims, &flow.by).await {
         Ok(email) => {
             info!(team_id = %draft.team_id, "Entra app test sign-in passed");
+            // One Test sign-in on the page: it also tests the team's tenant
+            // when the app is at exactly that tenant (every check the
+            // tenant's own test makes ran, its email domain checked too).
+            tenant_tested_too(state, &draft, &claims, &flow.by, &email).await;
             require_sso::audit_system(
                 state,
                 &draft.team_id,
@@ -656,6 +660,40 @@ pub async fn test_return(
             test_redirect(state, Err(code))
         }
     }
+}
+
+/// Records the app's passed test on the team's tenant setup too, when the
+/// app signs in at exactly that tenant and (hosted) the email is at one of
+/// its domains. Returns whether it did.
+pub async fn tenant_tested_too(
+    state: &AppState,
+    draft: &EntraApp,
+    claims: &Value,
+    by: &str,
+    email: &str,
+) -> bool {
+    let Ok(Some(setup)) = entra_sso::load(state, &draft.team_id).await else {
+        return false;
+    };
+    if !tenant_counts_for(&setup, &draft.tenant, email, super::sign_in::applies()) {
+        return false;
+    }
+    let oid = claims["oid"].as_str().unwrap_or_default();
+    entra_sso::mark_tested(state, &setup, by, oid, email).await
+}
+
+/// Whether an app test at `tenant` as `email` is also a test of `setup`:
+/// the same tenant GUID, and on hosted an email at one of its domains. Pure.
+pub fn tenant_counts_for(
+    setup: &entra_sso::EntraSetup,
+    tenant: &str,
+    email: &str,
+    self_hosted: bool,
+) -> bool {
+    oidc::is_guid(tenant)
+        && setup.tid.eq_ignore_ascii_case(tenant)
+        && (self_hosted
+            || super::sign_in::email_domain(email).is_some_and(|d| setup.domains.contains(&d)))
 }
 
 /// Whether `claims` may make `draft` the live app now: the owner, after
@@ -762,6 +800,12 @@ pub struct DraftBody {
     /// Empty or missing: keep the secret already saved (draft, else live).
     #[serde(default)]
     pub client_secret: Option<String>,
+    /// The page has one tenant field for the app and the team's tenant:
+    /// when the team's tenant is set up and differs, write it too (the
+    /// owner's alone, refused while the rule requires Microsoft, and a new
+    /// tenant drops every link, as saving it directly does).
+    #[serde(default)]
+    pub with_tenant: bool,
 }
 
 /// The sealed secret to keep when the secret box is left empty: only one
@@ -798,12 +842,18 @@ pub async fn app_test(
         .map_err(|m| fail(StatusCode::BAD_REQUEST, m))?;
     let client_id =
         clean_client_id(&body.client_id).map_err(|m| fail(StatusCode::BAD_REQUEST, m))?;
+    // A tenant to write with the draft: the shared field changed it.
+    let mut move_tenant: Option<entra_sso::EntraSetup> = None;
     if let Some(t) = entra_sso::load(&state, &team)
         .await
         .map_err(|e| internal("Microsoft setup not read", e))?
     {
         if !serves_tenant(&tenant, &t.tid) {
-            return Err(tenant_mismatch(&tenant, &t.tid));
+            if !body.with_tenant || !oidc::is_guid(&tenant) {
+                return Err(tenant_mismatch(&tenant, &t.tid));
+            }
+            owner(&claims)?;
+            move_tenant = Some(t);
         }
     }
     let new_secret = body
@@ -846,6 +896,17 @@ pub async fn app_test(
         updated_by: Some(claims.display_name()),
         ..Default::default()
     };
+    if let Some(t) = move_tenant {
+        entra_sso::store_tenant(
+            &state,
+            &claims,
+            &team,
+            draft.tenant.clone(),
+            t.domains,
+            false,
+        )
+        .await?;
+    }
     put(&state, &draft, APP_DRAFT_SK)
         .await
         .map_err(|e| internal("Entra app draft not saved", e))?;

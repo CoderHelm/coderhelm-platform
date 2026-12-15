@@ -836,6 +836,26 @@ async fn test_return(
         return test_redirect(state, Err("domain"));
     }
     let oid = claims["oid"].as_str().unwrap_or_default();
+    if mark_tested(state, setup, &flow.by, oid, &email).await {
+        info!(team_id = %setup.team_id, "Microsoft test sign-in passed");
+        test_redirect(state, Ok(()))
+    } else {
+        test_redirect(state, Err("changed"))
+    }
+}
+
+/// Records a passed Test sign-in through `setup`'s tenant as `by`'s, as the
+/// object id it signed in as, only while the setup is exactly the one
+/// tested (a setup saved since needs its own test). Also used by the Test
+/// sign-in of the team's own Entra app at this same tenant
+/// (routes::entra_app), which runs every check this one does.
+pub(crate) async fn mark_tested(
+    state: &AppState,
+    setup: &EntraSetup,
+    by: &str,
+    oid: &str,
+    email: &str,
+) -> bool {
     let mut up = state
         .dynamo
         .update_item()
@@ -844,9 +864,9 @@ async fn test_return(
         .key("sk", attr_s(SETUP_SK))
         .update_expression("SET tested_at = :t, tested_by = :b, tested_oid = :o, tested_email = :e")
         .expression_attribute_values(":t", attr_s(&chrono::Utc::now().to_rfc3339()))
-        .expression_attribute_values(":b", attr_s(&flow.by))
+        .expression_attribute_values(":b", attr_s(by))
         .expression_attribute_values(":o", attr_s(oid))
-        .expression_attribute_values(":e", attr_s(&email))
+        .expression_attribute_values(":e", attr_s(email))
         .expression_attribute_values(":tid", attr_s(&setup.tid));
     // Only the setup that was tested: one saved since needs its own test.
     up = match &setup.updated_at {
@@ -855,13 +875,7 @@ async fn test_return(
             .expression_attribute_values(":ua", attr_s(ua)),
         None => up.condition_expression("tid = :tid AND attribute_not_exists(updated_at)"),
     };
-    match up.send().await {
-        Ok(_) => {
-            info!(team_id = %setup.team_id, "Microsoft test sign-in passed");
-            test_redirect(state, Ok(()))
-        }
-        Err(_) => test_redirect(state, Err("changed")),
-    }
+    up.send().await.is_ok()
 }
 
 /// Whether the owner may turn the setup on now: their own Test sign-in of
@@ -982,10 +996,31 @@ pub async fn save_setup(
             "Add the email domain your people sign in with, such as example.com.",
         ));
     }
-    if let Some(app) = super::entra_app::load(&state, &team, super::entra_app::APP_SK)
-        .await
-        .map_err(|e| internal("Entra app not read", e))?
-    {
+    store_tenant(&state, &claims, &team, tid, domains, true).await?;
+    Ok(Json(view(&state, &team).await?))
+}
+
+/// Saves the team's tenant (and on hosted its email domains), off and
+/// untested; a new tenant drops every link. Refused while the team requires
+/// single sign-on with Microsoft. `check_app`: refuse a tenant the team's
+/// live Entra app can't serve (left out only when routes::entra_app writes
+/// the tenant together with a new app draft for that same tenant).
+pub(crate) async fn store_tenant(
+    state: &AppState,
+    claims: &Claims,
+    team: &str,
+    tid: String,
+    domains: Vec<String>,
+    check_app: bool,
+) -> Result<(), ApiError> {
+    let live_app = if check_app {
+        super::entra_app::load(state, team, super::entra_app::APP_SK)
+            .await
+            .map_err(|e| internal("Entra app not read", e))?
+    } else {
+        None
+    };
+    if let Some(app) = live_app {
         if !super::entra_app::serves_tenant(&app.tenant, &tid) {
             return Err(fail_code(
                 StatusCode::BAD_REQUEST,
@@ -994,11 +1029,11 @@ pub async fn save_setup(
             ));
         }
     }
-    let before = load(&state, &team)
+    let before = load(state, team)
         .await
         .map_err(|e| internal("Microsoft setup not read", e))?;
     let setup = EntraSetup {
-        team_id: team.clone(),
+        team_id: team.to_string(),
         tid: tid.clone(),
         domains,
         enabled: false,
@@ -1015,21 +1050,21 @@ pub async fn save_setup(
         .build()
         .map_err(|e| internal("Microsoft setup not saved", e))?;
     require_sso::while_rule_off(
-        &state,
-        &team,
+        state,
+        team,
         Some(SsoProvider::Microsoft),
         vec![TransactWriteItem::builder().put(put).build()],
     )
     .await?;
     if before.as_ref().is_some_and(|b| b.tid != tid) {
-        drop_links(&state, &team)
+        drop_links(state, team)
             .await
             .map_err(|e| internal("Microsoft links not dropped", e))?;
     }
     audit(
-        &state,
-        &claims,
-        &team,
+        state,
+        claims,
+        team,
         format!(
             "Microsoft Entra tenant saved: {tid}{}; off until tested and turned on",
             if setup.domains.is_empty() {
@@ -1040,7 +1075,7 @@ pub async fn save_setup(
         ),
     )
     .await;
-    Ok(Json(view(&state, &team).await?))
+    Ok(())
 }
 
 /// POST /api/sign-in/microsoft/test: the owner's Test sign-in link.

@@ -788,3 +788,88 @@ async fn the_test_link_goes_to_the_drafts_tenant_and_only_for_its_maker() {
     assert!(flow.app && flow.test);
     assert_eq!((flow.team.as_str(), flow.by.as_str()), (TEAM, "USER#o"));
 }
+
+#[test]
+fn an_app_test_counts_for_the_tenant_only_at_that_tenant_and_its_domains() {
+    let setup = entra_sso::EntraSetup {
+        team_id: TEAM.into(),
+        tid: TID.into(),
+        domains: vec!["example.com".into()],
+        ..Default::default()
+    };
+    assert!(tenant_counts_for(&setup, TID, "o@example.com", false));
+    assert!(!tenant_counts_for(
+        &setup,
+        OTHER_TID,
+        "o@example.com",
+        false
+    ));
+    assert!(!tenant_counts_for(
+        &setup,
+        ORGANIZATIONS,
+        "o@example.com",
+        true
+    ));
+    // Hosted: only an email at one of the tenant's domains.
+    assert!(!tenant_counts_for(
+        &setup,
+        TID,
+        "o@elsewhere.example",
+        false
+    ));
+    assert!(tenant_counts_for(&setup, TID, "o@elsewhere.example", true));
+}
+
+/// The page's one tenant field: a new tenant typed with the app moves the
+/// team's tenant too (the owner's alone, off and untested, links dropped),
+/// and one passed Test sign-in at that tenant tests both.
+#[tokio::test]
+async fn one_tenant_field_writes_both_and_one_test_covers_both() {
+    let w = world().await;
+    let c = w.owner();
+    w.tenant(false);
+    // Without asking to move it, a different tenant is still refused.
+    let a = w.test(&c, OTHER_TID, CLIENT, Some(SECRET)).await;
+    assert_eq!(a.body["code"], "tenant_mismatch", "{}", a.raw);
+    // An admin can't move the tenant.
+    w.member("USER#adm", "adm@example.com", "admin");
+    let adm = w.cookie(
+        "USER#adm",
+        "adm@example.com",
+        "admin",
+        &SignInProof::new(true, "password"),
+    );
+    let body = json!({ "tenant": OTHER_TID, "client_id": CLIENT, "client_secret": SECRET, "with_tenant": true });
+    let a = w
+        .call(
+            "POST",
+            "/api/sign-in/microsoft/app/test",
+            &adm,
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::FORBIDDEN, "{}", a.raw);
+    let a = w
+        .call("POST", "/api/sign-in/microsoft/app/test", &c, Some(body))
+        .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.raw);
+    let setup = entra_sso::load(&w.state, TEAM).await.unwrap().unwrap();
+    assert_eq!(setup.tid, OTHER_TID);
+    assert!(!setup.enabled && setup.tested_at.is_none());
+    assert_eq!(setup.domains, vec!["example.com".to_string()]);
+    // The app's passed test at that tenant tests the team's tenant too.
+    let draft = load(&w.state, TEAM, APP_DRAFT_SK).await.unwrap().unwrap();
+    let claims = token(OTHER_TID, json!({ "email": "o@example.com" }));
+    assert!(record_test(&w.state, &draft, &claims, "USER#o")
+        .await
+        .is_ok());
+    assert!(tenant_tested_too(&w.state, &draft, &claims, "USER#o", "o@example.com").await);
+    let setup = entra_sso::load(&w.state, TEAM).await.unwrap().unwrap();
+    assert_eq!(setup.tested_by.as_deref(), Some("USER#o"));
+    assert_eq!(setup.tested_oid.as_deref(), Some("oid-o"));
+    let audit = w.audit().join("\n");
+    assert!(
+        audit.contains(&format!("Microsoft Entra tenant saved: {OTHER_TID}")),
+        "{audit}"
+    );
+}
