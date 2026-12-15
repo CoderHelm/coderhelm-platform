@@ -473,7 +473,7 @@ async fn preview_then_apply_writes_each_change_to_its_writer() {
     // Who changed what, before and after: the record Navigator shows.
     assert_eq!(set.entries[0].before, json!({"assignee": null}));
     assert_eq!(set.entries[0].after, json!({"assignee": "acct-priya"}));
-    let v = set_view(&set, "https://app.coderhelm.com/navigator");
+    let v = set_view(&set, "/navigator");
     assert_eq!(v["planned_in"], "Claude");
     assert_eq!(v["by"], "Dana Ortiz");
     assert_eq!(v["summary"], "Assigned 2 tickets in Jira, ordered 1 ticket, and gave ACME-412 and ACME-415 to CoderHelm.");

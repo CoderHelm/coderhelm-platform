@@ -115,21 +115,21 @@ mod tests {
     use super::super::*;
     use std::collections::BTreeSet;
 
-    fn tool(name: &str) -> &'static Tool {
+    fn listed(name: &str) -> &'static Tool {
         find_tool(name).unwrap_or_else(|| panic!("{name}"))
     }
 
     #[test]
     fn the_planning_tools_reach_only_navigators_own_planning_routes() {
-        assert_eq!(tool("sprint_get").handlers, &["sprint_plan_live::plan"]);
-        assert!(!tool("sprint_get").write);
+        assert_eq!(listed("sprint_get").handlers, &["sprint_plan_live::plan"]);
+        assert!(!listed("sprint_get").write);
         for (name, h) in [
             ("sprint_propose", "sprint_plan_live::propose"),
             ("sprint_apply", "sprint_plan_live::apply"),
             ("sprint_undo", "sprint_plan_live::undo"),
         ] {
-            assert_eq!(tool(name).handlers, &[h]);
-            assert!(tool(name).write, "{name} needs runs:write");
+            assert_eq!(listed(name).handlers, &[h]);
+            assert!(listed(name).write, "{name} needs runs:write");
         }
         // Send and dismiss are the page's alone: a person sends sprint moves.
         for h in ["sprint_plan_live::send", "sprint_plan_live::dismiss"] {
@@ -143,7 +143,7 @@ mod tests {
         let write: BTreeSet<&'static str> = [READ_SCOPE, WRITE_SCOPE].into_iter().collect();
         let viewer = permissions::Holder::builtin("viewer");
         let member = permissions::Holder::builtin("member");
-        let apply = tool("sprint_apply");
+        let apply = listed("sprint_apply");
         assert!(matches!(
             decide(&write, apply.handlers, &viewer, Some("sprint_plan_live::apply")),
             Err(Refusal::Role(c)) if c.key == "sprint_plan"
@@ -167,7 +167,7 @@ mod tests {
         // A viewer still reads the sprint.
         assert!(decide(
             &read,
-            tool("sprint_get").handlers,
+            listed("sprint_get").handlers,
             &viewer,
             Some("sprint_plan_live::plan")
         )
@@ -207,7 +207,7 @@ mod tests {
 
     #[test]
     fn a_change_in_the_schema_takes_typed_fields_only() {
-        let s = (tool("sprint_propose").schema)();
+        let s = (listed("sprint_propose").schema)();
         assert_eq!(s["properties"]["changes"]["maxItems"], 50);
         assert_eq!(
             s["properties"]["changes"]["items"]["additionalProperties"],

@@ -144,8 +144,6 @@ pub const CAPABILITIES: &[Capability] = &[
             "course::overview",
             "course::item",
             "course::boards",
-            "sprint_plan_live::plan",
-            "sprint_plan_live::latest",
             "ticket_details::details",
             "ticket_details::approach",
             "prs_overview::get_overview",
@@ -169,6 +167,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "repo_setup::get_run",
             "repo_setup::estimate",
             "repo_setup::repo_view",
+            "sprint_plan_live::plan",
+            "sprint_plan_live::latest",
         ],
     },
     Capability {

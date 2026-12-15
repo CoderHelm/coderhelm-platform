@@ -660,9 +660,12 @@ pub async fn propose(
     Extension(claims): Extension<Claims>,
     Json(body): Json<ProposeBody>,
 ) -> Result<Json<Value>, Refusal> {
-    claims
-        .require_role(1)
-        .map_err(|c| refuse(c, "Your role can't plan the sprint."))?;
+    if claims.require_role(1).is_err() {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "Your role can't plan the sprint.",
+        ));
+    }
     if body.changes.len() > model::MAX_CHANGES {
         return Err(refuse(
             StatusCode::BAD_REQUEST,
@@ -729,9 +732,12 @@ pub async fn apply(
     mcp: Option<Extension<McpCaller>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Refusal> {
-    claims
-        .require_role(1)
-        .map_err(|c| refuse(c, "Your role can't plan the sprint."))?;
+    if claims.require_role(1).is_err() {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "Your role can't plan the sprint.",
+        ));
+    }
     let team = claims.team_id.as_str();
     let store = DynamoStore {
         state: &state,
@@ -804,9 +810,12 @@ pub async fn undo(
     mcp: Option<Extension<McpCaller>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Refusal> {
-    claims
-        .require_role(1)
-        .map_err(|c| refuse(c, "Your role can't plan the sprint."))?;
+    if claims.require_role(1).is_err() {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "Your role can't plan the sprint.",
+        ));
+    }
     let team = claims.team_id.as_str();
     let app = jira(&state, team).await?;
     let who = applier(&state, &claims, mcp.as_ref().map(|Extension(c)| c)).await;
@@ -832,9 +841,12 @@ pub async fn send(
     Extension(claims): Extension<Claims>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Refusal> {
-    claims
-        .require_role(1)
-        .map_err(|c| refuse(c, "Your role can't plan the sprint."))?;
+    if claims.require_role(1).is_err() {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "Your role can't plan the sprint.",
+        ));
+    }
     let team = claims.team_id.as_str();
     if super::foryou_link::proven_jira(&state, team, &user_of(&claims))
         .await
@@ -871,9 +883,12 @@ pub async fn dismiss(
     Extension(claims): Extension<Claims>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Refusal> {
-    claims
-        .require_role(1)
-        .map_err(|c| refuse(c, "Your role can't plan the sprint."))?;
+    if claims.require_role(1).is_err() {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "Your role can't plan the sprint.",
+        ));
+    }
     let store = DynamoStore {
         state: &state,
         team: &claims.team_id,
