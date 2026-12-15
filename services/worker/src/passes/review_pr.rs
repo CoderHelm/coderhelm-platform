@@ -3646,8 +3646,16 @@ async fn run_once(
             None => String::new(),
         }
     );
+    // Where a run on a person's machine said it left the plan, and why:
+    // the coder's own words, fenced as data (`local_run::brain`).
+    let deviation_context = match &own_run {
+        Some(run_id) => {
+            super::local_run::brain::reviewer_section(state, &msg.team_id, run_id).await
+        }
+        None => String::new(),
+    };
     let extra_context = format!(
-        "{graph_context}{ci_context}{quality_context}{plan_context}{ticket_context}{acceptance_context}{round_context}"
+        "{graph_context}{ci_context}{quality_context}{plan_context}{ticket_context}{acceptance_context}{round_context}{deviation_context}"
     );
 
     // CoderHelm's own threads from earlier reviews, with the replies under them.
