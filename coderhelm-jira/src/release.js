@@ -468,7 +468,7 @@ async function planReadHandler(req) {
     const found = await res.json();
     return { issues: ((found && found.issues) || []).map((raw) => plan.planIssueOf(raw, ids)) };
   };
-  const out = { issues: [], backlog: [], fields: { points: Boolean(ids.points), sprint: Boolean(ids.sprint) }, priorities: [] };
+  const out = { issues: [], backlog: [], sprints: [], fields: { points: Boolean(ids.points), sprint: Boolean(ids.sprint) }, priorities: [] };
   const byKeys = plan.planKeysJql(req.keys);
   if (byKeys) {
     const r = await read(byKeys, plan.MAX_PLAN_KEYS);
@@ -483,6 +483,24 @@ async function planReadHandler(req) {
       out.backlog = r.issues;
     }
   }
+  // The sprints a move can name: the projects' open ones (read from their
+  // issues, as Navigator's boards are) and every one the issues read are in.
+  const seen = new Map();
+  const keep = (list) => list.forEach((s) => seen.has(s.id) || seen.set(s.id, s));
+  const probe = openSprintProbeJql(req.projects);
+  if (probe && ids.sprint) {
+    const res = await api.asApp().requestJira(route`/rest/api/3/search/jql`, {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({ jql: probe, maxResults: 100, fields: [ids.sprint] }),
+    });
+    if (res.ok) {
+      const found = await res.json();
+      for (const raw of (found && found.issues) || []) keep(plan.openSprintsOf(((raw && raw.fields) || {})[ids.sprint]));
+    }
+  }
+  for (const i of [...out.issues, ...out.backlog]) keep(i.sprints);
+  out.sprints = [...seen.values()];
   const pr = await api.asApp().requestJira(route`/rest/api/3/priority`);
   if (pr.ok) {
     const list = await pr.json();

@@ -144,6 +144,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "course::overview",
             "course::item",
             "course::boards",
+            "sprint_plan_live::plan",
+            "sprint_plan_live::latest",
             "ticket_details::details",
             "ticket_details::approach",
             "prs_overview::get_overview",
@@ -384,6 +386,19 @@ pub const CAPABILITIES: &[Capability] = &[
             "run_close::reopen_run",
             "run_close::close_superseded",
             "followup_dedupe::dedupe",
+        ],
+    },
+    Capability {
+        key: "sprint_plan",
+        label: "Plan the sprint from Claude or Navigator: assign, estimate, set priority and plan sprint moves, send them to Jira, and undo a plan",
+        short_label: "Plan the sprint",
+        min_role: "member",
+        handlers: &[
+            "sprint_plan_live::propose",
+            "sprint_plan_live::apply",
+            "sprint_plan_live::undo",
+            "sprint_plan_live::send",
+            "sprint_plan_live::dismiss",
         ],
     },
     Capability {

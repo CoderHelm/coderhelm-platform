@@ -165,6 +165,8 @@ test("a plan read answers the fields, whether the site has points and a Sprint f
   assert.equal(out.plan_read.issues.length, 2);
   assert.equal(out.plan_read.issues[1].assignee_id, "");
   assert.equal(out.plan_read.backlog.length, 2);
+  // The sprints a move can name, once each.
+  assert.deepEqual(out.plan_read.sprints, [{ id: "24", name: "Sprint 24", state: "active" }]);
   for (const c of calls) assert.match(c.path, /^\/rest\/api\/3\//, c.path);
 });
 
