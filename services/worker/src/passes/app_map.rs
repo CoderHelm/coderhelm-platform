@@ -207,7 +207,7 @@ pub fn decide(result: &Value, job: &Job) -> Next {
                 item: String::new(),
             }
         } else {
-            Next::Stop("The map's parts couldn't be worked out.".into())
+            Next::Stop(NO_PARTS_AFTER_TRIES.into())
         };
     }
     // A refresh's NEXT list: structure work first.
@@ -251,6 +251,11 @@ pub fn decide(result: &Value, job: &Job) -> Next {
     }
     Next::Done
 }
+
+/// A first map whose model answers never gave the build an architecture,
+/// after the workflow's own number of tries.
+pub const NO_PARTS_AFTER_TRIES: &str = "No list of the map's parts was accepted after 4 tries, \
+     so the map wasn't built. Build the map again to start over.";
 
 fn first_error(v: &Value, fallback: &str) -> String {
     v["errors"]
@@ -639,6 +644,86 @@ pub fn job_prompt(job: &str, inputs: &[(&str, String)]) -> Option<(String, Strin
     Some((system, user, schema))
 }
 
+/// How one model job ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JobEnd {
+    /// The answer `submit` accepted.
+    Answer(Value),
+    /// A token limit refused the model call (the monthly one or a daily
+    /// one): its words. The build waits for the limit; it never tries again
+    /// on its own while the limit holds.
+    Refused(String),
+    /// The team's model provider refused its key: the provider's words.
+    KeyRefused(String),
+    /// The model provider stayed rate limited or overloaded past the call's
+    /// own retries.
+    Busy,
+    /// The model call failed another way: its words, short.
+    Failed(String),
+    /// The step's time ran out before an answer was accepted.
+    OutOfTime,
+    /// The model stopped without an answer `submit` accepted.
+    NoAnswer,
+    /// This release's workflow has no such job.
+    NoJob,
+}
+
+/// How a job ended, from its call's result, the accepted answer and
+/// whether the step's time ran out (pure). An accepted answer always wins.
+pub fn job_end(call: Result<(), String>, answer: Option<Value>, out_of_time: bool) -> JobEnd {
+    if let Some(a) = answer {
+        return JobEnd::Answer(a);
+    }
+    match call {
+        Err(e) if is_limit_refusal(&e) => JobEnd::Refused(e),
+        Err(e) => match common::provider_wait::read(&e) {
+            Some(common::provider_wait::Trouble::Refused(m)) => JobEnd::KeyRefused(m),
+            Some(common::provider_wait::Trouble::Busy) => JobEnd::Busy,
+            None if out_of_time => JobEnd::OutOfTime,
+            None => JobEnd::Failed(common::truncate_str(&e, 300).to_string()),
+        },
+        Ok(()) if out_of_time => JobEnd::OutOfTime,
+        Ok(()) => JobEnd::NoAnswer,
+    }
+}
+
+/// Whether `text` holds a token limit's refusal: the monthly limit's
+/// ("Monthly new tokens limit reached (25M of 25M) ...") or a daily one's.
+pub fn is_limit_refusal(text: &str) -> bool {
+    common::token_room::refusal(text).is_some() || common::token_watch::read_refusal(text).is_some()
+}
+
+/// Why the step that works out the map's parts stopped, in plain words
+/// with what to do next (pure). A limit's refusal keeps its own words: the
+/// build is held for it (`hold_from_words`), never failed.
+pub fn parts_failure(end: &JobEnd) -> String {
+    match end {
+        JobEnd::Answer(_) => String::new(),
+        JobEnd::Refused(words) => words.clone(),
+        JobEnd::KeyRefused(m) => format!(
+            "The model provider refused the team's key while working out the map's parts: {} \
+             Check the key in Settings, Models; then build the map again.",
+            m.trim_end_matches('.').to_string() + "."
+        ),
+        JobEnd::Busy => "The model provider was rate limited or overloaded while working out \
+             the map's parts, past its retries. Build the map again in a few minutes."
+            .to_string(),
+        JobEnd::Failed(e) => format!(
+            "The model call that works out the map's parts failed: {e}. Build the map again; \
+             if it fails the same way, the technical details say where."
+        ),
+        JobEnd::OutOfTime => "The model ran out of the step's time before it gave the map's \
+             parts. Build the map again; that step starts fresh."
+            .to_string(),
+        JobEnd::NoAnswer => "The model ended without a list of the map's parts in the form the \
+             map needs. Build the map again to try once more."
+            .to_string(),
+        JobEnd::NoJob => "This release's map workflow has no job for the map's parts. This is \
+             a CoderHelm problem, not your code; it is fixed in a release, not by building again."
+            .to_string(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_job(
     state: &WorkerState,
@@ -649,9 +734,11 @@ async fn run_job(
     snapshot: &Snapshot,
     usage: &mut TokenUsage,
     deadline: Option<std::time::Instant>,
-) -> Option<Value> {
-    let (system, user, schema) = job_prompt(job, inputs)?;
-    let wf: Value = serde_json::from_str(am::WORKFLOW_JSON).ok()?;
+) -> JobEnd {
+    let Some((system, user, schema)) = job_prompt(job, inputs) else {
+        return JobEnd::NoJob;
+    };
+    let wf: Value = serde_json::from_str(am::WORKFLOW_JSON).unwrap_or_default();
     let calls = wf["jobs"][job]["toolCalls"].as_u64().unwrap_or(30) as usize;
     let exec = JobTools {
         snapshot,
@@ -682,10 +769,17 @@ async fn run_job(
         None,
     )
     .await;
-    if let Err(e) = r {
-        warn!(job, error = %e, "App map: a model job failed");
+    let answer = exec.answer.into_inner().unwrap_or_else(|e| e.into_inner());
+    let out_of_time = deadline.is_some_and(|d| std::time::Instant::now() >= d);
+    let end = job_end(
+        r.map(|_| ()).map_err(|e| e.to_string()),
+        answer,
+        out_of_time,
+    );
+    if !matches!(end, JobEnd::Answer(_)) {
+        warn!(job, end = ?end, "App map: a model job ended without an answer");
     }
-    exec.answer.into_inner().unwrap_or_else(|e| e.into_inner())
+    end
 }
 
 // ── Steps ──────────────────────────────────────────────────────────────────
@@ -823,6 +917,70 @@ fn day_turn(now: i64) -> i64 {
     (now / 86_400 + 1) * 86_400
 }
 
+/// When the monthly limits start again: 00:00 UTC on the next month's
+/// first day.
+fn month_turn(now: i64) -> i64 {
+    let t = chrono::DateTime::from_timestamp(now, 0).unwrap_or_default();
+    common::token_room::month_turn(t).timestamp()
+}
+
+/// A limit that holds the map's work: why (the page's words), which limit
+/// (`am::Status::held_kind`) and until when it holds at the latest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hold {
+    pub why: String,
+    pub kind: &'static str,
+    pub until: i64,
+}
+
+/// The hold of the team's monthly token limit, from its refusal's words
+/// (pure).
+pub fn month_hold(words: &str, now: i64) -> Hold {
+    let why = match common::token_room::refusal(words) {
+        Some(r) => format!(
+            "You've used {} of your {} {} limit this month.",
+            common::token_limits::short_tokens(r.used),
+            common::token_limits::short_tokens(r.max),
+            r.limit
+        ),
+        None => "Your team reached its monthly token limit.".to_string(),
+    };
+    Hold {
+        why,
+        kind: am::HELD_MONTH,
+        until: month_turn(now),
+    }
+}
+
+/// The hold a limit's refusal names in an error's words (pure): the
+/// monthly limit's or a daily one's; `None` for any other error.
+pub fn hold_from_words(text: &str, now: i64) -> Option<Hold> {
+    if common::token_room::refusal(text).is_some() {
+        return Some(month_hold(text, now));
+    }
+    common::token_watch::read_refusal(text).map(|_| Hold {
+        why: common::truncate_str(text, 300).to_string(),
+        kind: "",
+        until: day_turn(now),
+    })
+}
+
+/// What holds the team's map work now, if anything: the monthly token
+/// limit first (it lasts longest), then a daily limit. Asked before any of
+/// a step's model calls, so a held map makes none.
+async fn limit_hold(team_id: &str, now: i64) -> Option<Hold> {
+    if let Some(words) = common::usage::month_refusal(team_id).await {
+        return Some(month_hold(&words, now));
+    }
+    common::usage::feature_refusal(team_id, common::usage::feature::APP_MAP)
+        .await
+        .map(|why| Hold {
+            why,
+            kind: "",
+            until: day_turn(now),
+        })
+}
+
 /// A settle message: the rebuild starts when the pushes settled and no
 /// daily limit holds the map; otherwise the chain looks again later, so it
 /// starts by itself once the spell or the day is over.
@@ -848,10 +1006,8 @@ async fn settle_step(state: &WorkerState, team_id: &str, chain: &str) {
             .await;
         }
         am::Settle::Build => {
-            if let Some(why) =
-                common::usage::feature_refusal(team_id, common::usage::feature::APP_MAP).await
-            {
-                held(state, team_id, "", &why, now).await;
+            if let Some(h) = limit_hold(team_id, now).await {
+                held(state, team_id, "", &h, now).await;
                 return;
             }
             if let Ok(Ok(st)) = am::queue_build(&state.dynamo, table, team_id).await {
@@ -862,20 +1018,21 @@ async fn settle_step(state: &WorkerState, team_id: &str, chain: &str) {
     }
 }
 
-/// A daily limit holds the map's work: the build `build` (if it is the one
+/// A limit holds the map's work: the build `build` (if it is the one
 /// running) stops with the reason, the page says why and until when, and a
-/// settle chain picks the pushes up again once the limit lets it.
-async fn held(state: &WorkerState, team_id: &str, build: &str, why: &str, now: i64) {
+/// settle chain picks the pushes up again once the limit lets it (the
+/// limit's turn, or an admin raising it). The chain's messages make no
+/// model calls: each asks the limit again, at most every 15 minutes.
+async fn held(state: &WorkerState, team_id: &str, build: &str, h: &Hold, now: i64) {
     let chain = uuid::Uuid::new_v4().simple().to_string();
-    let until = day_turn(now);
     let written = am::update_status(
         &state.dynamo,
         &state.config.settings_table_name,
         team_id,
-        |cur| am::hold(cur, build, why, until, now, &chain),
+        |cur| am::hold(cur, build, &h.why, h.kind, h.until, now, &chain),
     )
     .await;
-    info!(team_id, why, "App map: held by a daily limit");
+    info!(team_id, why = %h.why, kind = h.kind, "App map: held by a limit");
     if matches!(written, Ok(am::Updated::Written(_))) {
         queue(state, team_id, "settle", &chain, 0, MAX_DELAY_SECS as i32).await;
     }
@@ -889,9 +1046,9 @@ pub async fn run(state: &WorkerState, msg: AppMapMessage) {
         return;
     }
     if msg.step == "flows" {
-        // A daily limit holds the journeys too: the same message looks
-        // again later, and goes on once the limit lets it.
-        if common::usage::feature_refusal(&team_id, common::usage::feature::APP_MAP)
+        // A limit holds the journeys too: the same message looks again
+        // later, and goes on once the limit lets it.
+        if limit_hold(&team_id, chrono::Utc::now().timestamp())
             .await
             .is_some()
         {
@@ -940,12 +1097,11 @@ pub async fn run(state: &WorkerState, msg: AppMapMessage) {
         }
     };
     let build = st.build.clone();
-    // Asked before any of the step's model calls: a map held by a daily
-    // limit makes none, and waits whole instead of failing half way.
-    if let Some(why) =
-        common::usage::feature_refusal(&team_id, common::usage::feature::APP_MAP).await
-    {
-        held(state, &team_id, &build, &why, now).await;
+    // Asked before any of the step's model calls: a map held by a limit
+    // (the month's tokens, or a daily one) makes none, and waits whole
+    // instead of failing half way.
+    if let Some(h) = limit_hold(&team_id, now).await {
+        held(state, &team_id, &build, &h, now).await;
         return;
     }
     let tally = std::sync::Arc::new(common::usage::SpendTally::default());
@@ -964,18 +1120,17 @@ pub async fn run(state: &WorkerState, msg: AppMapMessage) {
         .await;
     }
     if let Err(e) = result {
-        // A daily limit reached half way: the build waits for it, said so.
-        if let Some(why) =
-            common::usage::feature_refusal(&team_id, common::usage::feature::APP_MAP).await
-        {
-            held(
-                state,
-                &team_id,
-                &build,
-                &why,
-                chrono::Utc::now().timestamp(),
-            )
-            .await;
+        // A limit reached half way: the build waits for it, said so. The
+        // limit is asked again; the error's own words are the fallback (a
+        // read of the month's counters that failed lets calls through, but
+        // the refusal that stopped this step is in its words).
+        let now = chrono::Utc::now().timestamp();
+        let hold = match limit_hold(&team_id, now).await {
+            Some(h) => Some(h),
+            None => hold_from_words(&e, now),
+        };
+        if let Some(h) = hold {
+            held(state, &team_id, &build, &h, now).await;
             return;
         }
         warn!(team_id, error = %e, "App map: the step failed");
@@ -1346,7 +1501,7 @@ async fn step(
                     },
                 ),
             ];
-            let answer = run_job(
+            let answer = match run_job(
                 state,
                 &provider,
                 provider.primary_model_id(),
@@ -1357,7 +1512,10 @@ async fn step(
                 job_deadline(),
             )
             .await
-            .ok_or("the map's parts couldn't be worked out this time")?;
+            {
+                JobEnd::Answer(a) => a,
+                end => return Err(parts_failure(&end)),
+            };
             job.answers
                 .insert("floorplan/architecture.json".into(), answer);
             next_step(state, team_id, &job, build, turn).await
@@ -1572,10 +1730,21 @@ async fn describe(
                 (w["descriptionsPath"].as_str().unwrap_or("").to_string(), a)
             }
         });
-        for (path, answer) in futures::future::join_all(runs).await {
-            if let Some(a) = answer {
-                job.answers.insert(path, a);
+        let mut refused = None;
+        for (path, end) in futures::future::join_all(runs).await {
+            match end {
+                JobEnd::Answer(a) => {
+                    job.answers.insert(path, a);
+                }
+                // A limit refused the calls: no more jobs start, and the
+                // build is held for the limit (`run`), not built half
+                // described and not tried again while the limit holds.
+                JobEnd::Refused(words) => refused = Some(words),
+                _ => {}
             }
+        }
+        if let Some(words) = refused {
+            return Err(words);
         }
     }
     job.pending.clear();
@@ -2121,6 +2290,143 @@ async fn next_named(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The words every model call the monthly limit refuses gives.
+    const MONTH: &str = "Monthly new tokens limit reached (25M of 25M). New model calls are \
+         stopped until the month turns or an admin raises the limit in Settings, Token limits.";
+    /// A daily limit's refusal.
+    const DAY: &str =
+        "App map reached its daily limit and its automatic work is paused until 00:00 UTC.";
+    /// 2026-12-15 12:00 UTC.
+    const NOW: i64 = 1_797_336_000;
+
+    #[test]
+    fn a_monthly_limit_refusal_holds_the_map_never_fails_it() {
+        // The step's model call was refused by the month's limit: the job
+        // ends refused (it used to end "couldn't be worked out"), and the
+        // build is held until the month turns, said plainly.
+        let end = job_end(Err(format!("model call failed: {MONTH}")), None, false);
+        assert!(
+            matches!(&end, JobEnd::Refused(w) if w.contains("Monthly new tokens limit reached"))
+        );
+        let h = hold_from_words(&parts_failure(&end), NOW).expect("held");
+        assert_eq!(h.kind, am::HELD_MONTH);
+        assert_eq!(
+            h.why,
+            "You've used 25M of your 25M new tokens limit this month."
+        );
+        // 2027-01-01 00:00 UTC: the month's turn, the latest it holds.
+        assert_eq!(h.until, 1_798_761_600);
+        // The page's status: held, with the reason and the limit, and the
+        // running build stopped as held (not a failure to try again).
+        let running = am::queue_next(None, NOW - 60, "b1").unwrap();
+        let st = am::hold(Some(&running), "b1", &h.why, h.kind, h.until, NOW, "c1").unwrap();
+        assert_eq!(st.held_kind, "month");
+        assert_eq!(st.held_until, h.until);
+        assert_eq!(st.history.last().unwrap().state, "held");
+        assert!(!st.history.iter().any(|r| r.state == "failed"));
+        // Pushes wait on the settle chain, which asks the limit again
+        // (`settle_step`, with no model call) and rebuilds once it lets it:
+        // after the quiet spell, not the hours between rebuilds, since the
+        // held build never finished.
+        assert_eq!((st.waiting_since, st.settle.as_str()), (NOW, "c1"));
+        let r = am::Rebuilds::default();
+        let quiet = r.quiet_minutes as i64 * 60;
+        assert_eq!(
+            am::settle(NOW + 60, Some(&st), &r),
+            am::Settle::Wait(quiet - 60)
+        );
+        assert_eq!(am::settle(NOW + quiet, Some(&st), &r), am::Settle::Build);
+        // A build that finished keeps its gap before the next rebuild.
+        let mut done = st.clone();
+        done.held.clear();
+        assert!(matches!(
+            am::settle(NOW + quiet, Some(&done), &r),
+            am::Settle::Wait(_)
+        ));
+    }
+
+    #[test]
+    fn a_daily_limit_refusal_holds_the_map_until_the_day_turns() {
+        let end = job_end(Err(DAY.into()), None, false);
+        assert_eq!(end, JobEnd::Refused(DAY.into()));
+        let h = hold_from_words(DAY, NOW).expect("held");
+        assert_eq!(h.kind, "");
+        assert_eq!(h.until, 1_797_379_200);
+        assert_eq!(h.why, DAY);
+    }
+
+    #[test]
+    fn every_other_way_a_parts_job_ends_says_its_own_cause_and_is_not_a_hold() {
+        let cases: Vec<(JobEnd, &str)> = vec![
+            (
+                job_end(
+                    Err(r#"Anthropic API error (401): {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#.into()),
+                    None,
+                    false,
+                ),
+                "The model provider refused the team's key while working out the map's parts: invalid x-api-key. Check the key in Settings, Models; then build the map again.",
+            ),
+            (
+                job_end(Err("Anthropic API error (529): overloaded_error".into()), None, false),
+                "rate limited or overloaded",
+            ),
+            (
+                job_end(Err("Anthropic API error (429): rate_limit_error".into()), None, false),
+                "Build the map again in a few minutes.",
+            ),
+            (
+                job_end(Err("stream ended early".into()), None, false),
+                "The model call that works out the map's parts failed: stream ended early.",
+            ),
+            (
+                job_end(Err("operation timed out".into()), None, true),
+                "ran out of the step's time",
+            ),
+            (job_end(Ok(()), None, true), "ran out of the step's time"),
+            (job_end(Ok(()), None, false), "without a list of the map's parts in the form the map needs"),
+            (JobEnd::NoJob, "a CoderHelm problem, not your code"),
+        ];
+        for (end, words) in cases {
+            let why = parts_failure(&end);
+            assert!(why.contains(words), "{end:?}: {why}");
+            assert!(!why.contains("couldn't be worked out"), "{why}");
+            assert!(
+                hold_from_words(&why, NOW).is_none(),
+                "{end:?} is not a hold"
+            );
+            assert!(!is_limit_refusal(&why));
+        }
+        // An accepted answer wins over a call that failed after it.
+        assert_eq!(
+            job_end(Err(MONTH.into()), Some(json!({"nodes": []})), true),
+            JobEnd::Answer(json!({"nodes": []}))
+        );
+        // The specific kinds.
+        assert_eq!(
+            job_end(
+                Err("Anthropic API error (529): overloaded_error".into()),
+                None,
+                false
+            ),
+            JobEnd::Busy
+        );
+        assert_eq!(job_end(Ok(()), None, false), JobEnd::NoAnswer);
+    }
+
+    #[test]
+    fn a_first_map_with_no_accepted_parts_says_how_many_tries() {
+        let spent = Job {
+            arch_attempts: MAX_ARCH_ATTEMPTS,
+            ..Default::default()
+        };
+        let first = json!({"scan": {"ok": true, "summary": "REPOS (2)"}});
+        assert_eq!(
+            decide(&first, &spent),
+            Next::Stop(NO_PARTS_AFTER_TRIES.into())
+        );
+        assert!(NO_PARTS_AFTER_TRIES.contains(&format!("after {MAX_ARCH_ATTEMPTS} tries")));
+    }
 
     #[test]
     fn a_duplicate_message_for_a_build_already_running_is_skipped() {
