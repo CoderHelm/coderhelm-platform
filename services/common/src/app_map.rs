@@ -212,12 +212,16 @@ pub struct Status {
     /// message of another is dropped.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub settle: String,
-    /// Why a daily limit holds the map's work (empty: none does), and until
-    /// when (unix seconds): the page says both.
+    /// Why a limit holds the map's work (empty: none does), and until when
+    /// (unix seconds): the page says both.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub held: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub held_until: i64,
+    /// Which limit holds it: [`HELD_MONTH`] for the team's monthly token
+    /// limit, empty for a daily limit (every hold from before this field).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub held_kind: String,
     /// What the running build has spent so far (millionths of a dollar).
     #[serde(default, skip_serializing_if = "is_zero_u")]
     pub spent_micros: u64,
@@ -335,7 +339,8 @@ pub enum Settle {
 /// Whether the pushes waiting are rebuilt now (pure): once the default
 /// branches were quiet for `quiet_minutes` (or pushes kept coming for
 /// `every_hours`), and never sooner than `every_hours` after the last build
-/// was asked for; never while a build runs.
+/// was asked for, unless a limit held that build (it never finished, so it
+/// goes on as soon as the limit lets it); never while a build runs.
 pub fn settle(now: i64, st: Option<&Status>, r: &Rebuilds) -> Settle {
     let Some(s) = st.filter(|s| s.waiting_since > 0) else {
         return Settle::Drop;
@@ -346,7 +351,11 @@ pub fn settle(now: i64, st: Option<&Status>, r: &Rebuilds) -> Settle {
     let every = r.every_hours as i64 * 3600;
     let quiet_at = s.pushed_at.max(s.waiting_since) + r.quiet_minutes as i64 * 60;
     let forced_at = s.waiting_since + every;
-    let gap_at = if s.started > 0 { s.started + every } else { 0 };
+    let gap_at = if s.started > 0 && s.held.is_empty() {
+        s.started + every
+    } else {
+        0
+    };
     let due = quiet_at.min(forced_at).max(gap_at);
     if now >= due {
         Settle::Build
@@ -368,13 +377,18 @@ pub fn note_push(cur: Option<&Status>, now: i64, chain: &str) -> Option<Status> 
     Some(s)
 }
 
-/// The map's work held by a daily limit (pure): the running build (if
-/// `build` is it) stops with the reason, the pushes wait until `until`, and
-/// the page says why. `chain` is the settle chain that picks it up again.
+/// [`Status::held_kind`] of a hold by the team's monthly token limit.
+pub const HELD_MONTH: &str = "month";
+
+/// The map's work held by a limit (pure): the running build (if `build` is
+/// it) stops with the reason, the pushes wait until `until`, and the page
+/// says why. `kind` is [`Status::held_kind`] (empty: a daily limit). `chain`
+/// is the settle chain that picks it up again.
 pub fn hold(
     cur: Option<&Status>,
     build: &str,
     why: &str,
+    kind: &str,
     until: i64,
     now: i64,
     chain: &str,
@@ -388,6 +402,7 @@ pub fn hold(
     }
     s.held = why.into();
     s.held_until = until;
+    s.held_kind = kind.into();
     if s.waiting_since == 0 {
         s.waiting_since = now;
         s.pushed_at = now;
@@ -487,6 +502,7 @@ pub fn queue_next(cur: Option<&Status>, now: i64, build: &str) -> Option<Status>
         settle: String::new(),
         held: String::new(),
         held_until: 0,
+        held_kind: String::new(),
         spent_micros: 0,
         spent_tokens: 0,
         history: prev.history,
@@ -587,6 +603,7 @@ pub fn finished(
     out.at = now;
     out.held.clear();
     out.held_until = 0;
+    out.held_kind.clear();
     if repos > 0 {
         out.repos = repos;
         out.built = now;
