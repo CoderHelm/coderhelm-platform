@@ -27,6 +27,17 @@ pub struct Round {
 
 impl Round {
     fn render(&self) -> String {
+        // A line on its own (where a round ran and why, before it pushed
+        // anything): no commit and no headline.
+        if self.commit.is_empty() && self.headline.trim().is_empty() {
+            if let Some((first, rest)) = self.lines.split_first() {
+                let mut out = format!("* {}, {}\n", self.date, one_line(first));
+                for l in rest {
+                    out.push_str(&format!("  * {}\n", one_line(l)));
+                }
+                return out;
+            }
+        }
         let what = if self.commit.is_empty() {
             format!("not pushed: {}", one_line(&self.headline))
         } else {
@@ -124,6 +135,22 @@ mod tests {
         assert!(s.contains("* 2026-10-26, commit `aaa1111`: Register the block\n"));
         assert!(!s.contains("FAILED"), "{s}");
         assert!(s.contains("Full test suite passed"));
+    }
+
+    #[test]
+    fn a_rounds_where_line_stands_on_its_own() {
+        let r = Round {
+            date: "2026-12-15".into(),
+            commit: String::new(),
+            headline: String::new(),
+            lines: vec![
+                "Round 4, in CoderHelm's cloud (Dana's machine was asleep): 2 review findings."
+                    .into(),
+            ],
+        };
+        assert!(section("", &r).contains(
+            "* 2026-12-15, Round 4, in CoderHelm's cloud (Dana's machine was asleep): 2 review findings.\n"
+        ));
     }
 
     #[test]
