@@ -1892,6 +1892,23 @@
           }
         }
       },
+      "DockerFound": {
+        "type": "object",
+        "description": "What the runner found for Docker on the machine, for \"Your machine\"\n(checked only when the person turned services on for a repository).",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "description": "`running`, `not_running` or `not_installed`."
+          },
+          "engine": {
+            "type": "string",
+            "description": "`Docker Desktop 4.52`, when known."
+          }
+        }
+      },
       "EarlierStep": {
         "type": "object",
         "description": "An earlier step, as the brief lists it (not run by the runner: the\nworktree is set up by the run's own commands).",
@@ -1915,6 +1932,29 @@
             }
           }
         }
+      },
+      "Engine": {
+        "type": "string",
+        "description": "A container engine.",
+        "enum": [
+          "docker_desktop",
+          "colima",
+          "orbstack",
+          "podman",
+          "rootless",
+          "docker_engine"
+        ]
+      },
+      "EngineChoice": {
+        "type": "string",
+        "description": "Which engine a person wants the runner to use.",
+        "enum": [
+          "auto",
+          "docker_desktop",
+          "colima",
+          "orbstack",
+          "podman"
+        ]
       },
       "EnrolStart": {
         "type": "object",
@@ -2457,6 +2497,71 @@
           }
         }
       },
+      "Grant": {
+        "type": "object",
+        "description": "What the runner follows for one repository: the team's block and the\nperson's choice, the person's numbers clamped to the team's. Sent on\nevery poll (`PersonState::services`); absent when either side is off.",
+        "required": [
+          "repo",
+          "cpus",
+          "memory_gb",
+          "disk_gb",
+          "max_minutes",
+          "registries",
+          "engines"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string"
+          },
+          "engine": {
+            "$ref": "#/components/schemas/EngineChoice"
+          },
+          "cpus": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "memory_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "disk_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "registries": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "builds": {
+            "type": "boolean"
+          },
+          "engines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Engine"
+            }
+          },
+          "require_isolated_engine": {
+            "type": "boolean"
+          },
+          "pull": {
+            "$ref": "#/components/schemas/PullChoice"
+          },
+          "job_container": {
+            "type": "boolean"
+          }
+        }
+      },
       "HeldBody": {
         "type": "object",
         "properties": {
@@ -2648,6 +2753,17 @@
           "diff_hash": {
             "type": "string",
             "description": "The change `after` ran on (the round's `diff` hash); an item whose\nhash isn't the final upload's is \"for an earlier version\"."
+          },
+          "services": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ServicesUsed",
+                "description": "`services`: what the round's local services came to (recorded by the\nrunner only)."
+              }
+            ]
           },
           "file": {
             "type": "string",
@@ -3100,6 +3216,10 @@
             },
             "description": "Command shapes people may allow on their own machines (`make\ntest-integration *`). Empty: none. Never anything on the runner's\nhard-deny list (`crate::commands`): saving one is refused."
           },
+          "services": {
+            "$ref": "#/components/schemas/ServicesPolicy",
+            "description": "Local services with Docker, owned by the runner (never a command\nshape: Claude never gets `docker`). Off until an admin turns it on."
+          },
           "ci_reproduce": {
             "type": "boolean",
             "description": "CI fix rounds on a machine reproduce the failing check first (the\nrunner reads the failing job at the pull request's commit and runs\nits test step; secrets and cloud sign-ins never reach it)."
@@ -3203,6 +3323,17 @@
           },
           "created_at": {
             "type": "string"
+          },
+          "docker": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DockerFound",
+                "description": "Docker as the runner found it, when the person turned local\nservices on here."
+              }
+            ]
           }
         }
       },
@@ -3539,6 +3670,19 @@
           "preferred_machine": {
             "$ref": "#/components/schemas/PreferredMachine",
             "description": "Which machine gets new tickets."
+          },
+          "services": {
+            "type": "object",
+            "description": "\"Docker and local services\" on each machine (device id to one\nchoice per repository), clamped to the team's bounds. Off unless\nset.",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/RepoServices"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         }
       },
@@ -3587,6 +3731,13 @@
               "$ref": "#/components/schemas/AllowedCommand"
             },
             "description": "Commands the person allowed on this machine that the team permits\n(the runner still drops anything on its hard-deny list)."
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Grant"
+            },
+            "description": "Local services this machine may start, per repository: the team's\nblock and the person's choice, clamped. Empty: none."
           }
         }
       },
@@ -3702,6 +3853,17 @@
             "items": {
               "$ref": "#/components/schemas/HeldRun"
             }
+          },
+          "docker": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DockerFound",
+                "description": "Docker on this machine, when the person turned local services on\nfor a repository here."
+              }
+            ]
           },
           "wait_secs": {
             "type": "integer",
@@ -3901,6 +4063,14 @@
         "enum": [
           "runner",
           "claude"
+        ]
+      },
+      "PullChoice": {
+        "type": "string",
+        "description": "Where images may come from for a person's runs.",
+        "enum": [
+          "team",
+          "never"
         ]
       },
       "Queue": {
@@ -4132,6 +4302,44 @@
           "tool": {
             "type": "string",
             "description": "For `toolchain_missing`: the tool, as `node 20`."
+          }
+        }
+      },
+      "RepoServices": {
+        "type": "object",
+        "description": "A person's choice for one repository on one machine.",
+        "required": [
+          "repo"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "on": {
+            "type": "boolean",
+            "description": "\"Start this repo's services for tests\". Off unless set."
+          },
+          "engine": {
+            "$ref": "#/components/schemas/EngineChoice"
+          },
+          "cpus": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "memory_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "disk_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "pull": {
+            "$ref": "#/components/schemas/PullChoice"
           }
         }
       },
@@ -4600,6 +4808,33 @@
           },
           "image": {
             "type": "string"
+          },
+          "env": {
+            "type": "object",
+            "description": "Literal env values the job gives the service (`POSTGRES_PASSWORD:\npostgres`); anything from an expression it can't resolve here is in\n`secret_env` by name and never given a value.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "secret_env": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`ports:` as written."
+          },
+          "options": {
+            "type": "string",
+            "description": "`options:` as written (only health options are used)."
           }
         }
       },
@@ -4619,6 +4854,158 @@
           }
         },
         "additionalProperties": false
+      },
+      "ServiceUse": {
+        "type": "object",
+        "description": "One service as the run page shows it.",
+        "required": [
+          "name",
+          "image",
+          "state"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "image": {
+            "type": "string"
+          },
+          "digest": {
+            "type": "string",
+            "description": "`sha256:…` when the engine says."
+          },
+          "state": {
+            "type": "string",
+            "description": "`healthy`, `running`, `starting`, `unhealthy`, `exited`, `removed`."
+          },
+          "port": {
+            "type": "string",
+            "description": "`127.0.0.1:55432`, when published."
+          },
+          "memory_mb": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Memory in use when last seen, and the most seen, in MB.",
+            "minimum": 0
+          },
+          "peak_memory_mb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "emulated": {
+            "type": "boolean",
+            "description": "The image runs under emulation (an amd64-only image on Apple\nSilicon)."
+          }
+        }
+      },
+      "ServicesPolicy": {
+        "type": "object",
+        "description": "The team's block, `local_runs.services`. Off until an admin turns it on.",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "registries": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Image patterns (`docker.io/library/*`, `ghcr.io/acme/*`). An image\noutside them is refused."
+          },
+          "builds": {
+            "type": "boolean",
+            "description": "Builds from the repository's Dockerfiles. Off: pulled images only."
+          },
+          "max_cpus": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_memory_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_disk_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Services are stopped after this long in a round, even mid-test.",
+            "minimum": 0
+          },
+          "engines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Engine"
+            },
+            "description": "Engines people may use (`docker_desktop`, `colima`, `orbstack`,\n`podman`, `docker_engine`)."
+          },
+          "require_isolated_engine": {
+            "type": "boolean",
+            "description": "Only an engine that can't see the person's files: a Colima profile\nwith only the runner's folder mounted, or Docker Desktop with\nEnhanced Container Isolation."
+          },
+          "job_container": {
+            "type": "boolean",
+            "description": "\"Run job steps in the job's own container\": a CI reproduction runs\nthe failing step inside `jobs.<id>.container`'s image (or the\nrepository's dev container) on the services' network. Off by\ndefault."
+          }
+        }
+      },
+      "ServicesUsed": {
+        "type": "object",
+        "description": "What a round's services came to: the run page's \"Local services\" panel\nand the `services` evidence item. Recorded by the runner only.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "description": "`running`, `stopped` (removed with their volumes), `refused` (the\ncheck said no), `unavailable` (no engine)."
+          },
+          "engine": {
+            "type": "string",
+            "description": "`Docker Desktop 4.52`."
+          },
+          "source": {
+            "type": "string",
+            "description": "`docker-compose.yml`, or `the job's services` for a CI job's\ngenerated fragment."
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServiceUse"
+            }
+          },
+          "limits": {
+            "$ref": "#/components/schemas/UsedLimits"
+          },
+          "minutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Minutes the services were up.",
+            "minimum": 0
+          },
+          "disk_mb": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Disk the round's images and volumes took, in MB.",
+            "minimum": 0
+          },
+          "note": {
+            "type": "string",
+            "description": "Why it was refused or unavailable, or a note (emulation, limits\nthat won't apply). One plain sentence, no paths outside the repo."
+          },
+          "ready_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Seconds from `up` to every service healthy.",
+            "minimum": 0
+          }
+        }
       },
       "Skip": {
         "type": "object",
@@ -5077,6 +5464,25 @@
                 ]
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "The round's local services, as the runner started, saw or removed\nthem (the run page's \"Local services\" panel). Runner-made only.",
+            "required": [
+              "used",
+              "kind"
+            ],
+            "properties": {
+              "used": {
+                "$ref": "#/components/schemas/ServicesUsed"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "services"
+                ]
+              }
+            }
           }
         ],
         "description": "One summary. `kind` names the variant on the wire."
@@ -5304,6 +5710,38 @@
             "items": {
               "$ref": "#/components/schemas/UploadCommit"
             }
+          }
+        }
+      },
+      "UsedLimits": {
+        "type": "object",
+        "description": "The limits a round ran under.",
+        "required": [
+          "cpus",
+          "memory_gb",
+          "disk_gb",
+          "max_minutes"
+        ],
+        "properties": {
+          "cpus": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "memory_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "disk_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
           }
         }
       },
