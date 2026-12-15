@@ -315,6 +315,11 @@ pub fn daemon(once: bool) -> i32 {
             Ok(r) => {
                 last_ok = Instant::now();
                 backoff = 1;
+                // Evidence a round couldn't send while offline, if its
+                // round still holds the lease.
+                if let Ok(k) = crate::keystore::buffer_key() {
+                    crate::evidence::flush(&api, &cfg.device_id, k);
+                }
                 r
             }
             Err(ApiError::Wipe(reason)) => {

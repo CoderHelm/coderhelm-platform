@@ -703,6 +703,12 @@ async fn land(
                         &format!("{files} files"),
                     )
                     .await;
+                    // The round's evidence in the pull request: its clause
+                    // after the where-and-why, and what only the machine saw.
+                    super::evidence::record_unverified(
+                        state, &github, team, run_id, m.round, &owner, &repo,
+                    )
+                    .await;
                     super::notice(
                         state,
                         team,
