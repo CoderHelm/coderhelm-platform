@@ -1563,7 +1563,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         // MCP Servers
         // Plugin packages (the MCP servers keep /plugins, /plugins/catalog
         // and /plugins/:id/... for the Connections page).
-        .route("/plugins/flag", get(routes::plugin_pkgs::get_flag))
+        .route(
+            "/plugins/flag",
+            get(routes::plugin_pkgs::get_flag).put(routes::plugin_pkgs::put_flag),
+        )
         .route(
             "/plugins/settings",
             get(routes::plugin_pkgs::get_settings).put(routes::plugin_pkgs::put_settings),
@@ -2325,6 +2328,11 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/runs/:run_id/upload",
             post(routes::local_runs::runner::upload)
+                .layer(axum::extract::DefaultBodyLimit::max(RUNNER_UPLOAD_LIMIT)),
+        )
+        .route(
+            "/runs/:run_id/evidence",
+            post(routes::local_runs::evidence::evidence)
                 .layer(axum::extract::DefaultBodyLimit::max(RUNNER_UPLOAD_LIMIT)),
         )
         .route(

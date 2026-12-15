@@ -352,7 +352,7 @@ pub(crate) async fn route_round(
         sources: vec![(kind, src)],
         messages: serde_json::to_value(again).into_iter().collect(),
     };
-    let brief = match brief_for(
+    let mut brief = match brief_for(
         state, &t, github, ticket, run_id, round, kind, &parts, &head, scope, &policy,
     )
     .await
@@ -360,6 +360,21 @@ pub(crate) async fn route_round(
         Some(b) => b,
         None => return Routed::Cloud,
     };
+    // Earlier rounds' evidence and, for CI, how to reproduce the check.
+    if super::evidence::enrich(
+        state,
+        github,
+        ticket,
+        run_id,
+        &rec,
+        &mut brief,
+        &policy.local_runs,
+    )
+    .await
+        == super::evidence::Next::Cloud
+    {
+        return Routed::Cloud;
+    }
     if let Err(e) = t
         .put_blob(&Tables::blob_key(team, run_id, round, "message"), again)
         .await
@@ -790,6 +805,9 @@ pub(crate) async fn landed(
     let what = super::land::rec_text(state, team, run_id, WHAT_FIELD).await;
     if !commit.is_empty() {
         let line = follow::round_line(round, Place::Machine, &first_name(person), &what);
+        // The machine's evidence, said after the where-and-why.
+        let items = super::evidence::round_evidence(&tables(state), team, run_id, round).await;
+        let line = super::evidence::with_clause(&line, &items);
         record_pr_line(state, team, run_id, commit, headline, &line).await;
     }
     release_next(state, team, run_id).await;

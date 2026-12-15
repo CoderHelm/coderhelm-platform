@@ -1480,7 +1480,14 @@ async fn finish(deps: &Deps<'_>, team: &str, s: &Schedule, e: &mut RunEntry, err
             }
         }
     }
-    if failed && s.notify.issue_on_failure && e.trigger == "schedule" {
+    // One ticket per failure: a skill that names a Jira project filed it
+    // there already. Otherwise the team's tracker decides where the issue
+    // goes (a Jira team's default project, never a GitHub issue).
+    if failed
+        && s.notify.issue_on_failure
+        && e.trigger == "schedule"
+        && s.notify.jira_project.is_empty()
+    {
         let _ = deps
             .notify
             .issue(team, &s.skill_repo, &issue_title, &issue_body)

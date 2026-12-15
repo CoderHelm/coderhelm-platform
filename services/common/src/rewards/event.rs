@@ -75,6 +75,10 @@ pub enum RewardKind {
     /// The agent stopped and asked a person. Recorded, never scored and
     /// never counted for or against its strategy.
     HandedBack,
+    /// A person's machine said a fix passed there and CI on the pull
+    /// request failed it. Recorded with weight 0: for the dashboard and for
+    /// choosing where the next round runs, never a score.
+    LocalCiDisagreed,
 }
 
 impl RewardKind {
@@ -104,6 +108,7 @@ impl RewardKind {
         RewardKind::PlanTaskRewritten,
         RewardKind::AnswerActedOn,
         RewardKind::HandedBack,
+        RewardKind::LocalCiDisagreed,
     ];
 
     pub fn key(self) -> &'static str {
@@ -133,6 +138,7 @@ impl RewardKind {
             RewardKind::PlanTaskRewritten => "plan_task_rewritten",
             RewardKind::AnswerActedOn => "answer_acted_on",
             RewardKind::HandedBack => "handed_back",
+            RewardKind::LocalCiDisagreed => "local_ci_disagreed",
         }
     }
 
@@ -168,6 +174,7 @@ impl RewardKind {
             RewardKind::PlanTaskRewritten => "Plan task rewritten by people",
             RewardKind::AnswerActedOn => "Answer acted on",
             RewardKind::HandedBack => "Stopped and asked a person",
+            RewardKind::LocalCiDisagreed => "Passed on a machine, failed in CI",
         }
     }
 

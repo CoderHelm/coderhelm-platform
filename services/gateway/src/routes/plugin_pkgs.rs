@@ -214,14 +214,81 @@ fn run_view(r: &run::RunRecord, name: &str) -> Value {
 
 // ── Flag and team settings ──────────────────────────────────────────────────
 
-/// GET /api/plugins/flag
+/// Who may switch plugins on or off for a team: a platform admin, and on a
+/// self-hosted install (which has no Admin, Teams page) its owner too.
+fn can_switch(claims: &Claims) -> bool {
+    super::api::is_platform_admin(claims)
+        || (common::public_urls::self_hosted()
+            && claims.role == "owner"
+            && claims.support_view.is_none()
+            && claims.api_key.is_none())
+}
+
+/// GET /api/plugins/flag: whether plugins are on, and whether the caller may
+/// switch them. A flag that can't be read is an error, never "off".
 pub async fn get_flag(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
 ) -> Reply {
-    let on = flag::enabled(&kv(&state), &claims.team_id).await;
+    let on = flag::read(&kv(&state), &claims.team_id)
+        .await
+        .map_err(refused)?;
+    Ok(Json(json!({
+        "enabled": on,
+        "can_toggle": can_switch(&claims),
+        "self_hosted": common::public_urls::self_hosted(),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct FlagBody {
+    enabled: bool,
+}
+
+/// PUT /api/plugins/flag { enabled }: switches plugins for the caller's
+/// team. The way a self-hosted install turns them on; on the hosted
+/// service platform admins also use Admin, Teams.
+pub async fn put_flag(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<FlagBody>,
+) -> Reply {
+    claims.require_role(3).map_err(|s| {
+        (
+            s,
+            Json(json!({ "error": "Only an admin can switch plugins.", "code": code::FORBIDDEN })),
+        )
+    })?;
+    if !can_switch(&claims) {
+        let who = if common::public_urls::self_hosted() {
+            "Only the owner or an admin of this CoderHelm install can switch plugins."
+        } else {
+            "Only CoderHelm support can switch plugins for a team."
+        };
+        return Err(refused(Refusal::new(code::FORBIDDEN, who)));
+    }
+    let kv = kv(&state);
+    let flags = flag::set(&kv, &claims.team_id, body.enabled)
+        .await
+        .map_err(refused)?;
+    audit::record(
+        &kv,
+        &claims.team_id,
+        audit::Event::new(
+            &claims.email,
+            audit::ActorKind::Person,
+            audit::action::FLAG_SET,
+            "ok",
+        )
+        .detail(format!(
+            "plugins {}",
+            if body.enabled { "on" } else { "off" }
+        )),
+    )
+    .await;
+    info!(team = %claims.team_id, plugins = body.enabled, by = %claims.email, "Team plugin flag set");
     Ok(Json(
-        json!({ "enabled": on, "can_toggle": super::api::is_platform_admin(&claims) }),
+        json!({ "enabled": flags.plugins, "can_toggle": true }),
     ))
 }
 
@@ -1293,11 +1360,14 @@ pub async fn audit_log(
         (
             s,
             Json(
-                json!({ "error": "Only admins can read the audit log.", "code": code::FORBIDDEN }),
+                json!({ "error": "Reading the audit log needs the \"Read the audit log\" permission. Owners and admins have it; an owner or admin can give it to you with a custom role in Settings, Members and roles.", "code": code::FORBIDDEN }),
             ),
         )
     })?;
-    let kv = on(&state, &claims.team_id).await?;
+    // The team's audit log, whatever its plugins flag: setup runs, billing,
+    // support, local runs and agent decisions are written here too, so it
+    // never answers "plugins are off".
+    let kv = kv(&state);
     let filter = audit::Filter {
         plugin_id: q.plugin.filter(|s| !s.is_empty()),
         action: q.action.filter(|s| !s.is_empty()),
@@ -1306,7 +1376,7 @@ pub async fn audit_log(
     let cursor = q
         .cursor
         .filter(|c| c.len() <= 64 && c.chars().all(|x| x.is_ascii_alphanumeric()));
-    let (events, next) = audit::page(
+    let (events, next) = audit::team_page(
         &kv,
         &claims.team_id,
         &filter,
