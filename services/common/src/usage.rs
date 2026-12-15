@@ -1777,6 +1777,18 @@ pub async fn feature_refusal(team_id: &str, feature: &str) -> Option<String> {
     LIMITS.get()?.feature_paused(team_id, feature).await
 }
 
+/// Why the team's model calls are refused now by one of its monthly token
+/// limits (the words every refused call gives, "Monthly new tokens limit
+/// reached (40M of 40M) ..."), by the process's limit check: `None` when
+/// none is reached or no check is set. Work that makes many calls asks this
+/// before it starts, so it waits whole instead of failing half way.
+pub async fn month_refusal(team_id: &str) -> Option<String> {
+    if team_id.is_empty() {
+        return None;
+    }
+    LIMITS.get()?.reached(team_id).await
+}
+
 static LIMITS: OnceLock<Arc<dyn LimitCheck>> = OnceLock::new();
 
 /// The process's limit check (set once at startup by the worker and gateway;
