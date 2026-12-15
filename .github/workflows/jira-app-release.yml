@@ -7,8 +7,9 @@ name: Jira app release
 # deploy to production, then `forge install --upgrade` on every production
 # installation that is behind. Code-only changes reach every site with no
 # human step. A version that asks for new access (scopes, egress, a new
-# dynamic web trigger...) still deploys, but each site's admin must accept it
-# in Jira; the run summary says so and an issue is opened in this repo.
+# dynamic web trigger...) is a major version each site's admin must accept:
+# the run stops before any deploy, and goes on only when the owner runs this
+# workflow by hand with allow_major ticked (forge_release.py gate).
 #
 # The production version it deployed is published as launch/jira-app.json in
 # the public bucket, beside the platform's release pointers. Each site's app
@@ -31,6 +32,11 @@ on:
         description: "Commit, tag or branch to release (an earlier commit rolls back)"
         required: false
         default: main
+      allow_major:
+        description: "Release a major version (each site's admin must accept it). Only the owner ticks this."
+        required: false
+        type: boolean
+        default: false
 
 # One release at a time, and never cancel one halfway through.
 concurrency:
@@ -108,6 +114,10 @@ jobs:
 
       - name: Lint and check for new permissions
         id: perms
+        env:
+          # True only on a manual run where the owner ticked allow_major; a
+          # push can never set it.
+          ALLOW_MAJOR: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_major == true }}
         run: |
           # Compare with the manifest of the last released commit (the
           # jira-app-production tag). Before the first automated release there
@@ -123,23 +133,31 @@ jobs:
           python3 "$RUNNER_TEMP/forge_release.py" diff \
             --old "$RUNNER_TEMP/old-manifest.yml" --new manifest.yml \
             --json "$RUNNER_TEMP/perms.json" | tee "$RUNNER_TEMP/perms.txt"
-          grep -q '^needs_admin=true' "$RUNNER_TEMP/perms.txt" && na=true || na=false
 
           # Forge's own lint compares with what production runs now and flags
           # a major version (MAJOR_VERSION_RULE) that an admin must accept.
-          # Either check saying so is enough.
           set +e
           forge lint --environment production > "$RUNNER_TEMP/lint.txt" 2>&1
           rc=$?
           set -e
           cat "$RUNNER_TEMP/lint.txt"
-          if grep -q MAJOR_VERSION_RULE "$RUNNER_TEMP/lint.txt"; then
-            echo "Forge says this is a major version."
+          major=false
+          grep -q MAJOR_VERSION_RULE "$RUNNER_TEMP/lint.txt" && major=true
+          if [ "$rc" -ne 0 ] && [ "$major" = false ]; then
+            exit "$rc"
+          fi
+
+          # A major version stops here, before any deploy, unless the owner
+          # started this run by hand with allow_major.
+          python3 "$RUNNER_TEMP/forge_release.py" gate --perms "$RUNNER_TEMP/perms.json" \
+            --lint "$RUNNER_TEMP/lint.txt" --allow-major "$ALLOW_MAJOR" --summary "$GITHUB_STEP_SUMMARY"
+
+          na=false
+          grep -q '^needs_admin=true' "$RUNNER_TEMP/perms.txt" && na=true
+          if [ "$major" = true ]; then
             na=true
             # Approve only that rule; any real lint error still fails here.
             forge lint --environment production --approve MAJOR_VERSION_RULE
-          elif [ "$rc" -ne 0 ]; then
-            exit "$rc"
           fi
           if [ "$na" = true ] && ! grep -q '^needs_admin=true' "$RUNNER_TEMP/perms.txt"; then
             python3 - "$RUNNER_TEMP/perms.json" <<'PY'
@@ -165,8 +183,9 @@ jobs:
         env:
           NEEDS_ADMIN: ${{ steps.perms.outputs.needs_admin }}
         run: |
-          # A version that needs an admin still deploys: sites keep running
-          # the previous major version until their admin accepts it.
+          # A version that needs an admin gets here only on the owner's manual
+          # run with allow_major: sites keep running the previous major
+          # version until their admin accepts it.
           if [ "$NEEDS_ADMIN" = true ]; then
             forge deploy --environment production --non-interactive --approve MAJOR_VERSION_RULE
           else

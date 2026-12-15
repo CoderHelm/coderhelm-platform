@@ -219,3 +219,46 @@ class CliTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GateTest(unittest.TestCase):
+    MINOR = {"needs_admin": False, "reasons": []}
+    MAJOR = {"needs_admin": True, "reasons": ["new scopes: write:sprint:jira-software"]}
+
+    def test_a_minor_version_goes_on(self):
+        go_on, msg = fr.gate(self.MINOR, "No issues found.", False)
+        self.assertTrue(go_on)
+        self.assertIn("Minor version", msg)
+
+    def test_needs_admin_stops_without_allow_major(self):
+        go_on, msg = fr.gate(self.MAJOR, "", False)
+        self.assertFalse(go_on)
+        self.assertIn("needs the owner's OK", msg)
+        self.assertIn("Nothing was deployed", msg)
+        self.assertIn("write:sprint:jira-software", msg)
+
+    def test_forge_major_rule_stops_without_allow_major(self):
+        go_on, msg = fr.gate(self.MINOR, "error  MAJOR_VERSION_RULE  scopes changed", False)
+        self.assertFalse(go_on)
+        self.assertIn("MAJOR_VERSION_RULE", msg)
+
+    def test_allow_major_lets_it_go_on_and_says_so(self):
+        for perms, lint in ((self.MAJOR, ""), (self.MINOR, "MAJOR_VERSION_RULE")):
+            go_on, msg = fr.gate(perms, lint, True)
+            self.assertTrue(go_on)
+            self.assertIn("approved by the owner", msg)
+            self.assertIn("allow_major", msg)
+
+    def test_the_cli_exits_1_to_stop(self):
+        with tempfile.TemporaryDirectory() as d:
+            p, l = os.path.join(d, "p.json"), os.path.join(d, "lint.txt")
+            with open(p, "w") as f:
+                json.dump(self.MAJOR, f)
+            with open(l, "w") as f:
+                f.write("")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(fr.main(["gate", "--perms", p, "--lint", l, "--allow-major", "false"]), 1)
+            self.assertTrue(out.getvalue().startswith("::error::Stopped"))
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(fr.main(["gate", "--perms", p, "--lint", l, "--allow-major", "true"]), 0)
