@@ -49,6 +49,7 @@ pub mod dlq;
 pub mod email;
 pub mod email_metrics;
 pub mod email_settings;
+pub mod entra_app;
 pub mod entra_sso;
 pub mod followup_dedupe;
 pub mod foryou;

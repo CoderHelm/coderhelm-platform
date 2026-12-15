@@ -1,8 +1,9 @@
 //! A team's own Microsoft Entra tenant, for "Require single sign-on".
 //!
-//! Sign in with Microsoft (routes::oidc_signin) is one app for the whole
-//! deployment, for every work, school and personal account, and it finds
-//! people by email. That is fine as one way in among several, but a team
+//! Sign in with Microsoft (routes::oidc_signin) finds people by email, for
+//! any account the app takes. Its app is the deployment's, or a team's own
+//! (routes::entra_app, which every trip through a team's tenant here uses
+//! when the team has one). That is fine as one way in among several, but a team
 //! that wants Microsoft to be the *only* way in needs Microsoft to vouch
 //! for exactly its people. So a team (self-hosted: the organization) can
 //! record its own tenant here:
@@ -369,19 +370,25 @@ pub enum Mode<'a> {
 
 /// Begins the trip: the tenant's own sign-in page (no other tenant and no
 /// personal account can finish it), with the signed flow cookie.
-pub fn start(
+pub async fn start(
     state: &AppState,
     setup: &EntraSetup,
     mode: Mode<'_>,
 ) -> Result<Response, SignInFailure> {
-    let Some((client_id, _)) = oidc::microsoft_client(state) else {
-        return Err(SignInFailure::new(
-            P,
-            Reason::NotSetUp,
-            "start",
-            "no app registration",
-        ));
+    // The team's own Entra app when it has one, else the deployment's.
+    let ms = match super::entra_app::app_for(state, &setup.team_id).await {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            return Err(SignInFailure::new(
+                P,
+                Reason::NotSetUp,
+                "start",
+                "no app registration",
+            ))
+        }
+        Err(e) => return Err(SignInFailure::new(P, Reason::Server, "start", e)),
     };
+    let client_id = ms.client_id.as_str();
     let mut flow = Flow::new(P, &setup.team_id, matches!(mode, Mode::Test(_)));
     let ask_again = !matches!(mode, Mode::SignIn | Mode::Claim(_));
     match mode {
@@ -444,7 +451,7 @@ pub async fn sign_in_start(state: &AppState, team_id: Option<&str>) -> Option<Re
     };
     let app = common::public_urls::app_url(&state.config.stage);
     Some(match live_for(state, &team).await {
-        Ok(Some(setup)) => match start(state, &setup, Mode::SignIn) {
+        Ok(Some(setup)) => match start(state, &setup, Mode::SignIn).await {
             Ok(r) => r,
             Err(f) => f.into_redirect(app),
         },
@@ -470,7 +477,9 @@ pub async fn start_claim(
         .map_err(|_| "server")?
         .filter(|s| s.enabled)
         .ok_or("rule_off")?;
-    start(state, &setup, Mode::Claim(carried)).map_err(|_| "server")
+    start(state, &setup, Mode::Claim(carried))
+        .await
+        .map_err(|_| "server")
 }
 
 /// The checked claims of a trip through `tid`: state, code exchange, keys,
@@ -482,20 +491,25 @@ async fn tenant_claims(
     flow: &Flow,
     tid: &str,
 ) -> Result<Value, SignInFailure> {
-    let Some((client_id, client_secret)) = oidc::microsoft_client(state) else {
-        return Err(SignInFailure::new(
-            P,
-            Reason::NotSetUp,
-            "callback",
-            "no app registration",
-        ));
+    let ms = match super::entra_app::app_for(state, &flow.team).await {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            return Err(SignInFailure::new(
+                P,
+                Reason::NotSetUp,
+                "callback",
+                "no app registration",
+            ))
+        }
+        Err(e) => return Err(SignInFailure::new(P, Reason::Server, "callback", e)),
     };
+    let client_id = ms.client_id.as_str();
     let code = oauth_signin::check_callback(P, cookies, params)?;
     let id_token = oidc::exchange(
         oidc::idp(),
         &format!("{}/{tid}/oauth2/v2.0/token", oidc::MS_AUTHORITY),
         client_id,
-        client_secret,
+        ms.secret(),
         oidc::ClientAuth::Post,
         code,
         &oidc::microsoft_redirect_uri(oidc::api(state)),
@@ -910,7 +924,11 @@ async fn view(state: &AppState, team: &str) -> Result<Value, ApiError> {
         _ => Vec::new(),
     };
     Ok(json!({
-        "available": oidc::microsoft_client(state).is_some(),
+        "available": super::entra_app::ready_for(state, team).await,
+        "own_app": super::entra_app::load(state, team, super::entra_app::APP_SK)
+            .await
+            .map_err(|e| internal("Entra app not read", e))?
+            .is_some(),
         "redirect_uri": oidc::microsoft_redirect_uri(oidc::api(state)),
         "setup": setup.as_ref().map(EntraSetup::public),
         "self_hosted": super::sign_in::applies(),
@@ -963,6 +981,18 @@ pub async fn save_setup(
             StatusCode::BAD_REQUEST,
             "Add the email domain your people sign in with, such as example.com.",
         ));
+    }
+    if let Some(app) = super::entra_app::load(&state, &team, super::entra_app::APP_SK)
+        .await
+        .map_err(|e| internal("Entra app not read", e))?
+    {
+        if !super::entra_app::serves_tenant(&app.tenant, &tid) {
+            return Err(fail_code(
+                StatusCode::BAD_REQUEST,
+                &format!("Your Microsoft Entra app is for tenant {}. Enter that tenant, or change the app first.", app.tenant),
+                "tenant_mismatch",
+            ));
+        }
     }
     let before = load(&state, &team)
         .await
@@ -1059,7 +1089,7 @@ pub async fn test_begin(
         Ok(Some(s)) => s,
         _ => return test_redirect(&state, Err("no_setup")),
     };
-    match start(&state, &setup, Mode::Test(t.by())) {
+    match start(&state, &setup, Mode::Test(t.by())).await {
         Ok(r) => r,
         Err(_) => test_redirect(&state, Err("server")),
     }
@@ -1301,7 +1331,7 @@ pub async fn link_begin(
         Ok(Some(s)) if s.enabled => s,
         _ => return link_redirect(&state, Err("off")),
     };
-    match start(&state, &setup, Mode::Link(t.by())) {
+    match start(&state, &setup, Mode::Link(t.by())).await {
         Ok(r) => r,
         Err(_) => link_redirect(&state, Err("server")),
     }
