@@ -588,7 +588,7 @@ pub fn query_shape(sql: &str, engine: Engine) -> String {
         // parameter, kept.
         if c == '$' && engine == Engine::Postgres {
             let mut j = i + 1;
-            while j < b.len() && is_word(b[j]) && !b[j].is_ascii_digit() {
+            while j < b.len() && b[j] != '$' && is_word(b[j]) && !b[j].is_ascii_digit() {
                 j += 1;
             }
             if j < b.len() && b[j] == '$' {
