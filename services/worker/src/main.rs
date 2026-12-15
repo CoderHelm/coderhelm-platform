@@ -918,6 +918,8 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             }
             // Each person's daily digest of their local runs, when due.
             passes::local_run::digest::sweep(&state).await;
+            // Each running voyage's daily digest and its moments.
+            passes::voyage_digest::sweep(&state).await;
             // Closed pull requests with no score yet, by the learning
             // page's own rule: their scoring is sent again, a few a tick.
             as_sweep(who::SWEEP_LEARNING, passes::learning_wait::sweep(&state)).await;

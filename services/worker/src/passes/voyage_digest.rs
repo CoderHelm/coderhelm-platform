@@ -1,0 +1,315 @@
+//! Voyages: the daily digest email and the one-per-moment chat messages.
+//!
+//! On the periodic tick, for each team's running voyage:
+//!
+//! - **The daily digest** (`voyage_digest` template) goes to `digest_to`,
+//!   else the owner, once a local day once `digest_hour` has passed in the
+//!   team's time zone: the forecast and what moved it, what needs them,
+//!   stuck items, since yesterday and tokens.
+//! - **Moments** (a question, a plan to approve, a stuck item on the longest
+//!   chain, a milestone end check failing, the budget reached, a tracker
+//!   conflict) post once each to the team's Slack or Teams webhooks, with
+//!   the voyage's name and a fixed phrase only. Progress never posts.
+//!
+//! Model cost is tokens in both; dollars never appear.
+
+use chrono::{DateTime, Utc};
+use common::voyage::{Voyage, VoyageState};
+use common::voyage_pm::{self as pm, Facts};
+use common::voyage_store::{self, DynamoVoyages};
+use tracing::{info, warn};
+
+use super::local_run::s;
+use crate::WorkerState;
+
+/// The unsubscribe purpose of the digest's signed link.
+pub(crate) const UNSUBSCRIBE_PURPOSE: &str = "voyage_digest";
+const SENT_PREFIX: &str = "VOYAGE_DIGEST_SENT#";
+/// A moment's claim lasts this long; the same moment never posts twice.
+const MOMENT_SECS: u64 = 30 * 86_400;
+
+fn store(state: &WorkerState) -> DynamoVoyages {
+    DynamoVoyages {
+        dynamo: state.dynamo.clone(),
+        plans_table: state.config.plans_table_name.clone(),
+        settings_table: state.config.settings_table_name.clone(),
+        jira_config_table: state.config.jira_config_table_name.clone(),
+    }
+}
+
+fn running(v: &Voyage) -> bool {
+    matches!(
+        v.state,
+        VoyageState::Running | VoyageState::Paused | VoyageState::OverBudget
+    )
+}
+
+/// The periodic tick: every team's running voyages.
+pub(crate) async fn sweep(state: &WorkerState) {
+    let now = Utc::now();
+    let mut sent = 0usize;
+    for team in crate::passes::learning_wait::teams(state).await {
+        sent += team_voyages(state, &team, now).await;
+    }
+    if sent > 0 {
+        info!(sent, "Voyages: digests and moments sent");
+    }
+}
+
+async fn team_voyages(state: &WorkerState, team: &str, now: DateTime<Utc>) -> usize {
+    let st = store(state);
+    let Ok(heads) = voyage_store::list(&st, team).await else {
+        return 0;
+    };
+    let mut sent = 0;
+    for head in heads.iter().filter(|v| v.state == VoyageState::Done) {
+        record_quality(state, &st, team, head).await;
+    }
+    for head in heads.iter().filter(|v| running(v)) {
+        let Ok(Some(v)) = voyage_store::load(&st, team, &head.id).await else {
+            continue;
+        };
+        sent += one_voyage(state, &st, team, v, now).await;
+    }
+    sent
+}
+
+/// What the project manager reads, as far as the worker sees it.
+async fn facts(st: &DynamoVoyages, team: &str, v: &Voyage, now: i64) -> Facts {
+    use common::voyage_store::VoyageStore;
+    let since = pm::iso(pm::yesterday_from(now) - 2 * 86_400);
+    let (events, decisions, settings) = tokio::join!(
+        voyage_store::events_since(st, team, &v.id, &since),
+        voyage_store::decisions(st, team, &v.id, None, 50),
+        st.team_settings(team),
+    );
+    Facts {
+        now,
+        tz: "UTC".into(),
+        events: events.unwrap_or_default(),
+        decisions: decisions.unwrap_or_default(),
+        budget: if v.settings.token_budget > 0 {
+            v.settings.token_budget
+        } else {
+            settings
+                .map(|s| s.default_budget())
+                .unwrap_or(voyage_store::DEFAULT_TOKEN_BUDGET)
+        },
+        ..Facts::default()
+    }
+}
+
+async fn one_voyage(
+    state: &WorkerState,
+    st: &DynamoVoyages,
+    team: &str,
+    v: Voyage,
+    now: DateTime<Utc>,
+) -> usize {
+    let f = facts(st, team, &v, now.timestamp()).await;
+    let top = pm::top_stuck(&pm::stuck(&v, &f));
+    let needs = pm::needs_you(&v, &f, &top);
+    let app = common::public_urls::app_url_from_env().trim_end_matches('/');
+    let link = format!("{app}/voyages/detail?id={}", v.id);
+    let mut sent = 0;
+    // Moments: one post each.
+    let chain: Vec<String> = {
+        let days = |_: &common::voyage::Item| 1.0;
+        common::voyage_forecast::longest_chain(&v.items, &days)
+    };
+    for (key, item_key, moment) in pm::moments(&v, &needs, &top, &chain) {
+        let won = common::claim::claim(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            team,
+            &key,
+            MOMENT_SECS,
+        )
+        .await;
+        if won != common::claim::Claim::Won {
+            continue;
+        }
+        let msg = pm::chat_card(&v, &item_key, moment, &link);
+        let channels = super::security_fixes::team_channels(state, team)
+            .await
+            .get(common::notify::route::Kind::Update);
+        let ok = common::notify::deliver_recorded(
+            &common::notify::Http(&state.http),
+            &channels,
+            &msg,
+            "voyage_moment",
+            &state.dynamo,
+            &state.config.settings_table_name,
+            team,
+        )
+        .await
+        .any_ok();
+        if ok {
+            sent += 1;
+        } else {
+            warn!(team, moment, "Voyages: a moment reached no chat channel");
+        }
+    }
+    // The daily digest.
+    let last =
+        super::local_run::land::settings_text(state, team, &format!("{SENT_PREFIX}{}", v.id)).await;
+    if !pm::digest_due(v.settings.digest_hour, &f.tz, &last, now.timestamp()) {
+        return sent;
+    }
+    let today = super::local_run::digest::local_date(&f.tz, now);
+    let _ = state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.settings_table_name)
+        .item("pk", s(team))
+        .item("sk", s(&format!("{SENT_PREFIX}{}", v.id)))
+        .item("data", s(&today))
+        .send()
+        .await;
+    let since = pm::since_yesterday(&f.events, f.now);
+    for person in pm::digest_to(&v) {
+        let reason = if person == v.owner { "owner" } else { "chosen" };
+        let settings = format!("{link}&tab=settings");
+        let ok = send(state, team, &person, |unsubscribe| {
+            pm::digest_params(
+                &v,
+                &f,
+                &needs,
+                &top,
+                &since,
+                &link,
+                &settings,
+                unsubscribe,
+                reason,
+            )
+        })
+        .await;
+        if ok {
+            sent += 1;
+        }
+    }
+    sent
+}
+
+/// Sends the digest to one person, with a signed unsubscribe link.
+async fn send(
+    state: &WorkerState,
+    team: &str,
+    person: &str,
+    params: impl FnOnce(&str) -> serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    let template = "voyage_digest";
+    // The person turned voyage digests off from an email link.
+    let off = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", s(team))
+        .key("sk", s(&format!("VOYAGE_DIGEST_OFF#{person}")))
+        .send()
+        .await
+        .ok()
+        .and_then(|r| r.item)
+        .is_some();
+    if off {
+        return false;
+    }
+    let Some(m) = super::local_run::member(state, team, person).await else {
+        return false;
+    };
+    if m.email.is_empty() || state.secrets.jwt_secret.is_empty() {
+        return false;
+    }
+    let token = common::unsubscribe::sign(
+        &state.secrets.jwt_secret,
+        team,
+        person,
+        UNSUBSCRIBE_PURPOSE,
+        Utc::now().timestamp() + common::unsubscribe::VALID_SECS,
+    );
+    let link = common::unsubscribe::url(&token);
+    let p = params(&link);
+    let Some(email) = common::mail::own_email(template, &p) else {
+        warn!(team, "Voyages: the digest didn't pass its template's check");
+        return false;
+    };
+    let mail = common::mail::Mail {
+        kind: template.into(),
+        to: m.email.clone(),
+        template,
+        params: p,
+        ses: common::mail::SesBody::Simple {
+            subject: email.subject.clone(),
+            text: email.text.clone(),
+            html: Some(email.html.clone()),
+            headers: crate::passes::weekly_summary::unsubscribe_headers(&link)
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        },
+    };
+    let clock = common::deliveries::Clock::start();
+    let sent = common::mail::send(&crate::clients::email::sender(state), &mail).await;
+    common::deliveries::record(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        team,
+        &common::mail::delivery(template, &m.email, &sent, clock.ms()),
+    )
+    .await;
+    sent.is_ok()
+}
+
+/// Where a finished voyage's breakdown-quality record is kept.
+pub(crate) fn quality_sk(voyage_id: &str) -> String {
+    format!("{}{voyage_id}", pm::QUALITY_PREFIX)
+}
+
+/// Once, when a voyage is done: its breakdown-quality record, with the
+/// lesson it teaches the planner when there is one. The next voyage's
+/// earned room is read from these records.
+async fn record_quality(state: &WorkerState, st: &DynamoVoyages, team: &str, head: &Voyage) {
+    let table = &state.config.settings_table_name;
+    let have = state
+        .dynamo
+        .get_item()
+        .table_name(table)
+        .key("pk", s(team))
+        .key("sk", s(&quality_sk(&head.id)))
+        .send()
+        .await
+        .ok()
+        .and_then(|r| r.item)
+        .is_some();
+    if have {
+        return;
+    }
+    let Ok(Some(v)) = voyage_store::load(st, team, &head.id).await else {
+        return;
+    };
+    let decisions = voyage_store::decisions(st, team, &v.id, None, voyage_store::MAX_DECISIONS)
+        .await
+        .unwrap_or_default();
+    let date = |s: &str| DateTime::parse_from_rfc3339(s).map(|d| d.date_naive()).ok();
+    let done = date(&v.done_at).unwrap_or_else(|| Utc::now().date_naive());
+    let first = chrono::NaiveDate::parse_from_str(&v.forecast.likely, "%Y-%m-%d").ok();
+    let q = pm::breakdown_quality(&v, &decisions, first, done, &Default::default());
+    let Ok(doc) = serde_json::to_string(&q) else {
+        return;
+    };
+    let mut put = state
+        .dynamo
+        .put_item()
+        .table_name(table)
+        .item("pk", s(team))
+        .item("sk", s(&quality_sk(&v.id)))
+        .item("data", s(&doc))
+        .item("done_at", s(&q.done_at))
+        .condition_expression("attribute_not_exists(sk)");
+    if let Some(lesson) = q.lesson() {
+        put = put.item("lesson", s(&lesson));
+    }
+    if put.send().await.is_ok() {
+        info!(team, voyage = %v.id, "Voyages: breakdown quality recorded");
+    }
+}

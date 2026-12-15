@@ -549,7 +549,8 @@ const fn voyage_list(
     }
 }
 
-const VOYAGE_NEEDS: Items = voyage_list("Needs you", "need", "needs", "Nothing waits on you.", true);
+const VOYAGE_NEEDS: Items =
+    voyage_list("Needs you", "need", "needs", "Nothing waits on you.", true);
 const VOYAGE_STUCK: Items = voyage_list("Stuck", "stuck", "stuck", "", true);
 const VOYAGE_SINCE: Items = voyage_list(
     "Since yesterday",

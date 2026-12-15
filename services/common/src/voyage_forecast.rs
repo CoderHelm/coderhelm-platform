@@ -201,12 +201,7 @@ pub fn quiet_text(quiet: &BTreeSet<NaiveDate>, from: NaiveDate, to: NaiveDate) -
     let mut runs: Vec<(NaiveDate, NaiveDate)> = Vec::new();
     for d in days {
         match runs.last_mut() {
-            Some((_, end))
-                if (*end + Duration::days(1)..d)
-                    .all_days_off(quiet) =>
-            {
-                *end = d
-            }
+            Some((_, end)) if (*end + Duration::days(1)..d).all_days_off(quiet) => *end = d,
             _ => runs.push((d, d)),
         }
     }
@@ -216,7 +211,13 @@ pub fn quiet_text(quiet: &BTreeSet<NaiveDate>, from: NaiveDate, to: NaiveDate) -
         } else if a.month() == b.month() {
             format!("{} to {} {}", a.day(), b.day(), month(b.month()))
         } else {
-            format!("{} {} to {} {}", a.day(), month(a.month()), b.day(), month(b.month()))
+            format!(
+                "{} {} to {} {}",
+                a.day(),
+                month(a.month()),
+                b.day(),
+                month(b.month())
+            )
         }
     };
     let parts: Vec<String> = runs.into_iter().map(one).collect();
@@ -394,10 +395,7 @@ pub fn likely_to_slip(
         let why = format!("on the longest chain; {}", stuck[&i.id]);
         return Some(make(i, why));
     }
-    if let Some(i) = items
-        .iter()
-        .find(|i| open(i) && stuck.contains_key(&i.id))
-    {
+    if let Some(i) = items.iter().find(|i| open(i) && stuck.contains_key(&i.id)) {
         let why = format!("{}{}", stuck[&i.id], after(&i.id));
         return Some(make(i, why));
     }
@@ -438,7 +436,7 @@ fn pct_f(sorted: &[f64], p: f64) -> f64 {
 
 /// The team's samples a size draws from: the same size when there are
 /// enough, else every size.
-fn pool<'a>(team: &'a [TeamSample], size: Size) -> Vec<f64> {
+fn pool(team: &[TeamSample], size: Size) -> Vec<f64> {
     let recent = &team[..team.len().min(TEAM_SAMPLES)];
     let same: Vec<f64> = recent
         .iter()
@@ -490,9 +488,7 @@ fn team_trial(
             if !finish[n].is_nan() {
                 continue;
             }
-            let deps: Vec<usize> = inner_deps(i)
-                .filter_map(|d| idx.get(d).copied())
-                .collect();
+            let deps: Vec<usize> = inner_deps(i).filter_map(|d| idx.get(d).copied()).collect();
             if deps.iter().any(|d| finish[*d].is_nan()) {
                 continue;
             }
@@ -683,7 +679,10 @@ pub fn forecast(inp: &Inputs) -> Forecast {
     f.likely_to_slip = likely_to_slip(inp.items, &chain, &inp.stuck);
     if !matches!(
         inp.state,
-        VoyageState::Running | VoyageState::Paused | VoyageState::OverBudget | VoyageState::Creating
+        VoyageState::Running
+            | VoyageState::Paused
+            | VoyageState::OverBudget
+            | VoyageState::Creating
     ) && merged < total
     {
         f.basis = String::new();
@@ -847,10 +846,7 @@ pub fn moved(inp: &Inputs, now: &Forecast, chain: &[String]) -> String {
         }
     } else if now.merged > prev.merged {
         let n = now.merged - prev.merged;
-        format!(
-            "{n} {} merged",
-            if n == 1 { "item" } else { "items" }
-        )
+        format!("{n} {} merged", if n == 1 { "item" } else { "items" })
     } else {
         "the pace picked up".to_string()
     };
@@ -963,7 +959,12 @@ mod tests {
         ];
         for (k, day) in days.iter().enumerate() {
             let id = format!("i{k}");
-            items.push(item(&id, &format!("ACME-{}", 512 + k), ItemState::Merged, &[]));
+            items.push(item(
+                &id,
+                &format!("ACME-{}", 512 + k),
+                ItemState::Merged,
+                &[],
+            ));
             merged.insert(id, d(day));
         }
         items.push(item("i7", "ACME-517", ItemState::Running, &[]));
@@ -986,7 +987,11 @@ mod tests {
         inp.merged_on.insert("a".into(), d("2026-12-08"));
         let f = forecast(&inp);
         assert_eq!(f.basis, "team");
-        assert!(f.basis_text.contains("team's last 40 merged items"), "{}", f.basis_text);
+        assert!(
+            f.basis_text.contains("team's last 40 merged items"),
+            "{}",
+            f.basis_text
+        );
         assert!(!f.likely.is_empty());
         assert!(f.p80 >= f.likely);
         assert_eq!(f.merged, 1);
@@ -1108,8 +1113,10 @@ mod tests {
         items[8].state = ItemState::Stuck;
         let mut inp = base(&items, &[]);
         inp.merged_on = merged;
-        inp.stuck
-            .insert("i8".into(), "its checks failed 3 times on a test it doesn't touch".into());
+        inp.stuck.insert(
+            "i8".into(),
+            "its checks failed 3 times on a test it doesn't touch".into(),
+        );
         let now = forecast(&inp);
         let mut prev = now.clone();
         let earlier = d(&now.likely) - Duration::days(1);
@@ -1125,7 +1132,9 @@ mod tests {
         assert_eq!(health(VoyageState::Running, &f), Health::AtRisk);
         let slip = f.likely_to_slip.unwrap();
         assert_eq!(slip.item_key, "ACME-518");
-        assert!(slip.why.starts_with("on the longest chain; its checks failed"));
+        assert!(slip
+            .why
+            .starts_with("on the longest chain; its checks failed"));
     }
 
     #[test]
@@ -1195,7 +1204,11 @@ mod tests {
         grown.merged_on = merged;
         grown.at_start = 8;
         let g = forecast(&grown);
-        assert!(g.basis_text.contains("grows about 1 item for every"), "{}", g.basis_text);
+        assert!(
+            g.basis_text.contains("grows about 1 item for every"),
+            "{}",
+            g.basis_text
+        );
         assert!(g.p80 >= flat.p80);
     }
 

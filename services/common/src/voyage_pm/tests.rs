@@ -136,7 +136,10 @@ fn a_stuck_item_gets_one_signal_and_a_way_on() {
     assert_eq!(s.actions[1].label, "Give it to Sam");
     assert_eq!(s.actions[2].id, "open_run");
     let r = stuck_reasons(&top, &v);
-    assert_eq!(r["i18"], "its checks failed 3 times on a test it doesn't touch");
+    assert_eq!(
+        r["i18"],
+        "its checks failed 3 times on a test it doesn't touch"
+    );
 }
 
 #[test]
@@ -150,9 +153,9 @@ fn needs_you_has_the_question_with_its_default_and_the_stuck_item() {
     let q = &n[0];
     assert_eq!(q.item_key, "ACME-521");
     assert_eq!(q.when, "asked 5 h ago");
-    assert!(q.text.ends_with(
-        "If nobody answers by Wed 16 Dec 10:00, CoderHelm takes the last 12 months."
-    ));
+    assert!(q
+        .text
+        .ends_with("If nobody answers by Wed 16 Dec 10:00, CoderHelm takes the last 12 months."));
     assert_eq!(q.actions.last().unwrap().label, "Answer in words");
     let s = &n[1];
     assert_eq!(s.when, "stuck 26 h in the cloud");
@@ -202,7 +205,10 @@ fn lanes_show_now_and_next_and_say_when_a_lane_is_free() {
     assert_eq!(labels, vec!["CoderHelm cloud", "Dana's MacBook", "Sam Lee"]);
     let cloud = &l[0];
     assert_eq!(cloud.capacity, "1 of 3 slots");
-    assert_eq!(cloud.now, vec!["ACME-518 · acme/web · Title of ACME-518 · Stuck 26 h"]);
+    assert_eq!(
+        cloud.now,
+        vec!["ACME-518 · acme/web · Title of ACME-518 · Stuck 26 h"]
+    );
     assert_eq!(
         cloud.next,
         vec![
@@ -212,12 +218,18 @@ fn lanes_show_now_and_next_and_say_when_a_lane_is_free() {
     );
     let dana = &l[1];
     assert_eq!(dana.capacity, "1 of 1 · online");
-    assert_eq!(dana.now[0], "ACME-517 · acme/web · Title of ACME-517 · Task 2 of 4 · 38 min");
+    assert_eq!(
+        dana.now[0],
+        "ACME-517 · acme/web · Title of ACME-517 · Task 2 of 4 · 38 min"
+    );
     let sam = &l[2];
     assert_eq!(sam.capacity, "by hand");
     assert!(sam.now.is_empty());
     assert_eq!(sam.free_note, FREE_NOTE);
-    assert_eq!(sam.next, vec!["ACME-523 · docs · Title of ACME-523 · After ACME-522"]);
+    assert_eq!(
+        sam.next,
+        vec!["ACME-523 · docs · Title of ACME-523 · After ACME-522"]
+    );
     let who = on_it(&v, &l, &top);
     assert_eq!(who[0].1, "1 stuck");
     assert_eq!(who[1].1, "1 running · online");
@@ -237,7 +249,10 @@ fn an_asleep_laptop_shows_its_cloud_countdown() {
     let mut f = facts();
     f.machines[1].cloud_at = NOW + 600;
     let l = lanes(&v, &f, &[]);
-    let sam = l.iter().find(|x| x.runner.label == "Sam's MacBook").unwrap();
+    let sam = l
+        .iter()
+        .find(|x| x.runner.label == "Sam's MacBook")
+        .unwrap();
     assert_eq!(sam.runner.presence, "asleep");
     assert_eq!(sam.capacity, "0 of 1 · asleep since 12:00");
     assert_eq!(sam.cloud_at, iso(NOW + 600));
@@ -301,7 +316,12 @@ fn scope_is_dated_and_attributed() {
         affects: vec![],
     };
     let ds = vec![
-        d(DecisionKind::Split, "2026-12-10T11:00:00Z", "CoderHelm", "Dana Ortiz"),
+        d(
+            DecisionKind::Split,
+            "2026-12-10T11:00:00Z",
+            "CoderHelm",
+            "Dana Ortiz",
+        ),
         d(DecisionKind::Answer, "2026-12-11T11:00:00Z", "Sam Lee", ""),
         d(DecisionKind::Drop, "2026-12-12T11:00:00Z", "Sam Lee", ""),
     ];
@@ -397,7 +417,13 @@ fn for_you_cards_go_to_the_person_they_wait_on() {
     let f = facts();
     let top = top_stuck(&stuck(&v, &f));
     let n = needs_you(&v, &f, &top);
-    let dana = foryou_items(&v, &n, "USER#dana", "Dana Ortiz", "https://helm.example.org");
+    let dana = foryou_items(
+        &v,
+        &n,
+        "USER#dana",
+        "Dana Ortiz",
+        "https://helm.example.org",
+    );
     let sam = foryou_items(&v, &n, "USER#sam", "Sam Lee", "https://helm.example.org");
     let kinds = |x: &[Value]| {
         x.iter()
@@ -411,7 +437,10 @@ fn for_you_cards_go_to_the_person_they_wait_on() {
         sam[0]["href"],
         "https://helm.example.org/voyages/detail?id=v1&item=i18"
     );
-    assert_eq!(dana[0]["title"], "ACME-521: How far back should addresses be copied?");
+    assert_eq!(
+        dana[0]["title"],
+        "ACME-521: How far back should addresses be copied?"
+    );
 }
 
 #[test]
@@ -419,8 +448,14 @@ fn nudges_are_one_per_person_day_and_voyage() {
     let v = voyage();
     let f = facts();
     let n = needs_you(&v, &f, &[]);
-    assert_eq!(nudge_key("v1", "USER#Sam", "2026-12-14"), "VOYAGE_NUDGE#v1#user#sam#2026-12-14");
-    assert_ne!(nudge_key("v1", "USER#sam", "2026-12-14"), nudge_key("v2", "USER#sam", "2026-12-14"));
+    assert_eq!(
+        nudge_key("v1", "USER#Sam", "2026-12-14"),
+        "VOYAGE_NUDGE#v1#user#sam#2026-12-14"
+    );
+    assert_ne!(
+        nudge_key("v1", "USER#sam", "2026-12-14"),
+        nudge_key("v2", "USER#sam", "2026-12-14")
+    );
     assert_eq!(
         nudge_text(&v, &n[0]),
         "ACME-521 in Saved addresses at checkout waits for your answer (5 h ago)."
@@ -436,7 +471,10 @@ fn notifications_fire_once_per_moment_and_show_no_detail() {
     // ACME-518 is on the longest chain.
     let m = moments(&v, &n, &top, &["i18".into(), "i22".into(), "i23".into()]);
     let kinds: Vec<&str> = m.iter().map(|x| x.2).collect();
-    assert_eq!(kinds, vec!["question", "stuck_longest_chain", "end_check_failed"]);
+    assert_eq!(
+        kinds,
+        vec!["question", "stuck_longest_chain", "end_check_failed"]
+    );
     let keys: BTreeSet<&String> = m.iter().map(|x| &x.0).collect();
     assert_eq!(keys.len(), m.len());
     // Off the longest chain, a stuck item doesn't notify.
@@ -449,7 +487,12 @@ fn notifications_fire_once_per_moment_and_show_no_detail() {
             "A question needs your answer".to_string()
         )
     );
-    let msg = chat_message(&v, "ACME-518", "stuck_longest_chain", "https://helm.example.org/voyages/detail?id=v1");
+    let msg = chat_message(
+        &v,
+        "ACME-518",
+        "stuck_longest_chain",
+        "https://helm.example.org/voyages/detail?id=v1",
+    );
     assert_eq!(
         msg,
         "Saved addresses at checkout: An item is stuck (ACME-518). https://helm.example.org/voyages/detail?id=v1"
@@ -529,7 +572,10 @@ fn breakdown_quality_and_earned_room() {
         re_splits: 2,
         ..BreakdownQuality::default()
     };
-    assert!(split_heavy.lesson().unwrap().contains("draft smaller items"));
+    assert!(split_heavy
+        .lesson()
+        .unwrap()
+        .contains("draft smaller items"));
 }
 
 #[test]
@@ -546,13 +592,26 @@ fn the_digest_parameters_carry_tokens_never_dollars() {
     let f = facts();
     let top = top_stuck(&stuck(&v, &f));
     let n = needs_you(&v, &f, &top);
-    let p = digest_params(&v, &f, &n, &top, &[], "https://helm.example.org/voyages/detail?id=v1", "s", "u", "owner");
+    let p = digest_params(
+        &v,
+        &f,
+        &n,
+        &top,
+        &[],
+        "https://helm.example.org/voyages/detail?id=v1",
+        "s",
+        "u",
+        "owner",
+    );
     assert_eq!(p["likely"], "Tuesday 22 December");
     assert_eq!(p["p80"], "Wednesday 30 December");
     assert_eq!(p["tokens"], "2.1M");
     assert_eq!(p["budget"], "4M");
     assert_eq!(p["tokens_yesterday"], "310k");
-    assert_eq!(p["need1_title"], "ACME-521: how far back should addresses be copied?");
+    assert_eq!(
+        p["need1_title"],
+        "ACME-521: how far back should addresses be copied?"
+    );
     assert_eq!(
         p["need1_note"],
         "If nobody answers by Wed 16 Dec 10:00, CoderHelm takes the last 12 months."

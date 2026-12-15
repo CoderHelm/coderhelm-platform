@@ -24,8 +24,7 @@ use crate::course_facts::{
 use crate::course_stuck::{human, item_stuck, StuckDetail, Thresholds};
 use crate::voyage::{
     Decision, DecisionKind, Event, Forecast, Health, Item, ItemState, Lane, Milestone,
-    MilestoneState, NeedsYou, QuestionOption, Risk, RunWhere, Runner, Scope, Voyage,
-    VoyageState,
+    MilestoneState, NeedsYou, QuestionOption, Risk, RunWhere, Runner, Scope, Voyage, VoyageState,
 };
 
 const HOUR: i64 = 3_600;
@@ -75,6 +74,15 @@ pub fn when_text(at: i64, tz: &str) -> String {
     match tz.parse::<chrono_tz::Tz>() {
         Ok(z) => d.with_timezone(&z).format("%a %-d %b %H:%M").to_string(),
         Err(_) => d.format("%a %-d %b %H:%M").to_string(),
+    }
+}
+
+/// The local date at `t` (epoch seconds) in the team's time zone.
+pub fn local_date(t: i64, tz: &str) -> chrono::NaiveDate {
+    let d = DateTime::<Utc>::from_timestamp(t, 0).unwrap_or_default();
+    match tz.parse::<chrono_tz::Tz>() {
+        Ok(z) => d.with_timezone(&z).date_naive(),
+        Err(_) => d.date_naive(),
     }
 }
 
@@ -219,7 +227,10 @@ pub fn item_facts(it: &Item, r: &ItemRun) -> ItemFacts {
         } else if let Some(p) = r.prs.iter().find(|p| !p.url.is_empty()) {
             p.url.clone()
         } else {
-            it.ticket.as_ref().map(|t| t.url.clone()).unwrap_or_default()
+            it.ticket
+                .as_ref()
+                .map(|t| t.url.clone())
+                .unwrap_or_default()
         },
         repos: vec![it.repo.clone()],
         stage: stage_of(it.state),
@@ -590,9 +601,15 @@ pub fn needs_you(v: &Voyage, f: &Facts, top: &[ItemStuck]) -> Vec<NeedsYou> {
             at => ago(at, f.now),
         };
         n.actions = if failed {
-            vec![opt("replan", "See what failed"), opt("rerun_check", "Run the check again")]
+            vec![
+                opt("replan", "See what failed"),
+                opt("rerun_check", "Run the check again"),
+            ]
         } else {
-            vec![opt("check_passed", "It looks right"), opt("check_failed", "Something is wrong")]
+            vec![
+                opt("check_passed", "It looks right"),
+                opt("check_failed", "Something is wrong"),
+            ]
         };
         out.push(n);
     }
@@ -621,7 +638,11 @@ pub fn needs_you(v: &Voyage, f: &Facts, top: &[ItemStuck]) -> Vec<NeedsYou> {
         }
         n.title = "Changed in both places".into();
         n.text = c.text.clone();
-        n.when = if c.at > 0 { ago(c.at, f.now) } else { String::new() };
+        n.when = if c.at > 0 {
+            ago(c.at, f.now)
+        } else {
+            String::new()
+        };
         n.actions = vec![
             opt("keep_tracker", "Keep the tracker's"),
             opt("keep_coderhelm", "Keep CoderHelm's"),
@@ -689,9 +710,7 @@ fn planned(v: &Voyage, it: &Item, f: &Facts) -> (String, String) {
         RunWhere::Cloud | RunWhere::Ask => ("cloud".into(), String::new()),
         RunWhere::Person => ("person".into(), it.assignee.clone()),
         RunWhere::Machine => ("machine".into(), it.assignee.clone()),
-        RunWhere::Assignee if has_machine(&it.assignee) => {
-            ("machine".into(), it.assignee.clone())
-        }
+        RunWhere::Assignee if has_machine(&it.assignee) => ("machine".into(), it.assignee.clone()),
         RunWhere::Assignee => ("cloud".into(), String::new()),
     }
 }
@@ -911,9 +930,8 @@ pub fn on_it(v: &Voyage, lanes: &[Lane], top: &[ItemStuck]) -> Vec<(Runner, Stri
                 .iter()
                 .filter(|i| top.iter().any(|s| s.item_id == i.id))
                 .count();
-            let running = items.iter().filter(|i| is_now(i.state)).count() - stuck.min(
-                items.iter().filter(|i| is_now(i.state)).count(),
-            );
+            let running = items.iter().filter(|i| is_now(i.state)).count()
+                - stuck.min(items.iter().filter(|i| is_now(i.state)).count());
             let todo = items.iter().filter(|i| is_next(i.state)).count();
             let mut parts = Vec::new();
             if running > 0 {
@@ -951,10 +969,8 @@ pub fn lanes_note(v: &Voyage) -> String {
     let ready = v.items.iter().any(|i| i.state == ItemState::Ready);
     let why = if ready {
         "the next item starts when a lane takes it"
-    } else if v.items.iter().any(|i| i.state == ItemState::NeedsAnswer) && !v
-        .items
-        .iter()
-        .any(|i| i.state == ItemState::Waiting)
+    } else if v.items.iter().any(|i| i.state == ItemState::NeedsAnswer)
+        && !v.items.iter().any(|i| i.state == ItemState::Waiting)
     {
         "the next item waits on an answer"
     } else if v.items.iter().any(|i| i.state == ItemState::Waiting) {
@@ -986,7 +1002,7 @@ pub fn since_yesterday(events: &[Event], now: i64) -> Vec<Event> {
         .filter(|e| ts(&e.at) >= from && ts(&e.at) <= now)
         .cloned()
         .collect();
-    v.sort_by(|a, b| ts(&b.at).cmp(&ts(&a.at)));
+    v.sort_by_key(|e| std::cmp::Reverse(ts(&e.at)));
     v.truncate(SINCE_MAX);
     v
 }
@@ -1041,7 +1057,11 @@ pub fn risks(v: &Voyage, f: &Facts) -> Vec<Risk> {
     // Other voyages.
     let mut per_voyage: BTreeMap<&str, Vec<(&Item, &OtherItem, &str)>> = BTreeMap::new();
     for a in &open {
-        for o in f.others.iter().filter(|o| !o.finished && o.voyage_id != v.id) {
+        for o in f
+            .others
+            .iter()
+            .filter(|o| !o.finished && o.voyage_id != v.id)
+        {
             if let Some(file) = a.touches.iter().find(|t| o.touches.contains(t)) {
                 per_voyage
                     .entry(o.voyage_id.as_str())
@@ -1169,7 +1189,10 @@ pub fn scope(v: &Voyage, decisions: &[Decision], at_start: u32) -> Scope {
         .filter(|d| {
             matches!(
                 d.kind,
-                DecisionKind::Split | DecisionKind::Merge | DecisionKind::Scope | DecisionKind::Drop
+                DecisionKind::Split
+                    | DecisionKind::Merge
+                    | DecisionKind::Scope
+                    | DecisionKind::Drop
             ) && (started == 0 || ts(&d.at) >= started)
         })
         .collect();
@@ -1190,7 +1213,10 @@ pub fn scope(v: &Voyage, decisions: &[Decision], at_start: u32) -> Scope {
     }
     let proposed = proposals(v);
     if !proposed.is_empty() {
-        let from_spec = proposed.iter().filter(|i| i.origin == "spec_update").count();
+        let from_spec = proposed
+            .iter()
+            .filter(|i| i.origin == "spec_update")
+            .count();
         changes.push(if from_spec == proposed.len() {
             format!(
                 "{} from the spec update, waiting for your OK",
@@ -1204,7 +1230,11 @@ pub fn scope(v: &Voyage, decisions: &[Decision], at_start: u32) -> Scope {
         });
     }
     Scope {
-        at_start: if at_start == 0 { v.scope.at_start } else { at_start },
+        at_start: if at_start == 0 {
+            v.scope.at_start
+        } else {
+            at_start
+        },
         now,
         changes,
         proposal_waiting: !proposed.is_empty() || v.scope.proposal_waiting,
@@ -1261,10 +1291,7 @@ pub fn capacity(r: &Room) -> Vec<Tile> {
         Some(l) => (l, format!("Team limit {l} at once")),
         None => (
             r.voyage_limits,
-            format!(
-                "The voyages' limits add up to {} at once",
-                r.voyage_limits
-            ),
+            format!("The voyages' limits add up to {} at once", r.voyage_limits),
         ),
     };
     out.push(Tile {
@@ -1483,7 +1510,12 @@ pub fn lock_screen(v: &Voyage, moment: &str) -> (String, String) {
 /// One notification for one moment: what fires now, each with its claim
 /// key (so the same moment never fires twice). `chain` is the forecast's
 /// longest chain of open items.
-pub fn moments(v: &Voyage, needs: &[NeedsYou], top: &[ItemStuck], chain: &[String]) -> Vec<(String, String, &'static str)> {
+pub fn moments(
+    v: &Voyage,
+    needs: &[NeedsYou],
+    top: &[ItemStuck],
+    chain: &[String],
+) -> Vec<(String, String, &'static str)> {
     let mut out = Vec::new();
     for n in needs {
         let moment = match n.kind.as_str() {
@@ -1552,6 +1584,7 @@ pub fn chat_card(v: &Voyage, item_key: &str, moment: &str, link: &str) -> crate:
 // ── The daily digest ────────────────────────────────────────────────────────
 
 /// The daily digest's parameters for the `voyage_digest` template.
+#[allow(clippy::too_many_arguments)]
 pub fn digest_params(
     v: &Voyage,
     f: &Facts,
@@ -1784,8 +1817,14 @@ impl BreakdownQuality {
     pub fn forecast_line(&self) -> String {
         match self.forecast_error_days {
             0 => "on the forecast day".into(),
-            d if d > 0 => format!("{} later than first forecast", plural(d as usize, "day", "days")),
-            d => format!("{} earlier than first forecast", plural((-d) as usize, "day", "days")),
+            d if d > 0 => format!(
+                "{} later than first forecast",
+                plural(d as usize, "day", "days")
+            ),
+            d => format!(
+                "{} earlier than first forecast",
+                plural((-d) as usize, "day", "days")
+            ),
         }
     }
 
@@ -1816,6 +1855,10 @@ impl BreakdownQuality {
     }
 }
 
+/// Breakdown-quality records live at `VOYAGE_QUALITY#<voyage>` on the
+/// settings table (`data`: the record as JSON, `lesson`: what it teaches).
+pub const QUALITY_PREFIX: &str = "VOYAGE_QUALITY#";
+
 /// The breakdown-quality record of a finished voyage.
 pub fn breakdown_quality(
     v: &Voyage,
@@ -1842,15 +1885,19 @@ pub fn breakdown_quality(
                 && ts(&i.added_at) >= started
                 && started > 0
                 && i.covers.iter().any(|r| {
-                    v.requirements
-                        .iter()
-                        .any(|q| &q.id == r && v.sources.iter().any(|s| s.id == q.source_id && ts(&s.added_at) <= started))
+                    v.requirements.iter().any(|q| {
+                        &q.id == r
+                            && v.sources
+                                .iter()
+                                .any(|s| s.id == q.source_id && ts(&s.added_at) <= started)
+                    })
                 })
         })
         .count() as u32;
     let error = match first_likely {
         Some(f) if done > f => {
-            crate::voyage_forecast::working_between(f + chrono::Duration::days(1), done, quiet) as i32
+            crate::voyage_forecast::working_between(f + chrono::Duration::days(1), done, quiet)
+                as i32
         }
         Some(f) if done < f => {
             -(crate::voyage_forecast::working_between(done + chrono::Duration::days(1), f, quiet)

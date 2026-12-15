@@ -11,7 +11,8 @@ use std::sync::Arc;
 use chrono::{DateTime, NaiveDate, Utc};
 use common::voyage::{Event, Item, ItemState, SyncState, Voyage, VoyageState};
 use common::voyage_forecast::{self, Inputs, TeamSample};
-use common::voyage_pm::{self as pm, Facts, ItemRun, Machine, Room};
+use common::voyage_pm::{self as pm, Facts, ItemRun, Machine, OtherItem, Room};
+use common::voyage_store::{self, DynamoVoyages, VoyageStore};
 
 use crate::models::Claims;
 use crate::routes::voyages::CapacityTile;
@@ -32,11 +33,7 @@ fn ts(s: &str) -> i64 {
 
 /// The local date at `t` in `tz`.
 pub fn local_date(t: i64, tz: &str) -> NaiveDate {
-    let d = DateTime::<Utc>::from_timestamp(t, 0).unwrap_or_default();
-    match tz.parse::<chrono_tz::Tz>() {
-        Ok(z) => d.with_timezone(&z).date_naive(),
-        Err(_) => d.date_naive(),
-    }
+    pm::local_date(t, tz)
 }
 
 /// The team's machines as lanes and the strip see them, with the time a
@@ -54,7 +51,9 @@ pub async fn machines(state: &AppState, team: &str, now: i64) -> Vec<Machine> {
             let online = now - d.last_seen <= common::local_runs::route::ONLINE_SECS;
             let cloud_at = works
                 .iter()
-                .filter(|w| w.person_id == d.person_id && w.state == "queued" && w.fallback_at > now)
+                .filter(|w| {
+                    w.person_id == d.person_id && w.state == "queued" && w.fallback_at > now
+                })
                 .map(|w| w.fallback_at)
                 .min()
                 .unwrap_or(0);
@@ -102,7 +101,8 @@ pub async fn item_runs(state: &AppState, team: &str, v: &Voyage) -> BTreeMap<Str
         return BTreeMap::new();
     }
     let rows = crate::routes::prs::run_items(state, team, &ids).await;
-    let s = |r: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>, k: &str| {
+    let s = |r: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>,
+             k: &str| {
         r.get(k)
             .and_then(|v| v.as_s().ok())
             .cloned()
@@ -237,42 +237,161 @@ pub async fn team_tz(_state: &AppState, _team: &str) -> String {
     "UTC".into()
 }
 
-/// The facts of one voyage.
-pub async fn facts(state: &AppState, team: &str, v: &Voyage) -> Facts {
+/// The voyage store on the plans table.
+pub fn store(state: &AppState) -> DynamoVoyages {
+    DynamoVoyages {
+        dynamo: state.dynamo.clone(),
+        plans_table: state.config.plans_table_name.clone(),
+        settings_table: state.config.settings_table_name.clone(),
+        jira_config_table: state.config.jira_config_table_name.clone(),
+    }
+}
+
+/// Other voyages read for overlap and the team's history, at most.
+pub const OTHER_VOYAGES: usize = 12;
+
+/// The team's other voyages, whole (items included), newest first.
+async fn others(store: &dyn VoyageStore, team: &str, not: &str) -> Vec<Voyage> {
+    let mut heads = voyage_store::list(store, team).await.unwrap_or_default();
+    heads.retain(|v| {
+        v.id != not
+            && !matches!(
+                v.state,
+                VoyageState::Describing | VoyageState::Reading | VoyageState::Abandoned
+            )
+    });
+    heads.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    heads.truncate(OTHER_VOYAGES);
+    let loads = heads.iter().map(|h| voyage_store::load(store, team, &h.id));
+    futures::future::join_all(loads)
+        .await
+        .into_iter()
+        .filter_map(|r| r.ok().flatten())
+        .collect()
+}
+
+/// The open items of other voyages, for overlap risks.
+pub fn other_items(others: &[Voyage]) -> Vec<OtherItem> {
+    others
+        .iter()
+        .filter(|o| !matches!(o.state, VoyageState::Done | VoyageState::Archived))
+        .flat_map(|o| {
+            o.items.iter().map(move |i| OtherItem {
+                voyage_id: o.id.clone(),
+                voyage_title: o.title.clone(),
+                item_id: i.id.clone(),
+                key: i.key.clone(),
+                touches: i.touches.clone(),
+                finished: i.state.is_finished(),
+            })
+        })
+        .collect()
+}
+
+/// The team's merged items with their size and the working days from start
+/// to merge, newest first, from the `started` and `merged` events of its
+/// voyages.
+pub fn team_samples(
+    voyages: &[(Voyage, Vec<Event>)],
+    tz: &str,
+    quiet: &BTreeSet<NaiveDate>,
+) -> Vec<TeamSample> {
+    let mut out: Vec<(i64, TeamSample)> = Vec::new();
+    for (v, events) in voyages {
+        for it in v.items.iter().filter(|i| i.state == ItemState::Merged) {
+            let at = |kind: &str| {
+                events
+                    .iter()
+                    .filter(|e| e.kind == kind && e.item_id == it.id)
+                    .map(|e| ts(&e.at))
+                    .min()
+            };
+            let (Some(start), Some(merged)) = (at("started"), at("merged")) else {
+                continue;
+            };
+            if merged < start {
+                continue;
+            }
+            let (a, b) = (local_date(start, tz), local_date(merged, tz));
+            let days = voyage_forecast::working_between(a, b, quiet).max(1) as f64;
+            out.push((
+                merged,
+                TeamSample {
+                    size: it.size,
+                    days,
+                },
+            ));
+        }
+    }
+    out.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+    out.into_iter()
+        .take(voyage_forecast::TEAM_SAMPLES)
+        .map(|(_, s)| s)
+        .collect()
+}
+
+/// The facts of one voyage, with the team's history for the forecast.
+pub async fn facts(state: &AppState, team: &str, v: &Voyage) -> (Facts, Vec<TeamSample>) {
     let t = now();
-    let (machines, runs, tz) = tokio::join!(
+    let st = store(state);
+    let (machines, runs, tz, events, decisions, settings, others) = tokio::join!(
         machines(state, team, t),
         item_runs(state, team, v),
-        team_tz(state, team)
+        team_tz(state, team),
+        voyage_store::events_since(&st, team, &v.id, ""),
+        voyage_store::decisions(&st, team, &v.id, None, voyage_store::MAX_DECISIONS),
+        st.team_settings(team),
+        others(&st, team, &v.id),
     );
-    Facts {
+    let history: Vec<(Voyage, Vec<Event>)> = {
+        let reads = others
+            .iter()
+            .map(|o| voyage_store::events_since(&st, team, &o.id, ""));
+        let evs = futures::future::join_all(reads).await;
+        others
+            .iter()
+            .cloned()
+            .zip(evs.into_iter().map(|e| e.unwrap_or_default()))
+            .collect()
+    };
+    let mut own = vec![(v.clone(), Vec::new())];
+    let events = events.unwrap_or_default();
+    own[0].1 = events.clone();
+    let samples = team_samples(
+        &history.into_iter().chain(own).collect::<Vec<_>>(),
+        &tz,
+        &BTreeSet::new(),
+    );
+    let budget = if v.settings.token_budget > 0 {
+        v.settings.token_budget
+    } else {
+        settings
+            .map(|s| s.default_budget())
+            .unwrap_or(voyage_store::DEFAULT_TOKEN_BUDGET)
+    };
+    let f = Facts {
         now: t,
         tz,
         machines,
         runs,
-        events: v.since_yesterday.clone(),
-        decisions: Vec::new(),
-        budget: if v.settings.token_budget > 0 {
-            v.settings.token_budget
-        } else {
-            common::run_limits::DEFAULT_RUN_TOKENS
-        },
+        events,
+        decisions: decisions.unwrap_or_default(),
+        others: other_items(&others),
+        budget,
         ..Facts::default()
-    }
+    };
+    (f, samples)
 }
 
 /// Fills the project manager's parts of a loaded voyage: forecast, needs
 /// you, lanes, since yesterday, risks, scope, sync status and recent
 /// decisions. `get` calls it.
 pub async fn enrich(state: &Arc<AppState>, claims: &Claims, voyage: &mut Voyage) {
-    if matches!(
-        voyage.state,
-        VoyageState::Describing | VoyageState::Reading
-    ) {
+    if matches!(voyage.state, VoyageState::Describing | VoyageState::Reading) {
         return;
     }
-    let f = facts(state, &claims.team_id, voyage).await;
-    apply(voyage, &f, &[], &BTreeSet::new());
+    let (f, team) = facts(state, &claims.team_id, voyage).await;
+    apply(voyage, &f, &team, &BTreeSet::new());
 }
 
 /// The viewer's voyage cards for For you: each running voyage's needs-you
@@ -303,6 +422,71 @@ pub async fn foryou_rows(
     out
 }
 
+/// The viewer's name on their member record (how items name assignees).
+async fn viewer_name(state: &AppState, claims: &Claims) -> String {
+    let sk = if claims.sub.starts_with("USER#") {
+        claims.sub.clone()
+    } else {
+        format!("USER#{}", claims.sub)
+    };
+    state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.users_table_name)
+        .key(
+            "pk",
+            aws_sdk_dynamodb::types::AttributeValue::S(claims.team_id.clone()),
+        )
+        .key("sk", aws_sdk_dynamodb::types::AttributeValue::S(sk))
+        .send()
+        .await
+        .ok()
+        .and_then(|r| r.item)
+        .and_then(|i| i.get("name").and_then(|v| v.as_s().ok()).cloned())
+        .unwrap_or_default()
+}
+
+/// For you's voyage cards for the viewer, from the team's running voyages.
+pub async fn foryou_for(state: &Arc<AppState>, claims: &Claims) -> Vec<serde_json::Value> {
+    let st = store(state);
+    let (all, name) = tokio::join!(others(&st, &claims.team_id, ""), viewer_name(state, claims));
+    foryou_rows(state, claims, all, &name).await
+}
+
+/// The parallel room the team's next voyage has earned, and the sentence
+/// that says so, from its finished voyages' breakdown-quality records
+/// (newest first). Shown as it is; never used as a threat in a prompt.
+#[allow(dead_code)] // read by the new-voyage default once the model builder wires it
+pub async fn earned_room(state: &AppState, team: &str, base: u8) -> (u8, String) {
+    let r = state
+        .dynamo
+        .query()
+        .table_name(&state.config.settings_table_name)
+        .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
+        .expression_attribute_values(
+            ":pk",
+            aws_sdk_dynamodb::types::AttributeValue::S(team.to_string()),
+        )
+        .expression_attribute_values(
+            ":p",
+            aws_sdk_dynamodb::types::AttributeValue::S(pm::QUALITY_PREFIX.to_string()),
+        )
+        .send()
+        .await;
+    let mut records: Vec<pm::BreakdownQuality> = r
+        .ok()
+        .map(|r| {
+            r.items()
+                .iter()
+                .filter_map(|i| i.get("data").and_then(|v| v.as_s().ok()))
+                .filter_map(|d| serde_json::from_str(d).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    records.sort_by(|a, b| b.done_at.cmp(&a.done_at));
+    pm::earned_parallel(&records, base)
+}
+
 /// The strip from the team's voyages and machines (pure).
 pub fn capacity_of(voyages: &[Voyage], machines: Vec<Machine>, tz: &str) -> Vec<CapacityTile> {
     let running: Vec<&Voyage> = voyages
@@ -314,7 +498,12 @@ pub fn capacity_of(voyages: &[Voyage], machines: Vec<Machine>, tz: &str) -> Vec<
             )
         })
         .collect();
-    let live = |i: &&Item| matches!(i.state, ItemState::Running | ItemState::InReview | ItemState::Stuck);
+    let live = |i: &&Item| {
+        matches!(
+            i.state,
+            ItemState::Running | ItemState::InReview | ItemState::Stuck
+        )
+    };
     let cloud_running = running
         .iter()
         .flat_map(|v| v.items.iter())
@@ -361,11 +550,13 @@ pub fn capacity_of(voyages: &[Voyage], machines: Vec<Machine>, tz: &str) -> Vec<
 /// The capacity strip of the list: the cloud, each laptop, people, tokens.
 pub async fn capacity(state: &Arc<AppState>, claims: &Claims) -> Vec<CapacityTile> {
     let t = now();
-    let (machines, tz) = tokio::join!(
+    let st = store(state);
+    let (machines, tz, all) = tokio::join!(
         machines(state, &claims.team_id, t),
-        team_tz(state, &claims.team_id)
+        team_tz(state, &claims.team_id),
+        others(&st, &claims.team_id, "")
     );
-    capacity_of(&[], machines, &tz)
+    capacity_of(&all, machines, &tz)
 }
 
 #[cfg(test)]
@@ -430,8 +621,14 @@ mod tests {
                 ("team_id", json!("TEAM#acme")),
                 ("run_id", json!("r2")),
                 ("status", json!("running")),
-                ("created_at", json!(crate::routes::local_runs::rfc(n - 3 * 3_600))),
-                ("updated_at", json!(crate::routes::local_runs::rfc(n - 2 * 3_600))),
+                (
+                    "created_at",
+                    json!(crate::routes::local_runs::rfc(n - 3 * 3_600)),
+                ),
+                (
+                    "updated_at",
+                    json!(crate::routes::local_runs::rfc(n - 2 * 3_600)),
+                ),
             ],
         );
     }
@@ -439,17 +636,40 @@ mod tests {
     #[tokio::test]
     async fn enrich_fills_the_project_managers_parts() {
         let fake = fake_aws::start().await;
-        let state = fake_aws::state(&fake.url);
+        let state = fake_aws::state_all_tables(&fake.url);
         seed(&fake, &state);
-        let mut v = voyage();
+        // Saved through the store, read back as `get` reads it, then enriched.
+        let st = store(&state);
+        voyage_store::save_new(&st, "TEAM#acme", &voyage())
+            .await
+            .unwrap();
+        let merged = Event {
+            at: crate::routes::local_runs::rfc(now() - 2 * 3_600),
+            kind: "merged".into(),
+            title: "ACME-512 merged".into(),
+            detail: String::new(),
+            runner: None,
+            item_id: "i1".into(),
+        };
+        voyage_store::add_event(&st, "TEAM#acme", "v1", merged)
+            .await
+            .unwrap();
+        let mut v = voyage_store::load(&st, "TEAM#acme", "v1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(v.items.len(), 3);
         enrich(&state, &claims(), &mut v).await;
+        assert_eq!(v.since_yesterday.len(), 1, "{:?}", v.since_yesterday);
         // The forecast says it uses the team's history below 5 merged.
         assert_eq!(v.forecast.basis, "team");
         assert_eq!((v.forecast.merged, v.forecast.total), (1, 3));
         assert!(!v.forecast.likely.is_empty() && v.forecast.p80 >= v.forecast.likely);
         // The run has been quiet for two hours: Navigator's stuck signal.
         assert!(
-            v.needs_you.iter().any(|n| n.kind == "stuck" && n.item_key == "ACME-517"),
+            v.needs_you
+                .iter()
+                .any(|n| n.kind == "stuck" && n.item_key == "ACME-517"),
             "{:?}",
             v.needs_you
         );
@@ -465,13 +685,20 @@ mod tests {
     #[tokio::test]
     async fn capacity_shows_each_laptop() {
         let fake = fake_aws::start().await;
-        let state = fake_aws::state(&fake.url);
+        let state = fake_aws::state_all_tables(&fake.url);
         seed(&fake, &state);
+        voyage_store::save_new(&store(&state), "TEAM#acme", &voyage())
+            .await
+            .unwrap();
         let tiles = capacity(&state, &claims()).await;
         let kinds: Vec<&str> = tiles.iter().map(|t| t.kind.as_str()).collect();
         assert_eq!(kinds, vec!["cloud", "machine", "people", "tokens"]);
         assert_eq!(tiles[1].label, "Dana's MacBook");
         assert!(tiles[1].text.starts_with("Online"));
+        // The saved voyage's running item runs on Dana's machine, so the
+        // cloud is empty and Dana holds one item.
+        assert_eq!(tiles[0].value, "0");
+        assert_eq!(tiles[2].text, "Dana has 1 item");
         // Across voyages, the cloud counts their running items.
         let mut v = voyage();
         v.items[2].state = ItemState::Running;
@@ -479,7 +706,7 @@ mod tests {
         let tiles = capacity_of(&[v], vec![], "UTC");
         assert_eq!(tiles[0].value, "1");
         assert_eq!(tiles[0].of, "of 3");
-        assert_eq!(tiles[2].text, "Dana has 1 item");
-        assert_eq!(tiles[3].value, "2.1M");
+        assert_eq!(tiles[1].text, "Dana has 1 item");
+        assert_eq!(tiles[2].value, "2.1M");
     }
 }
