@@ -909,3 +909,7 @@ mod tests {
         assert_eq!(stateless_s2s_token_mode_from(Some("bogus")), None);
     }
 }
+
+/// Voyages: one outcome too big for one run, from an idea or a spec to merged
+/// code; a plan grown up (milestones, sources, settings, forecast, decisions).
+pub mod voyage;
