@@ -397,6 +397,23 @@ jobs:
         run: |
           pip install --quiet pyyaml==6.0.2
           python3 -m unittest discover -s .github/scripts
+      # The release workflow's own classification (forge_release.py diff), run
+      # on every pull request against the last released manifest (the
+      # jira-app-production tag): a change that would make a major version,
+      # one each site's admin must accept, fails here before it merges.
+      - name: Jira app stays a minor version
+        working-directory: .
+        run: |
+          git fetch --quiet --no-tags --depth=1 origin "refs/tags/jira-app-production:refs/tags/jira-app-production"
+          git show "jira-app-production:coderhelm-jira/manifest.yml" > "$RUNNER_TEMP/released-manifest.yml"
+          echo "Manifest change since the released app:"
+          git diff --no-index -- "$RUNNER_TEMP/released-manifest.yml" coderhelm-jira/manifest.yml || true
+          python3 .github/scripts/forge_release.py diff \
+            --old "$RUNNER_TEMP/released-manifest.yml" --new coderhelm-jira/manifest.yml | tee "$RUNNER_TEMP/perms.txt"
+          if grep -q '^needs_admin=true' "$RUNNER_TEMP/perms.txt"; then
+            echo "::error::This Jira app change makes a major version: every site's admin must accept it. Get the owner's yes first (docs/jira-app-release.md)."
+            exit 1
+          fi
       # The local runner's install script, with no network (fake GitHub, stub curl and cosign).
       - name: Runner install script tests
         working-directory: .

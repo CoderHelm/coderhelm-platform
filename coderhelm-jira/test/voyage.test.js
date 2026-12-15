@@ -102,3 +102,39 @@ test("unknown operations are refused", async () => {
   const a = await v.voyageOp({ op: "sprint" }, jira({}).deps);
   assert.equal(a.ok, false);
 });
+
+// ── Old and new, both ways ──────────────────────────────────────────────────
+
+const fs = require("node:fs");
+const path = require("node:path");
+const index = fs.readFileSync(path.join(__dirname, "..", "src", "index.js"), "utf8");
+
+test("CoderHelm from before plan tickets sends no `voyage`: the trigger answers it as before", () => {
+  const handler = index.split("exports.createTicketHandler")[1].split("exports.addCommentHandler")[0];
+  const at = (s) => handler.indexOf(s);
+  // The plan operations answer only a body with `voyage`, checked first and
+  // with the shared secret; follow-ups and plain tickets are untouched.
+  assert.ok(at("if (body.voyage)") > 0);
+  assert.ok(at("if (body.voyage)") < at("if (body.followup)"));
+  assert.ok(handler.slice(at("if (body.voyage)"), at("if (body.followup)")).includes("body.forge_secret !== config.forgeSecret"));
+  assert.ok(at('issuetype: { name: "Task" }') > at("if (body.followup)"));
+});
+
+test("a deleted issue goes to CoderHelm with no fields, so an older gateway filters it out", () => {
+  const del = index.split('if (eventType.includes("deleted"))')[1].split("// Handle comment events")[0];
+  assert.match(del, /webhookEvent: "jira:issue_deleted"/);
+  assert.match(del, /fields: \{\}/);
+  assert.match(del, /return;/);
+  // It is handled before the comment and issue paths, which read the issue
+  // (gone by then).
+  assert.ok(index.indexOf('eventType.includes("deleted")') < index.indexOf('eventType.includes("comment")'));
+});
+
+test("an app from before plan tickets is told apart: its answer has no `voyage`", async () => {
+  // What the old create-ticket trigger answers a body with only `voyage`:
+  // CoderHelm reads the missing `voyage: 1` as "the app needs its update".
+  const old = { statusCode: 400, body: JSON.stringify({ error: "projectKey and summary required" }) };
+  assert.equal(JSON.parse(old.body).voyage, undefined);
+  const a = await v.voyageOp({ op: "check", project: "acme" }, jira({}).deps);
+  assert.equal(a.voyage, 1, "every answer of this version carries voyage: 1, refusals too");
+});

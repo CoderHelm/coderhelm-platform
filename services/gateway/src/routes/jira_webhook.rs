@@ -2009,3 +2009,24 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod voyage_compat_tests {
+    use serde_json::json;
+
+    /// The new app forwards a deleted issue with no fields. A gateway from
+    /// before plan tickets reads it like any event without the trigger: it
+    /// is filtered, nothing starts.
+    #[test]
+    fn a_deleted_issue_from_the_new_app_starts_nothing() {
+        let p = json!({
+            "webhookEvent": "jira:issue_deleted",
+            "issue": { "key": "ACME-512", "id": "20001", "fields": {} },
+            "coderhelm": { "team_id": "acme" },
+        });
+        assert_eq!(
+            super::ticket_triggers(&p["issue"], "coderhelm"),
+            (false, false)
+        );
+    }
+}

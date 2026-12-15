@@ -839,3 +839,76 @@ async fn status_and_assignee_follow_the_tracker() {
         "Last change from GitHub: sam-lee moved acme/web#2 to closed in GitHub."
     );
 }
+
+// ── Old and new, both ways ──────────────────────────────────────────────────
+
+#[tokio::test]
+async fn an_old_jira_app_makes_nothing_and_says_it_needs_its_update() {
+    let w = world(voyage(2, jira_tracker())).await;
+    w.jira.0.lock().unwrap().old = true;
+    let dry = create_with(
+        &w.ctx,
+        "v1",
+        CreateRequest {
+            dry_run: true,
+            ..CreateRequest::default()
+        },
+    )
+    .await
+    .unwrap();
+    let c = dry
+        .checks
+        .iter()
+        .find(|c| c.text == "CoderHelm can read ACME")
+        .unwrap();
+    assert!(!c.ok);
+    assert_eq!(c.why, common::voyage_sync::jira::OLD_APP);
+    let r = create_with(
+        &w.ctx,
+        "v1",
+        CreateRequest {
+            fields: fields(),
+            ..CreateRequest::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(r.made.is_empty());
+    assert!(r
+        .not_made
+        .iter()
+        .all(|n| n.reason == common::voyage_sync::jira::OLD_APP));
+    assert!(w.jira.0.lock().unwrap().issues.is_empty());
+    // The items keep their CoderHelm keys until the app is updated.
+    let v = w.mem.voyage(TEAM, "v1").unwrap();
+    assert_eq!(v.items[0].key, "HELM-11");
+}
+
+#[tokio::test]
+async fn an_old_jira_app_event_still_syncs_by_comparing_text() {
+    // An app from before plan tickets forwards no changelog, status or
+    // self_generated: every field it sends is compared with the last sync.
+    let w = world(voyage(1, jira_tracker())).await;
+    create_with(
+        &w.ctx,
+        "v1",
+        CreateRequest {
+            fields: fields(),
+            ..CreateRequest::default()
+        },
+    )
+    .await
+    .unwrap();
+    let p = json!({
+        "webhookEvent": "avi:jira:updated:issue",
+        "issue": { "key": "ACME-512", "fields": { "summary": "Step one of saved addresses", "labels": [] } },
+    });
+    let c = jira_change(&p).unwrap();
+    assert_eq!(c.status, None);
+    assert!(!c.by_coderhelm);
+    assert_eq!(on_change(&w.ctx, &c).await, Hook::Stop);
+    assert_eq!(
+        w.mem.voyage(TEAM, "v1").unwrap().items[0].title,
+        "Step one of saved addresses"
+    );
+}
