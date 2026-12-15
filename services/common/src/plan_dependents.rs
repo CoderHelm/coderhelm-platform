@@ -109,10 +109,39 @@ pub struct Task {
     pub status: String,
     /// The task this one waits on ("" for none).
     pub depends_on: String,
+    /// Every task this one waits on, for a voyage's item: `<tid>`, or
+    /// `<tid>@on_staging` / `<tid>@in_production`. Empty: only `depends_on`.
+    pub depends_on_all: Vec<String>,
+    /// The derived state (`merged` once its pull request merged).
+    pub state: String,
     /// The GitHub issue the task opened (`https://<host>/<owner>/<repo>/issues/<n>`).
     pub issue_url: String,
     /// The Jira ticket the task opened.
     pub jira_ticket_key: String,
+}
+
+impl Task {
+    /// What the task waits on, with the condition of each wait: every entry
+    /// of `depends_on_all`, else `depends_on` (merged).
+    pub fn waits(&self) -> Vec<(String, crate::course_model::Condition)> {
+        use crate::course_model::Condition;
+        if self.depends_on_all.is_empty() {
+            return (!self.depends_on.is_empty())
+                .then(|| (self.depends_on.clone(), Condition::Merged))
+                .into_iter()
+                .collect();
+        }
+        self.depends_on_all
+            .iter()
+            .filter(|d| !d.is_empty())
+            .map(|d| match d.split_once('@') {
+                Some((id, "on_staging")) => (id.to_string(), Condition::OnStaging),
+                Some((id, "in_production")) => (id.to_string(), Condition::InProduction),
+                Some((id, _)) => (id.to_string(), Condition::InProduction),
+                None => (d.clone(), Condition::Merged),
+            })
+            .collect()
+    }
 }
 
 /// `(owner/repo lowercased, number)` of a GitHub issue URL.
@@ -293,6 +322,12 @@ impl DynamoPlans {
                     task_id: task_id.to_string(),
                     status: s_of(i, "status"),
                     depends_on: s_of(i, "depends_on"),
+                    depends_on_all: i
+                        .get("depends_on_all")
+                        .and_then(|v| v.as_l().ok())
+                        .map(|l| l.iter().filter_map(|v| v.as_s().ok().cloned()).collect())
+                        .unwrap_or_default(),
+                    state: s_of(i, "state"),
                     issue_url: s_of(i, "issue_url"),
                     jira_ticket_key: s_of(i, "jira_ticket_key"),
                 })
