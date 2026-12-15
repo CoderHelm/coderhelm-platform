@@ -1300,6 +1300,161 @@
         }
       }
     },
+    "/api/local-runs/notifications/health": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/local-runs/notifications/health`: each channel's last\ndelivery and last failure, with its reason.",
+        "operationId": "notify_health",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotifyHealth"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/notifications/test": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/local-runs/notifications/test`: one test notification on a\nchannel. Five an hour.",
+        "operationId": "notify_test",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestAnswer"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/push/key": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/local-runs/push/key`: whether this install sends Web Push,\nand the team's public key a browser subscribes with.",
+        "operationId": "push_key",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PushKey"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/push/subscriptions": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/local-runs/push/subscriptions`: keeps this browser's\nsubscription for the signed-in person.",
+        "operationId": "push_subscribe",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PushSubscription"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PushSubscribed"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/push/subscriptions/{id}": {
+      "delete": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`DELETE /api/local-runs/push/subscriptions/{id}`: one of the person's\nown devices stops getting notifications.",
+        "operationId": "push_forget",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PushSubscribed"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/local-runs/send-link": {
       "post": {
         "tags": [
@@ -1407,6 +1562,43 @@
           "unknown"
         ]
       },
+      "BTreeMap": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "boolean"
+          },
+          "propertyNames": {
+            "type": "string",
+            "description": "Where a person is told. Slack direct messages would need a Slack app of\nCoderHelm's own; until they are sent, they are not offered.",
+            "enum": [
+              "desktop",
+              "push",
+              "email",
+              "digest"
+            ]
+          }
+        },
+        "propertyNames": {
+          "type": "string",
+          "description": "A moment a person may be told about.",
+          "enum": [
+            "plan_ready",
+            "needs_answer",
+            "ask_start",
+            "started",
+            "pr_ready",
+            "review_findings",
+            "ci_failed",
+            "fixed",
+            "machine_off",
+            "limit",
+            "moved_to_cloud",
+            "failed"
+          ]
+        }
+      },
       "BlockedClass": {
         "type": "string",
         "description": "Why an action was blocked.",
@@ -1511,6 +1703,52 @@
           }
         }
       },
+      "Channel": {
+        "type": "string",
+        "description": "Where a person is told. Slack direct messages would need a Slack app of\nCoderHelm's own; until they are sent, they are not offered.",
+        "enum": [
+          "desktop",
+          "push",
+          "email",
+          "digest"
+        ]
+      },
+      "ChannelHealth": {
+        "type": "object",
+        "description": "One channel's health on the settings page.",
+        "required": [
+          "channel",
+          "state"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string",
+            "description": "`desktop`, `push` or `email`."
+          },
+          "target": {
+            "type": "string",
+            "description": "Where it goes: the machines' names, or the email address."
+          },
+          "state": {
+            "type": "string",
+            "description": "`delivered`, `failed`, or `none` (nothing sent yet)."
+          },
+          "last_ok_what": {
+            "type": "string",
+            "description": "The last delivery: what it was and when (RFC 3339)."
+          },
+          "last_ok_at": {
+            "type": "string"
+          },
+          "last_fail_reason": {
+            "type": "string",
+            "description": "The last failure and its reason."
+          },
+          "last_fail_at": {
+            "type": "string"
+          }
+        }
+      },
       "ClaimRequest": {
         "type": "object",
         "description": "`POST /api/runner/runs/{run_id}/claim`.",
@@ -1603,15 +1841,6 @@
             "type": "string"
           }
         }
-      },
-      "Closed": {
-        "type": "string",
-        "description": "\"When my machine is closed\".",
-        "enum": [
-          "cloud",
-          "hold",
-          "hold_until"
-        ]
       },
       "Command": {
         "oneOf": [
@@ -1726,6 +1955,31 @@
           },
           "expires_at": {
             "type": "string"
+          }
+        }
+      },
+      "DesktopHealth": {
+        "type": "object",
+        "description": "Whether this machine can show notifications, as far as the runner can\ntell. Never blocks work: it is told, not acted on.",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "description": "The last notification went through."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why not, in plain words (\"Notifications are off for CoderHelm\")."
+          },
+          "tool": {
+            "type": "string",
+            "description": "What shows them: `helper`, `terminal-notifier`, `osascript`,\n`notify-send`."
+          },
+          "clickable": {
+            "type": "boolean",
+            "description": "A click opens the run (false with `osascript`)."
           }
         }
       },
@@ -2349,6 +2603,13 @@
               "$ref": "#/components/schemas/LocalForYouRun"
             },
             "description": "Their tickets that went to the cloud (or another machine)."
+          },
+          "waiting": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LocalForYouRun"
+            },
+            "description": "Runs parked on a question for the person (\"Waiting on you\")."
           }
         }
       },
@@ -2439,42 +2700,12 @@
         "required": [
           "grid",
           "quiet",
-          "digest",
-          "closed",
-          "max_hold_hours"
+          "digest"
         ],
         "properties": {
           "grid": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "object",
-              "additionalProperties": {
-                "type": "boolean"
-              },
-              "propertyNames": {
-                "type": "string",
-                "description": "Where a person is told.",
-                "enum": [
-                  "desktop",
-                  "push",
-                  "email",
-                  "digest"
-                ]
-              }
-            },
-            "propertyNames": {
-              "type": "string",
-              "description": "A moment a person may be told about.",
-              "enum": [
-                "plan_ready",
-                "needs_answer",
-                "started",
-                "pr_ready",
-                "fixed",
-                "limit",
-                "failed"
-              ]
-            }
+            "$ref": "#/components/schemas/BTreeMap",
+            "description": "Moment by channel. Read leniently: a moment or channel CoderHelm no\nlonger offers is dropped, a moment missing gets its defaults."
           },
           "quiet": {
             "$ref": "#/components/schemas/Quiet"
@@ -2482,25 +2713,9 @@
           "digest": {
             "$ref": "#/components/schemas/Digest"
           },
-          "closed": {
-            "$ref": "#/components/schemas/Closed"
-          },
-          "hold_until": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "`HH:MM` in the person's time zone, for `hold_until`."
-          },
-          "max_hold_hours": {
-            "type": "integer",
-            "format": "int32",
-            "description": "The team's longest hold (read only; the team's policy sets it).",
-            "minimum": 0
-          },
           "time_zone": {
             "type": "string",
-            "description": "The person's IANA time zone (`Europe/Madrid`); UTC when absent."
+            "description": "The person's IANA time zone (`Europe/Madrid`). Empty until the\nsettings page saves the browser's on the first visit; UTC till then."
           },
           "version": {
             "type": "integer",
@@ -2854,9 +3069,27 @@
           "prefer"
         ]
       },
+      "Moment": {
+        "type": "string",
+        "description": "A moment a person may be told about.",
+        "enum": [
+          "plan_ready",
+          "needs_answer",
+          "ask_start",
+          "started",
+          "pr_ready",
+          "review_findings",
+          "ci_failed",
+          "fixed",
+          "machine_off",
+          "limit",
+          "moved_to_cloud",
+          "failed"
+        ]
+      },
       "Notice": {
         "type": "object",
-        "description": "A moment the machine shows as a desktop notification. Only the ticket\nkey and a fixed phrase; the runner applies the OS's preview settings.",
+        "description": "A moment a machine shows as a desktop notification: the ticket key and\nfixed words only (the lock screen may show them), and the signed-in\npage a click opens. A notification never acts.",
         "required": [
           "id",
           "kind",
@@ -2865,11 +3098,12 @@
         ],
         "properties": {
           "id": {
-            "type": "string"
+            "type": "string",
+            "description": "The moment's [`key`]; the machine shows each id once."
           },
           "kind": {
             "type": "string",
-            "description": "`needs_answer`, `finished`, `failed`, `moved_to_cloud`, `limit`,\n`upload_refused`, `check_failed`, `removed`."
+            "description": "The fixed words' code ([`words`])."
           },
           "ticket_key": {
             "type": "string"
@@ -2879,7 +3113,60 @@
           },
           "link": {
             "type": "string",
-            "description": "The signed-in page that acts on it (a notification never acts)."
+            "description": "The signed-in page a click opens."
+          },
+          "moment": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Moment"
+              }
+            ]
+          },
+          "also": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Kinds of the same run batched into this one (within [`BATCH_SECS`])."
+          }
+        }
+      },
+      "NoticeAck": {
+        "type": "object",
+        "description": "A machine's answer for one notice: shown, or why not.",
+        "required": [
+          "id",
+          "shown"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "shown": {
+            "type": "boolean",
+            "description": "The OS took the notification."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why not (`notify-send exited 1`, `notifications are off`)."
+          }
+        }
+      },
+      "NotifyHealth": {
+        "type": "object",
+        "description": "`GET /api/local-runs/notifications/health`.",
+        "required": [
+          "channels"
+        ],
+        "properties": {
+          "channels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChannelHealth"
+            }
           }
         }
       },
@@ -2924,6 +3211,10 @@
           "approved": {
             "type": "boolean",
             "description": "The person pressed Start on the dashboard: claim without asking."
+          },
+          "link": {
+            "type": "string",
+            "description": "The run's signed-in page (an \"ask before starting\" notification\nopens it)."
           }
         }
       },
@@ -3078,6 +3369,10 @@
               "$ref": "#/components/schemas/AllowedCommand"
             },
             "description": "Commands the person allowed on this machine that the team permits\n(the runner still drops anything on its hard-deny list)."
+          },
+          "notify": {
+            "$ref": "#/components/schemas/RunnerNotify",
+            "description": "The person's notification choices this machine's own notifications\nfollow (the grid's desktop column, quiet hours)."
           }
         }
       },
@@ -3199,6 +3494,24 @@
             "format": "int64",
             "description": "How long the server may hold the poll (at most\n[`crate::LONG_POLL_SECS`]); 0 answers at once.",
             "minimum": 0
+          },
+          "acks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NoticeAck"
+            },
+            "description": "The notices it showed (or failed to) since the last poll."
+          },
+          "desktop": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DesktopHealth",
+                "description": "Whether this machine can show notifications."
+              }
+            ]
           }
         }
       },
@@ -3245,7 +3558,7 @@
             "items": {
               "$ref": "#/components/schemas/Notice"
             },
-            "description": "Desktop notifications to show once each (deduplicated by `id`)."
+            "description": "Desktop notifications to show once each (deduplicated by `id`), then\nacknowledge in the next poll's `acks`. Offered again until then, for\n[`crate::notify::OFFER_AGAIN_SECS`]."
           },
           "next_poll_ms": {
             "type": "integer",
@@ -3385,6 +3698,60 @@
           }
         ],
         "description": "Which of the person's machines gets new tickets."
+      },
+      "PushKey": {
+        "type": "object",
+        "description": "`GET /api/local-runs/push/key`: whether this install sends Web Push,\nand the team's public key (VAPID, base64url) a browser subscribes with.",
+        "required": [
+          "available"
+        ],
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "public_key": {
+            "type": "string"
+          }
+        }
+      },
+      "PushSubscribed": {
+        "type": "object",
+        "description": "A subscription kept (or removed).",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        }
+      },
+      "PushSubscription": {
+        "type": "object",
+        "description": "`POST /api/local-runs/push/subscriptions`: one browser's subscription.",
+        "required": [
+          "endpoint",
+          "p256dh",
+          "auth"
+        ],
+        "properties": {
+          "endpoint": {
+            "type": "string",
+            "description": "The browser's push service address (`https://` only)."
+          },
+          "p256dh": {
+            "type": "string",
+            "description": "The browser's P-256 public key (base64url, 65 bytes)."
+          },
+          "auth": {
+            "type": "string",
+            "description": "The browser's auth secret (base64url, 16 bytes)."
+          },
+          "label": {
+            "type": "string",
+            "description": "What the settings page names it (\"iPhone, Safari\")."
+          }
+        }
       },
       "Queue": {
         "type": "string",
@@ -3776,6 +4143,27 @@
           },
           "ticket_key": {
             "type": "string"
+          }
+        }
+      },
+      "RunnerNotify": {
+        "type": "object",
+        "description": "The person's notification choices a machine follows for its own\nnotifications (asking before a start, started, moved, can't run).",
+        "properties": {
+          "desktop": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Moment"
+            },
+            "description": "Moments with a desktop notification on."
+          },
+          "quiet_now": {
+            "type": "boolean",
+            "description": "Quiet hours now, in the person's time zone."
+          },
+          "urgent_through": {
+            "type": "boolean",
+            "description": "Urgent moments come through quiet hours."
           }
         }
       },
@@ -4259,6 +4647,35 @@
               "$ref": "#/components/schemas/AuthKind"
             },
             "description": "Credential kinds the team allows (empty: any)."
+          }
+        }
+      },
+      "TestAnswer": {
+        "type": "object",
+        "description": "What a test did.",
+        "required": [
+          "sent",
+          "line"
+        ],
+        "properties": {
+          "sent": {
+            "type": "boolean"
+          },
+          "line": {
+            "type": "string",
+            "description": "One plain line: \"Sent to Dana's MacBook\" or why not."
+          }
+        }
+      },
+      "TestRequest": {
+        "type": "object",
+        "description": "`POST /api/local-runs/notifications/test`.",
+        "required": [
+          "channel"
+        ],
+        "properties": {
+          "channel": {
+            "$ref": "#/components/schemas/Channel"
           }
         }
       },
