@@ -1520,6 +1520,7 @@ pub mod plan_chat;
 pub mod plan_continue;
 pub(crate) mod plan_coverage;
 pub mod plan_execute;
+pub(crate) mod voyage_run;
 mod plan_judge;
 pub(crate) mod plan_sections;
 mod plan_shape;

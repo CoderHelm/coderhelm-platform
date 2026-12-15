@@ -97,3 +97,28 @@ pub async fn enrich(state: &Arc<AppState>, claims: &Claims, voyage: &mut Voyage)
 pub async fn capacity(state: &Arc<AppState>, claims: &Claims) -> Vec<CapacityTile> {
     Vec::new()
 }
+
+/// Ask the worker to move a team's voyages on (`WorkerMessage::VoyageAdvance`):
+/// after a merge, a press, or a change to an order rule. `trigger` is
+/// `start_next` or `start` for a press, empty for the auto-advance.
+pub async fn nudge(state: &AppState, team: &str, trigger: &str, voyage_id: &str, item_id: &str) {
+    let msg = crate::models::WorkerMessage::VoyageAdvance(common::messages::VoyageAdvanceMessage {
+        team_id: team.to_string(),
+        trigger: trigger.to_string(),
+        voyage_id: voyage_id.to_string(),
+        item_id: item_id.to_string(),
+    });
+    let Ok(body) = serde_json::to_string(&msg) else {
+        return;
+    };
+    if let Err(e) = state
+        .sqs
+        .send_message()
+        .queue_url(&state.config.ticket_queue_url)
+        .message_body(body)
+        .send()
+        .await
+    {
+        tracing::warn!(team, error = %aws_sdk_sqs::error::DisplayErrorContext(&e), "Voyage advance not sent");
+    }
+}
