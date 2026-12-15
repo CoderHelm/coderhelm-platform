@@ -630,13 +630,16 @@ async fn make_offers(
 ) -> Vec<Offer> {
     let t = tables(state);
     let t_now = now();
-    let works = match t.works(&c.device.team_id, &c.device.person_id).await {
+    let mut works = match t.works(&c.device.team_id, &c.device.person_id).await {
         Ok(w) => w,
         Err(e) => {
             warn!(error = %e, "Waiting rounds not read");
             return Vec::new();
         }
     };
+    // Follow-ups on open pull requests first, then new tickets, oldest
+    // first in each (`follow::queue_order`).
+    works.sort_by_key(|w| common::local_runs::follow::queue_order(w.follow_up, &w.created_at));
     let busy = works
         .iter()
         .filter(|w| {
@@ -670,6 +673,10 @@ async fn make_offers(
             break;
         }
         if w.hold_until > t_now {
+            continue;
+        }
+        // A follow-up goes only to the machine its run started on.
+        if !common::local_runs::follow::offer_to(&w.target_device, &c.device.device_id) {
             continue;
         }
         if !common::local_runs::route::ready_for(&machine, &w.repo, &team.policy.local_runs, t_now)
@@ -974,6 +981,19 @@ pub async fn claim(
         }
         Err(e) => return unavailable("Lease not claimed", e),
     };
+    // The run started here unless it started somewhere before: follow-ups
+    // come back to this machine (sticky follow-through).
+    if let Err(e) = t
+        .set_origin(
+            &team_id,
+            &run_id,
+            common::local_runs::api::machines::Executor::Local,
+            &c.device.device_id,
+        )
+        .await
+    {
+        warn!(error = %e, "Where the run started wasn't kept");
+    }
     // A repo-scoped, read-only token for the runner's own git.
     let (owner, name) = w.repo.split_once('/').unwrap_or(("", &w.repo));
     let body = common::hybrid::broker::MintBody {
