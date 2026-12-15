@@ -228,7 +228,8 @@ pub struct PersonSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AllowedCommand {
-    /// A `Bash(...)` rule body, as `docker compose up *`.
+    /// A `Bash(...)` rule body, as `make test-integration *`. Never one
+    /// whose first word is hard-denied (`crate::commands`).
     pub shape: String,
     /// `owner/name`.
     pub repo: String,
@@ -709,6 +710,17 @@ pub struct RunLocal {
     pub trust: String,
     #[serde(default)]
     pub rounds: Vec<RoundView>,
+    /// How the current CI fix round reproduces the failing check, when it
+    /// does (names of secrets only, never values).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repro: Option<crate::repro::ReproBrief>,
+    /// Each round's evidence, newest round first. A note for people, never
+    /// a pass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<crate::evidence::EvidenceRound>,
+    /// The machine's result and CI's disagree: passed there, failed in CI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub differs: Option<crate::evidence::Differs>,
     /// The person viewing may choose "Run on my machine" / "Wait for my
     /// machine" (they are the assignee).
     pub can_choose_local: bool,

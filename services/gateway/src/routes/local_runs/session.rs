@@ -53,9 +53,8 @@ pub const DATA_NOTE: &str = "Text from the pull request, its workflow and its lo
 /// The most lines and bytes of a log tail kept or answered.
 pub const TAIL_LINES: usize = 40;
 pub const TAIL_BYTES: usize = 8 * 1024;
-/// The most items of session evidence a round keeps, and posts a minute.
+/// The most items of session evidence one post sends.
 pub const MAX_SESSION_ITEMS: usize = 40;
-pub const POSTS_PER_MINUTE: usize = 10;
 
 fn s(v: &str) -> AttributeValue {
     AttributeValue::S(v.to_string())
@@ -377,18 +376,6 @@ pub struct JobFacts {
     pub repo_files: BTreeMap<String, String>,
 }
 
-/// The version files the brief compares, when the repository has them.
-pub const VERSION_FILES: &[&str] = &[
-    ".nvmrc",
-    ".node-version",
-    ".python-version",
-    ".tool-versions",
-    "mise.toml",
-    "rust-toolchain.toml",
-    "go.mod",
-    "package.json",
-];
-
 /// The last lines of a log around its failure, scrubbed: from 20 lines
 /// before the first line that reads as a failure, at most `TAIL_LINES * 5`
 /// lines, else the last ones.
@@ -408,139 +395,27 @@ pub fn focus_log(log: &str) -> String {
     common::truncate_str(&text, 32 * 1024).to_string()
 }
 
-/// Test names a log names as failing, for the common runners (vitest,
-/// jest, pytest, go test, cargo test, rspec): at most 20.
-pub fn failing_tests(log: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for raw in log.lines() {
-        // GitHub's log lines start with a timestamp.
-        let l = raw
-            .split_once(' ')
-            .filter(|(t, _)| t.len() > 20 && t.as_bytes()[4] == b'-')
-            .map(|(_, rest)| rest)
-            .unwrap_or(raw)
-            .trim();
-        let name = if let Some(r) = l.strip_prefix("FAIL ") {
-            Some(r.trim())
-        } else if let Some(r) = l.strip_prefix("× ").or_else(|| l.strip_prefix("✕ ")) {
-            Some(r.trim())
-        } else if let Some(r) = l.strip_prefix("--- FAIL: ") {
-            r.split_whitespace().next()
-        } else if let Some(r) = l.strip_prefix("FAILED ") {
-            r.split(" - ").next()
-        } else if l.starts_with("test ") && l.ends_with("... FAILED") {
-            l.strip_prefix("test ")
-                .and_then(|r| r.strip_suffix(" ... FAILED"))
-        } else if let Some(r) = l.strip_prefix("rspec ") {
-            Some(r.split(" # ").next().unwrap_or(r))
-        } else {
-            None
-        };
-        if let Some(n) = name
-            .map(str::trim)
-            .filter(|n| !n.is_empty() && n.len() < 300)
-        {
-            let n = n.to_string();
-            if !out.contains(&n) {
-                out.push(n);
-            }
-        }
-        if out.len() >= 20 {
-            break;
-        }
-    }
-    out
-}
-
-/// The secrets a workflow names (`secrets.NAME`), names only.
-pub fn secret_names(yaml: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut rest = yaml;
-    while let Some(i) = rest.find("secrets.") {
-        rest = &rest[i + "secrets.".len()..];
-        let name: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        if !name.is_empty() && !out.contains(&name) {
-            out.push(name);
-        }
-    }
-    out
-}
-
-/// The repro brief for one failing job, in the shape the runner and the
-/// skills read (spec 3.2). This is the one place the brief is made from
-/// [`JobFacts`]; it is the server's repro brief builder's job, and calls
-/// into it once that builder is in this tree.
+/// The repro brief for one failing job (spec 3.2), from the facts read
+/// from GitHub, by the server's builder (`common::local_runs::repro`), the
+/// same one the worker uses for a CI fix round.
 pub fn brief_from(f: &JobFacts) -> Value {
-    let steps = f.job["steps"].as_array().cloned().unwrap_or_default();
-    let failing = steps
-        .iter()
-        .find(|s| failed(s["conclusion"].as_str().unwrap_or("")))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let runs_on: Vec<Value> = f.job["labels"].as_array().cloned().unwrap_or_default();
-    let secrets = secret_names(&f.workflow_yaml);
-    let tests = {
-        let mut t = failing_tests(&f.log);
-        for (path, title, _) in &f.annotations {
-            let n = if title.is_empty() {
-                path.clone()
-            } else {
-                format!("{path} > {title}")
-            };
-            if t.len() < 20 && !n.is_empty() && !t.contains(&n) {
-                t.push(n);
-            }
-        }
-        t
-    };
-    let mut tool_versions = serde_json::Map::new();
-    for (path, text) in &f.repo_files {
-        let v = match path.as_str() {
-            ".nvmrc" | ".node-version" => Some(("node", text.trim().to_string())),
-            ".python-version" => Some(("python", text.trim().to_string())),
-            "package.json" => serde_json::from_str::<Value>(text).ok().and_then(|p| {
-                p["packageManager"]
-                    .as_str()
-                    .map(|m| ("package_manager", m.to_string()))
-            }),
-            "go.mod" => text.lines().find_map(|l| {
-                l.trim()
-                    .strip_prefix("toolchain ")
-                    .map(|t| ("go", t.trim().to_string()))
-            }),
-            _ => None,
-        };
-        if let Some((tool, version)) = v.filter(|(_, v)| !v.is_empty() && v.len() < 80) {
-            tool_versions.insert(tool.into(), json!(format!("from {path}: {version}")));
-        }
+    let brief = common::local_runs::repro::build(&common::local_runs::repro::JobInput {
+        job: &f.job,
+        workflow_path: &f.workflow_path,
+        workflow_yaml: &f.workflow_yaml,
+        log: &f.log,
+        annotations: &f.annotations,
+        workflow_changed: f.workflow_changed,
+        writer_approved: f.writer_approved,
+        repo_files: &f.repo_files,
+        infra_line: None,
+        hidden_fields: Vec::new(),
+    });
+    let mut v = serde_json::to_value(brief).unwrap_or(Value::Null);
+    if v.is_object() {
+        v["log_tail"] = json!(tail(&f.log));
     }
-    let workflow_note = if f.workflow_changed && !f.writer_approved {
-        "This pull request changed the workflow, and nobody with write access approved it yet: don't run its steps here."
-    } else if f.workflow_changed {
-        "This pull request changed the workflow."
-    } else {
-        ""
-    };
-    json!({
-        "check": f.check,
-        "job": f.job["name"],
-        "runs_on": runs_on,
-        "workflow": f.workflow_path,
-        "failing_step": {
-            "name": failing["name"],
-            "number": failing["number"],
-        },
-        "failing_tests": tests,
-        "tool_versions": tool_versions,
-        "needs": { "secrets": secrets },
-        "workflow_changed": f.workflow_changed,
-        "workflow_note": workflow_note,
-        "log_tail": tail(&f.log),
-        "reproducible": if f.workflow_changed && !f.writer_approved { "no" } else { "partly" },
-    })
+    v
 }
 
 /// At most [`TAIL_LINES`] lines and [`TAIL_BYTES`] bytes from the end.
@@ -648,7 +523,7 @@ async fn job_facts(
                 && matches!(r["author_association"].as_str(), Some("OWNER" | "MEMBER"))
         });
     }
-    for path in VERSION_FILES {
+    for path in common::local_runs::repro::VERSION_FILES {
         if let Ok((200, Value::String(text))) = gh_get(
             state,
             &p.token,
@@ -772,113 +647,46 @@ pub struct SessionEvidence {
     pub after: RunResult,
 }
 
-/// One refused field, named, never its value.
-fn refusal(field: &str, why: &str) -> Value {
-    json!({ "field": field, "code": why })
-}
-
-fn result_json(r: &RunResult, field: &str, refused: &mut Vec<Value>) -> Value {
+fn run_result(r: &RunResult) -> runner_api::evidence::RunResult {
+    // The tail as sent, cut to the last lines; the server's check refuses
+    // the item, naming the field, if it holds what looks like a secret.
     let t = tail(&r.tail);
-    let scrubbed = runner_api::scan::scrub(&t);
-    if scrubbed != t {
-        refused.push(refusal(field, "secret_found"));
+    runner_api::evidence::RunResult {
+        exit: r.exit,
+        passed: r.passed.unwrap_or(0),
+        failed: r.failed.unwrap_or(0),
+        skipped: r.skipped.unwrap_or(0),
+        ms: r.ms.unwrap_or(0),
+        tail_sha256: format!("{:x}", Sha256::digest(t.as_bytes())),
+        tail: t,
     }
-    let sha = format!("{:x}", Sha256::digest(scrubbed.as_bytes()));
-    json!({
-        "exit": r.exit, "passed": r.passed, "failed": r.failed, "skipped": r.skipped, "ms": r.ms,
-        "tail_sha256": sha, "tail": scrubbed,
-    })
 }
 
 /// The evidence item a session sends: `test_run`, `produced_by: claude`,
-/// with what was refused (a field that held a secret refuses the item).
-pub fn session_item(
-    e: &SessionEvidence,
-    person_name: &str,
-    round: u32,
-    epoch: u64,
-    at: &str,
-) -> (Value, Vec<Value>) {
-    let mut refused = Vec::new();
-    let command = e.command.trim();
-    if command.is_empty() || command.len() > 500 {
-        refused.push(refusal("command", "invalid"));
+/// its result the run after the fix and `before` the run before it.
+pub fn session_item(e: &SessionEvidence, id: &str) -> runner_api::evidence::Item {
+    use runner_api::evidence::{Item, Kind, ProducedBy, Trust};
+    Item {
+        kind: Kind::TestRun,
+        id: id.to_string(),
+        produced_by: ProducedBy::Claude,
+        trust: Some(Trust::of(ProducedBy::Claude)),
+        check: e.check.trim().to_string(),
+        step: String::new(),
+        command: e.command.trim().to_string(),
+        result: Some(run_result(&e.after)),
+        before: e.before.as_ref().map(run_result),
+        after: None,
+        runs: Vec::new(),
+        full_step: None,
+        env: None,
+        skipped: Vec::new(),
+        versions: Vec::new(),
+        verdict: None,
+        reason: String::new(),
+        diff_hash: String::new(),
+        file: String::new(),
     }
-    if runner_api::scan::scrub(command) != command {
-        refused.push(refusal("command", "secret_found"));
-    }
-    let before = e
-        .before
-        .as_ref()
-        .map(|b| result_json(b, "before.tail", &mut refused));
-    let after = result_json(&e.after, "after.tail", &mut refused);
-    let verdict = match (e.before.as_ref().map(|b| b.exit != 0), e.after.exit == 0) {
-        (Some(true), true) => "reproduced_then_passed",
-        (Some(true), false) => "reproduced_still_failing",
-        (Some(false), _) => "did_not_reproduce",
-        (None, true) => "passed",
-        (None, false) => "failed",
-    };
-    let item = json!({
-        "kind": "test_run",
-        "id": format!("ev_{}", uuid::Uuid::new_v4().simple()),
-        "produced_by": "claude",
-        "trust": "reported_by_claude",
-        "where": format!("{person_name}'s own session"),
-        "round": round,
-        "epoch": epoch,
-        "commit": common::truncate_str(e.commit.trim(), 64),
-        "pr": common::truncate_str(e.pr.trim(), 200),
-        "check": common::truncate_str(e.check.trim(), 200),
-        "command": common::truncate_str(command, 500),
-        "before": before,
-        "after": after,
-        "verdict": verdict,
-        "at": at,
-    });
-    (item, refused)
-}
-
-/// The session evidence a round keeps, as stored.
-#[derive(Debug, Clone, Default, serde::Serialize, Deserialize)]
-pub struct SessionRecord {
-    pub items: Vec<Value>,
-    /// When each post came, epoch seconds, for the rate limit.
-    pub posts: Vec<i64>,
-}
-
-/// Keep a session's evidence item for the run's round. This is the one
-/// place person-sent evidence is written; the typed evidence record
-/// (`common::local_runs::evidence`) takes it once that store is in this
-/// tree. Answers the kept item's id, or why it wasn't kept.
-pub async fn record_person_evidence(
-    t: &Tables,
-    team: &str,
-    run: &str,
-    round: u32,
-    item: Value,
-    at: i64,
-) -> Result<Result<String, Response>, String> {
-    let key = Tables::blob_key(team, run, round, "session-evidence");
-    let mut rec: SessionRecord = t.blob(&key).await?.unwrap_or_default();
-    rec.posts.retain(|p| at - p < 60);
-    if rec.posts.len() >= POSTS_PER_MINUTE {
-        return Ok(Err(fail(
-            StatusCode::TOO_MANY_REQUESTS,
-            ErrorCode::RateLimited,
-            "At most 10 posts a minute for a run.",
-        )));
-    }
-    if rec.items.len() >= MAX_SESSION_ITEMS {
-        return Ok(Err(conflict(
-            "This round already has 40 items of evidence.",
-        )));
-    }
-    let id = item["id"].as_str().unwrap_or("").to_string();
-    rec.posts.push(at);
-    rec.items.push(item);
-    t.put_blob(&key, &rec).await?;
-    Ok(Ok(id))
 }
 
 /// Whether a round is writing for the run now: a live lease held by
@@ -951,45 +759,90 @@ pub async fn send_evidence(
     if body.items.is_empty() || body.items.len() > MAX_SESSION_ITEMS {
         return invalid("Send 1 to 40 items.");
     }
-    let who = name_of(&rec, &claims);
-    let mut accepted = Vec::new();
-    let mut refused = Vec::new();
-    for (i, e) in body.items.iter().enumerate() {
-        if e.kind.as_deref().is_some_and(|k| k != "test_run") {
-            refused.push(json!({ "item": i, "field": "kind", "code": "not_from_a_session" }));
-            continue;
-        }
-        let (item, why) = session_item(e, &who, rec.round, rec.lease.epoch, &rfc(at));
-        if !why.is_empty() {
-            refused.extend(why.into_iter().map(|mut r| {
-                r["item"] = json!(i);
-                r
-            }));
-            continue;
-        }
-        let verdict = item["verdict"].as_str().unwrap_or("").to_string();
-        match record_person_evidence(&t, &team, &run_id, rec.round, item, at).await {
-            Ok(Ok(id)) => {
-                t.audit(&team, &claims.email, SESSION_EVIDENCE, &run_id, &verdict)
-                    .await;
-                accepted.push(id);
+    if let Some(i) = body
+        .items
+        .iter()
+        .position(|e| e.kind.as_deref().is_some_and(|k| k != "test_run"))
+    {
+        return invalid(&format!(
+            "Item {i}: a session sends test_run items only; a CI reproduction is recorded by the runner."
+        ));
+    }
+    let brief: Option<runner_api::run::Brief> = t
+        .blob(&Tables::blob_key(&team, &run_id, rec.round, "brief"))
+        .await
+        .unwrap_or(None);
+    let Some(brief) = brief else {
+        return conflict("This run has no round on a machine to send proof to.");
+    };
+    // The person's session writes for the run under its own holder: the
+    // one a takeover left, or taken now (nothing else writes: see above).
+    let holder = person_holder(&claims.sub);
+    let epoch = if rec.lease.holder == holder {
+        rec.lease.epoch
+    } else {
+        match t
+            .take_over(&team, &run_id, rec.lease.epoch, &holder, at, &[])
+            .await
+        {
+            Ok(Write::Done) => rec.lease.epoch + 1,
+            Ok(Write::Refused) => {
+                return conflict("The run moved on just now. Look at it again and send once more.")
             }
-            Ok(Err(r)) => return r,
-            Err(e) => return unavailable("Session evidence not kept", e),
+            Err(e) => return unavailable("Run not read for evidence", e),
         }
-    }
-    if !refused.is_empty() {
-        t.audit(&team, &claims.email, SESSION_EVIDENCE, &run_id, "refused")
-            .await;
-    }
+    };
+    let who = name_of(&rec, &claims);
+    let post = runner_api::evidence::EvidencePost {
+        round: rec.round,
+        epoch,
+        base_sha: brief.base_sha.clone(),
+        diff_hash: rec.diff_hash.clone(),
+        items: body
+            .items
+            .iter()
+            .map(|e| session_item(e, &format!("ev_{}", uuid::Uuid::new_v4().simple())))
+            .collect(),
+    };
+    let max_mb = match super::team(&state, &team).await {
+        Ok(tm) => tm.policy.local_runs.evidence_max_mb,
+        Err(e) => return unavailable("Team policy not read for evidence", e),
+    };
+    let answer = match super::evidence::keep(
+        &state,
+        &team,
+        &holder,
+        &format!("person:{}", claims.email),
+        &run_id,
+        &post,
+        0,
+        max_mb,
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    t.audit(
+        &team,
+        &claims.email,
+        SESSION_EVIDENCE,
+        &run_id,
+        &format!(
+            "kept {} refused {}",
+            answer.accepted.len(),
+            answer.refused.len()
+        ),
+    )
+    .await;
     ok(json!({
-        "accepted": accepted,
-        "refused": refused,
+        "accepted": answer.accepted,
+        "refused": answer.refused,
         "shown_as": format!("Reported by Claude in {who}'s own session. Not verified by CoderHelm."),
-        "message": if refused.is_empty() {
+        "message": if answer.refused.is_empty() {
             "Kept with the run as a note for people. CI on the pull request still decides."
         } else {
-            "An item whose text looked like it held a secret, or had no command, wasn't kept. Remove that and send it again."
+            "A refused item wasn't kept: its field is named. Remove what it names and send it again."
         },
     }))
 }
@@ -1140,7 +993,8 @@ pub async fn takeover(
     let holder = person_holder(&claims.sub);
     // The epoch moves on: the machine's next checkpoint (heartbeat,
     // progress, upload or finish) is refused with `epoch_moved`, and it
-    // stops the round. The lease is then let go: nothing holds the run.
+    // stops the round. The person's holder keeps it until it lapses, so
+    // their session's evidence is written under it.
     let sets = [
         ("local_state", s(state_str(LocalState::TakenOver))),
         ("local_taken_over_by", s(&claims.sub)),
@@ -1156,9 +1010,6 @@ pub async fn takeover(
         }
         Err(e) => return unavailable("Run not taken over", e),
     }
-    let _ = t
-        .release(&team, &run_id, &holder, rec.lease.epoch + 1, &[])
-        .await;
     let _ = t.delete_work(&team, &rec.person, &run_id).await;
     if assignee_of(&rec) != rec.person {
         let _ = t.delete_work(&team, assignee_of(&rec), &run_id).await;
@@ -1262,26 +1113,7 @@ mod tests {
     }
 
     #[test]
-    fn failing_tests_are_read_from_common_runners() {
-        let log = "2026-12-15T10:00:00.0000000Z  FAIL  web/src/cart/SaveForLater.test.tsx > restores the gift note\n\
-                   --- FAIL: TestSaveCart (0.01s)\n\
-                   FAILED tests/test_cart.py::test_restore - AssertionError\n\
-                   test cart::tests::restores ... FAILED\n\
-                   FAIL web/src/cart/SaveForLater.test.tsx > restores the gift note\n\
-                   ok all good";
-        assert_eq!(
-            failing_tests(log),
-            vec![
-                "web/src/cart/SaveForLater.test.tsx > restores the gift note",
-                "TestSaveCart",
-                "tests/test_cart.py::test_restore",
-                "cart::tests::restores",
-            ]
-        );
-    }
-
-    #[test]
-    fn the_brief_names_versions_secrets_and_a_changed_workflow() {
+    fn the_brief_is_the_servers_with_the_log_tail() {
         let mut files = BTreeMap::new();
         files.insert(".nvmrc".to_string(), "22.11.0\n".to_string());
         files.insert(
@@ -1308,17 +1140,16 @@ mod tests {
             writer_approved: false,
             repo_files: files,
         };
+        // The server's builder makes it; this checks what the route adds
+        // and passes through.
         let b = brief_from(&f);
-        assert_eq!(b["failing_step"]["name"], "Run unit tests");
-        assert_eq!(b["runs_on"], json!(["ubuntu-latest"]));
-        assert_eq!(b["tool_versions"]["node"], "from .nvmrc: 22.11.0");
-        assert_eq!(
-            b["tool_versions"]["package_manager"],
-            "from package.json: pnpm@9.12.3"
-        );
-        assert_eq!(b["needs"]["secrets"], json!(["VERCEL_TOKEN"]));
-        assert_eq!(b["reproducible"], "no");
-        assert_eq!(b["failing_tests"].as_array().unwrap().len(), 2);
+        assert_eq!(b["check"], "test (node 22)");
+        assert_eq!(b["workflow_changed"], true);
+        assert!(b["log_tail"]
+            .as_str()
+            .unwrap()
+            .contains("restores the gift note"));
+        assert!(b["tool_versions"].is_object());
     }
 
     #[test]
@@ -1337,7 +1168,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_item_is_claudes_and_refuses_secrets() {
+    fn a_session_item_is_claudes_and_the_server_check_takes_it() {
         let e = SessionEvidence {
             kind: None,
             pr: "acme/web#1287".into(),
@@ -1359,23 +1190,24 @@ mod tests {
                 ..Default::default()
             },
         };
-        let (item, refused) = session_item(&e, "Dana Ortiz", 2, 41, "2026-12-15T10:42:00Z");
-        assert!(refused.is_empty());
-        assert_eq!(item["produced_by"], "claude");
-        assert_eq!(item["trust"], "reported_by_claude");
-        assert_eq!(item["kind"], "test_run");
-        assert_eq!(item["verdict"], "reproduced_then_passed");
+        let item = session_item(&e, "ev_1");
+        assert_eq!(item.kind, runner_api::evidence::Kind::TestRun);
+        assert_eq!(item.produced_by, runner_api::evidence::ProducedBy::Claude);
         assert_eq!(
-            (item["round"].as_u64(), item["epoch"].as_u64()),
-            (Some(2), Some(41))
+            item.trust,
+            Some(runner_api::evidence::Trust::ReportedByClaude)
         );
-        assert_eq!(item["where"], "Dana Ortiz's own session");
+        assert_eq!(item.result.as_ref().unwrap().passed, 24);
+        assert_eq!(item.before.as_ref().unwrap().exit, 1);
+        // The server's own check takes it, and refuses a tail with a secret
+        // by its field.
+        assert_eq!(runner_api::evidence::check_item(&item), Ok(()));
         let mut leak = e.clone();
         leak.after.tail = "export KEY=AKIAQWERTYUIOPASDFGH".into();
-        let (_, refused) = session_item(&leak, "Dana Ortiz", 2, 41, "t");
+        let refused = runner_api::evidence::check_item(&session_item(&leak, "ev_2")).unwrap_err();
         assert_eq!(
-            refused,
-            vec![json!({"field": "after.tail", "code": "secret_found"})]
+            (refused.code.as_str(), refused.field.as_str()),
+            ("secret", "result.tail")
         );
     }
 

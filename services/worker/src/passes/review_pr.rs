@@ -3661,8 +3661,14 @@ async fn run_once(
             None => String::new(),
         }
     );
+    // What the author's machine recorded (local runs): fenced and labelled
+    // "Checked on the author's machine only", never a pass.
+    let machine_evidence = match &own_run {
+        Some(run_id) => super::local_run::evidence::for_reviewer(state, &msg.team_id, run_id).await,
+        None => String::new(),
+    };
     let extra_context = format!(
-        "{graph_context}{ci_context}{quality_context}{plan_context}{ticket_context}{acceptance_context}{round_context}"
+        "{graph_context}{ci_context}{quality_context}{plan_context}{ticket_context}{acceptance_context}{round_context}{machine_evidence}"
     );
 
     // CoderHelm's own threads from earlier reviews, with the replies under them.

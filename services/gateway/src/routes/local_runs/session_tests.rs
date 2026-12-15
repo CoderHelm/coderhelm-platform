@@ -99,6 +99,34 @@ async fn seed_claimed(f: &fake_aws::Fake, state: &Arc<AppState>, run: &str) -> T
     })
     .await
     .unwrap();
+    let brief = runner_api::run::Brief {
+        run_id: run.into(),
+        round: 1,
+        kind: RoundKind::CiFix,
+        ticket_key: "SHOP-412".into(),
+        ticket_title: "Show the order total".into(),
+        ticket_body: String::new(),
+        repo: REPO.into(),
+        base_branch: "main".into(),
+        base_sha: "1111111111111111111111111111111111111111".into(),
+        plan_summary: String::new(),
+        plan: vec![],
+        fix: None,
+        answers: vec![],
+        team_rules: vec![],
+        scope: vec![],
+        limits: runner_api::run::Limits {
+            max_turns: 50,
+            wall_minutes: 30,
+            stall_minutes: 10,
+            model: String::new(),
+            commands: vec![],
+        },
+        ..Default::default()
+    };
+    t.put_blob(&Tables::blob_key(TEAM, run, 1, "brief"), &brief)
+        .await
+        .unwrap();
     let lease = t
         .claim_lease(TEAM, run, DEVICE, 1, RoundKind::CiFix, super::now(), &[])
         .await
@@ -226,8 +254,8 @@ async fn a_takeover_fences_the_machine_out_and_the_run_waits_on_the_person() {
         .unwrap(),
         Write::Refused
     );
-    // Nothing holds the run, and its waiting round is gone.
-    assert!(rec.lease.holder.is_empty());
+    // Only Priya's session holds the run now, and its waiting round is gone.
+    assert_eq!(rec.lease.holder, session::person_holder(PRIYA));
     assert!(t.work(TEAM, PRIYA, "RUNT1").await.unwrap().is_none());
 
     // The run waits on Priya, for a person's action.
@@ -312,25 +340,43 @@ async fn session_evidence_waits_for_the_round_and_is_claudes() {
         .as_str()
         .unwrap()
         .contains("Reported by Claude in Priya Raman's own session"));
-    let kept: session::SessionRecord = t
-        .blob(&Tables::blob_key(TEAM, "RUNE1", 1, "session-evidence"))
+    let kept: common::local_runs::evidence::Record = t
+        .blob(&Tables::blob_key(
+            TEAM,
+            "RUNE1",
+            1,
+            common::local_runs::evidence::BLOB,
+        ))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(kept.items.len(), 1);
-    assert_eq!(kept.items[0]["produced_by"], "claude");
-    assert_eq!(kept.items[0]["epoch"], 2);
-    assert_eq!(kept.items[0]["verdict"], "reproduced_then_passed");
+    assert_eq!(kept.items[0].item.id, id);
+    assert_eq!(
+        kept.items[0].item.produced_by,
+        runner_api::evidence::ProducedBy::Claude
+    );
+    assert_eq!(
+        kept.items[0].trust,
+        runner_api::evidence::Trust::ReportedByClaude
+    );
+    assert_eq!(kept.items[0].item.result.as_ref().unwrap().passed, 24);
+    assert_eq!(kept.items[0].item.before.as_ref().unwrap().exit, 1);
 
     // A tail with a secret is refused by field, and nothing is kept.
     let (s, v) = post_evidence(&state, priya, "RUNE1", evidence("AKIAQWERTYUIOPASDFGH")).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["accepted"], json!([]));
-    assert_eq!(v["refused"][0]["field"], "after.tail");
-    assert_eq!(v["refused"][0]["item"], 0);
+    assert_eq!(v["refused"][0]["field"], "result.tail");
+    assert_eq!(v["refused"][0]["code"], "secret");
     assert!(!v.to_string().contains("AKIAQWERTYUIOPASDFGH"));
-    let kept: session::SessionRecord = t
-        .blob(&Tables::blob_key(TEAM, "RUNE1", 1, "session-evidence"))
+    let kept: common::local_runs::evidence::Record = t
+        .blob(&Tables::blob_key(
+            TEAM,
+            "RUNE1",
+            1,
+            common::local_runs::evidence::BLOB,
+        ))
         .await
         .unwrap()
         .unwrap();

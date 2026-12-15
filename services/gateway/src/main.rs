@@ -2297,6 +2297,11 @@ fn build_app(state: Arc<AppState>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(RUNNER_UPLOAD_LIMIT)),
         )
         .route(
+            "/runs/:run_id/evidence",
+            post(routes::local_runs::evidence::evidence)
+                .layer(axum::extract::DefaultBodyLimit::max(RUNNER_UPLOAD_LIMIT)),
+        )
+        .route(
             "/runs/:run_id/finish",
             post(routes::local_runs::runner::finish),
         )
