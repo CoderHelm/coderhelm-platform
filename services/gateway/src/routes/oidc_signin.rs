@@ -164,6 +164,10 @@ pub struct Flow {
     /// again at the callback.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub claim: String,
+    /// Microsoft: the owner's Test sign-in of the team's own Entra app
+    /// draft (routes::entra_app), not of its tenant.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app: bool,
     /// The provider this flow is for, so one provider's cookie never
     /// finishes another's trip.
     pub aud: String,
@@ -180,6 +184,7 @@ impl Flow {
             link: String::new(),
             by: String::new(),
             claim: String::new(),
+            app: false,
             aud: format!("oidc_flow_{}", provider.slug()),
             exp: chrono::Utc::now().timestamp() as u64 + FLOW_SECS,
         }
@@ -639,15 +644,24 @@ pub async fn microsoft_login(
     if let Some(r) = super::entra_sso::sign_in_start(&state, q.team_id.as_deref()).await {
         return r;
     }
-    let Some((client_id, _)) = microsoft_client(&state) else {
-        return SignInFailure::new(
-            P,
-            Reason::NotSetUp,
-            "start",
-            "no microsoft_client_id and microsoft_client_secret in the deployment's secret",
-        )
-        .into_redirect(app(&state));
+    // The organization's own Entra app on self-hosted (Settings, Sign-in,
+    // Microsoft), else the deployment's (routes::entra_app).
+    let ms = match super::entra_app::plain_app(&state).await {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            return SignInFailure::new(
+                P,
+                Reason::NotSetUp,
+                "start",
+                "no Microsoft Entra app: none in Settings and none in the deployment's secret",
+            )
+            .into_redirect(app(&state))
+        }
+        Err(e) => {
+            return SignInFailure::new(P, Reason::Server, "start", e).into_redirect(app(&state))
+        }
     };
+    let client_id = ms.client_id.as_str();
     let flow = Flow::new(P, "", false);
     let cookie = match flow_cookie(P, &flow, &state.secrets.jwt_secret) {
         Ok(c) => c,
@@ -659,7 +673,7 @@ pub async fn microsoft_login(
     let redirect_uri = microsoft_redirect_uri(api(&state));
     let challenge = pkce_challenge(&flow.verifier);
     let url = authorize_url(
-        &format!("{MS_AUTHORITY}/common/oauth2/v2.0/authorize"),
+        &ms.authorize_endpoint(),
         &[
             ("client_id", client_id),
             ("response_type", "code"),
@@ -695,6 +709,10 @@ pub async fn microsoft_callback(
     if let Some(flow) = read_flow(Provider::Microsoft, cookies, &state.secrets.jwt_secret)
         .filter(|f| !f.team.is_empty())
     {
+        // The owner's Test sign-in of the team's own Entra app.
+        if flow.app && flow.test {
+            return super::entra_app::test_return(&state, cookies, &params, &flow).await;
+        }
         return super::entra_sso::callback(&state, &ip.0, cookies, &params, &flow).await;
     }
     match microsoft_callback_inner(&state, &ip.0, &headers, &params).await {
@@ -710,14 +728,19 @@ async fn microsoft_callback_inner(
     params: &CallbackQuery,
 ) -> Result<Response, SignInFailure> {
     const P: Provider = Provider::Microsoft;
-    let Some((client_id, client_secret)) = microsoft_client(state) else {
-        return Err(SignInFailure::new(
-            P,
-            Reason::NotSetUp,
-            "callback",
-            "no app registration",
-        ));
+    let ms = match super::entra_app::plain_app(state).await {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            return Err(SignInFailure::new(
+                P,
+                Reason::NotSetUp,
+                "callback",
+                "no app registration",
+            ))
+        }
+        Err(e) => return Err(SignInFailure::new(P, Reason::Server, "callback", e)),
     };
+    let client_id = ms.client_id.as_str();
     let cookies = super::auth::cookie_header(headers);
     let code = oauth_signin::check_callback(P, cookies, params)?;
     let flow = read_flow(P, cookies, &state.secrets.jwt_secret).ok_or_else(|| {
@@ -725,9 +748,9 @@ async fn microsoft_callback_inner(
     })?;
     let id_token = exchange(
         idp(),
-        &format!("{MS_AUTHORITY}/common/oauth2/v2.0/token"),
+        &ms.token_endpoint(),
         client_id,
-        client_secret,
+        ms.secret(),
         ClientAuth::Post,
         code,
         &microsoft_redirect_uri(api(state)),
@@ -738,17 +761,26 @@ async fn microsoft_callback_inner(
     let jwks = keys(idp(), MS_KEYS)
         .await
         .map_err(|e| SignInFailure::new(P, Reason::Provider, "keys", e))?;
+    // A single-tenant app's tokens come from exactly its tenant.
+    let exact = ms.issuer();
     let claims = verify_id_token(
         &id_token,
         &jwks,
         &Expect {
-            issuer: Issuer::MicrosoftTenant,
+            issuer: match &exact {
+                Some(i) => Issuer::Exact(i),
+                None => Issuer::MicrosoftTenant,
+            },
             client_id,
             nonce: &flow.nonce,
             now: chrono::Utc::now().timestamp() as u64,
         },
     )
     .map_err(|e| SignInFailure::new(P, Reason::Provider, "id_token", e))?;
+    if ms.own {
+        super::entra_app::token_tenant_ok(&claims, &ms.tenant)
+            .map_err(|e| SignInFailure::new(P, Reason::NotOnTeam, "tenant", e))?;
+    }
     let person = microsoft_person(&claims)
         .map_err(|e| SignInFailure::new(P, Reason::NoVerifiedEmail, "email", e))?;
     super::auth::finish_oidc(state, ip, P, &person, None).await
@@ -899,10 +931,13 @@ pub fn okta_covers(
     org_domains.is_empty() || org_domains.contains(&d)
 }
 
-fn seal_context(team_id: &str) -> HashMap<String, String> {
+/// The purpose an Okta client secret is sealed for.
+const OKTA_SEAL_PURPOSE: &str = "okta_client_secret";
+
+fn seal_context(team_id: &str, purpose: &str) -> HashMap<String, String> {
     HashMap::from([
         ("team".to_string(), team_id.to_string()),
-        ("purpose".to_string(), "okta_client_secret".to_string()),
+        ("purpose".to_string(), purpose.to_string()),
     ])
 }
 
@@ -913,23 +948,51 @@ fn cipher(state: &AppState) -> common::mcp_credentials::Kms<'_> {
     }
 }
 
-async fn seal_secret(state: &AppState, team_id: &str, secret: &str) -> Result<String, String> {
+/// Seals a client secret a team's owner entered (an Okta app's, or a
+/// Microsoft Entra app's) with the deployment's KMS key, for that team and
+/// purpose. Base64; the plain secret is never stored or logged.
+pub(crate) async fn seal_for(
+    state: &AppState,
+    team_id: &str,
+    purpose: &str,
+    secret: &str,
+) -> Result<String, String> {
     use common::mcp_credentials::Cipher;
     let blob = cipher(state)
-        .encrypt(seal_context(team_id), secret.as_bytes())
+        .encrypt(seal_context(team_id, purpose), secret.as_bytes())
         .await?;
     Ok(base64::engine::general_purpose::STANDARD.encode(blob))
 }
 
-async fn unseal_secret(state: &AppState, setup: &OktaSetup) -> Result<String, String> {
+/// Opens what `seal_for` sealed, for the same team and purpose only.
+pub(crate) async fn unseal_for(
+    state: &AppState,
+    team_id: &str,
+    purpose: &str,
+    sealed: &str,
+) -> Result<String, String> {
     use common::mcp_credentials::Cipher;
     let blob = base64::engine::general_purpose::STANDARD
-        .decode(&setup.secret_sealed)
+        .decode(sealed)
         .map_err(|e| e.to_string())?;
     let plain = cipher(state)
-        .decrypt(seal_context(&setup.team_id), &blob)
+        .decrypt(seal_context(team_id, purpose), &blob)
         .await?;
     String::from_utf8(plain).map_err(|e| e.to_string())
+}
+
+async fn seal_secret(state: &AppState, team_id: &str, secret: &str) -> Result<String, String> {
+    seal_for(state, team_id, OKTA_SEAL_PURPOSE, secret).await
+}
+
+async fn unseal_secret(state: &AppState, setup: &OktaSetup) -> Result<String, String> {
+    unseal_for(
+        state,
+        &setup.team_id,
+        OKTA_SEAL_PURPOSE,
+        &setup.secret_sealed,
+    )
+    .await
 }
 
 async fn load_setup(

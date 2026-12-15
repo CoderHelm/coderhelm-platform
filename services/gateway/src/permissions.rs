@@ -599,7 +599,7 @@ pub const CAPABILITIES: &[Capability] = &[
     },
     Capability {
         key: "sign_in",
-        label: "Require two-factor sign-in for the team, see who has it, reset a person's two-factor sign-in, set up Okta or the team's Microsoft Entra tenant, require single sign-on, give an unlinked member a one-time claim link, and on a self-hosted install change who may join (allowed email domains)",
+        label: "Require two-factor sign-in for the team, see who has it, reset a person's two-factor sign-in, set up Okta or the team's Microsoft Entra app and tenant, require single sign-on, give an unlinked member a one-time claim link, and on a self-hosted install change who may join (allowed email domains)",
 
         short_label: "Set sign-in rules",
         min_role: "admin",
@@ -622,6 +622,11 @@ pub const CAPABILITIES: &[Capability] = &[
             "entra_sso::test_link",
             "entra_sso::set_enabled",
             "entra_sso::delete_setup",
+            "entra_app::app_get",
+            "entra_app::app_test",
+            "entra_app::app_save",
+            "entra_app::app_delete",
+            "entra_app::app_discard_draft",
             "sso_claim::issue",
             "sso_claim::revoke",
         ],

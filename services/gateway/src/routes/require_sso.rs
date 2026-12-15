@@ -972,11 +972,13 @@ pub async fn readiness(
                 .is_some_and(|(tid, _)| tid == m.tid),
             _ => false,
         };
-    // Microsoft sign-in needs the deployment's own Microsoft app: without it
-    // nobody can sign in through the tenant, so it is never "on" for the rule,
-    // whatever the stored setup says (the page says it isn't available).
-    let app_ready =
-        provider != SsoProvider::Microsoft || super::oidc_signin::microsoft_client(state).is_some();
+    // Microsoft sign-in needs an Entra app (the team's own, else the
+    // deployment's): without one nobody can sign in through the tenant, so it
+    // is never "on" for the rule, whatever the stored setup says (the page
+    // says it isn't available).
+    let app_ready = provider != SsoProvider::Microsoft
+        || super::entra_app::ready_for(state, live.map_or(claims.team_id.as_str(), Live::team))
+            .await;
     Ok(Readiness {
         provider,
         set_up: live.is_some(),
