@@ -148,6 +148,8 @@ pub mod sign_in;
 pub mod skill_runs;
 pub mod skills;
 pub mod sns;
+pub mod sprint_plan;
+pub mod sprint_plan_live;
 pub mod sso_claim;
 pub mod staging_cms;
 pub mod stale_prs;
