@@ -1083,6 +1083,67 @@
         }
       }
     },
+    "/api/runs/{run_id}/local/follow-up": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/runs/{run_id}/local/follow-up`: the run's person acts on its\nfollow-ups. Anyone else is refused: these act on the person's own run\nand their own machine.",
+        "operationId": "run_follow_up",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FollowRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunLocal"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/runs/{run_id}/local/held": {
       "post": {
         "tags": [
@@ -2471,6 +2532,142 @@
           "cloud_only"
         ]
       },
+      "FollowAction": {
+        "type": "string",
+        "description": "`POST /api/runs/{run_id}/local/follow-up`: the run's person acts on its\nfollow-ups.",
+        "enum": [
+          "cloud_now",
+          "wait_for_machine",
+          "follow_ups_to_cloud",
+          "follow_ups_to_machine",
+          "next_on_my_machine"
+        ]
+      },
+      "FollowRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/runs/{run_id}/local/follow-up`.",
+        "required": [
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/FollowAction"
+          }
+        }
+      },
+      "FollowThrough": {
+        "type": "string",
+        "description": "Where a run's follow-ups go (CI fixes, review fixes, `@coderhelm`\nasks, the coding round after a new plan).",
+        "enum": [
+          "origin_machine",
+          "assignee_rule"
+        ]
+      },
+      "FollowUps": {
+        "type": "string",
+        "description": "\"Follow-ups on my runs\": where CI fixes, review fixes, `@coderhelm`\nasks and the coding round after a new plan go.",
+        "enum": [
+          "origin",
+          "any_machine",
+          "cloud"
+        ]
+      },
+      "FollowView": {
+        "type": "object",
+        "description": "The run page's \"Where follow-ups run\" card.",
+        "required": [
+          "goes_to",
+          "origin_executor",
+          "if_off",
+          "if_off_minutes",
+          "max_hold_hours",
+          "busy_wait_minutes",
+          "pr_rounds_today",
+          "max_pr_rounds",
+          "person_rounds_today",
+          "max_person_rounds",
+          "can_act"
+        ],
+        "properties": {
+          "goes_to": {
+            "type": "string",
+            "description": "`origin_machine` (the machine the run started on), `any_machine`,\n`cloud` (the run started there, or the person or run chose it) or\n`assignee_rule` (the team's rule, or a reassigned ticket)."
+          },
+          "origin_executor": {
+            "$ref": "#/components/schemas/Executor",
+            "description": "Where the run started."
+          },
+          "machine": {
+            "type": "string",
+            "description": "The machine's name to its person and admins, else \"{person}'s\nmachine\"; empty for a run that started in the cloud."
+          },
+          "machine_state": {
+            "type": "string",
+            "description": "`ready`, `busy`, `asleep` (not heard from), `paused`, `removed`, or\nempty for the cloud."
+          },
+          "if_off": {
+            "$ref": "#/components/schemas/Fallback",
+            "description": "The person's choice for that machine when it is off."
+          },
+          "if_off_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Minutes for `wait_then_cloud`; hours for `wait`.",
+            "minimum": 0
+          },
+          "max_hold_hours": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "busy_wait_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The team's \"A round waiting behind another ticket goes to the cloud\nafter\".",
+            "minimum": 0
+          },
+          "pr_rounds_today": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Local fix rounds today: on this pull request (both executors), and\nthe person's.",
+            "minimum": 0
+          },
+          "max_pr_rounds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "person_rounds_today": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_person_rounds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "run_choice": {
+            "type": "string",
+            "description": "The run's own choice: `cloud` (\"Send follow-ups to the cloud\") or\n`local_once` (\"Run the next round on my machine\"); empty for none."
+          },
+          "pending": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PendingFollowUp",
+                "description": "The follow-up round waiting now, if one is."
+              }
+            ]
+          },
+          "can_act": {
+            "type": "boolean",
+            "description": "The viewer is the run's person: the buttons act for them."
+          }
+        }
+      },
       "GateNote": {
         "type": "object",
         "description": "Why the gate refused an upload, or held one of its files. The words\nname the file and line, never a secret's value.",
@@ -3144,6 +3341,16 @@
             "description": "Local fix rounds per person per day; past it, the cloud.",
             "minimum": 0
           },
+          "follow_through": {
+            "$ref": "#/components/schemas/FollowThrough",
+            "description": "Where follow-ups go."
+          },
+          "busy_wait_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "\"A round waiting behind another ticket goes to the cloud after\", in\nminutes.",
+            "minimum": 0
+          },
           "allowed_auth": {
             "type": "array",
             "items": {
@@ -3600,6 +3807,58 @@
           }
         }
       },
+      "PendingFollowUp": {
+        "type": "object",
+        "description": "A follow-up round waiting for the run's machine.",
+        "required": [
+          "round",
+          "kind",
+          "state",
+          "what",
+          "asked_at"
+        ],
+        "properties": {
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "kind": {
+            "$ref": "#/components/schemas/RoundKind"
+          },
+          "state": {
+            "type": "string",
+            "description": "`waiting_for_machine` (it is off), `queued_behind` (busy with\nanother ticket), `offered`, `running`."
+          },
+          "what": {
+            "type": "string",
+            "description": "What the round is for, in the server's words: \"2 review findings\",\n\"CI fix\", \"@coderhelm ask from Sam Lee\"."
+          },
+          "asked_at": {
+            "type": "string"
+          },
+          "cloud_at": {
+            "type": "string",
+            "description": "When the cloud takes it; empty while it holds up to the team's\nlongest hold with no time set."
+          },
+          "after_ticket": {
+            "type": "string",
+            "description": "The ticket the machine is busy with, when queued behind one."
+          },
+          "ahead": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Rounds ahead of it on that machine.",
+            "minimum": 0
+          },
+          "parts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Triggers joined into this one round.",
+            "minimum": 0
+          }
+        }
+      },
       "PersonSettings": {
         "type": "object",
         "description": "The person's own settings (\"Run on my machine\" card).",
@@ -3683,6 +3942,10 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "follow_ups": {
+            "$ref": "#/components/schemas/FollowUps",
+            "description": "\"Follow-ups on my runs\"."
           }
         }
       },
@@ -4601,7 +4864,11 @@
           "coderhelm_assignee",
           "local_runs_off",
           "round_cloud_only",
-          "round_cap"
+          "round_cap",
+          "origin_machine",
+          "origin_machine_waited",
+          "origin_machine_busy_cloud",
+          "reassigned"
         ]
       },
       "RunLocal": {
@@ -4719,6 +4986,17 @@
           "can_choose_local": {
             "type": "boolean",
             "description": "The person viewing may choose \"Run on my machine\" / \"Wait for my\nmachine\" (they are the assignee)."
+          },
+          "follow": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FollowView",
+                "description": "Where this run's follow-ups go, and the one waiting now."
+              }
+            ]
           }
         }
       },

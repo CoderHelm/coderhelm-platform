@@ -840,6 +840,34 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/navigator/suggestions/:id/dismiss",
             post(routes::course::dismiss),
         )
+        // Planning the sprint (Navigator, and Claude through the MCP tools
+        // sprint_get, sprint_propose, sprint_apply and sprint_undo): a
+        // preview saves nothing; a change set is saved, shown and undone.
+        .route("/navigator/plan", get(routes::sprint_plan_live::plan))
+        .route(
+            "/navigator/changes",
+            post(routes::sprint_plan_live::propose),
+        )
+        .route(
+            "/navigator/changes/:id/apply",
+            post(routes::sprint_plan_live::apply),
+        )
+        .route(
+            "/navigator/change-sets/latest",
+            get(routes::sprint_plan_live::latest),
+        )
+        .route(
+            "/navigator/change-sets/:id/undo",
+            post(routes::sprint_plan_live::undo),
+        )
+        .route(
+            "/navigator/change-sets/:id/send",
+            post(routes::sprint_plan_live::send),
+        )
+        .route(
+            "/navigator/change-sets/:id/dismiss",
+            post(routes::sprint_plan_live::dismiss),
+        )
         .route("/course", get(routes::course::overview))
         .route("/course/item", get(routes::course::item))
         .route("/course/boards", get(routes::course::boards))
@@ -2099,6 +2127,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/runs/:run_id/local/where",
             post(routes::local_runs::dash::run_where),
+        )
+        .route(
+            "/runs/:run_id/local/follow-up",
+            post(routes::local_runs::follow::run_follow_up),
         )
         .route(
             "/runs/:run_id/local/held",

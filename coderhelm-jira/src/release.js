@@ -38,6 +38,7 @@ const {
   MAX_TEAM_PAGES,
   TEAM_PAGE_SIZE,
 } = require("./issues");
+const plan = require("./plan");
 
 const json = (statusCode, obj) => ({
   statusCode,
@@ -436,6 +437,107 @@ async function unlinkHandler(unlink) {
   return json(200, { unlink: { ok: true, existed: true } });
 }
 
+// ── Sprint planning (Navigator, and Claude through CoderHelm) ─────────────────
+
+/** Jira's error words for a refused request, short. */
+async function refusedWords(res) {
+  try {
+    const v = await res.json();
+    const parts = [...((v && v.errorMessages) || []), ...Object.values((v && v.errors) || {})];
+    if (parts.length) return parts.join("; ").slice(0, 300);
+  } catch (_) {
+    // no JSON body: the status says enough
+  }
+  return "";
+}
+
+/**
+ * The fields a plan changes, for some issues by key and, with `projects` and
+ * `backlog`, the projects' backlog too. Also whether the site has a story
+ * points and a Sprint field, and its priorities by name. Read-only.
+ */
+async function planReadHandler(req) {
+  const ids = await siteFields();
+  const read = async (jql, max) => {
+    const res = await api.asApp().requestJira(route`/rest/api/3/search/jql`, {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({ jql, maxResults: max, fields: plan.planFields(ids) }),
+    });
+    if (!res.ok) return { why: `Jira answered ${res.status} to the plan read` };
+    const found = await res.json();
+    return { issues: ((found && found.issues) || []).map((raw) => plan.planIssueOf(raw, ids)) };
+  };
+  const out = { issues: [], backlog: [], sprints: [], fields: { points: Boolean(ids.points), sprint: Boolean(ids.sprint) }, priorities: [] };
+  const byKeys = plan.planKeysJql(req.keys);
+  if (byKeys) {
+    const r = await read(byKeys, plan.MAX_PLAN_KEYS);
+    if (r.why) return json(200, { issues: [], plan_read: { ok: false, why: r.why } });
+    out.issues = r.issues;
+  }
+  if (req.backlog) {
+    const jql = plan.backlogJql(req.projects);
+    if (jql) {
+      const r = await read(jql, plan.MAX_BACKLOG);
+      if (r.why) return json(200, { issues: [], plan_read: { ok: false, why: r.why } });
+      out.backlog = r.issues;
+    }
+  }
+  // The sprints a move can name: the projects' open ones (read from their
+  // issues, as Navigator's boards are) and every one the issues read are in.
+  const seen = new Map();
+  const keep = (list) => list.forEach((s) => seen.has(s.id) || seen.set(s.id, s));
+  const probe = openSprintProbeJql(req.projects);
+  if (probe && ids.sprint) {
+    const res = await api.asApp().requestJira(route`/rest/api/3/search/jql`, {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({ jql: probe, maxResults: 100, fields: [ids.sprint] }),
+    });
+    if (res.ok) {
+      const found = await res.json();
+      for (const raw of (found && found.issues) || []) keep(plan.openSprintsOf(((raw && raw.fields) || {})[ids.sprint]));
+    }
+  }
+  for (const i of [...out.issues, ...out.backlog]) keep(i.sprints);
+  out.sprints = [...seen.values()];
+  const pr = await api.asApp().requestJira(route`/rest/api/3/priority`);
+  if (pr.ok) {
+    const list = await pr.json();
+    out.priorities = (Array.isArray(list) ? list : []).map((p) => String((p && p.name) || "")).filter(Boolean);
+  }
+  return json(200, { issues: [], plan_read: { ok: true, ...out } });
+}
+
+/**
+ * One issue edit for a plan: assignee, priority, story points or sprint,
+ * through the platform issue edit (write:jira-work). With `expect`, a field
+ * someone changed in Jira since is left alone and the answer says which.
+ * Answers what the fields were before.
+ */
+async function editHandler(edit) {
+  const ids = await siteFields();
+  const req = plan.editRequest(edit, ids);
+  if (req.why) return json(200, { edit: { ok: false, why: req.why } });
+  const res = await api.asApp().requestJira(route`/rest/api/3/issue/${req.key}?fields=${plan.planFields(ids).join(",")}`);
+  if (!res.ok) return json(200, { edit: { ok: false, why: `Jira answered ${res.status} for ${req.key}` } });
+  const before = plan.currentOf(await res.json(), ids);
+  const changed = plan.changedSince(before, req.expect);
+  if (changed.length) {
+    return json(200, { edit: { ok: false, changed, before, why: `${req.key} changed in Jira since (${changed.join(", ")})` } });
+  }
+  const put = await api.asApp().requestJira(route`/rest/api/3/issue/${req.key}`, {
+    method: "PUT",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({ fields: req.fields }),
+  });
+  if (!put.ok) {
+    const words = await refusedWords(put);
+    return json(200, { edit: { ok: false, status: put.status, before, why: `Jira answered ${put.status}${words ? `: ${words}` : ""}` } });
+  }
+  return json(200, { edit: { ok: true, key: req.key, before } });
+}
+
 /**
  * POST { forge_secret, keys: ["ABC-1", ...] } or { forge_secret, query: "words" }
  * or { forge_secret, mine: { account_id?, email? } }
@@ -446,6 +548,8 @@ async function unlinkHandler(unlink) {
  * or { forge_secret, team_sprint: { projects, pace: true } } (the last closed sprints' finished counts)
  * or { forge_secret, team_sprint: { projects, pace: true, finishes: true, next? } } (each finished ticket, dated)
  * or { forge_secret, link: { blocker, blocked } } or { forge_secret, unlink: { blocker, blocked } }
+ * or { forge_secret, plan_read: { keys?, projects?, backlog? } } (sprint planning: the fields a plan changes)
+ * or { forge_secret, edit: { key, set, expect? } } (sprint planning: assignee, priority, points, sprint)
  * → { issues: [{key, summary, type, status, assignee, priority, updated, created, comments, description, linked, links}] }
  *
  * By keys: each issue the app can read (release notes, Chat). By query: the
@@ -467,6 +571,8 @@ exports.getIssuesHandler = async (request) => {
     }
     if (body.link && typeof body.link === "object") return await linkHandler(body.link);
     if (body.unlink && typeof body.unlink === "object") return await unlinkHandler(body.unlink);
+    if (body.plan_read && typeof body.plan_read === "object") return await planReadHandler(body.plan_read);
+    if (body.edit && typeof body.edit === "object") return await editHandler(body.edit);
     let keys = (Array.isArray(body.keys) ? body.keys : [])
       .filter((k) => /^[A-Z][A-Z0-9]+-\d+$/.test(k))
       .slice(0, 50);
