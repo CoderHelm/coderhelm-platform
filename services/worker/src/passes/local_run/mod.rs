@@ -10,6 +10,7 @@
 
 pub(crate) mod digest;
 pub(crate) mod evidence;
+pub(crate) mod fix_brief;
 pub(crate) mod fix_route;
 pub(crate) mod hand_off;
 pub(crate) mod land;
@@ -471,6 +472,13 @@ pub(crate) async fn record_route(
         .await
     {
         warn!(run_id = run, error = %e, "Local runs: the route wasn't recorded");
+    }
+    // A run routed to the cloud at its hand-off started there: its
+    // follow-ups stay there (sticky follow-through).
+    if executor == Executor::Cloud {
+        let _ = tables(state)
+            .set_origin(team, run, Executor::Cloud, "")
+            .await;
     }
 }
 
