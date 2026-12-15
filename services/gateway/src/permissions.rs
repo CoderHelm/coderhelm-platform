@@ -37,6 +37,10 @@ pub const BILLING_MANAGE: &str = "billing.manage";
 /// scopes: billing is managed by people in the dashboard.
 pub const NEVER_FOR_KEYS_OR_APPS: &[&str] = &[BILLING_MANAGE];
 
+/// Turn on a voyage's auto-run and reorder the team's voyages (admins and
+/// owners, and custom roles that hold it).
+pub const VOYAGES_AUTORUN: &str = "voyages_autorun";
+
 pub const VALID_ROLES: &[&str] = &["owner", "admin", "billing", "member", "viewer", "reader"];
 
 #[derive(Serialize, Clone, Copy)]
@@ -1164,6 +1168,16 @@ pub const CAPABILITIES: &[Capability] = &[
         handlers: &[
             "plugin_pkgs::audit_log",
         ],
+    },
+    Capability {
+        key: VOYAGES_AUTORUN,
+        label: "Turn on auto-run for a voyage, so items start on their own when their order is met, and set the order of the team's voyages",
+
+        short_label: "Auto-run voyages",
+        min_role: "admin",
+        // Enforced inside the voyage handlers (settings and priority), so a
+        // custom role (a maintainer) can hold it without being an admin.
+        handlers: &[],
     },
     // ── Owners ──────────────────────────────────────────────────────
     Capability {

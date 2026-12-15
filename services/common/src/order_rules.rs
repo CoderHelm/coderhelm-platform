@@ -200,9 +200,16 @@ impl RuleError {
 
 // ── Keys ────────────────────────────────────────────────────────────────────
 
-/// A ticket key in its one spelling (`ACME-12`, upper case), or `None`.
-/// `GH-<n>` is how runs record a GitHub issue.
+/// A ticket key in its one spelling, or `None`: a Jira key (`ACME-12`,
+/// upper case), a CoderHelm key for an item with no ticket (`HELM-7`), or a
+/// GitHub issue with its repository (`acme/web#12`, lower case), so two
+/// repositories' issue 12 never meet. `GH-<n>` is how older runs record a
+/// GitHub issue and is still read.
 pub fn valid_key(raw: &str) -> Option<String> {
+    if raw.contains('#') {
+        let (repo, n) = crate::voyage::parse_github_key(raw)?;
+        return crate::voyage::github_key(&repo, n);
+    }
     let key = raw.trim().to_ascii_uppercase();
     let (project, number) = key.rsplit_once('-')?;
     let mut chars = project.chars();
@@ -1019,6 +1026,86 @@ pub fn plan_rules(
     out
 }
 
+/// The rules a voyage's items say: one per dependency edge, `item` starts
+/// after `dep` merges (or reaches staging or production), once both have a
+/// key. Ids are `plan-<voyage>-<item>-<dep>`, so writing them again is the
+/// same row, and the plan's own `plan-<plan>-<task>` rules never collide.
+/// A dependency on another voyage's item (`<voyage>/<item>`) takes its key
+/// from `other_keys`.
+pub fn voyage_rules(
+    voyage_id: &str,
+    voyage_title: &str,
+    items: &[crate::voyage::Item],
+    other_keys: &(dyn Fn(&str) -> Option<String> + Sync),
+    now: i64,
+) -> Vec<Rule> {
+    let key_of: HashMap<&str, &str> = items
+        .iter()
+        .filter(|i| !i.key.is_empty())
+        .map(|i| (i.id.as_str(), i.key.as_str()))
+        .collect();
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for item in items {
+        if item.state == crate::voyage::ItemState::Dropped {
+            continue;
+        }
+        let Some(subject) = valid_key(&item.key) else {
+            continue;
+        };
+        for dep in &item.depends_on {
+            let object = key_of
+                .get(dep.item.as_str())
+                .map(|k| k.to_string())
+                .or_else(|| {
+                    dep.item
+                        .contains('/')
+                        .then(|| other_keys(&dep.item))
+                        .flatten()
+                })
+                .and_then(|k| valid_key(&k));
+            let Some(object) = object else {
+                continue;
+            };
+            let id = format!("plan-{voyage_id}-{}-{}", item.id, dep.item);
+            if object == subject || !seen.insert(id.clone()) {
+                continue;
+            }
+            let why = if dep.why.trim().is_empty() {
+                format!(
+                    "The voyage \"{}\" lists {subject} as waiting on {object}.",
+                    voyage_title.trim()
+                )
+            } else {
+                format!(
+                    "The voyage \"{}\" lists {subject} as waiting on {object}: {}",
+                    voyage_title.trim(),
+                    dep.why.trim()
+                )
+            };
+            out.push(Rule {
+                id,
+                subject_key: subject.clone(),
+                kind: RuleKind::StartAfter,
+                object_key: Some(object),
+                condition: Some(dep.condition),
+                source: Source::Plan,
+                binding: true,
+                evidence: vec![Evidence {
+                    text: why,
+                    ..Evidence::default()
+                }],
+                created_by: "plan".into(),
+                created_at: now,
+                accepted_by: String::new(),
+                fallback_merged: false,
+                jira_sync: String::new(),
+            });
+        }
+    }
+    out
+}
+
 /// The rule a run's wait for another change says: the run's ticket starts
 /// (goes on) after the change's ticket merges.
 pub fn from_dependency(
@@ -1083,10 +1170,24 @@ pub fn from_jira_link(blocker: &str, blocked: &str, now: i64) -> Option<Rule> {
 /// The tasks of a plan that wait on `task_id` and start when its pull request
 /// merges. This is the one definition of "a task waits on another" the merge
 /// release uses ([`crate::plan_dependents::dependents_to_release`]).
+///
+/// A task (a voyage's item) can wait on several: it is released only when
+/// every one of its waits holds, the merged task and every other task it
+/// waits on merged. A wait for staging or production is never met by a
+/// merge alone; the deploy that meets it releases the task.
 pub fn released_by(tasks: &[crate::plan_dependents::Task], task_id: &str) -> Vec<String> {
+    let merged =
+        |id: &str| id == task_id || tasks.iter().any(|t| t.task_id == id && t.state == "merged");
     tasks
         .iter()
-        .filter(|t| t.status == crate::plan_dependents::WAITING && t.depends_on == task_id)
+        .filter(|t| t.status == crate::plan_dependents::WAITING)
+        .filter(|t| {
+            let deps = t.waits();
+            deps.iter().any(|(d, _)| d == task_id)
+                && deps
+                    .iter()
+                    .all(|(d, c)| *c == Condition::Merged && merged(d))
+        })
         .map(|t| t.task_id.clone())
         .collect()
 }
