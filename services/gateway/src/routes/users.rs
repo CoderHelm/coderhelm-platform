@@ -247,6 +247,32 @@ fn active_owner_count(items: &[Item]) -> usize {
         .count()
 }
 
+/// Active admins and owners: the people who can manage the team.
+fn active_manager_count(items: &[Item]) -> usize {
+    items
+        .iter()
+        .filter(|i| permissions::is_manager_role(role_of(i)) && status_of(i) == "active")
+        .count()
+}
+
+/// The team keeps someone who can manage it: the last active admin or owner
+/// can't be demoted below admin (`new_role`) or removed (`None`).
+fn check_last_manager(
+    target_role: &str,
+    target_active: bool,
+    new_role: Option<&str>,
+    managers: usize,
+) -> Result<(), ApiError> {
+    let stays = new_role.is_some_and(permissions::is_manager_role);
+    if target_active && permissions::is_manager_role(target_role) && !stays && managers <= 1 {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "This is the team's last admin or owner. Make someone else an admin first.",
+        ));
+    }
+    Ok(())
+}
+
 /// What a role (built-in key or `custom:<id>`) holds; `None` when it is no
 /// role of this team.
 fn role_caps(
@@ -558,7 +584,36 @@ pub async fn get_permissions(
             manageable.push(r.key());
         }
     }
+    // Every built-in role you can't give, and why: the role menu shows it
+    // as a choice it can't take, never leaves it out without a word.
+    let role_reasons: serde_json::Map<String, Value> = permissions::ROLES
+        .iter()
+        .filter(|r| r.assignable && !grantable.iter().any(|g| g == r.key))
+        .map(|r| {
+            let why = permissions::grant_refusal(&claims.role, r.key)
+                .unwrap_or("You can't give someone a role that can do more than yours.");
+            (r.key.to_string(), Value::from(why))
+        })
+        .collect();
+    // Who to ask for what only an owner may do: the team's active owners.
+    let owners: Vec<String> = team_items(&state, &claims.team_id)
+        .await
+        .map(|items| {
+            items
+                .iter()
+                .filter(|i| role_of(i) == "owner" && status_of(i) == "active")
+                .filter_map(|i| {
+                    [s(i, "name"), s(i, "email"), s(i, "github_login")]
+                        .into_iter()
+                        .find(|v| !v.is_empty())
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(Json(json!({
+        "role_reasons": role_reasons,
+        "owners": owners,
         "roles": permissions::ROLES,
         "capabilities": permissions::CAPABILITIES,
         "your_role": claims.session_role(),
@@ -1300,6 +1355,12 @@ pub async fn update_role(
         active_owner_count(&items),
         &custom,
     )?;
+    check_last_manager(
+        &target_role,
+        status_of(target) == "active",
+        Some(&body.role),
+        active_manager_count(&items),
+    )?;
     if body.role != target_role {
         let name_of = |key: &str| {
             custom_role_id(key)
@@ -1407,6 +1468,12 @@ pub async fn remove_user(
         target,
         active_owner_count(&items),
         &custom,
+    )?;
+    check_last_manager(
+        role_of(target),
+        status_of(target) == "active",
+        None,
+        active_manager_count(&items),
     )?;
 
     state
@@ -2577,6 +2644,71 @@ mod tests {
                 .0,
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[test]
+    fn who_can_make_someone_an_admin() {
+        let admin = claims("USER#me", "admin");
+        let owner = claims("USER#me", "owner");
+        // An owner makes a member an admin, and makes them a member again.
+        assert!(check_role_change(&owner, "x", "member", "admin", 1, &[]).is_ok());
+        assert!(check_role_change(&owner, "x", "admin", "member", 1, &[]).is_ok());
+        assert!(check_role_change(&owner, "x", "viewer", "admin", 1, &[]).is_ok());
+        // An admin can't, either way, and the refusal says who can.
+        for (from, to) in [("member", "admin"), ("admin", "member")] {
+            let err = check_role_change(&admin, "x", from, to, 1, &[]).unwrap_err();
+            assert_eq!(err.0, StatusCode::FORBIDDEN, "{from} to {to}");
+            assert!(err.1 .0.to_string().contains("owner"), "{from} to {to}");
+        }
+        // Nobody raises their own role, an admin included.
+        for me in [&admin, &owner] {
+            assert_eq!(
+                check_role_change(me, "USER#me", me.role.as_str(), "owner", 1, &[])
+                    .unwrap_err()
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        // Lower roles never give admin.
+        for role in ["billing", "member", "viewer", "reader"] {
+            let c = claims("USER#me", role);
+            assert!(check_role_change(&c, "x", "member", "admin", 1, &[]).is_err());
+        }
+    }
+
+    #[test]
+    fn the_last_admin_or_owner_stays() {
+        // The only admin or owner left: not demoted below admin, not removed.
+        for role in ["admin", "owner"] {
+            assert_eq!(
+                check_last_manager(role, true, Some("member"), 1)
+                    .unwrap_err()
+                    .0,
+                StatusCode::CONFLICT
+            );
+            assert_eq!(
+                check_last_manager(role, true, None, 1).unwrap_err().0,
+                StatusCode::CONFLICT
+            );
+            // Moving between admin and owner keeps someone in charge.
+            assert!(check_last_manager(role, true, Some("admin"), 1).is_ok());
+            assert!(check_last_manager(role, true, Some("owner"), 1).is_ok());
+            // With another admin or owner, either is fine.
+            assert!(check_last_manager(role, true, Some("member"), 2).is_ok());
+            assert!(check_last_manager(role, true, None, 2).is_ok());
+        }
+        // A pending invite and a member are not who keeps the team running.
+        assert!(check_last_manager("admin", false, None, 1).is_ok());
+        assert!(check_last_manager("member", true, None, 0).is_ok());
+
+        let mut items = vec![
+            email_member("USER#a", "owner"),
+            email_member("USER#b", "admin"),
+            email_member("USER#c", "member"),
+        ];
+        assert_eq!(active_manager_count(&items), 2);
+        items[1].insert("status".into(), attr_s("invited"));
+        assert_eq!(active_manager_count(&items), 1);
     }
 
     #[test]

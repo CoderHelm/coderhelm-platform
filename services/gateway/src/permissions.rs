@@ -1229,6 +1229,31 @@ pub fn grantable_roles(actor_role: &str) -> Vec<&'static str> {
         .collect()
 }
 
+/// Why `actor_role` may not give `new_role`, in the words the role menu
+/// shows beside a choice it can't take. `None` when they may.
+pub fn grant_refusal(actor_role: &str, new_role: &str) -> Option<&'static str> {
+    if can_grant(actor_role, new_role) {
+        return None;
+    }
+    if !VALID_ROLES.contains(&new_role) {
+        return Some("That isn't a role.");
+    }
+    if role_level(actor_role) < role_level("admin") {
+        return Some("Only admins and owners change roles.");
+    }
+    Some(match new_role {
+        "admin" => "Only an owner can make someone an admin.",
+        "owner" => "Only an owner can make someone an owner.",
+        _ => "Your role can't give this one.",
+    })
+}
+
+/// Admins and owners: the people who manage the team. A team always keeps
+/// at least one.
+pub fn is_manager_role(role: &str) -> bool {
+    matches!(role, "owner" | "admin")
+}
+
 // ── Custom roles ────────────────────────────────────────────────────
 //
 // A team's admins can make their own roles: a name, a description and a set
@@ -2296,6 +2321,35 @@ mod tests {
         );
         assert!(can_manage("admin", "reader"));
         assert!(grantable_roles("member").is_empty());
+
+        // Every choice the role menu can't take says why.
+        assert_eq!(grant_refusal("owner", "admin"), None);
+        assert_eq!(grant_refusal("owner", "owner"), None);
+        assert_eq!(grant_refusal("admin", "member"), None);
+        assert_eq!(
+            grant_refusal("admin", "admin"),
+            Some("Only an owner can make someone an admin.")
+        );
+        assert_eq!(
+            grant_refusal("admin", "owner"),
+            Some("Only an owner can make someone an owner.")
+        );
+        assert_eq!(
+            grant_refusal("member", "viewer"),
+            Some("Only admins and owners change roles.")
+        );
+        for r in ROLES.iter().filter(|r| r.assignable) {
+            for actor in VALID_ROLES {
+                assert_eq!(
+                    grant_refusal(actor, r.key).is_none(),
+                    grantable_roles(actor).contains(&r.key),
+                    "{actor} giving {}",
+                    r.key
+                );
+            }
+        }
+        assert!(is_manager_role("owner") && is_manager_role("admin"));
+        assert!(!is_manager_role("billing") && !is_manager_role("custom:x"));
 
         // Invites are not seats: an admin manages every pending invite,
         // including an admin invite an owner sent.

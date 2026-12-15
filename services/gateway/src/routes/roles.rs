@@ -40,7 +40,7 @@ type ApiError = (StatusCode, Json<Value>);
 pub const ROLE_PREFIX: &str = "CUSTOM_ROLE#";
 pub const AUDIT_PREFIX: &str = "ROLE_AUDIT#";
 /// How long an entry stays in the log of role changes.
-const AUDIT_DAYS: i64 = 365;
+pub const AUDIT_DAYS: i64 = 365;
 pub const MAX_ROLES: usize = 30;
 pub const MAX_NAME: usize = 40;
 pub const MAX_DESCRIPTION: usize = 300;

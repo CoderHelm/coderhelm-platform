@@ -936,14 +936,22 @@ async fn selfhost_landing(
     let join = sign_in::decide_join(&facts, chrono::Utc::now());
     info!(outcome = join.key(), "Self-hosted sign-in");
     match join {
-        Join::Member { team_id, user_id } => Ok(facts
-            .records
-            .iter()
-            .find(|i| {
-                i.get("pk").and_then(|v| v.as_s().ok()) == Some(&team_id)
-                    && i.get("sk").and_then(|v| v.as_s().ok()) == Some(&user_id)
+        Join::Member { team_id, user_id } => {
+            let record = facts
+                .records
+                .iter()
+                .find(|i| {
+                    i.get("pk").and_then(|v| v.as_s().ok()) == Some(&team_id)
+                        && i.get("sk").and_then(|v| v.as_s().ok()) == Some(&user_id)
+                })
+                .cloned();
+            // The install's named admin owns an organization that came with
+            // its people, when no other owner signs in here.
+            Ok(match record {
+                Some(r) => Some(sign_in::recognise_install_owner(state, &facts, r).await),
+                None => None,
             })
-            .cloned()),
+        }
         Join::Invite => {
             let Some(org) = facts.org.as_ref() else {
                 return Ok(None);
