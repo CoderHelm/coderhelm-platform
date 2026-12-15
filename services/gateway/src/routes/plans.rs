@@ -114,7 +114,7 @@ pub async fn list_plans(
                 .and_then(|v| v.as_s().ok())
                 .map(|s| s.as_str())
                 .unwrap_or("");
-            if !is_plan_row(sk) {
+            if !is_plan_row(sk) || is_voyage(item) {
                 continue;
             }
             if plans.len() >= limit as usize {
@@ -186,7 +186,7 @@ pub(crate) async fn newest(
                 .get("sk")
                 .and_then(|v| v.as_s().ok())
                 .map_or("", String::as_str);
-            if is_plan_row(sk) {
+            if is_plan_row(sk) && !is_voyage(item) {
                 plans.push(plan_of(item));
             }
             if plans.len() >= limit {
@@ -348,8 +348,21 @@ pub(crate) fn pr_event_facts(
 }
 
 /// A plan's own row, as opposed to one of its task rows.
+/// A plan's own row (`PLAN#<id>`), not one of its task, milestone, source
+/// or question rows (`PLAN#<id>#...`).
 fn is_plan_row(sk: &str) -> bool {
-    sk.starts_with("PLAN#") && !sk.contains("#TASK#")
+    sk.strip_prefix("PLAN#")
+        .is_some_and(|id| !id.is_empty() && !id.contains('#'))
+}
+
+/// A voyage's row: voyages are listed under Voyages, not Plans.
+fn is_voyage(
+    item: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>,
+) -> bool {
+    item.get("kind")
+        .and_then(|v| v.as_s().ok())
+        .map(String::as_str)
+        == Some(common::voyage::KIND)
 }
 
 /// A new plan.
@@ -4927,6 +4940,9 @@ mod list_tests {
         assert!(is_plan_row("PLAN#01PLAN"));
         assert!(!is_plan_row("PLAN#01PLAN#TASK#01TASK"));
         assert!(!is_plan_row("TEMPLATE#01T"));
+        assert!(!is_plan_row("PLAN#01PLAN#MS#01M"));
+        assert!(!is_plan_row("PLAN#01PLAN#Q#q1"));
+        assert!(!is_plan_row("PLAN#"));
         assert!(!is_plan_row(""));
     }
 }
