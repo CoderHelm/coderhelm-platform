@@ -1028,7 +1028,7 @@ pub async fn takeover(
     .unwrap_or_else(|| common::handback::HandBack::of(common::handback::HumanOnly::PersonAction));
     if let Some(wait) = wait {
         use common::run_wait::NeedsInput;
-        let mut q = state
+        let q = state
             .dynamo
             .update_item()
             .table_name(&state.config.runs_table_name)
@@ -1039,10 +1039,12 @@ pub async fn takeover(
             )
             .condition_expression("(#s = :p0 OR #s = :p1 OR #s = :p2 OR #s = :p3 OR #s = :p4)")
             .expression_attribute_names("#s", "status")
-            .expression_attribute_values(":t", s(&chrono::Utc::now().to_rfc3339()));
-        for (i, st) in TAKEABLE.iter().enumerate() {
-            q = q.expression_attribute_values(format!(":p{i}"), s(st));
-        }
+            .expression_attribute_values(":t", s(&chrono::Utc::now().to_rfc3339()))
+            .expression_attribute_values(":p0", s(TAKEABLE[0]))
+            .expression_attribute_values(":p1", s(TAKEABLE[1]))
+            .expression_attribute_values(":p2", s(TAKEABLE[2]))
+            .expression_attribute_values(":p3", s(TAKEABLE[3]))
+            .expression_attribute_values(":p4", s(TAKEABLE[4]));
         if let Err(e) = q.needs_input(&run_id, &wait, &why).send().await {
             tracing::warn!(run_id, error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "A taken-over run's wait wasn't written");
         }
