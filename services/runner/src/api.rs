@@ -308,6 +308,38 @@ impl Api {
         };
         serde_json::from_str(&body).map_err(|_| ApiError::Bad(status))
     }
+
+    /// A runner route that takes `multipart/form-data` (the evidence
+    /// endpoint), with the access token; refreshes once on 401.
+    pub fn post_multipart(
+        &self,
+        device_id: &str,
+        path: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Result<serde_json::Value, ApiError> {
+        let mut fresh = false;
+        loop {
+            let tok = self.token(device_id, fresh)?;
+            let r = self
+                .http
+                .post(self.url(path))
+                .bearer_auth(&tok)
+                .header(VERSION_HEADER, home::VERSION)
+                .header("content-type", content_type)
+                .body(body.clone())
+                .send()
+                .map_err(|e| ApiError::Net(e.without_url().to_string()))?;
+            match Self::read(r) {
+                Err(ApiError::Refused { status: 401, body })
+                    if body.code == ErrorCode::Unauthorized && !fresh =>
+                {
+                    fresh = true;
+                }
+                other => return other,
+            }
+        }
+    }
 }
 
 /// A run id as one URL path segment.

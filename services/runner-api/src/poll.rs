@@ -95,6 +95,10 @@ pub struct PollRequest {
     /// [`crate::LONG_POLL_SECS`]); 0 answers at once.
     #[serde(default)]
     pub wait_secs: u64,
+    /// What of the person's own Claude setup this machine has, for "Use my
+    /// setup": names and descriptions only. Sent when it changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<crate::setup::SetupInventory>,
 }
 
 /// Work offered to this machine. Claim it within `expires_at`
@@ -192,6 +196,10 @@ pub struct TeamState {
     /// Credential kinds the team allows (empty: any).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_auth: Vec<AuthKind>,
+    /// "People's own setup": what people may let runs use. The runner
+    /// applies it again to every pick.
+    #[serde(default)]
+    pub own_setup: crate::setup::SetupPolicy,
 }
 
 /// The answer to [`PollRequest`].
@@ -237,4 +245,12 @@ pub struct PersonState {
     /// (the runner still drops anything on its hard-deny list).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_commands: Vec<crate::machines::AllowedCommand>,
+    /// The local self-review before upload: the person's switch and the
+    /// team's, both on.
+    #[serde(default)]
+    pub local_review: bool,
+    /// This machine's "Use my setup" picks, per repository, within the
+    /// team's bounds.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub setup: std::collections::BTreeMap<String, crate::setup::RepoSetup>,
 }

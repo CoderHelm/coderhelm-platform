@@ -25,6 +25,9 @@
 //! - [`machines`]: the dashboard's views of machines and local runs.
 //! - [`scan`]: the secret scan both sides run.
 //! - [`paths`]: which paths may be named or written.
+//! - [`review`]: the local self-review before upload (advisory).
+//! - [`setup`]: "Use my setup", the parts of a person's own Claude setup
+//!   a run may use.
 
 pub mod enrol;
 pub mod machines;
@@ -32,8 +35,10 @@ pub mod paths;
 pub mod policy;
 pub mod poll;
 pub mod progress;
+pub mod review;
 pub mod run;
 pub mod scan;
+pub mod setup;
 pub mod upload;
 
 use serde::{Deserialize, Serialize};

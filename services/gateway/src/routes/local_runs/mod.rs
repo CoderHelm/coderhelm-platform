@@ -13,6 +13,7 @@ mod e2e;
 pub mod mcp;
 #[cfg(test)]
 pub mod openapi;
+pub mod review_rules;
 pub mod runner;
 #[cfg(test)]
 mod tests;
@@ -161,6 +162,7 @@ impl Team {
             min_claude_version: p.min_claude_version.clone(),
             min_runner_version: p.min_runner_version.clone(),
             allowed_auth: p.allowed_auth.clone(),
+            own_setup: p.own_setup.clone(),
         }
     }
 }

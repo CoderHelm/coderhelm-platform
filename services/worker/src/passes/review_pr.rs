@@ -3607,7 +3607,13 @@ async fn run_once(
     // CoderHelm's own pull request is held to its ticket, the comments on
     // it and its plan: a finding never asks for what they rule out.
     let ticket_context = match &own_run {
-        Some(run_id) => Box::pin(ticket_context_for_pr(state, &msg.team_id, run_id)).await,
+        Some(run_id) => format!(
+            "{}{}",
+            Box::pin(ticket_context_for_pr(state, &msg.team_id, run_id)).await,
+            // A local run's own review notes and the author's setup it used,
+            // fenced as data (`local_run::own_setup`).
+            super::local_run::own_setup::for_reviewer(state, &msg.team_id, run_id).await
+        ),
         None => String::new(),
     };
     // What the run's last fix round answered: a round that answered a
@@ -4476,6 +4482,11 @@ async fn run_once(
     )
     .await;
     super::review_severity::finalize(&mut findings);
+    // How many of these the author's local review had already caught: one
+    // number, no reward weight (`local_run::own_setup`).
+    if let Some(run_id) = &own_run {
+        super::local_run::own_setup::record_caught(state, &msg.team_id, run_id, &findings).await;
+    }
     // What may hold the merge, from facts this review already has: a
     // blocking finding is actionable, doesn't move to another file, doesn't
     // undo an earlier request, isn't one CoderHelm's rounds deferred on

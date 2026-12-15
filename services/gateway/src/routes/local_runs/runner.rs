@@ -517,6 +517,51 @@ pub fn person_state(
                     .collect()
             })
             .unwrap_or_default(),
+        local_review: set.local_review && team.policy.local_runs.local_review,
+        setup: own_setup_for(set, device, team),
+    }
+}
+
+/// This machine's "Use my setup" picks, per repository, within the team's
+/// bounds and the machine's own list (only tools it says are read only).
+pub fn own_setup_for(
+    set: &runner_api::machines::PersonSettings,
+    device: &Device,
+    team: &super::Team,
+) -> std::collections::BTreeMap<String, runner_api::setup::RepoSetup> {
+    let policy = &team.policy.local_runs.own_setup;
+    let inv = device.beat.as_ref().and_then(|b| b.setup.as_ref());
+    set.setup
+        .get(&device.device_id)
+        .map(|by_repo| {
+            by_repo
+                .iter()
+                .map(|(repo, pick)| (repo.clone(), pick.within(policy, inv)))
+                .filter(|(_, pick)| !pick.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The machine's setup list, cut to what a heartbeat keeps.
+pub fn trim_inventory(inv: &mut runner_api::setup::SetupInventory) {
+    let cut = |s: &mut String, n: usize| {
+        if s.chars().count() > n {
+            *s = s.chars().take(n).collect();
+        }
+    };
+    inv.skills.truncate(50);
+    inv.agents.truncate(50);
+    inv.mcp.truncate(30);
+    inv.toolchains.truncate(20);
+    for i in inv.skills.iter_mut().chain(inv.agents.iter_mut()) {
+        cut(&mut i.description, 200);
+        cut(&mut i.source, 100);
+        cut(&mut i.refused, 120);
+        i.description = runner_api::scan::scrub(&i.description);
+    }
+    for m in &mut inv.mcp {
+        m.tools.truncate(50);
     }
 }
 
@@ -796,6 +841,9 @@ pub async fn poll(
     beat.toolchain.truncate(20);
     beat.repos.truncate(100);
     beat.held.truncate(10);
+    if let Some(inv) = beat.setup.as_mut() {
+        trim_inventory(inv);
+    }
     if let Ok(Write::Refused) = t
         .beat(&c.device.team_id, &c.device.device_id, &beat, now())
         .await

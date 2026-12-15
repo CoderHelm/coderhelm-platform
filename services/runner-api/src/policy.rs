@@ -154,6 +154,15 @@ pub struct LocalRunsPolicy {
     /// hard-deny list.
     #[serde(default)]
     pub allowable_commands: Vec<String>,
+    /// The local self-review before upload ("Review my change before it
+    /// uploads"): on for teams with local runs; each person can turn it
+    /// off. Advisory: it never approves or blocks.
+    #[serde(default = "yes")]
+    pub local_review: bool,
+    /// "People's own setup": which parts of their own Claude setup people
+    /// may let runs use. Off until an admin turns it on.
+    #[serde(default)]
+    pub own_setup: crate::setup::SetupPolicy,
 }
 
 fn yes() -> bool {
@@ -258,6 +267,9 @@ impl LocalRunsPolicy {
         if bad_version(&self.min_claude_version) || bad_version(&self.min_runner_version) {
             return Some("Versions are written as 2.1.330.");
         }
+        if let Some(why) = self.own_setup.invalid() {
+            return Some(why);
+        }
         if self.unlocked_paths.iter().any(|u| {
             u.split_once(':')
                 .is_none_or(|(_, p)| crate::paths::normal(p).is_none())
@@ -284,6 +296,9 @@ mod tests {
         // Personal Claude plans are allowed unless the team narrows it.
         assert!(p.auth_allowed(AuthKind::PersonalPlan));
         assert_eq!(p.invalid(), None);
+        // The local review is on; people's own setup is off.
+        assert!(p.local_review);
+        assert!(!p.own_setup.on);
     }
 
     #[test]

@@ -142,6 +142,10 @@ pub struct Machine {
     #[serde(default)]
     pub running: Vec<RunRef>,
     pub created_at: String,
+    /// What of the person's own Claude setup the machine has, for "Use my
+    /// setup" (names and descriptions only; shown to the person only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<crate::setup::SetupInventory>,
 }
 
 /// A run named by its ticket.
@@ -218,6 +222,15 @@ pub struct PersonSettings {
     /// Which machine gets new tickets.
     #[serde(default)]
     pub preferred_machine: PreferredMachine,
+    /// "Review my change before it uploads": the local self-review. On
+    /// unless the person turned it off (and the team allows it).
+    #[serde(default = "yes")]
+    pub local_review: bool,
+    /// "Use my setup": per machine (device id), per repository
+    /// (`owner/name`), what of the person's own setup runs may use. Off
+    /// until they turn each item on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub setup: BTreeMap<String, BTreeMap<String, crate::setup::RepoSetup>>,
 }
 
 /// A command shape a person allows on one machine, for one repository.

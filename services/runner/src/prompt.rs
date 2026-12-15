@@ -165,6 +165,12 @@ pub fn build(b: &Brief) -> String {
     p
 }
 
+/// A brief for other modules' tests.
+#[cfg(test)]
+pub fn tests_brief() -> Brief {
+    tests::brief()
+}
+
 fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }

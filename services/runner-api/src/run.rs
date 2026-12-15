@@ -33,6 +33,9 @@ pub const RUN_TOOLS: &[&str] = &[
     "get_run",
     "report_step",
     "ask",
+    // The team's review rules and lessons, for the local self-review
+    // (`crate::review`).
+    "review_rules",
 ];
 
 /// The longest note `report_step` takes.
