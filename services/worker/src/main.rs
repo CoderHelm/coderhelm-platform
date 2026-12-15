@@ -699,6 +699,9 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
         models::WorkerMessage::VoyageAdvance(msg) => {
             passes::voyage_run::on_message(&state, msg).await;
         }
+        models::WorkerMessage::VoyageAbandon(msg) => {
+            passes::voyage_run::on_abandon(&state, msg).await;
+        }
         models::WorkerMessage::InfraAnalyze(msg) => {
             info!(team_id = %msg.team_id, "Analyzing infrastructure");
             let team_id = msg.team_id.clone();

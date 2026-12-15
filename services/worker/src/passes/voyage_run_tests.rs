@@ -157,9 +157,6 @@ impl Ports for Fake {
     async fn comment_ticket(&self, _: &str, k: &str, _: &str) {
         self.undone.lock().unwrap().push(format!("comment {k}"));
     }
-    async fn drop_rules(&self, _: &str, _: &str) -> usize {
-        2
-    }
 }
 
 fn item(id: &str, key: &str, order: u32, after: Option<&str>) -> Item {
@@ -437,17 +434,38 @@ async fn a_failed_end_check_with_stop_between_opens_a_replan() {
 
 #[tokio::test]
 async fn abandon_undoes_open_work_and_writes_one_summary() {
-    let mut v = three_in_order();
-    v.items[0].state = ItemState::Running;
-    v.items[0].run_id = "run-1".into();
-    v.items[0].pr_url = "https://github.com/acme/web/pull/846".into();
-    let f = Fake::with(v);
-    let summary = abandon(&f, "acme", "v1", "Dana Ortiz", NOW).await;
-    assert_eq!(f.voyages.lock().unwrap()[0].state, VoyageState::Abandoned);
+    let f = Fake::with(three_in_order());
+    let msg = common::messages::VoyageAbandonMessage {
+        team_id: "acme".into(),
+        voyage_id: "v1".into(),
+        by: "USER#dana".into(),
+        note: String::new(),
+        items: vec![common::messages::VoyageAbandonItem {
+            item_id: "a".into(),
+            key: "ACME-512".into(),
+            repo: "acme/web".into(),
+            run_id: "run-1".into(),
+            pr_number: 846,
+        }],
+        tickets: vec!["acme/web#212".into()],
+        close_tickets: false,
+    };
+    let summary = abandon(&f, &msg, "Saved addresses at checkout", NOW).await;
     assert_eq!(
         *f.undone.lock().unwrap(),
-        ["stop run-1", "close https://github.com/acme/web/pull/846"]
+        [
+            "stop run-1",
+            "worktree run-1",
+            "close https://github.com/acme/web/pull/846",
+            "comment acme/web#212"
+        ]
     );
-    assert!(summary.iter().any(|s| s.contains("2 order rules")));
-    assert_eq!(f.decisions.lock().unwrap().len(), 1);
+    let s = summary.join(" ");
+    assert!(
+        s.contains("1 open pull request") && s.contains("1 branch"),
+        "{s}"
+    );
+    let e = f.events.lock().unwrap();
+    assert_eq!(e.len(), 1);
+    assert_eq!(e[0].kind, "abandoned");
 }

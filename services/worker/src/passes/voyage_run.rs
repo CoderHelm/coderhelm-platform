@@ -114,8 +114,6 @@ pub(crate) trait Ports: Send + Sync {
     /// Abandon: tell the runner holding a run to drop its working copy.
     async fn drop_worktree(&self, team: &str, run_id: &str);
     async fn comment_ticket(&self, team: &str, key: &str, comment: &str);
-    /// Abandon: remove the voyage's order rules; how many.
-    async fn drop_rules(&self, team: &str, voyage_id: &str) -> usize;
 }
 
 fn iso(now: i64) -> String {
@@ -203,6 +201,19 @@ fn held_state(h: &Hold) -> ItemState {
         Hold::Person => ItemState::NotStarted,
         _ => ItemState::Ready,
     }
+}
+
+/// `WorkerMessage::VoyageAbandon`.
+pub async fn on_abandon(state: &crate::WorkerState, msg: common::messages::VoyageAbandonMessage) {
+    let ports = super::voyage_run_live::Live::new(state);
+    let title = common::voyage_store::load_head(&ports.store, &msg.team_id, &msg.voyage_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|(v, _)| v.title)
+        .unwrap_or_default();
+    let summary = abandon(&ports, &msg, &title, chrono::Utc::now().timestamp()).await;
+    info!(team = %msg.team_id, voyage = %msg.voyage_id, summary = ?summary, "Voyage abandoned");
 }
 
 /// `WorkerMessage::VoyageAdvance`: the trigger, then one advance with the
@@ -680,59 +691,67 @@ pub(crate) async fn end_checked(
     }
 }
 
-/// Abandon a voyage: stop running items at their next checkpoint, close
-/// open pull requests with a comment and delete their branches, ask local
-/// runners to drop their working copies, comment on tickets (left open),
-/// remove the voyage's order rules, and write one summary. Merged code
-/// stays. Run by `WorkerMessage::VoyageAbandon`.
+/// Abandon a voyage (`WorkerMessage::VoyageAbandon`): the gateway already
+/// set the states, removed the order rules and logged the decision. Here:
+/// stop the running items at their next checkpoint, close their open pull
+/// requests with a comment and delete their branches, tell local runners to
+/// drop their working copies, and comment on the tickets (left open).
+/// Merged code stays. Returns the summary, also kept as one event.
 pub(crate) async fn abandon(
     p: &dyn Ports,
-    team: &str,
-    voyage_id: &str,
-    by_name: &str,
+    msg: &common::messages::VoyageAbandonMessage,
+    title: &str,
     now: i64,
 ) -> Vec<String> {
-    let Some(v) = p
-        .voyages(team)
-        .await
-        .into_iter()
-        .find(|v| v.id == voyage_id)
-    else {
-        return Vec::new();
-    };
-    let at = iso(now);
-    let _ = p.save_state(team, voyage_id, VoyageState::Abandoned).await;
-    let u: Undo = replan::undo_plan(&v);
-    for r in &u.stop_runs {
-        p.stop_run(team, r).await;
-    }
-    for r in &u.drop_worktrees {
-        p.drop_worktree(team, r).await;
-    }
-    let comment = replan::abandon_comment(&v);
-    let mut branches = 0;
-    for (_, pr) in &u.close_prs {
-        if p.close_pr(team, pr, &comment).await {
-            branches += 1;
+    let team = msg.team_id.as_str();
+    let mut branches = 0usize;
+    let comment = format!(
+        "The project \"{title}\" was stopped in CoderHelm, so this work stops here. Nothing that already merged changes."
+    );
+    for it in &msg.items {
+        if !it.run_id.is_empty() {
+            p.stop_run(team, &it.run_id).await;
+            p.drop_worktree(team, &it.run_id).await;
+        }
+        if it.pr_number > 0 && !it.repo.is_empty() {
+            let url = format!("https://github.com/{}/pull/{}", it.repo, it.pr_number);
+            if p.close_pr(team, &url, &comment).await {
+                branches += 1;
+            }
         }
     }
-    for k in &u.comment_tickets {
+    for k in &msg.tickets {
         p.comment_ticket(team, k, &comment).await;
     }
-    let rules = p.drop_rules(team, voyage_id).await;
-    let summary = replan::undo_summary(&u, rules, branches);
-    p.log(
+    let u = Undo {
+        stop_runs: msg
+            .items
+            .iter()
+            .filter(|i| !i.run_id.is_empty())
+            .map(|i| i.run_id.clone())
+            .collect(),
+        close_prs: msg
+            .items
+            .iter()
+            .filter(|i| i.pr_number > 0)
+            .map(|i| (i.item_id.clone(), i.pr_number.to_string()))
+            .collect(),
+        drop_worktrees: Vec::new(),
+        comment_tickets: msg.tickets.clone(),
+        kept_merged: Vec::new(),
+    };
+    let mut summary = replan::undo_summary(&u, 0, branches);
+    summary.retain(|l| !l.starts_with("Removed "));
+    p.event(
         team,
-        voyage_id,
-        Decision {
-            id: format!("{at}-abandon"),
-            kind: DecisionKind::Setting,
-            text: format!("Abandoned by {by_name}. {}", summary.join(" ")),
-            by: "coderhelm".into(),
-            by_name: "CoderHelm".into(),
-            approved_by: String::new(),
-            at: at.clone(),
-            affects: Vec::new(),
+        &msg.voyage_id,
+        Event {
+            at: iso(now),
+            kind: "abandoned".into(),
+            title: "Voyage abandoned".into(),
+            detail: summary.join(" "),
+            runner: None,
+            item_id: String::new(),
         },
     )
     .await;

@@ -597,12 +597,6 @@ impl Ports for Live<'_> {
         }
         // A Jira ticket's comment goes through the sync builder's Jira writes.
     }
-
-    async fn drop_rules(&self, team: &str, voyage_id: &str) -> usize {
-        store::drop_rules(&self.rules(), team, voyage_id)
-            .await
-            .unwrap_or(0)
-    }
 }
 
 /// A GitHub-tracked item: its trigger label starts its run. The sync

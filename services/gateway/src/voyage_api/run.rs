@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use axum::{http::StatusCode, Json};
-use common::voyage::{DecisionKind, Event, ItemState, Settings, Source, Voyage, VoyageState};
+use common::voyage::{DecisionKind, Event, ItemState, Voyage, VoyageState};
 use common::voyage_run::replan::{self, Applied, Effect, Refused};
 use common::voyage_run::{self as voyage_run, gates, rows};
 use common::voyage_store::{self as store, DynamoVoyages, StoreError, VoyageStore};

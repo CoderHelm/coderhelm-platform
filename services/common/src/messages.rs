@@ -52,6 +52,13 @@ pub enum WorkerMessage {
     /// the recovery sweep.
     #[serde(rename = "voyage_advance")]
     VoyageAdvance(VoyageAdvanceMessage),
+    /// A voyage was abandoned: stop its running items at their next
+    /// checkpoint, close their open pull requests with a comment and delete
+    /// their branches, tell local runners to drop their worktrees, comment on
+    /// tickets (closing them only when asked). The gateway has already done
+    /// the bookkeeping (states, order rules, the decision).
+    #[serde(rename = "voyage_abandon")]
+    VoyageAbandon(VoyageAbandonMessage),
     #[serde(rename = "infra_analyze")]
     InfraAnalyze(InfraAnalyzeMessage),
     #[serde(rename = "resume")]
@@ -573,7 +580,8 @@ impl WorkerMessage {
             WorkerMessage::Onboard(_) | WorkerMessage::SetupAnalyze(_) => f::ONBOARD,
             WorkerMessage::PlanExecute(_)
             | WorkerMessage::PlanTaskContinue(_)
-            | WorkerMessage::VoyageAdvance(_) => f::PLAN,
+            | WorkerMessage::VoyageAdvance(_)
+            | WorkerMessage::VoyageAbandon(_) => f::PLAN,
             WorkerMessage::InfraAnalyze(_) => f::INFRA,
             WorkerMessage::Review(_)
             | WorkerMessage::ReviewLesson(_)
@@ -684,6 +692,7 @@ impl WorkerMessage {
             | WorkerMessage::PlanExecute(_)
             | WorkerMessage::PlanTaskContinue(_)
             | WorkerMessage::VoyageAdvance(_)
+            | WorkerMessage::VoyageAbandon(_)
             | WorkerMessage::InfraAnalyze(_)
             | WorkerMessage::Review(_)
             | WorkerMessage::ReviewReminder
@@ -1422,6 +1431,39 @@ pub struct PlanTaskContinueMessage {
     pub team_id: String,
     pub plan_id: String,
     pub tasks: Vec<String>,
+}
+
+/// What abandoning a voyage leaves for the worker ([`WorkerMessage::VoyageAbandon`]).
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, Eq)]
+pub struct VoyageAbandonMessage {
+    pub team_id: String,
+    pub voyage_id: String,
+    /// Who abandoned it (a user id) and their words.
+    pub by: String,
+    #[serde(default)]
+    pub note: String,
+    /// Items that were started and not merged: their runs to stop, pull
+    /// requests to close and branches to delete.
+    #[serde(default)]
+    pub items: Vec<VoyageAbandonItem>,
+    /// Every ticket the voyage made or linked, to comment on.
+    #[serde(default)]
+    pub tickets: Vec<String>,
+    /// Close the tickets too (default: comment and leave them open).
+    #[serde(default)]
+    pub close_tickets: bool,
+}
+
+/// One started item of an abandoned voyage.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, Eq)]
+pub struct VoyageAbandonItem {
+    pub item_id: String,
+    pub key: String,
+    pub repo: String,
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub pr_number: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
