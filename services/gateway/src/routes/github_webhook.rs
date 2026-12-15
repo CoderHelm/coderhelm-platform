@@ -613,6 +613,13 @@ async fn handle_issue_event(
     installation_id: u64,
     team_id: &str,
 ) -> Result<StatusCode, StatusCode> {
+    // A voyage's issue: edits, deletions and an early trigger label are the
+    // voyage's (two-way sync); a released item's label goes on below.
+    if crate::voyage_api::tickets::on_github_issue(state, team_id, payload).await
+        == crate::voyage_api::tickets::Hook::Stop
+    {
+        return Ok(StatusCode::OK);
+    }
     // Trigger on: issue assigned to coderhelm[bot], or labeled "coderhelm".
     // One rule for the trigger and for the failed-run cap, which never
     // blocks a person's retry gesture.
