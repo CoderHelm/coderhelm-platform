@@ -1304,6 +1304,44 @@ impl Round {
         self.used.clone()
     }
 
+    /// For `ci_reproduce`: the round's services up (started now if they
+    /// aren't), and the values a test reads to reach them. On the host they
+    /// are `127.0.0.1:<port>`; for a step in the job's container (on the
+    /// services' network) they are the service's name and its own port, as
+    /// on GitHub. `Err` says why the step can't have its services.
+    pub fn test_env(&mut self, in_network: bool) -> Result<Vec<(String, String)>, String> {
+        if !self.is_up() {
+            let (text, err) = self.up(&[]);
+            if err {
+                return Err(text
+                    .lines()
+                    .next()
+                    .unwrap_or("the services didn't start")
+                    .trim_end_matches('.')
+                    .to_string());
+            }
+        } else {
+            self.refresh();
+        }
+        let rows: Vec<(String, String, BTreeMap<String, String>, String)> = self
+            .used
+            .services
+            .iter()
+            .filter_map(|s| {
+                let spec = self.specs.get(&s.name)?;
+                let hp = if in_network {
+                    format!("{}:{}", s.name, spec.ports.first()?)
+                } else if s.port.is_empty() {
+                    return None;
+                } else {
+                    s.port.clone()
+                };
+                Some((s.name.clone(), spec.image.clone(), spec.env.clone(), hp))
+            })
+            .collect();
+        Ok(urls(&rows))
+    }
+
     /// The network the round's services are on (for a step in the job's
     /// container), when they are up.
     pub fn network(&self) -> Option<String> {

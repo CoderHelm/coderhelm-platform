@@ -440,6 +440,18 @@ fn time_limit_logs_query_and_reset() {
             .len(),
         1
     );
+    // A CI reproduction gets the values to reach them, on the host or on
+    // the services' network.
+    let host = r.test_env(false).unwrap();
+    assert!(host.contains(&(
+        "REDIS_URL".to_string(),
+        "redis://127.0.0.1:56379".to_string()
+    )));
+    let net = r.test_env(true).unwrap();
+    assert!(net.contains(&(
+        "DATABASE_URL".to_string(),
+        "postgres://postgres:postgres@postgres:5432/app_test".to_string()
+    )));
     // Past max_minutes the services are stopped, even mid-test.
     r.up_since = Some(Instant::now() - Duration::from_secs(31 * 60));
     r.tick();
