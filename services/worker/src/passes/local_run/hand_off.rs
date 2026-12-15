@@ -267,6 +267,9 @@ async fn offer(
             .collect(),
         team_rules: rules,
         limits: limits(&policy.local_runs, commands),
+        // Set at claim time, from the team's data block and the person's
+        // choice for the machine that claims it.
+        my_db: None,
     };
     write_round(state, &t, msg, run_id, &brief, d, policy, person, kind).await?;
     let _ = t

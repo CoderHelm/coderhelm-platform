@@ -471,6 +471,13 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         return e;
     }
 
+    // The person's own dev database, when the team and the person allow
+    // it for this round.
+    let my_db = b
+        .my_db
+        .clone()
+        .map(|rules| Arc::new(crate::mydb::MyDb::new(rules, &c.run_id)));
+
     // The MCP bridge.
     let (seen_tx, seen_rx) = mpsc::channel();
     let bridge = mcp::serve(
@@ -480,6 +487,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             token: shared.token.clone(),
             api: ctx.api.clone(),
             seen: seen_tx,
+            my_db: my_db.clone(),
         },
     );
     if bridge.is_err() {
@@ -721,10 +729,27 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         cleanup(&worktree);
         return End::new(Outcome::Stopped, "R-EPOCH-MOVED", None);
     }
+    send_query_summaries(ctx, c, my_db.as_deref());
     finish(ctx, c, shared, &end);
     ob.buffer.delete();
     cleanup(&worktree);
     end
+}
+
+/// The round's `query_summary` items (the shape of each query on the
+/// person's own dev database, never a row), for the round's evidence post.
+fn send_query_summaries(_ctx: &Ctx, c: &Claimed, my_db: Option<&crate::mydb::MyDb>) {
+    let Some(db) = my_db else { return };
+    let items = crate::mydb::evidence_items(&db.take_summaries());
+    if items.is_empty() {
+        return;
+    }
+    // The items join the round's typed evidence (`POST
+    // /api/runner/runs/{run_id}/evidence`), bound to the round's lease.
+    log::event(
+        "my_db_summaries",
+        &[("run", &c.run_id), ("items", &items.len().to_string())],
+    );
 }
 
 #[cfg(test)]

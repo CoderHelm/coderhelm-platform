@@ -154,6 +154,10 @@ pub struct LocalRunsPolicy {
     /// hard-deny list.
     #[serde(default)]
     pub allowable_commands: Vec<String>,
+    /// Team data sources, infra tools and team connections in local runs,
+    /// and people's own dev databases. All off by default.
+    #[serde(default)]
+    pub data: crate::data::DataPolicy,
 }
 
 fn yes() -> bool {
@@ -257,6 +261,9 @@ impl LocalRunsPolicy {
         let bad_version = |v: &str| !v.is_empty() && crate::version_tuple(v).is_none();
         if bad_version(&self.min_claude_version) || bad_version(&self.min_runner_version) {
             return Some("Versions are written as 2.1.330.");
+        }
+        if let Some(why) = self.data.invalid() {
+            return Some(why);
         }
         if self.unlocked_paths.iter().any(|u| {
             u.split_once(':')

@@ -209,6 +209,7 @@ mod tests {
                 model: String::new(),
                 commands: vec![],
             },
+            my_db: None,
         }
     }
 

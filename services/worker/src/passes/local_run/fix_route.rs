@@ -234,6 +234,9 @@ pub(crate) async fn route_round(
         team_rules: crate::passes::load_rules(state, ticket).await,
         scope,
         limits: super::hand_off::limits(&policy.local_runs, Vec::new()),
+        // Set at claim time, from the team's data block and the person's
+        // choice for the machine that claims it.
+        my_db: None,
     };
     if let Err(e) = t
         .put_blob(&Tables::blob_key(team, run_id, round, "message"), again)

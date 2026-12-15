@@ -25,7 +25,10 @@
 //! - [`machines`]: the dashboard's views of machines and local runs.
 //! - [`scan`]: the secret scan both sides run.
 //! - [`paths`]: which paths may be named or written.
+//! - [`data`]: team data sources, infra and team connections from local
+//!   runs, and people's own dev databases.
 
+pub mod data;
 pub mod enrol;
 pub mod machines;
 pub mod paths;

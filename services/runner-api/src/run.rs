@@ -211,6 +211,12 @@ pub struct Brief {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scope: Vec<String>,
     pub limits: Limits,
+    /// The person's own dev database, when the team allows it and the
+    /// person turned it on for this machine: the hosts the runner may
+    /// connect to and the fields it hides. The connection itself never
+    /// leaves the machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub my_db: Option<crate::data::MyDbRules>,
 }
 
 /// The answer to [`ClaimRequest`]: the lease and what to work from.

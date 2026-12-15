@@ -8,6 +8,7 @@
 //! `docs/api/local-runs.openapi.json` ([`openapi`]).
 
 pub mod dash;
+pub mod data;
 #[cfg(test)]
 mod e2e;
 pub mod mcp;

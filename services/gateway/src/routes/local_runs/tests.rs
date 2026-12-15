@@ -146,6 +146,7 @@ async fn seed_run(f: &fake_aws::Fake, state: &Arc<AppState>, run: &str, ticket: 
             model: String::new(),
             commands: vec![],
         },
+        my_db: None,
     };
     t.put_blob(&Tables::blob_key(TEAM, run, 1, "brief"), &brief)
         .await
