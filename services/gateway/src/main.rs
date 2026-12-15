@@ -51,6 +51,11 @@ pub struct AppState {
 
 /// The largest Jira link request taken (`routes::foryou_link::MAX_LINK_BODY`).
 const JIRA_LINK_BODY_LIMIT: usize = routes::foryou_link::MAX_LINK_BODY;
+/// A runner's upload: the commits' files, base64 (the Lambda's own
+/// payload limit is the real cap).
+const RUNNER_UPLOAD_LIMIT: usize = 6 * 1024 * 1024;
+/// A runner's problem report (256 KB of text, JSON-escaped).
+const RUNNER_REPORT_LIMIT: usize = 1024 * 1024;
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
@@ -2041,6 +2046,72 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/admin/billing/teams/:team/restore-from-payment",
             post(routes::billing_admin::restore_from_payment),
         )
+        // Local runs (routes::local_runs): a person's machines and
+        // settings, the team's policy, a run's local side.
+        .route("/local-runs/me", get(routes::local_runs::dash::me))
+        .route(
+            "/local-runs/me/settings",
+            put(routes::local_runs::dash::save_settings),
+        )
+        .route(
+            "/local-runs/enrol/:request_id",
+            get(routes::local_runs::dash::consent).post(routes::local_runs::dash::answer_consent),
+        )
+        .route(
+            "/local-runs/machines",
+            get(routes::local_runs::dash::machines),
+        )
+        .route(
+            "/local-runs/machines/:device_id/pause",
+            post(routes::local_runs::dash::pause_machine),
+        )
+        .route(
+            "/local-runs/machines/:device_id",
+            delete(routes::local_runs::dash::remove_machine),
+        )
+        .route(
+            "/local-runs/policy",
+            get(routes::local_runs::dash::policy).put(routes::local_runs::dash::save_policy),
+        )
+        .route("/local-runs/kill", post(routes::local_runs::dash::kill))
+        .route("/local-runs/foryou", get(routes::local_runs::dash::foryou))
+        .route(
+            "/local-runs/learning",
+            get(routes::local_runs::dash::learning),
+        )
+        .route(
+            "/local-runs/notifications",
+            get(routes::local_runs::dash::notifications)
+                .put(routes::local_runs::dash::save_notifications),
+        )
+        .route(
+            "/local-runs/send-link",
+            post(routes::local_runs::dash::send_link),
+        )
+        .route(
+            "/local-runs/ask-admin",
+            post(routes::local_runs::dash::ask_admin),
+        )
+        .route(
+            "/runs/:run_id/local",
+            get(routes::local_runs::dash::run_local),
+        )
+        .route(
+            "/runs/:run_id/local/where",
+            post(routes::local_runs::dash::run_where),
+        )
+        .route(
+            "/runs/:run_id/local/held",
+            post(routes::local_runs::dash::run_held),
+        )
+        .route(
+            "/runs/:run_id/local/start",
+            post(routes::local_runs::dash::run_start),
+        )
+        .route(
+            "/runs/:run_id/local/rating",
+            post(routes::local_runs::dash::run_rating),
+        )
         .layer(axum_middleware::from_fn_with_state(
             state.clone(),
             middleware::auth::require_auth,
@@ -2177,6 +2248,47 @@ fn build_app(state: Arc<AppState>) -> Router {
             middleware::rate_limit::rate_limit_email,
         ));
 
+    // The CoderHelm runner on a person's machine (routes::local_runs::runner):
+    // its own token on every call, checked against the machine and the
+    // member; enrolment and refresh take the device code or refresh token.
+    let runner_routes = Router::new()
+        .route(
+            "/enrol/start",
+            post(routes::local_runs::runner::enrol_start),
+        )
+        .route(
+            "/enrol/token",
+            post(routes::local_runs::runner::enrol_token),
+        )
+        .route("/token/refresh", post(routes::local_runs::runner::refresh))
+        .route("/poll", post(routes::local_runs::runner::poll))
+        .route(
+            "/runs/:run_id/claim",
+            post(routes::local_runs::runner::claim),
+        )
+        .route(
+            "/runs/:run_id/events",
+            post(routes::local_runs::runner::events),
+        )
+        .route(
+            "/runs/:run_id/upload",
+            post(routes::local_runs::runner::upload)
+                .layer(axum::extract::DefaultBodyLimit::max(RUNNER_UPLOAD_LIMIT)),
+        )
+        .route(
+            "/runs/:run_id/finish",
+            post(routes::local_runs::runner::finish),
+        )
+        .route("/signout", post(routes::local_runs::runner::signout))
+        .route(
+            "/report",
+            post(routes::local_runs::runner::report)
+                .layer(axum::extract::DefaultBodyLimit::max(RUNNER_REPORT_LIMIT)),
+        )
+        .layer(axum_middleware::from_fn(
+            routes::local_runs::runner::rate_limit_runner,
+        ));
+
     // Signing in to CoderHelm's MCP server (public; routes::mcp_oauth).
     let oauth_routes = Router::new()
         .route("/register", post(routes::mcp_oauth::register))
@@ -2271,6 +2383,13 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             routes::stream_probe::PROBE_PATH,
             post(routes::stream_probe::probe),
+        )
+        .nest("/api/runner", runner_routes)
+        // The runner's install script, for a self-hosted install's
+        // one-line install (public, no sign-in).
+        .route(
+            "/runner/install.sh",
+            get(routes::local_runs::runner::install_script),
         )
         .nest("/webhooks", webhook_routes)
         .nest("/hybrid", hybrid_routes())

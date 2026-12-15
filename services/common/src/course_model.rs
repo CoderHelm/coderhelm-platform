@@ -147,6 +147,59 @@ pub struct RunFact {
     /// Unix seconds since a question to a person has gone unanswered, 0 when none.
     #[serde(default)]
     pub asked_at: i64,
+    /// Where it runs, once local runs applied to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_on: Option<RunsOn>,
+}
+
+/// Where a run runs: a person's machine or CoderHelm's cloud.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunsOn {
+    /// `local` or `cloud`.
+    pub executor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<u32>,
+    /// Waiting for a machine that is offline.
+    #[serde(default)]
+    pub offline: bool,
+}
+
+impl RunsOn {
+    /// From a run record's local fields; `None` when local runs never
+    /// applied to it.
+    pub fn of_record(
+        executor: &str,
+        route_reason: &str,
+        local_state: &str,
+        machine: &str,
+        person: &str,
+        step: u32,
+        steps_total: u32,
+    ) -> Option<Self> {
+        if executor.is_empty() && route_reason.is_empty() {
+            return None;
+        }
+        let local = executor == "local";
+        let some = |v: &str| (!v.is_empty()).then(|| v.to_string());
+        Some(RunsOn {
+            executor: if local {
+                "local".into()
+            } else {
+                "cloud".into()
+            },
+            machine_name: if local { some(machine) } else { None },
+            person_name: if local { some(person) } else { None },
+            task: (local && steps_total > 0).then_some(step.max(1).min(steps_total)),
+            of: (local && steps_total > 0).then_some(steps_total),
+            offline: matches!(local_state, "waiting_for_machine" | "stopped_reporting"),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,5 +394,64 @@ mod tests {
         assert!(NoBrain.infer(&facts).is_empty());
         assert!(NoBrain.stuck(&facts, 0).is_empty());
         assert!(NoBrain.suggest(&facts, 0).is_empty());
+    }
+
+    #[test]
+    fn runs_on_is_filled_from_the_runs_local_state() {
+        // Running on the assignee's machine: who, where, and the plan task.
+        let r = RunsOn::of_record(
+            "local",
+            "assignee_runner",
+            "running",
+            "Priya's MacBook",
+            "Priya Raman",
+            2,
+            5,
+        )
+        .unwrap();
+        assert_eq!(r.executor, "local");
+        assert_eq!(r.machine_name.as_deref(), Some("Priya's MacBook"));
+        assert_eq!(r.person_name.as_deref(), Some("Priya Raman"));
+        assert_eq!((r.task, r.of), (Some(2), Some(5)));
+        assert!(!r.offline);
+        // Waiting for a machine that stopped reporting: offline.
+        let w = RunsOn::of_record(
+            "local",
+            "assignee_runner",
+            "waiting_for_machine",
+            "Priya's MacBook",
+            "Priya Raman",
+            0,
+            0,
+        )
+        .unwrap();
+        assert!(w.offline);
+        assert_eq!((w.task, w.of), (None, None));
+        // In the cloud: no machine or person named.
+        let c = RunsOn::of_record(
+            "cloud",
+            "override_cloud",
+            "",
+            "Priya's MacBook",
+            "Priya Raman",
+            2,
+            5,
+        )
+        .unwrap();
+        assert_eq!(c.executor, "cloud");
+        assert_eq!((c.machine_name, c.person_name, c.task), (None, None, None));
+        // A run local runs never touched carries none.
+        assert_eq!(RunsOn::of_record("", "", "", "", "", 0, 0), None);
+        let v = serde_json::to_value(&r).unwrap();
+        for k in [
+            "executor",
+            "machine_name",
+            "person_name",
+            "task",
+            "of",
+            "offline",
+        ] {
+            assert!(v.get(k).is_some(), "{k}");
+        }
     }
 }

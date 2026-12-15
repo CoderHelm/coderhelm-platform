@@ -447,6 +447,42 @@ macro_rules! billing {
     };
 }
 
+// ── Runs on people's machines ────────────────────────────────────────────
+
+macro_rules! local_digest_params {
+    ($($n:literal),*) => {
+        &[
+            p("team", Kind::Line(80)),
+            p("total", Kind::Number),
+            p("link", Kind::Link),
+            secret("unsubscribe", Kind::Link),
+            optional("settings", Kind::Link),
+            $(
+                optional(concat!("item", $n, "_title"), Kind::Line(200)),
+                optional(concat!("item", $n, "_repo"), Kind::Line(100)),
+                optional(concat!("item", $n, "_link"), Kind::Link),
+            )*
+        ]
+    };
+}
+
+/// What happened to a person's local runs since their last digest: each a
+/// ticket key and a fixed line, never a title or code.
+const LOCAL_DIGEST_ITEMS: Items = Items {
+    heading: "Since your last digest",
+    prefix: "item",
+    max: LIST_MAX,
+    by_repo: false,
+    why: &[],
+    total: "total",
+    more: "link",
+    none: "",
+    count_only: "",
+    legacy: "",
+    legacy_lead: "",
+    extras: false,
+};
+
 pub const TEMPLATES: &[Template] = &[
     Template {
         id: "test_email",
@@ -544,6 +580,52 @@ pub const TEMPLATES: &[Template] = &[
             Part::Quote("How it went", "outcome"),
             Part::Para("Its report and every file it made are on the run's page."),
             Part::Button("Open the run", "run_link"),
+        ],
+        install_may_send: true,
+    },
+    Template {
+        id: "local_run",
+        subject: "news on a ticket running on your machine",
+        subject_by: "",
+        subjects: &[],
+        own_subjects: &[],
+        params: &[
+            p("ticket", Kind::Line(40)),
+            p("what", Kind::Line(200)),
+            p("link", Kind::Link),
+        ],
+        body: &[
+            Part::Para("{ticket}: {what}."),
+            Part::Para("The run's page says what happened and what you can do next."),
+            Part::Button("Open the run", "link"),
+        ],
+        install_may_send: true,
+    },
+    Template {
+        id: "local_runs_link",
+        subject: "set up runs on your computer",
+        subject_by: "",
+        subjects: &[],
+        own_subjects: &[],
+        params: &[p("link", Kind::Link)],
+        body: &[
+            Part::Para("You asked for the link to run your CoderHelm tickets on your own computer."),
+            Part::Para("Open it on the computer you code on: it shows the one command that installs CoderHelm there."),
+            Part::Button("Open the setup page", "link"),
+        ],
+        install_may_send: true,
+    },
+    Template {
+        id: "local_runs_ask",
+        subject: "a teammate asks to run tickets on their own machine",
+        subject_by: "",
+        subjects: &[],
+        own_subjects: &[],
+        params: &[p("person", Kind::Line(80)), p("link", Kind::Link)],
+        body: &[
+            Part::Para("{person} asks to run their CoderHelm tickets on their own machine, with their own Claude."),
+            Part::Para("Your team's local runs policy decides who may. CoderHelm still plans each ticket, checks the work again and opens the pull request."),
+            Part::Button("Open local runs settings", "link"),
         ],
         install_may_send: true,
     },
@@ -892,6 +974,49 @@ pub const TEMPLATES: &[Template] = &[
             Part::Button("Open CoderHelm", "link"),
             Part::Why("You get this every Monday because weekly summaries are on for your account on this install."),
             Part::FooterLink("Email settings", "settings"),
+            Part::FooterLink("Unsubscribe", "unsubscribe"),
+        ],
+        install_may_send: true,
+    },
+    Template {
+        id: "local_digest",
+        subject: "your runs on your machine today",
+        subject_by: "",
+        subjects: &[],
+        own_subjects: &[],
+        params: local_digest_params!("1", "2", "3", "4", "5"),
+        body: &[
+            Part::Preview("{total|update|updates} on the runs your machine took"),
+            Part::Title("Your runs on your machine", "{team}"),
+            Part::Para("{total|thing|things} happened to the runs your machine took since your last digest."),
+            Part::Items(&LOCAL_DIGEST_ITEMS),
+            Part::Button("Open CoderHelm", "link"),
+            Part::Why("You get this because the daily digest is on in your choices for runs on your machine."),
+            Part::FooterLink("Notification choices", "settings"),
+            Part::FooterLink("Unsubscribe", "unsubscribe"),
+        ],
+        install_may_send: true,
+    },
+    Template {
+        id: "local_moment",
+        subject: "news on a run from your machine",
+        subject_by: "",
+        subjects: &[],
+        own_subjects: &[],
+        params: &[
+            p("ticket", Kind::Line(60)),
+            p("line", Kind::Line(200)),
+            p("link", Kind::Link),
+            secret("unsubscribe", Kind::Link),
+            optional("settings", Kind::Link),
+        ],
+        body: &[
+            Part::Preview("{line}"),
+            Part::Title("A run from your machine", "{ticket}"),
+            Part::Para("{line}."),
+            Part::Button("Open the run", "link"),
+            Part::Why("You get this because you chose email for this moment of runs on your machine."),
+            Part::FooterLink("Notification choices", "settings"),
             Part::FooterLink("Unsubscribe", "unsubscribe"),
         ],
         install_may_send: true,

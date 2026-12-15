@@ -1,0 +1,346 @@
+//! The runner's calls to its CoderHelm server, with the wire types of
+//! `runner_api` exactly. Every runner route takes the access token
+//! (`Authorization: Bearer`) and the runner's version header. The access
+//! token lives only in memory; the refresh token in the keystore.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use reqwest::blocking::{Client, Response};
+use runner_api::enrol::{EnrolStart, EnrolStarted, EnrolToken, Refresh, Tokens};
+use runner_api::poll::{PollRequest, PollResponse, WipeReason};
+use runner_api::progress::{EventsAck, EventsPost};
+use runner_api::run::{ClaimRequest, Claimed, FinishRequest, Finished};
+use runner_api::upload::{UploadAnswer, UploadRequest};
+use runner_api::{ErrorBody, ErrorCode, VERSION_HEADER};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+
+use crate::{home, keystore, log};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiError {
+    /// The server answered with a refusal.
+    Refused { status: u16, body: ErrorBody },
+    /// An answer that wasn't the contract's.
+    Bad(u16),
+    /// The network or TLS failed.
+    Net(String),
+    /// The machine must wipe (`device_revoked`, `member_removed`,
+    /// `local_runs_off`).
+    Wipe(WipeReason),
+    /// The run's lease moved.
+    EpochMoved,
+    /// Not set up on this machine.
+    NotEnrolled,
+}
+
+impl ApiError {
+    pub fn code(&self) -> String {
+        match self {
+            ApiError::Refused { body, .. } => serde_json::to_value(body.code)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default(),
+            ApiError::Bad(s) => format!("http_{s}"),
+            ApiError::Net(_) => "network".into(),
+            ApiError::Wipe(_) => "wipe".into(),
+            ApiError::EpochMoved => "epoch_moved".into(),
+            ApiError::NotEnrolled => "not_enrolled".into(),
+        }
+    }
+
+    pub fn is(&self, c: ErrorCode) -> bool {
+        matches!(self, ApiError::Refused { body, .. } if body.code == c)
+    }
+
+    /// Worth trying again later (network, 5xx, rate limits).
+    pub fn transient(&self) -> bool {
+        match self {
+            ApiError::Net(_) => true,
+            ApiError::Bad(s) => *s >= 500,
+            ApiError::Refused { status, body } => {
+                *status >= 500
+                    || matches!(body.code, ErrorCode::Unavailable | ErrorCode::RateLimited)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// What a refusal means for the machine, by code.
+pub fn classify(status: u16, body: ErrorBody) -> ApiError {
+    match body.code {
+        ErrorCode::DeviceRevoked => ApiError::Wipe(WipeReason::DeviceRevoked),
+        ErrorCode::MemberRemoved => ApiError::Wipe(WipeReason::MemberRemoved),
+        ErrorCode::LocalRunsOff if status == 403 => ApiError::Wipe(WipeReason::LocalRunsOff),
+        ErrorCode::EpochMoved => ApiError::EpochMoved,
+        _ => ApiError::Refused { status, body },
+    }
+}
+
+struct Access {
+    token: String,
+    until: Instant,
+}
+
+pub struct Api {
+    pub server: String,
+    http: Client,
+    access: Mutex<Option<Access>>,
+}
+
+/// The HTTP client, with the proxy and CA `coderhelm setup` was given.
+pub fn http_client(cfg: &home::Config, timeout: Duration) -> Result<Client, String> {
+    let mut b = Client::builder()
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(15))
+        .user_agent(format!("coderhelm-runner/{}", home::VERSION))
+        .redirect(reqwest::redirect::Policy::limited(3));
+    let proxy = if cfg.proxy.is_empty() {
+        std::env::var("HTTPS_PROXY")
+            .or_else(|_| std::env::var("https_proxy"))
+            .unwrap_or_default()
+    } else {
+        cfg.proxy.clone()
+    };
+    if !proxy.is_empty() {
+        b = b.proxy(reqwest::Proxy::all(&proxy).map_err(|e| e.to_string())?);
+    }
+    if !cfg.ca.is_empty() {
+        let pem = std::fs::read(&cfg.ca).map_err(|e| format!("can't read the CA file: {e}"))?;
+        let cert = reqwest::Certificate::from_pem(&pem).map_err(|e| e.to_string())?;
+        b = b.add_root_certificate(cert);
+    }
+    b.build().map_err(|e| e.to_string())
+}
+
+impl Api {
+    pub fn new(cfg: &home::Config) -> Result<Api, String> {
+        Ok(Api {
+            server: cfg.server(),
+            http: http_client(cfg, Duration::from_secs(45))?,
+            access: Mutex::new(None),
+        })
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.server, path)
+    }
+
+    fn read<T: DeserializeOwned>(r: Response) -> Result<T, ApiError> {
+        let status = r.status().as_u16();
+        let bytes = r.bytes().map_err(|e| ApiError::Net(e.to_string()))?;
+        if (200..300).contains(&status) {
+            return serde_json::from_slice(&bytes).map_err(|_| ApiError::Bad(status));
+        }
+        match serde_json::from_slice::<ErrorBody>(&bytes) {
+            Ok(body) => Err(classify(status, body)),
+            Err(_) => Err(ApiError::Bad(status)),
+        }
+    }
+
+    fn post_open<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, ApiError> {
+        let r = self
+            .http
+            .post(self.url(path))
+            .header(VERSION_HEADER, home::VERSION)
+            .json(body)
+            .send()
+            .map_err(|e| ApiError::Net(e.without_url().to_string()))?;
+        Self::read(r)
+    }
+
+    pub fn enrol_start(&self, b: &EnrolStart) -> Result<EnrolStarted, ApiError> {
+        self.post_open("/api/runner/enrol/start", b)
+    }
+
+    pub fn enrol_token(&self, b: &EnrolToken) -> Result<Tokens, ApiError> {
+        self.post_open("/api/runner/enrol/token", b)
+    }
+
+    /// Keeps new tokens: the access token in memory, the refresh token in
+    /// the keystore.
+    pub fn keep(&self, t: &Tokens) -> Result<(), String> {
+        keystore::set(keystore::REFRESH, &t.refresh_token)?;
+        let until = Instant::now() + Duration::from_secs(t.expires_in.saturating_sub(30).max(30));
+        *self.access.lock().unwrap_or_else(|e| e.into_inner()) = Some(Access {
+            token: t.access_token.clone(),
+            until,
+        });
+        Ok(())
+    }
+
+    fn refresh(&self, device_id: &str) -> Result<String, ApiError> {
+        let rt = keystore::get(keystore::REFRESH).ok_or(ApiError::NotEnrolled)?;
+        let t: Tokens = self.post_open(
+            "/api/runner/token/refresh",
+            &Refresh {
+                device_id: device_id.to_string(),
+                refresh_token: rt,
+            },
+        )?;
+        self.keep(&t).map_err(ApiError::Net)?;
+        log::event("token_refreshed", &[]);
+        Ok(t.access_token)
+    }
+
+    fn token(&self, device_id: &str, fresh: bool) -> Result<String, ApiError> {
+        if !fresh {
+            if let Some(a) = self
+                .access
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                if a.until > Instant::now() {
+                    return Ok(a.token.clone());
+                }
+            }
+        }
+        if device_id.is_empty() {
+            return Err(ApiError::NotEnrolled);
+        }
+        self.refresh(device_id)
+    }
+
+    /// A runner route with the access token; refreshes once on 401.
+    pub fn call<B: Serialize, T: DeserializeOwned>(
+        &self,
+        device_id: &str,
+        path: &str,
+        body: &B,
+    ) -> Result<T, ApiError> {
+        let mut fresh = false;
+        loop {
+            let tok = self.token(device_id, fresh)?;
+            let r = self
+                .http
+                .post(self.url(path))
+                .bearer_auth(&tok)
+                .header(VERSION_HEADER, home::VERSION)
+                .json(body)
+                .send()
+                .map_err(|e| ApiError::Net(e.without_url().to_string()))?;
+            match Self::read::<T>(r) {
+                Err(ApiError::Refused { status: 401, body })
+                    if body.code == ErrorCode::Unauthorized && !fresh =>
+                {
+                    fresh = true;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    pub fn poll(&self, dev: &str, b: &PollRequest) -> Result<PollResponse, ApiError> {
+        self.call(dev, "/api/runner/poll", b)
+    }
+
+    pub fn claim(&self, dev: &str, run_id: &str, offer_id: &str) -> Result<Claimed, ApiError> {
+        self.call(
+            dev,
+            &format!("/api/runner/runs/{}/claim", seg(run_id)),
+            &ClaimRequest {
+                offer_id: offer_id.to_string(),
+            },
+        )
+    }
+
+    pub fn events(&self, dev: &str, run_id: &str, b: &EventsPost) -> Result<EventsAck, ApiError> {
+        self.call(dev, &format!("/api/runner/runs/{}/events", seg(run_id)), b)
+    }
+
+    pub fn upload(
+        &self,
+        dev: &str,
+        run_id: &str,
+        b: &UploadRequest,
+    ) -> Result<UploadAnswer, ApiError> {
+        self.call(dev, &format!("/api/runner/runs/{}/upload", seg(run_id)), b)
+    }
+
+    pub fn finish(&self, dev: &str, run_id: &str, b: &FinishRequest) -> Result<Finished, ApiError> {
+        self.call(dev, &format!("/api/runner/runs/{}/finish", seg(run_id)), b)
+    }
+
+    pub fn signout(&self, dev: &str) -> Result<serde_json::Value, ApiError> {
+        self.call(dev, "/api/runner/signout", &serde_json::json!({}))
+    }
+
+    /// One JSON-RPC call to CoderHelm's MCP server with a run token. The
+    /// server is stateless and answers JSON.
+    pub fn mcp(
+        &self,
+        run_token: &str,
+        msg: &serde_json::Value,
+    ) -> Result<serde_json::Value, ApiError> {
+        let r = self
+            .http
+            .post(self.url("/mcp"))
+            .bearer_auth(run_token)
+            .header(VERSION_HEADER, home::VERSION)
+            .header("Accept", "application/json, text/event-stream")
+            .json(msg)
+            .send()
+            .map_err(|e| ApiError::Net(e.without_url().to_string()))?;
+        let status = r.status().as_u16();
+        let text = r.text().map_err(|e| ApiError::Net(e.to_string()))?;
+        if !(200..300).contains(&status) {
+            return match serde_json::from_str::<ErrorBody>(&text) {
+                Ok(b) => Err(classify(status, b)),
+                Err(_) => Err(ApiError::Bad(status)),
+            };
+        }
+        // A JSON body, or (if a server streams) the first SSE data line.
+        let body = if text.trim_start().starts_with('{') {
+            text
+        } else {
+            text.lines()
+                .find_map(|l| l.strip_prefix("data:"))
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        serde_json::from_str(&body).map_err(|_| ApiError::Bad(status))
+    }
+}
+
+/// A run id as one URL path segment.
+fn seg(id: &str) -> String {
+    id.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusals_that_mean_wipe() {
+        let b = |c| ErrorBody::new(c, "x");
+        assert_eq!(
+            classify(401, b(ErrorCode::DeviceRevoked)),
+            ApiError::Wipe(WipeReason::DeviceRevoked)
+        );
+        assert_eq!(
+            classify(403, b(ErrorCode::MemberRemoved)),
+            ApiError::Wipe(WipeReason::MemberRemoved)
+        );
+        assert_eq!(
+            classify(403, b(ErrorCode::LocalRunsOff)),
+            ApiError::Wipe(WipeReason::LocalRunsOff)
+        );
+        assert_eq!(
+            classify(409, b(ErrorCode::EpochMoved)),
+            ApiError::EpochMoved
+        );
+        assert!(classify(503, b(ErrorCode::Unavailable)).transient());
+        assert_eq!(seg("run_1/../x"), "run_1..x");
+    }
+}

@@ -1,0 +1,13 @@
+From: "Acme CoderHelm" <notifications@notify.coderhelm.com>
+Subject: Acme CoderHelm: a teammate asks to run tickets on their own machine
+
+A teammate asks to run tickets on their own machine
+
+Priya Raman asks to run their CoderHelm tickets on their own machine, with their own Claude.
+
+Your team's local runs policy decides who may. CoderHelm still plans each ticket, checks the work again and opens the pull request.
+
+Open local runs settings: https://helm.example.org/settings/local-runs/team
+
+--
+Sent for the self-hosted CoderHelm install at helm.example.org; its links go only there. Questions go to its admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.

@@ -1,0 +1,243 @@
+//! The two tokens of local runs, both HS256 JWTs signed with the
+//! deployment's secret, each with its own audience so neither is ever
+//! taken for the other or for a session or MCP token:
+//!
+//! - **The runner's access token** (`coderhelm-runner`, 15 minutes): the
+//!   machine's grant for the runner routes only (poll, claim, report,
+//!   upload, finish). Bound to the person, the team and the device; every
+//!   call also reads the device record (removed machines stop at once) and
+//!   the member record (removed people stop at once).
+//! - **The run token** (`coderhelm-run`): one run, one round, one epoch, one
+//!   repository, one device, a list of tools, for CoderHelm's MCP server
+//!   only. It expires with the lease, and every call checks the lease's
+//!   epoch is still the token's, so finishing, losing the lease, a removal
+//!   or a revoke ends it at once.
+
+use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const RUNNER_AUDIENCE: &str = "coderhelm-runner";
+pub const RUN_AUDIENCE: &str = "coderhelm-run";
+/// Refresh tokens start with this, so the secret scan knows them.
+pub const REFRESH_PREFIX: &str = "chr_";
+/// Device codes start with this.
+pub const DEVICE_CODE_PREFIX: &str = "chc_";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerClaims {
+    /// The person.
+    pub sub: String,
+    pub team_id: String,
+    pub device: String,
+    pub scope: String,
+    pub aud: String,
+    pub iat: u64,
+    pub exp: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunClaims {
+    pub sub: String,
+    pub team_id: String,
+    pub device: String,
+    pub run: String,
+    pub round: u32,
+    pub epoch: u64,
+    /// `owner/name`, lowercase.
+    pub repo: String,
+    pub ticket: String,
+    pub tools: Vec<String>,
+    /// Knowledge bases the team's policy lets runs search.
+    #[serde(default)]
+    pub bases: Vec<String>,
+    pub aud: String,
+    pub iat: u64,
+    pub exp: u64,
+}
+
+fn sign<T: Serialize>(c: &T, secret: &str) -> String {
+    encode(
+        &Header::default(),
+        c,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .expect("HS256 signing does not fail")
+}
+
+fn read<T: for<'de> Deserialize<'de> + Expiring>(
+    token: &str,
+    aud: &str,
+    secret: &str,
+    now: u64,
+) -> Option<T> {
+    let mut v = Validation::default();
+    v.set_audience(&[aud]);
+    v.validate_exp = false;
+    let c = decode::<T>(token, &DecodingKey::from_secret(secret.as_bytes()), &v)
+        .ok()?
+        .claims;
+    (c.exp() > now).then_some(c)
+}
+
+trait Expiring {
+    fn exp(&self) -> u64;
+}
+impl Expiring for RunnerClaims {
+    fn exp(&self) -> u64 {
+        self.exp
+    }
+}
+impl Expiring for RunClaims {
+    fn exp(&self) -> u64 {
+        self.exp
+    }
+}
+
+pub fn issue_runner(person: &str, team: &str, device: &str, secret: &str, now: u64) -> String {
+    sign(
+        &RunnerClaims {
+            sub: person.to_string(),
+            team_id: team.to_string(),
+            device: device.to_string(),
+            scope: runner_api::SCOPE.to_string(),
+            aud: RUNNER_AUDIENCE.to_string(),
+            iat: now,
+            exp: now + runner_api::enrol::ACCESS_SECS,
+        },
+        secret,
+    )
+}
+
+pub fn read_runner(token: &str, secret: &str, now: u64) -> Option<RunnerClaims> {
+    read::<RunnerClaims>(token, RUNNER_AUDIENCE, secret, now)
+        .filter(|c| c.scope == runner_api::SCOPE)
+}
+
+/// A run token that expires with the lease (`lease_until`).
+#[allow(clippy::too_many_arguments)]
+pub fn issue_run(
+    person: &str,
+    team: &str,
+    device: &str,
+    run: &str,
+    round: u32,
+    epoch: u64,
+    repo: &str,
+    ticket: &str,
+    bases: &[String],
+    lease_until: i64,
+    secret: &str,
+    now: u64,
+) -> String {
+    sign(
+        &RunClaims {
+            sub: person.to_string(),
+            team_id: team.to_string(),
+            device: device.to_string(),
+            run: run.to_string(),
+            round,
+            epoch,
+            repo: repo.to_ascii_lowercase(),
+            ticket: ticket.to_string(),
+            tools: runner_api::run::RUN_TOOLS
+                .iter()
+                .map(|t| t.to_string())
+                .collect(),
+            bases: bases.to_vec(),
+            aud: RUN_AUDIENCE.to_string(),
+            iat: now,
+            exp: lease_until.max(0) as u64,
+        },
+        secret,
+    )
+}
+
+pub fn read_run(token: &str, secret: &str, now: u64) -> Option<RunClaims> {
+    read::<RunClaims>(token, RUN_AUDIENCE, secret, now)
+}
+
+/// sha256 hex of a secret, as stored.
+pub fn hash(secret: &str) -> String {
+    hex::encode(Sha256::digest(secret.as_bytes()))
+}
+
+/// A new random secret with a prefix (32 bytes, base64url).
+pub fn secret(prefix: &str) -> String {
+    use base64::Engine;
+    use rand::RngCore;
+    let mut b = [0u8; 32];
+    rand::rng().fill_bytes(&mut b);
+    format!(
+        "{prefix}{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
+    )
+}
+
+/// Four digits for the consent page and the terminal to show.
+pub fn match_code() -> String {
+    use rand::Rng;
+    format!("{:04}", rand::rng().random_range(0..10_000))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: &str = "test-secret-at-least-thirty-two-bytes!";
+    const NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn each_token_is_only_itself() {
+        let r = issue_runner("USER#p", "TEAM#l", "dev1", S, NOW);
+        assert_eq!(read_runner(&r, S, NOW + 10).unwrap().device, "dev1");
+        assert!(read_run(&r, S, NOW).is_none());
+        assert!(read_runner(&r, S, NOW + runner_api::enrol::ACCESS_SECS).is_none());
+        assert!(read_runner(&r, "another-secret-at-least-thirty-two!", NOW).is_none());
+        let t = issue_run(
+            "USER#p",
+            "TEAM#l",
+            "dev1",
+            "RUN1",
+            2,
+            7,
+            "Larkspur/Checkout",
+            "SHOP-412",
+            &[],
+            (NOW + 180) as i64,
+            S,
+            NOW,
+        );
+        let c = read_run(&t, S, NOW + 1).unwrap();
+        assert_eq!(
+            (c.round, c.epoch, c.repo.as_str()),
+            (2, 7, "larkspur/checkout")
+        );
+        assert!(c.tools.iter().any(|t| t == "report_step"));
+        assert!(!c.tools.iter().any(|t| t == "start_run"));
+        assert!(read_runner(&t, S, NOW).is_none());
+        // It dies with the lease.
+        assert!(read_run(&t, S, NOW + 180).is_none());
+        // A session or MCP token is neither.
+        let grant = super::super::mcp::run_grant(&c, "priya@larkspur.example", &Default::default());
+        let mcp = crate::mcp_oauth::issue_access(
+            &grant,
+            &Default::default(),
+            "https://api.example.org",
+            S,
+            NOW,
+        )
+        .unwrap();
+        assert!(read_run(&mcp, S, NOW).is_none());
+        assert!(read_runner(&mcp, S, NOW).is_none());
+    }
+
+    #[test]
+    fn secrets_and_codes() {
+        let a = secret(REFRESH_PREFIX);
+        assert!(a.starts_with("chr_") && a.len() > 40);
+        assert_ne!(a, secret(REFRESH_PREFIX));
+        assert_eq!(match_code().len(), 4);
+        assert_eq!(hash("x").len(), 64);
+    }
+}

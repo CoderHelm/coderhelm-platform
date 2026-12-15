@@ -1,0 +1,444 @@
+//! Where a started run goes, decided once at the hand-off after the plan
+//! and before any code: the assignee's machine (`route::decide`), or the
+//! cloud as today. Every run records its executor and the reason.
+//!
+//! A local run writes what the machine works from (the brief), keeps the
+//! ticket message so the cloud can go on later, puts a waiting round for
+//! the person's machines and ends the step: the machine takes it, or the
+//! cloud does when the wait is over (`super::tick`).
+
+use common::local_runs::api::machines::{Executor, LocalState, RouteReason};
+use common::local_runs::api::run::{Brief, Limits, PlanTask, RoundKind};
+use common::local_runs::route::{Decision, Override};
+use common::local_runs::store::{action, Tables, Work};
+use common::local_runs::{Tick, TickMessage};
+use tracing::{info, warn};
+
+use super::{n, now, s, tables};
+use crate::clients::github::GitHubClient;
+use crate::models::TicketMessage;
+use crate::passes::plan::PlanResult;
+use crate::WorkerState;
+
+/// The first round of a run on a machine.
+pub(crate) const FIRST_ROUND: u32 = 1;
+
+/// What the hand-off decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HandOff {
+    /// The cloud goes on, as today.
+    Cloud,
+    /// A machine takes the run: the step ends here.
+    Local,
+}
+
+/// The ticket's assignee and the one-off override the message carries.
+pub(crate) fn assignee_of(msg: &TicketMessage) -> (String, Option<Override>) {
+    let id = msg.assignee_id.clone().unwrap_or_default();
+    let over = match msg.route_override.as_deref() {
+        Some("local") | Some("wait_for_machine") => Some(Override::Local),
+        Some("cloud") => Some(Override::Cloud),
+        _ => None,
+    };
+    (id, over)
+}
+
+/// The plan's tasks as the brief carries them: one per checklist line.
+pub(crate) fn plan_tasks(tasks: &str) -> Vec<PlanTask> {
+    let mut out = Vec::new();
+    for line in tasks.lines() {
+        let t = line.trim();
+        let Some(rest) = t
+            .strip_prefix("- [ ]")
+            .or_else(|| t.strip_prefix("- [x]"))
+            .or_else(|| t.strip_prefix("- [X]"))
+        else {
+            continue;
+        };
+        let title = rest.trim();
+        if title.is_empty() {
+            continue;
+        }
+        let files = crate::passes::feature::plan_files::planned_files(t)
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+        out.push(PlanTask {
+            id: format!("t{}", out.len() + 1),
+            title: common::truncate_str(title, 400).to_string(),
+            detail: String::new(),
+            files,
+            done: t.starts_with("- [x]") || t.starts_with("- [X]"),
+        });
+    }
+    out
+}
+
+/// The files the brief lets the round change: every file the plan names.
+pub(crate) fn plan_scope(tasks: &[PlanTask]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for f in tasks.iter().flat_map(|t| t.files.iter()) {
+        if !out.contains(f) {
+            out.push(f.clone());
+        }
+    }
+    out
+}
+
+/// The round limits from the team's policy, with the repository's own check
+/// commands.
+pub(crate) fn limits(
+    p: &common::local_runs::api::policy::LocalRunsPolicy,
+    commands: Vec<String>,
+) -> Limits {
+    Limits {
+        max_turns: p.max_turns,
+        wall_minutes: p.wall_minutes,
+        stall_minutes: p.stall_minutes,
+        model: String::new(),
+        commands,
+    }
+}
+
+/// When the cloud takes a waiting round: `(fallback_at, hold_until)`.
+/// A wait of minutes ends then; `wait` (no minutes) holds up to the team's
+/// longest hold.
+pub(crate) fn wait_until(d: &Decision, max_hold_hours: u32, now: i64) -> (i64, i64) {
+    match d.wait_minutes {
+        Some(Some(m)) => (now + i64::from(m) * 60, 0),
+        Some(None) => (0, now + i64::from(max_hold_hours.max(1)) * 3600),
+        // A ready machine: offered now, and the team's default wait for
+        // it to claim.
+        None => (now + 10 * 60, 0),
+    }
+}
+
+/// The moment the round's wait for a machine ends.
+pub(crate) fn due_at(w: &Work) -> i64 {
+    if w.fallback_at > 0 {
+        w.fallback_at
+    } else {
+        w.hold_until
+    }
+}
+
+/// The hand-off: decides, records the route, and for a local run writes
+/// the brief, the ticket and the waiting round. `Cloud` on anything that
+/// can't be written (the cloud goes on).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn at_plan(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    github: &GitHubClient,
+    plan: &PlanResult,
+    branch: &str,
+) -> HandOff {
+    let t = tables(state);
+    // Decided once per run: a continuation (the cloud after a machine, or
+    // a later step) never routes again.
+    match t.run_local(&msg.team_id, run_id).await {
+        Ok(Some(r)) if r.route_reason.is_some() => return HandOff::Cloud,
+        Ok(_) => {}
+        Err(e) => {
+            warn!(run_id, error = %e, "Local runs: the run wasn't read; the cloud goes on");
+            return HandOff::Cloud;
+        }
+    }
+    let (assignee_id, over) = assignee_of(msg);
+    let a = super::assign(
+        state,
+        github,
+        &msg.team_id,
+        &msg.repo_owner,
+        &msg.repo_name,
+        &assignee_id,
+        "",
+        over,
+        over == Some(Override::Local),
+    )
+    .await;
+    if let Some(m) = &a.member {
+        let _ = t
+            .set_run(&msg.team_id, run_id, &[("assignee_id", s(&m.user_id))])
+            .await;
+    }
+    let mut d = a.decision.clone();
+    let (Some(policy), Some(person)) = (a.policy.as_ref(), a.member.as_ref()) else {
+        super::record_route(state, &msg.team_id, run_id, Executor::Cloud, d.reason, None).await;
+        return HandOff::Cloud;
+    };
+    if d.executor == Executor::Local {
+        let waiting = a
+            .works
+            .iter()
+            .filter(|w| w.person_id == person.user_id && w.state == "queued")
+            .count() as u32;
+        let free: u32 = super::machines_of(&a.devices, &a.works, &person.user_id)
+            .iter()
+            .map(|m| m.free_slots.saturating_sub(m.busy))
+            .sum();
+        let p = &policy.local_runs;
+        if super::queue_spill(p.queue, p.queue_cap, waiting, free) {
+            d = Decision {
+                executor: Executor::Cloud,
+                reason: RouteReason::RoundCap,
+                device: None,
+                wait_minutes: None,
+            };
+        }
+    }
+    if d.executor == Executor::Cloud {
+        super::record_route(state, &msg.team_id, run_id, Executor::Cloud, d.reason, None).await;
+        return HandOff::Cloud;
+    }
+    match offer(state, msg, run_id, github, plan, branch, &d, policy, person).await {
+        Ok(()) => HandOff::Local,
+        Err(e) => {
+            warn!(run_id, error = %e, "Local runs: the round couldn't be offered; the cloud goes on");
+            super::record_route(
+                state,
+                &msg.team_id,
+                run_id,
+                Executor::Cloud,
+                RouteReason::RunnerNotReady,
+                None,
+            )
+            .await;
+            HandOff::Cloud
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn offer(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    github: &GitHubClient,
+    plan: &PlanResult,
+    branch: &str,
+    d: &Decision,
+    policy: &common::agent_policy::TeamPolicy,
+    person: &super::Member,
+) -> Result<(), String> {
+    let t = tables(state);
+    let (owner, repo) = (&msg.repo_owner, &msg.repo_name);
+    let base_sha = github
+        .get_ref(owner, repo, &msg.base_branch)
+        .await
+        .map_err(|e| format!("the base branch's head wasn't read ({e})"))?;
+    let tasks = plan_tasks(&plan.tasks);
+    let probe =
+        crate::passes::dep_fix::probe_steps(github, msg, &base_sha, plan_scope(&tasks)).await;
+    let commands: Vec<String> = probe.steps.iter().map(|s| s.cmd.clone()).collect();
+    let mut rules = crate::passes::load_rules(state, msg).await;
+    if !msg.team_instructions.trim().is_empty() {
+        rules.push(msg.team_instructions.clone());
+    }
+    // A run that picks up answers to an earlier run's questions is offered
+    // as the answer's round, with the answers in its brief.
+    let kind = if msg.answers.is_empty() {
+        RoundKind::Initial
+    } else {
+        RoundKind::Answer
+    };
+    let brief = Brief {
+        run_id: run_id.to_string(),
+        round: FIRST_ROUND,
+        kind,
+        ticket_key: msg.ticket_id.clone(),
+        ticket_title: msg.title.clone(),
+        ticket_body: msg.body.clone(),
+        repo: format!("{owner}/{repo}"),
+        base_branch: msg.base_branch.clone(),
+        base_sha: base_sha.clone(),
+        plan_summary: common::truncate_str(&plan.proposal, 4000).to_string(),
+        scope: plan_scope(&tasks),
+        plan: tasks,
+        fix: None,
+        answers: msg
+            .answers
+            .iter()
+            .map(|a| common::local_runs::api::run::Answered {
+                question: a.question.clone(),
+                answer: a.answer.clone(),
+            })
+            .collect(),
+        team_rules: rules,
+        limits: limits(&policy.local_runs, commands),
+    };
+    write_round(state, &t, msg, run_id, &brief, d, policy, person, kind).await?;
+    let _ = t
+        .set_run(
+            &msg.team_id,
+            run_id,
+            &[
+                ("local_branch", s(branch)),
+                ("assignee_id", s(&person.user_id)),
+            ],
+        )
+        .await;
+    info!(run_id, person = %person.user_id, "Local runs: the run waits for the assignee's machine");
+    crate::passes::add_progress_note(
+        state,
+        &msg.team_id,
+        run_id,
+        &format!(
+            "Planned. {}'s machine writes the code with their Claude account; CoderHelm checks it again before anything is pushed.",
+            super::person_label(person)
+        ),
+    )
+    .await;
+    Ok(())
+}
+
+/// Writes a round for the person's machines: the brief, the message the
+/// cloud goes on from, the waiting round, the route and the first check.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn write_round(
+    state: &WorkerState,
+    t: &Tables,
+    msg: &TicketMessage,
+    run_id: &str,
+    brief: &Brief,
+    d: &Decision,
+    policy: &common::agent_policy::TeamPolicy,
+    person: &super::Member,
+    kind: RoundKind,
+) -> Result<(), String> {
+    let team = &msg.team_id;
+    t.put_blob(&Tables::blob_key(team, run_id, brief.round, "brief"), brief)
+        .await?;
+    // The run's own ticket message, kept once for the cloud to go on from
+    // (a fix round's is a smaller one, never kept over it).
+    if !matches!(
+        kind,
+        RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix
+    ) {
+        t.put_blob(&Tables::blob_key(team, run_id, 0, "ticket"), msg)
+            .await?;
+    }
+    let at = now();
+    let (fallback_at, hold_until) = wait_until(d, policy.local_runs.max_hold_hours, at);
+    let w = Work {
+        team_id: team.clone(),
+        person_id: person.user_id.clone(),
+        run_id: run_id.to_string(),
+        round: brief.round,
+        kind: Some(kind),
+        repo: brief.repo.clone(),
+        ticket_key: msg.ticket_id.clone(),
+        installation_id: msg.installation_id,
+        state: "queued".into(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        fallback_at,
+        hold_until,
+        ..Default::default()
+    };
+    t.put_work(&w).await?;
+    let st = if d.device.is_some() {
+        LocalState::Queued
+    } else {
+        LocalState::WaitingForMachine
+    };
+    t.set_route(team, run_id, Executor::Local, d.reason, Some(st))
+        .await?;
+    t.set_run(
+        team,
+        run_id,
+        &[
+            ("local_fallback_at", n(due_at(&w))),
+            ("runner_person", s(&person.user_id)),
+            ("runner_person_name", s(&super::person_label(person))),
+        ],
+    )
+    .await?;
+    t.audit(
+        team,
+        "system",
+        action::LOCAL_RUN_OFFERED,
+        run_id,
+        &format!("round {} {}", brief.round, kind.as_str()),
+    )
+    .await;
+    let epoch = t
+        .run_local(team, run_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|r| r.lease.epoch)
+        .unwrap_or(0);
+    let tick = TickMessage {
+        team_id: team.clone(),
+        run_id: run_id.to_string(),
+        round: brief.round,
+        tick: Tick::Check { epoch },
+    };
+    super::send_tick(state, &tick, super::next_check_delay(due_at(&w), at)).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLAN: &str = "## Tasks\n\
+        - [ ] [modify] src/cart/total.ts: round the total once\n\
+        - [x] [create] src/cart/total.test.ts: cover the rounding\n\
+        Some prose that is not a task.\n";
+
+    #[test]
+    fn the_brief_carries_one_task_per_checklist_line_and_its_files() {
+        let tasks = plan_tasks(PLAN);
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].id, "t1");
+        assert_eq!(tasks[0].files, vec!["src/cart/total.ts".to_string()]);
+        assert!(!tasks[0].done);
+        assert!(tasks[1].done);
+        assert_eq!(
+            plan_scope(&tasks),
+            vec![
+                "src/cart/total.ts".to_string(),
+                "src/cart/total.test.ts".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn the_wait_is_minutes_a_hold_or_the_default_for_a_ready_machine() {
+        let d = |w: Option<Option<u32>>| Decision {
+            executor: Executor::Local,
+            reason: RouteReason::AssigneeRunner,
+            device: None,
+            wait_minutes: w,
+        };
+        assert_eq!(wait_until(&d(Some(Some(10))), 16, 1000), (1600, 0));
+        assert_eq!(wait_until(&d(Some(None)), 16, 1000), (0, 1000 + 16 * 3600));
+        assert_eq!(wait_until(&d(None), 16, 1000), (1600, 0));
+        let w = Work {
+            fallback_at: 0,
+            hold_until: 77,
+            ..Default::default()
+        };
+        assert_eq!(due_at(&w), 77);
+    }
+
+    #[test]
+    fn the_override_and_the_assignee_come_from_the_message() {
+        let mut m: TicketMessage = serde_json::from_value(serde_json::json!({
+            "team_id": "TEAM#larkspur", "installation_id": 1, "source": "github",
+            "ticket_id": "SHOP-412", "title": "t", "body": "b",
+            "repo_owner": "larkspur", "repo_name": "checkout", "issue_number": 0,
+            "sender": "priya"
+        }))
+        .unwrap();
+        assert_eq!(assignee_of(&m), (String::new(), None));
+        m.assignee_id = Some("USER#priya".into());
+        m.route_override = Some("cloud".into());
+        assert_eq!(
+            assignee_of(&m),
+            ("USER#priya".to_string(), Some(Override::Cloud))
+        );
+    }
+}

@@ -1859,6 +1859,26 @@ async fn evaluate(
         decision = decide_gate(&view);
     }
 
+    // Work written on a person's machine is the person's: it merges only
+    // with someone else's approval, their write access and no gate flag
+    // (`local_run::merge_rule`).
+    if decision.action == Action::Merge {
+        if let Some(line) = super::local_run::merge_rule::check(
+            state,
+            github,
+            &msg.team_id,
+            owner,
+            repo,
+            msg.pr_number,
+            &view.approvals.approved_by,
+        )
+        .await
+        {
+            decision.action = Action::WaitForPeople;
+            decision.state = STATE_WAITING_APPROVAL;
+            decision.lines.push((Mark::Waiting, line));
+        }
+    }
     // What the gate waits on, for the run page: the first item not done.
     let detail = decision
         .lines

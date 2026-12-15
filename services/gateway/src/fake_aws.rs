@@ -9,7 +9,7 @@
 //! queries on a key (and `begins_with` on the sort key), the update and
 //! condition expressions those paths write (`SET`, `REMOVE`, `ADD`,
 //! `if_not_exists`, `attribute_exists`, `attribute_not_exists`, `=`, `<>`,
-//! `<`, `>`, `AND`, `OR`, brackets) and transactions that write nothing when any
+//! `<`, `>`, `<=`, `>=`, `AND`, `OR`, brackets) and transactions that write nothing when any
 //! condition fails. Anything it doesn't understand (an operation, a
 //! condition, an expression) is recorded, answered with an error, and fails
 //! the test when the stand-in is dropped: a test can't pass on a fake laxer
@@ -581,7 +581,7 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
     {
         return attr(n).is_none();
     }
-    for op in ["<>", ">", "<", "="] {
+    for op in ["<>", ">=", "<=", ">", "<", "="] {
         if let Some((l, r)) = e.split_once(op) {
             let (l, r) = (l.trim(), r.trim());
             let plain_name = |n: &str| {
@@ -595,8 +595,21 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
             let (have, want) = (attr(l), c.value(r));
             return match op {
                 "<>" => have.as_ref() != Some(&want),
-                "<" => have.is_some_and(|h| num(&h) < num(&want)),
-                ">" => have.is_some_and(|h| num(&h) > num(&want)),
+                ">=" | "<=" | "<" | ">" => have.is_some_and(|h| {
+                    // Strings compare as strings (sort keys), numbers as numbers.
+                    let ord = match (h["S"].as_str(), want["S"].as_str()) {
+                        (Some(a), Some(b)) => a.cmp(b),
+                        _ => num(&h)
+                            .partial_cmp(&num(&want))
+                            .unwrap_or(std::cmp::Ordering::Equal),
+                    };
+                    match op {
+                        ">=" => ord.is_ge(),
+                        "<=" => ord.is_le(),
+                        "<" => ord.is_lt(),
+                        _ => ord.is_gt(),
+                    }
+                }),
                 _ => have.as_ref() == Some(&want),
             };
         }
@@ -955,7 +968,7 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
                     .strip_prefix("begins_with(")
                     .and_then(|a| a.split_once(','))
                     .map(|(a, _)| a)
-                    .unwrap_or_else(|| second.split('=').next().unwrap_or("sk"));
+                    .unwrap_or_else(|| second.split(['=', '<', '>']).next().unwrap_or("sk"));
                 sort = c.name(name);
             } else if let Some(idx) = req["IndexName"].as_str() {
                 sort = format!("{idx}sk");

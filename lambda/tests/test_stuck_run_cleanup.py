@@ -241,6 +241,50 @@ class StepQueued(unittest.TestCase):
         self.assertFalse(sweep.step_queued({"updated_at": self.at(30)}, self.NOW))
 
 
+class LocalWait(unittest.TestCase):
+    NOW = StepQueued.NOW
+
+    def ts(self, minutes_from_now):
+        return int((self.NOW + sweep.timedelta(minutes=minutes_from_now)).timestamp())
+
+    def at(self, minutes_ago):
+        return (self.NOW - sweep.timedelta(minutes=minutes_ago)).isoformat()
+
+    def test_a_cloud_run_is_never_held_here(self):
+        run = {"executor": "cloud", "local_state": "running", "lease_until": self.ts(5)}
+        self.assertFalse(sweep.local_wait(run, self.NOW))
+
+    def test_a_run_waiting_for_its_machine_within_its_fallback_is_left_alone(self):
+        for state in ("queued", "offered", "waiting_for_machine", "awaiting_start"):
+            run = {"executor": "local", "local_state": state, "local_fallback_at": self.ts(10)}
+            self.assertTrue(sweep.local_wait(run, self.NOW), state)
+
+    def test_a_live_lease_is_left_alone(self):
+        run = {"executor": "local", "local_state": "running", "lease_until": self.ts(2)}
+        self.assertTrue(sweep.local_wait(run, self.NOW))
+
+    def test_past_its_wait_and_the_grace_it_is_swept(self):
+        run = {
+            "executor": "local",
+            "local_state": "running",
+            "lease_until": self.ts(-120),
+            "local_fallback_at": self.ts(-120),
+            "updated_at": self.at(120),
+        }
+        self.assertFalse(sweep.local_wait(run, self.NOW))
+
+    def test_a_run_waiting_on_its_person_waits_a_bounded_time(self):
+        run = {"executor": "local", "local_state": "limit", "updated_at": self.at(60)}
+        self.assertTrue(sweep.local_wait(run, self.NOW))
+        old = {"executor": "local", "local_state": "needs_answer", "updated_at": self.at(60 * 80)}
+        self.assertFalse(sweep.local_wait(old, self.NOW))
+
+    def test_a_run_that_finished_or_moved_is_not_waiting(self):
+        for state in ("pushed", "moved_to_cloud", "check_failed", "refused"):
+            run = {"executor": "local", "local_state": state, "lease_until": self.ts(5)}
+            self.assertFalse(sweep.local_wait(run, self.NOW), state)
+
+
 class PlanOwed(unittest.TestCase):
     NOW = StepQueued.NOW
 

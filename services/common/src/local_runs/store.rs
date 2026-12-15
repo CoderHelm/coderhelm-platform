@@ -1,0 +1,1268 @@
+//! Where local runs are kept, and the conditional writes that make the
+//! lease a fence.
+//!
+//! Settings table, under the team's key unless said otherwise:
+//! - `RUNNER#<device>`: a machine (its person, name, state, refresh token
+//!   hash, last heartbeat). `pk = RUNNER#<device>, sk = RUNNER` points a
+//!   device id at its team (for token refresh).
+//! - `pk = RUNNER_ENROL#<request>, sk = RUNNER_ENROL`: a consent request
+//!   waiting for the person (10 minutes).
+//! - `LOCAL_PERSON#<user>`: the person's settings.
+//! - `LOCAL_WORK#<user>#<run>`: a round waiting for, offered to or held by
+//!   one of the person's machines. Gone when the round ends there.
+//!
+//! Runs table, on the run record: `executor`, `route_reason`,
+//! `local_state`, the lease (`lease_epoch`, `lease_holder`, `lease_until`),
+//! the round (`local_round`, `local_round_kind`), the progress fence
+//! (`local_seq`, `local_diff_hash`), `local_base_sha`, the machine
+//! (`runner_device`, `runner_person`, `runner_person_name`,
+//! `runner_machine`), `local_fallback_at`, `local_resets_at`, `local_gate`,
+//! `local_trust`, `local_rounds`.
+//!
+//! Events table: progress summaries under the run (`run_events`), sort key
+//! `LOCAL#<round>#<seq>`.
+//!
+//! Bucket: `local-runs/<team>/<run>/<round>/brief.json` (what a round works
+//! from) and `.../upload.json` (the gate's accepted commits).
+
+use std::collections::HashMap;
+
+use aws_sdk_dynamodb::types::{AttributeValue, ReturnValue};
+use aws_sdk_dynamodb::Client;
+use serde::{Deserialize, Serialize};
+
+use super::lease::{Lease, FENCE_CONDITION};
+use runner_api::machines::{Executor, LocalState, RouteReason};
+use runner_api::poll::PollRequest;
+use runner_api::run::RoundKind;
+
+type Item = HashMap<String, AttributeValue>;
+
+pub const RUNNER_PREFIX: &str = "RUNNER#";
+pub const ENROL_PREFIX: &str = "RUNNER_ENROL#";
+pub const PERSON_PREFIX: &str = "LOCAL_PERSON#";
+pub const WORK_PREFIX: &str = "LOCAL_WORK#";
+pub const EVENT_PREFIX: &str = "LOCAL#";
+
+/// The tables and bucket local runs use.
+#[derive(Clone)]
+pub struct Tables {
+    pub dynamo: Client,
+    pub s3: aws_sdk_s3::Client,
+    pub settings: String,
+    pub runs: String,
+    pub events: String,
+    pub bucket: String,
+}
+
+fn s(v: &str) -> AttributeValue {
+    AttributeValue::S(v.to_string())
+}
+fn n(v: impl ToString) -> AttributeValue {
+    AttributeValue::N(v.to_string())
+}
+fn gs(i: &Item, k: &str) -> String {
+    i.get(k)
+        .and_then(|v| v.as_s().ok())
+        .cloned()
+        .unwrap_or_default()
+}
+fn gn(i: &Item, k: &str) -> i64 {
+    i.get(k)
+        .and_then(|v| v.as_n().ok())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+fn failed_condition<E: std::fmt::Debug>(e: &aws_sdk_dynamodb::error::SdkError<E>) -> bool {
+    format!("{e:?}").contains("ConditionalCheckFailed")
+}
+
+/// A write that may lose a race.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Write {
+    Done,
+    /// The condition didn't hold (the lease moved, the offer is gone).
+    Refused,
+}
+
+// ── Machines ────────────────────────────────────────────────────────────
+
+/// A machine.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Device {
+    pub device_id: String,
+    pub team_id: String,
+    pub person_id: String,
+    pub person_name: String,
+    pub machine_name: String,
+    pub os: runner_api::Os,
+    pub os_user: String,
+    pub arch: String,
+    pub created_at: String,
+    /// `active` or `removed`.
+    pub state: String,
+    pub removed_reason: String,
+    /// Paused from the dashboard.
+    pub paused: bool,
+    pub refresh_hash: String,
+    /// Epoch seconds the refresh token lasts to (7 days from last use).
+    pub refresh_until: i64,
+    /// Epoch seconds of the last heartbeat.
+    pub last_seen: i64,
+    /// The last heartbeat as sent.
+    pub beat: Option<PollRequest>,
+    #[serde(default)]
+    pub session: ConsentSession,
+}
+
+/// How the person was signed in when they allowed the machine: the
+/// machine's calls get the same member checks a session of theirs gets
+/// (sessions ended after `since`, their Okta or Microsoft link).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ConsentSession {
+    /// Epoch seconds of the consent.
+    #[serde(default)]
+    pub since: u64,
+    #[serde(default)]
+    pub via_okta: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub okta_sub: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entra: Option<String>,
+}
+
+impl Device {
+    pub fn active(&self) -> bool {
+        self.state == "active"
+    }
+
+    fn from_item(i: &Item) -> Option<Self> {
+        let mut d: Device = serde_json::from_str(&gs(i, "data")).ok()?;
+        d.state = gs(i, "state");
+        d.paused = i
+            .get("paused")
+            .and_then(|v| v.as_bool().ok())
+            .copied()
+            .unwrap_or(false);
+        d.refresh_hash = gs(i, "refresh_hash");
+        d.refresh_until = gn(i, "refresh_until");
+        d.last_seen = gn(i, "last_seen");
+        d.beat = serde_json::from_str(&gs(i, "beat")).ok();
+        Some(d)
+    }
+
+    /// As the router sees it.
+    pub fn for_route(&self, busy: u32) -> super::route::Machine {
+        let beat = self.beat.clone().unwrap_or_default();
+        super::route::Machine {
+            device_id: self.device_id.clone(),
+            last_seen: self.last_seen,
+            readiness: beat.readiness.clone(),
+            ready_repos: beat
+                .repos
+                .iter()
+                .filter(|r| r.ready)
+                .map(|r| r.repo.to_ascii_lowercase())
+                .collect(),
+            unready_repos: beat
+                .repos
+                .iter()
+                .filter(|r| !r.ready)
+                .map(|r| r.repo.to_ascii_lowercase())
+                .collect(),
+            free_slots: beat.free_slots,
+            paused: self.paused || beat.paused,
+            removed: !self.active(),
+            claude_version: beat.claude.version.clone(),
+            runner_version: beat.runner_version.clone(),
+            auth: beat.claude.auth,
+            busy,
+        }
+    }
+}
+
+impl Tables {
+    /// Save a new machine and its team pointer.
+    pub async fn put_device(&self, d: &Device) -> Result<(), String> {
+        let mut base = d.clone();
+        base.beat = None;
+        let data = serde_json::to_string(&base).map_err(err)?;
+        self.dynamo
+            .put_item()
+            .table_name(&self.settings)
+            .item("pk", s(&d.team_id))
+            .item("sk", s(&format!("{RUNNER_PREFIX}{}", d.device_id)))
+            .item("record_type", s("runner"))
+            .item("data", s(&data))
+            .item("state", s(&d.state))
+            .item("paused", AttributeValue::Bool(d.paused))
+            .item("person_id", s(&d.person_id))
+            .item("refresh_hash", s(&d.refresh_hash))
+            .item("refresh_until", n(d.refresh_until))
+            .item("last_seen", n(d.last_seen))
+            .condition_expression("attribute_not_exists(pk)")
+            .send()
+            .await
+            .map_err(err)?;
+        self.dynamo
+            .put_item()
+            .table_name(&self.settings)
+            .item("pk", s(&format!("{RUNNER_PREFIX}{}", d.device_id)))
+            .item("sk", s("RUNNER"))
+            .item("team_id", s(&d.team_id))
+            .send()
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    pub async fn device(&self, team: &str, device: &str) -> Result<Option<Device>, String> {
+        let r = self
+            .dynamo
+            .get_item()
+            .table_name(&self.settings)
+            .key("pk", s(team))
+            .key("sk", s(&format!("{RUNNER_PREFIX}{device}")))
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(err)?;
+        Ok(r.item().and_then(Device::from_item))
+    }
+
+    /// The team a device belongs to.
+    pub async fn device_team(&self, device: &str) -> Result<Option<String>, String> {
+        let r = self
+            .dynamo
+            .get_item()
+            .table_name(&self.settings)
+            .key("pk", s(&format!("{RUNNER_PREFIX}{device}")))
+            .key("sk", s("RUNNER"))
+            .send()
+            .await
+            .map_err(err)?;
+        Ok(r.item().map(|i| gs(i, "team_id")).filter(|t| !t.is_empty()))
+    }
+
+    /// Every machine of the team (removed ones included).
+    pub async fn devices(&self, team: &str) -> Result<Vec<Device>, String> {
+        Ok(self
+            .query_prefix(&self.settings, team, RUNNER_PREFIX)
+            .await?
+            .iter()
+            .filter_map(Device::from_item)
+            .collect())
+    }
+
+    /// A heartbeat: only while the machine is active.
+    pub async fn beat(
+        &self,
+        team: &str,
+        device: &str,
+        beat: &PollRequest,
+        now: i64,
+    ) -> Result<Write, String> {
+        let data = serde_json::to_string(beat).map_err(err)?;
+        let r = self
+            .dynamo
+            .update_item()
+            .table_name(&self.settings)
+            .key("pk", s(team))
+            .key("sk", s(&format!("{RUNNER_PREFIX}{device}")))
+            .update_expression("SET beat = :b, last_seen = :t")
+            .condition_expression("#st = :active")
+            .expression_attribute_names("#st", "state")
+            .expression_attribute_values(":b", s(&data))
+            .expression_attribute_values(":t", n(now))
+            .expression_attribute_values(":active", s("active"))
+            .send()
+            .await;
+        cond(r)
+    }
+
+    /// Swap the refresh token: only from the current one, while active.
+    pub async fn rotate_refresh(
+        &self,
+        team: &str,
+        device: &str,
+        old_hash: &str,
+        new_hash: &str,
+        until: i64,
+    ) -> Result<Write, String> {
+        let r = self
+            .dynamo
+            .update_item()
+            .table_name(&self.settings)
+            .key("pk", s(team))
+            .key("sk", s(&format!("{RUNNER_PREFIX}{device}")))
+            .update_expression("SET refresh_hash = :new, refresh_until = :u")
+            .condition_expression("#st = :active AND refresh_hash = :old")
+            .expression_attribute_names("#st", "state")
+            .expression_attribute_values(":new", s(new_hash))
+            .expression_attribute_values(":old", s(old_hash))
+            .expression_attribute_values(":u", n(until))
+            .expression_attribute_values(":active", s("active"))
+            .send()
+            .await;
+        cond(r)
+    }
+
+    /// Remove a machine: it can never call again, and its next contact
+    /// answers a wipe.
+    pub async fn remove_device(
+        &self,
+        team: &str,
+        device: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        self.dynamo
+            .update_item()
+            .table_name(&self.settings)
+            .key("pk", s(team))
+            .key("sk", s(&format!("{RUNNER_PREFIX}{device}")))
+            .update_expression("SET #st = :removed, removed_reason = :r, refresh_hash = :none")
+            .condition_expression("attribute_exists(pk)")
+            .expression_attribute_names("#st", "state")
+            .expression_attribute_values(":removed", s("removed"))
+            .expression_attribute_values(":r", s(reason))
+            .expression_attribute_values(":none", s(""))
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(err)
+    }
+
+    pub async fn set_device_paused(
+        &self,
+        team: &str,
+        device: &str,
+        paused: bool,
+    ) -> Result<Write, String> {
+        let r = self
+            .dynamo
+            .update_item()
+            .table_name(&self.settings)
+            .key("pk", s(team))
+            .key("sk", s(&format!("{RUNNER_PREFIX}{device}")))
+            .update_expression("SET paused = :p")
+            .condition_expression("#st = :active")
+            .expression_attribute_names("#st", "state")
+            .expression_attribute_values(":p", AttributeValue::Bool(paused))
+            .expression_attribute_values(":active", s("active"))
+            .send()
+            .await;
+        cond(r)
+    }
+
+    // ── Consent requests ────────────────────────────────────────────────
+
+    pub async fn put_enrol(&self, e: &Enrol) -> Result<(), String> {
+        let data = serde_json::to_string(e).map_err(err)?;
+        self.dynamo
+            .put_item()
+            .table_name(&self.settings)
+            .item("pk", s(&format!("{ENROL_PREFIX}{}", e.request_id)))
+            .item("sk", s("RUNNER_ENROL"))
+            .item("data", s(&data))
+            .item("state", s(&e.state))
+            .item("ttl", n(e.expires + 3600))
+            .condition_expression("attribute_not_exists(pk)")
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(err)
+    }
+
+    pub async fn enrol(&self, request_id: &str) -> Result<Option<Enrol>, String> {
+        let r = self
+            .dynamo
+            .get_item()
+            .table_name(&self.settings)
+            .key("pk", s(&format!("{ENROL_PREFIX}{request_id}")))
+            .key("sk", s("RUNNER_ENROL"))
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(err)?;
+        Ok(r.item().and_then(|i| {
+            let mut e: Enrol = serde_json::from_str(&gs(i, "data")).ok()?;
+            e.state = gs(i, "state");
+            Some(e)
+        }))
+    }
+
+    /// Move a request from `from` to its new state (data replaced), once.
+    pub async fn update_enrol(&self, e: &Enrol, from: &str) -> Result<Write, String> {
+        let data = serde_json::to_string(e).map_err(err)?;
+        let r = self
+            .dynamo
+            .update_item()
+            .table_name(&self.settings)
+            .key("pk", s(&format!("{ENROL_PREFIX}{}", e.request_id)))
+            .key("sk", s("RUNNER_ENROL"))
+            .update_expression("SET #st = :to, #d = :data")
+            .condition_expression("#st = :from")
+            .expression_attribute_names("#st", "state")
+            .expression_attribute_names("#d", "data")
+            .expression_attribute_values(":to", s(&e.state))
+            .expression_attribute_values(":from", s(from))
+            .expression_attribute_values(":data", s(&data))
+            .send()
+            .await;
+        cond(r)
+    }
+
+    // ── The person's settings ───────────────────────────────────────────
+
+    pub async fn settings_of(
+        &self,
+        team: &str,
+        person: &str,
+    ) -> Result<runner_api::machines::PersonSettings, String> {
+        let r = self
+            .dynamo
+            .get_item()
+            .table_name(&self.settings)
+            .key("pk", s(team))
+            .key("sk", s(&format!("{PERSON_PREFIX}{person}")))
+            .send()
+            .await
+            .map_err(err)?;
+        Ok(r.item()
+            .and_then(|i| serde_json::from_str(&gs(i, "data")).ok())
+            .unwrap_or_default())
+    }
+
+    /// Save, only over the version read (`expect`); the saved one is
+    /// `expect + 1`.
+    pub async fn save_settings(
+        &self,
+        team: &str,
+        person: &str,
+        set: &runner_api::machines::PersonSettings,
+        expect: u64,
+    ) -> Result<Write, String> {
+        let mut v = set.clone();
+        v.version = expect + 1;
+        let data = serde_json::to_string(&v).map_err(err)?;
+        let mut q = self
+            .dynamo
+            .put_item()
+            .table_name(&self.settings)
+            .item("pk", s(team))
+            .item("sk", s(&format!("{PERSON_PREFIX}{person}")))
+            .item("data", s(&data))
+            .item("version", n(v.version));
+        q = if expect == 0 {
+            q.condition_expression("attribute_not_exists(pk) OR version = :v")
+                .expression_attribute_values(":v", n(0))
+        } else {
+            q.condition_expression("version = :v")
+                .expression_attribute_values(":v", n(expect))
+        };
+        cond(q.send().await)
+    }
+
+    // ── Work waiting for a person's machine ─────────────────────────────
+
+    pub async fn put_work(&self, w: &Work) -> Result<(), String> {
+        let data = serde_json::to_string(w).map_err(err)?;
+        self.dynamo
+            .put_item()
+            .table_name(&self.settings)
+            .item("pk", s(&w.team_id))
+            .item("sk", s(&w.key()))
+            .item("data", s(&data))
+            .item("offer_id", s(&w.offer_id))
+            .item("offer_device", s(&w.offer_device))
+            .item("offer_until", n(w.offer_until))
+            .item("work_state", s(&w.state))
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(err)
+    }
+
+    /// The person's waiting, offered and held rounds, oldest first.
+    pub async fn works(&self, team: &str, person: &str) -> Result<Vec<Work>, String> {
+        let mut v: Vec<Work> = self
+            .query_prefix(&self.settings, team, &format!("{WORK_PREFIX}{person}#"))
+            .await?
+            .iter()
+            .filter_map(Work::from_item)
+            .collect();
+        v.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        Ok(v)
+    }
+
+    /// Every waiting round of the team.
+    pub async fn team_works(&self, team: &str) -> Result<Vec<Work>, String> {
+        Ok(self
+            .query_prefix(&self.settings, team, WORK_PREFIX)
+            .await?
+            .iter()
+            .filter_map(Work::from_item)
+            .collect())
+    }
+
+    pub async fn work(&self, team: &str, person: &str, run: &str) -> Result<Option<Work>, String> {
+        let r = self
+            .dynamo
+            .get_item()
+            .table_name(&self.settings)
+            .key("pk", s(team))
+            .key("sk", s(&format!("{WORK_PREFIX}{person}#{run}")))
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(err)?;
+        Ok(r.item().and_then(Work::from_item))
+    }
+
+    /// Offer a waiting round to a device, unless a live offer or a claim
+    /// stands.
+    pub async fn offer(
+        &self,
+        w: &Work,
+        device: &str,
+        offer_id: &str,
+        until: i64,
+        now: i64,
+    ) -> Result<Write, String> {
+        let mut next = w.clone();
+        next.state = "offered".into();
+        next.offer_id = offer_id.to_string();
+        next.offer_device = device.to_string();
+        next.offer_until = until;
+        let data = serde_json::to_string(&next).map_err(err)?;
+        let r = self
+            .dynamo
+            .update_item()
+            .table_name(&self.settings)
+            .key("pk", s(&w.team_id))
+            .key("sk", s(&w.key()))
+            .update_expression("SET #d = :d, offer_id = :o, offer_device = :dev, offer_until = :u, work_state = :st")
+            .condition_expression("work_state = :queued OR (work_state = :offered AND offer_until < :now)")
+            .expression_attribute_names("#d", "data")
+            .expression_attribute_values(":d", s(&data))
+            .expression_attribute_values(":o", s(offer_id))
+            .expression_attribute_values(":dev", s(device))
+            .expression_attribute_values(":u", n(until))
+            .expression_attribute_values(":st", s("offered"))
+            .expression_attribute_values(":queued", s("queued"))
+            .expression_attribute_values(":offered", s("offered"))
+            .expression_attribute_values(":now", n(now))
+            .send()
+            .await;
+        cond(r)
+    }
+
+    /// Claim an offer: only the device it was offered to, in time.
+    pub async fn take_offer(
+        &self,
+        w: &Work,
+        device: &str,
+        offer_id: &str,
+        now: i64,
+    ) -> Result<Write, String> {
+        let mut next = w.clone();
+        next.state = "claimed".into();
+        next.device = device.to_string();
+        let data = serde_json::to_string(&next).map_err(err)?;
+        let r = self
+            .dynamo
+            .update_item()
+            .table_name(&self.settings)
+            .key("pk", s(&w.team_id))
+            .key("sk", s(&w.key()))
+            .update_expression("SET #d = :d, work_state = :claimed")
+            .condition_expression(
+                "work_state = :offered AND offer_id = :o AND offer_device = :dev AND offer_until >= :now",
+            )
+            .expression_attribute_names("#d", "data")
+            .expression_attribute_values(":d", s(&data))
+            .expression_attribute_values(":claimed", s("claimed"))
+            .expression_attribute_values(":offered", s("offered"))
+            .expression_attribute_values(":o", s(offer_id))
+            .expression_attribute_values(":dev", s(device))
+            .expression_attribute_values(":now", n(now))
+            .send()
+            .await;
+        cond(r)
+    }
+
+    pub async fn delete_work(&self, team: &str, person: &str, run: &str) -> Result<(), String> {
+        self.dynamo
+            .delete_item()
+            .table_name(&self.settings)
+            .key("pk", s(team))
+            .key("sk", s(&format!("{WORK_PREFIX}{person}#{run}")))
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(err)
+    }
+
+    // ── The run record: route and lease ─────────────────────────────────
+
+    /// A run's local side, from its record.
+    pub async fn run_local(&self, team: &str, run: &str) -> Result<Option<RunRecord>, String> {
+        let r = self
+            .dynamo
+            .get_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(err)?;
+        Ok(r.item().map(RunRecord::from_item))
+    }
+
+    /// Record where a run goes and why.
+    pub async fn set_route(
+        &self,
+        team: &str,
+        run: &str,
+        executor: Executor,
+        reason: RouteReason,
+        state: Option<LocalState>,
+    ) -> Result<(), String> {
+        let mut q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .expression_attribute_values(":x", s(executor_str(executor)))
+            .expression_attribute_values(":r", s(reason.as_str()))
+            .condition_expression("attribute_exists(run_id)");
+        q = match state {
+            Some(st) => q
+                .update_expression("SET executor = :x, route_reason = :r, local_state = :st")
+                .expression_attribute_values(":st", s(state_str(st))),
+            None => q.update_expression("SET executor = :x, route_reason = :r REMOVE local_state"),
+        };
+        q.send().await.map(|_| ()).map_err(err)
+    }
+
+    /// Set fields on a run with no fence (server-side moves).
+    pub async fn set_run(
+        &self,
+        team: &str,
+        run: &str,
+        sets: &[(&str, AttributeValue)],
+    ) -> Result<(), String> {
+        if sets.is_empty() {
+            return Ok(());
+        }
+        let (expr, names, values) = set_parts(sets);
+        let mut q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .update_expression(expr)
+            .condition_expression("attribute_exists(run_id)");
+        for (k, v) in names {
+            q = q.expression_attribute_names(k, v);
+        }
+        for (k, v) in values {
+            q = q.expression_attribute_values(k, v);
+        }
+        q.send().await.map(|_| ()).map_err(err)
+    }
+
+    /// A round's claim: the epoch goes up by one, only while nobody holds
+    /// a live lease. Answers the new lease.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn claim_lease(
+        &self,
+        team: &str,
+        run: &str,
+        holder: &str,
+        round: u32,
+        kind: RoundKind,
+        now: i64,
+        extra: &[(&str, AttributeValue)],
+    ) -> Result<Option<Lease>, String> {
+        let mut expr = "SET lease_holder = :h, lease_until = :u, local_round = :rd, local_round_kind = :rk, local_seq = :zero, local_diff_hash = :empty ADD lease_epoch :one".to_string();
+        let (more, names, values) = set_parts(extra);
+        if !extra.is_empty() {
+            let more = more.trim_start_matches("SET ");
+            expr = expr.replacen("SET ", &format!("SET {more}, "), 1);
+        }
+        let mut q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .update_expression(expr)
+            .condition_expression(
+                "attribute_exists(run_id) AND (attribute_not_exists(lease_holder) OR lease_holder = :empty OR lease_until < :now)",
+            )
+            .expression_attribute_values(":h", s(holder))
+            .expression_attribute_values(":u", n(now + runner_api::LEASE_SECS))
+            .expression_attribute_values(":rd", n(round))
+            .expression_attribute_values(":rk", s(kind.as_str()))
+            .expression_attribute_values(":zero", n(0))
+            .expression_attribute_values(":empty", s(""))
+            .expression_attribute_values(":one", n(1))
+            .expression_attribute_values(":now", n(now))
+            .return_values(ReturnValue::AllNew);
+        for (k, v) in names {
+            q = q.expression_attribute_names(k, v);
+        }
+        for (k, v) in values {
+            q = q.expression_attribute_values(k, v);
+        }
+        match q.send().await {
+            Ok(o) => {
+                let i = o.attributes().cloned().unwrap_or_default();
+                Ok(Some(RunRecord::from_item(&i).lease))
+            }
+            Err(e) if failed_condition(&e) => Ok(None),
+            Err(e) => Err(err(aws_sdk_dynamodb::error::DisplayErrorContext(&e))),
+        }
+    }
+
+    /// A write fenced by the lease: refused unless `holder` holds `epoch`.
+    pub async fn fenced(
+        &self,
+        team: &str,
+        run: &str,
+        holder: &str,
+        epoch: u64,
+        sets: &[(&str, AttributeValue)],
+        extra_condition: Option<(&str, Vec<(&str, AttributeValue)>)>,
+    ) -> Result<Write, String> {
+        let (expr, names, values) = set_parts(sets);
+        let mut condition = FENCE_CONDITION.to_string();
+        let mut q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .update_expression(expr);
+        for (k, v) in super::lease::fence_condition(holder, epoch) {
+            q = q.expression_attribute_values(k, v);
+        }
+        if let Some((c, vals)) = extra_condition {
+            condition = format!("{condition} AND {c}");
+            for (k, v) in vals {
+                q = q.expression_attribute_values(k, v);
+            }
+        }
+        q = q.condition_expression(condition);
+        for (k, v) in names {
+            q = q.expression_attribute_names(k, v);
+        }
+        for (k, v) in values {
+            q = q.expression_attribute_values(k, v);
+        }
+        cond(q.send().await)
+    }
+
+    /// Renew the holder's lease (a heartbeat).
+    pub async fn renew(
+        &self,
+        team: &str,
+        run: &str,
+        holder: &str,
+        epoch: u64,
+        now: i64,
+    ) -> Result<Write, String> {
+        self.fenced(
+            team,
+            run,
+            holder,
+            epoch,
+            &[("lease_until", n(now + runner_api::LEASE_SECS))],
+            None,
+        )
+        .await
+    }
+
+    /// Give the lease back.
+    pub async fn release(
+        &self,
+        team: &str,
+        run: &str,
+        holder: &str,
+        epoch: u64,
+        sets: &[(&str, AttributeValue)],
+    ) -> Result<Write, String> {
+        let mut all: Vec<(&str, AttributeValue)> =
+            vec![("lease_holder", s("")), ("lease_until", n(0))];
+        all.extend(sets.iter().cloned());
+        self.fenced(team, run, holder, epoch, &all, None).await
+    }
+
+    /// Take the run from whoever holds it (the cloud, a removal, the kill
+    /// switch): the epoch moves on, fencing out the old holder. `seen` is
+    /// the epoch read before deciding; a newer one means someone else
+    /// moved first.
+    pub async fn take_over(
+        &self,
+        team: &str,
+        run: &str,
+        seen: u64,
+        holder: &str,
+        now: i64,
+        sets: &[(&str, AttributeValue)],
+    ) -> Result<Write, String> {
+        let (more, names, values) = set_parts(sets);
+        let mut expr = "SET lease_holder = :h, lease_until = :u ADD lease_epoch :one".to_string();
+        if !sets.is_empty() {
+            expr = expr.replacen(
+                "SET ",
+                &format!("SET {}, ", more.trim_start_matches("SET ")),
+                1,
+            );
+        }
+        let mut q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.runs)
+            .key("team_id", s(team))
+            .key("run_id", s(run))
+            .update_expression(expr)
+            .expression_attribute_values(":h", s(holder))
+            .expression_attribute_values(":u", n(now + runner_api::LEASE_SECS))
+            .expression_attribute_values(":one", n(1))
+            .expression_attribute_values(":seen", n(seen));
+        q = if seen == 0 {
+            q.condition_expression("attribute_exists(run_id) AND (attribute_not_exists(lease_epoch) OR lease_epoch = :seen)")
+        } else {
+            q.condition_expression("lease_epoch = :seen")
+        };
+        for (k, v) in names {
+            q = q.expression_attribute_names(k, v);
+        }
+        for (k, v) in values {
+            q = q.expression_attribute_values(k, v);
+        }
+        cond(q.send().await)
+    }
+
+    // ── Progress ────────────────────────────────────────────────────────
+
+    pub async fn put_event(
+        &self,
+        team: &str,
+        run: &str,
+        round: u32,
+        e: &runner_api::progress::Event,
+    ) -> Result<(), String> {
+        let data = serde_json::to_string(e).map_err(err)?;
+        let ttl = chrono::Utc::now().timestamp() + 30 * 86_400;
+        crate::run_events::put(
+            &self.dynamo,
+            &self.events,
+            team,
+            run,
+            &format!("{EVENT_PREFIX}{round:04}#{:010}", e.seq),
+        )
+        .item("data", s(&data))
+        .item("ttl", n(ttl))
+        .send()
+        .await
+        .map(|_| ())
+        .map_err(err)
+    }
+
+    /// A round's summaries, oldest first.
+    pub async fn events(
+        &self,
+        team: &str,
+        run: &str,
+        round: u32,
+    ) -> Result<Vec<runner_api::progress::Event>, String> {
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let mut out = Vec::new();
+        let mut start = None;
+        loop {
+            let r = crate::run_events::query(
+                &self.dynamo,
+                &self.events,
+                run,
+                &format!("{EVENT_PREFIX}{round:04}#"),
+            )
+            .set_exclusive_start_key(start)
+            .send()
+            .await
+            .map_err(err)?;
+            for i in r.items() {
+                if crate::run_events::owned_by(i, team, &today) {
+                    if let Ok(e) = serde_json::from_str(&gs(i, "data")) {
+                        out.push(e);
+                    }
+                }
+            }
+            start = r.last_evaluated_key().cloned();
+            if start.is_none() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    // ── Blobs ───────────────────────────────────────────────────────────
+
+    pub fn blob_key(team: &str, run: &str, round: u32, name: &str) -> String {
+        let team = team.trim_start_matches("TEAM#");
+        format!("local-runs/{team}/{run}/{round}/{name}.json")
+    }
+
+    pub async fn put_blob<T: Serialize>(&self, key: &str, v: &T) -> Result<(), String> {
+        let body = serde_json::to_vec(v).map_err(err)?;
+        self.s3
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .content_type("application/json")
+            .server_side_encryption(aws_sdk_s3::types::ServerSideEncryption::Aes256)
+            .body(body.into())
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|e| err(aws_sdk_s3::error::DisplayErrorContext(&e)))
+    }
+
+    pub async fn blob<T: serde::de::DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, String> {
+        match self
+            .s3
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+        {
+            Ok(o) => {
+                let b = o.body.collect().await.map_err(err)?.into_bytes();
+                Ok(serde_json::from_slice(&b).ok())
+            }
+            Err(e) => {
+                if format!("{e:?}").contains("NoSuchKey") {
+                    Ok(None)
+                } else {
+                    Err(err(aws_sdk_s3::error::DisplayErrorContext(&e)))
+                }
+            }
+        }
+    }
+
+    pub async fn delete_blob(&self, key: &str) {
+        let _ = self
+            .s3
+            .delete_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await;
+    }
+
+    // ── Audit ───────────────────────────────────────────────────────────
+
+    /// One audit row (the agent activity log, kept 90 days).
+    pub async fn audit(&self, team: &str, actor: &str, action: &str, run: &str, detail: &str) {
+        use crate::agent_policy::audit::{ActorKind, Event};
+        use crate::agent_policy::store::PolicyStore;
+        let kind = if actor.starts_with("runner:") || actor == "system" {
+            ActorKind::System
+        } else {
+            ActorKind::Person
+        };
+        let e = Event::new(actor, kind, action, "ok")
+            .run(run)
+            .detail(detail);
+        crate::agent_policy::store::DynamoStore::new(self.dynamo.clone(), self.settings.clone())
+            .audit(team, e)
+            .await;
+    }
+
+    async fn query_prefix(&self, table: &str, pk: &str, prefix: &str) -> Result<Vec<Item>, String> {
+        let mut out = Vec::new();
+        let mut start = None;
+        loop {
+            let r = self
+                .dynamo
+                .query()
+                .table_name(table)
+                .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
+                .expression_attribute_values(":pk", s(pk))
+                .expression_attribute_values(":p", s(prefix))
+                .set_exclusive_start_key(start)
+                .consistent_read(true)
+                .send()
+                .await
+                .map_err(err)?;
+            out.extend(r.items().iter().cloned());
+            start = r.last_evaluated_key().cloned();
+            if start.is_none() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The audit actions local runs write.
+pub mod action {
+    pub const RUNNER_REGISTERED: &str = "runner_registered";
+    pub const RUNNER_REVOKED: &str = "runner_revoked";
+    pub const LOCAL_RUN_OFFERED: &str = "local_run_offered";
+    pub const LOCAL_RUN_CLAIMED: &str = "local_run_claimed";
+    pub const LOCAL_RUN_ROUND: &str = "local_run_round";
+    pub const LOCAL_RUN_FINISHED: &str = "local_run_finished";
+    pub const LOCAL_RUN_FELL_BACK: &str = "local_run_fell_back";
+    pub const UPLOAD_REFUSED: &str = "upload_refused";
+    pub const RUN_TOKEN_CALL: &str = "run_token_call";
+    pub const POLICY_CHANGED: &str = "local_runs_policy_changed";
+    pub const KILL_SWITCH: &str = "local_runs_paused";
+    pub const RUNNER_ALLOWED: &str = "runner_allowed";
+    pub const RUNNER_DENIED: &str = "runner_denied";
+    pub const RUNNER_PAUSED: &str = "runner_paused";
+    pub const START_APPROVED: &str = "local_run_start_approved";
+    pub const WHERE_CHOSEN: &str = "local_run_where";
+    pub const HELD_DECIDED: &str = "local_run_held_files";
+    pub const RUNNER_REPORT: &str = "runner_report";
+    pub const RATED: &str = "local_run_rated";
+}
+
+fn cond<T, E: std::fmt::Debug + std::fmt::Display + std::error::Error + 'static>(
+    r: Result<
+        T,
+        aws_sdk_dynamodb::error::SdkError<E, aws_sdk_dynamodb::config::http::HttpResponse>,
+    >,
+) -> Result<Write, String> {
+    match r {
+        Ok(_) => Ok(Write::Done),
+        Err(e) if failed_condition(&e) => Ok(Write::Refused),
+        Err(e) => Err(err(aws_sdk_dynamodb::error::DisplayErrorContext(&e))),
+    }
+}
+
+type Parts<'a> = (String, Vec<(String, String)>, Vec<(String, AttributeValue)>);
+
+/// `SET #a0 = :a0, ...` for the given fields (names always aliased, so a
+/// reserved word is safe).
+fn set_parts<'a>(sets: &[(&'a str, AttributeValue)]) -> Parts<'a> {
+    let mut names = Vec::new();
+    let mut values = Vec::new();
+    let mut parts = Vec::new();
+    for (i, (k, v)) in sets.iter().enumerate() {
+        names.push((format!("#a{i}"), k.to_string()));
+        values.push((format!(":a{i}"), v.clone()));
+        parts.push(format!("#a{i} = :a{i}"));
+    }
+    (format!("SET {}", parts.join(", ")), names, values)
+}
+
+pub fn executor_str(e: Executor) -> &'static str {
+    match e {
+        Executor::Cloud => "cloud",
+        Executor::Local => "local",
+    }
+}
+
+pub fn state_str(s: LocalState) -> &'static str {
+    match serde_json::to_value(s) {
+        Ok(serde_json::Value::String(v)) => match v.as_str() {
+            "queued" => "queued",
+            "awaiting_start" => "awaiting_start",
+            "offered" => "offered",
+            "waiting_for_machine" => "waiting_for_machine",
+            "running" => "running",
+            "uploading" => "uploading",
+            "checking" => "checking",
+            "check_failed" => "check_failed",
+            "needs_answer" => "needs_answer",
+            "limit" => "limit",
+            "stopped_reporting" => "stopped_reporting",
+            "held_files" => "held_files",
+            "refused" => "refused",
+            "moved_to_cloud" => "moved_to_cloud",
+            _ => "pushed",
+        },
+        _ => "",
+    }
+}
+
+pub fn parse_state(v: &str) -> Option<LocalState> {
+    serde_json::from_value(serde_json::Value::String(v.to_string())).ok()
+}
+
+pub fn parse_kind(v: &str) -> RoundKind {
+    serde_json::from_value(serde_json::Value::String(v.to_string())).unwrap_or(RoundKind::Initial)
+}
+
+/// A consent request.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Enrol {
+    pub request_id: String,
+    pub secret_hash: String,
+    pub match_code: String,
+    pub machine_name: String,
+    pub os: runner_api::Os,
+    pub os_user: String,
+    pub arch: String,
+    pub runner_version: String,
+    /// `pending`, `allowed`, `denied`, `taken` (tokens handed out).
+    pub state: String,
+    pub expires: i64,
+    pub last_poll: i64,
+    pub team_id: String,
+    pub team_name: String,
+    pub person_id: String,
+    pub person_name: String,
+    pub device_id: String,
+    #[serde(default)]
+    pub session: ConsentSession,
+}
+
+/// The gate's accepted commits, kept in the bucket for the landing (a
+/// final upload, `upload-<id>`) or for whoever goes on (`checkpoint`, named
+/// by the run's `local_checkpoint`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Accepted {
+    pub base_sha: String,
+    pub repo: String,
+    pub installation_id: u64,
+    pub person_id: String,
+    pub commits: Vec<AcceptedCommit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AcceptedCommit {
+    pub message: String,
+    pub files: Vec<runner_api::upload::FileChange>,
+}
+
+/// A round waiting for, offered to, or held by one of a person's machines.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Work {
+    pub team_id: String,
+    pub person_id: String,
+    pub run_id: String,
+    pub round: u32,
+    pub kind: Option<RoundKind>,
+    pub repo: String,
+    pub ticket_key: String,
+    pub installation_id: u64,
+    /// `queued`, `offered`, `claimed`.
+    pub state: String,
+    pub offer_id: String,
+    pub offer_device: String,
+    pub offer_until: i64,
+    /// The machine that claimed it.
+    pub device: String,
+    pub created_at: String,
+    /// Epoch seconds the cloud takes it if no machine has; 0 under `wait`
+    /// (then `hold_until`).
+    pub fallback_at: i64,
+    pub hold_until: i64,
+    /// The person pressed Start on the dashboard (they ask before each
+    /// start): offers carry `approved`.
+    #[serde(default)]
+    pub start_approved: bool,
+}
+
+impl Work {
+    pub fn key(&self) -> String {
+        format!("{WORK_PREFIX}{}#{}", self.person_id, self.run_id)
+    }
+
+    pub fn kind(&self) -> RoundKind {
+        self.kind.unwrap_or(RoundKind::Initial)
+    }
+
+    fn from_item(i: &Item) -> Option<Self> {
+        let mut w: Work = serde_json::from_str(&gs(i, "data")).ok()?;
+        w.state = gs(i, "work_state");
+        w.offer_id = gs(i, "offer_id");
+        w.offer_device = gs(i, "offer_device");
+        w.offer_until = gn(i, "offer_until");
+        Some(w)
+    }
+}
+
+/// A run record's local side.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RunRecord {
+    pub run_id: String,
+    pub status: String,
+    pub executor: Executor,
+    pub route_reason: Option<RouteReason>,
+    pub state: Option<LocalState>,
+    pub lease: Lease,
+    pub round: u32,
+    pub kind: RoundKind,
+    pub seq: u64,
+    pub diff_hash: String,
+    pub base_sha: String,
+    pub device: String,
+    pub person: String,
+    pub person_name: String,
+    pub machine_name: String,
+    pub fallback_at: i64,
+    pub resets_at: String,
+    pub trust: String,
+    pub gate: Vec<runner_api::upload::GateNote>,
+    pub rounds: Vec<runner_api::machines::RoundView>,
+    pub repo: String,
+    pub ticket_key: String,
+    pub assignee_id: String,
+    pub held_upload: String,
+}
+
+impl RunRecord {
+    pub fn from_item(i: &Item) -> Self {
+        RunRecord {
+            run_id: gs(i, "run_id"),
+            status: gs(i, "status"),
+            executor: if gs(i, "executor") == "local" {
+                Executor::Local
+            } else {
+                Executor::Cloud
+            },
+            route_reason: RouteReason::parse(&gs(i, "route_reason")),
+            state: parse_state(&gs(i, "local_state")),
+            lease: Lease {
+                epoch: gn(i, "lease_epoch").max(0) as u64,
+                holder: gs(i, "lease_holder"),
+                until: gn(i, "lease_until"),
+            },
+            round: gn(i, "local_round").max(0) as u32,
+            kind: parse_kind(&gs(i, "local_round_kind")),
+            seq: gn(i, "local_seq").max(0) as u64,
+            diff_hash: gs(i, "local_diff_hash"),
+            base_sha: gs(i, "local_base_sha"),
+            device: gs(i, "runner_device"),
+            person: gs(i, "runner_person"),
+            person_name: gs(i, "runner_person_name"),
+            machine_name: gs(i, "runner_machine"),
+            fallback_at: gn(i, "local_fallback_at"),
+            resets_at: gs(i, "local_resets_at"),
+            trust: gs(i, "local_trust"),
+            gate: serde_json::from_str(&gs(i, "local_gate")).unwrap_or_default(),
+            rounds: serde_json::from_str(&gs(i, "local_rounds")).unwrap_or_default(),
+            repo: format!("{}/{}", gs(i, "repo_owner"), gs(i, "repo_name"))
+                .trim_matches('/')
+                .to_string(),
+            ticket_key: gs(i, "ticket_id"),
+            assignee_id: gs(i, "assignee_id"),
+            held_upload: gs(i, "local_held_upload"),
+        }
+    }
+}

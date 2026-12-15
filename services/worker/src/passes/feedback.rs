@@ -1061,6 +1061,38 @@ Rules:
         }
         r
     };
+    // A fresh round may run on the assignee's machine
+    // (`local_run::fix_route`); while a machine works on this run's round,
+    // the feedback waits its turn.
+    if msg.round_attempt == 0 && prior.is_none() && held_work.is_none() {
+        let kind = if ci_only {
+            common::local_runs::api::run::RoundKind::CiFix
+        } else {
+            common::local_runs::api::run::RoundKind::HumanReview
+        };
+        let ticket_msg = run_ticket_message(&msg, &ticket, base.clone());
+        match super::local_run::fix_route::route_round(
+            state,
+            &github,
+            &ticket_msg,
+            &msg.run_id,
+            &branch,
+            kind,
+            &formatted,
+            changed_files.clone(),
+            &msg.trigger_author,
+            &crate::models::WorkerMessage::Feedback(msg.clone()),
+        )
+        .await
+        {
+            super::local_run::fix_route::Routed::Cloud => {}
+            super::local_run::fix_route::Routed::Local => return Ok(()),
+            super::local_run::fix_route::Routed::Busy => {
+                let _ = send_delayed_feedback(state, &msg, 300).await;
+                return Ok(());
+            }
+        }
+    }
     // The round writes its checkpoints to its own WIP branch; the pull
     // request gets one commit when the round is done.
     feedback_round.wip_branch = super::round::open_wip(
@@ -3707,6 +3739,8 @@ async fn handle_wrong_repo(
         answers: Vec::new(),
         related: Vec::new(),
         new_run_id: None,
+        assignee_id: None,
+        route_override: None,
         followup_of: None,
         after_merge: false,
         merged_note: None,
@@ -4326,6 +4360,8 @@ fn run_ticket_message(
         answers: Vec::new(),
         related: Vec::new(),
         new_run_id: None,
+        assignee_id: None,
+        route_override: None,
         followup_of: None,
         after_merge: false,
         merged_note: None,
@@ -5049,4 +5085,15 @@ mod graph_tests {
         }
         assert!(system.contains("graph_callers"));
     }
+}
+
+/// Sends feedback again after `delay_seconds`: the cloud runs a round a
+/// person's machine didn't take, or the feedback waits for the machine's
+/// round (`local_run::fix_route`).
+pub(crate) async fn feedback_again(
+    state: &WorkerState,
+    msg: &FeedbackMessage,
+    delay_seconds: i32,
+) -> bool {
+    send_delayed_feedback(state, msg, delay_seconds).await
 }

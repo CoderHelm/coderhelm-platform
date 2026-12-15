@@ -25,6 +25,7 @@ const ALLOWED: &[(&str, &str)] = &[
     ("installer/lib/hybrid.mjs", "hybrid: the hosted API's default URL"),
     ("lambda/native-helper/handler.py", "hybrid: the hosted API's default URL, called only on stack delete to release a registered install's address"),
     ("lambda/updater/handler.py", "hybrid: the hosted API's default URL, used for update notices only when an admin chose email through CoderHelm"),
+    ("services/runner/src/home.rs", "the runner is a laptop binary with no install config: the hosted API is its default server until setup is given --server (the install script and a self-hosted install's copy of it pass one)"),
     ("installer/lib/util.mjs", "telemetry endpoint, off unless the admin turns it on"),
 ];
 

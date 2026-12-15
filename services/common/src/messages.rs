@@ -27,6 +27,12 @@ pub struct WeeklySummaryTestMessage {
 pub enum WorkerMessage {
     #[serde(rename = "ticket")]
     Ticket(TicketMessage),
+    /// A local run's round was uploaded and taken by the gate: rebuild,
+    /// check and push it (`crate::local_runs::LandMessage`).
+    LocalLand(crate::local_runs::LandMessage),
+    /// A local run's wait, lease or move to the cloud
+    /// (`crate::local_runs::TickMessage`), self-scheduled.
+    LocalTick(crate::local_runs::TickMessage),
     #[serde(rename = "tool_proposals")]
     ToolProposals(ToolProposalsMessage),
     #[serde(rename = "hidden_suggest")]
@@ -588,7 +594,9 @@ impl WorkerMessage {
             WorkerMessage::RunWaiting(_)
             | WorkerMessage::RoleReadsWait(_)
             | WorkerMessage::AgentResumeSweep
-            | WorkerMessage::SelfHealSweep => f::RUN,
+            | WorkerMessage::SelfHealSweep
+            | WorkerMessage::LocalLand(_)
+            | WorkerMessage::LocalTick(_) => f::RUN,
             // A pull request after it opened: bringing its base in, writing
             // its description again, its merge, its release and the check
             // after it.
@@ -660,6 +668,8 @@ impl WorkerMessage {
                 .map(|r| (t.team_id.as_str(), r)),
             WorkerMessage::Feedback(m) => Some((m.team_id.as_str(), m.run_id.as_str())),
             WorkerMessage::Resume(m) => Some((m.team_id.as_str(), m.run_id.as_str())),
+            WorkerMessage::LocalLand(m) => Some((m.team_id.as_str(), m.run_id.as_str())),
+            WorkerMessage::LocalTick(m) => Some((m.team_id.as_str(), m.run_id.as_str())),
             WorkerMessage::ToolProposals(_)
             | WorkerMessage::HiddenSuggest(_)
             | WorkerMessage::Onboard(_)
@@ -1530,6 +1540,14 @@ pub struct TicketMessage {
     /// that picks the answers up). A continuation keeps its own id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_run_id: Option<String>,
+    /// The ticket's assignee as a member's user id, when the tracker's
+    /// account is linked to one (local runs route to their machine).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee_id: Option<String>,
+    /// A one-off choice of where this ticket runs ("local" | "cloud" |
+    /// "wait_for_machine"), made on Give to CoderHelm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_override: Option<String>,
     /// The source ticket, when this ticket is a follow-up CoderHelm filed
     /// (`followup_tickets`): a run on it files no follow-ups of its own.
     /// Empty when it is known to be one but not from where.
@@ -1666,6 +1684,8 @@ impl Default for TicketMessage {
             answers: Vec::new(),
             related: Vec::new(),
             new_run_id: None,
+            assignee_id: None,
+            route_override: None,
             followup_of: None,
             after_merge: false,
             merged_note: None,

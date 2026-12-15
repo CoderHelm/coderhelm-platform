@@ -24,10 +24,6 @@
 //! in test and fixture files, private keys and long random values (tests
 //! keep generated keys there). Provider tokens count everywhere.
 
-use std::sync::LazyLock;
-
-use regex::Regex;
-
 // ── Guarded paths ──────────────────────────────────────────────────────────
 
 /// A path CoderHelm never changes on its own.
@@ -108,286 +104,9 @@ impl std::error::Error for PathRefused {}
 
 // ── Secrets ────────────────────────────────────────────────────────────────
 
-/// One secret found: where and what kind, never the value.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SecretHit {
-    pub path: String,
-    /// 1-based.
-    pub line: usize,
-    pub kind: &'static str,
-}
-
-impl SecretHit {
-    pub fn said(&self) -> String {
-        format!("`{}` line {} ({})", self.path, self.line, self.kind)
-    }
-}
-
-/// Provider tokens: their shape alone says what they are.
-static PROVIDER: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
-    [
-        (
-            "an AWS access key",
-            r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b",
-        ),
-        (
-            "a GitHub token",
-            r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b",
-        ),
-        ("a GitHub token", r"\bgithub_pat_[A-Za-z0-9_]{60,}\b"),
-        ("a Slack token", r"\bxox[abposr]-[A-Za-z0-9-]{10,}"),
-        (
-            "a Slack webhook",
-            r"https://hooks\.slack\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]{16,}",
-        ),
-        ("an Anthropic API key", r"\bsk-ant-[A-Za-z0-9_-]{32,}"),
-        ("a Stripe live key", r"\b(?:sk|rk)_live_[A-Za-z0-9]{20,}"),
-    ]
-    .into_iter()
-    .map(|(k, r)| (k, Regex::new(r).expect("provider pattern")))
-    .collect()
-});
-
-/// The first line of a private key block.
-static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----")
-        .expect("private key pattern")
-});
-
-/// A line of a key's base64 body.
-static KEY_BODY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9+/=]{40,}$").expect("key body pattern"));
-
-/// Words in a name that say it holds a secret.
-const SECRET_NAME: &str = r"[A-Za-z0-9_.-]*(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credential|auth[_-]?key)[A-Za-z0-9_.-]*";
-
-/// `name = "value"`, `name: 'value'`, `"name": "value"` in any file.
-static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(
-        r#"(?i)["']?{SECRET_NAME}["']?\s*(?::=|=>|[:=])\s*["'`]([^"'`\s]{{20,}})["'`]"#
-    ))
-    .expect("quoted pattern")
-});
-
-/// `NAME=value` and `name: value` in a dotenv, properties, ini or YAML file.
-static UNQUOTED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(
-        r#"(?i)^\s*(?:export\s+)?{SECRET_NAME}\s*[:=]\s*([A-Za-z0-9+/=_.\-]{{20,}})\s*$"#
-    ))
-    .expect("unquoted pattern")
-});
-
-/// Lockfiles: their hashes are long random strings, never secrets.
-const LOCKFILES: &[&str] = &[
-    "package-lock.json",
-    "npm-shrinkwrap.json",
-    "yarn.lock",
-    "pnpm-lock.yaml",
-    "bun.lock",
-    "bun.lockb",
-    "Cargo.lock",
-    "poetry.lock",
-    "Pipfile.lock",
-    "uv.lock",
-    "Gemfile.lock",
-    "composer.lock",
-    "go.sum",
-    "mix.lock",
-    "pubspec.lock",
-    "Podfile.lock",
-    "packages.lock.json",
-    "flake.lock",
-    ".terraform.lock.hcl",
-];
-
-fn base_name(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
-}
-
-pub fn is_lockfile(path: &str) -> bool {
-    let base = base_name(path);
-    LOCKFILES.contains(&base) || base.ends_with(".lock")
-}
-
-/// Folder names that hold tests and their fixtures.
-const TEST_DIRS: &[&str] = &[
-    "test",
-    "tests",
-    "__tests__",
-    "spec",
-    "specs",
-    "fixtures",
-    "__fixtures__",
-    "testdata",
-    "test-data",
-    "test_data",
-    "__mocks__",
-    "mocks",
-    "e2e",
-];
-
-/// A test or a fixture, by its path.
-pub fn is_fixture_path(path: &str) -> bool {
-    let low = path.to_ascii_lowercase();
-    let base = base_name(&low);
-    let mut dirs = low.split('/').rev().skip(1);
-    super::is_test_file(&low)
-        || base.starts_with("test_")
-        || base.ends_with("_test.go")
-        || base.ends_with("_test.py")
-        || base.ends_with("_spec.rb")
-        || dirs.any(|d| TEST_DIRS.contains(&d))
-}
-
-/// A file read for `NAME=value` lines without quotes.
-fn plain_config(path: &str) -> bool {
-    let base = base_name(path).to_ascii_lowercase();
-    base.starts_with(".env")
-        || base.ends_with(".env")
-        || [".properties", ".ini", ".cfg", ".conf", ".yml", ".yaml"]
-            .iter()
-            .any(|e| base.ends_with(e))
-}
-
-/// Words a placeholder or a documented example holds.
-const PLACEHOLDER_WORDS: &[&str] = &[
-    "example",
-    "sample",
-    "dummy",
-    "fake",
-    "placeholder",
-    "changeme",
-    "change_me",
-    "your_",
-    "your-",
-    "yourkey",
-    "redacted",
-    "notreal",
-    "not_real",
-    "xxxx",
-    "****",
-    "0000000000",
-    "1234567890",
-    "abcdefghij",
-];
-
-/// A value that is a placeholder, a reference to somewhere else, or too
-/// plain to be a secret.
-fn placeholder(value: &str) -> bool {
-    let low = value.to_ascii_lowercase();
-    if PLACEHOLDER_WORDS.iter().any(|w| low.contains(w)) {
-        return true;
-    }
-    // A reference, not a value: `${VAR}`, `{{ secrets.X }}`, `<token>`,
-    // `process.env.X`, `$X`.
-    if ["${", "{{", "<", "env.", "$"]
-        .iter()
-        .any(|m| value.contains(m))
-    {
-        return true;
-    }
-    let distinct: std::collections::BTreeSet<char> = value.chars().collect();
-    distinct.len() < 8
-}
-
-/// Bits per character.
-fn entropy(value: &str) -> f64 {
-    let mut counts = std::collections::HashMap::new();
-    for c in value.chars() {
-        *counts.entry(c).or_insert(0usize) += 1;
-    }
-    let n = value.chars().count() as f64;
-    counts
-        .values()
-        .map(|&c| {
-            let p = c as f64 / n;
-            -p * p.log2()
-        })
-        .sum()
-}
-
-/// A long random value: letters and digits mixed, and as random as a
-/// generated key (an identifier, a path or a sentence is not).
-fn random_value(value: &str) -> bool {
-    let has_digit = value.chars().any(|c| c.is_ascii_digit());
-    let has_alpha = value.chars().any(|c| c.is_ascii_alphabetic());
-    let path_like = value.contains("://") || value.matches('/').count() > 2;
-    value.len() >= 20 && has_digit && has_alpha && !path_like && entropy(value) >= 3.5
-}
-
-/// The secrets in `content` (a file at `path` as it would be committed).
-pub fn secret_hits(path: &str, content: &str) -> Vec<SecretHit> {
-    if is_lockfile(path) {
-        return Vec::new();
-    }
-    let fixture = is_fixture_path(path);
-    let plain = plain_config(path);
-    let lines: Vec<&str> = content.lines().collect();
-    let mut hits = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
-        let hit = |kind| SecretHit {
-            path: path.to_string(),
-            line: i + 1,
-            kind,
-        };
-        if let Some((kind, _)) = PROVIDER.iter().find(|(_, re)| {
-            re.find_iter(line)
-                .any(|m| !placeholder(m.as_str()) && !m.as_str().contains("EXAMPLE"))
-        }) {
-            hits.push(hit(kind));
-            continue;
-        }
-        if fixture {
-            continue;
-        }
-        // A key block: the header, then its body on the next line (a
-        // header alone is a string some code looks for).
-        if PRIVATE_KEY.is_match(line)
-            && lines
-                .get(i + 1)
-                .is_some_and(|next| KEY_BODY.is_match(next.trim()))
-        {
-            hits.push(hit("a private key"));
-            continue;
-        }
-        let assigned = QUOTED.captures_iter(line).chain(
-            plain
-                .then(|| UNQUOTED.captures_iter(line))
-                .into_iter()
-                .flatten(),
-        );
-        for c in assigned {
-            let value = c.get(1).map_or("", |m| m.as_str());
-            if random_value(value) && !placeholder(value) {
-                hits.push(hit("a secret value given to a name that says secret"));
-                break;
-            }
-        }
-    }
-    hits
-}
-
-/// The secrets the change adds: [`secret_hits`] of `content` on lines that
-/// `before` (the file on the branch now, `None` for a new file) doesn't
-/// already hold.
-pub fn new_secret_hits(path: &str, content: &str, before: Option<&str>) -> Vec<SecretHit> {
-    let hits = secret_hits(path, content);
-    let Some(before) = before else {
-        return hits;
-    };
-    if hits.is_empty() {
-        return hits;
-    }
-    let old: std::collections::HashSet<&str> = before.lines().map(str::trim).collect();
-    let lines: Vec<&str> = content.lines().collect();
-    hits.into_iter()
-        .filter(|h| {
-            lines
-                .get(h.line - 1)
-                .is_none_or(|l| !old.contains(l.trim()))
-        })
-        .collect()
-}
+// The scan itself is the runner's (`runner_api::scan`): one set of
+// patterns for what a machine uploads and what CoderHelm pushes.
+pub use runner_api::scan::{is_fixture_path, is_lockfile, new_secret_hits, secret_hits, SecretHit};
 
 // ── The stop ───────────────────────────────────────────────────────────────
 
@@ -448,6 +167,26 @@ pub fn stop_action() -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// What CoderHelm never pushes on its own, a machine's upload never
+    /// brings in either: the upload gate refuses every guarded path.
+    #[test]
+    fn every_guarded_path_is_refused_at_upload() {
+        let mut paths: Vec<String> = vec![
+            ".github/workflows/ci.yml".into(),
+            ".github/actions/setup/action.yml".into(),
+        ];
+        paths.extend(CODEOWNERS.iter().map(|p| p.to_string()));
+        paths.extend(HOOK_DIRS.iter().map(|d| format!("{d}pre-commit")));
+        paths.extend(HOOK_CONFIGS.iter().map(|p| p.to_string()));
+        for p in &paths {
+            assert!(guarded_path(p).is_some(), "{p}");
+            assert!(
+                runner_api::paths::refused(p).is_some(),
+                "{p} is guarded but an upload may bring it in"
+            );
+        }
+    }
     use super::*;
 
     // Every token-shaped value is built at run time from its parts, so no

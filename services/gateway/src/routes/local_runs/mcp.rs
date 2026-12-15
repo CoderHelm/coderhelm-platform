@@ -1,0 +1,889 @@
+//! A local run's calls to CoderHelm's MCP server (`POST /mcp` with a run
+//! token, relayed by the runner for the person's Claude).
+//!
+//! Every call checks, before anything runs: the run record's lease is still
+//! the token's (`local:<device>`, epoch, round), the machine is active, the
+//! person is still a member with a live session, and the tool is one of the
+//! token's. Calls are counted on the run record (a conditional `ADD`, 120 a
+//! minute), and each one is in the team's audit log as `run_token_call`.
+//!
+//! What a tool reaches is cut to the run: code tools only the run's
+//! repository and only while the person can read it on GitHub; map answers
+//! keep other repositories to their names; knowledge only the bases the
+//! team's policy allows; ticket and run details only this run's; team rules
+//! for this repository. Two tools are the run's own: `report_step` (a plan
+//! task's progress) and `ask` (questions for a person; the round ends).
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use aws_sdk_dynamodb::types::AttributeValue;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use common::local_runs::lease::{fence_condition, local_holder, FENCE_CONDITION};
+use common::local_runs::store::{action, Device, RunRecord};
+use runner_api::progress::{Event, StepStatus, Summary};
+use serde_json::{json, Value};
+use tracing::warn;
+
+use super::tables;
+use super::token::RunClaims;
+use crate::mcp_oauth::StoredGrant;
+use crate::mcp_server::{rpc_error, rpc_result, McpApi, McpCaller};
+use crate::models::Claims;
+use crate::AppState;
+
+/// Calls one run may make a minute.
+pub const CALLS_PER_MINUTE: u64 = 120;
+
+const CODE_TOOLS: &[&str] = &["code_search", "read_file", "history", "code_symbol"];
+const MAP_TOOLS: &[&str] = &[
+    "map_find",
+    "map_part",
+    "map_file",
+    "map_flow",
+    "map_impact",
+    "map_screen",
+];
+
+/// A refusal of the whole call, as JSON-RPC over HTTP.
+fn refused(status: StatusCode, code: &str, message: &str) -> Response {
+    (status, Json(json!({ "error": message, "code": code }))).into_response()
+}
+
+fn text_error(id: &Value, message: &str) -> Response {
+    rpc_result(
+        id,
+        json!({ "content": [{ "type": "text", "text": message }], "isError": true }),
+    )
+}
+
+fn text_ok(id: &Value, v: Value) -> Response {
+    rpc_result(
+        id,
+        json!({
+            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default() }],
+            "structuredContent": v,
+            "isError": false,
+        }),
+    )
+}
+
+/// The grant the run's calls go through the API as: the person, through
+/// the run's machine, with the consent's session.
+pub fn run_grant(c: &RunClaims, email: &str, d: &Device) -> StoredGrant {
+    StoredGrant {
+        id: format!("run:{}", c.run),
+        team_id: c.team_id.clone(),
+        user_id: c.sub.clone(),
+        email: email.to_string(),
+        client_id: "coderhelm-runner".into(),
+        client_name: format!("CoderHelm runner on {}", d.machine_name),
+        redirect_host: String::new(),
+        scopes: Vec::new(),
+        created_at: String::new(),
+        created_at_secs: d.session.since,
+        // The consent was given in a session that met the team's sign-in
+        // rules; each call checks the session is still live.
+        mfa: true,
+        via: if d.session.via_okta {
+            Some("okta".into())
+        } else if d.session.entra.is_some() {
+            Some("microsoft".into())
+        } else {
+            None
+        },
+        okta_sub: d.session.okta_sub.clone(),
+        entra: d.session.entra.clone(),
+        auth_time: Some(d.session.since),
+        refresh_hash: String::new(),
+        prev_refresh_hash: None,
+        refresh_expires_at: String::new(),
+        last_used_at: None,
+        revoked_at: None,
+        revoked_by: None,
+    }
+}
+
+/// What a run token's call may reach, checked now.
+pub struct RunCall {
+    pub claims: RunClaims,
+    pub device: Device,
+    pub member: Claims,
+    pub installation_id: u64,
+}
+
+/// Why a run token's call is refused, before any tool runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Gate {
+    /// The lease moved on (finished, taken over, another round).
+    EpochMoved,
+    DeviceRevoked,
+    ToolNotAllowed,
+}
+
+/// The pure part of the checks: the lease, the device, the tool.
+pub fn gate(
+    c: &RunClaims,
+    rec: Option<&RunRecord>,
+    device: Option<&Device>,
+    tool: Option<&str>,
+) -> Result<(), Gate> {
+    let holder = local_holder(&c.device);
+    match rec {
+        Some(r) if r.lease.is(&holder, c.epoch) && r.round == c.round && r.run_id == c.run => {}
+        _ => return Err(Gate::EpochMoved),
+    }
+    match device {
+        Some(d) if d.active() && d.person_id == c.sub && d.team_id == c.team_id => {}
+        _ => return Err(Gate::DeviceRevoked),
+    }
+    if let Some(t) = tool {
+        if !c.tools.iter().any(|x| x == t) || !runner_api::run::RUN_TOOLS.contains(&t) {
+            return Err(Gate::ToolNotAllowed);
+        }
+    }
+    Ok(())
+}
+
+async fn check(state: &AppState, c: &RunClaims, tool: Option<&str>) -> Result<RunCall, Response> {
+    let t = tables(state);
+    let item = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", AttributeValue::S(c.team_id.clone()))
+        .key("run_id", AttributeValue::S(c.run.clone()))
+        .consistent_read(true)
+        .send()
+        .await
+        .map_err(|e| {
+            warn!(error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "Run not read for a run token");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        })?
+        .item;
+    let rec = item.as_ref().map(RunRecord::from_item);
+    let installation_id = item
+        .as_ref()
+        .and_then(|i| i.get("installation_id"))
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    let device = t.device(&c.team_id, &c.device).await.map_err(|e| {
+        warn!(error = %e, "Device not read for a run token");
+        StatusCode::SERVICE_UNAVAILABLE.into_response()
+    })?;
+    match gate(c, rec.as_ref(), device.as_ref(), tool) {
+        Ok(()) => {}
+        Err(Gate::EpochMoved) => {
+            return Err(refused(
+                StatusCode::UNAUTHORIZED,
+                "epoch_moved",
+                "This run moved on; its token ended.",
+            ))
+        }
+        Err(Gate::DeviceRevoked) => {
+            return Err(refused(
+                StatusCode::UNAUTHORIZED,
+                "device_revoked",
+                "This machine was removed.",
+            ))
+        }
+        Err(Gate::ToolNotAllowed) => {
+            return Err(refused(
+                StatusCode::FORBIDDEN,
+                "not_allowed",
+                "A run can't call that tool.",
+            ))
+        }
+    }
+    let device = device.expect("checked by the gate");
+    let member = match super::live_member(state, &c.team_id, &c.sub, &device.session).await? {
+        Some(m) => m,
+        None => {
+            return Err(refused(
+                StatusCode::FORBIDDEN,
+                "member_removed",
+                "Your CoderHelm access ended.",
+            ))
+        }
+    };
+    Ok(RunCall {
+        claims: c.clone(),
+        device,
+        member,
+        installation_id,
+    })
+}
+
+/// Count one call on the run record, under the lease: a new minute starts
+/// the count again; within a minute, at most [`CALLS_PER_MINUTE`].
+async fn count(state: &AppState, c: &RunClaims) -> Result<bool, String> {
+    let minute = (chrono::Utc::now().timestamp() / 60).to_string();
+    let holder = local_holder(&c.device);
+    let fence = fence_condition(&holder, c.epoch);
+    let base = || {
+        let mut q = state
+            .dynamo
+            .update_item()
+            .table_name(&state.config.runs_table_name)
+            .key("team_id", AttributeValue::S(c.team_id.clone()))
+            .key("run_id", AttributeValue::S(c.run.clone()))
+            .expression_attribute_values(":m", AttributeValue::N(minute.clone()))
+            .expression_attribute_values(":one", AttributeValue::N("1".into()));
+        for (k, v) in fence.clone() {
+            q = q.expression_attribute_values(k, v);
+        }
+        q
+    };
+    let first = base()
+        .update_expression("SET local_mcp_minute = :m, local_mcp_calls = :one")
+        .condition_expression(format!(
+            "{FENCE_CONDITION} AND (attribute_not_exists(local_mcp_minute) OR local_mcp_minute <> :m)"
+        ))
+        .send()
+        .await;
+    match first {
+        Ok(_) => return Ok(true),
+        Err(e) if format!("{e:?}").contains("ConditionalCheckFailed") => {}
+        Err(e) => return Err(aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string()),
+    }
+    let more = base()
+        .update_expression("ADD local_mcp_calls :one")
+        .condition_expression(format!(
+            "{FENCE_CONDITION} AND local_mcp_minute = :m AND local_mcp_calls < :max"
+        ))
+        .expression_attribute_values(":max", AttributeValue::N(CALLS_PER_MINUTE.to_string()))
+        .send()
+        .await;
+    match more {
+        Ok(_) => Ok(true),
+        Err(e) if format!("{e:?}").contains("ConditionalCheckFailed") => Ok(false),
+        Err(e) => Err(aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string()),
+    }
+}
+
+/// The tools a run token sees.
+pub fn tools_list() -> Value {
+    let mut out: Vec<Value> = Vec::new();
+    let all_scopes: BTreeSet<&'static str> = [crate::mcp_oauth::CODE_SCOPE].into_iter().collect();
+    for t in crate::mcp_lookups::listing(&all_scopes, false) {
+        if t["name"]
+            .as_str()
+            .is_some_and(|n| runner_api::run::RUN_TOOLS.contains(&n))
+        {
+            out.push(t);
+        }
+    }
+    for t in crate::mcp_knowledge::listing() {
+        if t["name"] == crate::mcp_knowledge::SEARCH {
+            out.push(t);
+        }
+    }
+    for name in ["ticket_details", "get_run", "list_team_rules"] {
+        if let Some(t) = crate::mcp_server::find_tool(name) {
+            out.push(t.listing());
+        }
+    }
+    out.push(json!({
+        "name": "report_step",
+        "title": "Report a plan step",
+        "description": "Say where a task of CoderHelm's plan stands: started, done, blocked or skipped, with a short note (140 characters at most). The person and their team see it on the run page.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": { "type": "string", "description": "The plan task's id, as the brief lists it." },
+                "status": { "type": "string", "enum": ["started", "done", "blocked", "skipped"] },
+                "note": { "type": "string", "maxLength": 140 }
+            },
+            "required": ["task_id", "status"]
+        }
+    }));
+    out.push(json!({
+        "name": "ask",
+        "title": "Ask a person",
+        "description": "Ask the person questions only they can answer (a product choice, a ticket that reads two ways). At most 8. The round ends after asking; it goes on once they answer.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "questions": {
+                    "type": "array",
+                    "maxItems": 8,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "question": { "type": "string", "maxLength": 500 },
+                            "why": { "type": "string" },
+                            "suggestions": { "type": "array", "items": { "type": "string" } }
+                        },
+                        "required": ["question"]
+                    }
+                },
+                "kind": { "type": "string", "enum": ["product_decision", "ambiguous_ticket"] }
+            },
+            "required": ["questions"]
+        }
+    }));
+    json!({ "tools": out })
+}
+
+/// Other repositories in a map answer keep only their names: any object
+/// naming another repository is cut to its id, name and repository.
+pub fn only_this_repo(v: &mut Value, repo: &str) {
+    match v {
+        Value::Object(m) => {
+            let other = m
+                .get("repo")
+                .and_then(Value::as_str)
+                .is_some_and(|r| !r.is_empty() && !r.eq_ignore_ascii_case(repo));
+            if other {
+                m.retain(|k, _| matches!(k.as_str(), "id" | "name" | "repo" | "kind"));
+                return;
+            }
+            for (_, x) in m.iter_mut() {
+                only_this_repo(x, repo);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| only_this_repo(x, repo)),
+        _ => {}
+    }
+}
+
+/// Team rules that apply to this repository (or to every one).
+pub fn rules_for_repo(v: &mut Value, repo: &str) {
+    let keep = |r: &Value| {
+        r["repos"].as_array().is_none_or(|a| {
+            a.is_empty()
+                || a.iter()
+                    .any(|x| x.as_str().is_some_and(|x| x.eq_ignore_ascii_case(repo)))
+        })
+    };
+    for key in ["rules", "items"] {
+        if let Some(a) = v.get_mut(key).and_then(Value::as_array_mut) {
+            a.retain(keep);
+        }
+    }
+}
+
+/// `POST /mcp` with a run token.
+pub async fn post(state: &Arc<AppState>, api: &McpApi, c: RunClaims, body: &[u8]) -> Response {
+    let msg: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => {
+            return rpc_error(
+                StatusCode::BAD_REQUEST,
+                &Value::Null,
+                -32700,
+                "The body isn't JSON.",
+            )
+        }
+    };
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let Some(method) = msg.get("method").and_then(Value::as_str) else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+    if msg.get("id").is_none() {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    match method {
+        "initialize" => {
+            if let Err(r) = check(state, &c, None).await {
+                return r;
+            }
+            rpc_result(
+                &id,
+                json!({
+                    "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "coderhelm-run", "version": env!("CARGO_PKG_VERSION") },
+                    "instructions": "CoderHelm's tools for this run only: its repository, its ticket, the team's rules and knowledge. Report plan steps with report_step; ask a person with ask.",
+                }),
+            )
+        }
+        "ping" => rpc_result(&id, json!({})),
+        "tools/list" => match check(state, &c, None).await {
+            Ok(_) => rpc_result(&id, tools_list()),
+            Err(r) => r,
+        },
+        "tools/call" => {
+            let name = params["name"].as_str().unwrap_or("").to_string();
+            let mut args = match &params["arguments"] {
+                Value::Null => json!({}),
+                Value::Object(_) => params["arguments"].clone(),
+                _ => return rpc_error(StatusCode::OK, &id, -32602, "arguments must be an object."),
+            };
+            let call = match check(state, &c, Some(&name)).await {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match count(state, &c).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return refused(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "rate_limited",
+                        "This run made 120 calls this minute. Wait a moment.",
+                    )
+                }
+                Err(e) => {
+                    warn!(error = %e, "Run token call not counted");
+                    return refused(
+                        StatusCode::UNAUTHORIZED,
+                        "epoch_moved",
+                        "This run moved on; its token ended.",
+                    );
+                }
+            }
+            let t = tables(state);
+            t.audit(
+                &c.team_id,
+                &format!("runner:{}", c.device),
+                action::RUN_TOKEN_CALL,
+                &c.run,
+                &crate::mcp_server::audit_detail(&name, &args),
+            )
+            .await;
+            Box::pin(dispatch(state, api, &call, &id, &name, &mut args)).await
+        }
+        _ => rpc_error(
+            StatusCode::OK,
+            &id,
+            -32601,
+            &format!("{method} isn't supported by this server."),
+        ),
+    }
+}
+
+async fn dispatch(
+    state: &Arc<AppState>,
+    api: &McpApi,
+    call: &RunCall,
+    id: &Value,
+    name: &str,
+    args: &mut Value,
+) -> Response {
+    let c = &call.claims;
+    let repo = c.repo.clone();
+    if CODE_TOOLS.contains(&name) || MAP_TOOLS.contains(&name) {
+        if CODE_TOOLS.contains(&name) {
+            if let Some(r) = args.get("repo").and_then(Value::as_str) {
+                if !r.is_empty() && !r.eq_ignore_ascii_case(&repo) {
+                    return text_error(id, &format!("This run reads {repo} only."));
+                }
+            }
+            args["repo"] = json!(repo);
+            let login = call.member.github_login.clone().unwrap_or_default();
+            match super::github_permission(state, call.installation_id, &repo, &login).await {
+                Ok(p) if super::can_read(&p) => {}
+                Ok(_) => {
+                    return text_error(id, &format!("You can't read {repo} on GitHub any more."))
+                }
+                Err(e) => {
+                    warn!(error = %e, "GitHub access not checked for a run token");
+                    return text_error(
+                        id,
+                        "CoderHelm couldn't check your GitHub access just now. Try again.",
+                    );
+                }
+            }
+        }
+        let holder = crate::routes::roles::holder_for(state, &call.member).await;
+        let env = crate::mcp_lookups::Env {
+            state: state.clone(),
+            claims: call.member.clone(),
+            holder,
+            scopes: [crate::mcp_oauth::CODE_SCOPE].into_iter().collect(),
+            grant_id: format!("run:{}", c.run),
+        };
+        return match Box::pin(crate::mcp_lookups::run(&env, name, args)).await {
+            Ok(mut answer) => {
+                only_this_repo(&mut answer.value, &repo);
+                text_ok(id, answer.value)
+            }
+            Err(crate::mcp_lookups::Fail::Scope(_)) => text_error(id, "A run can't read that."),
+            Err(crate::mcp_lookups::Fail::Message(m)) => text_error(id, &m),
+        };
+    }
+    match name {
+        "knowledge_search" => {
+            let holder = crate::routes::roles::holder_for(state, &call.member).await;
+            let reader = crate::mcp_knowledge::Reader {
+                team_id: c.team_id.clone(),
+                person: crate::routes::knowledge::person(&call.member),
+                holder,
+                key_bases: Some(c.bases.clone()),
+            };
+            let entry = crate::routes::roles::AuditEntry {
+                action: "mcp_call",
+                role_id: &format!("run:{}", c.run),
+                role_name: "CoderHelm runner",
+                detail: crate::mcp_knowledge::audit_detail(name, args),
+            };
+            crate::mcp_server::knowledge_call(state, id, &call.member, entry, reader, name, args)
+                .await
+        }
+        "ticket_details" | "get_run" | "list_team_rules" => {
+            match name {
+                "ticket_details" => {
+                    if args["key"]
+                        .as_str()
+                        .is_some_and(|k| !k.eq_ignore_ascii_case(&c.ticket))
+                    {
+                        return text_error(
+                            id,
+                            &format!("This run reads its own ticket, {}, only.", c.ticket),
+                        );
+                    }
+                    args["key"] = json!(c.ticket);
+                }
+                "get_run" => {
+                    if args["run_id"].as_str().is_some_and(|r| r != c.run) {
+                        return text_error(id, "This run reads itself only.");
+                    }
+                    args["run_id"] = json!(c.run);
+                }
+                _ => {}
+            }
+            let Some(tool) = crate::mcp_server::find_tool(name) else {
+                return text_error(id, &format!("There is no tool called {name}."));
+            };
+            let caller = McpCaller {
+                claims: call.member.clone(),
+                grant: run_grant(c, &call.member.email, &call.device),
+                scopes: [crate::mcp_oauth::READ_SCOPE].into_iter().collect(),
+                tool_handlers: tool.handlers,
+            };
+            match crate::mcp_server::run_tool(api, &caller, name, args).await {
+                Ok(mut v) => {
+                    if name == "list_team_rules" {
+                        rules_for_repo(&mut v, &repo);
+                    }
+                    text_ok(id, v)
+                }
+                Err(m) => text_error(id, &m),
+            }
+        }
+        "report_step" => report_step(state, call, id, args).await,
+        "ask" => ask(state, call, id, args).await,
+        _ => text_error(id, &format!("There is no tool called {name}.")),
+    }
+}
+
+/// A plan task's progress, as a summary under the lease.
+async fn report_step(state: &AppState, call: &RunCall, id: &Value, args: &Value) -> Response {
+    let c = &call.claims;
+    let task_id = args["task_id"].as_str().unwrap_or("").trim().to_string();
+    let status: StepStatus = match serde_json::from_value(args["status"].clone()) {
+        Ok(s) => s,
+        Err(_) => return text_error(id, "status is started, done, blocked or skipped."),
+    };
+    let note: String = args["note"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .take(runner_api::run::NOTE_MAX)
+        .collect();
+    let note = runner_api::scan::scrub(&note);
+    let t = tables(state);
+    let brief: Option<runner_api::run::Brief> = t
+        .blob(&common::local_runs::store::Tables::blob_key(
+            &c.team_id, &c.run, c.round, "brief",
+        ))
+        .await
+        .unwrap_or(None);
+    if !brief.is_some_and(|b| b.plan.iter().any(|p| p.id == task_id)) {
+        return text_error(id, "That task isn't in this round's plan.");
+    }
+    // Server-side summaries sit far above the machine's own numbers.
+    let seq = 1_000_000_000 + (chrono::Utc::now().timestamp_millis() as u64 % 1_000_000_000);
+    let e = Event {
+        seq,
+        at: super::rfc(super::now()),
+        summary: Summary::PlanTask {
+            task_id: task_id.clone(),
+            status,
+            note,
+        },
+    };
+    match t
+        .fenced(
+            &c.team_id,
+            &c.run,
+            &local_holder(&c.device),
+            c.epoch,
+            &[("local_step_at", AttributeValue::N(super::now().to_string()))],
+            None,
+        )
+        .await
+    {
+        Ok(common::local_runs::store::Write::Done) => {}
+        Ok(_) => {
+            return refused(
+                StatusCode::UNAUTHORIZED,
+                "epoch_moved",
+                "This run moved on; its token ended.",
+            )
+        }
+        Err(e) => {
+            warn!(error = %e, "Fence not checked for report_step");
+            return text_error(id, "CoderHelm couldn't record that just now. Try again.");
+        }
+    }
+    if let Err(e) = t.put_event(&c.team_id, &c.run, c.round, &e).await {
+        warn!(error = %e, "report_step not kept");
+        return text_error(id, "CoderHelm couldn't record that just now. Try again.");
+    }
+    text_ok(id, json!({ "recorded": true, "task_id": task_id }))
+}
+
+/// The questions, kept on the run as a `needs_input` run's are, under the
+/// lease; the round ends and the person is told.
+async fn ask(state: &AppState, call: &RunCall, id: &Value, args: &Value) -> Response {
+    use common::run_questions::{Asked, Question};
+    let c = &call.claims;
+    let Some(list) = args["questions"].as_array().filter(|a| !a.is_empty()) else {
+        return text_error(
+            id,
+            "Give questions: a list of {question, why, suggestions}.",
+        );
+    };
+    if list.len() > runner_api::run::QUESTIONS_MAX {
+        return text_error(id, "Ask 8 questions at most.");
+    }
+    let questions: Vec<Question> = list
+        .iter()
+        .enumerate()
+        .filter_map(|(i, q)| {
+            let text = q["question"].as_str().or(q.as_str())?.trim();
+            (!text.is_empty()).then(|| Question {
+                id: format!("q{}", i + 1),
+                question: runner_api::scan::scrub(
+                    &text
+                        .chars()
+                        .take(runner_api::run::QUESTION_MAX)
+                        .collect::<String>(),
+                ),
+                why: runner_api::scan::scrub(
+                    &q["why"]
+                        .as_str()
+                        .unwrap_or("")
+                        .chars()
+                        .take(500)
+                        .collect::<String>(),
+                ),
+                suggestions: q["suggestions"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .take(4)
+                            .map(|s| {
+                                runner_api::scan::scrub(&s.chars().take(200).collect::<String>())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                ..Default::default()
+            })
+        })
+        .collect();
+    if questions.is_empty() {
+        return text_error(id, "Each question needs its words.");
+    }
+    let kind = match args["kind"].as_str() {
+        Some("product_decision") => common::handback::HumanOnly::ProductDecision,
+        _ => common::handback::HumanOnly::AmbiguousTicket,
+    };
+    let asked = Asked {
+        questions: questions.clone(),
+        asked_at: chrono::Utc::now().to_rfc3339(),
+        comment_url: None,
+    };
+    let data = serde_json::to_string(&asked).unwrap_or_default();
+    let t = tables(state);
+    let sets = [
+        (
+            common::run_questions::FIELD_QUESTIONS,
+            AttributeValue::S(data),
+        ),
+        ("local_state", AttributeValue::S("needs_answer".into())),
+        ("local_handback", AttributeValue::S(kind.code().into())),
+    ];
+    match t
+        .fenced(
+            &c.team_id,
+            &c.run,
+            &local_holder(&c.device),
+            c.epoch,
+            &sets,
+            None,
+        )
+        .await
+    {
+        Ok(common::local_runs::store::Write::Done) => {}
+        Ok(_) => {
+            return refused(
+                StatusCode::UNAUTHORIZED,
+                "epoch_moved",
+                "This run moved on; its token ended.",
+            )
+        }
+        Err(e) => {
+            warn!(error = %e, "Questions not kept");
+            return text_error(
+                id,
+                "CoderHelm couldn't record the questions just now. Try again.",
+            );
+        }
+    }
+    super::dash::notify(
+        state,
+        &c.team_id,
+        &c.sub,
+        runner_api::machines::Moment::NeedsAnswer,
+        "needs_answer",
+        &c.ticket,
+        &c.run,
+    )
+    .await;
+    text_ok(
+        id,
+        json!({ "asked": questions.len(), "next": "End the round now: the run goes on once the person answers." }),
+    )
+}
+
+#[cfg(test)]
+mod unit {
+    use super::*;
+    use common::local_runs::lease::Lease;
+
+    fn claims() -> RunClaims {
+        let t = super::super::token::issue_run(
+            "USER#priya",
+            "TEAM#larkspur",
+            "dev1",
+            "RUN1",
+            1,
+            3,
+            "larkspur/checkout",
+            "SHOP-412",
+            &[],
+            2_000_000_000,
+            "test-secret-at-least-thirty-two-bytes!",
+            1_800_000_000,
+        );
+        super::super::token::read_run(&t, "test-secret-at-least-thirty-two-bytes!", 1_800_000_001)
+            .unwrap()
+    }
+
+    fn rec(epoch: u64, holder: &str) -> RunRecord {
+        RunRecord {
+            run_id: "RUN1".into(),
+            round: 1,
+            lease: Lease {
+                epoch,
+                holder: holder.into(),
+                until: 2_000_000_000,
+            },
+            ..Default::default()
+        }
+    }
+
+    fn dev(state: &str) -> Device {
+        Device {
+            device_id: "dev1".into(),
+            team_id: "TEAM#larkspur".into(),
+            person_id: "USER#priya".into(),
+            state: state.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_run_token_reaches_only_its_run_its_tools_and_a_live_machine() {
+        let c = claims();
+        let d = dev("active");
+        assert_eq!(
+            gate(&c, Some(&rec(3, "local:dev1")), Some(&d), Some("read_file")),
+            Ok(())
+        );
+        // The epoch moved (the cloud took it, or a new round): it ends.
+        assert_eq!(
+            gate(&c, Some(&rec(4, "cloud:w")), Some(&d), Some("read_file")),
+            Err(Gate::EpochMoved)
+        );
+        assert_eq!(
+            gate(&c, Some(&rec(3, "")), Some(&d), None),
+            Err(Gate::EpochMoved)
+        );
+        assert_eq!(gate(&c, None, Some(&d), None), Err(Gate::EpochMoved));
+        // A removed machine.
+        assert_eq!(
+            gate(&c, Some(&rec(3, "local:dev1")), Some(&dev("removed")), None),
+            Err(Gate::DeviceRevoked)
+        );
+        // Tools outside the run's list.
+        for t in ["start_run", "add_team_rules", "for_you_give", "list_runs"] {
+            assert_eq!(
+                gate(&c, Some(&rec(3, "local:dev1")), Some(&d), Some(t)),
+                Err(Gate::ToolNotAllowed),
+                "{t}"
+            );
+        }
+        let listed: BTreeSet<String> = tools_list()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        for n in &listed {
+            assert!(runner_api::run::RUN_TOOLS.contains(&n.as_str()), "{n}");
+        }
+        assert!(
+            listed.contains("report_step")
+                && listed.contains("ask")
+                && listed.contains("read_file")
+        );
+    }
+
+    #[test]
+    fn expired_tokens_are_not_read() {
+        let t = super::super::token::issue_run(
+            "USER#priya",
+            "TEAM#larkspur",
+            "dev1",
+            "RUN1",
+            1,
+            3,
+            "larkspur/checkout",
+            "SHOP-412",
+            &[],
+            1_800_000_100,
+            "test-secret-at-least-thirty-two-bytes!",
+            1_800_000_000,
+        );
+        assert!(super::super::token::read_run(
+            &t,
+            "test-secret-at-least-thirty-two-bytes!",
+            1_800_000_100
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn other_repos_keep_only_their_names() {
+        let mut v = json!({"parts": [
+            {"id": "p1", "name": "Checkout", "repo": "larkspur/checkout", "files": ["a.ts"]},
+            {"id": "p2", "name": "Billing", "repo": "larkspur/billing", "files": ["secret.ts"], "summary": "x"}
+        ]});
+        only_this_repo(&mut v, "Larkspur/Checkout");
+        assert_eq!(v["parts"][0]["files"][0], "a.ts");
+        assert!(v["parts"][1].get("files").is_none());
+        assert_eq!(v["parts"][1]["name"], "Billing");
+        let mut r = json!({"rules": [{"text": "a", "repos": []}, {"text": "b", "repos": ["larkspur/billing"]}, {"text": "c", "repos": ["larkspur/checkout"]}]});
+        rules_for_repo(&mut r, "larkspur/checkout");
+        assert_eq!(r["rules"].as_array().unwrap().len(), 2);
+    }
+}

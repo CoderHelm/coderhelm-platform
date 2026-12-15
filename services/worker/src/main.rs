@@ -733,6 +733,18 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                     .await;
             }
         }
+        models::WorkerMessage::LocalLand(msg) => {
+            info!(team_id = %msg.team_id, run_id = %msg.run_id, round = msg.round, "Landing a round written on a machine");
+            if let Err(e) = passes::local_run::land::run(&state, msg).await {
+                error!("Local landing failed: {e:?}");
+            }
+        }
+        models::WorkerMessage::LocalTick(msg) => {
+            info!(team_id = %msg.team_id, run_id = %msg.run_id, round = msg.round, "Local run check");
+            if let Err(e) = passes::local_run::tick::run(&state, msg).await {
+                error!("Local run check failed: {e:?}");
+            }
+        }
         models::WorkerMessage::Resume(msg) => {
             info!(team_id = %msg.team_id, run_id = %msg.run_id, "Resuming run from webhook event");
             let (team_id, run_id) = (msg.team_id.clone(), msg.run_id.clone());
@@ -904,6 +916,8 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             {
                 error!("Merged PR backfill failed: {e:?}");
             }
+            // Each person's daily digest of their local runs, when due.
+            passes::local_run::digest::sweep(&state).await;
             // Closed pull requests with no score yet, by the learning
             // page's own rule: their scoring is sent again, a few a tick.
             as_sweep(who::SWEEP_LEARNING, passes::learning_wait::sweep(&state)).await;

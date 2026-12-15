@@ -739,6 +739,15 @@ fn run_in(r: &super::foryou::Item) -> RunIn {
             } else {
                 0
             },
+            runs_on: common::course_model::RunsOn::of_record(
+                st(r, "executor"),
+                st(r, "route_reason"),
+                st(r, "local_state"),
+                st(r, "runner_machine"),
+                st(r, "runner_person_name"),
+                num(r, "run_step") as u32,
+                num(r, "steps_total") as u32,
+            ),
         },
         repo: st(r, "repo").to_string(),
         pr_number: num(r, "pr_number"),

@@ -1,0 +1,406 @@
+//! The wait for a machine, and the move to the cloud
+//! (`WorkerMessage::LocalTick`).
+//!
+//! `Check { epoch }` runs when a round's wait may be over: a round no
+//! machine claimed by its fallback time, or a claimed round whose lease
+//! lapsed and stayed lapsed through the team's wait, goes to the cloud. A
+//! lease the machine renewed (it woke up in time) or a round still within
+//! its wait is checked again later. A check for an epoch that moved on is
+//! dropped: the claim that moved it scheduled its own.
+//!
+//! `ToCloud { reason }` moves the run at once. The cloud takes the lease
+//! (the epoch moves on, so the machine is fenced out), picks up the
+//! round's last accepted checkpoint if there is one, and goes on as the
+//! same run from its plan, or runs the fix round itself.
+
+use common::local_runs::api::machines::{Executor, LocalState, Moment, RouteReason};
+use common::local_runs::api::run::RoundKind;
+use common::local_runs::lease::cloud_holder;
+use common::local_runs::store::{action, state_str, RunRecord, Tables, Work, Write};
+use common::local_runs::{LandMessage, Tick, TickMessage};
+use tracing::{info, warn};
+
+use super::{now, s, tables};
+use crate::models::TicketMessage;
+use crate::WorkerState;
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// What a check decides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Due {
+    /// Nothing to do: the check is stale, or the round ended.
+    Drop,
+    /// Check again in this many seconds.
+    Later(i64),
+    /// Move the run to the cloud now, for this reason.
+    Cloud(RouteReason),
+}
+
+/// Minutes the team waits for a lapsed machine before the cloud.
+pub(crate) fn lapse_wait_secs(p: &common::local_runs::api::policy::LocalRunsPolicy) -> i64 {
+    match p.wait_minutes() {
+        Some(m) => i64::from(m) * 60,
+        None => i64::from(p.max_hold_hours.max(1)) * 3600,
+    }
+}
+
+/// The decision of a `Check { epoch }` for round `round`.
+pub(crate) fn decide(
+    rec: &RunRecord,
+    work: Option<&Work>,
+    epoch: u64,
+    round: u32,
+    lapse_wait: i64,
+    now: i64,
+) -> Due {
+    if rec.executor != Executor::Local || rec.lease.epoch != epoch {
+        return Due::Drop;
+    }
+    let Some(w) = work else {
+        return Due::Drop;
+    };
+    if w.round != round {
+        return Due::Drop;
+    }
+    let claimed = w.state == "claimed" && !rec.lease.holder.is_empty();
+    if !claimed {
+        let due = super::hand_off::due_at(w);
+        if due > 0 && now >= due {
+            return Due::Cloud(RouteReason::AssigneeOfflineWaited);
+        }
+        return Due::Later(super::next_check_delay(due.max(now + 60), now).max(60));
+    }
+    if rec.lease.until >= now {
+        // Live: look again just after it should have been renewed.
+        return Due::Later(super::next_check_delay(rec.lease.until + 30, now).max(30));
+    }
+    let over = rec.lease.until + lapse_wait;
+    if now >= over {
+        Due::Cloud(RouteReason::AssigneeOfflineWaited)
+    } else {
+        Due::Later(super::next_check_delay(over, now).max(30))
+    }
+}
+
+/// The route reason a `ToCloud` names.
+pub(crate) fn reason_of(word: &str) -> RouteReason {
+    RouteReason::parse(word).unwrap_or(match word {
+        "policy_denied" => RouteReason::PolicyDenied,
+        _ => RouteReason::RunnerNotReady,
+    })
+}
+
+/// `LocalTick`.
+pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxError> {
+    let t = tables(state);
+    let Some(rec) = t.run_local(&m.team_id, &m.run_id).await? else {
+        return Ok(());
+    };
+    match &m.tick {
+        Tick::ToCloud { reason } => {
+            if rec.executor == Executor::Local {
+                to_cloud(state, &m.team_id, &m.run_id, reason_of(reason), None).await;
+            }
+        }
+        Tick::Check { epoch } => {
+            let work = t.work(&m.team_id, &rec.person, &m.run_id).await?;
+            let lapse = match super::team_policy(state, &m.team_id).await {
+                Some(p) => lapse_wait_secs(&p.local_runs),
+                None => 600,
+            };
+            match decide(&rec, work.as_ref(), *epoch, m.round, lapse, now()) {
+                Due::Drop => {}
+                Due::Later(secs) => {
+                    super::send_tick(state, &m, secs).await;
+                }
+                Due::Cloud(reason) => {
+                    to_cloud(state, &m.team_id, &m.run_id, reason, None).await;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Moves the run to the cloud now: the cloud takes the lease, the waiting
+/// round goes, the person's machine is told, and the run goes on in the
+/// cloud. `landing`: the round's landing that failed its checks (its work
+/// goes on the run's branch for the cloud to go on from).
+pub(crate) async fn to_cloud(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    reason: RouteReason,
+    landing: Option<&LandMessage>,
+) {
+    let t = tables(state);
+    let Ok(Some(rec)) = t.run_local(team, run_id).await else {
+        return;
+    };
+    let holder = cloud_holder("worker");
+    let sets = [
+        ("executor", s("cloud")),
+        ("route_reason", s(reason.as_str())),
+        ("local_state", s(state_str(LocalState::MovedToCloud))),
+    ];
+    match t
+        .take_over(team, run_id, rec.lease.epoch, &holder, now(), &sets)
+        .await
+    {
+        Ok(Write::Done) => {}
+        Ok(Write::Refused) => {
+            info!(run_id, "Local runs: someone else moved the run first");
+            return;
+        }
+        Err(e) => {
+            warn!(run_id, error = %e, "Local runs: the run couldn't be moved to the cloud");
+            return;
+        }
+    }
+    let _ = t
+        .release(team, run_id, &holder, rec.lease.epoch + 1, &[])
+        .await;
+    let work = t.work(team, &rec.person, run_id).await.ok().flatten();
+    let _ = t.delete_work(team, &rec.person, run_id).await;
+    t.audit(
+        team,
+        "system",
+        action::LOCAL_RUN_FELL_BACK,
+        run_id,
+        reason.as_str(),
+    )
+    .await;
+    super::notice(
+        state,
+        team,
+        &rec.person,
+        Moment::Failed,
+        "moved_to_cloud",
+        &rec.ticket_key,
+        run_id,
+    )
+    .await;
+    let kind = work.as_ref().map(Work::kind).unwrap_or(rec.kind);
+    match kind {
+        RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix => {
+            super::fix_route::to_cloud(state, team, run_id).await;
+        }
+        _ => continue_run(state, &t, team, run_id, &rec, landing).await,
+    }
+}
+
+/// The run goes on in the cloud as the same run, from its plan, with the
+/// round's last accepted work on its branch when there is some.
+async fn continue_run(
+    state: &WorkerState,
+    t: &Tables,
+    team: &str,
+    run_id: &str,
+    rec: &RunRecord,
+    landing: Option<&LandMessage>,
+) {
+    let ticket: TicketMessage = match t.blob(&Tables::blob_key(team, run_id, 0, "ticket")).await {
+        Ok(Some(m)) => m,
+        _ => {
+            warn!(
+                run_id,
+                "Local runs: the run's ticket is gone; it can't go on in the cloud"
+            );
+            crate::passes::add_progress_note(
+                state,
+                team,
+                run_id,
+                "The run couldn't go on in CoderHelm's cloud: what it started from is gone. Start it again from the ticket.",
+            )
+            .await;
+            return;
+        }
+    };
+    // The work so far: the failed landing's upload, else the round's last
+    // checkpoint.
+    let key = match landing {
+        Some(l) => l.upload_key.clone(),
+        None => super::land::rec_text(state, team, run_id, "local_checkpoint").await,
+    };
+    let branch = super::land::rec_text(state, team, run_id, "local_branch").await;
+    let mut resumed = false;
+    if !key.is_empty() && !branch.is_empty() {
+        match carry_work(state, t, &ticket, &key, &branch).await {
+            Ok(true) => {
+                crate::passes::save_checkpoint(
+                    state,
+                    team,
+                    run_id,
+                    "implement_started",
+                    &branch,
+                    0,
+                    &crate::models::TokenUsage::default(),
+                )
+                .await;
+                resumed = true;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                warn!(run_id, error = %e, "Local runs: the machine's work so far wasn't carried over")
+            }
+        }
+    }
+    let who = if rec.person_name.is_empty() {
+        "The assignee".to_string()
+    } else {
+        rec.person_name.clone()
+    };
+    let why = if resumed {
+        format!("{who}'s machine didn't finish; CoderHelm's cloud goes on from its work so far")
+    } else {
+        format!("{who}'s machine didn't take the run; CoderHelm's cloud runs it")
+    };
+    match crate::passes::send_next_step(
+        state,
+        &ticket,
+        run_id,
+        &why,
+        crate::passes::run_guard::NextStep::Owed,
+        5,
+    )
+    .await
+    {
+        crate::passes::Handoff::Continued => {}
+        crate::passes::Handoff::Stopped(reason) => {
+            warn!(run_id, reason = %reason, "Local runs: the cloud couldn't go on");
+        }
+    }
+}
+
+/// The accepted work at `key` written on the run's branch (from the base
+/// it was made on), with the person as its author. `false` when there was
+/// nothing to carry.
+async fn carry_work(
+    state: &WorkerState,
+    t: &Tables,
+    ticket: &TicketMessage,
+    key: &str,
+    branch: &str,
+) -> Result<bool, String> {
+    let Some(acc) = t.blob::<super::land::Accepted>(key).await? else {
+        return Ok(false);
+    };
+    if acc.commits.is_empty() || acc.base_sha.is_empty() {
+        return Ok(false);
+    }
+    let github = crate::clients::github::GitHubClient::new(
+        &state.secrets.github_app_id,
+        &state.secrets.github_private_key,
+        ticket.installation_id,
+        &state.http,
+    )
+    .map_err(|e| e.to_string())?;
+    let person = super::member(state, &ticket.team_id, &acc.person_id)
+        .await
+        .ok_or("the person is no longer a member")?;
+    let author = super::land::person_identity(&github, &person).await?;
+    let committer = super::land::bot_identity(&github).await?;
+    let sha = super::land::rebuild(
+        &github,
+        &ticket.repo_owner,
+        &ticket.repo_name,
+        &acc.base_sha,
+        &acc.commits,
+        &author,
+        &committer,
+    )
+    .await?;
+    super::land::point_branch(&github, &ticket.repo_owner, &ticket.repo_name, branch, &sha).await?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::local_runs::lease::Lease;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn rec(epoch: u64, holder: &str, until: i64) -> RunRecord {
+        RunRecord {
+            executor: Executor::Local,
+            round: 1,
+            lease: Lease {
+                epoch,
+                holder: holder.into(),
+                until,
+            },
+            ..Default::default()
+        }
+    }
+
+    fn work(state: &str, fallback_at: i64) -> Work {
+        Work {
+            round: 1,
+            state: state.into(),
+            fallback_at,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_unclaimed_round_goes_to_the_cloud_only_when_due() {
+        let r = rec(0, "", 0);
+        let w = work("queued", NOW + 300);
+        assert_eq!(decide(&r, Some(&w), 0, 1, 600, NOW), Due::Later(300));
+        assert_eq!(
+            decide(&r, Some(&w), 0, 1, 600, NOW + 300),
+            Due::Cloud(RouteReason::AssigneeOfflineWaited)
+        );
+        // A long wait hops.
+        let far = work("offered", NOW + 4 * 3600);
+        assert_eq!(decide(&r, Some(&far), 0, 1, 600, NOW), Due::Later(900));
+    }
+
+    #[test]
+    fn a_check_for_a_moved_epoch_or_another_round_is_dropped() {
+        let r = rec(3, "local:desk", NOW + 90);
+        let w = work("claimed", 0);
+        assert_eq!(decide(&r, Some(&w), 2, 1, 600, NOW), Due::Drop);
+        assert_eq!(decide(&r, Some(&w), 3, 2, 600, NOW), Due::Drop);
+        assert_eq!(decide(&r, None, 3, 1, 600, NOW), Due::Drop);
+        let mut cloud = r.clone();
+        cloud.executor = Executor::Cloud;
+        assert_eq!(decide(&cloud, Some(&w), 3, 1, 600, NOW), Due::Drop);
+    }
+
+    #[test]
+    fn a_live_lease_is_checked_again_and_a_lapse_waits_for_the_team() {
+        let w = work("claimed", 0);
+        let live = rec(3, "local:desk", NOW + 90);
+        assert_eq!(decide(&live, Some(&w), 3, 1, 600, NOW), Due::Later(120));
+        let lapsed = rec(3, "local:desk", NOW - 100);
+        assert_eq!(decide(&lapsed, Some(&w), 3, 1, 600, NOW), Due::Later(500));
+        assert_eq!(
+            decide(&lapsed, Some(&w), 3, 1, 600, NOW + 500),
+            Due::Cloud(RouteReason::AssigneeOfflineWaited)
+        );
+    }
+
+    #[test]
+    fn to_cloud_reasons_read_as_route_reasons() {
+        assert_eq!(reason_of("runner_not_ready"), RouteReason::RunnerNotReady);
+        assert_eq!(reason_of("policy_denied"), RouteReason::PolicyDenied);
+        assert_eq!(reason_of("plan_limit"), RouteReason::RunnerNotReady);
+        assert_eq!(reason_of("override_cloud"), RouteReason::OverrideCloud);
+    }
+
+    #[test]
+    fn the_lapse_wait_follows_the_policy() {
+        use common::local_runs::api::policy::{Fallback, LocalRunsPolicy};
+        let p = LocalRunsPolicy::default();
+        assert_eq!(lapse_wait_secs(&p), 600);
+        let hold = LocalRunsPolicy {
+            fallback: Fallback::Wait,
+            max_hold_hours: 2,
+            ..Default::default()
+        };
+        assert_eq!(lapse_wait_secs(&hold), 7200);
+    }
+}

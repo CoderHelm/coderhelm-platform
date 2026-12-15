@@ -2734,6 +2734,43 @@ pub async fn create_handler(
     team_detail(&state, ticket, thread).await
 }
 
+/// Open a ticket as `claims` from server code (a runner's problem report):
+/// the same checks, limits and copies as the page's own.
+pub(crate) async fn open_as(
+    state: &AppState,
+    claims: &Claims,
+    req: &NewTicket,
+) -> Result<(), String> {
+    let members = team_members(state, &claims.team_id).await;
+    let caller = named(Caller::from_claims(claims), &members);
+    let name = team_name(state, &caller.team_id).await;
+    let lookup = DynamoLookup { state };
+    let roster = DynamoMembers { state };
+    let st = store(state);
+    let (ticket, first) = create(
+        &st,
+        &lookup,
+        &roster,
+        &caller,
+        req,
+        &name,
+        "coderhelm-runner",
+    )
+    .await
+    .map_err(|f| format!("{f:?}"))?;
+    if copy_to_inbox() {
+        send(
+            state,
+            mail_new_ticket(&inbox(), &staff_copy(&ticket).await, &first.body),
+        )
+        .await;
+    }
+    if common::public_urls::self_hosted() {
+        super::hybrid_support::ticket_opened(state, &ticket, &first).await;
+    }
+    Ok(())
+}
+
 // ── Moving a team to a self-hosted install ──────────────────────────────
 
 /// What the install guide sends when a team asks to move to its own install.

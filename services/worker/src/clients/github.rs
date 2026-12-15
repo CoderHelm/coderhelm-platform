@@ -3865,6 +3865,29 @@ impl GitHubClient {
         .await
     }
 
+    /// Writes a commit of `tree` on `parents` with its author and committer
+    /// named (`(name, email)` each) and returns its sha: a round written on
+    /// a person's machine keeps them as its author, with CoderHelm's App as
+    /// the committer.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn put_commit_as(
+        &self,
+        owner: &str,
+        repo: &str,
+        message: &str,
+        tree: &str,
+        parents: &[String],
+        author: (&str, &str),
+        committer: (&str, &str),
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        self.new_commit(
+            owner,
+            repo,
+            commit_as_body(message, tree, parents, author, committer),
+        )
+        .await
+    }
+
     /// The deployments on commit `sha`, each with its newest statuses (the
     /// deployments listing filtered by sha, then each one's statuses), for
     /// `common::preview_find::deployments`. Empty when the installation
@@ -3956,6 +3979,40 @@ impl GitHubClient {
                 )
                 .await
                 .map(|_| ()),
+        }
+    }
+
+    /// Points CoderHelm's own hidden ref `refs/coderhelm/<name>` at `to`,
+    /// creating it or moving it wherever it was (never a branch: nothing
+    /// runs CI on it, and no pull request sees it).
+    pub async fn set_hidden_ref(
+        &self,
+        owner: &str,
+        repo: &str,
+        name: &str,
+        to: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let name = name
+            .trim_start_matches("refs/")
+            .trim_start_matches("coderhelm/");
+        if name.is_empty() || name.contains("..") {
+            return Err("not a hidden ref name".into());
+        }
+        let full = format!("coderhelm/{name}");
+        if self.own_ref(owner, repo, &full).await.is_some() {
+            self.patch(
+                &format!("{API_BASE}/repos/{owner}/{repo}/git/refs/{full}"),
+                &serde_json::json!({"sha": to, "force": true}),
+            )
+            .await
+            .map(|_| ())
+        } else {
+            self.post(
+                &format!("{API_BASE}/repos/{owner}/{repo}/git/refs"),
+                &serde_json::json!({"ref": format!("refs/{full}"), "sha": to}),
+            )
+            .await
+            .map(|_| ())
         }
     }
 
@@ -7295,6 +7352,23 @@ pub enum SetModeTo<'a> {
 
 /// A path's entry in a git tree: its mode, type (`blob`, `commit` for a
 /// submodule) and object sha.
+/// The body of a commit written with its author and committer named.
+pub fn commit_as_body(
+    message: &str,
+    tree: &str,
+    parents: &[String],
+    author: (&str, &str),
+    committer: (&str, &str),
+) -> serde_json::Value {
+    serde_json::json!({
+        "message": message,
+        "tree": tree,
+        "parents": parents,
+        "author": {"name": author.0, "email": author.1},
+        "committer": {"name": committer.0, "email": committer.1},
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitEntry {
     pub mode: String,
