@@ -314,6 +314,9 @@ pub struct Round {
     events: Vec<ServicesUsed>,
     pulled: Vec<String>,
     notes: Vec<String>,
+    /// Commands that remove step containers (a dev container), run at the
+    /// round's end.
+    cleanups: Vec<Vec<String>>,
 }
 
 impl Round {
@@ -388,6 +391,7 @@ impl Round {
             events: Vec::new(),
             pulled: Vec::new(),
             notes: Vec::new(),
+            cleanups: Vec::new(),
         }
     }
 
@@ -1296,6 +1300,12 @@ impl Round {
     /// The round ended, its lease was lost, or the machine is wiped:
     /// everything of the round goes, with its volumes.
     pub fn end(&mut self) -> ServicesUsed {
+        for c in std::mem::take(&mut self.cleanups) {
+            if let Some(cli) = self.cli() {
+                let a: Vec<String> = c.iter().skip(1).cloned().collect();
+                cli.run(&a, Duration::from_secs(60));
+            }
+        }
         if self.is_up() {
             self.down_now();
             self.event();
@@ -1372,6 +1382,14 @@ impl Round {
             .or_else(|| nets.first().cloned())
     }
 
+    /// The step of a CI reproduction runs in a container: the team turned
+    /// "Run job steps in the job's own container" on, and the job names a
+    /// container or the repository has a dev container.
+    pub fn container_mode(&self, job_has_container: bool) -> bool {
+        self.cfg.grant.job_container
+            && (job_has_container || self.src.read(".devcontainer/devcontainer.json").is_some())
+    }
+
     /// Step 17: the failing step in the job's own container (or the
     /// repository's dev container), on the services' network. The caller
     /// (`ci_reproduce`) executes `argv` with `env`, then calls
@@ -1420,17 +1438,19 @@ impl Round {
             if let Some(n) = &network {
                 self.run(args(&["network", "connect", n, &id]), 30);
             }
+            let cleanup = vec![vec![
+                self.cli_bin.to_string_lossy().into(),
+                "rm".into(),
+                "-f".into(),
+                "-v".into(),
+                id,
+            ]];
+            self.cleanups.extend(cleanup.clone());
             return Ok(container::ContainerRun {
                 argv: container::devcontainer_exec(&dev_cli, &self.cfg.worktree, req, &ids),
                 env: self.cli_env.clone(),
                 how: "in the repository's dev container".into(),
-                cleanup: vec![vec![
-                    self.cli_bin.to_string_lossy().into(),
-                    "rm".into(),
-                    "-f".into(),
-                    "-v".into(),
-                    id,
-                ]],
+                cleanup,
             });
         }
         let Some(c) = &req.container else {

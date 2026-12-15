@@ -149,15 +149,28 @@ pub struct LocalRunsPolicy {
     pub stall_minutes: u32,
     #[serde(default)]
     pub isolation: Isolation,
-    /// Command shapes people may allow on their own machines (`docker
-    /// compose up *`). Empty: none. Never anything on the runner's
-    /// hard-deny list.
+    /// Command shapes people may allow on their own machines (`make
+    /// test-integration *`). Empty: none. Never anything on the runner's
+    /// hard-deny list (`crate::commands`): saving one is refused.
     #[serde(default)]
     pub allowable_commands: Vec<String>,
     /// Local services with Docker, owned by the runner (never a command
     /// shape: Claude never gets `docker`). Off until an admin turns it on.
     #[serde(default)]
     pub services: crate::services::ServicesPolicy,
+    /// CI fix rounds on a machine reproduce the failing check first (the
+    /// runner reads the failing job at the pull request's commit and runs
+    /// its test step; secrets and cloud sign-ins never reach it).
+    #[serde(default = "yes")]
+    pub ci_reproduce: bool,
+    /// The most a round's evidence may weigh, in MB (0 to 20; 0 takes
+    /// none).
+    #[serde(default = "default_evidence_mb")]
+    pub evidence_max_mb: u32,
+}
+
+fn default_evidence_mb() -> u32 {
+    20
 }
 
 fn yes() -> bool {
@@ -264,6 +277,18 @@ impl LocalRunsPolicy {
         }
         if let Some(why) = self.services.invalid() {
             return Some(why);
+        }
+        if self.evidence_max_mb > 20 {
+            return Some("A round sends back at most 20 MB.");
+        }
+        if self
+            .allowable_commands
+            .iter()
+            .any(|c| crate::commands::denied_first_word(c).is_some())
+        {
+            return Some(
+                "A command shape starts with a word runs never get (docker, curl, sudo and the like).",
+            );
         }
         if self.unlocked_paths.iter().any(|u| {
             u.split_once(':')

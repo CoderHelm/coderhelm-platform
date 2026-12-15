@@ -64,6 +64,8 @@ pub fn default_weight(kind: RewardKind) -> f64 {
         RewardKind::AnswerActedOn => 0.5,
         // Asking a person is never a cost to the strategy.
         RewardKind::HandedBack => 0.0,
+        // A machine's pass that CI contradicted: recorded, never scored.
+        RewardKind::LocalCiDisagreed => 0.0,
     }
 }
 
@@ -395,6 +397,7 @@ mod tests {
         // Even a team that sets a weight on a hand back cannot make it count
         // against the strategy through the defaults.
         assert_eq!(default_weight(RewardKind::HandedBack), 0.0);
+        assert_eq!(default_weight(RewardKind::LocalCiDisagreed), 0.0);
     }
 
     #[test]

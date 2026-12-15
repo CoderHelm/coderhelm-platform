@@ -189,7 +189,13 @@ pub fn job_container_argv(
     let opt_env = check_options(&c.options)?;
     let volumes = check_volumes(&c.volumes, worktree)?;
     let wt = worktree.to_string_lossy().to_string();
-    let sc = scratch.to_string_lossy().to_string();
+    // The step's script lives in its own folder; that folder is mounted.
+    let sc = req
+        .script
+        .parent()
+        .unwrap_or(scratch)
+        .to_string_lossy()
+        .to_string();
     let mut a: Vec<String> = vec![
         cli.to_string_lossy().into(),
         "run".into(),
