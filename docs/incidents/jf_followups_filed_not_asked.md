@@ -5,7 +5,7 @@
 **The guarantee:**
 - The planner reads the team's ticket tracker as a capability, with its tool. For Jira, that is the CoderHelm app on the site: it reads tickets, comments, and files follow-up tickets. For a team without Jira, it is GitHub issues when the App may write issues.
 - When a ticket's deliverable is follow-up tickets, the plan lists them in `followup_tickets` and CoderHelm files them itself, once the plan is final (see `jg_followups_once_per_topic`):
-  - in the source ticket's Jira project;
+  - in the source ticket's Jira project (a source that isn't a Jira ticket, such as a log finding or an alert, files in the team's project for the repository: see `jj_followups_on_the_teams_tracker`);
   - linked to the source with the site's "relates to" link type;
   - typed by the project: the type asked for, else Task, else the project's first standard type. Jira keeps a project's default type in its issue type scheme, which the app's scopes can't read;
   - labelled `coderhelm-followup` and `coderhelm:followup:<source>`, never with the team's trigger label (see `jh_followups_never_cascade`).

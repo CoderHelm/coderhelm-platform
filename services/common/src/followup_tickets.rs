@@ -742,24 +742,107 @@ pub enum Tracker {
     Comment(String),
 }
 
-/// Where a run files: Jira when the source is a Jira ticket and the app's
-/// create-ticket trigger is registered; else GitHub issues when the App may
-/// write issues (`issues_write`: `None` when unknown, tried then); else the
-/// comment, with why.
+/// The team's ticket tracker, read from its settings: what decides where
+/// every ticket CoderHelm opens goes. The source's id never does: a log
+/// finding (`LOG-...`), an alert (`ALERT-...`) or a security finding is not
+/// a ticket, and a team on Jira files its tickets in Jira all the same.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TeamTracker {
+    /// The team's Jira app is connected: Jira is the team's tracker, and
+    /// GitHub issues are never opened for it.
+    pub jira: bool,
+    /// The app's create-ticket trigger is registered.
+    pub jira_create: bool,
+    /// The Jira site.
+    pub site: String,
+    /// The enabled Jira project whose repository is the one the ticket is
+    /// about (Settings, Jira, Projects), when one is.
+    pub repo_project: String,
+    /// The team's default Jira project for new tickets.
+    pub default_project: String,
+}
+
+/// Where a team on Jira picks the project for tickets that come from no
+/// Jira ticket.
+pub const PROJECT_SETTING: &str = "Settings, Integrations, Jira: set a repository on one of the \
+     projects, or the default project for new tickets";
+
+/// The project an enabled Jira project row routes `repo` to: the row's
+/// repository is `owner/name` or the bare name. `rows` are `(key, repo,
+/// enabled)`.
+pub fn project_for_repo(rows: &[(String, String, bool)], repo: &str) -> Option<String> {
+    let repo = repo.trim().to_ascii_lowercase();
+    if repo.is_empty() {
+        return None;
+    }
+    let name = repo.rsplit('/').next().unwrap_or(&repo).to_string();
+    let mut hits: Vec<&String> = rows
+        .iter()
+        .filter(|(k, r, on)| {
+            let r = r.trim().to_ascii_lowercase();
+            *on && !k.trim().is_empty()
+                && !r.is_empty()
+                && (r == repo || (!r.contains('/') && r == name))
+        })
+        .map(|(k, _, _)| k)
+        .collect();
+    hits.sort();
+    hits.first().map(|k| k.trim().to_ascii_uppercase())
+}
+
+/// The Jira project a team on Jira files in: the source ticket's project
+/// when the source is a Jira ticket, else the project set for the
+/// repository, else the team's default project. `None` when none is known.
+pub fn jira_project(source: &str, source_is_jira: bool, team: &TeamTracker) -> Option<String> {
+    if source_is_jira {
+        if let Some(p) = project_of(source) {
+            return Some(p.to_string());
+        }
+    }
+    [&team.repo_project, &team.default_project]
+        .into_iter()
+        .map(|p| p.trim().to_ascii_uppercase())
+        .find(|p| !p.is_empty())
+}
+
+/// Where a ticket CoderHelm opens goes, from the team's tracker:
+/// - a team with Jira connected files in Jira ([`jira_project`]), or, when
+///   no project is known or the app can't file, in the run's comment with
+///   which setting fixes it. Never GitHub issues.
+/// - a team without Jira opens GitHub issues when the App may write them
+///   (`issues_write`: `None` when unknown, tried then); else the comment.
+///
+/// `source_is_jira`: the source is a Jira ticket (the run came from Jira),
+/// so its key names its project. A log, alert or security source is not.
 pub fn tracker(
     source: &str,
-    jira_create: bool,
-    site: &str,
+    source_is_jira: bool,
+    team: &TeamTracker,
     repo: &str,
     issues_write: Option<bool>,
 ) -> Tracker {
-    if jira_create {
-        if let Some(p) = project_of(source) {
-            return Tracker::Jira {
-                project: p.to_string(),
-                site: site.trim_end_matches('/').to_string(),
-            };
+    if team.jira {
+        if !team.jira_create {
+            return Tracker::Comment(
+                "this team's tracker is Jira, and the CoderHelm app on the site hasn't registered \
+                 its create-ticket trigger yet (an update of the app in Jira registers it)"
+                    .to_string(),
+            );
         }
+        return match jira_project(source, source_is_jira, team) {
+            Some(project) => Tracker::Jira {
+                project,
+                site: team.site.trim_end_matches('/').to_string(),
+            },
+            None => Tracker::Comment(format!(
+                "this team's tracker is Jira and no Jira project is set for {}: {PROJECT_SETTING}",
+                if repo.trim().is_empty() {
+                    "this work".to_string()
+                } else {
+                    repo.trim().to_string()
+                }
+            )),
+        };
     }
     if issues_write != Some(false) && !repo.trim().is_empty() {
         return Tracker::Github {
@@ -1057,28 +1140,91 @@ mod tests {
 
     #[test]
     fn the_tracker_is_the_source_project_then_issues_then_the_comment() {
+        let jira = TeamTracker {
+            jira: true,
+            jira_create: true,
+            site: "https://x.atlassian.net/".into(),
+            ..Default::default()
+        };
         assert_eq!(
-            tracker(
-                "ABC-12",
-                true,
-                "https://x.atlassian.net/",
-                "o/r",
-                Some(true)
-            ),
+            tracker("ABC-12", true, &jira, "o/r", Some(true)),
             Tracker::Jira {
                 project: "ABC".into(),
                 site: "https://x.atlassian.net".into()
             }
         );
+        let none = TeamTracker::default();
         assert_eq!(
-            tracker("#12", false, "", "o/r", None),
+            tracker("#12", false, &none, "o/r", None),
             Tracker::Github { repo: "o/r".into() }
         );
-        let Tracker::Comment(why) = tracker("#12", false, "", "o/r", Some(false)) else {
+        let Tracker::Comment(why) = tracker("#12", false, &none, "o/r", Some(false)) else {
             panic!("no way to file");
         };
         assert!(why.contains("Issues: write"), "{why}");
         assert!(!why.to_lowercase().contains("connect"), "{why}");
+    }
+
+    #[test]
+    fn a_jira_team_never_gets_github_issues_whatever_the_source() {
+        let mut team = TeamTracker {
+            jira: true,
+            jira_create: true,
+            site: "https://x.atlassian.net".into(),
+            ..Default::default()
+        };
+        // A log finding's id is not a Jira key: its suffix is hex.
+        assert_eq!(project_of("LOG-9A1C0B7E"), None);
+        assert_eq!(project_of("ALERT-0C4B7E21"), None);
+        for src in ["LOG-9A1C0B7E", "ALERT-0C4B7E21", "LOG-12345678", "SEC-1"] {
+            // No project known: the comment, naming the setting.
+            let Tracker::Comment(why) = tracker(src, false, &team, "o/r", Some(true)) else {
+                panic!("{src} went to a tracker with no project");
+            };
+            assert!(why.contains(PROJECT_SETTING), "{why}");
+            // The default project.
+            team.default_project = "ops".into();
+            assert_eq!(
+                tracker(src, false, &team, "o/r", Some(true)),
+                Tracker::Jira {
+                    project: "OPS".into(),
+                    site: "https://x.atlassian.net".into()
+                },
+                "{src}"
+            );
+            // The project set for the repository comes first.
+            team.repo_project = "WEB".into();
+            assert!(matches!(
+                tracker(src, false, &team, "o/r", Some(true)),
+                Tracker::Jira { project, .. } if project == "WEB"
+            ));
+            team.repo_project.clear();
+            team.default_project.clear();
+        }
+        // The app can't file: the comment, still never issues.
+        team.jira_create = false;
+        team.default_project = "OPS".into();
+        assert!(matches!(
+            tracker("LOG-9A1C0B7E", false, &team, "o/r", Some(true)),
+            Tracker::Comment(_)
+        ));
+    }
+
+    #[test]
+    fn a_repository_routes_to_its_enabled_project() {
+        let rows = vec![
+            ("WEB".to_string(), "acme/storefront".to_string(), true),
+            ("API".to_string(), "backend".to_string(), true),
+            ("OLD".to_string(), "acme/legacy".to_string(), false),
+        ];
+        assert_eq!(
+            project_for_repo(&rows, "acme/storefront"),
+            Some("WEB".into())
+        );
+        assert_eq!(project_for_repo(&rows, "Acme/Backend"), Some("API".into()));
+        assert_eq!(project_for_repo(&rows, "acme/legacy"), None);
+        assert_eq!(project_for_repo(&rows, "other/storefront"), None);
+        assert_eq!(project_for_repo(&rows, ""), None);
     }
 
     #[test]

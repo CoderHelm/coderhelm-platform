@@ -46,6 +46,20 @@ pub enum FixRounds {
     CloudOnly,
 }
 
+/// Where a run's follow-ups go (CI fixes, review fixes, `@coderhelm`
+/// asks, the coding round after a new plan).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FollowThrough {
+    /// To the machine the run started on (or the cloud, for a run that
+    /// started there).
+    #[default]
+    OriginMachine,
+    /// Version 1's rule: the assignee's preferred ready machine.
+    AssigneeRule,
+}
+
 /// Many tickets for one person's machine at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -112,6 +126,13 @@ pub struct LocalRunsPolicy {
     /// Local fix rounds per person per day; past it, the cloud.
     #[serde(default = "default_person_rounds")]
     pub max_fix_rounds_per_person_day: u32,
+    /// Where follow-ups go.
+    #[serde(default)]
+    pub follow_through: FollowThrough,
+    /// "A round waiting behind another ticket goes to the cloud after", in
+    /// minutes.
+    #[serde(default = "default_busy_wait")]
+    pub busy_wait_minutes: u32,
     /// Claude credential kinds allowed; empty: any (personal plans
     /// included).
     #[serde(default)]
@@ -193,6 +214,9 @@ fn default_pr_rounds() -> u32 {
 fn default_person_rounds() -> u32 {
     10
 }
+fn default_busy_wait() -> u32 {
+    30
+}
 fn default_queue_cap() -> u32 {
     5
 }
@@ -264,6 +288,9 @@ impl LocalRunsPolicy {
         if self.max_hold_hours == 0 || self.max_hold_hours > 72 {
             return Some("A run is held for a machine 1 to 72 hours at most.");
         }
+        if self.busy_wait_minutes < 5 || self.busy_wait_minutes > 240 {
+            return Some("A round waits behind another ticket 5 to 240 minutes.");
+        }
         if self.max_turns == 0 || self.max_turns > 1000 {
             return Some("Turns per round are 1 to 1000.");
         }
@@ -320,7 +347,15 @@ mod tests {
         assert!(p.require_disk_encryption);
         // Personal Claude plans are allowed unless the team narrows it.
         assert!(p.auth_allowed(AuthKind::PersonalPlan));
+        assert_eq!(p.follow_through, FollowThrough::OriginMachine);
+        assert_eq!(p.busy_wait_minutes, 30);
         assert_eq!(p.invalid(), None);
+        assert!(LocalRunsPolicy {
+            busy_wait_minutes: 2,
+            ..Default::default()
+        }
+        .invalid()
+        .is_some());
         // The local review is on; people's own setup is off.
         assert!(p.local_review);
         assert!(!p.own_setup.on);

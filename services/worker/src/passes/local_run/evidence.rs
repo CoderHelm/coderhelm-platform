@@ -6,7 +6,7 @@
 //!   failed is recorded as `LocalCiDisagreed` (weight 0) with the
 //!   environments side by side; two in a row send the next round to the
 //!   cloud.
-//! - [`record_pr`]: the round's evidence clause in the pull request's
+//! - [`with_clause`] and [`record_unverified`]: the round's evidence clause in the pull request's
 //!   review fixes section, and what only the machine saw in
 //!   `coderhelm:unverified`. No logs, nothing about the machine.
 //! - [`for_reviewer`]: evidence for CoderHelm's reviewer, fenced and
@@ -380,11 +380,18 @@ pub(crate) fn with_unverified(body: &str, round: u32, line: &str) -> String {
     }
 }
 
-/// Writes the round's evidence into the pull request: its line in the
-/// review fixes section and what only the machine saw. No logs, no
-/// commands' output, nothing about the machine.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn record_pr(
+/// A round's review fixes line with the evidence clause after its
+/// where-and-why part (follow's `round_line`).
+pub(crate) fn with_clause(line: &str, items: &[StoredItem], person: &str) -> String {
+    match ev::evidence_clause_for(items, person) {
+        Some(c) => format!("{} {c}", line.trim()),
+        None => line.trim().to_string(),
+    }
+}
+
+/// Writes what only the machine saw into the pull request's
+/// `coderhelm:unverified` list. No logs, nothing about the machine.
+pub(crate) async fn record_unverified(
     state: &WorkerState,
     github: &GitHubClient,
     team: &str,
@@ -392,16 +399,10 @@ pub(crate) async fn record_pr(
     round: u32,
     owner: &str,
     repo: &str,
-    where_and_why: &str,
-    commit: &str,
 ) {
     let t = tables(state);
     let items = round_evidence(&t, team, run_id, round).await;
-    let pr = pr_number(state, team, run_id).await;
-    if pr == 0 {
-        return;
-    }
-    // The machine's person, for "Reviewed on Dana's machine".
+    // The machine's person, for "Used from Dana's setup".
     let person = t
         .run_local(team, run_id)
         .await
@@ -409,18 +410,13 @@ pub(crate) async fn record_pr(
         .flatten()
         .map(|r| r.person_name)
         .unwrap_or_default();
-    let r = crate::passes::review_fix::evidence::Round {
-        date: chrono::Utc::now().format("%Y-%m-%d").to_string(),
-        commit: commit.chars().take(7).collect(),
-        headline: where_and_why.to_string(),
-        lines: ev::evidence_clause_for(&items, &person)
-            .into_iter()
-            .collect(),
-    };
-    crate::passes::review_fix::record_round(github, owner, repo, pr, &r).await;
     let Some(line) = ev::unverified_line_for(round, &items, &person) else {
         return;
     };
+    let pr = pr_number(state, team, run_id).await;
+    if pr == 0 {
+        return;
+    }
     let Ok(p) = github.get_pull_request(owner, repo, pr).await else {
         return;
     };
