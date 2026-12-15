@@ -128,11 +128,16 @@ pub fn prompt(v: &Voyage, said: &str, found: &[String]) -> String {
 }
 
 /// The JSON object in a model's text answer.
-pub fn parse_reply(text: &str) -> Option<IdeaReply> {
+pub fn parse_json(text: &str) -> Option<Value> {
     let t = text.trim();
     let start = t.find('{')?;
     let end = t.rfind('}')?;
     serde_json::from_str(&t[start..=end]).ok()
+}
+
+/// The idea turn in a model's text answer.
+pub fn parse_reply(text: &str) -> Option<IdeaReply> {
+    serde_json::from_value(parse_json(text)?).ok()
 }
 
 /// What one turn adds to the voyage: CoderHelm's turn and its questions

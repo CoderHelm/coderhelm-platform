@@ -27,6 +27,7 @@ use common::voyage_store::{self as store, StoreError};
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
+use super::{load, log, name_of, status_of, view, voyages};
 use crate::models::Claims;
 use crate::routes::voyages::*;
 use crate::AppState;
@@ -41,91 +42,6 @@ const FOR_A_PERSON: &str = "repo_for_person";
 
 fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-}
-
-// ── Shared parts ────────────────────────────────────────────────────────────
-// Small local copies of what the model builder's `voyage_api` module offers;
-// they go when that module is merged.
-
-/// The voyage store on the gateway's tables.
-fn voyages(state: &AppState) -> store::DynamoVoyages {
-    store::DynamoVoyages {
-        dynamo: state.dynamo.clone(),
-        plans_table: state.config.plans_table_name.clone(),
-        settings_table: state.config.settings_table_name.clone(),
-        jira_config_table: state.config.jira_config_table_name.clone(),
-    }
-}
-
-fn status_of(e: &StoreError) -> StatusCode {
-    match e {
-        StoreError::NotFound => StatusCode::NOT_FOUND,
-        StoreError::Conflict => StatusCode::CONFLICT,
-        StoreError::Refused(_) => StatusCode::BAD_REQUEST,
-        StoreError::Store(e) => {
-            warn!(error = %e, "Voyage store failed");
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
-    }
-}
-
-/// The caller's name: their GitHub login, else their email's first part.
-fn name_of(claims: &Claims) -> String {
-    claims
-        .github_login
-        .clone()
-        .filter(|l| !l.is_empty())
-        .unwrap_or_else(|| claims.email.split('@').next().unwrap_or("").to_string())
-}
-
-/// The voyage, or 404.
-async fn load(state: &AppState, claims: &Claims, voyage_id: &str) -> Result<Voyage, StatusCode> {
-    store::load(&voyages(state), &claims.team_id, voyage_id)
-        .await
-        .map_err(|e| internal("load", e))?
-        .ok_or(StatusCode::NOT_FOUND)
-}
-
-/// The voyage as the page reads it, with its newest decisions.
-async fn view(state: &AppState, claims: &Claims, voyage_id: &str) -> Result<Voyage, StatusCode> {
-    let mut v = load(state, claims, voyage_id).await?;
-    if let Ok(d) = store::decisions(
-        &voyages(state),
-        &claims.team_id,
-        voyage_id,
-        None,
-        store::MAX_DECISIONS,
-    )
-    .await
-    {
-        v.decision_count = d.len() as u32;
-        v.recent_decisions = d.into_iter().take(5).collect();
-    }
-    Ok(v)
-}
-
-/// Logs a decision, best effort.
-async fn log(
-    state: &AppState,
-    claims: &Claims,
-    voyage_id: &str,
-    kind: DecisionKind,
-    text: String,
-    affects: Vec<String>,
-) {
-    let d = common::voyage::Decision {
-        id: String::new(),
-        kind,
-        text,
-        by: claims.sub.clone(),
-        by_name: name_of(claims),
-        approved_by: String::new(),
-        at: String::new(),
-        affects,
-    };
-    if let Err(e) = store::add_decision(&voyages(state), &claims.team_id, voyage_id, d).await {
-        warn!(voyage_id, error = %e, "Could not log a voyage decision");
-    }
 }
 
 fn store_err(e: StoreError) -> StatusCode {
@@ -510,6 +426,62 @@ async fn coderhelm_turn(state: &AppState, team: &str, v: &mut Voyage, said: &str
     }
 }
 
+// ── "Ask CoderHelm to change it" ──────────────────────────────────────────
+
+/// Each `ask` edit becomes the concrete edits a model call proposes for it
+/// (split, merge, move, run on, add or remove a rule); the breakdown route
+/// then applies them through its own checks. An ask that can't be read stays
+/// as it is, and the route refuses it with why. What CoderHelm read is added
+/// to `notes`.
+pub async fn expand_asks(
+    state: &AppState,
+    claims: &Claims,
+    v: &Voyage,
+    ops: Vec<EditOp>,
+    notes: &mut Vec<String>,
+) -> Vec<EditOp> {
+    use common::voyage_intake::ask;
+    let mut out = Vec::new();
+    for op in ops {
+        let EditOp::Ask { text, items } = &op else {
+            out.push(op);
+            continue;
+        };
+        let text = common::truncate_str(text.trim(), 4_000).to_string();
+        if text.is_empty() {
+            out.push(op);
+            continue;
+        }
+        let user = ask::user(v, &text, items);
+        let Some(answer) = ask_model(state, &claims.team_id, &ask::system(), &user)
+            .await
+            .and_then(|t| idea::parse_json(&t))
+        else {
+            out.push(op);
+            continue;
+        };
+        let (edits, why) = ask::parse(v, &answer);
+        let made: Vec<EditOp> = edits
+            .into_iter()
+            .filter_map(|e| serde_json::from_value(e).ok())
+            .collect();
+        if made.is_empty() {
+            if !why.trim().is_empty() {
+                notes.push(format!("CoderHelm made no change: {}", why.trim()));
+            }
+            out.push(op);
+            continue;
+        }
+        notes.push(format!(
+            "CoderHelm read your request as {} change{}.",
+            made.len(),
+            if made.len() == 1 { "" } else { "s" }
+        ));
+        out.extend(made);
+    }
+    out
+}
+
 // ── Handlers ────────────────────────────────────────────────────────────────
 
 pub async fn create(state: &Arc<AppState>, claims: &Claims, body: NewVoyage) -> Res<Voyage> {
@@ -848,6 +820,9 @@ async fn drop_source(
         .map_err(store_err)?;
     v.sources.retain(|x| x.id != source_id);
     v.requirements.retain(|r| r.source_id != source_id);
+    store::save_requirements(&s, &claims.team_id, &v.id, &v.requirements)
+        .await
+        .map_err(store_err)?;
     if v.reading
         .stopped
         .as_ref()
@@ -922,6 +897,22 @@ pub async fn read(
     voyage_id: &str,
 ) -> Result<(StatusCode, Json<Voyage>), StatusCode> {
     let v = load(state, claims, voyage_id).await?;
+    // A created voyage reads a new version of a source against the old one:
+    // its changes are proposed, never applied, and the voyage keeps running.
+    if vi::may_update(v.state) {
+        if !v
+            .sources
+            .iter()
+            .any(|s| s.version > 1 && s.status == "uploaded")
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        enqueue_read(state, claims, voyage_id).await?;
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(view(state, claims, voyage_id).await?),
+        ));
+    }
     if !vi::may_read(v.state) {
         return Err(StatusCode::CONFLICT);
     }

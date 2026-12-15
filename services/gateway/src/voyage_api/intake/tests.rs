@@ -557,3 +557,130 @@ async fn a_huge_spec_is_kept_whole_or_split_by_area() {
     assert_eq!(out.sources[0].status, "kept_whole");
     assert_eq!(out.state, VoyageState::Reading);
 }
+
+fn drafted(id: &str, state: &str) -> Voyage {
+    serde_json::from_value(json!({
+        "id": id, "title": "Saved addresses", "state": state,
+        "owner": "USER#dana", "owner_name": "Dana Ortiz", "repos": ["acme/web"],
+        "settings": {}, "created_at": "2026-12-07T14:02:11Z",
+        "milestones": [{"id": "M1", "n": 1, "title": "Store"}],
+        "items": [
+            {"id": "A", "n": "1.1", "key": "HELM-1", "milestone_id": "M1", "title": "Table", "repo": "acme/api", "order": 1},
+            {"id": "B", "n": "1.2", "key": "HELM-2", "milestone_id": "M1", "title": "API", "repo": "acme/api", "order": 2},
+            {"id": "C", "n": "1.3", "key": "HELM-3", "milestone_id": "M1", "title": "Picker", "repo": "acme/web", "order": 3}
+        ]
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn ask_coderhelm_to_change_it_becomes_checked_edits() {
+    let (_f, st) = setup().await;
+    let c = claims("TEAM#ask");
+    store::save_new(&voyages(&st), "TEAM#ask", &drafted("V1", "breakdown"))
+        .await
+        .unwrap();
+    stub::set(
+        "TEAM#ask",
+        &json!({"why": "", "ops": [
+            {"op": "add_rule", "item": "1.3", "after": "1.2", "condition": "merged"},
+            {"op": "add_rule", "item": "1.2", "after": "1.3", "condition": "merged"}
+        ]})
+        .to_string(),
+    );
+    let r = super::super::edit(
+        &st,
+        &c,
+        "V1",
+        Edits {
+            ops: vec![EditOp::Ask {
+                text: "The picker should wait for the API.".into(),
+                items: vec!["C".into()],
+            }],
+        },
+    )
+    .await
+    .unwrap()
+    .0;
+    let picker = r.voyage.items.iter().find(|i| i.id == "C").unwrap();
+    assert!(picker.depends_on.iter().any(|d| d.item == "B"), "{r:#?}");
+    // The second edit closes a loop: refused by the breakdown's own check.
+    assert_eq!(r.refused.len(), 1, "{:?}", r.refused);
+    assert!(r
+        .notes
+        .iter()
+        .any(|n| n.contains("read your request as 2 changes")));
+
+    // An answer with no usable edit leaves the ask refused, with why.
+    stub::set(
+        "TEAM#ask",
+        &json!({"why": "That would change approvals.", "ops": []}).to_string(),
+    );
+    let r = super::super::edit(
+        &st,
+        &c,
+        "V1",
+        Edits {
+            ops: vec![EditOp::Ask {
+                text: "Turn off approvals.".into(),
+                items: vec![],
+            }],
+        },
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(r.refused.len(), 1);
+    assert!(r
+        .notes
+        .iter()
+        .any(|n| n.contains("That would change approvals")));
+}
+
+#[tokio::test]
+async fn a_new_version_on_a_running_voyage_is_read_as_an_update() {
+    let (f, st) = setup().await;
+    let c = claims("TEAM#upd");
+    store::save_new(&voyages(&st), "TEAM#upd", &drafted("V2", "running"))
+        .await
+        .unwrap();
+    // Nothing new to read.
+    assert_eq!(read(&st, &c, "V2").await.unwrap_err(), StatusCode::CONFLICT);
+    let t = upload_source(
+        &st,
+        &c,
+        "V2",
+        NewSource {
+            name: "spec.md".into(),
+            content_type: "text/markdown".into(),
+            bytes: 10,
+        },
+    )
+    .await
+    .unwrap()
+    .0;
+    let t2 = upload_source(
+        &st,
+        &c,
+        "V2",
+        NewSource {
+            name: "spec.md".into(),
+            content_type: "text/markdown".into(),
+            bytes: 12,
+        },
+    )
+    .await
+    .unwrap()
+    .0;
+    f.store.put_object(
+        "bucket",
+        &vi::source_key("TEAM#upd", "V2", &t2.source_id, 2),
+        b"# Spec v2 ok.".to_vec(),
+    );
+    let _ = source_uploaded(&st, &c, "V2", &t.source_id).await.unwrap();
+    let (code, v) = read(&st, &c, "V2").await.unwrap();
+    assert_eq!(code, StatusCode::ACCEPTED);
+    // The voyage keeps running; the worker proposes the changes.
+    assert_eq!(v.state, VoyageState::Running);
+    assert!(f.store.sent().last().unwrap().contains("voyage_read"));
+}

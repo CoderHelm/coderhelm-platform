@@ -47,7 +47,7 @@ pub trait ReadEnv: Send + Sync {
     /// The bytes of an uploaded source (or pasted text).
     async fn source_bytes(&self, src: &Source) -> Result<Vec<u8>, String>;
     /// The text of a linked source, through the team's connected service.
-    async fn link_text(&self, src: &Source) -> Result<String, String>;
+    async fn read_link(&self, src: &Source) -> Result<Linked, String>;
     /// Keeps a source's extracted text beside its file.
     async fn save_text(&self, src: &Source, x: &Extracted) -> Result<(), String>;
     /// A model's description of an image (fenced prompt), with tokens used.
@@ -60,7 +60,9 @@ pub trait ReadEnv: Send + Sync {
     async fn open_repos(&self) -> Vec<String>;
     /// Open tickets, open pull requests, other voyages' items and code that
     /// an item may duplicate.
-    async fn existing(&self) -> Vec<Existing>;
+    /// `own` are the voyage's own Jira tickets (its sources), never counted
+    /// as duplicates of themselves.
+    async fn existing(&self, v: &Voyage, own: &[String]) -> Vec<Existing>;
     /// The drafter: a JSON answer to `schema`, with tokens used.
     async fn draft(&self, system: &str, user: &str, schema: &Value)
         -> Result<(Value, u64), String>;
@@ -68,9 +70,21 @@ pub trait ReadEnv: Send + Sync {
     async fn progress(&self, v: &Voyage);
 }
 
+/// A linked source as its connected service read it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Linked {
+    pub sections: Vec<Section>,
+    /// For Jira: `(first, then)` from "blocks" links.
+    pub order: Vec<(String, String)>,
+    /// For Jira: the site, for ticket links.
+    pub site: String,
+}
+
 /// How a read ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
+    /// A new spec version on a running voyage: proposals wait for a yes.
+    Proposed { items: usize, removals: usize },
     /// The breakdown is ready to review.
     Drafted { items: usize, questions: usize },
     /// Reading stopped on a problem a person resolves.
@@ -214,6 +228,9 @@ pub async fn read(env: &dyn ReadEnv, v: &mut Voyage) -> Outcome {
     }
     let sources = v.sources.clone();
     let mut read_srcs: Vec<Source> = Vec::new();
+    let mut jira_keys: std::collections::BTreeSet<String> = Default::default();
+    let mut jira_order: Vec<(String, String)> = Vec::new();
+    let mut jira_site = String::new();
     for mut src in sources {
         if !is_read(&src) {
             read_srcs.push(src);
@@ -228,8 +245,24 @@ pub async fn read(env: &dyn ReadEnv, v: &mut Voyage) -> Outcome {
             .collect();
         let got = match src.kind {
             SourceKind::Figma | SourceKind::Doc | SourceKind::Jira | SourceKind::Github => {
-                match env.link_text(&src).await {
-                    Ok(t) => vi::extract::extract(src.kind, &src.name, t.as_bytes()),
+                match env.read_link(&src).await {
+                    Ok(l) => {
+                        if src.kind == SourceKind::Jira {
+                            jira_keys.extend(l.sections.iter().map(|s| s.anchor.clone()));
+                            jira_order.extend(l.order.clone());
+                            jira_site = l.site.clone();
+                        }
+                        let chars: usize = l.sections.iter().map(|s| s.text.len()).sum();
+                        if l.sections.iter().all(|s| s.text.trim().is_empty()) {
+                            Err("Nothing could be read from this link.".to_string())
+                        } else {
+                            Ok(Extracted {
+                                sections: l.sections,
+                                pages: chars.div_ceil(3_000).max(1) as u32,
+                                ..Default::default()
+                            })
+                        }
+                    }
                     Err(e) => Err(e),
                 }
             }
@@ -603,6 +636,12 @@ pub async fn read(env: &dyn ReadEnv, v: &mut Voyage) -> Outcome {
             kept_for_person.join(", ")
         ));
     }
+    if !jira_order.is_empty() {
+        user.push_str("Order from Jira \"blocks\" links:\n");
+        for (a, b) in &jira_order {
+            user.push_str(&format!("- {a} before {b}\n"));
+        }
+    }
     user.push_str("Requirements (cover each by id):\n");
     let req_text: String = reqs
         .iter()
@@ -645,7 +684,8 @@ pub async fn read(env: &dyn ReadEnv, v: &mut Voyage) -> Outcome {
     v.reading.tokens += used;
     v.tokens += v.reading.tokens;
     let draft: breakdown::Draft = serde_json::from_value(answer).unwrap_or_default();
-    let existing = env.existing().await;
+    let own: Vec<String> = jira_keys.iter().cloned().collect();
+    let existing = env.existing(v, &own).await;
     let mut bd = breakdown::build(
         draft,
         &breakdown::Context {
@@ -655,6 +695,12 @@ pub async fn read(env: &dyn ReadEnv, v: &mut Voyage) -> Outcome {
             now: at.clone(),
         },
     );
+    // Items made from Jira tickets link them, and the tickets' "blocks"
+    // links become order.
+    if !jira_keys.is_empty() {
+        vi::links::link_tickets(&mut bd.items, &reqs, &jira_keys, &jira_order, &jira_site);
+        breakdown::refuse_cycles(&mut bd);
+    }
     pass(
         env,
         v,
@@ -675,7 +721,7 @@ pub async fn read(env: &dyn ReadEnv, v: &mut Voyage) -> Outcome {
     // Open work elsewhere that changes the same files.
     for e in existing
         .iter()
-        .filter(|e| matches!(e.kind.as_str(), "voyage" | "pr" | "ticket"))
+        .filter(|e| matches!(e.kind.as_str(), "voyage" | "pr" | "ticket" | "sprint"))
     {
         for it in &bd.items {
             let shared: Vec<&String> = it.touches.iter().filter(|f| e.files.contains(f)).collect();
@@ -684,7 +730,14 @@ pub async fn read(env: &dyn ReadEnv, v: &mut Voyage) -> Outcome {
             }
             bd.risks.push(common::voyage::Risk {
                 kind: "other_voyage".into(),
-                title: format!("{} and {} both change {}", it.n, e.key, shared[0]),
+                title: if e.kind == "sprint" {
+                    format!(
+                        "{} and {} in the sprint both change {}",
+                        it.n, e.key, shared[0]
+                    )
+                } else {
+                    format!("{} and {} both change {}", it.n, e.key, shared[0])
+                },
                 text: "The later one waits while the other runs. A rule makes the order clear."
                     .into(),
                 tone: "warn".into(),
@@ -844,6 +897,228 @@ struct WorkerEnv<'a> {
     store: DynamoVoyages,
 }
 
+impl WorkerEnv<'_> {
+    /// The team's Jira app: its get-issues address, shared secret and site.
+    async fn jira_app(&self) -> Option<(String, String, String)> {
+        use aws_sdk_dynamodb::types::AttributeValue as A;
+        let item = self
+            .state
+            .dynamo
+            .get_item()
+            .table_name(&self.state.config.jira_config_table_name)
+            .key("pk", A::S(self.team.clone()))
+            .key("sk", A::S("JIRA#config".into()))
+            .send()
+            .await
+            .ok()?
+            .item?;
+        let get = |k: &str| {
+            item.get(k)
+                .and_then(|v| v.as_s().ok())
+                .filter(|s| !s.is_empty())
+                .cloned()
+        };
+        Some((
+            get("get_issues_url")?,
+            get("forge_secret")?,
+            get("site_url").unwrap_or_default(),
+        ))
+    }
+
+    async fn jira_post(&self, url: &str, secret: &str, mut body: Value) -> Option<Value> {
+        body["forge_secret"] = json!(secret);
+        let r = self.state.http.post(url).json(&body).send().await.ok()?;
+        if !r.status().is_success() {
+            return None;
+        }
+        r.json::<Value>().await.ok()
+    }
+
+    /// Jira tickets or an epic through the Jira app: linked, not copied. An
+    /// epic brings the tickets linked to it and the ones that name it.
+    async fn read_jira(&self, src: &Source) -> Result<Linked, String> {
+        let key = vi::links::jira_key(&src.name)
+            .or_else(|| vi::links::jira_key(&src.url))
+            .ok_or("No Jira key in this source.")?;
+        let (url, secret, site) = self
+            .jira_app()
+            .await
+            .ok_or("The Jira app isn't connected. Connect it in Settings to read tickets.")?;
+        let first = self
+            .jira_post(&url, &secret, json!({ "keys": [key] }))
+            .await
+            .ok_or("Jira didn't answer. Try reading again.")?;
+        let mut keys: Vec<String> = vec![key.clone()];
+        if src.name.starts_with("Epic ") {
+            for i in first["issues"].as_array().into_iter().flatten() {
+                for l in i["linked"].as_array().into_iter().flatten() {
+                    if let Some(k) = l["key"].as_str() {
+                        keys.push(k.to_string());
+                    }
+                }
+            }
+            if let Some(found) = self.jira_post(&url, &secret, json!({ "query": key })).await {
+                for i in found["issues"].as_array().into_iter().flatten() {
+                    if let Some(k) = i["key"].as_str() {
+                        keys.push(k.to_string());
+                    }
+                }
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        let body = if keys.len() == 1 {
+            first
+        } else {
+            self.jira_post(
+                &url,
+                &secret,
+                json!({ "keys": keys.iter().take(50).collect::<Vec<_>>() }),
+            )
+            .await
+            .ok_or("Jira didn't answer. Try reading again.")?
+        };
+        let (sections, order) = vi::links::jira_read(&body);
+        if sections.is_empty() {
+            return Err(format!("{key} couldn't be read through the Jira app."));
+        }
+        Ok(Linked {
+            sections,
+            order,
+            site,
+        })
+    }
+
+    /// A Google Doc or Confluence page through the team's knowledge data
+    /// sources: the synced page whose address matches, as the index keeps it.
+    async fn read_doc(&self, src: &Source) -> Result<Linked, String> {
+        use aws_sdk_dynamodb::types::AttributeValue as A;
+        use common::knowledge::sources::store::SyncStore;
+        let not_synced = "This page isn't in the team's Google Drive or Confluence data sources yet. Add it to a knowledge source, or upload it.";
+        let rows = self
+            .state
+            .dynamo
+            .query()
+            .table_name(&self.state.config.settings_table_name)
+            .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
+            .expression_attribute_values(
+                ":pk",
+                A::S(common::knowledge::sources::REGISTRY_PK.into()),
+            )
+            .expression_attribute_values(":p", A::S(format!("{}|", self.team)))
+            .send()
+            .await
+            .map_err(|_| not_synced.to_string())?;
+        let st = common::knowledge::sources::store::AwsSyncStore {
+            dynamo: self.state.dynamo.clone(),
+            s3: self.state.s3.clone(),
+            table: self.state.config.settings_table_name.clone(),
+            bucket: self.state.config.bucket_name.clone(),
+        };
+        for r in rows.items() {
+            let kind = r
+                .get("kind")
+                .and_then(|k| k.as_s().ok())
+                .cloned()
+                .unwrap_or_default();
+            if kind != "confluence" && kind != "google_drive" {
+                continue;
+            }
+            let sk = r
+                .get("sk")
+                .and_then(|k| k.as_s().ok())
+                .cloned()
+                .unwrap_or_default();
+            let parts: Vec<&str> = sk.split('|').collect();
+            let [_, kb, source] = parts[..] else { continue };
+            let Ok(items) = st.items(&self.team, kb, source).await else {
+                continue;
+            };
+            let Some(f) = items
+                .iter()
+                .find(|f| vi::links::doc_matches(&src.url, &f.url, &f.external_id))
+            else {
+                continue;
+            };
+            let key = common::knowledge::index_key(&self.team, kb, &f.id, f.ready_version.max(1));
+            let Ok(Some(index)) = st.read_index(&self.team, &key).await else {
+                return Err("The page is synced but not ready yet. Try reading again soon.".into());
+            };
+            let mut chunks: Vec<_> = index.chunks.iter().collect();
+            chunks.sort_by_key(|c| c.ord);
+            let sections = chunks
+                .into_iter()
+                .map(|c| Section {
+                    anchor: if c.loc.is_empty() {
+                        f.name.clone()
+                    } else {
+                        format!("{}, {}", f.name, c.loc)
+                    },
+                    text: c.text.clone(),
+                })
+                .collect();
+            return Ok(Linked {
+                sections,
+                ..Default::default()
+            });
+        }
+        Err(not_synced.into())
+    }
+
+    /// Figma frames and names through the team's Figma MCP server.
+    async fn read_figma(&self, src: &Source) -> Result<Linked, String> {
+        let exports = "CoderHelm couldn't read this through the team's Figma connection. Export the frames as images and upload them.";
+        let (file_key, node) = vi::links::figma_target(&src.url).ok_or(exports)?;
+        let table = if self.state.config.mcp_configs_table_name.is_empty() {
+            &self.state.config.settings_table_name
+        } else {
+            &self.state.config.mcp_configs_table_name
+        };
+        let rt = common::mcp_remote::runtime::Runtime::aws(
+            self.state.dynamo.clone(),
+            table,
+            self.state.kms.clone(),
+            &self.state.config.secrets_key_id,
+            &self.team,
+        );
+        let servers = rt
+            .store
+            .list_servers(&self.team)
+            .await
+            .map_err(|_| exports)?;
+        let server = servers
+            .iter()
+            .find(|s| s.catalog_id == "figma" || s.name.to_ascii_lowercase().contains("figma"))
+            .ok_or(exports)?;
+        let tools = common::mcp_remote::tools::effective(server);
+        let tool = ["get_metadata", "get_file", "get_design_context"]
+            .iter()
+            .find_map(|want| tools.iter().find(|t| t.name.contains(want)))
+            .ok_or(exports)?;
+        let mut args = json!({ "fileKey": file_key });
+        if let Some(n) = node {
+            args["nodeId"] = json!(n);
+        }
+        let out = rt
+            .call_tool(
+                server,
+                &common::mcp_remote::store::Owner::Team,
+                &tool.name,
+                &args,
+                "voyage reader",
+            )
+            .await
+            .map_err(|_| exports)?;
+        if out.is_error || out.text.trim().is_empty() {
+            return Err(exports.into());
+        }
+        Ok(Linked {
+            sections: vi::links::figma_sections(common::truncate_str(&out.text, 200_000)),
+            ..Default::default()
+        })
+    }
+}
+
 fn used(u: &TokenUsage) -> u64 {
     u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens
 }
@@ -869,7 +1144,7 @@ impl ReadEnv for WorkerEnv<'_> {
         Ok(b.into_bytes().to_vec())
     }
 
-    async fn link_text(&self, src: &Source) -> Result<String, String> {
+    async fn read_link(&self, src: &Source) -> Result<Linked, String> {
         match src.kind {
             SourceKind::Github => {
                 let gh = self
@@ -884,16 +1159,22 @@ impl ReadEnv for WorkerEnv<'_> {
                     .get_issue(owner, name, n)
                     .await
                     .map_err(|e| format!("The issue couldn't be read: {e}"))?;
-                Ok(format!(
-                    "{}\n\n{}",
-                    issue["title"].as_str().unwrap_or(""),
-                    issue["body"].as_str().unwrap_or("")
-                ))
+                Ok(Linked {
+                    sections: vec![Section {
+                        anchor: key.to_string(),
+                        text: format!(
+                            "{}\n\n{}",
+                            issue["title"].as_str().unwrap_or(""),
+                            issue["body"].as_str().unwrap_or("")
+                        ),
+                    }],
+                    ..Default::default()
+                })
             }
-            _ => Err(
-                "CoderHelm can't read this kind of link in a voyage yet. Upload the file or paste its text."
-                    .into(),
-            ),
+            SourceKind::Jira => self.read_jira(src).await,
+            SourceKind::Doc => self.read_doc(src).await,
+            SourceKind::Figma => self.read_figma(src).await,
+            _ => Err("This link can't be read. Upload the file or paste its text.".into()),
         }
     }
 
@@ -978,31 +1259,69 @@ impl ReadEnv for WorkerEnv<'_> {
             .collect()
     }
 
-    async fn existing(&self) -> Vec<Existing> {
-        // Other voyages' open items, with the files they touch.
+    async fn existing(&self, v: &Voyage, own: &[String]) -> Vec<Existing> {
         let mut out = Vec::new();
-        let Ok(all) = store::list(&self.store, &self.team).await else {
-            return out;
-        };
-        for v in all.iter().filter(|v| v.id != self.voyage_id) {
-            if matches!(
-                v.state,
-                VoyageState::Done | VoyageState::Archived | VoyageState::Abandoned
-            ) {
-                continue;
-            }
-            if let Ok(Some(full)) = store::load(&self.store, &self.team, &v.id).await {
-                for i in full.items.iter().filter(|i| !i.state.is_finished()) {
-                    out.push(Existing {
-                        kind: "voyage".into(),
-                        key: format!("{} {}", full.title, i.n),
-                        title: i.title.clone(),
-                        url: format!("/voyages/{}", full.id),
-                        repo: i.repo.clone(),
-                        files: i.touches.clone(),
-                    });
+        // Other voyages' open items, with the files they touch.
+        if let Ok(all) = store::list(&self.store, &self.team).await {
+            for o in all.iter().filter(|o| o.id != self.voyage_id) {
+                if matches!(
+                    o.state,
+                    VoyageState::Done | VoyageState::Archived | VoyageState::Abandoned
+                ) {
+                    continue;
+                }
+                if let Ok(Some(full)) = store::load(&self.store, &self.team, &o.id).await {
+                    for i in full.items.iter().filter(|i| !i.state.is_finished()) {
+                        out.push(Existing {
+                            kind: "voyage".into(),
+                            key: format!("{} {}", full.title, i.n),
+                            title: i.title.clone(),
+                            url: format!("/voyages/{}", full.id),
+                            repo: i.repo.clone(),
+                            files: i.touches.clone(),
+                        });
+                    }
                 }
             }
+        }
+        // Open pull requests in the voyage's repositories.
+        if let Some(gh) = &self.github {
+            for repo in v.repos.iter().take(6) {
+                let Some((owner, name)) = repo.split_once('/') else {
+                    continue;
+                };
+                if let Ok(list) = gh.list_open_pulls(owner, name).await {
+                    out.extend(vi::links::open_pulls(repo, &list));
+                }
+            }
+        }
+        // Open Jira tickets on the same subject, not the voyage's own.
+        if let Some((url, secret, site)) = self.jira_app().await {
+            let words = if v.goal.is_empty() { &v.title } else { &v.goal };
+            let words = common::truncate_str(words, 200).to_string();
+            if let Some(body) = self
+                .jira_post(&url, &secret, json!({ "query": words }))
+                .await
+            {
+                out.extend(
+                    vi::links::open_tickets(&body, &site)
+                        .into_iter()
+                        .filter(|t| !own.contains(&t.key)),
+                );
+            }
+        }
+        // Navigator's sprint work and the files each ticket changes.
+        let facts = common::course_facts::DynamoFacts {
+            client: &self.state.dynamo,
+            table: &self.state.config.settings_table_name,
+        };
+        if let Ok(rows) = facts.all_rows(&self.team).await {
+            let f = common::course_wire::team_rows(&self.team, &rows);
+            out.extend(
+                vi::links::sprint_work(&f)
+                    .into_iter()
+                    .filter(|e| !own.contains(&e.key)),
+            );
         }
         out
     }
@@ -1058,7 +1377,8 @@ pub async fn run(state: &WorkerState, msg: common::messages::VoyageReadMessage) 
             return None;
         }
     };
-    if v.state != VoyageState::Reading {
+    let updating = vi::may_update(v.state);
+    if v.state != VoyageState::Reading && !updating {
         tracing::info!(voyage = %v.id, state = ?v.state, "Voyage read: not asked any more");
         return None;
     }
@@ -1107,7 +1427,11 @@ pub async fn run(state: &WorkerState, msg: common::messages::VoyageReadMessage) 
     let before_items: Vec<String> = v.items.iter().map(|i| i.id.clone()).collect();
     let before_ms: Vec<String> = v.milestones.iter().map(|m| m.id.clone()).collect();
     let before_q: Vec<String> = v.questions.iter().map(|q| q.id.clone()).collect();
-    let out = read(&env, &mut v).await;
+    let out = if updating {
+        spec_update(&env, &mut v).await
+    } else {
+        read(&env, &mut v).await
+    };
     // Sources always change (status, problems, counts).
     for src in &v.sources {
         if let Err(e) = store::save_source(&s, &team, &v.id, src).await {
@@ -1143,6 +1467,17 @@ pub async fn run(state: &WorkerState, msg: common::messages::VoyageReadMessage) 
         }
         for q in &v.questions {
             let _ = store::save_question(&s, &team, &v.id, q).await;
+        }
+    }
+    if let Outcome::Proposed { .. } = out {
+        // Only the proposed items are new; everything else stays as it was.
+        for i in v.items.iter().filter(|i| !before_items.contains(&i.id)) {
+            let _ = store::save_item(&s, &team, &v.id, i).await;
+        }
+    }
+    if matches!(out, Outcome::Drafted { .. } | Outcome::Proposed { .. }) {
+        if let Err(e) = store::save_requirements(&s, &team, &v.id, &v.requirements).await {
+            tracing::warn!(voyage = %v.id, error = %e, "Voyage read: requirements weren't written");
         }
     }
     if let Err(e) = store::save_head(&s, &team, &v).await {
@@ -1253,6 +1588,78 @@ pub async fn sweep(state: &WorkerState) -> usize {
     deleted
 }
 
+/// A new version of a source on a voyage past its breakdown: read it, then
+/// propose the item changes it means (`voyage_intake::diff::propose`).
+/// Nothing is applied; the person says yes to each proposal.
+pub async fn spec_update(env: &dyn ReadEnv, v: &mut Voyage) -> Outcome {
+    let at = now();
+    let mut items = 0;
+    let mut removals = 0;
+    let pending: Vec<Source> = v
+        .sources
+        .iter()
+        .filter(|s| s.version > 1 && s.status == "uploaded")
+        .cloned()
+        .collect();
+    for mut src in pending {
+        let got = match env.source_bytes(&src).await {
+            Ok(b) => vi::extract::extract(src.kind, &src.name, &b),
+            Err(e) => Err(e),
+        };
+        let mut x = match got {
+            Ok(x) => x,
+            Err(e) => {
+                src.status = "failed".into();
+                src.problems = vec![SourceProblem {
+                    kind: SourceProblemKind::Unreadable,
+                    text: e,
+                    at: src.name.clone(),
+                    quote: String::new(),
+                    repo: String::new(),
+                }];
+                replace_source(v, src);
+                continue;
+            }
+        };
+        let mut problems = Vec::new();
+        for h in &x.hidden {
+            problems.push(voyage_fence::hidden(
+                &h.text,
+                &format!("{}, {}", src.name, h.anchor),
+                &h.how,
+            ));
+        }
+        for sec in &x.sections {
+            problems.extend(voyage_fence::detect(
+                &sec.text,
+                &format!("{}, {}", src.name, sec.anchor),
+            ));
+        }
+        for sec in &mut x.sections {
+            sec.text = voyage_fence::without_flagged(&sec.text, &problems);
+        }
+        let new = require::requirements(&src.id, &x, 0);
+        src.requirements = new.len() as u32;
+        src.pages = x.pages;
+        if let Err(e) = env.save_text(&src, &x).await {
+            tracing::warn!(voyage = %v.id, source = %src.id, error = %e, "Voyage source text not kept");
+        }
+        let p = vi::diff::propose(v, &src.id, new, &at);
+        items += p.items.len();
+        removals += p.removals.len();
+        src.status = "read".into();
+        src.problems = problems;
+        replace_source(v, src);
+    }
+    Outcome::Proposed { items, removals }
+}
+
+fn replace_source(v: &mut Voyage, src: Source) {
+    if let Some(s) = v.sources.iter_mut().find(|s| s.id == src.id) {
+        *s = src;
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1267,6 +1674,7 @@ pub(crate) mod tests {
         pub code: Vec<(String, String)>,
         pub open: Vec<String>,
         pub existing: Vec<Existing>,
+        pub links: Vec<(String, Linked)>,
         pub answer: Value,
         pub prompts: Mutex<Vec<String>>,
         pub progress: Mutex<Vec<Vec<(ReadPass, String)>>>,
@@ -1282,8 +1690,12 @@ pub(crate) mod tests {
                 .map(|(_, b)| b.clone())
                 .ok_or_else(|| "missing".into())
         }
-        async fn link_text(&self, _src: &Source) -> Result<String, String> {
-            Err("not connected".into())
+        async fn read_link(&self, src: &Source) -> Result<Linked, String> {
+            self.links
+                .iter()
+                .find(|(id, _)| *id == src.id)
+                .map(|(_, l)| l.clone())
+                .ok_or_else(|| "not connected".into())
         }
         async fn save_text(&self, src: &Source, _x: &Extracted) -> Result<(), String> {
             self.saved.lock().unwrap().push(src.id.clone());
@@ -1309,8 +1721,12 @@ pub(crate) mod tests {
         async fn open_repos(&self) -> Vec<String> {
             self.open.clone()
         }
-        async fn existing(&self) -> Vec<Existing> {
-            self.existing.clone()
+        async fn existing(&self, _v: &Voyage, own: &[String]) -> Vec<Existing> {
+            self.existing
+                .iter()
+                .filter(|e| !own.contains(&e.key))
+                .cloned()
+                .collect()
         }
         async fn draft(
             &self,
@@ -1524,5 +1940,131 @@ pub(crate) mod tests {
         let prompt = stub.prompts.lock().unwrap()[0].clone();
         assert!(prompt.contains("list of saved addresses"));
         assert!(v.reading.tokens >= 12_900);
+    }
+
+    #[tokio::test]
+    async fn jira_tickets_are_linked_with_their_order_and_sprint_overlaps_show() {
+        let jira = Linked {
+            sections: vec![
+                Section {
+                    anchor: "ACME-12".into(),
+                    text: "Store saved addresses\n\nShoppers can save up to 5 addresses.".into(),
+                },
+                Section {
+                    anchor: "ACME-13".into(),
+                    text: "Pick an address at checkout\n\nThe picker must list saved addresses."
+                        .into(),
+                },
+            ],
+            order: vec![("ACME-12".into(), "ACME-13".into())],
+            site: "https://acme.atlassian.net".into(),
+        };
+        let mut src = source("j1", "ACME-12", SourceKind::Jira);
+        src.status = "uploaded".into();
+        let answer = json!({
+            "goal": "Save addresses.", "out_of_scope": [],
+            "milestones": [{"title": "One", "end_check": "person", "end_check_detail": ""}],
+            "items": [
+                {"ref": "1.1", "milestone": 1, "title": "Store saved addresses", "brief": "", "repo": "acme/api",
+                 "checks": [], "touches": ["api/db/addresses.sql"], "areas": [], "not_in_item": "", "est_lines": 80,
+                 "enabler": true, "readiness": "ready", "after": [], "covers": ["R1"], "run_where": "", "run_where_why": ""},
+                {"ref": "1.2", "milestone": 1, "title": "Pick an address at checkout", "brief": "", "repo": "acme/web",
+                 "checks": [], "touches": ["src/checkout/ShippingStep.tsx"], "areas": [], "not_in_item": "", "est_lines": 120,
+                 "enabler": false, "readiness": "ready", "after": [], "covers": ["R2"], "run_where": "", "run_where_why": ""}
+            ],
+            "questions": []
+        });
+        let stub = Stub {
+            links: vec![("j1".into(), jira)],
+            open: vec!["acme/web".into(), "acme/api".into()],
+            existing: vec![
+                // The voyage's own ticket is never its own duplicate.
+                Existing {
+                    kind: "ticket".into(),
+                    key: "ACME-12".into(),
+                    title: "Store saved addresses".into(),
+                    ..Default::default()
+                },
+                Existing {
+                    kind: "sprint".into(),
+                    key: "ACME-40".into(),
+                    repo: "acme/web".into(),
+                    files: vec!["src/checkout/ShippingStep.tsx".into()],
+                    ..Default::default()
+                },
+            ],
+            answer,
+            ..Default::default()
+        };
+        let mut v = voyage(vec![src]);
+        let out = read(&stub, &mut v).await;
+        assert!(matches!(out, Outcome::Drafted { items: 2, .. }), "{out:?}");
+        let a = v.items.iter().find(|i| i.n == "1.1").unwrap();
+        let b = v.items.iter().find(|i| i.n == "1.2").unwrap();
+        let t = a.ticket.as_ref().unwrap();
+        assert_eq!(t.key, "ACME-12");
+        assert!(t.linked);
+        assert_eq!(t.url, "https://acme.atlassian.net/browse/ACME-12");
+        assert!(b
+            .depends_on
+            .iter()
+            .any(|d| d.item == a.id && d.why.contains("blocks")));
+        assert!(v
+            .risks
+            .iter()
+            .any(|r| r.kind == "other_voyage" && r.title.contains("ACME-40 in the sprint")));
+        let prompt = stub.prompts.lock().unwrap()[0].clone();
+        assert!(prompt.contains("ACME-12 before ACME-13"));
+    }
+
+    #[tokio::test]
+    async fn a_new_spec_version_on_a_running_voyage_is_proposed() {
+        let md = "# Saved addresses\n## Limits\nShoppers can save up to 10 addresses.\n## Names\nShoppers can name an address.\n";
+        let mut src = source("s1", "spec.md", SourceKind::Markdown);
+        src.version = 2;
+        let stub = Stub {
+            files: vec![("s1".into(), md.as_bytes().to_vec())],
+            ..Default::default()
+        };
+        let mut v = voyage(vec![src]);
+        v.state = VoyageState::Running;
+        v.milestones =
+            serde_json::from_value(json!([{"id": "m1", "n": 1, "title": "One"}])).unwrap();
+        v.requirements = vec![common::voyage::Requirement {
+            id: "R1".into(),
+            text: "Shoppers can save up to 5 addresses.".into(),
+            source_id: "s1".into(),
+            anchor: "§Saved addresses > Limits".into(),
+            covered_by: vec!["a".into()],
+        }];
+        let mut a: common::voyage::Item = serde_json::from_value(json!({
+            "id": "a", "n": "1.1", "key": "HELM-1", "milestone_id": "m1", "title": "Store addresses",
+            "repo": "acme/api", "covers": ["R1"], "state": "merged"
+        }))
+        .unwrap();
+        a.order = 1;
+        v.items = vec![a];
+        let out = spec_update(&stub, &mut v).await;
+        assert_eq!(
+            out,
+            Outcome::Proposed {
+                items: 2,
+                removals: 0
+            }
+        );
+        assert!(v.scope.proposal_waiting);
+        let drafts: Vec<_> = v
+            .items
+            .iter()
+            .filter(|i| i.origin == "spec_update")
+            .collect();
+        assert_eq!(drafts.len(), 2);
+        assert!(drafts
+            .iter()
+            .all(|i| i.state == common::voyage::ItemState::Draft));
+        assert_eq!(v.sources[0].status, "read");
+        // Nothing ran a draft: the drafter was never asked.
+        assert!(stub.prompts.lock().unwrap().is_empty());
+        assert_eq!(v.items[0].state, common::voyage::ItemState::Merged);
     }
 }

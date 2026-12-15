@@ -347,3 +347,45 @@ async fn a_new_key_keeps_the_old_one_and_moves_its_rules() {
         .unwrap();
     assert_eq!(again.aliases.len(), 1);
 }
+
+#[tokio::test]
+async fn requirements_live_in_their_own_rows() {
+    let s = MemoryVoyages::default();
+    let mut v = voyage("V9");
+    v.requirements = (1..=12)
+        .map(|n| crate::voyage::Requirement {
+            id: format!("R{n}"),
+            text: format!("Requirement {n}"),
+            source_id: "S1".into(),
+            anchor: "§1".into(),
+            covered_by: vec![],
+        })
+        .collect();
+    save_new(&s, T, &v).await.unwrap();
+    // The voyage row holds none of them.
+    let (head, _) = load_head(&s, T, "V9").await.unwrap().unwrap();
+    assert!(head.requirements.is_empty());
+    let got = load(&s, T, "V9").await.unwrap().unwrap();
+    let ids: Vec<&str> = got.requirements.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids[..3], ["R1", "R2", "R3"]);
+    assert_eq!(ids.last(), Some(&"R12"));
+    // Writing a shorter list removes the rows it no longer has.
+    save_requirements(&s, T, "V9", &got.requirements[..2])
+        .await
+        .unwrap();
+    let got = load(&s, T, "V9").await.unwrap().unwrap();
+    assert_eq!(got.requirements.len(), 2);
+    // A head written with requirements (older voyages) still reads them back.
+    save_requirements(&s, T, "V9", &[]).await.unwrap();
+    let mut old = got.clone();
+    old.requirements = got.requirements.clone();
+    let row = Row {
+        doc: serde_json::to_string(&old).unwrap(),
+        ..head_row(&old, 9).unwrap()
+    };
+    s.put(T, &row, None).await.unwrap();
+    assert_eq!(
+        load(&s, T, "V9").await.unwrap().unwrap().requirements.len(),
+        2
+    );
+}

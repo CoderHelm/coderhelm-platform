@@ -120,6 +120,14 @@ pub fn spec_diff(old: &[Requirement], new: &[Requirement], items: &[Item]) -> Sp
         }
     }
 
+    // A change concerns merged items too (a follow-up brings them in line);
+    // a removal only items not finished.
+    let changing = |rid: &str| -> Vec<&Item> {
+        items
+            .iter()
+            .filter(|i| i.state != ItemState::Dropped && i.covers.iter().any(|c| c == rid))
+            .collect()
+    };
     let covering = |rid: &str| -> Vec<&Item> {
         items
             .iter()
@@ -132,7 +140,7 @@ pub fn spec_diff(old: &[Requirement], new: &[Requirement], items: &[Item]) -> Sp
         format!("p{n}")
     };
     for (o, nw) in &d.changed {
-        for it in covering(&o.id) {
+        for it in changing(&o.id) {
             d.proposals.push(Proposal {
                 id: next(),
                 change: Change::Change,
@@ -250,6 +258,176 @@ pub fn apply(diff: &SpecDiff, yes: &[String], items: &mut [Item]) -> Applied {
     out
 }
 
+/// What a spec update proposed on a running voyage.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Proposed {
+    /// New items, in the `draft` state with origin `spec_update`: each waits
+    /// for a yes (the act route's `accept_scope` or `reject_scope`).
+    pub items: Vec<String>,
+    /// Items the spec no longer asks for: a risk with the edit that drops
+    /// them, never dropped by itself.
+    pub removals: Vec<String>,
+    /// One line for "scope" ("3 proposed from the spec update").
+    pub line: String,
+}
+
+/// Reads a new version of one source against the old on a voyage past its
+/// breakdown, and writes the proposals onto it: an added requirement becomes
+/// a new item to approve; a changed one becomes a follow-up item after the
+/// one it changes (running items finish their round first); a removed one
+/// becomes a risk that offers to drop the item. The voyage's requirements of
+/// that source become the new ones. Nothing is applied: `scope.proposal_waiting`
+/// is set and the project manager shows a `scope_proposal` card.
+pub fn propose(
+    v: &mut crate::voyage::Voyage,
+    source_id: &str,
+    mut new: Vec<Requirement>,
+    now: &str,
+) -> Proposed {
+    use crate::voyage::{Check, Dep, QuestionOption, Readiness, Risk};
+    let old: Vec<Requirement> = v
+        .requirements
+        .iter()
+        .filter(|r| r.source_id == source_id)
+        .cloned()
+        .collect();
+    // New ids continue after the voyage's highest, so nothing collides.
+    let mut next = v
+        .requirements
+        .iter()
+        .filter_map(|r| r.id.trim_start_matches('R').parse::<u64>().ok())
+        .max()
+        .unwrap_or(0);
+    for r in new.iter_mut() {
+        // An unchanged requirement keeps its id (items cover it).
+        if let Some(o) = old.iter().find(|o| same_text(&o.text, &r.text)) {
+            r.id = o.id.clone();
+            r.covered_by = o.covered_by.clone();
+        } else {
+            next += 1;
+            r.id = format!("R{next}");
+        }
+    }
+    let d = spec_diff(&old, &new, &v.items);
+    let mut out = Proposed::default();
+    let ms = v
+        .milestones
+        .iter()
+        .max_by_key(|m| m.n)
+        .map(|m| (m.id.clone(), m.n));
+    let mut order = v
+        .items
+        .iter()
+        .filter(|i| ms.as_ref().is_some_and(|(id, _)| *id == i.milestone_id))
+        .map(|i| i.order)
+        .max()
+        .unwrap_or(0);
+    let mut make = |title: String,
+                    brief: String,
+                    covers: Vec<String>,
+                    repo: String,
+                    deps: Vec<Dep>,
+                    check: String| {
+        order += 1;
+        let (mid, mn) = ms.clone().unwrap_or_default();
+        let mut it: crate::voyage::Item = serde_json::from_value(serde_json::json!({
+            "id": ulid::Ulid::new().to_string(),
+            "n": format!("{mn}.{order}"),
+            "key": "",
+            "milestone_id": mid,
+            "title": crate::truncate_str(&title, 120),
+            "repo": repo,
+        }))
+        .expect("an item");
+        it.brief = brief;
+        it.covers = covers;
+        it.depends_on = deps;
+        it.done_when = vec![Check {
+            text: check,
+            source: "spec update".into(),
+            met: false,
+        }];
+        it.origin = "spec_update".into();
+        it.added_at = now.to_string();
+        it.order = order;
+        it.readiness = Readiness::Ready;
+        it
+    };
+    let default_repo = v.repos.first().cloned().unwrap_or_default();
+    for p in &d.proposals {
+        match p.change {
+            Change::Add => {
+                let it = make(
+                    p.after.clone(),
+                    format!("The updated spec asks for: {}", p.after),
+                    vec![p.requirement.clone()],
+                    default_repo.clone(),
+                    Vec::new(),
+                    p.after.clone(),
+                );
+                out.items.push(it.id.clone());
+                v.items.push(it);
+            }
+            Change::Change => {
+                let Some(target) = v.items.iter().find(|i| i.id == p.item_id).cloned() else {
+                    continue;
+                };
+                let after = if p.after.is_empty() {
+                    format!("{} no longer needs: {}", target.n, p.before)
+                } else {
+                    p.after.clone()
+                };
+                let it = make(
+                    format!("Bring {} in line with the updated spec", target.title),
+                    format!(
+                        "The spec changed. Before: \u{201c}{}\u{201d}. Now: \u{201c}{}\u{201d}.",
+                        p.before, after
+                    ),
+                    vec![p.requirement.clone()],
+                    target.repo.clone(),
+                    vec![Dep {
+                        item: target.id.clone(),
+                        condition: crate::course_model::Condition::Merged,
+                        why: format!("It changes what {} built.", target.n),
+                    }],
+                    after,
+                );
+                out.items.push(it.id.clone());
+                v.items.push(it);
+            }
+            Change::Remove => {
+                let Some(target) = v.items.iter().find(|i| i.id == p.item_id) else {
+                    continue;
+                };
+                out.removals.push(target.id.clone());
+                v.risks.push(Risk {
+                    kind: "spec_removed".into(),
+                    title: format!("{} may no longer be needed", target.n),
+                    text: p.text.clone(),
+                    tone: "warn".into(),
+                    action: Some(QuestionOption {
+                        // The breakdown edit that drops it, when a person says yes.
+                        id: serde_json::json!({"op": "remove", "item": target.id}).to_string(),
+                        label: format!("Drop {}", target.n),
+                    }),
+                });
+            }
+        }
+    }
+    v.requirements.retain(|r| r.source_id != source_id);
+    v.requirements.extend(new);
+    let n = out.items.len() + out.removals.len();
+    if n > 0 {
+        out.line = format!(
+            "{n} proposed from the spec update on {}",
+            now.get(..10).unwrap_or(now)
+        );
+        v.scope.proposal_waiting = true;
+        v.scope.changes.push(out.line.clone());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,5 +513,60 @@ mod tests {
         assert_eq!(a.waiting, vec![d.proposals[0].id.clone()]);
         assert!(a.changed.is_empty());
         assert!(spec_diff(&old, &old, &items).is_empty());
+    }
+
+    #[test]
+    fn a_spec_update_on_a_running_voyage_waits_for_a_yes() {
+        let mut v: crate::voyage::Voyage = serde_json::from_value(serde_json::json!({
+            "id": "v1", "title": "t", "state": "running", "owner": "o", "owner_name": "o",
+            "repos": ["acme/web"], "settings": {}, "created_at": "2026-12-01T00:00:00Z",
+            "milestones": [{"id": "m1", "n": 1, "title": "One"}],
+        }))
+        .unwrap();
+        v.requirements = vec![
+            r("R1", "§2", "Shoppers can save up to 5 addresses."),
+            r("R2", "§3", "Preselect the default address."),
+            r("R3", "§4", "Copy addresses from past orders."),
+        ];
+        let mut a = it("a", "1.1", &["R1"], ItemState::Merged);
+        a.milestone_id = "m1".into();
+        let mut c = it("c", "1.2", &["R3"], ItemState::Waiting);
+        c.milestone_id = "m1".into();
+        let mut b = it("b", "1.3", &["R2"], ItemState::Running);
+        b.milestone_id = "m1".into();
+        v.items = vec![a, b, c];
+        let new = vec![
+            r("x1", "§2", "Shoppers can save up to 10 addresses."),
+            r("x2", "§3", "Preselect the default address."),
+            r("x3", "§5", "Shoppers can name an address."),
+        ];
+        let before = v.items.len();
+        let p = propose(&mut v, "s", new, "2026-12-14T09:00:00Z");
+        assert_eq!(p.items.len(), 2);
+        assert_eq!(p.removals, vec!["c".to_string()]);
+        assert_eq!(v.items.len(), before + 2);
+        // Proposed items wait as drafts from the spec update; nothing else moved.
+        for id in &p.items {
+            let i = v.items.iter().find(|i| i.id == *id).unwrap();
+            assert_eq!(i.state, ItemState::Draft);
+            assert_eq!(i.origin, "spec_update");
+        }
+        assert_eq!(
+            v.items.iter().find(|i| i.id == "c").unwrap().state,
+            ItemState::Waiting
+        );
+        let follow = v
+            .items
+            .iter()
+            .find(|i| i.title.contains("in line with"))
+            .unwrap();
+        assert_eq!(follow.depends_on[0].item, "a");
+        assert!(v.scope.proposal_waiting);
+        assert_eq!(v.scope.changes.len(), 1);
+        let risk = v.risks.iter().find(|r| r.kind == "spec_removed").unwrap();
+        assert!(risk.action.as_ref().unwrap().id.contains("\"remove\""));
+        // The unchanged requirement kept its id; new ones continue after R3.
+        let ids: Vec<&str> = v.requirements.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["R4", "R2", "R5"]);
     }
 }

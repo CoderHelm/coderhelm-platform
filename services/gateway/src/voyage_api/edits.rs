@@ -250,6 +250,7 @@ fn new_item(v: &Voyage, ctx: &Ctx, milestone: &str, title: &str, origin: &str) -
         readiness: Readiness::Ready,
         depends_on: Vec::new(),
         run_where: None,
+        run_where_by: String::new(),
         tracker: None,
         assignee: String::new(),
         state: if planning(v.state) {
@@ -880,7 +881,7 @@ fn apply_inner(v: &mut Voyage, op: &EditOp, ctx: &Ctx) -> Result<Applied, String
         }
         EditOp::Ask { .. } => {
             return Err(
-                "Asking CoderHelm to change the breakdown in words isn't ready yet. Edit the items directly."
+                "CoderHelm couldn't turn that request into changes. Try other words, or edit the items directly."
                     .into(),
             );
         }

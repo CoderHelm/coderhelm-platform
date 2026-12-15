@@ -686,7 +686,9 @@ pub async fn edit(
     let mut notes = Vec::new();
     let mut decisions = Vec::new();
     let mut scope = Vec::new();
-    for op in &body.ops {
+    // "Ask CoderHelm to change it" becomes concrete edits first (intake).
+    let ops = intake::expand_asks(state, claims, &before, body.ops, &mut notes).await;
+    for op in &ops {
         match edits::apply(&mut v, op, &ctx) {
             Ok(a) => {
                 decisions.extend(a.decisions);

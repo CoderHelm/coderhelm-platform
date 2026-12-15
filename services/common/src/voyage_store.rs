@@ -70,6 +70,11 @@ pub fn source_sk(voyage_id: &str, source_id: &str) -> String {
 pub fn question_sk(voyage_id: &str, question_id: &str) -> String {
     format!("PLAN#{voyage_id}#Q#{question_id}")
 }
+/// One requirement's row: kept apart from the voyage row, so a long spec
+/// never makes the voyage row too big.
+pub fn requirement_sk(voyage_id: &str, requirement_id: &str) -> String {
+    format!("PLAN#{voyage_id}#REQ#{requirement_id}")
+}
 pub fn decision_prefix(voyage_id: &str) -> String {
     format!("VOYAGE#{voyage_id}#DECISION#")
 }
@@ -238,6 +243,7 @@ pub fn head_row(v: &Voyage, rev: u64) -> Result<Row, StoreError> {
     head.items.clear();
     head.sources.clear();
     head.questions.clear();
+    head.requirements.clear();
     head.can.clear();
     head.recent_decisions.clear();
     head.decision_count = 0;
@@ -388,6 +394,7 @@ pub async fn load(
         return Ok(None);
     };
     let prefix = format!("{}#", plan_sk(voyage_id));
+    let mut reqs: Vec<voyage::Requirement> = Vec::new();
     for row in store.query_prefix(team, &prefix, false).await? {
         let rest = &row.sk[prefix.len()..];
         if rest.starts_with("TASK#") {
@@ -406,7 +413,16 @@ pub async fn load(
             if let Some(q) = from_doc::<Question>(&row) {
                 v.questions.push(q);
             }
+        } else if rest.starts_with("REQ#") {
+            if let Some(r) = from_doc::<voyage::Requirement>(&row) {
+                reqs.push(r);
+            }
         }
+    }
+    // Rows win; a voyage written before they existed keeps its own list.
+    if !reqs.is_empty() {
+        reqs.sort_by_key(|r| req_order(&r.id));
+        v.requirements = reqs;
     }
     sort(&mut v);
     Ok(Some(v))
@@ -478,6 +494,7 @@ pub async fn save_new(store: &dyn VoyageStore, team: &str, v: &Voyage) -> Result
     for q in &v.questions {
         save_question(store, team, &v.id, q).await?;
     }
+    save_requirements(store, team, &v.id, &v.requirements).await?;
     Ok(())
 }
 
@@ -694,6 +711,39 @@ pub async fn save_question(
     q: &Question,
 ) -> Result<(), StoreError> {
     put_child(store, team, voyage_id, question_sk(voyage_id, &q.id), q).await
+}
+
+/// `R12` sorts after `R2`.
+fn req_order(id: &str) -> (u64, String) {
+    let n = id
+        .trim_start_matches(|c: char| !c.is_ascii_digit())
+        .parse()
+        .unwrap_or(u64::MAX);
+    (n, id.to_string())
+}
+
+/// Writes a voyage's requirements as their own rows, replacing the ones it
+/// had: rows no longer in `reqs` are removed.
+pub async fn save_requirements(
+    store: &dyn VoyageStore,
+    team: &str,
+    voyage_id: &str,
+    reqs: &[voyage::Requirement],
+) -> Result<(), StoreError> {
+    let prefix = format!("{}#REQ#", plan_sk(voyage_id));
+    let keep: std::collections::BTreeSet<String> = reqs
+        .iter()
+        .map(|r| requirement_sk(voyage_id, &r.id))
+        .collect();
+    for row in store.query_prefix(team, &prefix, false).await? {
+        if !keep.contains(&row.sk) {
+            store.delete(team, &row.sk).await?;
+        }
+    }
+    for r in reqs {
+        put_child(store, team, voyage_id, requirement_sk(voyage_id, &r.id), r).await?;
+    }
+    Ok(())
 }
 
 pub async fn patch_question<F, R>(

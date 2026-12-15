@@ -18,10 +18,12 @@
 //!
 //! [`Settings::retention_days`]: crate::voyage::Settings::retention_days
 
+pub mod ask;
 pub mod breakdown;
 pub mod diff;
 pub mod extract;
 pub mod idea;
+pub mod links;
 pub mod require;
 
 use serde::{Deserialize, Serialize};
@@ -148,6 +150,21 @@ pub fn set_pass(r: &mut Reading, pass: ReadPass, status: &str, lines: Option<Vec
 /// The state a voyage moves to when a read is asked for: `Reading` from
 /// `Describing` or `Breakdown` (a re-read after an answer or a new source);
 /// refused otherwise.
+/// Whether a new version of a source is read as a spec update: the voyage
+/// is created, so its items exist and changes are proposed, never applied.
+pub fn may_update(state: VoyageState) -> bool {
+    matches!(
+        state,
+        VoyageState::Creating
+            | VoyageState::Running
+            | VoyageState::Paused
+            | VoyageState::OverBudget
+    )
+}
+
+/// Whether a voyage may be read from scratch (the breakdown is drafted
+/// again): before it is created. After that a new source version is read
+/// against the old one instead ([`may_update`]).
 pub fn may_read(state: VoyageState) -> bool {
     matches!(
         state,
@@ -244,5 +261,7 @@ mod tests {
         assert_eq!(r.passes[2].lines, vec!["23 files".to_string()]);
         assert!(may_read(VoyageState::Describing));
         assert!(!may_read(VoyageState::Running));
+        assert!(may_update(VoyageState::Running));
+        assert!(!may_update(VoyageState::Breakdown));
     }
 }

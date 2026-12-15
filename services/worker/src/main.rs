@@ -696,6 +696,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 error!("Plan task continue failed: {e}");
             }
         }
+        // Placeholder until the run builder's abandon wiring merges.
+        models::WorkerMessage::VoyageAbandon(msg) => {
+            info!(team_id = %msg.team_id, voyage = %msg.voyage_id, "Voyage abandon: no worker step here yet");
+        }
         models::WorkerMessage::VoyageAdvance(msg) => {
             passes::voyage_run::on_message(&state, msg).await;
         }
