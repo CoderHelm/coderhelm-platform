@@ -1236,8 +1236,24 @@ impl ReadEnv for WorkerEnv<'_> {
 
     async fn map(&self, tool: &str, input: Value) -> Option<Value> {
         let m = self.map.as_ref()?;
-        let mut l = m.lock().ok()?;
-        Some(l.lookup(tool, &input).0)
+        let out = {
+            let mut l = m.lock().ok()?;
+            l.lookup(tool, &input).0
+        };
+        // Every use of the map is recorded (Settings, App map, Usage).
+        common::app_map_use::record_in_background(
+            &self.state.dynamo,
+            &self.state.config.settings_table_name,
+            &self.team,
+            common::app_map_use::MapUse::lookup(
+                common::app_map_use::agent::PLANNER,
+                tool,
+                &input,
+                &out.to_string(),
+                &chrono::Utc::now().to_rfc3339(),
+            ),
+        );
+        Some(out)
     }
 
     async fn code_search(&self, repo: &str, query: &str) -> Result<Vec<String>, String> {

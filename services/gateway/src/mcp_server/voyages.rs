@@ -387,7 +387,7 @@ pub fn status_of(v: &Value) -> Value {
     if needs.is_empty() {
         text.push_str("\nNothing needs anyone now.");
     } else {
-        text.push_str(&format!("\nNeeds a person ({}):", needs.len()));
+        text.push_str(&format!("\nNeeds someone ({}):", needs.len()));
         for n in &needs {
             let mut line = format!("\n- {}", s(n, "title"));
             if !s(n, "item").is_empty() {

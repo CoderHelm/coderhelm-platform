@@ -8,8 +8,8 @@
 //!   (`POST /repos/{o}/{r}/issues/{n}/sub_issues`).
 //! - The order is "blocked by" dependencies
 //!   (`POST /repos/{o}/{r}/issues/{n}/dependencies/blocked_by`).
-//! - An optional milestone, labels and one progress comment, kept up to date
-//!   in place (found again by its marker line).
+//! - An optional milestone and labels. Comments go through the
+//!   conversation layer ([`Github::thread`]).
 
 use std::sync::Arc;
 
@@ -19,8 +19,6 @@ use super::{Req, Resp, TrackerError, Transport};
 use crate::voyage::{parse_github_key, Item};
 
 pub const API: &str = "https://api.github.com";
-/// The hidden first line of CoderHelm's progress comment.
-pub const PROGRESS_MARK: &str = "<!-- coderhelm-progress -->";
 
 /// One issue as the voyage needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -395,49 +393,16 @@ impl Github {
         }
     }
 
-    pub async fn comment(&self, repo: &str, number: u64, body: &str) -> Result<(), TrackerError> {
+    /// The issue's conversation, for `conversation::speak`: every
+    /// comment the voyage writes on an issue goes through that layer.
+    pub fn thread<'a>(&'a self, repo: &str, number: u64) -> Result<IssueThread<'a>, TrackerError> {
         let (o, n) = ok_repo(repo)?;
-        self.send(
-            "POST",
-            &format!("/repos/{o}/{n}/issues/{number}/comments"),
-            Some(json!({ "body": body })),
-        )
-        .await
-        .map(|_| ())
-    }
-
-    /// CoderHelm's one progress comment on the issue: edited in place when
-    /// it is there, else added.
-    pub async fn upsert_progress(
-        &self,
-        repo: &str,
-        number: u64,
-        text: &str,
-    ) -> Result<(), TrackerError> {
-        let (o, n) = ok_repo(repo)?;
-        let body = format!("{PROGRESS_MARK}\n{text}");
-        let v = self
-            .send(
-                "GET",
-                &format!("/repos/{o}/{n}/issues/{number}/comments?per_page=100"),
-                None,
-            )
-            .await?;
-        let mine = v.as_array().into_iter().flatten().find(|c| {
-            c["body"].as_str().unwrap_or("").starts_with(PROGRESS_MARK)
-                && c["user"]["type"].as_str() == Some("Bot")
-        });
-        match mine.and_then(|c| c["id"].as_u64()) {
-            Some(id) => self
-                .send(
-                    "PATCH",
-                    &format!("/repos/{o}/{n}/issues/comments/{id}"),
-                    Some(json!({ "body": body })),
-                )
-                .await
-                .map(|_| ()),
-            None => self.comment(repo, number, &body).await,
-        }
+        Ok(IssueThread {
+            g: self,
+            owner: o.to_string(),
+            repo: n.to_string(),
+            number,
+        })
     }
 
     /// Closes the issue as done (`completed`).
@@ -731,6 +696,83 @@ pub mod fake {
     }
 }
 
+/// One issue's conversation through the voyage's GitHub client: the
+/// conversation layer's channel (it reads the thread, decides and writes
+/// at most one comment, marked as CoderHelm's).
+pub struct IssueThread<'a> {
+    g: &'a Github,
+    owner: String,
+    repo: String,
+    number: u64,
+}
+
+impl IssueThread<'_> {
+    fn base(&self) -> String {
+        format!("/repos/{}/{}/issues", self.owner, self.repo)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::conversation::Channel for IssueThread<'_> {
+    fn place(&self) -> crate::conversation::Place {
+        crate::conversation::Place::github(&self.owner, &self.repo, self.number)
+    }
+
+    async fn read(&self) -> Result<crate::conversation::View, String> {
+        let path = format!("{}/{}/comments?per_page=100", self.base(), self.number);
+        let v = self
+            .g
+            .send("GET", &path, None)
+            .await
+            .map_err(|e| e.reason)?;
+        Ok(crate::conversation_io::view_from_github(
+            v.as_array().map(Vec::as_slice).unwrap_or_default(),
+        ))
+    }
+
+    async fn create(&self, body: &str, meta: &crate::conversation::Meta) -> Result<String, String> {
+        let path = format!("{}/{}/comments", self.base(), self.number);
+        let body = json!({ "body": crate::conversation::with_marker(body, meta) });
+        let v = self
+            .g
+            .send(
+                "POST",
+                &path,
+                Some(crate::outbound_text::scrub_payload(&body)),
+            )
+            .await
+            .map_err(|e| e.reason)?;
+        Ok(comment_id(&v))
+    }
+
+    async fn edit(
+        &self,
+        id: &str,
+        body: &str,
+        meta: &crate::conversation::Meta,
+    ) -> Result<String, String> {
+        let path = format!("{}/comments/{id}", self.base());
+        let body = json!({ "body": crate::conversation::with_marker(body, meta) });
+        self.g
+            .send(
+                "PATCH",
+                &path,
+                Some(crate::outbound_text::scrub_payload(&body)),
+            )
+            .await
+            .map_err(|e| e.reason)?;
+        Ok(id.to_string())
+    }
+}
+
+fn comment_id(v: &Value) -> String {
+    match &v["id"] {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        _ => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::fake::FakeGithub;
@@ -828,7 +870,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn progress_comment_is_edited_in_place() {
+    async fn the_status_comment_is_one_comment_kept_up_to_date() {
+        use crate::conversation::{speak, Say};
         let (f, g) = gh();
         let i = g
             .create_issue(&NewIssue {
@@ -838,15 +881,30 @@ mod tests {
             })
             .await
             .unwrap();
-        g.upsert_progress("acme/web", i.number, "Started")
-            .await
-            .unwrap();
-        g.upsert_progress("acme/web", i.number, "PR open")
-            .await
-            .unwrap();
+        let t = g.thread("acme/web", i.number).unwrap();
+        speak(
+            &t,
+            None,
+            &Say::status("voyage", "Started on the checkout form."),
+            1_000,
+        )
+        .await
+        .unwrap();
+        speak(
+            &t,
+            None,
+            &Say::status("voyage", "The pull request is open for review."),
+            2_000,
+        )
+        .await
+        .unwrap();
         let s = f.0.lock().unwrap();
-        assert_eq!(s.comments.len(), 1);
-        assert!(s.comments[0].3.ends_with("PR open"));
+        assert_eq!(s.comments.len(), 1, "{:?}", s.comments);
+        assert!(
+            s.comments[0].3.contains("pull request is open"),
+            "{:?}",
+            s.comments
+        );
     }
 
     #[tokio::test]

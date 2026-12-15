@@ -76,7 +76,7 @@ fn status_says_the_forecast_both_dates_what_needs_a_person_and_whats_stuck() {
         "{text}"
     );
     assert!(text.contains("What moved it: 1 day later: ACME-518 is on the longest chain."));
-    assert!(text.contains("Needs a person (1):"));
+    assert!(text.contains("Needs someone (1):"));
     assert!(text.contains("[voyage_answer question q1]"));
     assert!(text.contains("Stuck (1):\n- ACME-518 Preselect the default address: 26 h without progress in the cloud"), "{text}");
     assert!(text.contains("Since yesterday:\n- ACME-515 merged"));

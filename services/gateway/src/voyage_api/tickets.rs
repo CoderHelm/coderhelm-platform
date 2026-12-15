@@ -2110,8 +2110,19 @@ async fn hold(ctx: &Ctx, c: &Change, comment: &str) {
             warn!(key = %c.key, "early label not removed: {}", e.reason);
         }
     }
-    if let Err(e) = g.comment(&repo, n, comment).await {
-        warn!(key = %c.key, "hold comment not posted: {}", e.reason);
+    let said = match g.thread(&repo, n) {
+        Ok(t) => common::conversation::speak(
+            &t,
+            None,
+            &common::conversation::Say::note("voyage-hold", comment),
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await
+        .map(|_| ()),
+        Err(e) => Err(e.reason),
+    };
+    if let Err(e) = said {
+        warn!(key = %c.key, "hold comment not posted: {e}");
     }
 }
 
