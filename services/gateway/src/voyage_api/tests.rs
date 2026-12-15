@@ -35,7 +35,7 @@ fn sam() -> Claims {
 }
 
 fn sample(id: &str, state: &str) -> Voyage {
-    serde_json::from_value(json!({
+    let mut v: Voyage = serde_json::from_value(json!({
         "id": id, "title": format!("Voyage {id}"), "state": state,
         "owner": "USER#dana", "owner_name": "Dana Ortiz",
         "repos": ["acme/web", "acme/api"], "settings": {},
@@ -59,7 +59,14 @@ fn sample(id: &str, state: &str) -> Voyage {
              "asked_at": "2026-12-08T10:00:00Z"}
         ]
     }))
-    .unwrap()
+    .unwrap();
+    // Past the breakdown, items are made: none is a draft any more.
+    if !matches!(state, "describing" | "reading" | "breakdown") {
+        for i in &mut v.items {
+            i.state = common::voyage::ItemState::Waiting;
+        }
+    }
+    v
 }
 
 async fn seeded(voyages_: &[Voyage]) -> (fake_aws::Fake, Arc<AppState>) {

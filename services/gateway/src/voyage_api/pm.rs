@@ -210,7 +210,14 @@ pub fn apply(v: &mut Voyage, f: &Facts, team: &[TeamSample], quiet: &BTreeSet<Na
     } else {
         f.decisions.clone()
     };
-    v.scope = pm::scope(v, &decisions, at_start);
+    // While the breakdown is drafted every item is a draft: keep the scope
+    // the edits keep. From Create on, it counts made items against the start.
+    if !matches!(
+        v.state,
+        VoyageState::Describing | VoyageState::Reading | VoyageState::Breakdown
+    ) {
+        v.scope = pm::scope(v, &decisions, at_start);
+    }
     if !f.decisions.is_empty() {
         let mut d = f.decisions.clone();
         d.sort_by_key(|x| std::cmp::Reverse(ts(&x.at)));

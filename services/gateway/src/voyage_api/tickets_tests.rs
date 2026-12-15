@@ -8,7 +8,7 @@ use std::sync::Arc;
 use common::voyage::{Item, ItemState, Settings, Tracker, Voyage};
 use common::voyage_sync::github::fake::FakeGithub;
 use common::voyage_sync::jira::fake::FakeJira;
-use common::voyage_sync::store::{MemStore, SyncRows};
+use common::voyage_sync::store::MemStore;
 use serde_json::json;
 
 use super::*;

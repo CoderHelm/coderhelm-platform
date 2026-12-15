@@ -42,6 +42,8 @@ pub const WORKER_MESSAGE_TYPES: &[&str] = &[
     "plan_execute",
     "plan_task_continue",
     "voyage_abandon",
+    "voyage_advance",
+    "voyage_read",
     "infra_analyze",
     "resume",
     "review",

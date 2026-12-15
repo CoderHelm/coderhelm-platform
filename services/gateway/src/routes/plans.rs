@@ -347,10 +347,9 @@ pub(crate) fn pr_event_facts(
     out
 }
 
-/// A plan's own row, as opposed to one of its task rows.
 /// A plan's own row (`PLAN#<id>`), not one of its task, milestone, source
 /// or question rows (`PLAN#<id>#...`).
-fn is_plan_row(sk: &str) -> bool {
+pub(crate) fn is_plan_row(sk: &str) -> bool {
     sk.strip_prefix("PLAN#")
         .is_some_and(|id| !id.is_empty() && !id.contains('#'))
 }
