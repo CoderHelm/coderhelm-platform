@@ -3,7 +3,7 @@
 # machine with your own Claude Code, then connects the machine to CoderHelm.
 #
 #   curl -fsSL https://coderhelm.com/install | sh
-#   curl -fsSL https://coderhelm.larkspur.dev/runner/install.sh | sh -s -- --server https://coderhelm.larkspur.dev
+#   curl -fsSL https://coderhelm.larkspur.dev/api/runner/install.sh | sh -s -- --server https://coderhelm.larkspur.dev
 #
 # Options:
 #   --server URL     your CoderHelm address, for a self-hosted install
@@ -230,7 +230,7 @@ main() {
     say "  macOS:  brew install cosign"
     say "  Linux:  https://docs.sigstore.dev/cosign/system_config/installation/"
     say "Or install the runner with Homebrew, which checks it for you:"
-    say "  brew install coderhelm/tap/coderhelm && coderhelm setup"
+    say "  brew tap coderhelm/tap && brew trust coderhelm/tap && brew install coderhelm && coderhelm setup"
     fail "not installing an unverified runner."
   fi
 

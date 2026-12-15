@@ -2370,6 +2370,14 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::local_runs::runner::finish),
         )
         .route("/signout", post(routes::local_runs::runner::signout))
+        // The runner's install script, for a self-hosted install's one-line
+        // install (public, no sign-in). Under /api so it reaches the gateway
+        // through every front door: the HTTP API's /api/{proxy+} route on
+        // hosted and CloudFront's /api/* behaviour on a self-hosted install.
+        .route(
+            "/install.sh",
+            get(routes::local_runs::runner::install_script),
+        )
         .route(
             "/report",
             post(routes::local_runs::runner::report)
@@ -2475,12 +2483,6 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::stream_probe::probe),
         )
         .nest("/api/runner", runner_routes)
-        // The runner's install script, for a self-hosted install's
-        // one-line install (public, no sign-in).
-        .route(
-            "/runner/install.sh",
-            get(routes::local_runs::runner::install_script),
-        )
         .nest("/webhooks", webhook_routes)
         .nest("/hybrid", hybrid_routes())
         .route(
@@ -2689,6 +2691,52 @@ mod tests {
     #[test]
     fn the_gateway_router_builds_with_no_route_registered_twice() {
         let _ = build_app(hosted_state());
+    }
+
+    /// The install command a self-hosted install shows on Your machine
+    /// fetches a path the gateway serves, with no sign-in, and points the
+    /// runner back at the same install. (infra/test/synth.test.ts checks the
+    /// same path reaches the gateway through the HTTP API and CloudFront.)
+    #[tokio::test]
+    async fn the_self_hosted_install_command_fetches_the_served_script() {
+        use routes::local_runs::{dash, runner};
+        let api = "https://coderhelm.example.org";
+        let cmd = dash::install_command_for(true, api, None);
+        let url = cmd
+            .strip_prefix("curl -fsSL ")
+            .and_then(|rest| rest.split(' ').next())
+            .expect("a curl command");
+        let path = url.strip_prefix(api).expect("the install's own address");
+        assert_eq!(path, runner::INSTALL_PATH);
+        assert!(path.starts_with("/api/"), "{path} is outside /api");
+        assert!(cmd.ends_with(&format!("| sh -s -- --server {api}")));
+
+        let res = build_app(hosted_state())
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()[axum::http::header::CONTENT_TYPE],
+            "text/x-shellscript; charset=utf-8"
+        );
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], runner::INSTALL_SH.as_bytes());
+        assert!(runner::INSTALL_SH.starts_with("#!/bin/sh"));
+
+        // The old path was never reachable through either front door.
+        let res = build_app(hosted_state())
+            .oneshot(
+                Request::builder()
+                    .uri("/runner/install.sh")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 
     /// A request signed exactly as `common::hybrid::client::call` signs it,

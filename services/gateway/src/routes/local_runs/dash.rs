@@ -104,7 +104,10 @@ pub fn install_command_for(self_hosted: bool, api: &str, site: Option<&str>) -> 
         return format!("curl -fsSL {}/install | sh", site.trim_end_matches('/'));
     }
     let api = api.trim_end_matches('/');
-    format!("curl -fsSL {api}/runner/install.sh | sh -s -- --server {api}")
+    format!(
+        "curl -fsSL {api}{} | sh -s -- --server {api}",
+        super::runner::INSTALL_PATH
+    )
 }
 
 // ── Team members ───────────────────────────────────────────────────────
@@ -2310,11 +2313,11 @@ mod unit {
         );
         assert_eq!(
             install_command_for(false, "https://api.example.org", None),
-            "curl -fsSL https://api.example.org/runner/install.sh | sh -s -- --server https://api.example.org"
+            "curl -fsSL https://api.example.org/api/runner/install.sh | sh -s -- --server https://api.example.org"
         );
         assert_eq!(
             install_command_for(true, "https://coderhelm.larkspur.example/", Some("https://www.example.org")),
-            "curl -fsSL https://coderhelm.larkspur.example/runner/install.sh | sh -s -- --server https://coderhelm.larkspur.example"
+            "curl -fsSL https://coderhelm.larkspur.example/api/runner/install.sh | sh -s -- --server https://coderhelm.larkspur.example"
         );
     }
 
