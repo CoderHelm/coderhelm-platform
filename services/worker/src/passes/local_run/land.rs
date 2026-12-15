@@ -713,6 +713,12 @@ async fn land(
                     .await;
                     // The round's evidence in the pull request: its clause
                     // after the where-and-why, and what only the machine saw.
+                    // A CI fix a machine pushed is one of the run's CI fix
+                    // cycles, as a cloud one is: the cycle cap follows the
+                    // run across executors.
+                    if brief.kind == RoundKind::CiFix {
+                        crate::passes::resume::count_ci_cycle(state, team, run_id).await;
+                    }
                     super::evidence::record_unverified(
                         state, &github, team, run_id, m.round, &owner, &repo,
                     )

@@ -87,6 +87,48 @@ async fn count_round(state: &WorkerState, team: &str, run: &str, person: &str, p
         .await;
 }
 
+/// A day's count, when it is today's; 0 when the day has turned.
+pub(crate) fn today_count(day: &str, today: &str, n: u32) -> u32 {
+    if day == today {
+        n
+    } else {
+        0
+    }
+}
+
+/// A round that counts toward the pull request's daily cap: a fix round,
+/// wherever it runs (an answer or a carry-on is the same round going on).
+pub(crate) fn counts_toward_cap(kind: RoundKind) -> bool {
+    matches!(
+        kind,
+        RoundKind::CiFix | RoundKind::ReviewFix | RoundKind::HumanReview
+    )
+}
+
+/// A fix round the cloud runs instead of a machine, counted on the run so
+/// the daily cap follows the run across executors.
+async fn count_cloud_round(
+    state: &WorkerState,
+    team: &str,
+    run: &str,
+    kind: RoundKind,
+    today_n: u32,
+) {
+    if !counts_toward_cap(kind) {
+        return;
+    }
+    let _ = tables(state)
+        .set_run(
+            team,
+            run,
+            &[
+                ("cloud_fix_day", s(&today())),
+                ("cloud_fix_today", n(today_n + 1)),
+            ],
+        )
+        .await;
+}
+
 /// The round kind a fix round is on the wire.
 pub(crate) fn kind_of(k: common::run_round::Kind, person_asked: bool) -> Option<RoundKind> {
     use common::run_round::Kind;
@@ -252,11 +294,19 @@ pub(crate) async fn route_round(
     let settings = t.settings_of(team, &person_id).await.unwrap_or_default();
     let devices = t.devices(team).await.unwrap_or_default();
     let works = t.team_works(team).await.unwrap_or_default();
-    let pr_today = if super::land::rec_text(state, team, run_id, "local_fix_day").await == today() {
-        run_number(state, team, run_id, "local_fix_today").await
-    } else {
-        0
-    };
+    // The pull request's rounds today, on machines and in the cloud: the cap
+    // follows the run, so moving between executors never resets it.
+    let local_today = today_count(
+        &super::land::rec_text(state, team, run_id, "local_fix_day").await,
+        &today(),
+        run_number(state, team, run_id, "local_fix_today").await,
+    );
+    let cloud_today = today_count(
+        &super::land::rec_text(state, team, run_id, "cloud_fix_day").await,
+        &today(),
+        run_number(state, team, run_id, "cloud_fix_today").await,
+    );
+    let pr_today = follow::rounds_today(local_today, cloud_today);
     let write = !asker.is_empty() && github.has_write_access(owner, repo, asker).await;
     let origin_machine = devices
         .iter()
@@ -304,6 +354,7 @@ pub(crate) async fn route_round(
                 note_cloud(state, team, run_id, &rec, *reason, &what).await;
                 tell_cloud_round(state, team, run_id, &person_id, &rec, kind).await;
             }
+            count_cloud_round(state, team, run_id, kind, cloud_today).await;
             return Routed::Cloud;
         }
         Step::AssigneeRule(reason) => {
@@ -317,6 +368,7 @@ pub(crate) async fn route_round(
                     note_cloud(state, team, run_id, &rec, d.reason, &what).await;
                     tell_cloud_round(state, team, run_id, &person_id, &rec, kind).await;
                 }
+                count_cloud_round(state, team, run_id, kind, cloud_today).await;
                 return Routed::Cloud;
             }
             if *reason != RouteReason::AssigneeRunner {
@@ -820,6 +872,24 @@ pub(crate) async fn landed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_daily_cap_counts_rounds_on_both_executors() {
+        assert_eq!(today_count("2026-12-15", "2026-12-15", 2), 2);
+        assert_eq!(today_count("2026-12-14", "2026-12-15", 2), 0);
+        assert_eq!(today_count("", "2026-12-15", 0), 0);
+        // Two on the machine and one in the cloud is the PR's third round.
+        let p = common::local_runs::api::policy::LocalRunsPolicy::default();
+        assert_eq!(
+            follow::rounds_today(today_count("d", "d", 2), today_count("d", "d", 1)),
+            p.max_fix_rounds_per_pr_day
+        );
+        assert!(counts_toward_cap(RoundKind::CiFix));
+        assert!(counts_toward_cap(RoundKind::ReviewFix));
+        assert!(counts_toward_cap(RoundKind::HumanReview));
+        assert!(!counts_toward_cap(RoundKind::Answer));
+        assert!(!counts_toward_cap(RoundKind::Continue));
+    }
 
     #[test]
     fn mechanical_rounds_never_reach_a_machine() {
