@@ -1607,7 +1607,7 @@ mod tests {
 
     #[test]
     fn helm_keys_and_prefixes() {
-        assert_eq!(helm_key("helm", 7), "KEY-123");
+        assert_eq!(helm_key("helm", 7), "HELM-7");
         assert!(prefix_ok("HELM", &["ACME".into()]));
         assert!(!prefix_ok("ACME", &["acme".into()]));
         assert!(!prefix_ok("H", &[]));
