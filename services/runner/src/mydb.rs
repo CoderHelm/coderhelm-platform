@@ -168,36 +168,29 @@ impl Resolver for SystemResolver {
         if rc != 0 || res.is_null() {
             return Err(format!("{host} doesn't resolve"));
         }
-        let mut addrs = Vec::new();
-        let mut canonical = None;
-        let mut p = res;
-        while !p.is_null() {
-            // SAFETY: p walks the list getaddrinfo returned.
-            let ai = unsafe { &*p };
-            if canonical.is_none() && !ai.ai_canonname.is_null() {
-                // SAFETY: ai_canonname is a NUL-terminated string when set.
-                let n = unsafe { std::ffi::CStr::from_ptr(ai.ai_canonname) };
-                canonical = Some(n.to_string_lossy().to_string());
-            }
-            if !ai.ai_addr.is_null() {
-                match ai.ai_family {
-                    libc::AF_INET => {
-                        // SAFETY: an AF_INET address is a sockaddr_in.
-                        let sa = unsafe { &*(ai.ai_addr as *const libc::sockaddr_in) };
-                        addrs.push(IpAddr::from(u32::from_be(sa.sin_addr.s_addr).to_be_bytes()));
-                    }
-                    libc::AF_INET6 => {
-                        // SAFETY: an AF_INET6 address is a sockaddr_in6.
-                        let sa = unsafe { &*(ai.ai_addr as *const libc::sockaddr_in6) };
-                        addrs.push(IpAddr::from(sa.sin6_addr.s6_addr));
-                    }
-                    _ => {}
-                }
-            }
-            p = ai.ai_next;
-        }
+        // The canonical name is on the first entry only (AI_CANONNAME).
+        // SAFETY: res is non-null and points at the first entry of the list
+        // getaddrinfo returned, which stays valid until freeaddrinfo below.
+        let canonical = unsafe { res.as_ref() }
+            .map(|first| first.ai_canonname)
+            .filter(|n| !n.is_null())
+            // SAFETY: ai_canonname, when set, is a NUL-terminated string
+            // owned by the same list.
+            .map(|n| {
+                unsafe { std::ffi::CStr::from_ptr(n) }
+                    .to_string_lossy()
+                    .to_string()
+            });
         // SAFETY: res came from getaddrinfo and is freed once.
         unsafe { libc::freeaddrinfo(res) };
+        // The addresses, through the standard library's own resolver call.
+        use std::net::ToSocketAddrs;
+        let mut addrs: Vec<IpAddr> = (host, 0u16)
+            .to_socket_addrs()
+            .map_err(|_| format!("{host} doesn't resolve"))?
+            .map(|a| a.ip())
+            .collect();
+        addrs.sort();
         addrs.dedup();
         Ok(Resolved {
             name: host.to_string(),
