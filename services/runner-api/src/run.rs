@@ -44,6 +44,9 @@ pub const RUN_TOOLS: &[&str] = &[
     "deviate",
     "ask_coderhelm",
     "propose_memory",
+    // The team's review rules and lessons, for the local self-review
+    // (`crate::review`).
+    "review_rules",
 ];
 
 /// The longest note `report_step` takes.

@@ -163,6 +163,10 @@ pub struct Machine {
     /// services on here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docker: Option<crate::services::DockerFound>,
+    /// What of the person's own Claude setup the machine has, for "Use my
+    /// setup" (names and descriptions only; shown to the person only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<crate::setup::SetupInventory>,
 }
 
 /// A run named by its ticket.
@@ -266,6 +270,15 @@ pub struct PersonSettings {
     /// "Follow-ups on my runs".
     #[serde(default)]
     pub follow_ups: FollowUps,
+    /// "Review my change before it uploads": the local self-review. On
+    /// unless the person turned it off (and the team allows it).
+    #[serde(default = "yes")]
+    pub local_review: bool,
+    /// "Use my setup": per machine (device id), per repository
+    /// (`owner/name`), what of the person's own setup runs may use. Off
+    /// until they turn each item on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub setup: BTreeMap<String, BTreeMap<String, crate::setup::RepoSetup>>,
 }
 
 /// A command shape a person allows on one machine, for one repository.

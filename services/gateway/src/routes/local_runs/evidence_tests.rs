@@ -61,6 +61,8 @@ fn repro(id: &str) -> Item {
         services: None,
         file: String::new(),
         query: None,
+        local_review: None,
+        setup_used: None,
     };
     redact(&mut it, &[]);
     it

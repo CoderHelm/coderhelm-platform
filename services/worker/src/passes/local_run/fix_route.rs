@@ -811,7 +811,7 @@ pub(crate) async fn landed(
         let line = follow::round_line(round, Place::Machine, &first_name(person), &what);
         // The machine's evidence, said after the where-and-why.
         let items = super::evidence::round_evidence(&tables(state), team, run_id, round).await;
-        let line = super::evidence::with_clause(&line, &items);
+        let line = super::evidence::with_clause(&line, &items, person);
         record_pr_line(state, team, run_id, commit, headline, &line).await;
     }
     release_next(state, team, run_id).await;

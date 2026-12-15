@@ -1322,6 +1322,8 @@ impl Session {
                 services: None,
                 file: String::new(),
                 query: None,
+                local_review: None,
+                setup_used: None,
             });
         }
         let skip = self.checks.len().saturating_sub(5);
@@ -1348,6 +1350,8 @@ impl Session {
                 services: None,
                 file: String::new(),
                 query: None,
+                local_review: None,
+                setup_used: None,
             });
         }
         let hidden = self

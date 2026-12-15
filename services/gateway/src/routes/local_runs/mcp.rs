@@ -353,6 +353,7 @@ pub fn tools_list() -> Value {
             out.push(t.listing());
         }
     }
+    out.push(super::review_rules::listing());
     out.push(json!({
         "name": "report_step",
         "title": "Report a plan step",
@@ -688,6 +689,23 @@ async fn dispatch(
         }
         "report_step" => report_step(state, call, id, args).await,
         "ask" => ask(state, call, id, args).await,
+        "review_rules"
+            if args["repo"]
+                .as_str()
+                .is_some_and(|r| !r.is_empty() && !r.eq_ignore_ascii_case(&repo)) =>
+        {
+            text_error(id, &format!("This run reads {repo}'s review rules only."))
+        }
+        "review_rules" => match super::review_rules::load(state, &c.team_id, &repo).await {
+            Ok(r) => text_ok(id, super::review_rules::fenced(&r)),
+            Err(e) => {
+                warn!(error = %e, "Review rules not read for a run token");
+                text_error(
+                    id,
+                    "CoderHelm couldn't read the team's review rules just now. Try again.",
+                )
+            }
+        },
         _ => text_error(id, &format!("There is no tool called {name}.")),
     }
 }
@@ -969,6 +987,7 @@ mod unit {
             listed.contains("report_step")
                 && listed.contains("ask")
                 && listed.contains("read_file")
+                && listed.contains("review_rules")
         );
     }
 

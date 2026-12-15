@@ -226,6 +226,7 @@ pub fn machine_view(d: &Device, member_live: bool, works: &[Work], t_now: i64) -
             .collect(),
         created_at: d.created_at.clone(),
         docker: beat.docker.clone(),
+        setup: beat.setup.clone(),
     }
 }
 
@@ -254,6 +255,14 @@ async fn machines_of(
         .iter()
         .filter(|d| only.is_none_or(|p| d.person_id == p))
         .map(|d| machine_view(d, members.contains(&d.person_id), &works, t_now))
+        // What a machine has of its person's own setup is shown to that
+        // person only, never on the admin's list.
+        .map(|mut m| {
+            if only.is_none() {
+                m.setup = None;
+            }
+            m
+        })
         .collect();
     out.sort_by(|a, b| {
         (a.state == "removed")
@@ -649,6 +658,17 @@ pub fn settings_invalid(set: &PersonSettings) -> Option<&'static str> {
         return Some("Too many repositories with services.");
     }
     if let Some(why) = set.services.values().flatten().find_map(|c| c.invalid()) {
+        return Some(why);
+    }
+    if set.setup.len() > 10 || set.setup.values().any(|r| r.len() > 200) {
+        return Some("Too many machines or repos in Use my setup.");
+    }
+    if let Some(why) = set
+        .setup
+        .values()
+        .flat_map(|r| r.values())
+        .find_map(runner_api::setup::RepoSetup::invalid)
+    {
         return Some(why);
     }
     if set

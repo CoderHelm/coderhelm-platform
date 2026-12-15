@@ -196,6 +196,12 @@ pub fn build(b: &Brief) -> String {
     p
 }
 
+/// A brief for other modules' tests.
+#[cfg(test)]
+pub fn tests_brief() -> Brief {
+    tests::brief()
+}
+
 /// How a CI fix round reproduces the failing check (the runner's
 /// `ci_reproduce` tool), and earlier rounds' evidence, fenced. Empty for
 /// other rounds.

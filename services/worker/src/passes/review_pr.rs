@@ -4490,6 +4490,11 @@ async fn run_once(
     )
     .await;
     super::review_severity::finalize(&mut findings);
+    // How many of these the author's local review had already caught: one
+    // number, no reward weight (`local_run::own_setup`).
+    if let Some(run_id) = &own_run {
+        super::local_run::own_setup::record_caught(state, &msg.team_id, run_id, &findings).await;
+    }
     // What may hold the merge, from facts this review already has: a
     // blocking finding is actionable, doesn't move to another file, doesn't
     // undo an earlier request, isn't one CoderHelm's rounds deferred on

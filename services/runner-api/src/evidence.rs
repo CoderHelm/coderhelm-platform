@@ -93,7 +93,12 @@ impl Kind {
     pub fn taken(self) -> bool {
         matches!(
             self,
-            Kind::TestRun | Kind::CiRepro | Kind::Services | Kind::QuerySummary
+            Kind::TestRun
+                | Kind::CiRepro
+                | Kind::Services
+                | Kind::QuerySummary
+                | Kind::LocalReview
+                | Kind::SetupUsed
         )
     }
 }
@@ -381,6 +386,12 @@ pub struct Item {
     /// database (`crate::data::QuerySummary`), never a row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<crate::data::QuerySummary>,
+    /// `local_review`: the local self-review before upload (advisory).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_review: Option<crate::review::LocalReview>,
+    /// `setup_used`: what of the person's own setup the round used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_used: Option<crate::setup::SetupUsed>,
 }
 
 /// `POST /api/runner/runs/{run_id}/evidence`: the JSON part (`meta`) of a
@@ -760,6 +771,39 @@ pub fn check_item(it: &Item) -> Result<(), Refusal> {
             }
         }
     }
+    if matches!(it.kind, Kind::LocalReview | Kind::SetupUsed) {
+        if it.produced_by != ProducedBy::Runner {
+            return Err(refusal(
+                id,
+                "producer",
+                "produced_by",
+                "The local review and the setup used are recorded by the runner only.".into(),
+            ));
+        }
+        let body = match it.kind {
+            Kind::LocalReview => it.local_review.as_ref().map(crate::review::check),
+            _ => it.setup_used.as_ref().map(crate::setup::check),
+        };
+        match body {
+            None => {
+                return Err(refusal(
+                    id,
+                    "bad_field",
+                    it.kind.as_str(),
+                    format!("A `{}` item carries its body.", it.kind.as_str()),
+                ))
+            }
+            Some(Err((field, why))) => {
+                let code = if why.contains("secret") {
+                    "secret"
+                } else {
+                    "bad_field"
+                };
+                return Err(refusal(id, code, field, why));
+            }
+            Some(Ok(())) => {}
+        }
+    }
     if it.kind == Kind::CiRepro && it.produced_by != ProducedBy::Runner {
         return Err(refusal(
             id,
@@ -985,6 +1029,8 @@ mod tests {
             services: None,
             file: String::new(),
             query: None,
+            local_review: None,
+            setup_used: None,
         }
     }
 

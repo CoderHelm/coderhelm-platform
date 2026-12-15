@@ -27,7 +27,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{Api, ApiError};
 use crate::outbox::{Buffer, Outbox};
-use crate::{claude, git, home, keystore, log, mcp, profile, prompt, stream, upload};
+use crate::{
+    claude, git, home, keystore, log, mcp, own_evidence, profile, prompt, review, setup, stream,
+    upload,
+};
 
 /// What the daemon tells a running round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,8 +279,9 @@ fn send_evidence(
     my_db: Option<&crate::mydb::MyDb>,
     key: [u8; 32],
     before_upload: Option<UploadKind>,
+    extra: &[runner_api::evidence::Item],
 ) -> bool {
-    if local.is_none() && services.is_none() && my_db.is_none() {
+    if local.is_none() && services.is_none() && my_db.is_none() && extra.is_empty() {
         return false;
     }
     if let Some(kind) = before_upload {
@@ -322,6 +326,8 @@ fn send_evidence(
     if let Some(db) = my_db {
         items.extend(crate::mydb::evidence(&db.take_summaries()));
     }
+    // The local review and the setup used (`own_evidence`).
+    items.extend(extra.iter().cloned());
     if items.is_empty() {
         return false;
     }
@@ -359,6 +365,9 @@ pub struct Ctx {
     pub services: Vec<runner_api::services::Grant>,
     pub runner_bin: PathBuf,
     pub cfg: home::Config,
+    /// The person's switches this round follows (the local review, "Use my
+    /// setup").
+    pub person: runner_api::poll::PersonState,
 }
 
 /// Runs one claimed round to its finish. Never panics the daemon.
@@ -565,15 +574,36 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     };
     // Local services, when the team and the person allow them here.
     let services = services_for(ctx, c, &worktree, &run_dir);
-    let settings = match &services {
-        Some(_) => crate::services::with_local_binding(prof.settings()),
-        None => prof.settings(),
+    // "Use my setup": the person's picks for this repository on this
+    // machine, mirrored into the run's own files (never an overlay).
+    let own_pick = ctx.person.setup.get(&b.repo).cloned().unwrap_or_default();
+    let own = if own_pick.is_empty() {
+        setup::Mirrored::default()
+    } else {
+        let (run_allow, _) = profile::command_rules(&prof.limits.commands);
+        setup::mirror(
+            &run_dir,
+            &b.repo,
+            &own_pick,
+            &ctx.team.own_setup,
+            &run_allow,
+        )
+    };
+    let run_settings = {
+        let mut s = match &services {
+            Some(_) => crate::services::with_local_binding(prof.settings()),
+            None => prof.settings(),
+        };
+        if !own_pick.is_empty() {
+            own.apply(&mut s);
+        }
+        s
     };
     let nonce = hex::encode(rand::random::<[u8; 16]>());
     let settings_file = run_dir.join("settings.json");
     let mcp_file = run_dir.join("mcp.json");
     let wrote = home::private_dir(&run_dir).is_ok()
-        && home::write_private(&settings_file, settings.to_string().as_bytes()).is_ok()
+        && home::write_private(&settings_file, run_settings.to_string().as_bytes()).is_ok()
         && home::write_private(
             &mcp_file,
             prof.mcp_config(
@@ -644,8 +674,12 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         finish(ctx, c, shared, &e);
         return e;
     };
+    // Toolchains the person allowed the runner to install, before Claude
+    // starts (outside Claude's sandbox, run by the runner).
+    let toolchains_installed = own.toolchain_install && setup::mise_install(&worktree, &ctx.cfg);
     let mut cmd = Command::new(&bin);
     cmd.args(prof.args(&settings_file, &mcp_file, prompt::PROMPT_LINE))
+        .args(own.args())
         .current_dir(&worktree)
         .env_clear()
         .envs(profile::claude_env(&ctx.cfg))
@@ -675,7 +709,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     };
     write_journal(&journal);
     if let Some(mut stdin) = child.stdin.take() {
-        let text = prompt::build(b);
+        let text = prompt::build(b) + &own.prompt_tail(&b.team_rules);
         std::thread::spawn(move || {
             let _ = stdin.write_all(text.as_bytes());
         });
@@ -711,6 +745,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     }
 
     let mut parser = stream::Parser::new(&worktree, &home::user_home());
+    let mut own_usage = setup::Usage::default();
     let started = Instant::now();
     let mut last_progress = Instant::now();
     let wall = Duration::from_secs(u64::from(b.limits.wall_minutes.max(1)) * 60);
@@ -724,6 +759,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         let minutes = (started.elapsed().as_secs() / 60) as u32;
         match line_rx.recv_timeout(Duration::from_millis(500)) {
             Ok(line) => {
+                own_usage.feed(&line);
                 for item in parser.feed(&line, minutes) {
                     if item.progress {
                         last_progress = Instant::now();
@@ -868,6 +904,68 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         cleanup(&worktree);
         return end;
     }
+    // The local self-review before the final upload: advisory, it never
+    // changes what uploads.
+    let review_end = if review::should_review(end.upload, ctx.person.local_review)
+        && end.outcome == Outcome::Done
+    {
+        shared.alive.store(true, Ordering::SeqCst);
+        let token = shared
+            .token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let rules = review::fetch_rules(&ctx.api, &token);
+        let stop = || shared.current().is_some();
+        let rc = review::ReviewCtx {
+            claude: &bin,
+            runner_bin: &ctx.runner_bin,
+            run_id: &c.run_id,
+            worktree: &worktree,
+            run_dir: &run_dir,
+            prof: &prof,
+            settings_file: &settings_file,
+            env: profile::claude_env(&ctx.cfg),
+            brief: b,
+            stop: &stop,
+        };
+        let mut fix_parser = stream::Parser::new(&worktree, &home::user_home());
+        let minutes = (started.elapsed().as_secs() / 60) as u32;
+        let r = review::run(&rc, rules, &mut |l: &str| {
+            for item in fix_parser.feed(l, minutes) {
+                ob.push(item.summary, item.urgent);
+            }
+        });
+        shared.alive.store(false, Ordering::SeqCst);
+        log::event(
+            "local_review",
+            &[
+                ("run", &c.run_id),
+                (
+                    "result",
+                    match &r {
+                        review::ReviewEnd::Reviewed(_) => "reviewed",
+                        review::ReviewEnd::Skipped(code) => code,
+                    },
+                ),
+            ],
+        );
+        r
+    } else {
+        review::ReviewEnd::Skipped("R-REVIEW-OFF")
+    };
+    end.upload = review::upload_after_review(end.upload, &review_end);
+    let own_items = own_evidence::items(
+        c.round,
+        match &review_end {
+            review::ReviewEnd::Reviewed(r) => Some(r),
+            review::ReviewEnd::Skipped(_) => None,
+        },
+        Some(&own_usage.settle(runner_api::setup::SetupUsed {
+            toolchain_install: toolchains_installed,
+            ..own.used.clone()
+        })),
+    );
     let mut evidence_sent = false;
     if let Some(kind) = end.upload {
         evidence_sent = send_evidence(
@@ -881,6 +979,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             my_db.as_deref(),
             key,
             Some(kind),
+            &own_items,
         );
         match upload_work(ctx, c, shared, &worktree, &mut ob, kind) {
             Ok(Some(Verdict::Refused)) => {
@@ -920,6 +1019,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             my_db.as_deref(),
             key,
             None,
+            &own_items,
         );
     }
     home::remove(&scratch);

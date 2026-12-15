@@ -227,6 +227,10 @@ pub fn daemon(once: bool) -> i32 {
     let mut held: HashMap<String, Held> = HashMap::new();
     let mut picture = preflight::check(&team, &cfg.repos);
     let mut last_check = Instant::now();
+    // "Use my setup": what the machine has, listed when the team allows it
+    // and again every 10 minutes (names and descriptions only).
+    let mut own_setup: Option<runner_api::setup::SetupInventory> = None;
+    let mut own_setup_at: Option<Instant> = None;
     let mut last_ok = Instant::now();
     let mut last_update_check: Option<Instant> = None;
     let mut claimed_once = false;
@@ -305,6 +309,13 @@ pub fn daemon(once: bool) -> i32 {
         } else {
             slots.saturating_sub(held.len() as u32)
         };
+        if !team.own_setup.on {
+            own_setup = None;
+            own_setup_at = None;
+        } else if own_setup_at.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
+            own_setup = Some(crate::setup::inventory(&team.own_setup));
+            own_setup_at = Some(Instant::now());
+        }
         let req = PollRequest {
             protocol: PROTOCOL,
             runner_version: home::VERSION.into(),
@@ -332,6 +343,7 @@ pub fn daemon(once: bool) -> i32 {
             acks: std::mem::take(&mut acks),
             desktop: Some(notify::health()),
             docker: docker_found.get(!person.services.is_empty()),
+            setup: own_setup.clone(),
         };
         let sent = Instant::now();
         let resp = api.poll(&cfg.device_id, &req);
@@ -503,6 +515,7 @@ pub fn daemon(once: bool) -> i32 {
                         team: team.clone(),
                         allowed: person.allowed_commands.clone(),
                         services: person.services.clone(),
+                        person: person.clone(),
                         runner_bin: runner_bin.clone(),
                         cfg: cfg.clone(),
                     };
