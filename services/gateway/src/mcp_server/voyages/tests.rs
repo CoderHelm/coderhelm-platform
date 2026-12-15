@@ -108,7 +108,7 @@ fn a_voyage_without_a_forecast_says_so() {
     let text = status_of(&v)["text"].as_str().unwrap().to_string();
     assert!(text.contains("Breakdown ready to review"));
     assert!(text.contains("Forecast: No forecast yet: nothing has run."));
-    assert!(text.contains("Nothing needs a person now."));
+    assert!(text.contains("Nothing needs anyone now."));
 }
 
 #[test]

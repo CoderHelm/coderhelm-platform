@@ -290,7 +290,21 @@ async fn map_found(state: &AppState, team: &str, text: &str) -> Vec<String> {
     words.dedup();
     let mut out: Vec<String> = Vec::new();
     for w in words.into_iter().take(4) {
-        let (v, _) = look.lookup("map_find", &json!({ "query": w }));
+        let input = json!({ "query": w });
+        let (v, _) = look.lookup("map_find", &input);
+        // The use of the map is kept (`common::app_map_use`), as for every lookup.
+        common::app_map_use::record_in_background(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            team,
+            common::app_map_use::MapUse::lookup(
+                common::app_map_use::agent::PLAN_CHAT,
+                "map_find",
+                &input,
+                &v.to_string(),
+                &chrono::Utc::now().to_rfc3339(),
+            ),
+        );
         collect_names(&v, &mut out);
         if out.len() >= 8 {
             break;

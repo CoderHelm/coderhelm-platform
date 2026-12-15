@@ -15578,7 +15578,7 @@
     },
     "/api/voyages/{voyage_id}": {
       "get": {
-        "description": "One voyage: its forecast (a likely date and an 8 in 10 date), what needs a person, lanes, since yesterday, milestones, items, decisions, scope and sync. Model cost is in tokens.",
+        "description": "One voyage: its forecast (a likely date and an 8 in 10 date), what needs someone, lanes, since yesterday, milestones, items, decisions, scope and sync. Model cost is in tokens.",
         "operationId": "getVoyage",
         "parameters": [
           {

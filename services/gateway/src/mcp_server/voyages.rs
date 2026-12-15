@@ -290,7 +290,7 @@ pub fn overview(list: &Value, me: &str) -> Value {
     })
 }
 
-/// One voyage's "where are we?": the forecast, what needs a person, the
+/// One voyage's "where are we?": the forecast, what needs someone, the
 /// stuck items and since yesterday, in plain lines and in full.
 pub fn status_of(v: &Value) -> Value {
     let id = s(v, "id");
@@ -384,7 +384,7 @@ pub fn status_of(v: &Value) -> Value {
         ));
     }
     if needs.is_empty() {
-        text.push_str("\nNothing needs a person now.");
+        text.push_str("\nNothing needs anyone now.");
     } else {
         text.push_str(&format!("\nNeeds a person ({}):", needs.len()));
         for n in &needs {

@@ -557,7 +557,7 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "voyage_status",
         title: "Voyages: where are we?",
-        description: "Where a voyage stands, in a few plain lines and in full: the forecast (the likely date and the date it is done by 8 times in 10, and what moved it last), how many items merged of how many, what needs a person (questions, plans to approve, stuck items, end checks) with the one-click ways on, the stuck items and why, and what happened since yesterday. Model use is in tokens. Give voyage (its id, or words of its title); without it, a line for each of the team's active voyages, the caller's own first.",
+        description: "Where a voyage stands, in a few plain lines and in full: the forecast (the likely date and the date it is done by 8 times in 10, and what moved it last), how many items merged of how many, what needs someone (questions, plans to approve, stuck items, end checks) with the one-click ways on, the stuck items and why, and what happened since yesterday. Model use is in tokens. Give voyage (its id, or words of its title); without it, a line for each of the team's active voyages, the caller's own first.",
         write: false,
         handlers: &["voyages::get_voyage", "voyages::list_voyages"],
         schema: || {

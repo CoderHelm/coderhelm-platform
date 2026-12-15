@@ -1320,7 +1320,7 @@ mod tests {
         readers.sort();
         assert_eq!(
             readers,
-            vec!["brain.rs", "mcp_lookups.rs"],
+            vec!["brain.rs", "intake.rs", "mcp_lookups.rs"],
             "a new map reader: record its uses"
         );
     }

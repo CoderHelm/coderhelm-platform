@@ -953,7 +953,7 @@ pub async fn create_voyage(
 
 /// GET /api/voyages/:voyage_id
 #[utoipa::path(get, path = "/api/voyages/{voyage_id}", tag = "Voyages", operation_id = "getVoyage",
-    description = "One voyage: its forecast (a likely date and an 8 in 10 date), what needs a person, lanes, since yesterday, milestones, items, decisions, scope and sync. Model cost is in tokens.",
+    description = "One voyage: its forecast (a likely date and an 8 in 10 date), what needs someone, lanes, since yesterday, milestones, items, decisions, scope and sync. Model cost is in tokens.",
     summary = "Get a voyage", params(("voyage_id" = String, Path, description = "The voyage id.")),
     responses((status = 200, description = "The voyage: where it stands, needs you, lanes, milestones and items.", body = Voyage),
         (status = 404, description = "No such voyage.", body = crate::openapi::ErrorBody)),
