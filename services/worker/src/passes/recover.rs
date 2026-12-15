@@ -1003,6 +1003,8 @@ pub async fn self_heal_sweep(state: &WorkerState) -> SweepReport {
     }
     // Runs waiting for another change: their dependency read again.
     super::change_wait::check_all(state, None).await;
+    // Voyages: a start, a default or an end check that no event brought.
+    super::voyage_run::sweep(state).await;
     // Runs waiting on CI with no check left to look at them again.
     report.redriven = super::resume::redrive_parked_waits(state).await;
     // Runs waiting on the usage limit: started again once it allows runs

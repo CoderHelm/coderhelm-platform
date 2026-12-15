@@ -503,7 +503,7 @@ async fn link_ticket_to_plan(
     }
 }
 
-async fn get_install_id(
+pub(crate) async fn get_install_id(
     state: &WorkerState,
     team_id: &str,
 ) -> Result<Option<u64>, Box<dyn std::error::Error + Send + Sync>> {

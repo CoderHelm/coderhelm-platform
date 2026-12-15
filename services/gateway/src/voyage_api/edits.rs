@@ -252,6 +252,7 @@ fn new_item(v: &Voyage, ctx: &Ctx, milestone: &str, title: &str, origin: &str) -
         run_where: None,
         tracker: None,
         assignee: String::new(),
+        run_where_by: String::new(),
         state: if planning(v.state) {
             ItemState::Draft
         } else {
