@@ -1022,3 +1022,95 @@ fn a_local_run_gets_the_goal_and_its_neighbours_kept_small() {
     );
     assert!(run_context(&v, "zz").is_none());
 }
+
+#[test]
+fn an_item_with_no_ticket_runs_as_itself_and_never_as_an_alert() {
+    let mut it = item("a", "HELM-7", "m1", 1);
+    it.brief = "Preselect the shopper's default address on the shipping step.".into();
+    it.done_when = vec![Check {
+        text: "The default address is chosen when the page opens.".into(),
+        source: String::new(),
+        met: false,
+    }];
+    let mut v = voyage(vec![it.clone()]);
+    v.goal = "Signed-in shoppers check out without typing an address they used before.".into();
+    let m = item_ticket(
+        "acme",
+        7,
+        &v,
+        &it,
+        "main",
+        "run-1",
+        Some("USER#dana".into()),
+        None,
+    );
+    assert!(is_voyage_run(&m));
+    assert_eq!(m.ticket_id, "HELM-7");
+    assert_eq!(m.issue_number, 0);
+    assert_eq!(
+        (m.repo_owner.as_str(), m.repo_name.as_str()),
+        ("acme", "web")
+    );
+    assert!(m.body.contains("## Done when") && m.body.contains("## The voyage"));
+    assert_eq!(m.voyage_item.as_deref(), Some("v1/a"));
+    assert_eq!(m.requester.as_ref().unwrap().key, "coderhelm:voyage");
+    // An old queued message without the field still parses, and is no voyage run.
+    let mut j = serde_json::to_value(&m).unwrap();
+    j.as_object_mut().unwrap().remove("voyage_item");
+    let old: crate::messages::TicketMessage = serde_json::from_value(j).unwrap();
+    assert!(!is_voyage_run(&old));
+    // The run record keeps it, so every rebuild reads it back.
+    let rec: std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue> = [(
+        FIELD_VOYAGE_ITEM.to_string(),
+        aws_sdk_dynamodb::types::AttributeValue::S("v1/a".into()),
+    )]
+    .into();
+    assert_eq!(voyage_item_of(&rec).as_deref(), Some("v1/a"));
+    assert_eq!(voyage_item_of(&Default::default()), None);
+}
+
+#[test]
+fn one_stuck_actions_the_project_managers() {
+    let v = stuck_voyage();
+    let a = stuck_actions(
+        &v,
+        &v.items[0],
+        "Checks fail on cart_totals.spec.ts, a test this change doesn't touch.",
+    );
+    assert_eq!(a[0].id, "mark_flaky");
+    assert!(a.iter().any(|o| o.id == "give"));
+    let a = stuck_actions(&v, &v.items[0], "The build broke.");
+    assert_eq!(a[0].id, "fix");
+}
+
+#[test]
+fn a_persons_look_at_an_end_check() {
+    let mut v = stuck_voyage();
+    let a = act(
+        &mut v,
+        "m1",
+        "check_passed",
+        None,
+        "Looks right on staging.",
+    )
+    .unwrap();
+    assert!(
+        matches!(&a.effects[0], Effect::EndChecked { milestone_id, passed: true, .. } if milestone_id == "m1")
+    );
+    let a = act(&mut v, "m1", "rerun_check", None, "").unwrap();
+    assert_eq!(
+        a.effects,
+        [Effect::RerunCheck {
+            milestone_id: "m1".into()
+        }]
+    );
+    assert_eq!(
+        act(&mut v, "zz", "check_failed", None, ""),
+        Err(Refused::NotFound)
+    );
+    let a = act(&mut v, "a", "keep_tracker", None, "").unwrap();
+    assert!(a.effects.contains(&Effect::SettleConflict {
+        item_id: "a".into(),
+        keep: "tracker".into()
+    }));
+}

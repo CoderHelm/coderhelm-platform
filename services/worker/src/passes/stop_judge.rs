@@ -552,6 +552,7 @@ pub fn restart_message(
         requester: Some(common::requester::Requester::coderhelm("deadline")),
         answers,
         new_run_id: Some(ulid::Ulid::new().to_string()),
+        voyage_item: common::voyage_run::voyage_item_of(item),
         ..Default::default()
     })
 }

@@ -762,6 +762,95 @@ pub fn run_context(v: &Voyage, item_id: &str) -> Option<RunContext> {
     })
 }
 
+/// The sender of a voyage item's run, and the run record attribute that
+/// says which item it works.
+pub const VOYAGE_SENDER: &str = "voyage";
+pub const FIELD_VOYAGE_ITEM: &str = "voyage_item";
+
+/// A voyage item's run with no ticket: it goes the internal-ticket way
+/// (`TicketSource::Alert`, no issue), but reads and counts as the voyage's
+/// item, never as an alert fix.
+pub fn is_voyage_run(msg: &crate::messages::TicketMessage) -> bool {
+    msg.voyage_item
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+/// `<voyage>/<item>`.
+pub fn voyage_item_ref(voyage_id: &str, item_id: &str) -> String {
+    format!("{voyage_id}/{item_id}")
+}
+
+/// The voyage item a run record says it works, for rebuilding its message
+/// (Retry, a wake, a restart): `None` for every other run.
+pub fn voyage_item_of(
+    item: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>,
+) -> Option<String> {
+    item.get(FIELD_VOYAGE_ITEM)
+        .and_then(|v| v.as_s().ok())
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+}
+
+/// The ticket message that runs a voyage item with no ticket: the
+/// internal-ticket way (no issue is made anywhere), keyed by its `HELM-<n>`
+/// key, with the CoderHelm-written item as its text. Its pull request and
+/// branch follow the ticket conventions with that key.
+#[allow(clippy::too_many_arguments)]
+pub fn item_ticket(
+    team_id: &str,
+    installation_id: u64,
+    v: &Voyage,
+    it: &Item,
+    base_branch: &str,
+    run_id: &str,
+    assignee_id: Option<String>,
+    route_override: Option<&str>,
+) -> crate::messages::TicketMessage {
+    let (owner, repo) = it.repo.split_once('/').unwrap_or(("", it.repo.as_str()));
+    let mut body = it.brief.trim().to_string();
+    if !it.done_when.is_empty() {
+        body.push_str("\n\n## Done when\n");
+        for c in &it.done_when {
+            body.push_str(&format!("- {}\n", c.text.trim()));
+        }
+    }
+    if !it.not_in_item.trim().is_empty() {
+        body.push_str(&format!(
+            "\n## Not in this item\n{}\n",
+            it.not_in_item.trim()
+        ));
+    }
+    if !v.goal.trim().is_empty() {
+        body.push_str(&format!(
+            "\n## The voyage\n{}: {}\n",
+            v.title.trim(),
+            v.goal.trim()
+        ));
+    }
+    crate::messages::TicketMessage {
+        team_id: team_id.to_string(),
+        installation_id,
+        source: crate::messages::TicketSource::Alert,
+        ticket_id: it.key.clone(),
+        title: it.title.clone(),
+        body,
+        repo_owner: owner.to_string(),
+        repo_name: repo.to_string(),
+        issue_number: 0,
+        sender: VOYAGE_SENDER.into(),
+        requester: Some(crate::requester::Requester::coderhelm(
+            crate::requester::VOYAGE,
+        )),
+        base_branch: base_branch.to_string(),
+        new_run_id: Some(run_id.to_string()),
+        assignee_id,
+        route_override: route_override.map(str::to_string),
+        voyage_item: Some(voyage_item_ref(&v.id, &it.id)),
+        ..Default::default()
+    }
+}
+
 /// A ticket nothing is known about yet counts as not there.
 pub fn unknown(_key: &str) -> Known {
     Known {

@@ -117,3 +117,35 @@ pub async fn put_yes(
 pub async fn yeses(store: &dyn VoyageStore, team: &str, voyage_id: &str) -> Vec<PlanYes> {
     all(store, team, &yes_prefix(voyage_id)).await
 }
+
+/// A plan that must wait for a yes whatever the voyage's setting (a new
+/// approach after a replan): `VOYAGE#<id>#ASK#<item>`, taken by the next plan.
+fn force_sk(voyage_id: &str, item_id: &str) -> String {
+    format!("VOYAGE#{voyage_id}#ASK#{item_id}")
+}
+
+pub async fn put_force(
+    store: &dyn VoyageStore,
+    team: &str,
+    voyage_id: &str,
+    item_id: &str,
+) -> Result<(), String> {
+    put(store, team, force_sk(voyage_id, item_id), &item_id).await
+}
+
+/// Whether the item's next plan must wait for a yes; the marker is taken.
+pub async fn take_force(
+    store: &dyn VoyageStore,
+    team: &str,
+    voyage_id: &str,
+    item_id: &str,
+) -> bool {
+    let sk = force_sk(voyage_id, item_id);
+    match store.get(team, &sk).await {
+        Ok(Some(_)) => {
+            let _ = store.delete(team, &sk).await;
+            true
+        }
+        _ => false,
+    }
+}

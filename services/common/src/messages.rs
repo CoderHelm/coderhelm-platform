@@ -574,7 +574,12 @@ impl WorkerMessage {
             WorkerMessage::Ticket(t) if crate::security_fixes::is_ticket(&t.ticket_id) => {
                 f::SECURITY_FIX
             }
-            WorkerMessage::Ticket(t) if matches!(t.source, TicketSource::Alert) => f::ALERT,
+            WorkerMessage::Ticket(t)
+                if matches!(t.source, TicketSource::Alert)
+                    && !crate::voyage_run::is_voyage_run(t) =>
+            {
+                f::ALERT
+            }
             WorkerMessage::Feedback(m) if crate::security_fixes::is_ticket(&m.security_ticket) => {
                 f::SECURITY_FIX
             }
@@ -1659,6 +1664,12 @@ pub struct TicketMessage {
     /// branch, budget and strategy are its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<crate::two_attempts::Link>,
+    /// The voyage item this run works (`<voyage>/<item>`), for an item with
+    /// no ticket: its run reads as the item, never as an alert fix
+    /// (`voyage_run::is_voyage_run`). Kept on the run record
+    /// (`voyage_item`) and carried by every rebuild of the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voyage_item: Option<String>,
 }
 
 fn is_blank(s: &Option<String>) -> bool {
@@ -1778,6 +1789,7 @@ impl Default for TicketMessage {
             after_merge: false,
             merged_note: None,
             attempt: None,
+            voyage_item: None,
         }
     }
 }

@@ -38,6 +38,55 @@ impl<'a> Live<'a> {
         }
     }
 
+    /// Another round of the item's run, from its record as Retry builds it,
+    /// with the direction to follow: `keep_plan` takes up the last plan and
+    /// branch (a fix), otherwise it plans afresh (a new approach). Fix
+    /// rounds are mechanical, so they stay in the cloud.
+    async fn round_again(
+        &self,
+        team: &str,
+        v: &Voyage,
+        item_id: &str,
+        direction: &str,
+        keep_plan: bool,
+    ) -> Result<(), String> {
+        let it = v
+            .items
+            .iter()
+            .find(|i| i.id == item_id)
+            .ok_or("no such item")?;
+        if it.run_id.is_empty() {
+            return Err(format!("{} has no run to go on from", it.key));
+        }
+        let rec = self
+            .state
+            .dynamo
+            .get_item()
+            .table_name(&self.state.config.runs_table_name)
+            .key("team_id", AttributeValue::S(team.into()))
+            .key("run_id", AttributeValue::S(it.run_id.clone()))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .item
+            .ok_or("the item's run is gone")?;
+        let mut msg =
+            super::run_wake::retry_ticket(&rec).ok_or("the run can't be started again")?;
+        msg.new_run_id = Some(ulid::Ulid::new().to_string());
+        msg.continuation_run_id = None;
+        msg.person_direction = Some(direction.to_string());
+        msg.requester = Some(common::requester::Requester::coderhelm(
+            common::requester::VOYAGE,
+        ));
+        if !keep_plan {
+            msg.resume_from = None;
+        }
+        if keep_plan {
+            msg.route_override = Some("cloud".into());
+        }
+        self.send(crate::models::WorkerMessage::Ticket(msg)).await
+    }
+
     fn rules(&self) -> common::order_rules::DynamoRules {
         common::order_rules::DynamoRules {
             dynamo: self.state.dynamo.clone(),
@@ -276,6 +325,47 @@ impl Ports for Live<'_> {
                 );
             }
         }
+        // Deploys: an item that waits for another to reach staging or
+        // production reads that ticket's deploys (the deploy watcher's marks,
+        // `course_state`), so a merge alone never releases it.
+        let deploy_keys: Vec<String> = voyages
+            .iter()
+            .flat_map(|v| {
+                v.items
+                    .iter()
+                    .filter(|i| common::voyage_run::startable(i.state))
+                    .flat_map(move |i| {
+                        i.depends_on
+                            .iter()
+                            .filter(|d| d.condition != common::course_model::Condition::Merged)
+                            .filter_map(move |d| v.items.iter().find(|o| o.id == d.item))
+                            .map(|o| o.key.clone())
+                    })
+            })
+            .chain(
+                f.rules
+                    .iter()
+                    .filter(|r| {
+                        r.condition
+                            .is_some_and(|c| c != common::course_model::Condition::Merged)
+                    })
+                    .filter_map(|r| r.object_key.clone()),
+            )
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !deploy_keys.is_empty() {
+            let gh = self.github(team).await;
+            let cmp = super::order_gate::GithubCompare(gh.as_ref());
+            let facts = super::order_gate::facts(st);
+            let seen =
+                common::course_state::states_for(&facts, &cmp, team, &deploy_keys, &[]).await;
+            for (k, v) in seen {
+                if v.merged.is_yes() {
+                    known.insert(k, v);
+                }
+            }
+        }
         f.known = known;
         f
     }
@@ -357,10 +447,7 @@ impl Ports for Live<'_> {
         }
         match &it.ticket {
             Some(t) if t.tracker == "github" => release_github(self, team, it, &t.key).await,
-            Some(t) => Err(format!(
-                "{} is a Jira ticket: its trigger label is added by the sync builder's release (voyage_sync::jira)",
-                t.key
-            )),
+            Some(t) => release_jira(self, team, &t.key).await,
             None if !it.tracker(&v.settings).is_coderhelm_only() => {
                 // No ticket yet: the plan task path files it with the
                 // trigger label (`plan_execute::continue_tasks`).
@@ -374,10 +461,7 @@ impl Ports for Live<'_> {
                 .await?;
                 Ok("Filing its ticket".into())
             }
-            None => Err(format!(
-                "{} has no ticket, and a run starts only from a ticket today",
-                it.key
-            )),
+            None => start_ticketless(self, team, v, it, p).await,
         }
     }
 
@@ -406,6 +490,10 @@ impl Ports for Live<'_> {
 
     async fn tell(&self, team: &str, v: &Voyage, who: &str, text: &str) {
         info!(team, voyage = %v.id, who, "Voyage note");
+        // The project manager's notifications: the moment posts now to the
+        // team's chat channels, once (`voyage_digest`); For you and the
+        // digest read the same needs.
+        super::voyage_digest::moments_now(self.state, team, &v.id).await;
         let _ = store::add_event(
             &self.store,
             team,
@@ -424,10 +512,6 @@ impl Ports for Live<'_> {
 
     async fn yeses(&self, team: &str, voyage_id: &str) -> Vec<PlanYes> {
         rows::yeses(&self.store, team, voyage_id).await
-    }
-
-    async fn save_yes(&self, team: &str, voyage_id: &str, y: &PlanYes) -> Result<(), String> {
-        rows::put_yes(&self.store, team, voyage_id, y).await
     }
 
     async fn ask_approval(
@@ -512,11 +596,78 @@ impl Ports for Live<'_> {
                 ))
                 .await
             }
+            Effect::FixRound { item_id, note } => {
+                let direction = if note.trim().is_empty() {
+                    "Fix what made the checks fail, from the failing check's evidence.".to_string()
+                } else {
+                    note.clone()
+                };
+                self.round_again(team, v, item_id, &direction, true).await
+            }
+            Effect::MarkFlaky { item_id } => {
+                self.round_again(
+                    team,
+                    v,
+                    item_id,
+                    common::voyage_run::replan::FLAKY_DIRECTION,
+                    true,
+                )
+                .await
+            }
+            Effect::NewApproach { item_id, note } => {
+                // A new plan: it waits for a yes whatever the voyage's
+                // approval setting says (`rows::force_yes`).
+                common::voyage_run::rows::put_force(&self.store, team, &v.id, item_id).await?;
+                let direction = format!(
+                    "Plan a different approach from the last run's. {}",
+                    note.trim()
+                );
+                self.round_again(team, v, item_id, direction.trim(), false)
+                    .await
+            }
+            Effect::TellPerson { item_id, person } => {
+                let Some(it) = v.items.iter().find(|i| &i.id == item_id) else {
+                    return Ok(());
+                };
+                if !it.run_id.is_empty() && it.state != ItemState::Merged {
+                    self.stop_run(team, &it.run_id).await;
+                }
+                let text = common::voyage_run::replan::handover_text(it, person);
+                if let Some(t) = &it.ticket {
+                    self.comment_ticket(team, &t.key, &text).await;
+                }
+                self.tell(team, v, person, &text).await;
+                Ok(())
+            }
             other => {
-                info!(team, voyage = %v.id, effect = ?other, "Voyage effect left to its pass");
+                info!(team, voyage = %v.id, effect = ?other, "Voyage effect done by the gateway");
                 Ok(())
             }
         }
+    }
+
+    async fn run_status(&self, team: &str, run_id: &str) -> (String, String) {
+        let item = self
+            .state
+            .dynamo
+            .get_item()
+            .table_name(&self.state.config.runs_table_name)
+            .key("team_id", AttributeValue::S(team.into()))
+            .key("run_id", AttributeValue::S(run_id.into()))
+            .projection_expression("#s, error_message")
+            .expression_attribute_names("#s", "status")
+            .send()
+            .await
+            .ok()
+            .and_then(|r| r.item);
+        let g = |k: &str| {
+            item.as_ref()
+                .and_then(|i| i.get(k))
+                .and_then(|v| v.as_s().ok())
+                .cloned()
+                .unwrap_or_default()
+        };
+        (g("status"), g("error_message"))
     }
 
     async fn stop_run(&self, team: &str, run_id: &str) {
@@ -559,7 +710,8 @@ impl Ports for Live<'_> {
             return false;
         };
         let (o, r) = split(&repo);
-        let _ = gh.create_issue_comment(o, r, n, comment).await;
+        let say = common::conversation::Say::note("voyage-abandoned", comment);
+        let _ = super::conversation::github(&gh, o, r, n, say).await;
         let Ok(pr) = gh.close_pull_request(o, r, n).await else {
             return false;
         };
@@ -592,24 +744,231 @@ impl Ports for Live<'_> {
         if let Some((repo, n)) = common::voyage::parse_github_key(key) {
             if let Some(gh) = self.github(team).await {
                 let (o, r) = split(&repo);
-                let _ = gh.create_issue_comment(o, r, n, comment).await;
+                let say = common::conversation::Say::note("voyage-note", comment);
+                let _ = super::conversation::github(&gh, o, r, n, say).await;
             }
         }
         // A Jira ticket's comment goes through the sync builder's Jira writes.
     }
 }
 
-/// A GitHub-tracked item: its trigger label starts its run. The sync
-/// builder's `voyage_sync::github::release_item` takes this over when it
-/// lands; until then the label is added here.
-async fn release_github(l: &Live<'_>, team: &str, it: &Item, key: &str) -> Result<String, String> {
-    let (repo, n) = common::voyage::parse_github_key(key).ok_or("not a GitHub key")?;
-    let gh = l.github(team).await.ok_or("GitHub is not connected")?;
-    let (o, r) = split(&repo);
-    let _ = gh.ensure_label(o, r, "coderhelm").await;
-    gh.add_label(o, r, n, "coderhelm")
+/// The team's trigger label (`coderhelm` unless it set another).
+async fn trigger_label(l: &Live<'_>, team: &str) -> String {
+    jira_config(l, team)
         .await
-        .map_err(|e| e.to_string())?;
-    info!(team, item = %it.key, "Voyage item released");
+        .and_then(|i| i.get("trigger_label").and_then(|v| v.as_s().ok()).cloned())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "coderhelm".into())
+}
+
+async fn jira_config(
+    l: &Live<'_>,
+    team: &str,
+) -> Option<std::collections::HashMap<String, AttributeValue>> {
+    l.state
+        .dynamo
+        .get_item()
+        .table_name(&l.state.config.jira_config_table_name)
+        .key("pk", AttributeValue::S(team.into()))
+        .key("sk", AttributeValue::S("JIRA#config".into()))
+        .send()
+        .await
+        .ok()?
+        .item
+}
+
+/// A GitHub-tracked item: the sync builder's release adds the trigger
+/// label, which starts its run through the usual issue event.
+async fn release_github(l: &Live<'_>, team: &str, it: &Item, key: &str) -> Result<String, String> {
+    use common::voyage_sync::github::{release_item, Github, Released};
+    let gh = l.github(team).await.ok_or("GitHub is not connected")?;
+    let token = gh.installation_token().await.map_err(|e| e.to_string())?;
+    let api = Github::new(
+        std::sync::Arc::new(common::voyage_sync::Reqwest::default()),
+        &token,
+    );
+    let label = trigger_label(l, team).await;
+    match release_item(&api, it, Some(key), &label)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        Released::NoIssue => Err(format!("{key} is not a GitHub issue")),
+        Released::Labelled { .. } | Released::AlreadyLabelled { .. } => {
+            info!(team, item = %it.key, "Voyage item released");
+            Ok("Planning".into())
+        }
+    }
+}
+
+/// A Jira item: the team's Jira app adds the trigger label, the way Give to
+/// CoderHelm does (`foryou_give`), and the run starts through the label path.
+async fn release_jira(l: &Live<'_>, team: &str, key: &str) -> Result<String, String> {
+    use common::jira_connection::{Connection, TicketReads};
+    let item = jira_config(l, team).await;
+    let webhook = l
+        .state
+        .dynamo
+        .get_item()
+        .table_name(&l.state.config.jira_config_table_name)
+        .key("pk", AttributeValue::S(team.into()))
+        .key("sk", AttributeValue::S("JIRA_SECRET".into()))
+        .send()
+        .await
+        .ok()
+        .and_then(|r| r.item)
+        .is_some();
+    let TicketReads::Ready {
+        issues_url, secret, ..
+    } = Connection::from_config(item.as_ref(), webhook).ticket_reads()
+    else {
+        return Err("the team's Jira app isn't connected".into());
+    };
+    let label = trigger_label(l, team).await;
+    let body = jira_give_body(&secret, key, &label);
+    let r = l
+        .state
+        .http
+        .post(&issues_url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Jira couldn't be reached ({e})"))?;
+    let status = r.status().as_u16();
+    let v: serde_json::Value = r.json().await.unwrap_or_default();
+    jira_given(status, &v)?;
+    info!(team, item = key, "Voyage item released in Jira");
     Ok("Planning".into())
+}
+
+/// What the Jira app is asked to do: add the trigger label (Give's request).
+pub(crate) fn jira_give_body(secret: &str, key: &str, label: &str) -> serde_json::Value {
+    serde_json::json!({"forge_secret": secret, "give": {"key": key, "label": label, "account_id": ""}})
+}
+
+/// Whether the Jira app added the label, from its answer.
+pub(crate) fn jira_given(status: u16, v: &serde_json::Value) -> Result<(), String> {
+    if status != 200 {
+        return Err(format!("Jira's app answered {status}"));
+    }
+    if !v["given"].is_object() {
+        return Err("the team's Jira app is too old to add the label; update it".into());
+    }
+    if v["given"]["ok"] == true {
+        Ok(())
+    } else {
+        Err(v["given"]["why"]
+            .as_str()
+            .unwrap_or("it gave no reason")
+            .to_string())
+    }
+}
+
+/// An item with no ticket: its own run, keyed by its `HELM-<n>` key, with
+/// no ticket made anywhere. The link row lets the run record name its plan
+/// task, so the merge release and the voyage's nudge see it.
+async fn start_ticketless(
+    l: &Live<'_>,
+    team: &str,
+    v: &Voyage,
+    it: &Item,
+    p: &Placement,
+) -> Result<String, String> {
+    let install = super::plan_execute::get_install_id(l.state, team)
+        .await
+        .ok()
+        .flatten()
+        .ok_or("GitHub is not connected")?;
+    let (owner, repo) = split(&it.repo);
+    let base = match l.github(team).await {
+        Some(gh) => gh
+            .get_default_branch(owner, repo)
+            .await
+            .unwrap_or_else(|_| "main".into()),
+        None => "main".into(),
+    };
+    super::plan_execute::link_ticket_to_plan(
+        l.state,
+        team,
+        &v.id,
+        &it.id,
+        super::plan_execute::PlanTicket::Helm(&it.key),
+        None,
+    )
+    .await;
+    let assignee = match p {
+        Placement::Machine { user_id, .. } | Placement::WaitForMachine { user_id, .. } => {
+            Some(user_id.clone()).filter(|u| !u.is_empty())
+        }
+        Placement::Cloud { .. } => None,
+    };
+    let run_id = ulid::Ulid::new().to_string();
+    let msg = common::voyage_run::item_ticket(
+        team,
+        install,
+        v,
+        it,
+        &base,
+        &run_id,
+        assignee,
+        p.route_override(),
+    );
+    l.send(crate::models::WorkerMessage::Ticket(msg)).await?;
+    Ok("Planning".into())
+}
+
+/// The voyage item a run works, from its ticket's plan link: `(voyage, item)`.
+pub(crate) async fn item_of_run(
+    state: &WorkerState,
+    msg: &crate::models::TicketMessage,
+) -> Option<(String, String)> {
+    use super::plan_execute::PlanTicket;
+    use crate::models::TicketSource;
+    if let Some((v, i)) = msg.voyage_item.as_deref().and_then(|r| r.split_once('/')) {
+        return Some((v.to_string(), i.to_string()));
+    }
+    let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+    let ticket = match msg.source {
+        TicketSource::Github if msg.issue_number > 0 => PlanTicket::Github {
+            repo: &repo,
+            issue_number: msg.issue_number,
+        },
+        TicketSource::Jira if !msg.ticket_id.is_empty() => PlanTicket::Jira(&msg.ticket_id),
+        _ => return None,
+    };
+    let (plan, _, _, task) =
+        super::plan_execute::plan_of_ticket(state, &msg.team_id, &ticket).await?;
+    (!task.is_empty()).then_some((plan, task))
+}
+
+/// A planned run of a voyage item: whether its plan waits for a person's yes
+/// (`voyage_run::plan_written`). `Some(name)`: hold the run for that person.
+pub(crate) async fn plan_hold(
+    state: &WorkerState,
+    msg: &crate::models::TicketMessage,
+    run_id: &str,
+    plan: &crate::passes::plan::PlanResult,
+) -> Option<String> {
+    let (voyage_id, item_id) = item_of_run(state, msg).await?;
+    let live = Live::new(state);
+    // The approve page answers this run's question: the item names it.
+    let _ = store::patch_item(&live.store, &msg.team_id, &voyage_id, &item_id, |i| {
+        i.run_id = run_id.to_string();
+    })
+    .await;
+    let v = store::load(&live.store, &msg.team_id, &voyage_id)
+        .await
+        .ok()??;
+    let tasks = super::local_run::hand_off::plan_tasks(&plan.tasks);
+    let files = super::local_run::hand_off::plan_scope(&tasks);
+    let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+    let shape = common::voyage_run::gates::PlanShape::of(&repo, tasks.len() as u32, &files);
+    let force =
+        common::voyage_run::rows::take_force(&live.store, &msg.team_id, &voyage_id, &item_id).await;
+    match super::voyage_run::plan_written(&live, &msg.team_id, &voyage_id, &item_id, &shape, force)
+        .await
+    {
+        common::voyage_run::gates::PlanGate::Go { .. } => None,
+        common::voyage_run::gates::PlanGate::Ask { .. } => Some(v.owner_name.clone()),
+    }
 }

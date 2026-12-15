@@ -19,7 +19,6 @@
 
 use async_trait::async_trait;
 use common::local_runs::api::policy::LocalRunsPolicy;
-use common::local_runs::route::Machine;
 use common::order_rules::{ItemState as Known, Rule};
 use common::voyage::{
     Decision, DecisionKind, Event, Item, ItemState, Milestone, MilestoneState, Runner, Voyage,
@@ -93,7 +92,6 @@ pub(crate) trait Ports: Send + Sync {
     async fn tell(&self, team: &str, v: &Voyage, who: &str, text: &str);
     /// The yeses on this voyage's plans.
     async fn yeses(&self, team: &str, voyage_id: &str) -> Vec<PlanYes>;
-    async fn save_yes(&self, team: &str, voyage_id: &str, y: &PlanYes) -> Result<(), String>;
     /// Put an approval card (`agent_policy::approvals`) for a plan; its id.
     async fn ask_approval(
         &self,
@@ -107,6 +105,8 @@ pub(crate) trait Ports: Send + Sync {
     /// cloud, splits, rules dropped).
     async fn effect(&self, team: &str, v: &Voyage, e: &Effect) -> Result<(), String>;
     /// Abandon: stop a run at its next checkpoint.
+    /// A run's status and why it ended, from its record: `(status, error)`.
+    async fn run_status(&self, team: &str, run_id: &str) -> (String, String);
     async fn stop_run(&self, team: &str, run_id: &str);
     /// Abandon: close a pull request with a comment and delete its branch;
     /// whether the branch went.
@@ -222,6 +222,25 @@ pub async fn on_message(state: &crate::WorkerState, msg: common::messages::Voyag
     let trigger = trigger_of(&msg);
     let now = chrono::Utc::now().timestamp();
     let ports = super::voyage_run_live::Live::new(state);
+    // A revert of a voyage item's merged pull request merged.
+    if msg.trigger == "reverted" {
+        if let Some((repo, n)) = msg
+            .item_id
+            .strip_prefix("pr:")
+            .and_then(|r| r.rsplit_once('#'))
+        {
+            let n: u64 = n.parse().unwrap_or(0);
+            for v in ports.voyages(&msg.team_id).await {
+                if let Some(it) = v
+                    .items
+                    .iter()
+                    .find(|i| i.pr_number == n && n > 0 && i.repo.eq_ignore_ascii_case(repo))
+                {
+                    reverted(&ports, &msg.team_id, &v.id, &it.id, now).await;
+                }
+            }
+        }
+    }
     if !msg.effects.is_empty() {
         if let Some(v) = ports
             .voyages(&msg.team_id)
@@ -230,6 +249,36 @@ pub async fn on_message(state: &crate::WorkerState, msg: common::messages::Voyag
             .find(|v| v.id == msg.voyage_id)
         {
             for e in &msg.effects {
+                match e {
+                    Effect::EndChecked {
+                        milestone_id,
+                        passed,
+                        note,
+                    } => {
+                        end_checked(
+                            &ports,
+                            &msg.team_id,
+                            &v.id,
+                            milestone_id,
+                            *passed,
+                            note,
+                            now,
+                        )
+                        .await;
+                        continue;
+                    }
+                    Effect::RerunCheck { milestone_id } => {
+                        if let Some(mut m) =
+                            v.milestones.iter().find(|m| &m.id == milestone_id).cloned()
+                        {
+                            m.state = MilestoneState::Running;
+                            m.end_check.status = "not_run".into();
+                            let _ = ports.save_milestone(&msg.team_id, &v.id, &m).await;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
                 if let Err(err) = ports.effect(&msg.team_id, &v, e).await {
                     warn!(team = %msg.team_id, effect = ?e, error = %err, "Voyage effect not carried out");
                 }
@@ -378,6 +427,36 @@ pub(crate) async fn advance(p: &dyn Ports, team: &str, trigger: &Trigger, now: i
         }
     }
 
+    // Runs that ended failed, after their own retries and fix rounds:
+    // counted against the voyage's limits (stuck at `fail_runs`).
+    let ended: Vec<(String, String, String)> = voyages
+        .iter()
+        .flat_map(|v| {
+            v.items
+                .iter()
+                .filter(|i| i.state == ItemState::Running && !i.run_id.is_empty())
+                .map(move |i| (v.id.clone(), i.id.clone(), i.run_id.clone()))
+        })
+        .collect();
+    for (vid, iid, run) in ended {
+        let (status, error) = p.run_status(team, &run).await;
+        if status == "failed" {
+            let what = if error.trim().is_empty() {
+                "The run failed.".to_string()
+            } else {
+                error
+            };
+            failed(p, team, &vid, &iid, Failure::Run, &what, now).await;
+            if let Some(it) = voyages
+                .iter_mut()
+                .find(|v| v.id == vid)
+                .and_then(|v| v.items.iter_mut().find(|i| i.id == iid))
+            {
+                // Not started again in this pass; the next advance reads it.
+                it.state = ItemState::Stuck;
+            }
+        }
+    }
     let facts = p.facts(team).await;
     let known = facts.known.clone();
     let state_of = move |k: &str| known.get(k).cloned().unwrap_or_else(|| vr::unknown(k));
@@ -474,6 +553,7 @@ pub(crate) async fn plan_written(
     voyage_id: &str,
     item_id: &str,
     shape: &PlanShape,
+    force: bool,
 ) -> PlanGate {
     let Some(v) = p
         .voyages(team)
@@ -487,7 +567,15 @@ pub(crate) async fn plan_written(
         return PlanGate::Go { covered_by: None };
     };
     let yeses = p.yeses(team, voyage_id).await;
-    let gate = gates::plan_gate(&v, it, shape, &yeses);
+    let gate = match gates::plan_gate(&v, it, shape, &yeses) {
+        // A new approach always waits for a yes.
+        PlanGate::Go { .. } if force => PlanGate::Ask {
+            covers: Vec::new(),
+            covers_text: "A new approach: your yes covers this item only.".into(),
+            drift: Vec::new(),
+        },
+        g => g,
+    };
     if let PlanGate::Ask { covers_text, .. } = &gate {
         let mut it = it.clone();
         it.state = ItemState::AwaitingApproval;
@@ -756,18 +844,6 @@ pub(crate) async fn abandon(
     )
     .await;
     summary
-}
-
-/// Whether a run's machine is one of the person's: the lanes' presence.
-pub(crate) fn presence(m: &Machine, now: i64) -> &'static str {
-    let ago = now - m.last_seen;
-    if ago <= common::local_runs::route::ONLINE_SECS {
-        "online"
-    } else if ago <= 24 * 3600 {
-        "asleep"
-    } else {
-        "offline"
-    }
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@ use std::sync::Mutex;
 
 use super::*;
 use common::course_model::Condition;
+use common::local_runs::route::Machine;
 use common::order_rules::Tri;
 use common::voyage::{Dep, EndCheckKind, PlanApproval};
 
@@ -21,6 +22,7 @@ struct Fake {
     yeses: Mutex<Vec<PlanYes>>,
     cards: Mutex<Vec<String>>,
     undone: Mutex<Vec<String>>,
+    runs: Mutex<std::collections::HashMap<String, (String, String)>>,
 }
 
 impl Fake {
@@ -126,10 +128,6 @@ impl Ports for Fake {
     async fn yeses(&self, _: &str, _: &str) -> Vec<PlanYes> {
         self.yeses.lock().unwrap().clone()
     }
-    async fn save_yes(&self, _: &str, _: &str, y: &PlanYes) -> Result<(), String> {
-        self.yeses.lock().unwrap().push(y.clone());
-        Ok(())
-    }
     async fn ask_approval(
         &self,
         _: &str,
@@ -143,6 +141,14 @@ impl Ports for Fake {
     }
     async fn effect(&self, _: &str, _: &Voyage, _: &Effect) -> Result<(), String> {
         Ok(())
+    }
+    async fn run_status(&self, _: &str, r: &str) -> (String, String) {
+        self.runs
+            .lock()
+            .unwrap()
+            .get(r)
+            .cloned()
+            .unwrap_or_default()
     }
     async fn stop_run(&self, _: &str, r: &str) {
         self.undone.lock().unwrap().push(format!("stop {r}"));
@@ -323,10 +329,6 @@ async fn an_item_goes_to_its_assignees_online_machine() {
         (runner.kind.as_str(), runner.label.as_str()),
         ("machine", "Dana Ortiz's machine")
     );
-    assert_eq!(
-        presence(&f.facts.lock().unwrap().people[0].machines[0], NOW),
-        "online"
-    );
 }
 
 #[tokio::test]
@@ -354,20 +356,21 @@ async fn a_plan_waits_for_a_yes_and_one_yes_covers_the_milestone() {
     let f = Fake::with(v);
     advance(&f, "acme", &Trigger::Auto, NOW).await;
     let shape = PlanShape::of("acme/api", 3, &["src/addresses/model.rs".to_string()]);
-    let g = plan_written(&f, "acme", "v1", "a", &shape).await;
+    let g = plan_written(&f, "acme", "v1", "a", &shape, false).await;
     assert!(matches!(g, PlanGate::Ask { .. }));
     assert_eq!(f.item("a").state, ItemState::AwaitingApproval);
     assert_eq!(*f.cards.lock().unwrap(), ["a"]);
 
     let v = f.voyages.lock().unwrap()[0].clone();
     let yes = gates::yes_for(&v, &v.items[0], &shape, &[], "USER#dana", "Dana Ortiz", "t");
-    f.save_yes("acme", "v1", &yes).await.unwrap();
+    f.yeses.lock().unwrap().push(yes);
     let g = plan_written(
         &f,
         "acme",
         "v1",
         "b",
         &PlanShape::of("acme/api", 2, &["src/addresses/api.rs".to_string()]),
+        false,
     )
     .await;
     assert_eq!(
@@ -468,4 +471,118 @@ async fn abandon_undoes_open_work_and_writes_one_summary() {
     let e = f.events.lock().unwrap();
     assert_eq!(e.len(), 1);
     assert_eq!(e[0].kind, "abandoned");
+}
+
+// ── A voyage item with no ticket: the marker survives every rebuild, and
+// the run never reads or counts as an alert fix ─────────────────────────────
+
+fn voyage_run_record() -> std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>
+{
+    use aws_sdk_dynamodb::types::AttributeValue as A;
+    [
+        ("team_id", A::S("acme".into())),
+        ("run_id", A::S("run-1".into())),
+        ("status", A::S("failed".into())),
+        ("ticket_source", A::S("alert".into())),
+        ("ticket_id", A::S("HELM-7".into())),
+        ("title", A::S("Preselect the default address".into())),
+        ("repo", A::S("acme/web".into())),
+        ("branch", A::S("coderhelm/helm-7-default-address".into())),
+        ("sender", A::S("voyage".into())),
+        ("installation_id", A::N("42".into())),
+        ("run_step", A::N("2".into())),
+        (common::voyage_run::FIELD_VOYAGE_ITEM, A::S("v1/i7".into())),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect()
+}
+
+#[test]
+fn the_voyage_item_survives_every_rebuild_from_the_run_record() {
+    let rec = voyage_run_record();
+    let want = Some("v1/i7".to_string());
+    assert_eq!(
+        super::super::run_wake::retry_ticket(&rec)
+            .unwrap()
+            .voyage_item,
+        want,
+        "run_wake"
+    );
+    assert_eq!(
+        super::super::stop_judge::restart_message(&rec, Vec::new())
+            .unwrap()
+            .voyage_item,
+        want,
+        "stop_judge"
+    );
+    match super::super::recover::resend_for(&rec) {
+        Some(super::super::recover::Resend::Ticket(t)) => {
+            assert_eq!(t.voyage_item, want, "recover")
+        }
+        _ => panic!("recover builds a ticket"),
+    }
+    assert_eq!(
+        super::super::recheck::message_of(&rec)
+            .unwrap()
+            .0
+            .voyage_item,
+        want,
+        "recheck"
+    );
+    assert_eq!(
+        super::super::release_run::ticket_of_run("acme", "run-1", &rec)
+            .unwrap()
+            .voyage_item,
+        want,
+        "release_run"
+    );
+}
+
+#[test]
+fn a_voyage_items_run_is_the_coders_never_an_alert_fix() {
+    let rec = voyage_run_record();
+    let msg = super::super::run_wake::retry_ticket(&rec).unwrap();
+    assert!(common::voyage_run::is_voyage_run(&msg));
+    assert_eq!(
+        super::super::earned::agent_for_ticket(&msg),
+        common::rewards::event::AGENT_CODER
+    );
+    assert_eq!(
+        super::super::no_change::origin_of(&msg),
+        super::super::no_change::Origin::Neither
+    );
+    assert_ne!(
+        crate::models::WorkerMessage::Ticket(msg.clone()).usage_feature(),
+        common::usage::feature::ALERT
+    );
+    let mut alert = msg.clone();
+    alert.voyage_item = None;
+    assert_eq!(
+        super::super::no_change::origin_of(&alert),
+        super::super::no_change::Origin::Alert
+    );
+    assert_ne!(
+        super::super::earned::agent_for_ticket(&alert),
+        common::rewards::event::AGENT_CODER
+    );
+}
+
+#[tokio::test]
+async fn a_run_that_ended_failed_counts_and_the_item_goes_stuck_at_the_limit() {
+    let f = Fake::with(three_in_order());
+    advance(&f, "acme", &Trigger::Auto, NOW).await;
+    {
+        let mut vs = f.voyages.lock().unwrap();
+        vs[0].items[0].run_id = "run-1".into();
+        vs[0].settings.fail_runs = 1;
+    }
+    f.runs
+        .lock()
+        .unwrap()
+        .insert("run-1".into(), ("failed".into(), "The build broke.".into()));
+    advance(&f, "acme", &Trigger::Auto, NOW).await;
+    assert_eq!(f.item("a").state, ItemState::Stuck);
+    assert_eq!(f.item("a").failed_runs, 1);
+    assert_eq!(f.item("a").status_line, "The build broke.");
 }

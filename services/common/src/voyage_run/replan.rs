@@ -9,6 +9,33 @@ use crate::voyage::{
     Decision, DecisionKind, Item, ItemState, QuestionOption, RunWhere, Runner, Voyage, VoyageState,
 };
 
+/// The direction a "mark flaky" round follows: the failing test fails
+/// without this change too, so it is skipped with a note and a follow-up to
+/// fix it is filed (the run's own follow-up tickets), and the item goes on.
+pub const FLAKY_DIRECTION: &str = "The failing check fails without this change too: it is flaky. \
+    Mark that test as skipped with a one-line note saying why and when it was seen failing on the \
+    default branch, file a follow-up to fix the test, and finish this item.";
+
+/// What a person gets when an item is handed to them: the brief, the
+/// branch and what failed.
+pub fn handover_text(it: &Item, person: &str) -> String {
+    let mut out = format!(
+        "{} is yours now, {person}: CoderHelm stops working it.\n\n",
+        it.key
+    );
+    if !it.brief.trim().is_empty() {
+        out.push_str(&format!("What to do: {}\n", it.brief.trim()));
+    }
+    if !it.pr_url.is_empty() {
+        out.push_str(&format!("The work so far: {}\n", it.pr_url));
+    }
+    if !it.status_line.trim().is_empty() {
+        out.push_str(&format!("What failed: {}\n", it.status_line.trim()));
+    }
+    out.push_str("The voyage's order waits for your pull request.");
+    out
+}
+
 /// Something the caller does after a press.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
@@ -38,6 +65,14 @@ pub enum Effect {
     SettleConflict { item_id: String, keep: String },
     /// A proposed scope change was accepted or refused.
     Scope { item_id: String, accept: bool },
+    /// A person's look at a milestone's end check: it passed or failed.
+    EndChecked {
+        milestone_id: String,
+        passed: bool,
+        note: String,
+    },
+    /// Run a milestone's end check again.
+    RerunCheck { milestone_id: String },
 }
 
 /// The outcome of a press.
@@ -381,6 +416,46 @@ pub fn act(
     to: Option<&str>,
     note: &str,
 ) -> Result<Applied, Refused> {
+    // A milestone's end check: `item_id` is the milestone.
+    if matches!(action, "check_passed" | "check_failed" | "rerun_check") {
+        let m = v
+            .milestones
+            .iter()
+            .find(|m| m.id == item_id)
+            .ok_or(Refused::NotFound)?;
+        let (mid, n) = (m.id.clone(), m.n);
+        let (fx, text) = match action {
+            "rerun_check" => (
+                Effect::RerunCheck {
+                    milestone_id: mid.clone(),
+                },
+                format!("Milestone {n}: its end check runs again"),
+            ),
+            a => {
+                let passed = a == "check_passed";
+                (
+                    Effect::EndChecked {
+                        milestone_id: mid.clone(),
+                        passed,
+                        note: note.to_string(),
+                    },
+                    format!(
+                        "Milestone {n}: {}",
+                        if passed {
+                            "its end check passed on a person's look"
+                        } else {
+                            "its end check failed on a person's look"
+                        }
+                    ),
+                )
+            }
+        };
+        return Ok(Applied {
+            effects: vec![fx],
+            decision: Some((DecisionKind::Approval, with_note(&text, note), vec![mid])),
+            event: None,
+        });
+    }
     let it = find(v, item_id)?;
     let (id, key) = (it.id.clone(), it.key.clone());
     let mut fx = Vec::new();
@@ -458,8 +533,8 @@ pub fn act(
                 ),
             )
         }
-        "keep_ours" | "keep_theirs" => {
-            let keep = if action == "keep_ours" { "coderhelm" } else { "tracker" };
+        "keep_ours" | "keep_theirs" | "keep_coderhelm" | "keep_tracker" => {
+            let keep = if matches!(action, "keep_ours" | "keep_coderhelm") { "coderhelm" } else { "tracker" };
             fx.push(Effect::SettleConflict {
                 item_id: id.clone(),
                 keep: keep.into(),
@@ -598,25 +673,18 @@ pub fn abandon_comment(v: &Voyage) -> String {
     )
 }
 
-/// Needs-you actions for a stuck item, the suggested one first.
-pub fn stuck_actions(v: &Voyage, it: &Item, failure: &str) -> Vec<QuestionOption> {
-    let mut out: Vec<QuestionOption> = choices(v, it, failure)
-        .into_iter()
-        .filter(|c| c.0 == "fix" || c.0 == "person")
-        .map(|c| QuestionOption {
-            id: if c.0 == "fix" && c.3 {
-                "mark_flaky".into()
-            } else if c.0 == "person" {
-                "give".into()
-            } else {
-                "fix".into()
-            },
-            label: c.1,
-        })
-        .collect();
-    out.push(QuestionOption {
-        id: "open_run".into(),
-        label: "Open the run".into(),
-    });
-    out
+/// Needs-you actions for a stuck item, the suggested one first. The one
+/// definition is the project manager's ([`crate::voyage_pm::stuck_actions`]);
+/// this reads the item's own failure counts into its words.
+pub fn stuck_actions(_v: &Voyage, it: &Item, failure: &str) -> Vec<QuestionOption> {
+    let kind = if it.failed_checks > 0 {
+        "failed_checks"
+    } else {
+        "failed_runs"
+    };
+    let r = crate::voyage_pm::ItemRun {
+        failure: failure.to_string(),
+        ..Default::default()
+    };
+    crate::voyage_pm::stuck_actions(it, kind, &r)
 }

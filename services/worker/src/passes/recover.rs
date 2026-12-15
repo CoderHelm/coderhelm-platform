@@ -928,6 +928,7 @@ pub fn resend_for(item: &HashMap<String, AttributeValue>) -> Option<Resend> {
         base_branch: item_s(item, "base_branch").to_string(),
         continuation: step.max(1).saturating_add(1),
         continuation_run_id: Some(run_id.to_string()),
+        voyage_item: common::voyage_run::voyage_item_of(item),
         ..Default::default()
     })))
 }

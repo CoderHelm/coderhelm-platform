@@ -70,7 +70,7 @@ async fn load(state: &AppState, claims: &Claims, id: &str) -> Result<Voyage, Sta
 /// Writes what a press changed: the voyage row's state, every item that
 /// changed, the decision and the event; then the caller's effects.
 async fn commit(
-    state: &AppState,
+    state: &Arc<AppState>,
     claims: &Claims,
     before: &Voyage,
     after: &Voyage,
@@ -118,7 +118,7 @@ async fn commit(
 /// The effects a press leaves for the worker: starts and the auto-advance
 /// go as `VoyageAdvance`; a rule drop is done here; the rest ride on the
 /// advance (`worker::passes::voyage_run`).
-async fn effects(state: &AppState, claims: &Claims, v: &Voyage, fx: &[Effect]) {
+async fn effects(state: &Arc<AppState>, claims: &Claims, v: &Voyage, fx: &[Effect]) {
     let team = &claims.team_id;
     let worker: Vec<Effect> = fx
         .iter()
@@ -129,10 +129,11 @@ async fn effects(state: &AppState, claims: &Claims, v: &Voyage, fx: &[Effect]) {
                     | Effect::FixRound { .. }
                     | Effect::MarkFlaky { .. }
                     | Effect::NewApproach { .. }
-                    | Effect::Split { .. }
                     | Effect::TellPerson { .. }
                     | Effect::SettleConflict { .. }
                     | Effect::Scope { .. }
+                    | Effect::EndChecked { .. }
+                    | Effect::RerunCheck { .. }
             )
         })
         .cloned()
@@ -146,6 +147,19 @@ async fn effects(state: &AppState, claims: &Claims, v: &Voyage, fx: &[Effect]) {
             Effect::StartItem { item_id } => {
                 nudge(state, team, "start", &v.id, item_id).await;
                 advanced = true;
+            }
+            // A split goes through the breakdown's own edit: CoderHelm
+            // proposes the two halves and they wait for a yes.
+            Effect::Split { item_id } => {
+                let ops = Edits {
+                    ops: vec![EditOp::Split {
+                        item: item_id.clone(),
+                        titles: Vec::new(),
+                    }],
+                };
+                if let Err(code) = super::edit(state, claims, &v.id, ops).await {
+                    tracing::warn!(item = %item_id, status = %code, "The split was not made");
+                }
             }
             Effect::DropRulesOn { item_id } => {
                 if let Some(it) = v.items.iter().find(|i| &i.id == item_id) {
@@ -346,6 +360,18 @@ pub async fn approve(
         body.note.as_deref().unwrap_or(""),
     )
     .await;
+    // The run held at its plan goes on (a yes) or plans again (changes):
+    // its question is answered the way the run page answers it.
+    if !it.run_id.is_empty() {
+        answer_held_run(
+            state,
+            claims,
+            &it.run_id,
+            !changes,
+            body.note.as_deref().unwrap_or(""),
+        )
+        .await;
+    }
     commit(state, claims, &v, &next, &a).await?;
     reload(state, claims, voyage_id).await
 }
@@ -382,6 +408,56 @@ async fn answer_card(state: &AppState, claims: &Claims, card: &str, yes: bool, n
         .await
     {
         tracing::warn!(card, error = %e, "Plan approval card not answered");
+    }
+}
+
+/// Answers the plan question a voyage item's run is held on
+/// (`foryou::PLAN_QUESTION`), through the run page's answer path.
+async fn answer_held_run(state: &AppState, claims: &Claims, run_id: &str, yes: bool, note: &str) {
+    use crate::routes::run_answer::{answer, AnswerRun, GivenAnswer};
+    let item = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key(
+            "team_id",
+            aws_sdk_dynamodb::types::AttributeValue::S(claims.team_id.clone()),
+        )
+        .key(
+            "run_id",
+            aws_sdk_dynamodb::types::AttributeValue::S(run_id.to_string()),
+        )
+        .send()
+        .await
+        .ok()
+        .and_then(|r| r.item);
+    let Some(item) = item else {
+        return;
+    };
+    let Some(q) = crate::routes::api::run_asked(&item).and_then(|a| {
+        a.questions
+            .into_iter()
+            .find(|q| q.question.trim() == common::foryou::PLAN_QUESTION)
+    }) else {
+        return;
+    };
+    let text = if yes {
+        common::foryou::PLAN_APPROVE.to_string()
+    } else {
+        format!(
+            "{}: {}",
+            common::foryou::PLAN_CHANGE,
+            common::truncate_str(note.trim(), 3000)
+        )
+    };
+    let body = AnswerRun {
+        answers: vec![GivenAnswer {
+            question_id: q.id,
+            answer: text,
+        }],
+    };
+    if let Err((code, _)) = answer(state, claims, run_id, body).await {
+        tracing::warn!(run_id, status = %code, "The held run's plan question was not answered");
     }
 }
 

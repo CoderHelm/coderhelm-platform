@@ -2041,7 +2041,8 @@ async fn check_and_fix(
         // its notes name.
         let diag = fix_evidence::Diagnosis::from_notes(&evidence.notes);
         let repro = ev.reproduction();
-        let own_alert = matches!(w.msg.source, crate::models::TicketSource::Alert);
+        let own_alert = matches!(w.msg.source, crate::models::TicketSource::Alert)
+            && !common::voyage_run::is_voyage_run(w.msg);
         if own_alert && !changed.is_empty() {
             let next = fix_evidence::next_step(&repro, diag.class, ev.ci_rate());
             let stop = match &next {

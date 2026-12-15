@@ -103,6 +103,8 @@ pub async fn on_deploy(state: &AppState, payload: &Value, team_id: &str, event: 
             {
                 warn!(error = ?e, "Could not ask waiting runs to read the deploy");
             }
+            // Voyage items that wait for this deploy start now.
+            crate::voyage_api::run::nudge(state, team_id, "", "", "").await;
         }
         Ok(false) => {}
         Err(e) => warn!(team_id, error = %e, "Navigator: deploy not written down"),

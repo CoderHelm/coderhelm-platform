@@ -287,6 +287,8 @@ pub(crate) enum PlanTicket<'a> {
     Github { repo: &'a str, issue_number: u64 },
     /// A Jira ticket key.
     Jira(&'a str),
+    /// A voyage item with no ticket, by its `HELM-<n>` key.
+    Helm(&'a str),
 }
 
 impl PlanTicket<'_> {
@@ -297,6 +299,7 @@ impl PlanTicket<'_> {
                 common::plan_dependents::github_link_sk(repo, *issue_number)
             }
             PlanTicket::Jira(key) => common::plan_dependents::jira_link_sk(key),
+            PlanTicket::Helm(key) => helm_link_sk(key),
         }
     }
 
@@ -304,7 +307,7 @@ impl PlanTicket<'_> {
     fn ticket_id(&self) -> String {
         match self {
             PlanTicket::Github { issue_number, .. } => format!("GH-{issue_number}"),
-            PlanTicket::Jira(key) => key.to_string(),
+            PlanTicket::Jira(key) | PlanTicket::Helm(key) => key.to_string(),
         }
     }
 
@@ -313,9 +316,19 @@ impl PlanTicket<'_> {
     fn repo(&self) -> Option<String> {
         match self {
             PlanTicket::Github { repo, .. } => Some(repo.to_lowercase()),
-            PlanTicket::Jira(_) => None,
+            PlanTicket::Jira(_) | PlanTicket::Helm(_) => None,
         }
     }
+}
+
+/// Settings-table sort key of the link from a voyage item's `HELM-<n>` key
+/// to its plan task (an item with no ticket).
+pub(crate) fn helm_link_sk(key: &str) -> String {
+    format!(
+        "{}helm#{}",
+        common::plan_dependents::LINK_SK_PREFIX,
+        key.trim().to_uppercase()
+    )
 }
 
 /// An issue body with the marker naming the ticket it is opened for, so
@@ -398,7 +411,7 @@ pub(crate) async fn plan_of_ticket(
 /// "Plan · <title>" instead of naming the bot that opened the issue. Also
 /// marks a run that already started for it (a Jira webhook can beat this).
 /// Best effort: a failure leaves the run labelled by its ticket's source.
-async fn link_ticket_to_plan(
+pub(crate) async fn link_ticket_to_plan(
     state: &WorkerState,
     team_id: &str,
     plan_id: &str,
