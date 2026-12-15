@@ -77,17 +77,22 @@ fn post(epoch: u64, items: Vec<Item>) -> EvidencePost {
 }
 
 async fn send(state: &Arc<AppState>, tok: &str, p: &EvidencePost) -> (StatusCode, Value) {
+    let b = "EvT";
+    let meta = serde_json::to_string(p).unwrap();
+    let body = format!(
+        "--{b}\r\nContent-Disposition: form-data; name=\"meta\"\r\n\r\n{meta}\r\n--{b}--\r\n"
+    );
     let mut h = bearer(tok);
     h.insert(
         axum::http::header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
+        HeaderValue::from_str(&format!("multipart/form-data; boundary={b}")).unwrap(),
     );
     read(
         evidence::evidence(
             State(state.clone()),
             h,
             Path("RUN1".into()),
-            Bytes::from(serde_json::to_vec(p).unwrap()),
+            Bytes::from(body),
         )
         .await,
     )
@@ -233,7 +238,7 @@ async fn evidence_is_bound_scanned_capped_and_never_a_pass() {
             "{field} moved"
         );
     }
-    assert!(after.get("local_evidence").is_some());
+    assert!(after.contains_key("local_evidence"));
     assert!(f
         .store
         .items("settings", TEAM)

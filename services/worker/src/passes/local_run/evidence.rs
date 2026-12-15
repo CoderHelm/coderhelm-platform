@@ -190,7 +190,7 @@ pub(crate) async fn repro_brief(
         .compare_changed_files(owner, repo, base_branch, &sha)
         .await
         .unwrap_or_default();
-    let workflow_changed = changed.iter().any(|f| *f == path);
+    let workflow_changed = changed.contains(&path);
     let approved = if workflow_changed {
         writer_approved(github, owner, repo, pr).await
     } else {
@@ -360,15 +360,6 @@ pub(crate) async fn enrich(
         }
     }
     Next::Machine
-}
-
-/// The review fixes line for a machine's round: the where-and-why part
-/// (written by the round's router) followed by the evidence clause.
-pub(crate) fn pr_round_line(where_and_why: &str, items: &[StoredItem]) -> String {
-    match ev::evidence_clause(items) {
-        Some(c) => format!("{} {c}", where_and_why.trim()),
-        None => where_and_why.trim().to_string(),
-    }
 }
 
 /// The description with the round's unverified line in
@@ -562,14 +553,6 @@ mod tests {
         assert_eq!(
             common::rewards::score::default_weight(RewardKind::LocalCiDisagreed),
             0.0
-        );
-    }
-
-    #[test]
-    fn the_round_line_is_where_and_why_then_evidence() {
-        assert_eq!(
-            pr_round_line("Round 2, on Dana's machine: CI fix.", &[]),
-            "Round 2, on Dana's machine: CI fix."
         );
     }
 }
