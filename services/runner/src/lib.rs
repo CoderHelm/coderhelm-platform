@@ -9,6 +9,7 @@ pub mod cli;
 pub mod crypto;
 pub mod daemon;
 pub mod diagnose;
+pub mod follow;
 pub mod git;
 pub mod home;
 pub mod keystore;

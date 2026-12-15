@@ -14,7 +14,7 @@ pub const HELP: &str =
     "coderhelm: runs your CoderHelm tickets on this machine with your own Claude Code.
 
   coderhelm setup [--server URL] [--proxy URL] [--ca PATH] [--yes]
-  coderhelm status
+  coderhelm status [--json] [--follow] [--repo owner/name]
   coderhelm pause | resume
   coderhelm start <ticket>      say yes to a ticket waiting to start here
   coderhelm fix                 each problem with its fix

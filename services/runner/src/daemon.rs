@@ -45,6 +45,13 @@ pub struct RunLine {
     pub task: String,
     pub minutes: u64,
     pub total_tasks: usize,
+    /// The run, its repository and round, for `coderhelm status --json`.
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub round: u32,
 }
 
 pub fn status_path() -> std::path::PathBuf {
@@ -573,6 +580,9 @@ fn write_status(
                     .clone(),
                 minutes: h.shared.started.elapsed().as_secs() / 60,
                 total_tasks: h.total_tasks,
+                run_id: h.shared.run_id.clone(),
+                repo: h.shared.repo.clone(),
+                round: h.shared.round,
             })
             .collect(),
         connected,

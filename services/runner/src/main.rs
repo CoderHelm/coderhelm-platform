@@ -1,4 +1,4 @@
-use coderhelm_runner::{cli, daemon, mcp, preflight};
+use coderhelm_runner::{cli, daemon, follow, mcp, preflight};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -14,6 +14,7 @@ fn main() {
     }
     let code = match cmd {
         "setup" => cli::setup(rest),
+        "status" if rest.iter().any(|a| a == "--json") => follow::run(rest),
         "status" => cli::status(),
         "pause" => cli::pause(true),
         "resume" => cli::pause(false),
