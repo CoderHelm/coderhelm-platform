@@ -14,6 +14,9 @@ pub mod mcp;
 #[cfg(test)]
 pub mod openapi;
 pub mod runner;
+pub mod session;
+#[cfg(test)]
+mod session_tests;
 #[cfg(test)]
 mod tests;
 pub mod token;
@@ -72,6 +75,15 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/runs/:run_id/local/held", "dash::run_held"),
     ("POST", "/runs/:run_id/local/start", "dash::run_start"),
     ("POST", "/runs/:run_id/local/rating", "dash::run_rating"),
+    (
+        "POST",
+        "/runs/:run_id/local/session-evidence",
+        "session::send_evidence",
+    ),
+    ("POST", "/runs/:run_id/local/takeover", "session::takeover"),
+    ("GET", "/pulls/review-brief", "session::review_brief"),
+    ("GET", "/pulls/ci-repro", "session::ci_repro"),
+    ("POST", "/pulls/review-notes", "session::review_note"),
     ("GET", "/local-runs/foryou", "dash::foryou"),
     ("GET", "/local-runs/learning", "dash::learning"),
     ("GET", "/local-runs/notifications", "dash::notifications"),

@@ -1093,6 +1093,7 @@ pub fn state_str(s: LocalState) -> &'static str {
             "held_files" => "held_files",
             "refused" => "refused",
             "moved_to_cloud" => "moved_to_cloud",
+            "taken_over" => "taken_over",
             _ => "pushed",
         },
         _ => "",

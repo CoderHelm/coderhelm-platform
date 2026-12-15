@@ -2112,6 +2112,27 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/runs/:run_id/local/rating",
             post(routes::local_runs::dash::run_rating),
         )
+        // What a person's own Claude session calls through the plugin.
+        .route(
+            "/runs/:run_id/local/session-evidence",
+            post(routes::local_runs::session::send_evidence),
+        )
+        .route(
+            "/runs/:run_id/local/takeover",
+            post(routes::local_runs::session::takeover),
+        )
+        .route(
+            "/pulls/review-brief",
+            get(routes::local_runs::session::review_brief),
+        )
+        .route(
+            "/pulls/ci-repro",
+            get(routes::local_runs::session::ci_repro),
+        )
+        .route(
+            "/pulls/review-notes",
+            post(routes::local_runs::session::review_note),
+        )
         .layer(axum_middleware::from_fn_with_state(
             state.clone(),
             middleware::auth::require_auth,
