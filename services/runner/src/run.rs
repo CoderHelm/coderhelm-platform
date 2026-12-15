@@ -232,23 +232,64 @@ pub fn clean_session(session_id: &str) {
     home::remove(&dir.join("shell-snapshots"));
 }
 
-/// Sends the round's `local_review` and `setup_used` items (when there
-/// are any), bound to the round's lease and its last posted change.
-fn send_own_evidence(
+/// The round's own tools, when it has any: `ci_reproduce` for a CI fix
+/// round with a repro brief, `run_check` for its commands.
+fn local_tools(
+    b: &runner_api::run::Brief,
+    commands: &[String],
+    worktree: &Path,
+    scratch: &Path,
+) -> Option<Arc<Mutex<crate::repro::Session>>> {
+    let brief = b.fix.as_ref().and_then(|f| f.repro.clone());
+    let commands: Vec<String> = commands
+        .iter()
+        .filter(|c| profile::hard_denied(c).is_none())
+        .map(|c| c.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    if brief.is_none() && commands.is_empty() {
+        return None;
+    }
+    if home::private_dir(scratch).is_err() {
+        return None;
+    }
+    Some(Arc::new(Mutex::new(crate::repro::Session::new(
+        worktree.to_path_buf(),
+        scratch.to_path_buf(),
+        &b.base_sha,
+        brief,
+        commands,
+    ))))
+}
+
+/// Sends what the runner recorded this round, bound to the round's lease
+/// and its last posted change; kept in the outbox when offline. Before an
+/// upload it goes first, with the change committed and its `diff` summary
+/// posted: once a final upload is taken, CoderHelm takes the lease to land
+/// it, and the machine's round can send nothing more. Answers whether there
+/// was anything to send.
+#[allow(clippy::too_many_arguments)]
+fn send_evidence(
     ctx: &Ctx,
     c: &Claimed,
     shared: &Shared,
     worktree: &Path,
-    review_end: &review::ReviewEnd,
-    used: runner_api::setup::SetupUsed,
-) {
-    let review_body = match review_end {
-        review::ReviewEnd::Reviewed(r) => Some(r),
-        review::ReviewEnd::Skipped(_) => None,
-    };
-    let items = own_evidence::items(c.round, review_body, Some(&used));
-    if items.is_empty() {
-        return;
+    ob: &mut Outbox,
+    local: Option<&Arc<Mutex<crate::repro::Session>>>,
+    key: [u8; 32],
+    before_upload: Option<UploadKind>,
+    extra: &[runner_api::evidence::Item],
+) -> bool {
+    if local.is_none() && extra.is_empty() {
+        return false;
+    }
+    if let Some(kind) = before_upload {
+        // The same commit the upload would make; the upload then finds
+        // nothing new to commit and sends the same change.
+        let msg = match kind {
+            UploadKind::Final => format!("{}: finish the round", c.brief.ticket_key),
+            UploadKind::Checkpoint => format!("{}: checkpoint", c.brief.ticket_key),
+        };
+        let _ = git::commit_all(worktree, &msg);
     }
     let commits = upload::commits(worktree, &c.brief.base_sha).unwrap_or_default();
     let diff = if commits.is_empty() {
@@ -256,21 +297,40 @@ fn send_own_evidence(
     } else {
         runner_api::upload::diff_hash(&commits)
     };
-    if let Err(e) = own_evidence::send(
-        &ctx.api,
-        &ctx.device_id,
-        &c.run_id,
-        c.round,
-        shared.epoch.load(Ordering::SeqCst),
-        &c.brief.base_sha,
-        &diff,
-        items,
-    ) {
-        log::event(
-            "own_evidence_failed",
-            &[("run", &c.run_id), ("error", &e.code())],
-        );
+    let mut items = local
+        .map(|session| {
+            session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .items(&diff)
+        })
+        .unwrap_or_default();
+    // The local review and the setup used (`own_evidence`).
+    items.extend(extra.iter().cloned());
+    if items.is_empty() {
+        return false;
     }
+    if !commits.is_empty() {
+        ob.push(
+            Summary::Diff {
+                hash: diff.clone(),
+                files: upload::file_count(&commits),
+            },
+            true,
+        );
+        if post_all(ctx, c, ob).is_err() {
+            return false;
+        }
+    }
+    let post = runner_api::evidence::EvidencePost {
+        round: c.round,
+        epoch: shared.epoch.load(Ordering::SeqCst),
+        base_sha: c.brief.base_sha.clone(),
+        diff_hash: diff,
+        items,
+    };
+    let _ = crate::evidence::send(&ctx.api, &ctx.device_id, &c.run_id, post, key);
+    true
 }
 
 /// Everything a round needs from the daemon.
@@ -470,14 +530,15 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
 
     // The profile, written fresh.
     let mut limits = b.limits.clone();
-    for a in &ctx.allowed {
-        if a.on
-            && a.repo == b.repo
-            && profile::hard_denied(a.shape.trim_end_matches(" *")).is_none()
-        {
-            limits
-                .commands
-                .push(a.shape.trim_end_matches(" *").to_string());
+    for a in ctx.allowed.iter().filter(|a| a.on && a.repo == b.repo) {
+        let shape = a.shape.trim_end_matches(" *");
+        match profile::hard_denied(shape) {
+            None => limits.commands.push(shape.to_string()),
+            // Said in the log, never dropped without a word.
+            Some(why) => log::event(
+                "allowed_command_dropped",
+                &[("run", &c.run_id), ("shape", shape), ("why", why)],
+            ),
         }
     }
     let prof = profile::RunProfile {
@@ -540,6 +601,12 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         return e;
     }
 
+    // The runner's own tools for the round: the CI reproduction (a CI fix
+    // round with a repro brief) and the round's commands, run by the
+    // runner in its sandbox and recorded as evidence.
+    let scratch = home::work_dir().join(".scratch").join(&c.run_id);
+    let local = local_tools(b, &prof.limits.commands, &worktree, &scratch);
+
     // The MCP bridge.
     let (seen_tx, seen_rx) = mpsc::channel();
     let bridge = mcp::serve(
@@ -549,6 +616,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             token: shared.token.clone(),
             api: ctx.api.clone(),
             seen: seen_tx,
+            local: local.clone(),
         },
     );
     if bridge.is_err() {
@@ -821,7 +889,30 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         review::ReviewEnd::Skipped("R-REVIEW-OFF")
     };
     end.upload = review::upload_after_review(end.upload, &review_end);
+    let own_items = own_evidence::items(
+        c.round,
+        match &review_end {
+            review::ReviewEnd::Reviewed(r) => Some(r),
+            review::ReviewEnd::Skipped(_) => None,
+        },
+        Some(&own_usage.settle(runner_api::setup::SetupUsed {
+            toolchain_install: toolchains_installed,
+            ..own.used.clone()
+        })),
+    );
+    let mut evidence_sent = false;
     if let Some(kind) = end.upload {
+        evidence_sent = send_evidence(
+            ctx,
+            c,
+            shared,
+            &worktree,
+            &mut ob,
+            local.as_ref(),
+            key,
+            Some(kind),
+            &own_items,
+        );
         match upload_work(ctx, c, shared, &worktree, &mut ob, kind) {
             Ok(Some(Verdict::Refused)) => {
                 end = End::new(Outcome::Failed, "R-UPLOAD-REFUSED", None);
@@ -845,19 +936,23 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     }
     if let Err(ApiError::EpochMoved) = post_all(ctx, c, &mut ob) {
         cleanup(&worktree);
+        home::remove(&scratch);
         return End::new(Outcome::Stopped, "R-EPOCH-MOVED", None);
     }
-    send_own_evidence(
-        ctx,
-        c,
-        shared,
-        &worktree,
-        &review_end,
-        own_usage.settle(runner_api::setup::SetupUsed {
-            toolchain_install: toolchains_installed,
-            ..own.used.clone()
-        }),
-    );
+    if !evidence_sent {
+        send_evidence(
+            ctx,
+            c,
+            shared,
+            &worktree,
+            &mut ob,
+            local.as_ref(),
+            key,
+            None,
+            &own_items,
+        );
+    }
+    home::remove(&scratch);
     finish(ctx, c, shared, &end);
     ob.buffer.delete();
     cleanup(&worktree);

@@ -1,91 +1,56 @@
 //! The one producer of this build step's evidence items: `local_review`
 //! (the local self-review, design 6.1) and `setup_used` (what of the
-//! person's own setup a round used, design 9.6), sent to the evidence
-//! endpoint (`POST /api/runner/runs/{run_id}/evidence`, a multipart post
-//! with one `meta` JSON part) bound to the round's lease and its last
-//! posted change. Produced by the runner, never typed by Claude.
+//! person's own setup a round used, design 9.6). They go to the evidence
+//! endpoint with the round's other items (`run::send_evidence`), bound to
+//! the round's lease and its last posted change, before the upload.
+//! Produced by the runner, never typed by Claude.
 
+use runner_api::evidence::{Item, Kind, ProducedBy, Trust};
 use runner_api::review::LocalReview;
 use runner_api::setup::SetupUsed;
-use serde_json::{json, Value};
 
-use crate::api::{Api, ApiError};
+fn item(kind: Kind, id: String) -> Item {
+    Item {
+        kind,
+        id,
+        produced_by: ProducedBy::Runner,
+        trust: Some(Trust::RecordedByRunner),
+        check: String::new(),
+        step: String::new(),
+        command: String::new(),
+        result: None,
+        before: None,
+        after: None,
+        runs: Vec::new(),
+        full_step: None,
+        env: None,
+        skipped: Vec::new(),
+        versions: Vec::new(),
+        verdict: None,
+        reason: String::new(),
+        diff_hash: String::new(),
+        file: String::new(),
+        local_review: None,
+        setup_used: None,
+    }
+}
 
-/// The items, as the endpoint takes them: `kind`, a round-unique `id`,
-/// `produced_by: runner`, and the body under the kind's own key.
-pub fn items(round: u32, review: Option<&LocalReview>, setup: Option<&SetupUsed>) -> Vec<Value> {
+/// The items, each checked as the server will check it; a body that
+/// fails the check is never sent.
+pub fn items(round: u32, review: Option<&LocalReview>, setup: Option<&SetupUsed>) -> Vec<Item> {
     let mut out = Vec::new();
     if let Some(r) = review {
-        if runner_api::review::check(r).is_ok() {
-            out.push(json!({
-                "kind": "local_review",
-                "id": format!("ev_lr{round}"),
-                "produced_by": "runner",
-                "trust": "recorded_by_runner",
-                "local_review": r,
-            }));
-        }
+        let mut it = item(Kind::LocalReview, format!("ev_lr{round}"));
+        it.local_review = Some(r.clone());
+        out.push(it);
     }
     if let Some(s) = setup.filter(|s| !s.is_empty() || !s.dropped.is_empty()) {
-        if runner_api::setup::check(s).is_ok() {
-            out.push(json!({
-                "kind": "setup_used",
-                "id": format!("ev_su{round}"),
-                "produced_by": "runner",
-                "trust": "recorded_by_runner",
-                "setup_used": s,
-            }));
-        }
+        let mut it = item(Kind::SetupUsed, format!("ev_su{round}"));
+        it.setup_used = Some(s.clone());
+        out.push(it);
     }
+    out.retain(|it| runner_api::evidence::check_item(it).is_ok());
     out
-}
-
-/// The multipart body: its content type and bytes.
-pub fn body(meta: &Value) -> (String, Vec<u8>) {
-    let boundary = format!("coderhelm-{}", hex::encode(rand::random::<[u8; 12]>()));
-    let mut b = format!(
-        "--{boundary}\r\nContent-Disposition: form-data; name=\"meta\"\r\nContent-Type: application/json\r\n\r\n"
-    )
-    .into_bytes();
-    b.extend_from_slice(meta.to_string().as_bytes());
-    b.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    (format!("multipart/form-data; boundary={boundary}"), b)
-}
-
-/// Sends the items for the round. Nothing to send is not an error.
-#[allow(clippy::too_many_arguments)]
-pub fn send(
-    api: &Api,
-    device_id: &str,
-    run_id: &str,
-    round: u32,
-    epoch: u64,
-    base_sha: &str,
-    diff_hash: &str,
-    items: Vec<Value>,
-) -> Result<(), ApiError> {
-    if items.is_empty() {
-        return Ok(());
-    }
-    let meta = json!({
-        "round": round,
-        "epoch": epoch,
-        "base_sha": base_sha,
-        "diff_hash": diff_hash,
-        "items": items,
-    });
-    let (ct, b) = body(&meta);
-    let id: String = run_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        .collect();
-    api.post_multipart(
-        device_id,
-        &format!("/api/runner/runs/{id}/evidence"),
-        &ct,
-        b,
-    )
-    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -95,7 +60,7 @@ mod tests {
     use runner_api::setup::UsedItem;
 
     #[test]
-    fn items_carry_their_kind_and_body_and_nothing_else() {
+    fn items_carry_their_kind_and_body_and_pass_the_check() {
         let r = LocalReview {
             findings: vec![LocalFinding {
                 id: "f1".into(),
@@ -120,20 +85,32 @@ mod tests {
         };
         let it = items(2, Some(&r), Some(&s));
         assert_eq!(it.len(), 2);
-        assert_eq!(it[0]["kind"], "local_review");
-        assert_eq!(it[0]["id"], "ev_lr2");
-        assert_eq!(it[0]["produced_by"], "runner");
-        assert_eq!(it[0]["local_review"]["tokens"], 4000);
-        assert_eq!(it[1]["kind"], "setup_used");
-        assert!(it[0].get("verdict").is_none());
+        assert_eq!(it[0].kind, Kind::LocalReview);
+        assert_eq!(it[0].id, "ev_lr2");
+        assert_eq!(it[0].produced_by, ProducedBy::Runner);
+        assert_eq!(it[1].kind, Kind::SetupUsed);
+        let v = serde_json::to_value(&it[0]).unwrap();
+        assert_eq!(v["kind"], "local_review");
+        assert_eq!(v["local_review"]["tokens"], 4000);
+        assert!(v.get("verdict").is_none());
         // A body that fails the check is never sent.
         let mut bad = r.clone();
         bad.fixed.push("f9".into());
-        assert_eq!(items(2, Some(&bad), None).len(), 0);
+        assert!(items(2, Some(&bad), None).is_empty());
         assert!(items(2, None, Some(&SetupUsed::default())).is_empty());
-        let (ct, b) = body(&json!({"items": it}));
-        assert!(ct.starts_with("multipart/form-data; boundary=coderhelm-"));
-        let text = String::from_utf8(b).unwrap();
-        assert!(text.contains("name=\"meta\"") && text.contains("acme-migrations"));
+    }
+
+    #[test]
+    fn the_server_refuses_a_body_claude_made_or_a_missing_one() {
+        let mut it = item(Kind::LocalReview, "ev_lr1".into());
+        assert!(runner_api::evidence::check_item(&it).is_err());
+        it.local_review = Some(LocalReview::default());
+        assert!(runner_api::evidence::check_item(&it).is_ok());
+        it.produced_by = ProducedBy::Claude;
+        it.trust = None;
+        assert_eq!(
+            runner_api::evidence::check_item(&it).unwrap_err().code,
+            "producer"
+        );
     }
 }

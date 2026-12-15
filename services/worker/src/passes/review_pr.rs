@@ -3607,13 +3607,7 @@ async fn run_once(
     // CoderHelm's own pull request is held to its ticket, the comments on
     // it and its plan: a finding never asks for what they rule out.
     let ticket_context = match &own_run {
-        Some(run_id) => format!(
-            "{}{}",
-            Box::pin(ticket_context_for_pr(state, &msg.team_id, run_id)).await,
-            // A local run's own review notes and the author's setup it used,
-            // fenced as data (`local_run::own_setup`).
-            super::local_run::own_setup::for_reviewer(state, &msg.team_id, run_id).await
-        ),
+        Some(run_id) => Box::pin(ticket_context_for_pr(state, &msg.team_id, run_id)).await,
         None => String::new(),
     };
     // What the run's last fix round answered: a round that answered a
@@ -3652,8 +3646,14 @@ async fn run_once(
             None => String::new(),
         }
     );
+    // What the author's machine recorded (local runs): fenced and labelled
+    // "Checked on the author's machine only", never a pass.
+    let machine_evidence = match &own_run {
+        Some(run_id) => super::local_run::evidence::for_reviewer(state, &msg.team_id, run_id).await,
+        None => String::new(),
+    };
     let extra_context = format!(
-        "{graph_context}{ci_context}{quality_context}{plan_context}{ticket_context}{acceptance_context}{round_context}"
+        "{graph_context}{ci_context}{quality_context}{plan_context}{ticket_context}{acceptance_context}{round_context}{machine_evidence}"
     );
 
     // CoderHelm's own threads from earlier reviews, with the replies under them.
