@@ -329,7 +329,13 @@ fn the_app_s_refusal_is_named_exactly() {
 #[test]
 fn without_jira_the_drafts_go_to_issues_or_the_comment_and_the_run_completes() {
     assert_eq!(
-        ft::tracker("#41", false, &ft::TeamTracker::default(), "acme/storefront", None),
+        ft::tracker(
+            "#41",
+            false,
+            &ft::TeamTracker::default(),
+            "acme/storefront",
+            None
+        ),
         Tracker::Github {
             repo: "acme/storefront".into()
         }

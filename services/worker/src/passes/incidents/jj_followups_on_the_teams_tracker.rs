@@ -17,7 +17,7 @@
 //! the setting. GitHub issues only for a team without Jira. The Jira app
 //! files a follow-up of a non-ticket source unlinked.
 
-use common::followup_tickets::{self as ft, Draft, Filed, Linked, Tracker, TeamTracker};
+use common::followup_tickets::{self as ft, Draft, Filed, Linked, TeamTracker, Tracker};
 use serde_json::json;
 
 use crate::passes::followups;
@@ -37,7 +37,12 @@ fn jira_team() -> TeamTracker {
 
 /// The sources the runs filed from: two log findings, an alert, and a
 /// security finding. None is a Jira ticket.
-const SOURCES: [&str; 4] = ["LOG-9A1C0B7E", "LOG-5F20D3A4", "ALERT-0C4B7E21", "LOG-12345678"];
+const SOURCES: [&str; 4] = [
+    "LOG-9A1C0B7E",
+    "LOG-5F20D3A4",
+    "ALERT-0C4B7E21",
+    "LOG-12345678",
+];
 
 #[test]
 fn a_log_or_alert_source_on_a_jira_team_never_opens_a_github_issue() {
@@ -148,7 +153,10 @@ fn every_place_that_opens_a_ticket_reads_the_teams_tracker() {
     let f = include_str!("../followups.rs");
     let file = &f[f.find("pub async fn file(").unwrap()..];
     let file = &file[..file.find("\n}\n").unwrap()];
-    assert!(file.contains("team_tracker_of("), "follow-ups read the team");
+    assert!(
+        file.contains("team_tracker_of("),
+        "follow-ups read the team"
+    );
     assert!(
         !file.contains("ft::tracker(&source, jira_source"),
         "the source's kind decided"
@@ -159,9 +167,9 @@ fn every_place_that_opens_a_ticket_reads_the_teams_tracker() {
         ("e2e", include_str!("../e2e.rs")),
         ("skill_schedule", include_str!("../skill_schedule.rs")),
     ] {
-        let at = src.find("followups::ticket_tracker(").unwrap_or_else(|| {
-            panic!("{name} opens tickets without the team's tracker")
-        });
+        let at = src
+            .find("followups::ticket_tracker(")
+            .unwrap_or_else(|| panic!("{name} opens tickets without the team's tracker"));
         let open = src.find(".create_issue(").unwrap();
         assert!(at < open, "{name} reads the tracker before any issue");
     }
