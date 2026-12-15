@@ -1,8 +1,9 @@
 //! A team's own Microsoft Entra tenant, for "Require single sign-on".
 //!
-//! Sign in with Microsoft (routes::oidc_signin) is one app for the whole
-//! deployment, for every work, school and personal account, and it finds
-//! people by email. That is fine as one way in among several, but a team
+//! Sign in with Microsoft (routes::oidc_signin) finds people by email, for
+//! any account the app takes. Its app is the deployment's, or a team's own
+//! (routes::entra_app, which every trip through a team's tenant here uses
+//! when the team has one). That is fine as one way in among several, but a team
 //! that wants Microsoft to be the *only* way in needs Microsoft to vouch
 //! for exactly its people. So a team (self-hosted: the organization) can
 //! record its own tenant here:
@@ -369,19 +370,25 @@ pub enum Mode<'a> {
 
 /// Begins the trip: the tenant's own sign-in page (no other tenant and no
 /// personal account can finish it), with the signed flow cookie.
-pub fn start(
+pub async fn start(
     state: &AppState,
     setup: &EntraSetup,
     mode: Mode<'_>,
 ) -> Result<Response, SignInFailure> {
-    let Some((client_id, _)) = oidc::microsoft_client(state) else {
-        return Err(SignInFailure::new(
-            P,
-            Reason::NotSetUp,
-            "start",
-            "no app registration",
-        ));
+    // The team's own Entra app when it has one, else the deployment's.
+    let ms = match super::entra_app::app_for(state, &setup.team_id).await {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            return Err(SignInFailure::new(
+                P,
+                Reason::NotSetUp,
+                "start",
+                "no app registration",
+            ))
+        }
+        Err(e) => return Err(SignInFailure::new(P, Reason::Server, "start", e)),
     };
+    let client_id = ms.client_id.as_str();
     let mut flow = Flow::new(P, &setup.team_id, matches!(mode, Mode::Test(_)));
     let ask_again = !matches!(mode, Mode::SignIn | Mode::Claim(_));
     match mode {
@@ -444,7 +451,7 @@ pub async fn sign_in_start(state: &AppState, team_id: Option<&str>) -> Option<Re
     };
     let app = common::public_urls::app_url(&state.config.stage);
     Some(match live_for(state, &team).await {
-        Ok(Some(setup)) => match start(state, &setup, Mode::SignIn) {
+        Ok(Some(setup)) => match start(state, &setup, Mode::SignIn).await {
             Ok(r) => r,
             Err(f) => f.into_redirect(app),
         },
@@ -470,7 +477,9 @@ pub async fn start_claim(
         .map_err(|_| "server")?
         .filter(|s| s.enabled)
         .ok_or("rule_off")?;
-    start(state, &setup, Mode::Claim(carried)).map_err(|_| "server")
+    start(state, &setup, Mode::Claim(carried))
+        .await
+        .map_err(|_| "server")
 }
 
 /// The checked claims of a trip through `tid`: state, code exchange, keys,
@@ -482,20 +491,25 @@ async fn tenant_claims(
     flow: &Flow,
     tid: &str,
 ) -> Result<Value, SignInFailure> {
-    let Some((client_id, client_secret)) = oidc::microsoft_client(state) else {
-        return Err(SignInFailure::new(
-            P,
-            Reason::NotSetUp,
-            "callback",
-            "no app registration",
-        ));
+    let ms = match super::entra_app::app_for(state, &flow.team).await {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            return Err(SignInFailure::new(
+                P,
+                Reason::NotSetUp,
+                "callback",
+                "no app registration",
+            ))
+        }
+        Err(e) => return Err(SignInFailure::new(P, Reason::Server, "callback", e)),
     };
+    let client_id = ms.client_id.as_str();
     let code = oauth_signin::check_callback(P, cookies, params)?;
     let id_token = oidc::exchange(
         oidc::idp(),
         &format!("{}/{tid}/oauth2/v2.0/token", oidc::MS_AUTHORITY),
         client_id,
-        client_secret,
+        ms.secret(),
         oidc::ClientAuth::Post,
         code,
         &oidc::microsoft_redirect_uri(oidc::api(state)),
@@ -822,6 +836,26 @@ async fn test_return(
         return test_redirect(state, Err("domain"));
     }
     let oid = claims["oid"].as_str().unwrap_or_default();
+    if mark_tested(state, setup, &flow.by, oid, &email).await {
+        info!(team_id = %setup.team_id, "Microsoft test sign-in passed");
+        test_redirect(state, Ok(()))
+    } else {
+        test_redirect(state, Err("changed"))
+    }
+}
+
+/// Records a passed Test sign-in through `setup`'s tenant as `by`'s, as the
+/// object id it signed in as, only while the setup is exactly the one
+/// tested (a setup saved since needs its own test). Also used by the Test
+/// sign-in of the team's own Entra app at this same tenant
+/// (routes::entra_app), which runs every check this one does.
+pub(crate) async fn mark_tested(
+    state: &AppState,
+    setup: &EntraSetup,
+    by: &str,
+    oid: &str,
+    email: &str,
+) -> bool {
     let mut up = state
         .dynamo
         .update_item()
@@ -830,9 +864,9 @@ async fn test_return(
         .key("sk", attr_s(SETUP_SK))
         .update_expression("SET tested_at = :t, tested_by = :b, tested_oid = :o, tested_email = :e")
         .expression_attribute_values(":t", attr_s(&chrono::Utc::now().to_rfc3339()))
-        .expression_attribute_values(":b", attr_s(&flow.by))
+        .expression_attribute_values(":b", attr_s(by))
         .expression_attribute_values(":o", attr_s(oid))
-        .expression_attribute_values(":e", attr_s(&email))
+        .expression_attribute_values(":e", attr_s(email))
         .expression_attribute_values(":tid", attr_s(&setup.tid));
     // Only the setup that was tested: one saved since needs its own test.
     up = match &setup.updated_at {
@@ -841,13 +875,7 @@ async fn test_return(
             .expression_attribute_values(":ua", attr_s(ua)),
         None => up.condition_expression("tid = :tid AND attribute_not_exists(updated_at)"),
     };
-    match up.send().await {
-        Ok(_) => {
-            info!(team_id = %setup.team_id, "Microsoft test sign-in passed");
-            test_redirect(state, Ok(()))
-        }
-        Err(_) => test_redirect(state, Err("changed")),
-    }
+    up.send().await.is_ok()
 }
 
 /// Whether the owner may turn the setup on now: their own Test sign-in of
@@ -910,7 +938,11 @@ async fn view(state: &AppState, team: &str) -> Result<Value, ApiError> {
         _ => Vec::new(),
     };
     Ok(json!({
-        "available": oidc::microsoft_client(state).is_some(),
+        "available": super::entra_app::ready_for(state, team).await,
+        "own_app": super::entra_app::load(state, team, super::entra_app::APP_SK)
+            .await
+            .map_err(|e| internal("Entra app not read", e))?
+            .is_some(),
         "redirect_uri": oidc::microsoft_redirect_uri(oidc::api(state)),
         "setup": setup.as_ref().map(EntraSetup::public),
         "self_hosted": super::sign_in::applies(),
@@ -964,11 +996,44 @@ pub async fn save_setup(
             "Add the email domain your people sign in with, such as example.com.",
         ));
     }
-    let before = load(&state, &team)
+    store_tenant(&state, &claims, &team, tid, domains, true).await?;
+    Ok(Json(view(&state, &team).await?))
+}
+
+/// Saves the team's tenant (and on hosted its email domains), off and
+/// untested; a new tenant drops every link. Refused while the team requires
+/// single sign-on with Microsoft. `check_app`: refuse a tenant the team's
+/// live Entra app can't serve (left out only when routes::entra_app writes
+/// the tenant together with a new app draft for that same tenant).
+pub(crate) async fn store_tenant(
+    state: &AppState,
+    claims: &Claims,
+    team: &str,
+    tid: String,
+    domains: Vec<String>,
+    check_app: bool,
+) -> Result<(), ApiError> {
+    let live_app = if check_app {
+        super::entra_app::load(state, team, super::entra_app::APP_SK)
+            .await
+            .map_err(|e| internal("Entra app not read", e))?
+    } else {
+        None
+    };
+    if let Some(app) = live_app {
+        if !super::entra_app::serves_tenant(&app.tenant, &tid) {
+            return Err(fail_code(
+                StatusCode::BAD_REQUEST,
+                &format!("Your Microsoft Entra app is for tenant {}. Enter that tenant, or change the app first.", app.tenant),
+                "tenant_mismatch",
+            ));
+        }
+    }
+    let before = load(state, team)
         .await
         .map_err(|e| internal("Microsoft setup not read", e))?;
     let setup = EntraSetup {
-        team_id: team.clone(),
+        team_id: team.to_string(),
         tid: tid.clone(),
         domains,
         enabled: false,
@@ -985,21 +1050,21 @@ pub async fn save_setup(
         .build()
         .map_err(|e| internal("Microsoft setup not saved", e))?;
     require_sso::while_rule_off(
-        &state,
-        &team,
+        state,
+        team,
         Some(SsoProvider::Microsoft),
         vec![TransactWriteItem::builder().put(put).build()],
     )
     .await?;
     if before.as_ref().is_some_and(|b| b.tid != tid) {
-        drop_links(&state, &team)
+        drop_links(state, team)
             .await
             .map_err(|e| internal("Microsoft links not dropped", e))?;
     }
     audit(
-        &state,
-        &claims,
-        &team,
+        state,
+        claims,
+        team,
         format!(
             "Microsoft Entra tenant saved: {tid}{}; off until tested and turned on",
             if setup.domains.is_empty() {
@@ -1010,7 +1075,7 @@ pub async fn save_setup(
         ),
     )
     .await;
-    Ok(Json(view(&state, &team).await?))
+    Ok(())
 }
 
 /// POST /api/sign-in/microsoft/test: the owner's Test sign-in link.
@@ -1059,7 +1124,7 @@ pub async fn test_begin(
         Ok(Some(s)) => s,
         _ => return test_redirect(&state, Err("no_setup")),
     };
-    match start(&state, &setup, Mode::Test(t.by())) {
+    match start(&state, &setup, Mode::Test(t.by())).await {
         Ok(r) => r,
         Err(_) => test_redirect(&state, Err("server")),
     }
@@ -1301,7 +1366,7 @@ pub async fn link_begin(
         Ok(Some(s)) if s.enabled => s,
         _ => return link_redirect(&state, Err("off")),
     };
-    match start(&state, &setup, Mode::Link(t.by())) {
+    match start(&state, &setup, Mode::Link(t.by())).await {
         Ok(r) => r,
         Err(_) => link_redirect(&state, Err("server")),
     }

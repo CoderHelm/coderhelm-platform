@@ -98,7 +98,7 @@ One list of everything you can set up, and where. Required items are steps in th
   *Where:* Settings, People\
   *Guide:* [Sign-in and people](./sign-in.md)
 - **Sign in with Microsoft**\
-  *Where:* `microsoft_client_id` and `microsoft_client_secret` in the deployment's secret\
+  *Where:* Settings, Sign-in rules, Microsoft Entra (the organization's own Entra app), or `microsoft_client_id` and `microsoft_client_secret` in the deployment's secret\
   *Guide:* [Sign in with Microsoft and Okta](./microsoft-okta-sign-in.md)
 - **Sign in with Okta**\
   *Where:* Settings, Sign-in rules, Okta sign-in\

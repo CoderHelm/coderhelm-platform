@@ -379,11 +379,11 @@ pub struct Team {
     pub created_at: String,
 }
 
-/// Notification preferences (stored in the settings table: pk=TEAM#<id>, sk=NOTIFICATIONS#<user_id>)
+/// Notification preferences (stored in the settings table: pk=TEAM#<id>, sk=NOTIFICATIONS#<user_id>).
+/// Every field is read before the email it names is sent; runs' own emails
+/// are chosen per moment in the local runs choices (`LOCAL_NOTIFY#`).
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct NotificationPrefs {
-    pub email_run_complete: bool,
-    pub email_run_failed: bool,
     pub email_weekly_summary: bool,
     /// Token usage emails at 80% and 100% of the monthly limit. The worker reads
     /// this exact field name before sending them.
@@ -399,8 +399,6 @@ pub struct NotificationPrefs {
 impl Default for NotificationPrefs {
     fn default() -> Self {
         Self {
-            email_run_complete: true,
-            email_run_failed: true,
             email_weekly_summary: true,
             email_token_warning: true,
             email_billing: true,
@@ -421,8 +419,6 @@ impl NotificationPrefs {
                 .unwrap_or(true)
         };
         Self {
-            email_run_complete: flag("email_run_complete"),
-            email_run_failed: flag("email_run_failed"),
             email_weekly_summary: flag("email_weekly_summary"),
             email_token_warning: flag("email_token_warning"),
             email_billing: flag("email_billing"),
@@ -435,8 +431,6 @@ impl NotificationPrefs {
     pub fn merged_with(&self, body: &serde_json::Value) -> Self {
         let pick = |key: &str, current: bool| body[key].as_bool().unwrap_or(current);
         Self {
-            email_run_complete: pick("email_run_complete", self.email_run_complete),
-            email_run_failed: pick("email_run_failed", self.email_run_failed),
             email_weekly_summary: pick("email_weekly_summary", self.email_weekly_summary),
             email_token_warning: pick("email_token_warning", self.email_token_warning),
             email_billing: pick("email_billing", self.email_billing),
@@ -485,7 +479,6 @@ mod tests {
         let kept = stored.merged_with(&serde_json::json!({ "email_weekly_summary": false }));
         assert!(!kept.email_token_warning);
         assert!(!kept.email_weekly_summary);
-        assert!(kept.email_run_complete);
 
         // A body with the field changes it, and the response carries it.
         let on = stored.merged_with(&serde_json::json!({ "email_token_warning": true }));
@@ -504,7 +497,7 @@ mod tests {
         let off = NotificationPrefs::default()
             .merged_with(&serde_json::json!({ "email_billing": false }));
         assert!(!off.email_billing);
-        assert!(off.email_run_failed && off.email_token_warning);
+        assert!(off.email_weekly_summary && off.email_token_warning);
         assert_eq!(
             serde_json::to_value(&off).unwrap()["email_billing"],
             serde_json::json!(false)
@@ -515,7 +508,7 @@ mod tests {
             AttributeValue::Bool(false),
         )]);
         let kept = NotificationPrefs::from_item(&item)
-            .merged_with(&serde_json::json!({ "email_run_failed": false }));
+            .merged_with(&serde_json::json!({ "email_weekly_summary": false }));
         assert!(!kept.email_billing);
     }
 

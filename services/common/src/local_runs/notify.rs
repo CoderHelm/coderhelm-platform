@@ -1,21 +1,20 @@
 //! Telling a person about their local runs: which channels a moment goes
-//! to (their grid, quiet hours in their time zone, the digest), and the
-//! records the other channels read.
+//! to now (their grid, quiet hours in their time zone, the digest), and the
+//! records the digest and the end of quiet hours read. Delivery itself is
+//! [`super::send`].
 //!
 //! Settings table, under the team's key:
-//! - `LOCAL_NOTICE#<person>#<id>`: a desktop notice waiting for one of the
-//!   person's machines; the runner's poll takes it once (`data` is a
-//!   [`runner_api::machines::Notice`]).
+//! - `LOCAL_NOTICE#<person>#<key>`: a desktop notice for the person's
+//!   machines, offered until acknowledged ([`super::send`]).
 //! - `LOCAL_PENDING#<person>#<id>`: a moment held for the person's daily
-//!   digest, or for push (the platform has no push sender yet; the record
-//!   waits for one). `data` is a [`Pending`]; `ttl` drops it after 3 days.
-//!   The worker's daily digest reads them with [`pending`] and deletes what
-//!   it sent with [`delete_pending`].
+//!   digest (`channel` digest), or held by quiet hours with the digest off
+//!   (`channel` desktop or email, `release_at` the end of quiet hours).
+//!   `data` is a [`Pending`]; `ttl` drops it after 3 days.
 
 use aws_sdk_dynamodb::types::AttributeValue;
 use aws_sdk_dynamodb::Client;
-use chrono::{DateTime, Timelike, Utc};
-use runner_api::machines::{Channel, LocalNotify, Moment, Notice};
+use chrono::{DateTime, Duration, NaiveTime, TimeZone, Timelike, Utc};
+use runner_api::notify::{Channel, LocalNotify, Moment, RunnerNotify};
 use serde::{Deserialize, Serialize};
 
 pub const NOTICE_PREFIX: &str = "LOCAL_NOTICE#";
@@ -25,23 +24,31 @@ pub const NOTIFY_PREFIX: &str = "LOCAL_NOTIFY#";
 /// How long a pending record waits for its digest.
 pub const PENDING_DAYS: i64 = 3;
 
-/// A moment kept for the digest (or for push).
+/// A moment kept for the digest, or for the end of quiet hours.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pending {
     pub id: String,
     /// `USER#...`.
     pub person_id: String,
     pub moment: Moment,
-    /// `digest` or `push`.
+    /// `digest`; `desktop` or `email` when held for the end of quiet hours.
     pub channel: Channel,
-    /// The fixed phrase's code (`needs_answer`, `limit`, `upload_refused`).
+    /// The fixed words' code (`needs_answer`, `limit`, `upload_refused`).
     pub kind: String,
     pub ticket_key: String,
     pub run_id: String,
-    /// The run page.
+    /// The page, as a path (`/runs/detail?id=...`); made absolute once,
+    /// when sent.
     pub link: String,
     /// Epoch seconds.
     pub at: i64,
+    /// The moment's key (`runner_api::notify::key`).
+    #[serde(default)]
+    pub key: String,
+    /// Held by quiet hours: shown or emailed at this time (epoch seconds);
+    /// 0 for the digest.
+    #[serde(default)]
+    pub release_at: i64,
 }
 
 /// `HH:MM` as minutes after midnight.
@@ -51,15 +58,14 @@ fn minutes(hm: &str) -> Option<u32> {
     (h < 24 && m < 60).then_some(h * 60 + m)
 }
 
+fn zone(time_zone: &str) -> chrono_tz::Tz {
+    time_zone.parse::<chrono_tz::Tz>().unwrap_or(chrono_tz::UTC)
+}
+
 /// The person's local time of day, in minutes, at `now`.
 pub fn local_minutes(time_zone: &str, now: DateTime<Utc>) -> u32 {
-    match time_zone.parse::<chrono_tz::Tz>() {
-        Ok(tz) => {
-            let t = now.with_timezone(&tz);
-            t.hour() * 60 + t.minute()
-        }
-        Err(_) => now.hour() * 60 + now.minute(),
-    }
+    let t = now.with_timezone(&zone(time_zone));
+    t.hour() * 60 + t.minute()
 }
 
 /// An IANA time zone CoderHelm knows (`Europe/Madrid`).
@@ -86,60 +92,110 @@ pub fn quiet_now(n: &LocalNotify, local: u32) -> bool {
     }
 }
 
-/// Where moment `m` goes now. Quiet hours hold back desktop, push and email
-/// (urgent moments still come through when the person lets them); what
-/// is held goes to the digest when the digest is on. The digest only takes
-/// what the person asked for it, or what quiet hours held.
-pub fn channels(n: &LocalNotify, m: Moment, now: DateTime<Utc>) -> Vec<Channel> {
-    let quiet =
-        quiet_now(n, local_minutes(&n.time_zone, now)) && !(m.urgent() && n.quiet.urgent_through);
-    let mut out = Vec::new();
-    let mut held = false;
+/// Quiet hours hold `m` now.
+pub fn holds(n: &LocalNotify, m: Moment, now: DateTime<Utc>) -> bool {
+    quiet_now(n, local_minutes(&n.time_zone, now)) && !(m.urgent() && n.quiet.urgent_through)
+}
+
+/// When the quiet hours `now` is in end: the next `to` in the person's zone,
+/// on the wall clock (a daylight-saving change in between moves it by the
+/// hour it should). A `to` that doesn't exist that day (the clocks skipped
+/// it) is the first minute after the skip.
+pub fn quiet_end(n: &LocalNotify, now: DateTime<Utc>) -> DateTime<Utc> {
+    let tz = zone(&n.time_zone);
+    let to = minutes(&n.quiet.to).unwrap_or(0);
+    let at = NaiveTime::from_hms_opt(to / 60, to % 60, 0).unwrap_or(NaiveTime::MIN);
+    let local = now.with_timezone(&tz);
+    let mut day = local.date_naive();
+    if local.time() >= at {
+        day = day.succ_opt().unwrap_or(day);
+    }
+    let wall = day.and_time(at);
+    let resolved = tz.from_local_datetime(&wall).earliest().or_else(|| {
+        tz.from_local_datetime(&(wall + Duration::hours(1)))
+            .earliest()
+    });
+    match resolved {
+        Some(t) => t.with_timezone(&Utc),
+        None => now + Duration::hours(1),
+    }
+}
+
+/// Where a moment goes now.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Route {
+    /// Sent at once.
+    pub now: Vec<Channel>,
+    /// A line in the next digest.
+    pub digest: bool,
+    /// Held by quiet hours with the digest off: sent on these channels when
+    /// quiet hours end (never dropped).
+    pub later: Vec<Channel>,
+    /// When `later` goes.
+    pub release_at: Option<DateTime<Utc>>,
+}
+
+/// Where moment `m` goes now. Quiet hours hold desktop, push and email (urgent
+/// moments still come through when the person lets them). What they hold
+/// goes to the digest when it is on, or waits for the end of quiet hours.
+/// The digest also takes what the person asked for it.
+pub fn route(n: &LocalNotify, m: Moment, now: DateTime<Utc>) -> Route {
+    let held = holds(n, m, now);
+    let mut r = Route::default();
     for c in [Channel::Desktop, Channel::Push, Channel::Email] {
         if n.wants(m, c) {
-            if quiet {
-                held = true;
+            if held {
+                r.later.push(c);
             } else {
-                out.push(c);
+                r.now.push(c);
             }
         }
     }
-    if n.digest.on && (n.wants(m, Channel::Digest) || held) {
-        out.push(Channel::Digest);
+    if n.digest.on && (n.wants(m, Channel::Digest) || !r.later.is_empty()) {
+        r.digest = true;
+        r.later.clear();
     }
-    out
+    if !r.later.is_empty() {
+        r.release_at = Some(quiet_end(n, now));
+    }
+    r
+}
+
+/// The choices a machine follows for its own notifications, now.
+pub fn for_runner(n: &LocalNotify, now: DateTime<Utc>) -> RunnerNotify {
+    RunnerNotify {
+        desktop: n.desktop_moments(),
+        quiet_now: quiet_now(n, local_minutes(&n.time_zone, now)),
+        urgent_through: n.quiet.urgent_through,
+    }
 }
 
 fn s(v: &str) -> AttributeValue {
     AttributeValue::S(v.to_string())
 }
 
-/// Write a desktop notice for the person's machines.
-pub async fn put_notice(
-    dynamo: &Client,
-    table: &str,
-    team: &str,
-    person: &str,
-    n: &Notice,
-) -> Result<(), String> {
-    let data = serde_json::to_string(n).map_err(|e| e.to_string())?;
-    dynamo
-        .put_item()
-        .table_name(table)
-        .item("pk", s(team))
-        .item("sk", s(&format!("{NOTICE_PREFIX}{person}#{}", n.id)))
-        .item("data", s(&data))
-        .item(
-            "ttl",
-            AttributeValue::N((Utc::now().timestamp() + 86_400).to_string()),
-        )
-        .send()
-        .await
-        .map(|_| ())
-        .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())
+fn err(e: impl std::error::Error + 'static) -> String {
+    aws_sdk_dynamodb::error::DisplayErrorContext(e).to_string()
 }
 
-/// Keep a moment for the digest (or push).
+/// The person's saved choices, or the defaults.
+pub async fn choices(dynamo: &Client, table: &str, team: &str, person: &str) -> LocalNotify {
+    dynamo
+        .get_item()
+        .table_name(table)
+        .key("pk", s(team))
+        .key("sk", s(&format!("{NOTIFY_PREFIX}{person}")))
+        .consistent_read(true)
+        .send()
+        .await
+        .ok()
+        .and_then(|o| o.item)
+        .and_then(|i| i.get("data").and_then(|v| v.as_s().ok()).cloned())
+        .and_then(|d| serde_json::from_str::<LocalNotify>(&d).ok())
+        .unwrap_or_else(LocalNotify::defaults)
+}
+
+/// Keep a moment for the digest or the end of quiet hours.
 pub async fn put_pending(
     dynamo: &Client,
     table: &str,
@@ -158,21 +214,72 @@ pub async fn put_pending(
         .item("data", s(&data))
         .item(
             "ttl",
-            AttributeValue::N((p.at + PENDING_DAYS * 86_400).to_string()),
+            AttributeValue::N((p.at.max(p.release_at) + PENDING_DAYS * 86_400).to_string()),
         )
         .send()
         .await
         .map(|_| ())
-        .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())
+        .map_err(err)
 }
 
-/// A person's pending moments, oldest first (ids are ULIDs).
+/// A person's pending moments, oldest first (ids are ULIDs), every page.
 pub async fn pending(
     dynamo: &Client,
     table: &str,
     team: &str,
     person: &str,
 ) -> Result<Vec<Pending>, String> {
+    let mut out = Vec::new();
+    for i in query_all(
+        dynamo,
+        table,
+        team,
+        &format!("{PENDING_PREFIX}{person}#"),
+        None,
+    )
+    .await?
+    {
+        if let Some(p) = i
+            .get("data")
+            .and_then(|v| v.as_s().ok())
+            .and_then(|d| serde_json::from_str::<Pending>(d).ok())
+        {
+            out.push(p);
+        }
+    }
+    Ok(out)
+}
+
+/// The people with anything pending in the team, every page.
+pub async fn pending_people(
+    dynamo: &Client,
+    table: &str,
+    team: &str,
+) -> Result<Vec<String>, String> {
+    let mut people: Vec<String> = Vec::new();
+    for i in query_all(dynamo, table, team, PENDING_PREFIX, Some("sk")).await? {
+        let sk = i
+            .get("sk")
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_default();
+        if let Some((person, _)) = sk.trim_start_matches(PENDING_PREFIX).rsplit_once('#') {
+            if !people.iter().any(|p| p == person) {
+                people.push(person.to_string());
+            }
+        }
+    }
+    Ok(people)
+}
+
+/// Every item under `team` whose sort key begins with `prefix`, page by page.
+pub(crate) async fn query_all(
+    dynamo: &Client,
+    table: &str,
+    team: &str,
+    prefix: &str,
+    projection: Option<&str>,
+) -> Result<Vec<std::collections::HashMap<String, AttributeValue>>, String> {
     let mut out = Vec::new();
     let mut start = None;
     loop {
@@ -181,20 +288,13 @@ pub async fn pending(
             .table_name(table)
             .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
             .expression_attribute_values(":pk", s(team))
-            .expression_attribute_values(":p", s(&format!("{PENDING_PREFIX}{person}#")))
+            .expression_attribute_values(":p", s(prefix))
+            .set_projection_expression(projection.map(str::to_string))
             .set_exclusive_start_key(start)
             .send()
             .await
-            .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())?;
-        for i in r.items() {
-            if let Some(p) = i
-                .get("data")
-                .and_then(|v| v.as_s().ok())
-                .and_then(|d| serde_json::from_str::<Pending>(d).ok())
-            {
-                out.push(p);
-            }
-        }
+            .map_err(err)?;
+        out.extend(r.items().iter().cloned());
         start = r.last_evaluated_key().cloned();
         if start.is_none() {
             break;
@@ -219,36 +319,58 @@ pub async fn delete_pending(dynamo: &Client, table: &str, team: &str, p: &Pendin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+
+    fn madrid() -> LocalNotify {
+        let mut n = LocalNotify::defaults();
+        n.time_zone = "Europe/Madrid".into();
+        n
+    }
 
     #[test]
     fn quiet_hours_hold_all_but_urgent_moments_in_the_persons_zone() {
-        let mut n = LocalNotify::defaults(16);
-        n.time_zone = "Europe/Madrid".into();
+        let mut n = madrid();
         // 21:30 in Madrid (20:30 UTC in winter): quiet.
         let night = Utc.with_ymd_and_hms(2026, 12, 14, 20, 30, 0).unwrap();
-        let c = channels(&n, Moment::PrReady, night);
-        assert_eq!(c, vec![Channel::Digest]);
+        let r = route(&n, Moment::PrReady, night);
+        assert!(r.now.is_empty() && r.digest && r.later.is_empty());
         // Urgent comes through.
-        let c = channels(&n, Moment::NeedsAnswer, night);
-        assert!(c.contains(&Channel::Desktop) && c.contains(&Channel::Email));
+        let r = route(&n, Moment::NeedsAnswer, night);
+        assert_eq!(r.now, vec![Channel::Desktop, Channel::Push, Channel::Email]);
         n.quiet.urgent_through = false;
-        assert_eq!(
-            channels(&n, Moment::NeedsAnswer, night),
-            vec![Channel::Digest]
-        );
+        let r = route(&n, Moment::NeedsAnswer, night);
+        assert!(r.now.is_empty() && r.digest);
         // 11:00 in Madrid: as the grid says.
         let day = Utc.with_ymd_and_hms(2026, 12, 14, 10, 0, 0).unwrap();
-        let c = channels(&n, Moment::PrReady, day);
-        assert_eq!(c, vec![Channel::Desktop, Channel::Digest]);
-        // No digest: nothing kept.
+        let r = route(&n, Moment::PrReady, day);
+        assert_eq!(r.now, vec![Channel::Desktop]);
+        assert!(r.digest);
+    }
+
+    #[test]
+    fn with_the_digest_off_quiet_hours_hold_until_they_end() {
+        // Gap 16: held moments were dropped.
+        let mut n = madrid();
         n.digest.on = false;
-        assert!(channels(&n, Moment::PrReady, night).is_empty());
+        let night = Utc.with_ymd_and_hms(2026, 12, 14, 20, 30, 0).unwrap();
+        let r = route(&n, Moment::PrReady, night);
+        assert!(r.now.is_empty() && !r.digest);
+        assert_eq!(r.later, vec![Channel::Desktop]);
+        // 08:00 in Madrid the next morning is 07:00 UTC.
+        assert_eq!(
+            r.release_at,
+            Some(Utc.with_ymd_and_hms(2026, 12, 15, 7, 0, 0).unwrap())
+        );
+        // After midnight, the same morning.
+        let late = Utc.with_ymd_and_hms(2026, 12, 15, 2, 0, 0).unwrap();
+        assert_eq!(
+            quiet_end(&n, late),
+            Utc.with_ymd_and_hms(2026, 12, 15, 7, 0, 0).unwrap()
+        );
     }
 
     #[test]
     fn spans_cross_midnight() {
-        let mut n = LocalNotify::defaults(16);
+        let mut n = LocalNotify::defaults();
         assert!(quiet_now(&n, 23 * 60));
         assert!(quiet_now(&n, 7 * 60));
         assert!(!quiet_now(&n, 12 * 60));
@@ -256,5 +378,44 @@ mod tests {
         n.quiet.to = "17:00".into();
         assert!(quiet_now(&n, 12 * 60));
         assert!(!quiet_now(&n, 18 * 60));
+    }
+
+    #[test]
+    fn a_daylight_saving_change_keeps_the_wall_clock() {
+        // New York falls back on 1 November 2026, 02:00 to 01:00. Quiet
+        // 19:00 to 08:00: 23:00 on 31 October (03:00 UTC on 1 November, EDT)
+        // ends at 08:00 EST, 13:00 UTC: 10 hours, not 9.
+        let mut n = LocalNotify::defaults();
+        n.time_zone = "America/New_York".into();
+        let before = Utc.with_ymd_and_hms(2026, 11, 1, 3, 0, 0).unwrap();
+        assert!(holds(&n, Moment::PrReady, before));
+        assert_eq!(
+            quiet_end(&n, before),
+            Utc.with_ymd_and_hms(2026, 11, 1, 13, 0, 0).unwrap()
+        );
+        // Madrid springs forward on 29 March 2026, 02:00 to 03:00. A quiet
+        // end at 02:30 doesn't exist that night: it is 03:30 local, 01:30 UTC.
+        let mut m = madrid();
+        m.quiet.from = "23:00".into();
+        m.quiet.to = "02:30".into();
+        let night = Utc.with_ymd_and_hms(2026, 3, 28, 23, 0, 0).unwrap();
+        assert!(holds(&m, Moment::PrReady, night));
+        assert_eq!(
+            quiet_end(&m, night),
+            Utc.with_ymd_and_hms(2026, 3, 29, 1, 30, 0).unwrap()
+        );
+        // And in summer time the hour is local again: 00:30 local is 22:30
+        // UTC the day before.
+        let summer = Utc.with_ymd_and_hms(2026, 7, 1, 22, 0, 0).unwrap();
+        assert_eq!(local_minutes("Europe/Madrid", summer), 0);
+    }
+
+    #[test]
+    fn the_runner_gets_the_grid_and_quiet_hours_now() {
+        let n = madrid();
+        let night = Utc.with_ymd_and_hms(2026, 12, 14, 20, 30, 0).unwrap();
+        let r = for_runner(&n, night);
+        assert!(r.quiet_now && r.urgent_through);
+        assert!(r.show_now(Moment::AskStart) && !r.show_now(Moment::Started));
     }
 }

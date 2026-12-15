@@ -751,6 +751,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 error!("Local run check failed: {e:?}");
             }
         }
+        models::WorkerMessage::LocalNotice(msg) => {
+            // A notice's offer is over, or quiet hours may have ended.
+            common::local_runs::send::check(&passes::local_run::send_ctx(&state), &msg).await;
+        }
         models::WorkerMessage::Resume(msg) => {
             info!(team_id = %msg.team_id, run_id = %msg.run_id, "Resuming run from webhook event");
             let (team_id, run_id) = (msg.team_id.clone(), msg.run_id.clone());

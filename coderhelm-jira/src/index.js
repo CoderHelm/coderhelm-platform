@@ -400,9 +400,13 @@ async function listFollowups(body) {
 async function fileFollowup(body) {
   const { projectKey, summary, description, labels, issueType, followup } = body;
   const source = followup && followup.source;
-  if (!followups.isIssueKey(source)) {
-    return answer(400, { error: "followup.source must be an issue key" });
+  if (!followups.isSourceId(source)) {
+    return answer(400, { error: "followup.source must be an issue key or a CoderHelm source id" });
   }
+  // Linked only to a Jira ticket: a log finding or an alert has no ticket
+  // to link (CoderHelm sends link: false then).
+  const linkable = followup.link !== false && followups.isIssueKey(source);
+  const notLinked = { ok: true, linkable: false };
   // 1. The app's own permissions in the project, so a gap is named exactly.
   const perms = await api
     .asApp()
@@ -438,8 +442,8 @@ async function fileFollowup(body) {
         followups.sameSummary(i.fields && i.fields.summary, summary)
       );
       if (same) {
-        let linked = { ok: true, existing: true };
-        if (!followups.linkedTo(same, source)) {
+        let linked = linkable ? { ok: true, existing: true } : notLinked;
+        if (linkable && !followups.linkedTo(same, source)) {
           linked = missing.includes("LINK_ISSUES")
             ? { ok: false, error: "missing_permission", missing: ["LINK_ISSUES"] }
             : await linkToSource(same.key, source, followup.linkType);
@@ -477,9 +481,11 @@ async function fileFollowup(body) {
   }
   const created = await res.json();
   // 4. The link to the source ticket.
-  const linked = missing.includes("LINK_ISSUES")
-    ? { ok: false, error: "missing_permission", missing: ["LINK_ISSUES"] }
-    : await linkToSource(created.key, source, followup.linkType);
+  const linked = !linkable
+    ? notLinked
+    : missing.includes("LINK_ISSUES")
+      ? { ok: false, error: "missing_permission", missing: ["LINK_ISSUES"] }
+      : await linkToSource(created.key, source, followup.linkType);
   return answer(201, {
     key: created.key,
     id: created.id,

@@ -46,6 +46,20 @@ pub enum FixRounds {
     CloudOnly,
 }
 
+/// Where a run's follow-ups go (CI fixes, review fixes, `@coderhelm`
+/// asks, the coding round after a new plan).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FollowThrough {
+    /// To the machine the run started on (or the cloud, for a run that
+    /// started there).
+    #[default]
+    OriginMachine,
+    /// Version 1's rule: the assignee's preferred ready machine.
+    AssigneeRule,
+}
+
 /// Many tickets for one person's machine at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -112,6 +126,13 @@ pub struct LocalRunsPolicy {
     /// Local fix rounds per person per day; past it, the cloud.
     #[serde(default = "default_person_rounds")]
     pub max_fix_rounds_per_person_day: u32,
+    /// Where follow-ups go.
+    #[serde(default)]
+    pub follow_through: FollowThrough,
+    /// "A round waiting behind another ticket goes to the cloud after", in
+    /// minutes.
+    #[serde(default = "default_busy_wait")]
+    pub busy_wait_minutes: u32,
     /// Claude credential kinds allowed; empty: any (personal plans
     /// included).
     #[serde(default)]
@@ -149,11 +170,41 @@ pub struct LocalRunsPolicy {
     pub stall_minutes: u32,
     #[serde(default)]
     pub isolation: Isolation,
-    /// Command shapes people may allow on their own machines (`docker
-    /// compose up *`). Empty: none. Never anything on the runner's
-    /// hard-deny list.
+    /// Command shapes people may allow on their own machines (`make
+    /// test-integration *`). Empty: none. Never anything on the runner's
+    /// hard-deny list (`crate::commands`): saving one is refused.
     #[serde(default)]
     pub allowable_commands: Vec<String>,
+    /// Local services with Docker, owned by the runner (never a command
+    /// shape: Claude never gets `docker`). Off until an admin turns it on.
+    #[serde(default)]
+    pub services: crate::services::ServicesPolicy,
+    /// Team data sources, infra tools and team connections in local runs,
+    /// and people's own dev databases. All off by default.
+    #[serde(default)]
+    pub data: crate::data::DataPolicy,
+    /// The local self-review before upload ("Review my change before it
+    /// uploads"): on for teams with local runs; each person can turn it
+    /// off. Advisory: it never approves or blocks.
+    #[serde(default = "yes")]
+    pub local_review: bool,
+    /// "People's own setup": which parts of their own Claude setup people
+    /// may let runs use. Off until an admin turns it on.
+    #[serde(default)]
+    pub own_setup: crate::setup::SetupPolicy,
+    /// CI fix rounds on a machine reproduce the failing check first (the
+    /// runner reads the failing job at the pull request's commit and runs
+    /// its test step; secrets and cloud sign-ins never reach it).
+    #[serde(default = "yes")]
+    pub ci_reproduce: bool,
+    /// The most a round's evidence may weigh, in MB (0 to 20; 0 takes
+    /// none).
+    #[serde(default = "default_evidence_mb")]
+    pub evidence_max_mb: u32,
+}
+
+fn default_evidence_mb() -> u32 {
+    20
 }
 
 fn yes() -> bool {
@@ -170,6 +221,9 @@ fn default_pr_rounds() -> u32 {
 }
 fn default_person_rounds() -> u32 {
     10
+}
+fn default_busy_wait() -> u32 {
+    30
 }
 fn default_queue_cap() -> u32 {
     5
@@ -242,6 +296,9 @@ impl LocalRunsPolicy {
         if self.max_hold_hours == 0 || self.max_hold_hours > 72 {
             return Some("A run is held for a machine 1 to 72 hours at most.");
         }
+        if self.busy_wait_minutes < 5 || self.busy_wait_minutes > 240 {
+            return Some("A round waits behind another ticket 5 to 240 minutes.");
+        }
         if self.max_turns == 0 || self.max_turns > 1000 {
             return Some("Turns per round are 1 to 1000.");
         }
@@ -257,6 +314,27 @@ impl LocalRunsPolicy {
         let bad_version = |v: &str| !v.is_empty() && crate::version_tuple(v).is_none();
         if bad_version(&self.min_claude_version) || bad_version(&self.min_runner_version) {
             return Some("Versions are written as 2.1.330.");
+        }
+        if let Some(why) = self.services.invalid() {
+            return Some(why);
+        }
+        if let Some(why) = self.data.invalid() {
+            return Some(why);
+        }
+        if let Some(why) = self.own_setup.invalid() {
+            return Some(why);
+        }
+        if self.evidence_max_mb > 20 {
+            return Some("A round sends back at most 20 MB.");
+        }
+        if self
+            .allowable_commands
+            .iter()
+            .any(|c| crate::commands::denied_first_word(c).is_some())
+        {
+            return Some(
+                "A command shape starts with a word runs never get (docker, curl, sudo and the like).",
+            );
         }
         if self.unlocked_paths.iter().any(|u| {
             u.split_once(':')
@@ -283,7 +361,18 @@ mod tests {
         assert!(p.require_disk_encryption);
         // Personal Claude plans are allowed unless the team narrows it.
         assert!(p.auth_allowed(AuthKind::PersonalPlan));
+        assert_eq!(p.follow_through, FollowThrough::OriginMachine);
+        assert_eq!(p.busy_wait_minutes, 30);
         assert_eq!(p.invalid(), None);
+        assert!(LocalRunsPolicy {
+            busy_wait_minutes: 2,
+            ..Default::default()
+        }
+        .invalid()
+        .is_some());
+        // The local review is on; people's own setup is off.
+        assert!(p.local_review);
+        assert!(!p.own_setup.on);
     }
 
     #[test]

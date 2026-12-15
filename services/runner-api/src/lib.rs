@@ -23,17 +23,37 @@
 //!   them to its progress posts.
 //! - [`policy`]: the team's `local_runs` policy block.
 //! - [`machines`]: the dashboard's views of machines and local runs.
+//! - [`notify`]: notifications: moments, channels, notices and their words.
 //! - [`scan`]: the secret scan both sides run.
 //! - [`paths`]: which paths may be named or written.
+//! - [`data`]: team data sources, infra and team connections from local
+//!   runs, and people's own dev databases.
+//! - [`review`]: the local self-review before upload (advisory).
+//! - [`setup`]: "Use my setup", the parts of a person's own Claude setup
+//!   a run may use.
+//! - [`evidence`]: typed evidence a machine sends back, never a pass.
+//! - [`repro`]: the brief a CI fix round reproduces the failing check from.
+//! - [`commands`]: the first words no allowed command may start with.
+//! - [`summary`]: the words a fix round's tasks may carry.
 
+pub mod brain;
+pub mod commands;
+pub mod data;
 pub mod enrol;
+pub mod evidence;
 pub mod machines;
+pub mod notify;
 pub mod paths;
 pub mod policy;
 pub mod poll;
 pub mod progress;
+pub mod repro;
+pub mod review;
 pub mod run;
 pub mod scan;
+pub mod services;
+pub mod setup;
+pub mod summary;
 pub mod upload;
 
 use serde::{Deserialize, Serialize};

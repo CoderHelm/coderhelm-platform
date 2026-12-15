@@ -841,6 +841,34 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/navigator/suggestions/:id/dismiss",
             post(routes::course::dismiss),
         )
+        // Planning the sprint (Navigator, and Claude through the MCP tools
+        // sprint_get, sprint_propose, sprint_apply and sprint_undo): a
+        // preview saves nothing; a change set is saved, shown and undone.
+        .route("/navigator/plan", get(routes::sprint_plan_live::plan))
+        .route(
+            "/navigator/changes",
+            post(routes::sprint_plan_live::propose),
+        )
+        .route(
+            "/navigator/changes/:id/apply",
+            post(routes::sprint_plan_live::apply),
+        )
+        .route(
+            "/navigator/change-sets/latest",
+            get(routes::sprint_plan_live::latest),
+        )
+        .route(
+            "/navigator/change-sets/:id/undo",
+            post(routes::sprint_plan_live::undo),
+        )
+        .route(
+            "/navigator/change-sets/:id/send",
+            post(routes::sprint_plan_live::send),
+        )
+        .route(
+            "/navigator/change-sets/:id/dismiss",
+            post(routes::sprint_plan_live::dismiss),
+        )
         .route("/course", get(routes::course::overview))
         .route("/course/item", get(routes::course::item))
         .route("/course/boards", get(routes::course::boards))
@@ -1167,6 +1195,23 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/sign-in/microsoft/enabled",
             put(routes::entra_sso::set_enabled),
+        )
+        // The team's own Microsoft Entra app (routes::entra_app).
+        .route(
+            "/sign-in/microsoft/app",
+            get(routes::entra_app::app_get).delete(routes::entra_app::app_delete),
+        )
+        .route(
+            "/sign-in/microsoft/app/test",
+            post(routes::entra_app::app_test),
+        )
+        .route(
+            "/sign-in/microsoft/app/save",
+            post(routes::entra_app::app_save),
+        )
+        .route(
+            "/sign-in/microsoft/app/draft",
+            delete(routes::entra_app::app_discard_draft),
         )
         .route(
             "/users/microsoft/link",
@@ -1629,7 +1674,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         // MCP Servers
         // Plugin packages (the MCP servers keep /plugins, /plugins/catalog
         // and /plugins/:id/... for the Connections page).
-        .route("/plugins/flag", get(routes::plugin_pkgs::get_flag))
+        .route(
+            "/plugins/flag",
+            get(routes::plugin_pkgs::get_flag).put(routes::plugin_pkgs::put_flag),
+        )
         .route(
             "/plugins/settings",
             get(routes::plugin_pkgs::get_settings).put(routes::plugin_pkgs::put_settings),
@@ -1965,6 +2013,19 @@ fn build_app(state: Arc<AppState>) -> Router {
             get(routes::memory::list_memories).post(routes::memory::create_memory),
         )
         .route("/memories/agents", get(routes::memory::agent_profiles))
+        // Proposals from local runs: the Memory page's review list.
+        .route(
+            "/memories/proposals",
+            get(routes::memory_proposals::list_proposals).post(routes::memory_proposals::propose),
+        )
+        .route(
+            "/memories/proposals/:id/keep",
+            post(routes::memory_proposals::keep_proposal),
+        )
+        .route(
+            "/memories/proposals/:id/dismiss",
+            post(routes::memory_proposals::dismiss_proposal),
+        )
         // Agent permissions: rules, presets, switches, pause, sandbox lists,
         // the "test a call" box, approval cards and sign-in prompts.
         .route(
@@ -2144,6 +2205,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         // settings, the team's policy, a run's local side.
         .route("/local-runs/me", get(routes::local_runs::dash::me))
         .route(
+            "/local-runs/plan",
+            get(routes::local_runs::dash_brain::plan),
+        )
+        .route(
             "/local-runs/me/settings",
             put(routes::local_runs::dash::save_settings),
         )
@@ -2179,6 +2244,26 @@ fn build_app(state: Arc<AppState>) -> Router {
                 .put(routes::local_runs::dash::save_notifications),
         )
         .route(
+            "/local-runs/notifications/health",
+            get(routes::local_runs::dash::notify_health),
+        )
+        .route(
+            "/local-runs/notifications/test",
+            post(routes::local_runs::dash::notify_test),
+        )
+        .route(
+            "/local-runs/push/key",
+            get(routes::local_runs::dash::push_key),
+        )
+        .route(
+            "/local-runs/push/subscriptions",
+            post(routes::local_runs::dash::push_subscribe),
+        )
+        .route(
+            "/local-runs/push/subscriptions/:id",
+            axum::routing::delete(routes::local_runs::dash::push_forget),
+        )
+        .route(
             "/local-runs/send-link",
             post(routes::local_runs::dash::send_link),
         )
@@ -2195,6 +2280,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::local_runs::dash::run_where),
         )
         .route(
+            "/runs/:run_id/local/follow-up",
+            post(routes::local_runs::follow::run_follow_up),
+        )
+        .route(
             "/runs/:run_id/local/held",
             post(routes::local_runs::dash::run_held),
         )
@@ -2205,6 +2294,27 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/runs/:run_id/local/rating",
             post(routes::local_runs::dash::run_rating),
+        )
+        // What a person's own Claude session calls through the plugin.
+        .route(
+            "/runs/:run_id/local/session-evidence",
+            post(routes::local_runs::session::send_evidence),
+        )
+        .route(
+            "/runs/:run_id/local/takeover",
+            post(routes::local_runs::session::takeover),
+        )
+        .route(
+            "/pulls/review-brief",
+            get(routes::local_runs::session::review_brief),
+        )
+        .route(
+            "/pulls/ci-repro",
+            get(routes::local_runs::session::ci_repro),
+        )
+        .route(
+            "/pulls/review-notes",
+            post(routes::local_runs::session::review_note),
         )
         .layer(axum_middleware::from_fn_with_state(
             state.clone(),
@@ -2281,6 +2391,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/okta/test", get(routes::oidc_signin::okta_test_start))
         .route("/okta/link", get(routes::oidc_signin::link_begin))
         .route("/microsoft/test", get(routes::entra_sso::test_begin))
+        .route("/microsoft/app/test", get(routes::entra_app::test_begin))
         .route("/microsoft/link", get(routes::entra_sso::link_begin))
         .route("/sso/claim", get(routes::sso_claim::start))
         // An install's GitHub sign-in through CoderHelm's GitHub App comes
@@ -2367,6 +2478,11 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/runs/:run_id/upload",
             post(routes::local_runs::runner::upload)
+                .layer(axum::extract::DefaultBodyLimit::max(RUNNER_UPLOAD_LIMIT)),
+        )
+        .route(
+            "/runs/:run_id/evidence",
+            post(routes::local_runs::evidence::evidence)
                 .layer(axum::extract::DefaultBodyLimit::max(RUNNER_UPLOAD_LIMIT)),
         )
         .route(

@@ -3,19 +3,31 @@
 //! The pieces, server side:
 //! - [`route`]: where a started run goes (the assignee decides).
 //! - [`fix_router`]: where each round after the pull request goes.
+//! - [`follow`]: sticky follow-through, a round goes where its run started.
 //! - [`lease`]: the fenced lease every write under a run carries.
 //! - [`gate`]: the upload gate.
 //! - [`store`]: where it is all kept.
+//! - [`notify`], [`send`], [`links`]: telling the person, once per change.
+//! - [`repro`]: the repro brief a CI fix round reproduces the check from.
+//! - [`evidence`]: typed evidence a machine sent back: where it is kept and
+//!   the words it becomes (never a pass).
 //!
 //! The wire types and the rules shared with the runner are in the
 //! `runner-api` crate, re-exported here as [`api`].
 
+pub mod evidence;
 pub mod fix_router;
+pub mod follow;
 pub mod gate;
 pub mod learning;
 pub mod lease;
+pub mod links;
 pub mod notify;
+pub mod proposals;
+pub mod push;
+pub mod repro;
 pub mod route;
+pub mod send;
 pub mod store;
 
 pub use runner_api as api;

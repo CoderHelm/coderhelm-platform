@@ -27,7 +27,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{Api, ApiError};
 use crate::outbox::{Buffer, Outbox};
-use crate::{claude, git, home, keystore, log, mcp, profile, prompt, stream, upload};
+use crate::{
+    claude, git, home, keystore, log, mcp, own_evidence, profile, prompt, review, setup, stream,
+    upload,
+};
 
 /// What the daemon tells a running round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,14 +232,142 @@ pub fn clean_session(session_id: &str) {
     home::remove(&dir.join("shell-snapshots"));
 }
 
+/// The round's own tools, when it has any: `ci_reproduce` for a CI fix
+/// round with a repro brief, `run_check` for its commands.
+fn local_tools(
+    b: &runner_api::run::Brief,
+    commands: &[String],
+    worktree: &Path,
+    scratch: &Path,
+) -> Option<Arc<Mutex<crate::repro::Session>>> {
+    let brief = b.fix.as_ref().and_then(|f| f.repro.clone());
+    let commands: Vec<String> = commands
+        .iter()
+        .filter(|c| profile::hard_denied(c).is_none())
+        .map(|c| c.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    if brief.is_none() && commands.is_empty() {
+        return None;
+    }
+    if home::private_dir(scratch).is_err() {
+        return None;
+    }
+    Some(Arc::new(Mutex::new(crate::repro::Session::new(
+        worktree.to_path_buf(),
+        scratch.to_path_buf(),
+        &b.base_sha,
+        brief,
+        commands,
+    ))))
+}
+
+/// Sends what the runner recorded this round, bound to the round's lease
+/// and its last posted change; kept in the outbox when offline. Before an
+/// upload it goes first, with the change committed and its `diff` summary
+/// posted: once a final upload is taken, CoderHelm takes the lease to land
+/// it, and the machine's round can send nothing more. Answers whether there
+/// was anything to send.
+#[allow(clippy::too_many_arguments)]
+fn send_evidence(
+    ctx: &Ctx,
+    c: &Claimed,
+    shared: &Shared,
+    worktree: &Path,
+    ob: &mut Outbox,
+    local: Option<&Arc<Mutex<crate::repro::Session>>>,
+    services: Option<&Arc<Mutex<crate::services::Round>>>,
+    my_db: Option<&crate::mydb::MyDb>,
+    key: [u8; 32],
+    before_upload: Option<UploadKind>,
+    extra: &[runner_api::evidence::Item],
+) -> bool {
+    if local.is_none() && services.is_none() && my_db.is_none() && extra.is_empty() {
+        return false;
+    }
+    if let Some(kind) = before_upload {
+        // The same commit the upload would make; the upload then finds
+        // nothing new to commit and sends the same change.
+        let msg = match kind {
+            UploadKind::Final => format!("{}: finish the round", c.brief.ticket_key),
+            UploadKind::Checkpoint => format!("{}: checkpoint", c.brief.ticket_key),
+        };
+        let _ = git::commit_all(worktree, &msg);
+    }
+    let commits = upload::commits(worktree, &c.brief.base_sha).unwrap_or_default();
+    let diff = if commits.is_empty() {
+        String::new()
+    } else {
+        runner_api::upload::diff_hash(&commits)
+    };
+    let mut items = local
+        .map(|session| {
+            session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .items(&diff)
+        })
+        .unwrap_or_default();
+    // What the round's services came to, recorded by the runner.
+    if let Some(item) = services.and_then(|s| {
+        let used = s.lock().unwrap_or_else(|e| e.into_inner()).used().clone();
+        let started =
+            !used.services.is_empty() || matches!(used.state.as_str(), "refused" | "unavailable");
+        let mut used = used;
+        used.redact();
+        started
+            .then(|| {
+                runner_api::services::evidence_item(&format!("ev_services_{}", c.round), &used)
+            })
+            .and_then(|v| serde_json::from_value::<runner_api::evidence::Item>(v).ok())
+    }) {
+        items.push(item);
+    }
+    // The person's own dev database: each query's shape, never a row.
+    if let Some(db) = my_db {
+        items.extend(crate::mydb::evidence(&db.take_summaries()));
+    }
+    // The local review and the setup used (`own_evidence`).
+    items.extend(extra.iter().cloned());
+    if items.is_empty() {
+        return false;
+    }
+    if !commits.is_empty() {
+        ob.push(
+            Summary::Diff {
+                hash: diff.clone(),
+                files: upload::file_count(&commits),
+            },
+            true,
+        );
+        if post_all(ctx, c, ob).is_err() {
+            return false;
+        }
+    }
+    let post = runner_api::evidence::EvidencePost {
+        round: c.round,
+        epoch: shared.epoch.load(Ordering::SeqCst),
+        base_sha: c.brief.base_sha.clone(),
+        diff_hash: diff,
+        items,
+    };
+    let _ = crate::evidence::send(&ctx.api, &ctx.device_id, &c.run_id, post, key);
+    true
+}
+
 /// Everything a round needs from the daemon.
 pub struct Ctx {
     pub api: Arc<Api>,
     pub device_id: String,
     pub team: TeamState,
     pub allowed: Vec<AllowedCommand>,
+    /// Local services this machine may start, per repository (empty:
+    /// none; the services tools aren't offered).
+    pub services: Vec<runner_api::services::Grant>,
     pub runner_bin: PathBuf,
     pub cfg: home::Config,
+    /// The person's switches this round follows (the local review, "Use my
+    /// setup").
+    pub person: runner_api::poll::PersonState,
 }
 
 /// Runs one claimed round to its finish. Never panics the daemon.
@@ -246,7 +377,9 @@ pub fn run(ctx: Ctx, claimed: Claimed, shared: Arc<Shared>) {
         "run_start",
         &[("run", &run_id), ("round", &claimed.round.to_string())],
     );
+    crate::runs::started(&run_id, &claimed.brief);
     let end = work(&ctx, &claimed, &shared);
+    crate::runs::ended(&run_id, end.outcome, end.code);
     log::event("run_end", &[("run", &run_id), ("code", end.code)]);
     shared.alive.store(false, Ordering::SeqCst);
     shared.done.store(true, Ordering::SeqCst);
@@ -297,6 +430,7 @@ fn upload_work(
     if commits.is_empty() {
         return Ok(None);
     }
+    crate::runs::update(&c.run_id, |e| e.state = "uploading".into());
     let req = upload::request(
         c.round,
         shared.epoch.load(Ordering::SeqCst),
@@ -316,6 +450,15 @@ fn upload_work(
     for i in 0..4 {
         match ctx.api.upload(&ctx.device_id, &c.run_id, &req) {
             Ok(a) => {
+                crate::runlog::write(
+                    &c.run_id,
+                    "upload",
+                    &format!(
+                        "Uploaded {} commit(s): CoderHelm answered {}",
+                        req.commits.len(),
+                        format!("{:?}", a.verdict).to_lowercase()
+                    ),
+                );
                 log::event(
                     "uploaded",
                     &[
@@ -423,14 +566,15 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
 
     // The profile, written fresh.
     let mut limits = b.limits.clone();
-    for a in &ctx.allowed {
-        if a.on
-            && a.repo == b.repo
-            && profile::hard_denied(a.shape.trim_end_matches(" *")).is_none()
-        {
-            limits
-                .commands
-                .push(a.shape.trim_end_matches(" *").to_string());
+    for a in ctx.allowed.iter().filter(|a| a.on && a.repo == b.repo) {
+        let shape = a.shape.trim_end_matches(" *");
+        match profile::hard_denied(shape) {
+            None => limits.commands.push(shape.to_string()),
+            // Said in the log, never dropped without a word.
+            Some(why) => log::event(
+                "allowed_command_dropped",
+                &[("run", &c.run_id), ("shape", shape), ("why", why)],
+            ),
         }
     }
     let prof = profile::RunProfile {
@@ -440,11 +584,38 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         limits,
         keep_sessions: ctx.team.keep_sessions,
     };
+    // Local services, when the team and the person allow them here.
+    let services = services_for(ctx, c, &worktree, &run_dir);
+    // "Use my setup": the person's picks for this repository on this
+    // machine, mirrored into the run's own files (never an overlay).
+    let own_pick = ctx.person.setup.get(&b.repo).cloned().unwrap_or_default();
+    let own = if own_pick.is_empty() {
+        setup::Mirrored::default()
+    } else {
+        let (run_allow, _) = profile::command_rules(&prof.limits.commands);
+        setup::mirror(
+            &run_dir,
+            &b.repo,
+            &own_pick,
+            &ctx.team.own_setup,
+            &run_allow,
+        )
+    };
+    let run_settings = {
+        let mut s = match &services {
+            Some(_) => crate::services::with_local_binding(prof.settings()),
+            None => prof.settings(),
+        };
+        if !own_pick.is_empty() {
+            own.apply(&mut s);
+        }
+        s
+    };
     let nonce = hex::encode(rand::random::<[u8; 16]>());
     let settings_file = run_dir.join("settings.json");
     let mcp_file = run_dir.join("mcp.json");
     let wrote = home::private_dir(&run_dir).is_ok()
-        && home::write_private(&settings_file, prof.settings().to_string().as_bytes()).is_ok()
+        && home::write_private(&settings_file, run_settings.to_string().as_bytes()).is_ok()
         && home::write_private(
             &mcp_file,
             prof.mcp_config(
@@ -471,6 +642,21 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         return e;
     }
 
+    // The person's own dev database, when the team and the person allow
+    // it for this round.
+    let my_db = b
+        .my_db
+        .clone()
+        .map(|rules| Arc::new(crate::mydb::MyDb::new(rules, &c.run_id)));
+    // The runner's own tools for the round: the CI reproduction (a CI fix
+    // round with a repro brief) and the round's commands, run by the
+    // runner in its sandbox and recorded as evidence.
+    let scratch = home::work_dir().join(".scratch").join(&c.run_id);
+    let local = local_tools(b, &prof.limits.commands, &worktree, &scratch);
+    if let (Some(l), Some(svc)) = (&local, &services) {
+        l.lock().unwrap_or_else(|e| e.into_inner()).services = Some(svc.clone());
+    }
+
     // The MCP bridge.
     let (seen_tx, seen_rx) = mpsc::channel();
     let bridge = mcp::serve(
@@ -480,6 +666,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             token: shared.token.clone(),
             api: ctx.api.clone(),
             seen: seen_tx,
+            services: services.clone(),
+            my_db: my_db.clone(),
+            local: local.clone(),
         },
     );
     if bridge.is_err() {
@@ -497,8 +686,12 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         finish(ctx, c, shared, &e);
         return e;
     };
+    // Toolchains the person allowed the runner to install, before Claude
+    // starts (outside Claude's sandbox, run by the runner).
+    let toolchains_installed = own.toolchain_install && setup::mise_install(&worktree, &ctx.cfg);
     let mut cmd = Command::new(&bin);
     cmd.args(prof.args(&settings_file, &mcp_file, prompt::PROMPT_LINE))
+        .args(own.args())
         .current_dir(&worktree)
         .env_clear()
         .envs(profile::claude_env(&ctx.cfg))
@@ -528,7 +721,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     };
     write_journal(&journal);
     if let Some(mut stdin) = child.stdin.take() {
-        let text = prompt::build(b);
+        let text = prompt::build(b) + &own.prompt_tail(&b.team_rules);
         std::thread::spawn(move || {
             let _ = stdin.write_all(text.as_bytes());
         });
@@ -564,6 +757,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     }
 
     let mut parser = stream::Parser::new(&worktree, &home::user_home());
+    let mut own_usage = setup::Usage::default();
     let started = Instant::now();
     let mut last_progress = Instant::now();
     let wall = Duration::from_secs(u64::from(b.limits.wall_minutes.max(1)) * 60);
@@ -577,10 +771,13 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         let minutes = (started.elapsed().as_secs() / 60) as u32;
         match line_rx.recv_timeout(Duration::from_millis(500)) {
             Ok(line) => {
+                own_usage.feed(&line);
+                crate::runlog::raw(&c.run_id, &line);
                 for item in parser.feed(&line, minutes) {
                     if item.progress {
                         last_progress = Instant::now();
                     }
+                    crate::runs::seen(&c.run_id, &item.summary);
                     ob.push(item.summary, item.urgent);
                 }
                 if journal.session_id.is_empty() && !parser.session_id.is_empty() {
@@ -591,9 +788,29 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => eof = true,
         }
+        if let Some(svc) = &services {
+            let mut r = svc.lock().unwrap_or_else(|e| e.into_inner());
+            r.tick();
+            for used in r.take_events() {
+                ob.push(
+                    Summary::Services {
+                        used: Box::new(used),
+                    },
+                    true,
+                );
+            }
+        }
         while let Ok(s) = seen_rx.try_recv() {
             match s {
+                mcp::Seen::Tool(name, first, is_error) => {
+                    crate::runlog::write(
+                        &c.run_id,
+                        "tool",
+                        &format!("{name}{}: {first}", if is_error { " (error)" } else { "" }),
+                    );
+                }
                 mcp::Seen::Step(sum) => {
+                    crate::runs::seen(&c.run_id, &sum);
                     if let Summary::PlanTask { task_id, .. } = &sum {
                         *shared.task.lock().unwrap_or_else(|e| e.into_inner()) = task_id.clone();
                     }
@@ -679,6 +896,20 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     }
     let _ = child.wait();
     shared.alive.store(false, Ordering::SeqCst);
+    // The round's services go with it, volumes and all: at its end, on a
+    // lost lease, a stop, the kill switch or a wipe.
+    if let Some(svc) = &services {
+        let mut r = svc.lock().unwrap_or_else(|e| e.into_inner());
+        r.end();
+        for used in r.take_events() {
+            ob.push(
+                Summary::Services {
+                    used: Box::new(used),
+                },
+                true,
+            );
+        }
+    }
     // Anything still in the stream.
     while let Ok(line) = line_rx.try_recv() {
         for item in parser.feed(&line, (started.elapsed().as_secs() / 60) as u32) {
@@ -695,7 +926,83 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         cleanup(&worktree);
         return end;
     }
+    // The local self-review before the final upload: advisory, it never
+    // changes what uploads.
+    let review_end = if review::should_review(end.upload, ctx.person.local_review)
+        && end.outcome == Outcome::Done
+    {
+        shared.alive.store(true, Ordering::SeqCst);
+        let token = shared
+            .token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let rules = review::fetch_rules(&ctx.api, &token);
+        let stop = || shared.current().is_some();
+        let rc = review::ReviewCtx {
+            claude: &bin,
+            runner_bin: &ctx.runner_bin,
+            run_id: &c.run_id,
+            worktree: &worktree,
+            run_dir: &run_dir,
+            prof: &prof,
+            settings_file: &settings_file,
+            env: profile::claude_env(&ctx.cfg),
+            brief: b,
+            stop: &stop,
+        };
+        let mut fix_parser = stream::Parser::new(&worktree, &home::user_home());
+        let minutes = (started.elapsed().as_secs() / 60) as u32;
+        let r = review::run(&rc, rules, &mut |l: &str| {
+            for item in fix_parser.feed(l, minutes) {
+                ob.push(item.summary, item.urgent);
+            }
+        });
+        shared.alive.store(false, Ordering::SeqCst);
+        log::event(
+            "local_review",
+            &[
+                ("run", &c.run_id),
+                (
+                    "result",
+                    match &r {
+                        review::ReviewEnd::Reviewed(_) => "reviewed",
+                        review::ReviewEnd::Skipped(code) => code,
+                    },
+                ),
+            ],
+        );
+        r
+    } else {
+        review::ReviewEnd::Skipped("R-REVIEW-OFF")
+    };
+    end.upload = review::upload_after_review(end.upload, &review_end);
+    let own_items = own_evidence::items(
+        c.round,
+        match &review_end {
+            review::ReviewEnd::Reviewed(r) => Some(r),
+            review::ReviewEnd::Skipped(_) => None,
+        },
+        Some(&own_usage.settle(runner_api::setup::SetupUsed {
+            toolchain_install: toolchains_installed,
+            ..own.used.clone()
+        })),
+    );
+    let mut evidence_sent = false;
     if let Some(kind) = end.upload {
+        evidence_sent = send_evidence(
+            ctx,
+            c,
+            shared,
+            &worktree,
+            &mut ob,
+            local.as_ref(),
+            services.as_ref(),
+            my_db.as_deref(),
+            key,
+            Some(kind),
+            &own_items,
+        );
         match upload_work(ctx, c, shared, &worktree, &mut ob, kind) {
             Ok(Some(Verdict::Refused)) => {
                 end = End::new(Outcome::Failed, "R-UPLOAD-REFUSED", None);
@@ -719,12 +1026,75 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     }
     if let Err(ApiError::EpochMoved) = post_all(ctx, c, &mut ob) {
         cleanup(&worktree);
+        home::remove(&scratch);
         return End::new(Outcome::Stopped, "R-EPOCH-MOVED", None);
     }
+    if !evidence_sent {
+        send_evidence(
+            ctx,
+            c,
+            shared,
+            &worktree,
+            &mut ob,
+            local.as_ref(),
+            services.as_ref(),
+            my_db.as_deref(),
+            key,
+            None,
+            &own_items,
+        );
+    }
+    home::remove(&scratch);
     finish(ctx, c, shared, &end);
     ob.buffer.delete();
     cleanup(&worktree);
     end
+}
+
+/// The round's services, when the grant covers its repository.
+fn services_for(
+    ctx: &Ctx,
+    c: &Claimed,
+    worktree: &Path,
+    run_dir: &Path,
+) -> Option<Arc<Mutex<crate::services::Round>>> {
+    let grant = ctx
+        .services
+        .iter()
+        .find(|g| g.repo.eq_ignore_ascii_case(&c.brief.repo))?
+        .clone();
+    let cfg = crate::services::RoundCfg {
+        run_id: c.run_id.clone(),
+        round: c.round,
+        epoch: c.epoch,
+        repo: c.brief.repo.clone(),
+        base_sha: c.brief.base_sha.clone(),
+        worktree: worktree.to_path_buf(),
+        scratch: run_dir.join("services"),
+        root: home::root(),
+        home: home::user_home(),
+        grant,
+        // A CI fix round's job services come with the repro brief.
+        job_services: c
+            .brief
+            .fix
+            .as_ref()
+            .and_then(|f| f.repro.as_ref())
+            .map(|r| r.services.iter().map(|s| s.job_service()).collect())
+            .unwrap_or_default(),
+        compose_dir: c
+            .brief
+            .fix
+            .as_ref()
+            .and_then(|f| f.repro.as_ref())
+            .and_then(|r| r.failing_step.as_ref())
+            .and_then(|s| runner_api::paths::normal(s.working_directory.trim_start_matches("./")))
+            .unwrap_or_default(),
+    };
+    Some(Arc::new(Mutex::new(crate::services::Round::new(
+        cfg,
+        home::clone_dir(&c.brief.repo),
+    ))))
 }
 
 #[cfg(test)]

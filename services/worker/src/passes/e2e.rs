@@ -44,6 +44,7 @@ use common::e2e::suggest;
 use common::e2e::triage::{
     is_test_file, line, related_changes, verdict, weakens_tests, Line, Verdict,
 };
+use common::followup_tickets::Tracker;
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
@@ -571,7 +572,16 @@ pub async fn ingest(state: &WorkerState, msg: TestIngest) -> Result<(), Err> {
         }
         follow_fix(state, &gh, &msg, &mut r, t, &run).await;
         if ticket_due(&r, &settings, now) {
-            file_ticket(&gh, &msg.repo_owner, &msg.repo_name, &settings, &mut r).await;
+            file_ticket(
+                state,
+                &msg.team_id,
+                &gh,
+                &msg.repo_owner,
+                &msg.repo_name,
+                &settings,
+                &mut r,
+            )
+            .await;
         }
         st.put_record(&msg.team_id, &r).await?;
         executions.push(Execution {
@@ -1257,6 +1267,8 @@ async fn note_rescued(st: &Store<'_>, gh: &GitHubClient, msg: &TestIngest, run: 
 }
 
 pub(super) async fn file_ticket(
+    state: &WorkerState,
+    team_id: &str,
     gh: &GitHubClient,
     owner: &str,
     name: &str,
@@ -1285,13 +1297,32 @@ pub(super) async fn file_ticket(
         owner = r.owner.as_deref().unwrap_or("no CODEOWNERS entry"),
         days = plural_days(days),
     );
-    // Jira tickets need a project the team picked; until one is set for test
-    // tickets, they go to the repo's GitHub issues, which always works.
-    if settings.tickets == "jira" {
-        info!(test = %r.id, "Jira test tickets fall back to GitHub issues");
-    }
-    match gh.create_issue(owner, name, &title, &body).await {
-        Ok((_, url)) => {
+    // The team's tracker decides: a team on Jira gets a Jira ticket (the
+    // project set for the repository, else the default project), never a
+    // GitHub issue; GitHub issues only for a team without Jira.
+    let repo = format!("{owner}/{name}");
+    let (tracker, j) =
+        crate::passes::followups::ticket_tracker(state, team_id, &repo, Some(gh)).await;
+    let opened: Result<String, String> = match &tracker {
+        Tracker::Jira { project, .. } => crate::passes::followups::open_in_jira(
+            state,
+            &j,
+            project,
+            &title,
+            &body,
+            &["coderhelm-e2e"],
+        )
+        .await
+        .map(|(_, url)| url),
+        Tracker::Github { .. } => gh
+            .create_issue(owner, name, &title, &body)
+            .await
+            .map(|(_, url)| url)
+            .map_err(|e| e.to_string()),
+        Tracker::Comment(why) => Err(why.clone()),
+    };
+    match opened {
+        Ok(url) => {
             r.ticket_url = Some(url);
             r.events.push(StateEvent {
                 at: chrono::Utc::now().to_rfc3339(),

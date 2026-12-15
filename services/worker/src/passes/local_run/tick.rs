@@ -67,7 +67,9 @@ pub(crate) fn decide(
     if !claimed {
         let due = super::hand_off::due_at(w);
         if due > 0 && now >= due {
-            return Due::Cloud(RouteReason::AssigneeOfflineWaited);
+            // A follow-up says why it waited: the machine was off, or busy
+            // with another ticket past the team's wait.
+            return Due::Cloud(w.late_reason.unwrap_or(RouteReason::AssigneeOfflineWaited));
         }
         return Due::Later(super::next_check_delay(due.max(now + 60), now).max(60));
     }
@@ -175,18 +177,26 @@ pub(crate) async fn to_cloud(
         state,
         team,
         &rec.person,
-        Moment::Failed,
+        Moment::MovedToCloud,
         "moved_to_cloud",
         &rec.ticket_key,
         run_id,
+        rec.round,
+        // The machine's epoch: the runner's own "moved" notice, on the
+        // lease it lost, has the same key.
+        rec.lease.epoch,
     )
     .await;
     let kind = work.as_ref().map(Work::kind).unwrap_or(rec.kind);
     match kind {
         RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix => {
-            super::fix_route::to_cloud(state, team, run_id).await;
+            super::fix_route::to_cloud(state, team, run_id, reason).await;
         }
-        _ => continue_run(state, &t, team, run_id, &rec, landing).await,
+        _ => {
+            // A run no machine ever claimed started in the cloud.
+            let _ = t.set_origin(team, run_id, Executor::Cloud, "").await;
+            continue_run(state, &t, team, run_id, &rec, landing).await
+        }
     }
 }
 

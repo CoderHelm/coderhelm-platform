@@ -56,6 +56,8 @@ pub(crate) struct Jira {
     /// The team's Jira trigger label (`coderhelm` unless it set another): a
     /// follow-up never carries it.
     pub(crate) trigger_label: String,
+    /// The team's default Jira project for new tickets.
+    pub(crate) default_project: String,
 }
 
 pub(crate) async fn jira(state: &WorkerState, team_id: &str) -> Jira {
@@ -87,6 +89,142 @@ pub(crate) async fn jira(state: &WorkerState, team_id: &str) -> Jira {
         trigger_label: Some(text("trigger_label"))
             .filter(|l| !l.is_empty())
             .unwrap_or_else(|| "coderhelm".to_string()),
+        default_project: text("default_project"),
+    }
+}
+
+/// The team's Jira projects as `(key, repository, enabled)`.
+async fn project_rows(state: &WorkerState, team_id: &str) -> Vec<(String, String, bool)> {
+    let Ok(out) = state
+        .dynamo
+        .query()
+        .table_name(&state.config.jira_config_table_name)
+        .key_condition_expression("pk = :p AND begins_with(sk, :s)")
+        .expression_attribute_values(":p", attr_s(team_id))
+        .expression_attribute_values(":s", attr_s("JIRA#PROJECT#"))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    out.items()
+        .iter()
+        .filter_map(|i| {
+            let key = i
+                .get("sk")?
+                .as_s()
+                .ok()?
+                .strip_prefix("JIRA#PROJECT#")?
+                .to_string();
+            let repo = i
+                .get("repo")
+                .and_then(|v| v.as_s().ok())
+                .cloned()
+                .unwrap_or_default();
+            let on = i
+                .get("enabled")
+                .and_then(|v| v.as_bool().ok())
+                .copied()
+                .unwrap_or(false);
+            Some((key, repo, on))
+        })
+        .collect()
+}
+
+/// The team's ticket tracker for work on `repo` (`owner/name`, or empty):
+/// what decides where every ticket CoderHelm opens goes
+/// ([`ft::tracker`]). Follow-ups, security issues, flaky-test tickets and
+/// scheduled skill failures all read it.
+async fn team_tracker_of(
+    state: &WorkerState,
+    team_id: &str,
+    j: &Jira,
+    repo: &str,
+) -> ft::TeamTracker {
+    let repo_project = if j.connected {
+        ft::project_for_repo(&project_rows(state, team_id).await, repo).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    ft::TeamTracker {
+        jira: j.connected,
+        jira_create: !j.create_url.is_empty(),
+        site: j.site.clone(),
+        repo_project,
+        default_project: j.default_project.clone(),
+    }
+}
+
+/// Where a ticket CoderHelm opens on its own goes (a security upgrade
+/// tracked as a ticket, a flaky test's owner ticket, a scheduled skill's
+/// failure): the team's tracker for `repo`, never the kind of thing it came
+/// from. `issues_write` is read only for a team without Jira. Returns the
+/// team's Jira app too, for [`open_in_jira`].
+pub(crate) async fn ticket_tracker(
+    state: &WorkerState,
+    team_id: &str,
+    repo: &str,
+    github: Option<&GitHubClient>,
+) -> (Tracker, Jira) {
+    let j = jira(state, team_id).await;
+    let team = team_tracker_of(state, team_id, &j, repo).await;
+    let issues = match (team.jira, github) {
+        (false, Some(g)) => g.permission_state("issues").await.token_has,
+        _ => None,
+    };
+    (ft::tracker("", false, &team, repo, issues), j)
+}
+
+/// Opens one ticket in `project` through the team's Jira app: `(key, url)`.
+/// Never with the team's trigger label, so the ticket starts no run.
+pub(crate) async fn open_in_jira(
+    state: &WorkerState,
+    j: &Jira,
+    project: &str,
+    title: &str,
+    body: &str,
+    labels: &[&str],
+) -> Result<(String, String), String> {
+    if j.create_url.is_empty() {
+        return Err("the team's Jira app can't file tickets".into());
+    }
+    let labels: Vec<&str> = labels
+        .iter()
+        .copied()
+        .filter(|l| {
+            !l.eq_ignore_ascii_case(&j.trigger_label) && !l.eq_ignore_ascii_case("coderhelm")
+        })
+        .collect();
+    let r = state
+        .http
+        .post(&j.create_url)
+        .header("Content-Type", "application/json")
+        .body(
+            json!({
+                "projectKey": project,
+                "summary": common::truncate_str(title, 250),
+                "description": body,
+                "labels": labels,
+                "forge_secret": j.secret,
+            })
+            .to_string(),
+        )
+        .timeout(CALL)
+        .send()
+        .await
+        .map_err(|_| "the team's Jira app didn't answer".to_string())?;
+    let status = r.status().as_u16();
+    let v: Value = r.json().await.unwrap_or_default();
+    match v["key"].as_str() {
+        Some(k) if (200..300).contains(&status) => {
+            let url = if j.site.is_empty() {
+                String::new()
+            } else {
+                format!("{}/browse/{k}", j.site.trim_end_matches('/'))
+            };
+            Ok((k.to_string(), url))
+        }
+        _ => Err(format!("the Jira app answered {status} in {project}")),
     }
 }
 
@@ -456,9 +594,16 @@ pub async fn file(
     let source = source_of(msg);
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
     let j = jira(state, &msg.team_id).await;
-    let jira_source = matches!(msg.source, TicketSource::Jira) && !j.create_url.is_empty();
-    let issues = github.permission_state("issues").await.token_has;
-    let mut tracker = ft::tracker(&source, jira_source, &j.site, &repo, issues);
+    // The team's tracker decides, never the source's id: a log finding or
+    // an alert on a Jira team files in Jira (`incidents::jj_followups_on_the_teams_tracker`).
+    let team = team_tracker_of(state, &msg.team_id, &j, &repo).await;
+    let source_is_jira = matches!(msg.source, TicketSource::Jira);
+    let issues = if team.jira {
+        None
+    } else {
+        github.permission_state("issues").await.token_has
+    };
+    let mut tracker = ft::tracker(&source, source_is_jira, &team, &repo, issues);
     if matches!(tracker, Tracker::Github { .. }) && msg.repo_owner.is_empty() {
         tracker = Tracker::Comment("the run has no repository to open issues in".into());
     }
@@ -1095,7 +1240,12 @@ async fn file_one(
                 "description": description,
                 "labels": labels,
                 "forge_secret": j.secret,
-                "followup": { "source": source },
+                // Linked to the source only when it is a Jira ticket: a log
+                // finding or an alert has none.
+                "followup": {
+                    "source": source,
+                    "link": matches!(msg.source, TicketSource::Jira),
+                },
             });
             let sent = state
                 .http

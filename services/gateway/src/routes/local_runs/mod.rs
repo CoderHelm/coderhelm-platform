@@ -7,13 +7,28 @@
 //! The dashboard's contract is its own OpenAPI document,
 //! `docs/api/local-runs.openapi.json` ([`openapi`]).
 
+pub mod brain;
+#[cfg(test)]
+mod brain_tests;
 pub mod dash;
+pub mod dash_brain;
+pub mod data;
 #[cfg(test)]
 mod e2e;
+pub mod evidence;
+#[cfg(test)]
+mod evidence_tests;
+pub mod follow;
 pub mod mcp;
 #[cfg(test)]
+mod notify_e2e;
+#[cfg(test)]
 pub mod openapi;
+pub mod review_rules;
 pub mod runner;
+pub mod session;
+#[cfg(test)]
+mod session_tests;
 #[cfg(test)]
 mod tests;
 pub mod token;
@@ -44,6 +59,11 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/runner/runs/:run_id/claim", "runner::claim"),
     ("POST", "/runner/runs/:run_id/events", "runner::events"),
     ("POST", "/runner/runs/:run_id/upload", "runner::upload"),
+    (
+        "POST",
+        "/runner/runs/:run_id/evidence",
+        "evidence::evidence",
+    ),
     ("POST", "/runner/runs/:run_id/finish", "runner::finish"),
     ("POST", "/runner/signout", "runner::signout"),
     ("POST", "/runner/report", "runner::report"),
@@ -71,9 +91,23 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/local-runs/kill", "dash::kill"),
     ("GET", "/runs/:run_id/local", "dash::run_local"),
     ("POST", "/runs/:run_id/local/where", "dash::run_where"),
+    (
+        "POST",
+        "/runs/:run_id/local/follow-up",
+        "follow::run_follow_up",
+    ),
     ("POST", "/runs/:run_id/local/held", "dash::run_held"),
     ("POST", "/runs/:run_id/local/start", "dash::run_start"),
     ("POST", "/runs/:run_id/local/rating", "dash::run_rating"),
+    (
+        "POST",
+        "/runs/:run_id/local/session-evidence",
+        "session::send_evidence",
+    ),
+    ("POST", "/runs/:run_id/local/takeover", "session::takeover"),
+    ("GET", "/pulls/review-brief", "session::review_brief"),
+    ("GET", "/pulls/ci-repro", "session::ci_repro"),
+    ("POST", "/pulls/review-notes", "session::review_note"),
     ("GET", "/local-runs/foryou", "dash::foryou"),
     ("GET", "/local-runs/learning", "dash::learning"),
     ("GET", "/local-runs/notifications", "dash::notifications"),
@@ -81,6 +115,27 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "PUT",
         "/local-runs/notifications",
         "dash::save_notifications",
+    ),
+    (
+        "GET",
+        "/local-runs/notifications/health",
+        "dash::notify_health",
+    ),
+    (
+        "POST",
+        "/local-runs/notifications/test",
+        "dash::notify_test",
+    ),
+    ("GET", "/local-runs/push/key", "dash::push_key"),
+    (
+        "POST",
+        "/local-runs/push/subscriptions",
+        "dash::push_subscribe",
+    ),
+    (
+        "DELETE",
+        "/local-runs/push/subscriptions/:id",
+        "dash::push_forget",
     ),
     ("POST", "/local-runs/send-link", "dash::send_link"),
     ("POST", "/local-runs/ask-admin", "dash::ask_admin"),
@@ -163,6 +218,7 @@ impl Team {
             min_claude_version: p.min_claude_version.clone(),
             min_runner_version: p.min_runner_version.clone(),
             allowed_auth: p.allowed_auth.clone(),
+            own_setup: p.own_setup.clone(),
         }
     }
 }

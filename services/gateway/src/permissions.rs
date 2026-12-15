@@ -179,6 +179,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "repo_setup::get_run",
             "repo_setup::estimate",
             "repo_setup::repo_view",
+            "sprint_plan_live::plan",
+            "sprint_plan_live::latest",
         ],
     },
     Capability {
@@ -289,6 +291,10 @@ pub const CAPABILITIES: &[Capability] = &[
             "local_runs::dash::foryou",
             "local_runs::dash::learning",
             "local_runs::dash::notifications",
+            "local_runs::dash::notify_health",
+            "local_runs::dash::push_key",
+            "local_runs::session::review_brief",
+            "local_runs::session::ci_repro",
         ],
     },
     // ── Members ─────────────────────────────────────────────────────
@@ -304,12 +310,20 @@ pub const CAPABILITIES: &[Capability] = &[
             "local_runs::dash::pause_machine",
             "local_runs::dash::remove_machine",
             "local_runs::dash::save_notifications",
+            "local_runs::dash::notify_test",
+            "local_runs::dash::push_subscribe",
+            "local_runs::dash::push_forget",
             "local_runs::dash::send_link",
             "local_runs::dash::ask_admin",
             "local_runs::dash::run_where",
+            "memory_proposals::propose",
+            "local_runs::follow::run_follow_up",
             "local_runs::dash::run_held",
             "local_runs::dash::run_start",
             "local_runs::dash::run_rating",
+            "local_runs::session::send_evidence",
+            "local_runs::session::review_note",
+            "local_runs::session::takeover",
         ],
     },
     Capability {
@@ -420,6 +434,19 @@ pub const CAPABILITIES: &[Capability] = &[
             "run_close::reopen_run",
             "run_close::close_superseded",
             "followup_dedupe::dedupe",
+        ],
+    },
+    Capability {
+        key: "sprint_plan",
+        label: "Plan the sprint from Claude or Navigator: assign, estimate, set priority and plan sprint moves, send them to Jira, and undo a plan",
+        short_label: "Plan the sprint",
+        min_role: "member",
+        handlers: &[
+            "sprint_plan_live::propose",
+            "sprint_plan_live::apply",
+            "sprint_plan_live::undo",
+            "sprint_plan_live::send",
+            "sprint_plan_live::dismiss",
         ],
     },
     Capability {
@@ -614,7 +641,7 @@ pub const CAPABILITIES: &[Capability] = &[
     },
     Capability {
         key: "sign_in",
-        label: "Require two-factor sign-in for the team, see who has it, reset a person's two-factor sign-in, set up Okta or the team's Microsoft Entra tenant, require single sign-on, give an unlinked member a one-time claim link, and on a self-hosted install change who may join (allowed email domains)",
+        label: "Require two-factor sign-in for the team, see who has it, reset a person's two-factor sign-in, set up Okta or the team's Microsoft Entra app and tenant, require single sign-on, give an unlinked member a one-time claim link, and on a self-hosted install change who may join (allowed email domains)",
 
         short_label: "Set sign-in rules",
         min_role: "admin",
@@ -637,6 +664,11 @@ pub const CAPABILITIES: &[Capability] = &[
             "entra_sso::test_link",
             "entra_sso::set_enabled",
             "entra_sso::delete_setup",
+            "entra_app::app_get",
+            "entra_app::app_test",
+            "entra_app::app_save",
+            "entra_app::app_delete",
+            "entra_app::app_discard_draft",
             "sso_claim::issue",
             "sso_claim::revoke",
         ],
@@ -805,6 +837,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "memory::create_memory",
             "memory::update_memory",
             "memory::delete_memory",
+            "memory_proposals::keep_proposal",
+            "memory_proposals::dismiss_proposal",
         ],
     },
     Capability {
@@ -1158,6 +1192,9 @@ pub const CAPABILITIES: &[Capability] = &[
             "plugin_pkgs::set_approvers",
             "plugin_pkgs::set_enabled",
             "plugin_pkgs::uninstall",
+            // Also checked inside: a platform admin, or a self-hosted
+            // install's owner.
+            "plugin_pkgs::put_flag",
         ],
     },
     Capability {

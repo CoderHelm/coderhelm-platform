@@ -232,10 +232,7 @@ async fn offer(
     let probe =
         crate::passes::dep_fix::probe_steps(github, msg, &base_sha, plan_scope(&tasks)).await;
     let commands: Vec<String> = probe.steps.iter().map(|s| s.cmd.clone()).collect();
-    let mut rules = crate::passes::load_rules(state, msg).await;
-    if !msg.team_instructions.trim().is_empty() {
-        rules.push(msg.team_instructions.clone());
-    }
+    let rules = super::fix_brief::team_rules(state, msg).await;
     // A run that picks up answers to an earlier run's questions is offered
     // as the answer's round, with the answers in its brief.
     let kind = if msg.answers.is_empty() {
@@ -243,7 +240,7 @@ async fn offer(
     } else {
         RoundKind::Answer
     };
-    let brief = Brief {
+    let mut brief = Brief {
         run_id: run_id.to_string(),
         round: FIRST_ROUND,
         kind,
@@ -267,8 +264,27 @@ async fn offer(
             .collect(),
         team_rules: rules,
         limits: limits(&policy.local_runs, commands),
+        brain: Default::default(),
+        // Set at claim time, from the team's data block and the person's
+        // choice for the machine that claims it.
+        my_db: None,
     };
-    write_round(state, &t, msg, run_id, &brief, d, policy, person, kind).await?;
+    // What the round knows of the brain: the plan's reasons from the
+    // planner's own words, lessons, skills, the map and memories.
+    super::brain::fill(
+        state,
+        &t,
+        msg,
+        run_id,
+        &mut brief,
+        &person.github_login,
+        Some(&super::brain::PlanWords::of(plan)),
+    )
+    .await;
+    write_round(
+        state, &t, msg, run_id, &brief, d, policy, person, kind, None,
+    )
+    .await?;
     let _ = t
         .set_run(
             &msg.team_id,
@@ -280,6 +296,18 @@ async fn offer(
         )
         .await;
     info!(run_id, person = %person.user_id, "Local runs: the run waits for the assignee's machine");
+    super::notice(
+        state,
+        &msg.team_id,
+        &person.user_id,
+        common::local_runs::api::machines::Moment::PlanReady,
+        "plan_ready",
+        &msg.ticket_id,
+        run_id,
+        FIRST_ROUND,
+        0,
+    )
+    .await;
     crate::passes::add_progress_note(
         state,
         &msg.team_id,
@@ -291,6 +319,17 @@ async fn offer(
     )
     .await;
     Ok(())
+}
+
+/// What makes a waiting round a follow-up (sticky follow-through): the
+/// machine it goes to, the reason recorded when its wait ends, what started
+/// it and what it is for.
+#[derive(Debug, Clone)]
+pub(crate) struct FollowWork {
+    pub target_device: String,
+    pub late_reason: RouteReason,
+    pub triggers: Vec<String>,
+    pub what: Vec<String>,
 }
 
 /// Writes a round for the person's machines: the brief, the message the
@@ -306,8 +345,20 @@ pub(crate) async fn write_round(
     policy: &common::agent_policy::TeamPolicy,
     person: &super::Member,
     kind: RoundKind,
+    follow: Option<&FollowWork>,
 ) -> Result<(), String> {
     let team = &msg.team_id;
+    // A round written without the brain (a follow-up round) gets it here:
+    // the plan's parts from the first round, the rest read fresh.
+    let filled;
+    let brief = if brief.brain.is_empty() {
+        let mut b = brief.clone();
+        super::brain::fill(state, t, msg, run_id, &mut b, &person.github_login, None).await;
+        filled = b;
+        &filled
+    } else {
+        brief
+    };
     t.put_blob(&Tables::blob_key(team, run_id, brief.round, "brief"), brief)
         .await?;
     // The run's own ticket message, kept once for the cloud to go on from
@@ -334,6 +385,11 @@ pub(crate) async fn write_round(
         created_at: chrono::Utc::now().to_rfc3339(),
         fallback_at,
         hold_until,
+        follow_up: follow.is_some(),
+        target_device: follow.map(|f| f.target_device.clone()).unwrap_or_default(),
+        late_reason: follow.map(|f| f.late_reason),
+        triggers: follow.map(|f| f.triggers.clone()).unwrap_or_default(),
+        what: follow.map(|f| f.what.clone()).unwrap_or_default(),
         ..Default::default()
     };
     t.put_work(&w).await?;
@@ -376,7 +432,49 @@ pub(crate) async fn write_round(
         tick: Tick::Check { epoch },
     };
     super::send_tick(state, &tick, super::next_check_delay(due_at(&w), at)).await;
+    tell_round(state, msg, run_id, brief, d, person, kind, epoch).await;
     Ok(())
+}
+
+/// What the person hears about a round offered to their machines: a fix
+/// round's cause, and when no machine of theirs is on, that work waits.
+#[allow(clippy::too_many_arguments)]
+async fn tell_round(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    brief: &Brief,
+    d: &Decision,
+    person: &super::Member,
+    kind: RoundKind,
+    epoch: u64,
+) {
+    use common::local_runs::api::machines::Moment;
+    let cause = match kind {
+        RoundKind::ReviewFix | RoundKind::HumanReview => {
+            Some((Moment::ReviewFindings, "review_findings_local"))
+        }
+        RoundKind::CiFix => Some((Moment::CiFailed, "ci_failed_local")),
+        _ => None,
+    };
+    let off = d
+        .device
+        .is_none()
+        .then_some((Moment::MachineOff, "machine_off"));
+    for (moment, words) in cause.into_iter().chain(off) {
+        super::notice(
+            state,
+            &msg.team_id,
+            &person.user_id,
+            moment,
+            words,
+            &msg.ticket_id,
+            run_id,
+            brief.round,
+            epoch,
+        )
+        .await;
+    }
 }
 
 #[cfg(test)]

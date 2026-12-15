@@ -30,6 +30,10 @@ pub fn socket_path(run_id: &str) -> PathBuf {
 pub enum Seen {
     Step(Summary),
     Asked(u32),
+    /// One of the round's own tools answered (`ci_reproduce`,
+    /// `run_check`): its name, the first line of its answer, and whether
+    /// it was an error. For the run's log on this machine only.
+    Tool(String, String, bool),
 }
 
 /// Applies the run's rules to one JSON-RPC message from Claude: the answer
@@ -40,6 +44,15 @@ pub enum Decision {
     /// Relay this (possibly scrubbed) message to the server; `seen` is what
     /// it means for progress.
     Relay(Value, Option<Seen>),
+    /// `my_db_query`: answered here, by the runner, from the person's own
+    /// dev database. Never relayed.
+    MyDb(Value),
+    /// One of the runner's own tools (`crate::repro::LOCAL_TOOLS`): the
+    /// runner answers it itself, never the server.
+    Local(Value),
+    /// One of the runner's services tools: the daemon answers it itself,
+    /// never the server, and never Claude's sandbox.
+    Services(Value),
 }
 
 fn rpc_error(id: &Value, code: i64, msg: &str) -> Value {
@@ -63,7 +76,18 @@ pub fn decide(msg: &Value) -> Decision {
         "initialize" | "tools/list" | "ping" => Decision::Relay(msg.clone(), None),
         "tools/call" => {
             let name = msg["params"]["name"].as_str().unwrap_or("");
-            if !RUN_TOOLS.contains(&name) {
+            if crate::services::is_tool(name) {
+                return Decision::Services(msg.clone());
+            }
+            if name == runner_api::data::MY_DB_QUERY {
+                return Decision::MyDb(msg.clone());
+            }
+            if crate::repro::LOCAL_TOOLS.contains(&name) {
+                return Decision::Local(msg.clone());
+            }
+            // The team's data tools are on the run token only when the
+            // team turned them on; the server checks the token's claims.
+            if !RUN_TOOLS.contains(&name) && !runner_api::data::opt_in_tool(name) {
                 return Decision::Answer(Some(rpc_error(
                     &id,
                     -32601,
@@ -116,6 +140,21 @@ pub fn decide(msg: &Value) -> Decision {
                     args["questions"] = json!(qs);
                     Some(Seen::Asked(n))
                 }
+                // The brain tools' free text: the same secret scan, capped
+                // (`runner_api::brain`).
+                "deviate" | "propose_memory" | "ask_coderhelm" => {
+                    for (k, max) in [
+                        ("reason", runner_api::brain::DEVIATE_WHY_MAX),
+                        ("change", runner_api::brain::DEVIATE_WHY_MAX),
+                        ("text", runner_api::brain::PROPOSAL_MAX),
+                        ("question", runner_api::brain::ASK_QUESTION_MAX),
+                    ] {
+                        if let Some(v) = args[k].as_str().map(str::to_string) {
+                            args[k] = json!(scrub(&v, max));
+                        }
+                    }
+                    None
+                }
                 _ => None,
             };
             Decision::Relay(m, seen)
@@ -127,7 +166,22 @@ pub fn decide(msg: &Value) -> Decision {
 /// Keeps only the run's tools in a `tools/list` answer.
 pub fn filter_tools(mut answer: Value) -> Value {
     if let Some(tools) = answer["result"]["tools"].as_array_mut() {
-        tools.retain(|t| t["name"].as_str().is_some_and(|n| RUN_TOOLS.contains(&n)));
+        tools.retain(|t| {
+            t["name"]
+                .as_str()
+                .is_some_and(|n| RUN_TOOLS.contains(&n) || runner_api::data::opt_in_tool(n))
+        });
+    }
+    answer
+}
+
+/// Adds `my_db_query` to a `tools/list` answer, when this round has the
+/// person's own dev database.
+pub fn with_my_db(mut answer: Value, on: bool) -> Value {
+    if on {
+        if let Some(tools) = answer["result"]["tools"].as_array_mut() {
+            tools.push(crate::mydb::MyDb::listing());
+        }
     }
     answer
 }
@@ -140,6 +194,79 @@ pub struct Bridge {
     pub api: Arc<crate::api::Api>,
     /// Where tool calls report what they mean for progress.
     pub seen: std::sync::mpsc::Sender<Seen>,
+    /// The person's own dev database, when the team and the person allow
+    /// it for this round.
+    pub my_db: Option<Arc<crate::mydb::MyDb>>,
+    /// The round's own tools (`ci_reproduce`, `run_check`), when it has
+    /// any.
+    pub local: Option<Arc<Mutex<crate::repro::Session>>>,
+    /// The round's local services, when the team and the person allow
+    /// them for this repository on this machine.
+    pub services: Option<Arc<Mutex<crate::services::Round>>>,
+}
+
+/// The answer to a services tool. Without services for the round, the
+/// tool doesn't exist.
+pub fn services_answer(
+    msg: &Value,
+    services: Option<&Arc<Mutex<crate::services::Round>>>,
+) -> Value {
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let Some(svc) = services else {
+        return rpc_error(&id, -32601, "That tool isn't available to this run.");
+    };
+    let name = msg["params"]["name"].as_str().unwrap_or("");
+    let args = &msg["params"]["arguments"];
+    let (text, is_error) = svc
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .call(name, args);
+    json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": text}], "isError": is_error}})
+}
+
+/// The server's tool list with the services tools added, when the round
+/// has services.
+pub fn with_services_tools(mut answer: Value, services: bool) -> Value {
+    if services {
+        if let Some(tools) = answer["result"]["tools"].as_array_mut() {
+            tools.extend(crate::services::tool_list());
+        }
+    }
+    answer
+}
+
+/// The answer to one of the runner's own tools.
+pub fn local_answer(msg: &Value, local: Option<&Arc<Mutex<crate::repro::Session>>>) -> Value {
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let Some(session) = local else {
+        return rpc_error(&id, -32601, "That tool isn't available to this run.");
+    };
+    let name = msg["params"]["name"].as_str().unwrap_or("");
+    let args = &msg["params"]["arguments"];
+    let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+    let (text, is_error) = match name {
+        "ci_reproduce" if s.has_tools().0 => s.ci_reproduce(args),
+        "run_check" if s.has_tools().1 => s.run_check(args),
+        _ => return rpc_error(&id, -32601, "That tool isn't available to this run."),
+    };
+    json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": text}], "isError": is_error}})
+}
+
+/// The server's tool list with the round's own tools added.
+pub fn with_local_tools(
+    mut answer: Value,
+    local: Option<&Arc<Mutex<crate::repro::Session>>>,
+) -> Value {
+    if let Some(session) = local {
+        let (brief, commands) = session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_tools();
+        if let Some(tools) = answer["result"]["tools"].as_array_mut() {
+            tools.extend(crate::repro::tool_list(brief, commands));
+        }
+    }
+    answer
 }
 
 /// The peer's uid of a Unix stream.
@@ -223,6 +350,41 @@ fn handle(reader: BufReader<UnixStream>, mut out: UnixStream, b: &Bridge) {
         };
         let answer = match decide(&msg) {
             Decision::Answer(a) => a,
+            Decision::Services(m) => Some(services_answer(&m, b.services.as_ref())),
+            Decision::MyDb(m) => {
+                let id = m.get("id").cloned().unwrap_or(Value::Null);
+                Some(match &b.my_db {
+                    Some(db) => db.answer(&id, &m["params"]["arguments"]),
+                    None => rpc_error(&id, -32601, "That tool isn't available to this run."),
+                })
+            }
+            Decision::Local(m) => {
+                let a = local_answer(&m, b.local.as_ref());
+                let _ = b.seen.send(Seen::Tool(
+                    m["params"]["name"].as_str().unwrap_or("").to_string(),
+                    a["result"]["content"][0]["text"]
+                        .as_str()
+                        .or(a["error"]["message"].as_str())
+                        .unwrap_or("")
+                        .lines()
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    a["result"]["isError"].as_bool().unwrap_or(true),
+                ));
+                // A reproduction's counts show on the run page as they
+                // come, like the tests Claude runs.
+                if let Some(t) = b
+                    .local
+                    .as_ref()
+                    .and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).last_tests())
+                {
+                    if m["params"]["name"] == "ci_reproduce" {
+                        let _ = b.seen.send(Seen::Step(t));
+                    }
+                }
+                Some(a)
+            }
             Decision::Relay(m, seen) => {
                 let token = b.token.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let id = m.get("id").cloned().unwrap_or(Value::Null);
@@ -234,7 +396,13 @@ fn handle(reader: BufReader<UnixStream>, mut out: UnixStream, b: &Bridge) {
                             }
                         }
                         if m["method"] == "tools/list" {
-                            Some(filter_tools(a))
+                            Some(with_my_db(
+                                with_services_tools(
+                                    with_local_tools(filter_tools(a), b.local.as_ref()),
+                                    b.services.is_some(),
+                                ),
+                                b.my_db.is_some(),
+                            ))
                         } else {
                             Some(a)
                         }
@@ -333,6 +501,20 @@ mod tests {
             panic!("ask relays")
         };
         assert!(!m.to_string().contains("AKIA"));
+        for (tool, key) in [
+            ("deviate", "reason"),
+            ("propose_memory", "text"),
+            ("ask_coderhelm", "question"),
+        ] {
+            let d = decide(&call(
+                tool,
+                json!({ key: "the token ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5 failed" }),
+            ));
+            let Decision::Relay(m, None) = d else {
+                panic!("{tool} relays")
+            };
+            assert!(!m.to_string().contains("ghp_"), "{tool}");
+        }
         assert!(matches!(
             decide(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})),
             Decision::Answer(None)
@@ -340,6 +522,110 @@ mod tests {
         let listed =
             filter_tools(json!({"result":{"tools":[{"name":"report_step"},{"name":"start_run"}]}}));
         assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn services_tools_are_answered_by_the_runner_only_when_allowed() {
+        let call = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"services_up","arguments":{}}});
+        assert!(matches!(decide(&call), Decision::Services(_)));
+        // The person or the team said no: the tool doesn't exist.
+        assert_eq!(services_answer(&call, None)["error"]["code"], -32601);
+        let listed =
+            with_services_tools(json!({"result":{"tools":[{"name":"report_step"}]}}), false);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 1);
+        let listed =
+            with_services_tools(json!({"result":{"tools":[{"name":"report_step"}]}}), true);
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "report_step",
+                "services_up",
+                "services_status",
+                "services_logs",
+                "services_reset",
+                "services_down",
+                "services_query"
+            ]
+        );
+        // Docker itself is never a tool, and the server never sees these.
+        assert!(!RUN_TOOLS.iter().any(|t| t.starts_with("services_")));
+    }
+
+    #[test]
+    fn data_tools_reach_the_server_and_my_db_never_does() {
+        let call = |name: &str, args: Value| json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":name,"arguments":args}});
+        // The server checks the token's claims for the team's data tools.
+        for t in [
+            "db_query",
+            "logs_search",
+            "api_get",
+            "infra_resources",
+            "team_tool",
+        ] {
+            assert!(
+                matches!(decide(&call(t, json!({}))), Decision::Relay(_, None)),
+                "{t}"
+            );
+        }
+        // The person's own dev database is answered here, never relayed.
+        assert!(matches!(
+            decide(&call("my_db_query", json!({"sql": "SELECT 1"}))),
+            Decision::MyDb(_)
+        ));
+        let list = json!({"result":{"tools":[{"name":"db_query"},{"name":"my_db_query"},{"name":"start_run"}]}});
+        let names = |v: &Value| -> Vec<String> {
+            v["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        // A my_db_query the server listed is dropped; only the runner adds it.
+        assert_eq!(names(&filter_tools(list.clone())), vec!["db_query"]);
+        assert_eq!(
+            names(&with_my_db(filter_tools(list.clone()), true)),
+            vec!["db_query", "my_db_query"]
+        );
+        assert_eq!(
+            names(&with_my_db(filter_tools(list), false)),
+            vec!["db_query"]
+        );
+    }
+
+    #[test]
+    fn the_runners_own_tools_are_answered_here_never_relayed() {
+        let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ci_reproduce","arguments":{"step":"x"}}});
+        assert!(matches!(decide(&call), Decision::Local(_)));
+        // Without a session (no failing check this round): refused.
+        assert_eq!(local_answer(&call, None)["error"]["code"], -32601);
+        let s = crate::repro::Session::new(
+            std::env::temp_dir(),
+            std::env::temp_dir(),
+            "base",
+            None,
+            vec!["npm test".into()],
+        );
+        let s = Arc::new(Mutex::new(s));
+        // ci_reproduce isn't offered without a brief; run_check is.
+        assert_eq!(local_answer(&call, Some(&s))["error"]["code"], -32601);
+        let listed = with_local_tools(
+            json!({"result":{"tools":[{"name":"report_step"}]}}),
+            Some(&s),
+        );
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["report_step", "run_check"]);
     }
 
     #[test]
@@ -374,6 +660,9 @@ mod tests {
                 token: Arc::new(Mutex::new(hex::encode(rand::random::<[u8; 8]>()))),
                 api: Arc::new(crate::api::Api::new(&cfg).unwrap()),
                 seen: tx,
+                my_db: None,
+                local: None,
+                services: None,
             },
         )
         .unwrap();

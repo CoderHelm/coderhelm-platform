@@ -366,16 +366,18 @@ fn at_a_limit_the_map_and_runs_wait_whole_and_say_until_when() {
     // a held map makes no call, and says why on its page.
     let run = &APP_MAP[APP_MAP.find("pub async fn run(").unwrap()..];
     let run = &run[..run.find("\n}\n").unwrap()];
-    let asked = run
-        .find("feature_refusal")
-        .expect("the step asks the limit");
+    // `limit_hold` asks both the month's token limit and the daily one.
+    let lh = &APP_MAP[APP_MAP.find("async fn limit_hold(").unwrap()..];
+    let lh = &lh[..lh.find("\n}\n").unwrap()];
+    assert!(lh.contains("month_refusal") && lh.contains("feature_refusal"));
+    let asked = run.find("limit_hold").expect("the step asks the limit");
     assert!(
         asked < run.find("step(state, msg").unwrap(),
         "asked before the step's calls"
     );
     let settle = &APP_MAP[APP_MAP.find("async fn settle_step(").unwrap()..];
     assert!(
-        settle.find("feature_refusal").unwrap() < settle.find("am::queue_build").unwrap(),
+        settle.find("limit_hold").unwrap() < settle.find("am::queue_build").unwrap(),
         "a settled rebuild asks first"
     );
     let now = 10 * 86_400 + 15 * HOUR;
@@ -383,7 +385,7 @@ fn at_a_limit_the_map_and_runs_wait_whole_and_say_until_when() {
     st.state = "building".into();
     let why = tw::refusal_text("App map", 8.0);
     let until = 11 * 86_400;
-    let held = am::hold(Some(&st), "b1", &why, until, now, "c1").unwrap();
+    let held = am::hold(Some(&st), "b1", &why, "", until, now, "c1").unwrap();
     assert_eq!(held.state, "failed");
     assert_eq!(held.held, why);
     assert_eq!(held.held_until, until);

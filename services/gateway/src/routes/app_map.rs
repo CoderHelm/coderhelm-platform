@@ -221,13 +221,28 @@ pub fn status_view(st: Option<&am::Status>, map: MapFacts, team_repos: u32, now:
         // once it can be read again).
         "unread": s.unread,
         "journeys_note": am::unread_line(&s.unread),
-        // A daily limit holds the map's work: why, and when it goes on by
-        // itself (unix seconds).
+        // A limit holds the map's work: why, when it goes on by itself at
+        // the latest (unix seconds), and which limit (`month`: the team's
+        // monthly token limit, which also goes on as soon as an admin
+        // raises it; `day`: a daily limit).
         "held": if s.held_until > now { s.held.clone() } else { String::new() },
         "held_until": if s.held_until > now { s.held_until } else { 0 },
+        "held_kind": held_kind(&s, now),
         // Pushes wait to be rebuilt in one go after a quiet spell.
         "pushes_waiting_since": s.waiting_since,
     })
+}
+
+/// Which limit holds the map now: `month` (the team's monthly token
+/// limit), `day` (a daily limit), or empty when none does.
+fn held_kind(s: &am::Status, now: i64) -> &'static str {
+    if s.held_until <= now || s.held.is_empty() {
+        ""
+    } else if s.held_kind == am::HELD_MONTH {
+        "month"
+    } else {
+        "day"
+    }
 }
 
 /// The App map's settings (pure): how often pushes rebuild it, what the
@@ -262,6 +277,7 @@ pub fn settings_view(
         "recent": recent,
         "held": if s.held_until > now { s.held.clone() } else { String::new() },
         "held_until": if s.held_until > now { s.held_until } else { 0 },
+        "held_kind": held_kind(&s, now),
         "pushes_waiting_since": s.waiting_since,
         "daily_limit": limit.cloned().unwrap_or(Value::Null),
         "limits_href": "/settings/budget#daily-limits",
@@ -1559,6 +1575,70 @@ mod tests {
     }
 
     #[test]
+    fn a_map_held_by_the_monthly_limit_says_which_limit_and_never_looks_failed_to_retry() {
+        let now = 50_000;
+        let running = am::queue_next(None, now - 120, "b1").unwrap();
+        let why = "You've used 25M of your 25M new tokens limit this month.";
+        let facts = MapFacts {
+            has_map: true,
+            written_at: now - 36_000,
+            repos: 2,
+        };
+        let held = am::hold(
+            Some(&running),
+            "b1",
+            why,
+            am::HELD_MONTH,
+            now + 86_400,
+            now,
+            "c1",
+        )
+        .unwrap();
+        let v = status_view(Some(&held), facts, 2, now);
+        assert_eq!(
+            (
+                &v["held"],
+                &v["held_until"],
+                &v["held_kind"],
+                &v["updating"]
+            ),
+            (
+                &json!(why),
+                &json!(now + 86_400),
+                &json!("month"),
+                &json!(false)
+            )
+        );
+        // A daily limit's hold is `day`; once its time passed, nothing holds.
+        let day = am::hold(
+            Some(&running),
+            "b1",
+            "App map reached its daily limit.",
+            "",
+            now + 60,
+            now,
+            "c2",
+        )
+        .unwrap();
+        assert_eq!(status_view(Some(&day), facts, 2, now)["held_kind"], "day");
+        let v = status_view(Some(&day), facts, 2, now + 61);
+        assert_eq!((&v["held"], &v["held_kind"]), (&json!(""), &json!("")));
+        // The settings page says it too, and a finished build clears it.
+        let r = am::Rebuilds::default();
+        assert_eq!(
+            settings_view(Some(&held), &r, None, now)["held_kind"],
+            "month"
+        );
+        let mut again = held.clone();
+        again.state = "building".into();
+        let done = am::finished(Some(&again), "b1", 2, "", now + 10).unwrap();
+        assert_eq!(
+            (done.held.as_str(), done.held_kind.as_str(), done.held_until),
+            ("", "", 0)
+        );
+    }
+
+    #[test]
     fn the_status_says_when_it_started_how_long_it_takes_and_when_the_map_was_built() {
         let now = 50_000;
         let q = am::queue_next(None, now - 120, "b1").unwrap();
@@ -1580,7 +1660,7 @@ mod tests {
                 "estimate": {"low_secs": 15 * 60, "high_secs": 30 * 60},
                 "built_at": 0, "built_repos": 0, "now": now, "floorplan": am::FLOORPLAN_VERSION.trim(),
                 "reason": "", "unread": [], "journeys_note": "",
-                "held": "", "held_until": 0, "pushes_waiting_since": 0,
+                "held": "", "held_until": 0, "held_kind": "", "pushes_waiting_since": 0,
             })
         );
         // Built: when, and from how many repositories; nothing running.

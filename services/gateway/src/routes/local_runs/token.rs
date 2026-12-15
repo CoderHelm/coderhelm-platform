@@ -51,6 +51,22 @@ pub struct RunClaims {
     /// Knowledge bases the team's policy lets runs search.
     #[serde(default)]
     pub bases: Vec<String>,
+    /// Other repositories the run may read code and memories in: those the
+    /// plan's change reaches (`runner_api::brain::Brain::repos`), each read
+    /// only while the person can read it on GitHub at the call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<String>,
+    /// Team data sources (ids) this run may look up through the server,
+    /// fixed at claim time from the team's data block, the repository and
+    /// the person's role; every call checks them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_sources: Vec<String>,
+    /// Infra tools this run may call (read only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub infra: Vec<String>,
+    /// Team connections (MCP server ids) this run may call read tools of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub team_tools: Vec<String>,
     pub aud: String,
     pub iat: u64,
     pub exp: u64,
@@ -114,7 +130,36 @@ pub fn read_runner(token: &str, secret: &str, now: u64) -> Option<RunnerClaims> 
         .filter(|c| c.scope == runner_api::SCOPE)
 }
 
-/// A run token that expires with the lease (`lease_until`).
+/// What the team's data block gives one run, fixed at claim time.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DataClaims {
+    pub live_sources: Vec<String>,
+    pub infra: Vec<String>,
+    pub team_tools: Vec<String>,
+}
+
+impl DataClaims {
+    /// The opt-in tools these claims add to the run's tools.
+    pub fn tools(&self) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = Vec::new();
+        if !self.live_sources.is_empty() {
+            out.extend_from_slice(runner_api::data::TEAM_DATA_TOOLS);
+        }
+        for t in runner_api::data::INFRA_TOOLS {
+            if self.infra.iter().any(|x| x == t) {
+                out.push(t);
+            }
+        }
+        if !self.team_tools.is_empty() {
+            out.push(runner_api::data::TEAM_TOOL);
+        }
+        out
+    }
+}
+
+/// A run token that expires with the lease (`lease_until`), with no
+/// `repos` claim (tests; the claim issues [`issue_run_with_repos`]).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn issue_run(
     person: &str,
@@ -126,6 +171,44 @@ pub fn issue_run(
     repo: &str,
     ticket: &str,
     bases: &[String],
+    data: &DataClaims,
+    lease_until: i64,
+    secret: &str,
+    now: u64,
+) -> String {
+    issue_run_with_repos(
+        person,
+        team,
+        device,
+        run,
+        round,
+        epoch,
+        repo,
+        ticket,
+        bases,
+        data,
+        &[],
+        lease_until,
+        secret,
+        now,
+    )
+}
+
+/// [`issue_run`] with the `repos` claim: other repositories the run may
+/// read (lowercase, without the run's own).
+#[allow(clippy::too_many_arguments)]
+pub fn issue_run_with_repos(
+    person: &str,
+    team: &str,
+    device: &str,
+    run: &str,
+    round: u32,
+    epoch: u64,
+    repo: &str,
+    ticket: &str,
+    bases: &[String],
+    data: &DataClaims,
+    repos: &[String],
     lease_until: i64,
     secret: &str,
     now: u64,
@@ -142,9 +225,19 @@ pub fn issue_run(
             ticket: ticket.to_string(),
             tools: runner_api::run::RUN_TOOLS
                 .iter()
+                .chain(data.tools().iter())
                 .map(|t| t.to_string())
                 .collect(),
             bases: bases.to_vec(),
+            repos: repos
+                .iter()
+                .map(|r| r.to_ascii_lowercase())
+                .filter(|r| !r.eq_ignore_ascii_case(repo))
+                .take(runner_api::brain::REPOS_MAX)
+                .collect(),
+            live_sources: data.live_sources.clone(),
+            infra: data.infra.clone(),
+            team_tools: data.team_tools.clone(),
             aud: RUN_AUDIENCE.to_string(),
             iat: now,
             exp: lease_until.max(0) as u64,
@@ -204,6 +297,7 @@ mod tests {
             "Larkspur/Checkout",
             "SHOP-412",
             &[],
+            &DataClaims::default(),
             (NOW + 180) as i64,
             S,
             NOW,

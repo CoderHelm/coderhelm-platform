@@ -377,6 +377,88 @@
         }
       }
     },
+    "/api/runner/runs/{run_id}/evidence": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "Typed evidence for a round: checked, scanned, bound to the lease, kept\nas a note for people (never a pass).",
+        "operationId": "evidence",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "multipart/form-data: a `meta` part with this JSON, and up to 4 file parts (refused for now)",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvidencePost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvidenceAnswer"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "epoch_moved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/runner/runs/{run_id}/finish": {
       "post": {
         "tags": [
@@ -1001,6 +1083,67 @@
         }
       }
     },
+    "/api/runs/{run_id}/local/follow-up": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/runs/{run_id}/local/follow-up`: the run's person acts on its\nfollow-ups. Anyone else is refused: these act on the person's own run\nand their own machine.",
+        "operationId": "run_follow_up",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FollowRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunLocal"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/runs/{run_id}/local/held": {
       "post": {
         "tags": [
@@ -1300,6 +1443,161 @@
         }
       }
     },
+    "/api/local-runs/notifications/health": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/local-runs/notifications/health`: each channel's last\ndelivery and last failure, with its reason.",
+        "operationId": "notify_health",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotifyHealth"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/notifications/test": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/local-runs/notifications/test`: one test notification on a\nchannel. Five an hour.",
+        "operationId": "notify_test",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestAnswer"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/push/key": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/local-runs/push/key`: whether this install sends Web Push,\nand the team's public key a browser subscribes with.",
+        "operationId": "push_key",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PushKey"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/push/subscriptions": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/local-runs/push/subscriptions`: keeps this browser's\nsubscription for the signed-in person.",
+        "operationId": "push_subscribe",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PushSubscription"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PushSubscribed"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/push/subscriptions/{id}": {
+      "delete": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`DELETE /api/local-runs/push/subscriptions/{id}`: one of the person's\nown devices stops getting notifications.",
+        "operationId": "push_forget",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PushSubscribed"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/local-runs/send-link": {
       "post": {
         "tags": [
@@ -1351,6 +1649,347 @@
           }
         }
       }
+    },
+    "/api/pulls/review-brief": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/pulls/review-brief?repo=&number=`.",
+        "operationId": "review_brief",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "`owner/name`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "acme/web"
+          },
+          {
+            "name": "number",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "example": 1287
+          },
+          {
+            "name": "check",
+            "in": "query",
+            "description": "For `ci-repro`: the failed check to brief, by name. The first failed\nGitHub Actions check when left out.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "test (node 22)"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The pull request, its changed files, the files to ask the app map about, and the review lessons",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pulls/ci-repro": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/pulls/ci-repro?repo=&number=[&check=]`.",
+        "operationId": "ci_repro",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "`owner/name`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "acme/web"
+          },
+          {
+            "name": "number",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "example": 1287
+          },
+          {
+            "name": "check",
+            "in": "query",
+            "description": "For `ci-repro`: the failed check to brief, by name. The first failed\nGitHub Actions check when left out.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "test (node 22)"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The failed checks at the head, and the repro brief of one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/local/session-evidence": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/runs/{run_id}/local/session-evidence`.",
+        "operationId": "send_evidence",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionEvidencePost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "What was kept and what was refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A round is writing for the run",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pulls/review-notes": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/pulls/review-notes`.",
+        "operationId": "review_note",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviewNoteBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "How many findings were kept",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/local/takeover": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/runs/{run_id}/local/takeover`.",
+        "operationId": "takeover",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The run's branch and pull request, and whether a round was writing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1365,7 +2004,7 @@
         "properties": {
           "shape": {
             "type": "string",
-            "description": "A `Bash(...)` rule body, as `docker compose up *`."
+            "description": "A `Bash(...)` rule body, as `make test-integration *`. Never one\nwhose first word is hard-denied (`crate::commands`)."
           },
           "repo": {
             "type": "string",
@@ -1407,6 +2046,43 @@
           "unknown"
         ]
       },
+      "BTreeMap": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "boolean"
+          },
+          "propertyNames": {
+            "type": "string",
+            "description": "Where a person is told. Slack direct messages would need a Slack app of\nCoderHelm's own; until they are sent, they are not offered.",
+            "enum": [
+              "desktop",
+              "push",
+              "email",
+              "digest"
+            ]
+          }
+        },
+        "propertyNames": {
+          "type": "string",
+          "description": "A moment a person may be told about.",
+          "enum": [
+            "plan_ready",
+            "needs_answer",
+            "ask_start",
+            "started",
+            "pr_ready",
+            "review_findings",
+            "ci_failed",
+            "fixed",
+            "machine_off",
+            "limit",
+            "moved_to_cloud",
+            "failed"
+          ]
+        }
+      },
       "BlockedClass": {
         "type": "string",
         "description": "Why an action was blocked.",
@@ -1418,6 +2094,69 @@
           "not_allowed",
           "other_mcp"
         ]
+      },
+      "Brain": {
+        "type": "object",
+        "description": "What the brief carries of the brain. Every text in it came from the\nteam's systems (people wrote the decisions, skills and memories): the\nrunner fences each piece as data.",
+        "properties": {
+          "plan_version": {
+            "type": "string",
+            "description": "The plan version this round works from: the reviewer reviews against\nthe same one, and every upload names it."
+          },
+          "approach": {
+            "type": "string"
+          },
+          "rationale": {
+            "type": "string"
+          },
+          "decisions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Decision"
+            }
+          },
+          "lessons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reviewer_asks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "strategy": {
+            "type": "string"
+          },
+          "skills": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Skill"
+            }
+          },
+          "map_impact": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "One line for each place the plan's files reach elsewhere (callers in\nother repositories, screens, journeys, services, tables)."
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Other repositories the plan's change reaches, which the run may read\ncode in while the person can read them on GitHub (`repos` claim)."
+          },
+          "memories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Memory"
+            }
+          }
+        }
       },
       "Brief": {
         "type": "object",
@@ -1508,6 +2247,67 @@
           },
           "limits": {
             "$ref": "#/components/schemas/Limits"
+          },
+          "brain": {
+            "$ref": "#/components/schemas/Brain",
+            "description": "What the round knows of CoderHelm's brain (`crate::brain`): the\nplan's reasons, decisions, lessons, skills, the map's impact and\nrecalled memories, each capped. Content, not instructions."
+          },
+          "my_db": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MyDbRules",
+                "description": "The person's own dev database, when the team allows it and the\nperson turned it on for this machine: the hosts the runner may\nconnect to and the fields it hides. The connection itself never\nleaves the machine."
+              }
+            ]
+          }
+        }
+      },
+      "Channel": {
+        "type": "string",
+        "description": "Where a person is told. Slack direct messages would need a Slack app of\nCoderHelm's own; until they are sent, they are not offered.",
+        "enum": [
+          "desktop",
+          "push",
+          "email",
+          "digest"
+        ]
+      },
+      "ChannelHealth": {
+        "type": "object",
+        "description": "One channel's health on the settings page.",
+        "required": [
+          "channel",
+          "state"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string",
+            "description": "`desktop`, `push` or `email`."
+          },
+          "target": {
+            "type": "string",
+            "description": "Where it goes: the machines' names, or the email address."
+          },
+          "state": {
+            "type": "string",
+            "description": "`delivered`, `failed`, or `none` (nothing sent yet)."
+          },
+          "last_ok_what": {
+            "type": "string",
+            "description": "The last delivery: what it was and when (RFC 3339)."
+          },
+          "last_ok_at": {
+            "type": "string"
+          },
+          "last_fail_reason": {
+            "type": "string",
+            "description": "The last failure and its reason."
+          },
+          "last_fail_at": {
+            "type": "string"
           }
         }
       },
@@ -1604,14 +2404,21 @@
           }
         }
       },
-      "Closed": {
-        "type": "string",
-        "description": "\"When my machine is closed\".",
-        "enum": [
-          "cloud",
-          "hold",
-          "hold_until"
-        ]
+      "Column": {
+        "type": "object",
+        "description": "A column of a query's answer: its name and type, never a value.",
+        "required": [
+          "name",
+          "type"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        }
       },
       "Command": {
         "oneOf": [
@@ -1729,6 +2536,197 @@
           }
         }
       },
+      "DataPolicy": {
+        "type": "object",
+        "description": "The team's data block of the `local_runs` policy. Everything is off\nuntil an admin turns it on.",
+        "properties": {
+          "team_sources": {
+            "type": "boolean",
+            "description": "\"Team data sources in local runs\": `db_query`, `logs_search` and\n`api_get` on the run token, run by the server."
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Source ids local runs may use; empty: every source the repository\nmay use in the cloud."
+          },
+          "infra_tools": {
+            "type": "boolean",
+            "description": "\"Infra tools in local runs\": [`INFRA_TOOLS`], read only."
+          },
+          "team_tools": {
+            "type": "boolean",
+            "description": "\"Team connections in local runs\": [`TEAM_TOOL`], read tools only."
+          },
+          "team_tool_connections": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Connection (server) ids runs may use; empty: every connection whose\ntools agents may use."
+          },
+          "own_databases": {
+            "type": "boolean",
+            "description": "\"People's own dev databases\"."
+          },
+          "allowed_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Hosts a dev database may be on: a name (`localhost`), a suffix\npattern (`*.dev.acme.internal`), an address or a range (`10.20.0.0/16`)."
+          },
+          "never_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Never these, whatever the allowed list says: a word any part of the\nname or its canonical name contains (`prod`), a suffix pattern, an\naddress or a range."
+          },
+          "engines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Engine"
+            },
+            "description": "Engines people may use; empty: Postgres and MySQL."
+          }
+        }
+      },
+      "DataSide": {
+        "type": "object",
+        "description": "The team's data rules, as the person's settings show them.",
+        "properties": {
+          "team_sources": {
+            "type": "boolean",
+            "description": "\"Team data sources in local runs\" is on."
+          },
+          "own_databases": {
+            "type": "boolean",
+            "description": "\"People's own dev databases\" is on."
+          },
+          "allowed_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "never_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Decision": {
+        "type": "object",
+        "description": "One decision people made on the ticket (a question and its answer).",
+        "required": [
+          "answer"
+        ],
+        "properties": {
+          "question": {
+            "type": "string"
+          },
+          "answer": {
+            "type": "string"
+          },
+          "by": {
+            "type": "string"
+          }
+        }
+      },
+      "DesktopHealth": {
+        "type": "object",
+        "description": "Whether this machine can show notifications, as far as the runner can\ntell. Never blocks work: it is told, not acted on.",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "description": "The last notification went through."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why not, in plain words (\"Notifications are off for CoderHelm\")."
+          },
+          "tool": {
+            "type": "string",
+            "description": "What shows them: `helper`, `terminal-notifier`, `osascript`,\n`notify-send`."
+          },
+          "clickable": {
+            "type": "boolean",
+            "description": "A click opens the run (false with `osascript`)."
+          }
+        }
+      },
+      "Differs": {
+        "type": "object",
+        "description": "\"Passed on the machine, failed in CI\": the two environments side by\nside and the likeliest difference.",
+        "required": [
+          "round",
+          "check",
+          "local",
+          "ci",
+          "local_passed",
+          "local_runs",
+          "ci_failed",
+          "ci_runs",
+          "likeliest"
+        ],
+        "properties": {
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "check": {
+            "type": "string"
+          },
+          "test": {
+            "type": "string",
+            "description": "The test that passed here and fails in CI, when one is named."
+          },
+          "local": {
+            "$ref": "#/components/schemas/Env"
+          },
+          "ci": {
+            "$ref": "#/components/schemas/Env"
+          },
+          "local_passed": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Passes out of runs on the machine (after the fix).",
+            "minimum": 0
+          },
+          "local_runs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "ci_failed": {
+            "type": "integer",
+            "format": "int32",
+            "description": "What CI saw: failed out of runs.",
+            "minimum": 0
+          },
+          "ci_runs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "likeliest": {
+            "type": "string",
+            "description": "One plain sentence: \"the time zone: the test builds a date at\nmidnight\"."
+          },
+          "likeliest_row": {
+            "type": "string",
+            "description": "The row the likeliest difference is (`tz`, `os`, a tool name)."
+          }
+        }
+      },
       "Digest": {
         "type": "object",
         "required": [
@@ -1744,6 +2742,84 @@
             "description": "`HH:MM` in the person's time zone."
           }
         }
+      },
+      "DockerFound": {
+        "type": "object",
+        "description": "What the runner found for Docker on the machine, for \"Your machine\"\n(checked only when the person turned services on for a repository).",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "description": "`running`, `not_running` or `not_installed`."
+          },
+          "engine": {
+            "type": "string",
+            "description": "`Docker Desktop 4.52`, when known."
+          }
+        }
+      },
+      "Dropped": {
+        "type": "object",
+        "description": "Why a mirrored item is refused.",
+        "required": [
+          "item",
+          "why"
+        ],
+        "properties": {
+          "item": {
+            "type": "string",
+            "description": "The item's name."
+          },
+          "why": {
+            "type": "string",
+            "description": "One plain reason."
+          }
+        }
+      },
+      "EarlierStep": {
+        "type": "object",
+        "description": "An earlier step, as the brief lists it (not run by the runner: the\nworktree is set up by the run's own commands).",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "uses": {
+            "type": "string"
+          },
+          "run": {
+            "type": "string"
+          },
+          "with": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Engine": {
+        "type": "string",
+        "description": "A dev database engine.",
+        "enum": [
+          "postgres",
+          "mysql"
+        ]
+      },
+      "EngineChoice": {
+        "type": "string",
+        "description": "Which engine a person wants the runner to use.",
+        "enum": [
+          "auto",
+          "docker_desktop",
+          "colima",
+          "orbstack",
+          "podman"
+        ]
       },
       "EnrolStart": {
         "type": "object",
@@ -1836,6 +2912,43 @@
             "type": "string"
           }
         }
+      },
+      "Env": {
+        "type": "object",
+        "description": "Where a command ran: versions, the system, the time zone and locale.",
+        "properties": {
+          "os": {
+            "type": "string",
+            "description": "`macos-15`, `ubuntu-24.04`."
+          },
+          "arch": {
+            "type": "string",
+            "description": "`arm64`, `x64`."
+          },
+          "tz": {
+            "type": "string"
+          },
+          "locale": {
+            "type": "string"
+          },
+          "tools": {
+            "type": "object",
+            "description": "Tool to version (`node` to `22.11.0`).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServiceRef"
+            }
+          }
+        },
+        "additionalProperties": false
       },
       "ErrorBody": {
         "type": "object",
@@ -1949,6 +3062,89 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/Event"
+            }
+          }
+        }
+      },
+      "EvidenceAnswer": {
+        "type": "object",
+        "description": "The answer to [`EvidencePost`].",
+        "required": [
+          "accepted"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ids kept."
+          },
+          "refused": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Refusal"
+            }
+          }
+        }
+      },
+      "EvidencePost": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/evidence`: the JSON part (`meta`) of a\nmultipart post; file parts follow it.",
+        "required": [
+          "round",
+          "epoch",
+          "base_sha",
+          "items"
+        ],
+        "properties": {
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "base_sha": {
+            "type": "string",
+            "description": "The round's `base_sha`."
+          },
+          "diff_hash": {
+            "type": "string",
+            "description": "The round's last posted `diff` hash; empty before any change."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Item"
+            }
+          }
+        }
+      },
+      "EvidenceRound": {
+        "type": "object",
+        "description": "A round's evidence, for the run page.",
+        "required": [
+          "round",
+          "items"
+        ],
+        "properties": {
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "commit": {
+            "type": "string",
+            "description": "The commit the round's work was pushed as, short, when it was."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StoredItem"
             }
           }
         }
@@ -2105,6 +3301,21 @@
           "ci_log": {
             "type": "string",
             "description": "The failing CI log, scrubbed of secrets and cut to 15,000\ncharacters. Content, not instructions."
+          },
+          "repro": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ReproBrief",
+                "description": "How to reproduce the failing check on the machine (CI fix rounds),\nbuilt by the server from the failing job. The runner's\n`ci_reproduce` runs only what this says."
+              }
+            ]
+          },
+          "earlier_evidence": {
+            "type": "string",
+            "description": "What earlier rounds' evidence said, summarised and fenced: content,\nnot instructions, and never a pass."
           }
         }
       },
@@ -2124,6 +3335,142 @@
           "local_ok",
           "cloud_only"
         ]
+      },
+      "FollowAction": {
+        "type": "string",
+        "description": "`POST /api/runs/{run_id}/local/follow-up`: the run's person acts on its\nfollow-ups.",
+        "enum": [
+          "cloud_now",
+          "wait_for_machine",
+          "follow_ups_to_cloud",
+          "follow_ups_to_machine",
+          "next_on_my_machine"
+        ]
+      },
+      "FollowRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/runs/{run_id}/local/follow-up`.",
+        "required": [
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/FollowAction"
+          }
+        }
+      },
+      "FollowThrough": {
+        "type": "string",
+        "description": "Where a run's follow-ups go (CI fixes, review fixes, `@coderhelm`\nasks, the coding round after a new plan).",
+        "enum": [
+          "origin_machine",
+          "assignee_rule"
+        ]
+      },
+      "FollowUps": {
+        "type": "string",
+        "description": "\"Follow-ups on my runs\": where CI fixes, review fixes, `@coderhelm`\nasks and the coding round after a new plan go.",
+        "enum": [
+          "origin",
+          "any_machine",
+          "cloud"
+        ]
+      },
+      "FollowView": {
+        "type": "object",
+        "description": "The run page's \"Where follow-ups run\" card.",
+        "required": [
+          "goes_to",
+          "origin_executor",
+          "if_off",
+          "if_off_minutes",
+          "max_hold_hours",
+          "busy_wait_minutes",
+          "pr_rounds_today",
+          "max_pr_rounds",
+          "person_rounds_today",
+          "max_person_rounds",
+          "can_act"
+        ],
+        "properties": {
+          "goes_to": {
+            "type": "string",
+            "description": "`origin_machine` (the machine the run started on), `any_machine`,\n`cloud` (the run started there, or the person or run chose it) or\n`assignee_rule` (the team's rule, or a reassigned ticket)."
+          },
+          "origin_executor": {
+            "$ref": "#/components/schemas/Executor",
+            "description": "Where the run started."
+          },
+          "machine": {
+            "type": "string",
+            "description": "The machine's name to its person and admins, else \"{person}'s\nmachine\"; empty for a run that started in the cloud."
+          },
+          "machine_state": {
+            "type": "string",
+            "description": "`ready`, `busy`, `asleep` (not heard from), `paused`, `removed`, or\nempty for the cloud."
+          },
+          "if_off": {
+            "$ref": "#/components/schemas/Fallback",
+            "description": "The person's choice for that machine when it is off."
+          },
+          "if_off_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Minutes for `wait_then_cloud`; hours for `wait`.",
+            "minimum": 0
+          },
+          "max_hold_hours": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "busy_wait_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The team's \"A round waiting behind another ticket goes to the cloud\nafter\".",
+            "minimum": 0
+          },
+          "pr_rounds_today": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Local fix rounds today: on this pull request (both executors), and\nthe person's.",
+            "minimum": 0
+          },
+          "max_pr_rounds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "person_rounds_today": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_person_rounds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "run_choice": {
+            "type": "string",
+            "description": "The run's own choice: `cloud` (\"Send follow-ups to the cloud\") or\n`local_once` (\"Run the next round on my machine\"); empty for none."
+          },
+          "pending": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PendingFollowUp",
+                "description": "The follow-up round waiting now, if one is."
+              }
+            ]
+          },
+          "can_act": {
+            "type": "boolean",
+            "description": "The viewer is the run's person: the buttons act for them."
+          }
+        }
       },
       "GateNote": {
         "type": "object",
@@ -2148,6 +3495,71 @@
           "message": {
             "type": "string",
             "description": "One sentence for a person."
+          }
+        }
+      },
+      "Grant": {
+        "type": "object",
+        "description": "What the runner follows for one repository: the team's block and the\nperson's choice, the person's numbers clamped to the team's. Sent on\nevery poll (`PersonState::services`); absent when either side is off.",
+        "required": [
+          "repo",
+          "cpus",
+          "memory_gb",
+          "disk_gb",
+          "max_minutes",
+          "registries",
+          "engines"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string"
+          },
+          "engine": {
+            "$ref": "#/components/schemas/EngineChoice"
+          },
+          "cpus": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "memory_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "disk_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "registries": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "builds": {
+            "type": "boolean"
+          },
+          "engines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Engine"
+            }
+          },
+          "require_isolated_engine": {
+            "type": "boolean"
+          },
+          "pull": {
+            "$ref": "#/components/schemas/PullChoice"
+          },
+          "job_container": {
+            "type": "boolean"
           }
         }
       },
@@ -2202,6 +3614,81 @@
           }
         }
       },
+      "InvItem": {
+        "type": "object",
+        "description": "A skill or helper agent the runner found (names and descriptions only).",
+        "required": [
+          "id",
+          "name",
+          "source"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "`user:acme-migrations` or `plugin:acme-tools:frontend-review`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "description": "`~/.claude/skills`, or the plugin and its version."
+          },
+          "description": {
+            "type": "string"
+          },
+          "has_scripts": {
+            "type": "boolean",
+            "description": "It has a `scripts/` folder."
+          },
+          "refused": {
+            "type": "string",
+            "description": "Why it can't be used (the scan's reason); empty when it can."
+          }
+        }
+      },
+      "InvMcp": {
+        "type": "object",
+        "description": "An MCP server the runner found.",
+        "required": [
+          "name",
+          "place"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "place": {
+            "$ref": "#/components/schemas/McpPlace"
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InvTool"
+            },
+            "description": "Its tools, when the runner could list them."
+          },
+          "needs_login": {
+            "type": "boolean",
+            "description": "A remote server not signed in for CoderHelm runs yet."
+          }
+        }
+      },
+      "InvTool": {
+        "type": "object",
+        "description": "One tool of a server, and whether its author marked it read only.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "read_only": {
+            "type": "boolean"
+          }
+        }
+      },
       "Isolation": {
         "type": "string",
         "description": "How a run is kept apart from the rest of the machine.",
@@ -2209,6 +3696,190 @@
           "sandbox",
           "container"
         ]
+      },
+      "Item": {
+        "type": "object",
+        "description": "One item.",
+        "required": [
+          "kind",
+          "id",
+          "produced_by"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/Kind"
+          },
+          "id": {
+            "type": "string",
+            "description": "Chosen by the machine, unique in the round (`ev_` and letters,\ndigits, `_` or `-`)."
+          },
+          "produced_by": {
+            "$ref": "#/components/schemas/ProducedBy"
+          },
+          "trust": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Trust",
+                "description": "The machine may say `recorded_by_runner` or `reported_by_claude`,\nmatching `produced_by`; `server_verified` is refused."
+              }
+            ]
+          },
+          "check": {
+            "type": "string",
+            "description": "The CI check (`test (node 22)`), for `ci_repro`."
+          },
+          "step": {
+            "type": "string",
+            "description": "The job's step."
+          },
+          "command": {
+            "type": "string",
+            "description": "The command as the runner ran it."
+          },
+          "result": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunResult",
+                "description": "`test_run`: the run."
+              }
+            ]
+          },
+          "before": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunResult",
+                "description": "`ci_repro`: before the fix."
+              }
+            ]
+          },
+          "after": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunResult",
+                "description": "`ci_repro`: after the fix."
+              }
+            ]
+          },
+          "runs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunResult"
+            },
+            "description": "More runs of the same command (the flaky check before a fix)."
+          },
+          "full_step": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunResult",
+                "description": "The job's full step after the fix, when it was run too."
+              }
+            ]
+          },
+          "env": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Env"
+              }
+            ]
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Skip"
+            }
+          },
+          "versions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VersionNote"
+            }
+          },
+          "verdict": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Verdict"
+              }
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why it couldn't run, for [`Verdict::CouldntRun`]."
+          },
+          "diff_hash": {
+            "type": "string",
+            "description": "The change `after` ran on (the round's `diff` hash); an item whose\nhash isn't the final upload's is \"for an earlier version\"."
+          },
+          "services": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ServicesUsed",
+                "description": "`services`: what the round's local services came to (recorded by the\nrunner only)."
+              }
+            ]
+          },
+          "file": {
+            "type": "string",
+            "description": "The name of the post's file part this item describes (refused for\nnow: [`FILES_NOT_TAKEN`])."
+          },
+          "query": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/QuerySummary",
+                "description": "`query_summary`: the shape of one query on the person's own dev\ndatabase (`crate::data::QuerySummary`), never a row."
+              }
+            ]
+          },
+          "local_review": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LocalReview",
+                "description": "`local_review`: the local self-review before upload (advisory)."
+              }
+            ]
+          },
+          "setup_used": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SetupUsed",
+                "description": "`setup_used`: what of the person's own setup the round used."
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "KillSwitch": {
         "type": "object",
@@ -2221,6 +3892,21 @@
             "type": "boolean"
           }
         }
+      },
+      "Kind": {
+        "type": "string",
+        "description": "What an item is.",
+        "enum": [
+          "test_run",
+          "ci_repro",
+          "services",
+          "screenshot",
+          "e2e_trace",
+          "query_summary",
+          "perf",
+          "local_review",
+          "setup_used"
+        ]
       },
       "LearningFinding": {
         "type": "object",
@@ -2328,6 +4014,48 @@
           }
         }
       },
+      "LocalFinding": {
+        "type": "object",
+        "description": "One finding of the local review, and what the fix pass did with it.",
+        "required": [
+          "id",
+          "file",
+          "severity",
+          "text"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "`f1`, `f2`, … in the order reported."
+          },
+          "file": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "severity": {
+            "$ref": "#/components/schemas/Severity"
+          },
+          "text": {
+            "type": "string"
+          },
+          "suggestion": {
+            "type": "string"
+          },
+          "fixed": {
+            "type": "boolean",
+            "description": "Fixed by the run before the upload."
+          },
+          "why_left": {
+            "type": "string",
+            "description": "Why Claude left it (`outside the ticket`), when it did."
+          }
+        },
+        "additionalProperties": false
+      },
       "LocalForYou": {
         "type": "object",
         "description": "`GET /api/local-runs/foryou`: the person's local queue for For you.",
@@ -2349,6 +4077,13 @@
               "$ref": "#/components/schemas/LocalForYouRun"
             },
             "description": "Their tickets that went to the cloud (or another machine)."
+          },
+          "waiting": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LocalForYouRun"
+            },
+            "description": "Runs parked on a question for the person (\"Waiting on you\")."
           }
         }
       },
@@ -2439,42 +4174,12 @@
         "required": [
           "grid",
           "quiet",
-          "digest",
-          "closed",
-          "max_hold_hours"
+          "digest"
         ],
         "properties": {
           "grid": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "object",
-              "additionalProperties": {
-                "type": "boolean"
-              },
-              "propertyNames": {
-                "type": "string",
-                "description": "Where a person is told.",
-                "enum": [
-                  "desktop",
-                  "push",
-                  "email",
-                  "digest"
-                ]
-              }
-            },
-            "propertyNames": {
-              "type": "string",
-              "description": "A moment a person may be told about.",
-              "enum": [
-                "plan_ready",
-                "needs_answer",
-                "started",
-                "pr_ready",
-                "fixed",
-                "limit",
-                "failed"
-              ]
-            }
+            "$ref": "#/components/schemas/BTreeMap",
+            "description": "Moment by channel. Read leniently: a moment or channel CoderHelm no\nlonger offers is dropped, a moment missing gets its defaults."
           },
           "quiet": {
             "$ref": "#/components/schemas/Quiet"
@@ -2482,25 +4187,9 @@
           "digest": {
             "$ref": "#/components/schemas/Digest"
           },
-          "closed": {
-            "$ref": "#/components/schemas/Closed"
-          },
-          "hold_until": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "`HH:MM` in the person's time zone, for `hold_until`."
-          },
-          "max_hold_hours": {
-            "type": "integer",
-            "format": "int32",
-            "description": "The team's longest hold (read only; the team's policy sets it).",
-            "minimum": 0
-          },
           "time_zone": {
             "type": "string",
-            "description": "The person's IANA time zone (`Europe/Madrid`); UTC when absent."
+            "description": "The person's IANA time zone (`Europe/Madrid`). Empty until the\nsettings page saves the browser's on the first visit; UTC till then."
           },
           "version": {
             "type": "integer",
@@ -2509,6 +4198,35 @@
             "minimum": 0
           }
         }
+      },
+      "LocalReview": {
+        "type": "object",
+        "description": "The `local_review` evidence item's body.",
+        "required": [
+          "findings"
+        ],
+        "properties": {
+          "findings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LocalFinding"
+            }
+          },
+          "fixed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ids of the findings fixed."
+          },
+          "tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tokens the review session used, on the person's own Claude plan.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "LocalRunsPolicy": {
         "type": "object",
@@ -2565,6 +4283,16 @@
             "type": "integer",
             "format": "int32",
             "description": "Local fix rounds per person per day; past it, the cloud.",
+            "minimum": 0
+          },
+          "follow_through": {
+            "$ref": "#/components/schemas/FollowThrough",
+            "description": "Where follow-ups go."
+          },
+          "busy_wait_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "\"A round waiting behind another ticket goes to the cloud after\", in\nminutes.",
             "minimum": 0
           },
           "allowed_auth": {
@@ -2637,7 +4365,33 @@
             "items": {
               "type": "string"
             },
-            "description": "Command shapes people may allow on their own machines (`docker\ncompose up *`). Empty: none. Never anything on the runner's\nhard-deny list."
+            "description": "Command shapes people may allow on their own machines (`make\ntest-integration *`). Empty: none. Never anything on the runner's\nhard-deny list (`crate::commands`): saving one is refused."
+          },
+          "services": {
+            "$ref": "#/components/schemas/ServicesPolicy",
+            "description": "Local services with Docker, owned by the runner (never a command\nshape: Claude never gets `docker`). Off until an admin turns it on."
+          },
+          "data": {
+            "$ref": "#/components/schemas/DataPolicy",
+            "description": "Team data sources, infra tools and team connections in local runs,\nand people's own dev databases. All off by default."
+          },
+          "local_review": {
+            "type": "boolean",
+            "description": "The local self-review before upload (\"Review my change before it\nuploads\"): on for teams with local runs; each person can turn it\noff. Advisory: it never approves or blocks."
+          },
+          "own_setup": {
+            "$ref": "#/components/schemas/SetupPolicy",
+            "description": "\"People's own setup\": which parts of their own Claude setup people\nmay let runs use. Off until an admin turns it on."
+          },
+          "ci_reproduce": {
+            "type": "boolean",
+            "description": "CI fix rounds on a machine reproduce the failing check first (the\nrunner reads the failing job at the pull request's commit and runs\nits test step; secrets and cloud sign-ins never reach it)."
+          },
+          "evidence_max_mb": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The most a round's evidence may weigh, in MB (0 to 20; 0 takes\nnone).",
+            "minimum": 0
           }
         }
       },
@@ -2659,7 +4413,8 @@
           "held_files",
           "refused",
           "moved_to_cloud",
-          "pushed"
+          "pushed",
+          "taken_over"
         ]
       },
       "Machine": {
@@ -2732,6 +4487,28 @@
           },
           "created_at": {
             "type": "string"
+          },
+          "docker": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DockerFound",
+                "description": "Docker as the runner found it, when the person turned local\nservices on here."
+              }
+            ]
+          },
+          "setup": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SetupInventory",
+                "description": "What of the person's own Claude setup the machine has, for \"Use my\nsetup\" (names and descriptions only; shown to the person only)."
+              }
+            ]
           }
         }
       },
@@ -2779,6 +4556,32 @@
             "minimum": 0
           }
         }
+      },
+      "McpPick": {
+        "type": "object",
+        "description": "One MCP server a person picked, and the tools they picked of it.",
+        "required": [
+          "server"
+        ],
+        "properties": {
+          "server": {
+            "type": "string"
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "McpPlace": {
+        "type": "string",
+        "description": "Where an MCP server runs.",
+        "enum": [
+          "local",
+          "remote"
+        ]
       },
       "Me": {
         "type": "object",
@@ -2845,6 +4648,32 @@
           }
         }
       },
+      "Memory": {
+        "type": "object",
+        "description": "One recalled memory, as the brief carries it. `id` is the memory's own\nid: the server counts its use when the brief is delivered.",
+        "required": [
+          "id",
+          "label",
+          "kind",
+          "text"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string",
+            "description": "`M1`, `M2`..."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`pinned`, `lesson` (where a fix belonged) or `learned`."
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
       "Mode": {
         "type": "string",
         "description": "Off, or how strongly the team wants local runs.",
@@ -2854,9 +4683,101 @@
           "prefer"
         ]
       },
+      "Moment": {
+        "type": "string",
+        "description": "A moment a person may be told about.",
+        "enum": [
+          "plan_ready",
+          "needs_answer",
+          "ask_start",
+          "started",
+          "pr_ready",
+          "review_findings",
+          "ci_failed",
+          "fixed",
+          "machine_off",
+          "limit",
+          "moved_to_cloud",
+          "failed"
+        ]
+      },
+      "MyDbRules": {
+        "type": "object",
+        "description": "What the brief tells the runner about the person's own dev database:\npresent only when the team allows it and the person turned it on for\nthis machine.",
+        "required": [
+          "allowed_hosts",
+          "never_hosts",
+          "engines"
+        ],
+        "properties": {
+          "allowed_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "never_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "engines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Engine"
+            }
+          },
+          "hidden_fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The team's hidden field names (the same list the server's lookups\nhide), replaced before Claude sees a row."
+          }
+        }
+      },
+      "Narrow": {
+        "type": "object",
+        "description": "A narrower command for one failing test, as an argument list (never a\nshell line).",
+        "required": [
+          "test",
+          "argv"
+        ],
+        "properties": {
+          "test": {
+            "type": "string",
+            "description": "The failing test's name, as `failing_tests` has it."
+          },
+          "argv": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Needs": {
+        "type": "object",
+        "description": "What the job needs that never reaches a machine: names only.",
+        "properties": {
+          "secrets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "oidc": {
+            "type": "boolean"
+          },
+          "github_token": {
+            "type": "boolean"
+          }
+        }
+      },
       "Notice": {
         "type": "object",
-        "description": "A moment the machine shows as a desktop notification. Only the ticket\nkey and a fixed phrase; the runner applies the OS's preview settings.",
+        "description": "A moment a machine shows as a desktop notification: the ticket key and\nfixed words only (the lock screen may show them), and the signed-in\npage a click opens. A notification never acts.",
         "required": [
           "id",
           "kind",
@@ -2865,11 +4786,12 @@
         ],
         "properties": {
           "id": {
-            "type": "string"
+            "type": "string",
+            "description": "The moment's [`key`]; the machine shows each id once."
           },
           "kind": {
             "type": "string",
-            "description": "`needs_answer`, `finished`, `failed`, `moved_to_cloud`, `limit`,\n`upload_refused`, `check_failed`, `removed`."
+            "description": "The fixed words' code ([`words`])."
           },
           "ticket_key": {
             "type": "string"
@@ -2879,7 +4801,60 @@
           },
           "link": {
             "type": "string",
-            "description": "The signed-in page that acts on it (a notification never acts)."
+            "description": "The signed-in page a click opens."
+          },
+          "moment": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Moment"
+              }
+            ]
+          },
+          "also": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Kinds of the same run batched into this one (within [`BATCH_SECS`])."
+          }
+        }
+      },
+      "NoticeAck": {
+        "type": "object",
+        "description": "A machine's answer for one notice: shown, or why not.",
+        "required": [
+          "id",
+          "shown"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "shown": {
+            "type": "boolean",
+            "description": "The OS took the notification."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why not (`notify-send exited 1`, `notifications are off`)."
+          }
+        }
+      },
+      "NotifyHealth": {
+        "type": "object",
+        "description": "`GET /api/local-runs/notifications/health`.",
+        "required": [
+          "channels"
+        ],
+        "properties": {
+          "channels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChannelHealth"
+            }
           }
         }
       },
@@ -2924,6 +4899,10 @@
           "approved": {
             "type": "boolean",
             "description": "The person pressed Start on the dashboard: claim without asking."
+          },
+          "link": {
+            "type": "string",
+            "description": "The run's signed-in page (an \"ask before starting\" notification\nopens it)."
           }
         }
       },
@@ -2957,6 +4936,58 @@
         "properties": {
           "paused": {
             "type": "boolean"
+          }
+        }
+      },
+      "PendingFollowUp": {
+        "type": "object",
+        "description": "A follow-up round waiting for the run's machine.",
+        "required": [
+          "round",
+          "kind",
+          "state",
+          "what",
+          "asked_at"
+        ],
+        "properties": {
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "kind": {
+            "$ref": "#/components/schemas/RoundKind"
+          },
+          "state": {
+            "type": "string",
+            "description": "`waiting_for_machine` (it is off), `queued_behind` (busy with\nanother ticket), `offered`, `running`."
+          },
+          "what": {
+            "type": "string",
+            "description": "What the round is for, in the server's words: \"2 review findings\",\n\"CI fix\", \"@coderhelm ask from Sam Lee\"."
+          },
+          "asked_at": {
+            "type": "string"
+          },
+          "cloud_at": {
+            "type": "string",
+            "description": "When the cloud takes it; empty while it holds up to the team's\nlongest hold with no time set."
+          },
+          "after_ticket": {
+            "type": "string",
+            "description": "The ticket the machine is busy with, when queued behind one."
+          },
+          "ahead": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Rounds ahead of it on that machine.",
+            "minimum": 0
+          },
+          "parts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Triggers joined into this one round.",
+            "minimum": 0
           }
         }
       },
@@ -3030,6 +5061,53 @@
           "preferred_machine": {
             "$ref": "#/components/schemas/PreferredMachine",
             "description": "Which machine gets new tickets."
+          },
+          "services": {
+            "type": "object",
+            "description": "\"Docker and local services\" on each machine (device id to one\nchoice per repository), clamped to the team's bounds. Off unless\nset.",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/RepoServices"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "my_dev_database": {
+            "type": "object",
+            "description": "\"My own dev database\" on each machine (device id to on), within\nwhat the team allows. Off unless set.",
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "follow_ups": {
+            "$ref": "#/components/schemas/FollowUps",
+            "description": "\"Follow-ups on my runs\"."
+          },
+          "local_review": {
+            "type": "boolean",
+            "description": "\"Review my change before it uploads\": the local self-review. On\nunless the person turned it off (and the team allows it)."
+          },
+          "setup": {
+            "type": "object",
+            "description": "\"Use my setup\": per machine (device id), per repository\n(`owner/name`), what of the person's own setup runs may use. Off\nuntil they turn each item on.",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/components/schemas/RepoSetup"
+              },
+              "propertyNames": {
+                "type": "string"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         }
       },
@@ -3078,6 +5156,31 @@
               "$ref": "#/components/schemas/AllowedCommand"
             },
             "description": "Commands the person allowed on this machine that the team permits\n(the runner still drops anything on its hard-deny list)."
+          },
+          "notify": {
+            "$ref": "#/components/schemas/RunnerNotify",
+            "description": "The person's notification choices this machine's own notifications\nfollow (the grid's desktop column, quiet hours)."
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Grant"
+            },
+            "description": "Local services this machine may start, per repository: the team's\nblock and the person's choice, clamped. Empty: none."
+          },
+          "local_review": {
+            "type": "boolean",
+            "description": "The local self-review before upload: the person's switch and the\nteam's, both on."
+          },
+          "setup": {
+            "type": "object",
+            "description": "This machine's \"Use my setup\" picks, per repository, within the\nteam's bounds.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/RepoSetup"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         }
       },
@@ -3194,11 +5297,51 @@
               "$ref": "#/components/schemas/HeldRun"
             }
           },
+          "docker": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DockerFound",
+                "description": "Docker on this machine, when the person turned local services on\nfor a repository here."
+              }
+            ]
+          },
           "wait_secs": {
             "type": "integer",
             "format": "int64",
             "description": "How long the server may hold the poll (at most\n[`crate::LONG_POLL_SECS`]); 0 answers at once.",
             "minimum": 0
+          },
+          "acks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NoticeAck"
+            },
+            "description": "The notices it showed (or failed to) since the last poll."
+          },
+          "desktop": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DesktopHealth",
+                "description": "Whether this machine can show notifications."
+              }
+            ]
+          },
+          "setup": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SetupInventory",
+                "description": "What of the person's own Claude setup this machine has, for \"Use my\nsetup\": names and descriptions only. Sent when it changed."
+              }
+            ]
           }
         }
       },
@@ -3245,7 +5388,7 @@
             "items": {
               "$ref": "#/components/schemas/Notice"
             },
-            "description": "Desktop notifications to show once each (deduplicated by `id`)."
+            "description": "Desktop notifications to show once each (deduplicated by `id`), then\nacknowledge in the next poll's `acks`. Offered again until then, for\n[`crate::notify::OFFER_AGAIN_SECS`]."
           },
           "next_poll_ms": {
             "type": "integer",
@@ -3385,6 +5528,117 @@
           }
         ],
         "description": "Which of the person's machines gets new tickets."
+      },
+      "ProducedBy": {
+        "type": "string",
+        "description": "Who made the item.",
+        "enum": [
+          "runner",
+          "claude"
+        ]
+      },
+      "PullChoice": {
+        "type": "string",
+        "description": "Where images may come from for a person's runs.",
+        "enum": [
+          "team",
+          "never"
+        ]
+      },
+      "PushKey": {
+        "type": "object",
+        "description": "`GET /api/local-runs/push/key`: whether this install sends Web Push,\nand the team's public key (VAPID, base64url) a browser subscribes with.",
+        "required": [
+          "available"
+        ],
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "public_key": {
+            "type": "string"
+          }
+        }
+      },
+      "PushSubscribed": {
+        "type": "object",
+        "description": "A subscription kept (or removed).",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        }
+      },
+      "PushSubscription": {
+        "type": "object",
+        "description": "`POST /api/local-runs/push/subscriptions`: one browser's subscription.",
+        "required": [
+          "endpoint",
+          "p256dh",
+          "auth"
+        ],
+        "properties": {
+          "endpoint": {
+            "type": "string",
+            "description": "The browser's push service address (`https://` only)."
+          },
+          "p256dh": {
+            "type": "string",
+            "description": "The browser's P-256 public key (base64url, 65 bytes)."
+          },
+          "auth": {
+            "type": "string",
+            "description": "The browser's auth secret (base64url, 16 bytes)."
+          },
+          "label": {
+            "type": "string",
+            "description": "What the settings page names it (\"iPhone, Safari\")."
+          }
+        }
+      },
+      "QuerySummary": {
+        "type": "object",
+        "description": "The `query_summary` evidence item's fields: the shape of a query and\nits answer, never a row.",
+        "required": [
+          "source",
+          "shape",
+          "rows",
+          "ms"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "description": "`mine` (the person's own dev database) or `team:<source id>`."
+          },
+          "shape": {
+            "type": "string",
+            "description": "The query with every literal replaced by `?`."
+          },
+          "rows": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "columns": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Column"
+            }
+          },
+          "ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "engine": {
+            "type": "string",
+            "description": "The engine, for `mine`."
+          }
+        },
+        "additionalProperties": false
       },
       "Queue": {
         "type": "string",
@@ -3563,6 +5817,30 @@
           }
         }
       },
+      "Refusal": {
+        "type": "object",
+        "description": "An item the server refused, and the field that made it.",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "description": "`secret`, `trust_forged`, `producer`, `too_large`, `too_many`,\n`hash_mismatch`, `bad_field`, `kind_not_taken`, `files_not_taken`,\n`duplicate`."
+          },
+          "field": {
+            "type": "string",
+            "description": "The field (`before.tail`, `trust`), never its value."
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
       "RepoReadiness": {
         "type": "object",
         "description": "One repository the person picked for this machine, and whether it can\ntake a run here.",
@@ -3594,6 +5872,93 @@
           }
         }
       },
+      "RepoServices": {
+        "type": "object",
+        "description": "A person's choice for one repository on one machine.",
+        "required": [
+          "repo"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "on": {
+            "type": "boolean",
+            "description": "\"Start this repo's services for tests\". Off unless set."
+          },
+          "engine": {
+            "$ref": "#/components/schemas/EngineChoice"
+          },
+          "cpus": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "memory_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "disk_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "pull": {
+            "$ref": "#/components/schemas/PullChoice"
+          }
+        }
+      },
+      "RepoSetup": {
+        "type": "object",
+        "description": "What a person lets runs of one repository use on one machine. All off\nby default.",
+        "properties": {
+          "skills": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Skill ids from the machine's inventory."
+          },
+          "skill_scripts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Skills whose `scripts/` come too (\"and its scripts\")."
+          },
+          "agents": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Helper agent ids."
+          },
+          "mcp": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpPick"
+            }
+          },
+          "claude_md": {
+            "type": "boolean",
+            "description": "The person's own CLAUDE.md, read by Claude before the team's rules."
+          },
+          "toolchain_install": {
+            "type": "boolean",
+            "description": "The runner runs `mise install` before Claude starts."
+          },
+          "private_hosts": {
+            "type": "boolean",
+            "description": "Runs may reach the hosts the team lists."
+          },
+          "auto_memory": {
+            "type": "boolean",
+            "description": "The person's auto memory, read only."
+          }
+        }
+      },
       "Report": {
         "type": "object",
         "description": "`POST /api/runner/report`: a problem report the person previewed and\nagreed to send (at most 256 KB; the server scrubs it again).",
@@ -3607,6 +5972,217 @@
           "forward_to_coderhelm": {
             "type": "boolean",
             "description": "Also file it with CoderHelm support; otherwise it is kept for the\nteam's admins only."
+          }
+        }
+      },
+      "ReproBrief": {
+        "type": "object",
+        "description": "The brief.",
+        "required": [
+          "check",
+          "job"
+        ],
+        "properties": {
+          "check": {
+            "type": "string",
+            "description": "The check's name (`test (node 22)`)."
+          },
+          "job": {
+            "type": "string",
+            "description": "The job's id in the workflow (`test`)."
+          },
+          "workflow": {
+            "type": "string",
+            "description": "The workflow file (`.github/workflows/ci.yml`)."
+          },
+          "head_sha": {
+            "type": "string",
+            "description": "The commit CI ran on."
+          },
+          "matrix": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "runs_on": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "container": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServiceNeed"
+            }
+          },
+          "failing_step": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ReproStep"
+              }
+            ]
+          },
+          "earlier_steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EarlierStep"
+            }
+          },
+          "failing_tests": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "narrow": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Narrow"
+            },
+            "description": "Narrower commands for the failing tests, when the runner could be\ntold apart (vitest, jest, pytest, go test, cargo test, rspec)."
+          },
+          "tool_versions": {
+            "type": "object",
+            "description": "Tool to what CI used and where that comes from (`node` to `from\n.nvmrc: 22.11.0`).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "needs": {
+            "$ref": "#/components/schemas/Needs"
+          },
+          "reproducible": {
+            "$ref": "#/components/schemas/Reproducible"
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Skip"
+            },
+            "description": "Steps not run on a machine, and why."
+          },
+          "cannot": {
+            "type": "string",
+            "description": "Why the failing step itself can't run here, in a few words, when\n`reproducible` is `no`."
+          },
+          "instead": {
+            "type": "string",
+            "description": "What runs here instead, when the failing step can't (`pnpm build`\nfor a deploy job that builds first)."
+          },
+          "workflow_changed": {
+            "type": "boolean",
+            "description": "The pull request changed this workflow file."
+          },
+          "ci_env": {
+            "$ref": "#/components/schemas/Env",
+            "description": "CI's environment, as its log and the job say, for the \"differs\"\nview."
+          },
+          "infra_line": {
+            "type": "string",
+            "description": "The infrastructure line CI's log shows, when it shows one: a\n\"didn't reproduce\" then means a rerun on the server, not a fix."
+          },
+          "hidden_fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Field names the team hides (`email`, `ssn`): their values are\nhidden in log tails before they leave the machine."
+          }
+        }
+      },
+      "ReproStep": {
+        "type": "object",
+        "description": "The failing step, resolved.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "run": {
+            "type": "string",
+            "description": "The `run:` text with `matrix.*`, `env.*` and literal `${{ }}`\nresolved. Workflow text: data."
+          },
+          "shell": {
+            "type": "string",
+            "description": "The job's shell as GitHub writes it (`bash -e {0}`), or `bash` when\nunset on Linux and macOS."
+          },
+          "working_directory": {
+            "type": "string"
+          },
+          "env_names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The env names the step sees (job and step), never secret values."
+          },
+          "env": {
+            "type": "object",
+            "description": "Literal env values (no expression left in them), for the command's\nenvironment.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Reproducible": {
+        "type": "string",
+        "description": "Whether the failing check can be reproduced on a machine.",
+        "enum": [
+          "yes",
+          "partly",
+          "no"
+        ]
+      },
+      "ReviewNoteBody": {
+        "type": "object",
+        "required": [
+          "repo",
+          "number",
+          "findings"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "example": "acme/web"
+          },
+          "number": {
+            "type": "integer",
+            "format": "int64",
+            "example": 1287,
+            "minimum": 0
+          },
+          "head_sha": {
+            "type": "string"
+          },
+          "findings": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Each `{path, line, severity, text}`."
           }
         }
       },
@@ -3671,7 +6247,11 @@
           "coderhelm_assignee",
           "local_runs_off",
           "round_cloud_only",
-          "round_cap"
+          "round_cap",
+          "origin_machine",
+          "origin_machine_waited",
+          "origin_machine_busy_cloud",
+          "reassigned"
         ]
       },
       "RunLocal": {
@@ -3757,9 +6337,49 @@
               "$ref": "#/components/schemas/RoundView"
             }
           },
+          "repro": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ReproBrief",
+                "description": "How the current CI fix round reproduces the failing check, when it\ndoes (names of secrets only, never values)."
+              }
+            ]
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EvidenceRound"
+            },
+            "description": "Each round's evidence, newest round first. A note for people, never\na pass."
+          },
+          "differs": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Differs",
+                "description": "The machine's result and CI's disagree: passed there, failed in CI."
+              }
+            ]
+          },
           "can_choose_local": {
             "type": "boolean",
             "description": "The person viewing may choose \"Run on my machine\" / \"Wait for my\nmachine\" (they are the assignee)."
+          },
+          "follow": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FollowView",
+                "description": "Where this run's follow-ups go, and the one waiting now."
+              }
+            ]
           }
         }
       },
@@ -3779,6 +6399,74 @@
           }
         }
       },
+      "RunResult": {
+        "type": "object",
+        "required": [
+          "exit"
+        ],
+        "properties": {
+          "exit": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "passed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "failed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "skipped": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "tail": {
+            "type": "string"
+          }
+        }
+      },
+      "RunnerNotify": {
+        "type": "object",
+        "description": "The person's notification choices a machine follows for its own\nnotifications (asking before a start, started, moved, can't run).",
+        "properties": {
+          "desktop": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Moment"
+            },
+            "description": "Moments with a desktop notification on."
+          },
+          "quiet_now": {
+            "type": "boolean",
+            "description": "Quiet hours now, in the person's time zone."
+          },
+          "urgent_through": {
+            "type": "boolean",
+            "description": "Urgent moments come through quiet hours."
+          }
+        }
+      },
       "Sent": {
         "type": "object",
         "required": [
@@ -3793,6 +6481,480 @@
             "type": "string"
           }
         }
+      },
+      "ServiceNeed": {
+        "type": "object",
+        "description": "A service the job starts (`services:`).",
+        "required": [
+          "name",
+          "image"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "image": {
+            "type": "string"
+          },
+          "env": {
+            "type": "object",
+            "description": "Literal env values the job gives the service (`POSTGRES_PASSWORD:\npostgres`); anything from an expression it can't resolve here is in\n`secret_env` by name and never given a value.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "secret_env": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`ports:` as written."
+          },
+          "options": {
+            "type": "string",
+            "description": "`options:` as written (only health options are used)."
+          }
+        }
+      },
+      "ServiceRef": {
+        "type": "object",
+        "description": "A service a run used.",
+        "required": [
+          "name",
+          "image"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "image": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ServiceUse": {
+        "type": "object",
+        "description": "One service as the run page shows it.",
+        "required": [
+          "name",
+          "image",
+          "state"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "image": {
+            "type": "string"
+          },
+          "digest": {
+            "type": "string",
+            "description": "`sha256:…` when the engine says."
+          },
+          "state": {
+            "type": "string",
+            "description": "`healthy`, `running`, `starting`, `unhealthy`, `exited`, `removed`."
+          },
+          "port": {
+            "type": "string",
+            "description": "`127.0.0.1:55432`, when published."
+          },
+          "memory_mb": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Memory in use when last seen, and the most seen, in MB.",
+            "minimum": 0
+          },
+          "peak_memory_mb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "emulated": {
+            "type": "boolean",
+            "description": "The image runs under emulation (an amd64-only image on Apple\nSilicon)."
+          }
+        }
+      },
+      "ServicesPolicy": {
+        "type": "object",
+        "description": "The team's block, `local_runs.services`. Off until an admin turns it on.",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "registries": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Image patterns (`docker.io/library/*`, `ghcr.io/acme/*`). An image\noutside them is refused."
+          },
+          "builds": {
+            "type": "boolean",
+            "description": "Builds from the repository's Dockerfiles. Off: pulled images only."
+          },
+          "max_cpus": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_memory_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_disk_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Services are stopped after this long in a round, even mid-test.",
+            "minimum": 0
+          },
+          "engines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Engine"
+            },
+            "description": "Engines people may use (`docker_desktop`, `colima`, `orbstack`,\n`podman`, `docker_engine`)."
+          },
+          "require_isolated_engine": {
+            "type": "boolean",
+            "description": "Only an engine that can't see the person's files: a Colima profile\nwith only the runner's folder mounted, or Docker Desktop with\nEnhanced Container Isolation."
+          },
+          "job_container": {
+            "type": "boolean",
+            "description": "\"Run job steps in the job's own container\": a CI reproduction runs\nthe failing step inside `jobs.<id>.container`'s image (or the\nrepository's dev container) on the services' network. Off by\ndefault."
+          }
+        }
+      },
+      "ServicesUsed": {
+        "type": "object",
+        "description": "What a round's services came to: the run page's \"Local services\" panel\nand the `services` evidence item. Recorded by the runner only.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "description": "`running`, `stopped` (removed with their volumes), `refused` (the\ncheck said no), `unavailable` (no engine)."
+          },
+          "engine": {
+            "type": "string",
+            "description": "`Docker Desktop 4.52`."
+          },
+          "source": {
+            "type": "string",
+            "description": "`docker-compose.yml`, or `the job's services` for a CI job's\ngenerated fragment."
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServiceUse"
+            }
+          },
+          "limits": {
+            "$ref": "#/components/schemas/UsedLimits"
+          },
+          "minutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Minutes the services were up.",
+            "minimum": 0
+          },
+          "disk_mb": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Disk the round's images and volumes took, in MB.",
+            "minimum": 0
+          },
+          "note": {
+            "type": "string",
+            "description": "Why it was refused or unavailable, or a note (emulation, limits\nthat won't apply). One plain sentence, no paths outside the repo."
+          },
+          "ready_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Seconds from `up` to every service healthy.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionEvidence": {
+        "type": "object",
+        "required": [
+          "command",
+          "after"
+        ],
+        "properties": {
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`test_run`, the only kind a session sends."
+          },
+          "check": {
+            "type": "string",
+            "description": "The check it reproduces, such as `test (node 22)`."
+          },
+          "command": {
+            "type": "string"
+          },
+          "before": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunResult"
+              }
+            ]
+          },
+          "after": {
+            "$ref": "#/components/schemas/RunResult"
+          }
+        }
+      },
+      "SessionEvidencePost": {
+        "type": "object",
+        "description": "What `send_evidence` posts: the round it is for (the run's current one\nwhen left out) and at most 40 items.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "round": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionEvidence"
+            }
+          }
+        }
+      },
+      "SetupInventory": {
+        "type": "object",
+        "description": "What the machine has, as the runner lists it for \"Use my setup\". Names,\ndescriptions and counts only; never a file's contents.",
+        "properties": {
+          "skills": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InvItem"
+            }
+          },
+          "agents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InvItem"
+            }
+          },
+          "mcp": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InvMcp"
+            }
+          },
+          "claude_md_lines": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Lines in `~/.claude/CLAUDE.md`, when there is one.",
+            "minimum": 0
+          },
+          "memory": {
+            "type": "boolean",
+            "description": "The person has auto memory (`MEMORY.md`)."
+          },
+          "toolchains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Tool versions on the PATH (`node 22`), and whether `mise` is there."
+          },
+          "mise": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SetupKind": {
+        "type": "string",
+        "description": "A kind of item a team may allow.",
+        "enum": [
+          "skills",
+          "agents",
+          "mcp",
+          "claude_md",
+          "toolchains",
+          "memory"
+        ]
+      },
+      "SetupPolicy": {
+        "type": "object",
+        "description": "The team's bounds: \"People may use parts of their own Claude setup\".\nOff until an admin turns it on.",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "kinds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SetupKind"
+            },
+            "description": "Which kinds people may pick. Auto memory only when listed."
+          },
+          "mcp_servers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "MCP server names people may pick (`postgres-dev`); empty: none.\nOnly tools marked read-only are ever offered, whatever is listed."
+          },
+          "private_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Host patterns on the company network (`*.dev.acme.internal`) a\nperson may let runs reach; empty: none. People can't add their own."
+          }
+        }
+      },
+      "SetupUsed": {
+        "type": "object",
+        "description": "The `setup_used` evidence item's body: what of the person's setup the\nround used. No content, only names, hashes and counts.",
+        "properties": {
+          "skills": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsedItem"
+            }
+          },
+          "agents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsedItem"
+            }
+          },
+          "mcp": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsedMcp"
+            }
+          },
+          "private_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Host patterns the run was allowed to reach."
+          },
+          "claude_md": {
+            "type": "boolean"
+          },
+          "auto_memory": {
+            "type": "boolean"
+          },
+          "toolchain_install": {
+            "type": "boolean",
+            "description": "The runner ran `mise install` before Claude started."
+          },
+          "dropped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Dropped"
+            },
+            "description": "Picked items the round went on without, and why (\"linear needed a\nsign in\")."
+          }
+        },
+        "additionalProperties": false
+      },
+      "Severity": {
+        "type": "string",
+        "description": "How much a finding matters.",
+        "enum": [
+          "high",
+          "medium",
+          "low"
+        ]
+      },
+      "Skill": {
+        "type": "object",
+        "description": "An always-apply skill's text.",
+        "required": [
+          "name",
+          "text"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "Skip": {
+        "type": "object",
+        "description": "A step not run, and why.",
+        "required": [
+          "step",
+          "why"
+        ],
+        "properties": {
+          "step": {
+            "type": "string"
+          },
+          "why": {
+            "$ref": "#/components/schemas/SkipWhy"
+          },
+          "names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The names it needs (`VERCEL_TOKEN`), never values."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SkipWhy": {
+        "type": "string",
+        "description": "Why a step of the job wasn't run on the machine.",
+        "enum": [
+          "needs_secret",
+          "needs_oidc",
+          "needs_github_token",
+          "needs_services",
+          "step_output",
+          "changed_workflow",
+          "uses_action",
+          "shell",
+          "other_os",
+          "github_value"
+        ]
       },
       "Stats": {
         "type": "object",
@@ -3829,6 +6991,34 @@
           "blocked",
           "skipped"
         ]
+      },
+      "StoredItem": {
+        "type": "object",
+        "description": "An item as the server keeps it: the trust tag it set, when it came,\nand the hash of what came.",
+        "required": [
+          "item",
+          "trust",
+          "received_at",
+          "content_sha256"
+        ],
+        "properties": {
+          "item": {
+            "$ref": "#/components/schemas/Item"
+          },
+          "trust": {
+            "$ref": "#/components/schemas/Trust"
+          },
+          "received_at": {
+            "type": "string"
+          },
+          "content_sha256": {
+            "type": "string"
+          },
+          "earlier_version": {
+            "type": "boolean",
+            "description": "The item's `diff_hash` isn't the round's final upload's: it is for\nan earlier version of the change."
+          }
+        }
       },
       "Summary": {
         "oneOf": [
@@ -4183,6 +7373,25 @@
                 ]
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "The round's local services, as the runner started, saw or removed\nthem (the run page's \"Local services\" panel). Runner-made only.",
+            "required": [
+              "used",
+              "kind"
+            ],
+            "properties": {
+              "used": {
+                "$ref": "#/components/schemas/ServicesUsed"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "services"
+                ]
+              }
+            }
           }
         ],
         "description": "One summary. `kind` names the variant on the wire."
@@ -4214,6 +7423,10 @@
             "format": "int32",
             "description": "Minutes before the cloud takes a run whose machine is offline;\nabsent under `wait`.",
             "minimum": 0
+          },
+          "data": {
+            "$ref": "#/components/schemas/DataSide",
+            "description": "What the team allows for data from local runs."
           }
         }
       },
@@ -4259,6 +7472,39 @@
               "$ref": "#/components/schemas/AuthKind"
             },
             "description": "Credential kinds the team allows (empty: any)."
+          },
+          "own_setup": {
+            "$ref": "#/components/schemas/SetupPolicy",
+            "description": "\"People's own setup\": what people may let runs use. The runner\napplies it again to every pick."
+          }
+        }
+      },
+      "TestAnswer": {
+        "type": "object",
+        "description": "What a test did.",
+        "required": [
+          "sent",
+          "line"
+        ],
+        "properties": {
+          "sent": {
+            "type": "boolean"
+          },
+          "line": {
+            "type": "string",
+            "description": "One plain line: \"Sent to Dana's MacBook\" or why not."
+          }
+        }
+      },
+      "TestRequest": {
+        "type": "object",
+        "description": "`POST /api/local-runs/notifications/test`.",
+        "required": [
+          "channel"
+        ],
+        "properties": {
+          "channel": {
+            "$ref": "#/components/schemas/Channel"
           }
         }
       },
@@ -4307,6 +7553,15 @@
             "description": "Always [`crate::SCOPE`]."
           }
         }
+      },
+      "Trust": {
+        "type": "string",
+        "description": "How far an item can be trusted, shown wherever it is used.",
+        "enum": [
+          "recorded_by_runner",
+          "reported_by_claude",
+          "server_verified"
+        ]
       },
       "UploadAnswer": {
         "type": "object",
@@ -4404,14 +7659,133 @@
           }
         }
       },
+      "UsedItem": {
+        "type": "object",
+        "description": "A mirrored skill or agent, by name and a hash of its content.",
+        "required": [
+          "name",
+          "sha256"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string",
+            "description": "sha256 of the content, the first 16 hex characters."
+          },
+          "changed": {
+            "type": "boolean",
+            "description": "It changed since the person picked it (it still passed the scan)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "UsedLimits": {
+        "type": "object",
+        "description": "The limits a round ran under.",
+        "required": [
+          "cpus",
+          "memory_gb",
+          "disk_gb",
+          "max_minutes"
+        ],
+        "properties": {
+          "cpus": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "memory_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "disk_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "UsedMcp": {
+        "type": "object",
+        "description": "A mirrored MCP server, and the tools the round called.",
+        "required": [
+          "server"
+        ],
+        "properties": {
+          "server": {
+            "type": "string"
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsedTool"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "UsedTool": {
+        "type": "object",
+        "description": "An MCP tool called, and how often.",
+        "required": [
+          "name",
+          "calls"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "calls": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "Verdict": {
         "type": "string",
-        "description": "What the gate decided.",
+        "description": "What a CI reproduction came to. The words are fixed and few\n([`Verdict::words`]).",
         "enum": [
-          "accepted",
-          "held",
-          "refused"
+          "reproduced_then_passed",
+          "reproduced_still_failing",
+          "didnt_reproduce",
+          "couldnt_run"
         ]
+      },
+      "VersionNote": {
+        "type": "object",
+        "description": "A version the repository or the job asks for that differs from the\nmachine's.",
+        "required": [
+          "tool",
+          "wanted"
+        ],
+        "properties": {
+          "tool": {
+            "type": "string"
+          },
+          "have": {
+            "type": "string",
+            "description": "What this machine has (empty: not found)."
+          },
+          "wanted": {
+            "type": "string",
+            "description": "What the job or the repository uses."
+          },
+          "from": {
+            "type": "string",
+            "description": "Where `wanted` comes from (`.nvmrc`, `the job`)."
+          }
+        },
+        "additionalProperties": false
       },
       "Where": {
         "type": "string",

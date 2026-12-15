@@ -920,7 +920,9 @@ async fn an_aws_refusal_names_the_missing_permission_and_records_it_for_the_role
             .any(|k| k.contains(".html") || k.contains("skill-state")),
         "{keys:?}"
     );
-    // A failed scheduled run files its Jira ticket and its issue.
+    // A failed scheduled run files its Jira ticket, once: the skill names a
+    // Jira project, so no issue is opened besides (the team's tracker
+    // decides where an issue goes when no project is named).
     assert!(rig
         .told
         .jira
@@ -928,7 +930,7 @@ async fn an_aws_refusal_names_the_missing_permission_and_records_it_for_the_role
         .unwrap()
         .iter()
         .any(|j| j.starts_with("ticket OPS: visit-count failed")));
-    assert_eq!(rig.told.issues.lock().unwrap().len(), 1);
+    assert!(rig.told.issues.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

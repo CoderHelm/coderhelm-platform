@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use runner_api::notify::{Moment, NoticeAck};
 use runner_api::poll::{
     Command, HeldRun, LeaseVerdict, Offer, PersonState, PollRequest, PollResponse, TeamState,
 };
@@ -45,6 +46,13 @@ pub struct RunLine {
     pub task: String,
     pub minutes: u64,
     pub total_tasks: usize,
+    /// The run, its repository and round, for `coderhelm status --json`.
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub round: u32,
 }
 
 pub fn status_path() -> std::path::PathBuf {
@@ -215,17 +223,30 @@ pub fn daemon(once: bool) -> i32 {
     };
     let runner_bin = std::env::current_exe().unwrap_or_else(|_| "coderhelm".into());
     recover(&api, &cfg.device_id);
+    // What rounds left before this start (a crash, a reboot): no round is
+    // held yet, so everything the runner labelled goes.
+    std::thread::spawn(|| crate::services::sweep_now(&[]));
+    let mut sweep_clock = SweepClock::new();
+    let mut docker_found = crate::services::FoundCache::default();
 
     let mut team = TeamState::default();
     let mut person = PersonState::default();
     let mut held: HashMap<String, Held> = HashMap::new();
     let mut picture = preflight::check(&team, &cfg.repos);
     let mut last_check = Instant::now();
+    // "Use my setup": what the machine has, listed when the team allows it
+    // and again every 10 minutes (names and descriptions only).
+    let mut own_setup: Option<runner_api::setup::SetupInventory> = None;
+    let mut own_setup_at: Option<Instant> = None;
     let mut last_ok = Instant::now();
     let mut last_update_check: Option<Instant> = None;
     let mut claimed_once = false;
     let mut notified_ready: Option<Vec<Readiness>> = None;
     let mut backoff = 1u64;
+    // Notices shown (or not) since the last poll, acknowledged in the next.
+    let mut acks: Vec<NoticeAck> = Vec::new();
+    // Each held run's signed-in page (from its offer), for its own notices.
+    let mut links: HashMap<String, String> = HashMap::new();
 
     loop {
         cfg = home::Config::load();
@@ -236,6 +257,14 @@ pub fn daemon(once: bool) -> i32 {
             }
             return 0;
         }
+        // The services sweep: every hour, and first thing after a sleep.
+        if sweep_clock.due() {
+            let live: Vec<(String, u32)> = held
+                .iter()
+                .map(|(k, h)| (k.clone(), h.shared.round))
+                .collect();
+            std::thread::spawn(move || crate::services::sweep_now(&live));
+        }
         // Finished runs leave.
         let done: Vec<String> = held
             .iter()
@@ -243,6 +272,7 @@ pub fn daemon(once: bool) -> i32 {
             .map(|(k, _)| k.clone())
             .collect();
         for k in done {
+            links.remove(&k);
             if let Some(h) = held.remove(&k) {
                 let _ = h.handle.join();
             }
@@ -266,11 +296,13 @@ pub fn daemon(once: bool) -> i32 {
         }
         readiness.sort();
         readiness.dedup();
-        if notified_ready.as_ref() != Some(&readiness) {
+        // Shown once per change, outside quiet hours (held until they end).
+        if notified_ready.as_ref() != Some(&readiness) && !person.notify.quiet_now {
             if let Some(first) = readiness.iter().find(|r| **r != Readiness::PlanLimit) {
-                notify::show(
+                let _ = notify::show(
                     "CoderHelm can't use this machine",
                     &format!("{} Run: coderhelm fix", first.line()),
+                    "",
                 );
             }
             notified_ready = Some(readiness.clone());
@@ -284,6 +316,13 @@ pub fn daemon(once: bool) -> i32 {
         } else {
             slots.saturating_sub(held.len() as u32)
         };
+        if !team.own_setup.on {
+            own_setup = None;
+            own_setup_at = None;
+        } else if own_setup_at.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
+            own_setup = Some(crate::setup::inventory(&team.own_setup));
+            own_setup_at = Some(Instant::now());
+        }
         let req = PollRequest {
             protocol: PROTOCOL,
             runner_version: home::VERSION.into(),
@@ -308,6 +347,10 @@ pub fn daemon(once: bool) -> i32 {
                 })
                 .collect(),
             wait_secs: if held.is_empty() { LONG_POLL_SECS } else { 0 },
+            acks: std::mem::take(&mut acks),
+            desktop: Some(notify::health()),
+            docker: docker_found.get(!person.services.is_empty()),
+            setup: own_setup.clone(),
         };
         let sent = Instant::now();
         let resp = api.poll(&cfg.device_id, &req);
@@ -315,6 +358,11 @@ pub fn daemon(once: bool) -> i32 {
             Ok(r) => {
                 last_ok = Instant::now();
                 backoff = 1;
+                // Evidence a round couldn't send while offline, if its
+                // round still holds the lease.
+                if let Ok(k) = crate::keystore::buffer_key() {
+                    crate::evidence::flush(&api, &cfg.device_id, k);
+                }
                 r
             }
             Err(ApiError::Wipe(reason)) => {
@@ -322,6 +370,8 @@ pub fn daemon(once: bool) -> i32 {
                 return 0;
             }
             Err(e) => {
+                // Acknowledged with the next poll that goes through.
+                acks = req.acks.clone();
                 log::event("poll_failed", &[("error", &e.code())]);
                 if !held.is_empty() && last_ok.elapsed() > Duration::from_secs(LEASE_SECS as u64) {
                     // Three missed renewals: the lease lapsed on the
@@ -373,21 +423,40 @@ pub fn daemon(once: bool) -> i32 {
                 }
                 LeaseVerdict::EpochMoved => {
                     h.shared.signal(Signal::EpochMoved);
-                    notify::show(
-                        &format!("{} moved to the cloud", notify::key(&h.shared.ticket_key)),
-                        "CoderHelm's cloud is finishing it.",
+                    // The same key as the server's notice when the cloud
+                    // takes the round: shown once.
+                    let id = runner_api::notify::key(
+                        &h.shared.run_id,
+                        h.shared.round,
+                        Moment::MovedToCloud,
+                        h.shared.epoch.load(Ordering::SeqCst),
                     );
+                    if person.notify.show_now(Moment::MovedToCloud) && cfg.first_showing(&id) {
+                        let _ = cfg.save();
+                        let (t, b) =
+                            runner_api::notify::words("moved_to_cloud", &h.shared.ticket_key);
+                        let _ = notify::show(&t, &b, links.get(&l.run_id).map_or("", |s| s));
+                    }
                 }
                 LeaseVerdict::Stop => h.shared.signal(Signal::Stop),
             }
         }
         let mut cfg_changed = false;
         for n in &resp.notices {
-            if cfg.first_showing(&n.id) {
-                let (t, b) = notify::words(n);
-                notify::show(&t, b);
+            // Every notice is acknowledged: shown now, shown before (this
+            // machine's own, with the same key), or why not.
+            let shown = if cfg.first_showing(&n.id) {
                 cfg_changed = true;
-            }
+                let (t, b) = notify::words(n);
+                notify::show(&t, &b, &n.link)
+            } else {
+                Ok(())
+            };
+            acks.push(NoticeAck {
+                id: n.id.clone(),
+                shown: shown.is_ok(),
+                reason: shown.err().unwrap_or_default(),
+            });
         }
         if cfg_changed {
             let _ = cfg.save();
@@ -415,12 +484,13 @@ pub fn daemon(once: bool) -> i32 {
                 continue;
             }
             if !may_claim(offer, person.ask_before_start) {
-                if cfg.first_showing(&format!("offer:{}", offer.offer_id)) {
+                crate::runs::awaiting(offer);
+                if person.notify.show_now(Moment::AskStart)
+                    && cfg.first_showing(&format!("offer:{}", offer.offer_id))
+                {
                     let _ = cfg.save();
-                    notify::show(
-                        &format!("Start {} on this machine?", notify::key(&offer.ticket_key)),
-                        "Run: coderhelm start, or let the cloud take it.",
-                    );
+                    let (t, b) = runner_api::notify::words("ask_start", &offer.ticket_key);
+                    let _ = notify::show(&t, &b, &offer.link);
                 }
                 continue;
             }
@@ -452,15 +522,27 @@ pub fn daemon(once: bool) -> i32 {
                         device_id: cfg.device_id.clone(),
                         team: team.clone(),
                         allowed: person.allowed_commands.clone(),
+                        services: person.services.clone(),
+                        person: person.clone(),
                         runner_bin: runner_bin.clone(),
                         cfg: cfg.clone(),
                     };
                     let s2 = shared.clone();
                     let handle = std::thread::spawn(move || run::run(ctx, claimed, s2));
-                    notify::show(
-                        &format!("CoderHelm started {}", notify::key(&offer.ticket_key)),
-                        "On your machine. You can keep working.",
+                    // The same key as the server's notice of the start, which
+                    // the person's other machines show.
+                    let id = runner_api::notify::key(
+                        &offer.run_id,
+                        shared.round,
+                        Moment::Started,
+                        shared.epoch.load(Ordering::SeqCst),
                     );
+                    if person.notify.show_now(Moment::Started) && cfg.first_showing(&id) {
+                        let _ = cfg.save();
+                        let (t, b) = runner_api::notify::words("started", &offer.ticket_key);
+                        let _ = notify::show(&t, &b, &offer.link);
+                    }
+                    links.insert(offer.run_id.clone(), offer.link.clone());
                     held.insert(
                         offer.run_id.clone(),
                         Held {
@@ -522,6 +604,50 @@ pub fn daemon(once: bool) -> i32 {
     }
 }
 
+/// When the services sweep is due: hourly, or when the wall clock jumped
+/// past the monotonic one (the machine slept).
+pub struct SweepClock {
+    last: Instant,
+    wall: std::time::SystemTime,
+    mono: Instant,
+}
+
+impl SweepClock {
+    pub fn new() -> SweepClock {
+        SweepClock {
+            last: Instant::now(),
+            wall: std::time::SystemTime::now(),
+            mono: Instant::now(),
+        }
+    }
+
+    /// A sleep shows as wall time passing that the monotonic clock didn't
+    /// count (it stops while the machine sleeps).
+    pub fn slept(wall_gap: Duration, mono_gap: Duration) -> bool {
+        wall_gap > mono_gap + Duration::from_secs(120)
+    }
+
+    pub fn due(&mut self) -> bool {
+        let wall_gap = std::time::SystemTime::now()
+            .duration_since(self.wall)
+            .unwrap_or_default();
+        let woke = Self::slept(wall_gap, self.mono.elapsed());
+        self.wall = std::time::SystemTime::now();
+        self.mono = Instant::now();
+        if woke || self.last.elapsed() > Duration::from_secs(3600) {
+            self.last = Instant::now();
+            return true;
+        }
+        false
+    }
+}
+
+impl Default for SweepClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn repos_for(cfg: &home::Config, person: &PersonState) -> Vec<String> {
     if cfg.repos.is_empty() {
         person.repos.clone()
@@ -538,10 +664,11 @@ fn do_wipe(held: &mut HashMap<String, Held>, reason: &str) {
         let _ = h.handle.join();
     }
     wipe::wipe(reason, false);
-    notify::show(
-        "This machine was removed",
-        "CoderHelm deleted its repo copies.",
-    );
+    // The rounds' services were stopped with their rounds; anything else
+    // the runner labelled goes too.
+    crate::services::sweep_now(&[]);
+    let (t, b) = runner_api::notify::words("removed", "");
+    let _ = notify::show(&t, &b, "");
 }
 
 fn write_status(
@@ -573,6 +700,9 @@ fn write_status(
                     .clone(),
                 minutes: h.shared.started.elapsed().as_secs() / 60,
                 total_tasks: h.total_tasks,
+                run_id: h.shared.run_id.clone(),
+                repo: h.shared.repo.clone(),
+                round: h.shared.round,
             })
             .collect(),
         connected,
@@ -585,6 +715,15 @@ fn write_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sleep_is_a_wall_clock_jump_the_monotonic_clock_missed() {
+        let m = Duration::from_secs(30);
+        assert!(!SweepClock::slept(Duration::from_secs(31), m));
+        assert!(SweepClock::slept(Duration::from_secs(3 * 3600), m));
+        let mut c = SweepClock::new();
+        assert!(!c.due());
+    }
     use runner_api::run::RoundKind;
 
     fn offer(approved: bool) -> Offer {
@@ -597,6 +736,7 @@ mod tests {
             repo: "larkspur/checkout".into(),
             expires_at: "2026-12-14T10:02:00Z".into(),
             approved,
+            link: String::new(),
         }
     }
 

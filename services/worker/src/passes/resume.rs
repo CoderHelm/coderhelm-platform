@@ -1415,7 +1415,7 @@ const ERROR_WINDOW_LINES: usize = 80;
 /// suite, a deploy) fails mid-log and then runs its upload and comment
 /// steps, so a head-and-tail cut showed only those and the fixer read the
 /// wrong part. Logs without markers keep the head and the tail.
-fn focus_failing_log(log: &str, budget: usize) -> String {
+pub(crate) fn focus_failing_log(log: &str, budget: usize) -> String {
     let lines: Vec<&str> = log.lines().collect();
     let marks: Vec<usize> = lines
         .iter()
@@ -2704,7 +2704,15 @@ pub async fn run(
             .await?;
             return Ok(());
         }
-        let infra = looks_infra(&logs);
+        // A machine that ran the failing check three times and saw it pass
+        // (or saw no failure and CI's log shows an infrastructure line)
+        // asks for one rerun on the server, never a fix.
+        let infra = looks_infra(&logs).or(super::local_run::evidence::take_rerun_reason(
+            state,
+            &msg.team_id,
+            &msg.run_id,
+        )
+        .await);
         let (judgement, touch) = super::flaky::judge(
             state,
             &github,
@@ -5234,7 +5242,7 @@ async fn run_fix_round(
                 &msg.run_id,
                 pr.branch,
                 kind,
-                &round.feedback,
+                super::local_run::fix_brief::FixSource::text(&round.feedback),
                 scope,
                 "",
                 &crate::models::WorkerMessage::Resume(msg.clone()),
@@ -7768,6 +7776,27 @@ async fn record_fix_progress(
     };
     let _ = update.send().await;
     halt
+}
+
+/// One more CI fix cycle on the run's checkpoint, for a fix round that ran
+/// somewhere else than this loop (a person's machine), so the cycle cap
+/// (`MAX_CI_FIX_CYCLES`) counts rounds on both executors. Only a run that
+/// has a checkpoint counts it.
+pub(crate) async fn count_ci_cycle(state: &WorkerState, team_id: &str, run_id: &str) {
+    if state.config.checkpoints_table_name.is_empty() {
+        return;
+    }
+    let _ = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.checkpoints_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("sk", attr_s(&format!("RUN#{run_id}")))
+        .update_expression("ADD review_cycle :one")
+        .condition_expression("attribute_exists(sk)")
+        .expression_attribute_values(":one", AttributeValue::N("1".into()))
+        .send()
+        .await;
 }
 
 async fn load_cycle_from_checkpoint(state: &WorkerState, team_id: &str, run_id: &str) -> usize {
