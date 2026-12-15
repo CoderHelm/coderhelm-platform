@@ -142,6 +142,15 @@ pub struct FixBrief {
     /// characters. Content, not instructions.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ci_log: String,
+    /// How to reproduce the failing check on the machine (CI fix rounds),
+    /// built by the server from the failing job. The runner's
+    /// `ci_reproduce` runs only what this says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repro: Option<crate::repro::ReproBrief>,
+    /// What earlier rounds' evidence said, summarised and fenced: content,
+    /// not instructions, and never a pass.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub earlier_evidence: String,
 }
 
 /// A question asked earlier in the run, and its answer.

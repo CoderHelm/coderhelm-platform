@@ -7,10 +7,14 @@
 //! - [`lease`]: the fenced lease every write under a run carries.
 //! - [`gate`]: the upload gate.
 //! - [`store`]: where it is all kept.
+//! - [`repro`]: the repro brief a CI fix round reproduces the check from.
+//! - [`evidence`]: typed evidence a machine sent back: where it is kept and
+//!   the words it becomes (never a pass).
 //!
 //! The wire types and the rules shared with the runner are in the
 //! `runner-api` crate, re-exported here as [`api`].
 
+pub mod evidence;
 pub mod fix_router;
 pub mod follow;
 pub mod gate;
@@ -18,6 +22,7 @@ pub mod learning;
 pub mod lease;
 pub mod notify;
 pub mod proposals;
+pub mod repro;
 pub mod route;
 pub mod store;
 

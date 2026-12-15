@@ -25,10 +25,10 @@ use crate::AppState;
 
 pub(super) const TEAM: &str = "TEAM#larkspur";
 pub(super) const PRIYA: &str = "USER#priya";
-const SAM: &str = "USER#sam";
-const ADMIN: &str = "USER#dana";
+pub(super) const SAM: &str = "USER#sam";
+pub(super) const ADMIN: &str = "USER#dana";
 pub(super) const REPO: &str = "larkspur/checkout";
-const BASE: &str = "1111111111111111111111111111111111111111";
+pub(super) const BASE: &str = "1111111111111111111111111111111111111111";
 
 pub(super) async fn read(r: Response) -> (StatusCode, Value) {
     let status = r.status();
@@ -44,7 +44,7 @@ pub(super) fn claims(sub: &str, role: &str, login: Option<&str>) -> Claims {
     .unwrap()
 }
 
-fn member(f: &fake_aws::Fake, sub: &str, role: &str, login: Option<&str>, status: &str) {
+pub(super) fn member(f: &fake_aws::Fake, sub: &str, role: &str, login: Option<&str>, status: &str) {
     let mut item = vec![
         ("pk", json!(TEAM)),
         ("sk", json!(sub)),
@@ -153,7 +153,7 @@ pub(super) async fn seed_run(f: &fake_aws::Fake, state: &Arc<AppState>, run: &st
         .unwrap();
 }
 
-fn commit(path: &str, body: &str) -> Vec<UploadCommit> {
+pub(super) fn commit(path: &str, body: &str) -> Vec<UploadCommit> {
     vec![UploadCommit {
         message: "Show the order total".into(),
         files: vec![FileChange {
@@ -164,7 +164,7 @@ fn commit(path: &str, body: &str) -> Vec<UploadCommit> {
     }]
 }
 
-fn diff_event(seq: u64, commits: &[UploadCommit]) -> Event {
+pub(super) fn diff_event(seq: u64, commits: &[UploadCommit]) -> Event {
     Event {
         seq,
         at: super::rfc(super::now()),
@@ -175,7 +175,7 @@ fn diff_event(seq: u64, commits: &[UploadCommit]) -> Event {
     }
 }
 
-async fn post_events(
+pub(super) async fn post_events(
     state: &Arc<AppState>,
     tok: &str,
     run: &str,

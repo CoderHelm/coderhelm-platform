@@ -264,6 +264,39 @@ impl Api {
         self.call(dev, &format!("/api/runner/runs/{}/upload", seg(run_id)), b)
     }
 
+    /// Typed evidence for the round, as multipart: one `meta` JSON part
+    /// (no file parts: the server doesn't take them yet).
+    pub fn evidence(
+        &self,
+        dev: &str,
+        run_id: &str,
+        b: &runner_api::evidence::EvidencePost,
+    ) -> Result<runner_api::evidence::EvidenceAnswer, ApiError> {
+        let (content_type, body) = evidence_body(b);
+        let path = format!("/api/runner/runs/{}/evidence", seg(run_id));
+        let mut fresh = false;
+        loop {
+            let tok = self.token(dev, fresh)?;
+            let r = self
+                .http
+                .post(self.url(&path))
+                .bearer_auth(&tok)
+                .header(VERSION_HEADER, home::VERSION)
+                .header("content-type", content_type.clone())
+                .body(body.clone())
+                .send()
+                .map_err(|e| ApiError::Net(e.without_url().to_string()))?;
+            match Self::read(r) {
+                Err(ApiError::Refused { status: 401, body })
+                    if body.code == ErrorCode::Unauthorized && !fresh =>
+                {
+                    fresh = true;
+                }
+                other => return other,
+            }
+        }
+    }
+
     pub fn finish(&self, dev: &str, run_id: &str, b: &FinishRequest) -> Result<Finished, ApiError> {
         self.call(dev, &format!("/api/runner/runs/{}/finish", seg(run_id)), b)
     }
@@ -315,6 +348,19 @@ fn seg(id: &str) -> String {
     id.chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         .collect()
+}
+
+/// The multipart body of an evidence post: its content type and bytes.
+pub fn evidence_body(b: &runner_api::evidence::EvidencePost) -> (String, Vec<u8>) {
+    let boundary = format!("coderhelm-{}", hex::encode(rand::random::<[u8; 12]>()));
+    let meta = serde_json::to_vec(b).unwrap_or_default();
+    let mut body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"meta\"\r\nContent-Type: application/json\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(&meta);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@
 
 pub(crate) mod brain;
 pub(crate) mod digest;
+pub(crate) mod evidence;
 pub(crate) mod fix_brief;
 pub(crate) mod fix_route;
 pub(crate) mod hand_off;

@@ -377,6 +377,88 @@
         }
       }
     },
+    "/api/runner/runs/{run_id}/evidence": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "Typed evidence for a round: checked, scanned, bound to the lease, kept\nas a note for people (never a pass).",
+        "operationId": "evidence",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "multipart/form-data: a `meta` part with this JSON, and up to 4 file parts (refused for now)",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvidencePost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvidenceAnswer"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "epoch_moved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/runner/runs/{run_id}/finish": {
       "post": {
         "tags": [
@@ -1426,7 +1508,7 @@
         "properties": {
           "shape": {
             "type": "string",
-            "description": "A `Bash(...)` rule body, as `docker compose up *`."
+            "description": "A `Bash(...)` rule body, as `make test-integration *`. Never one\nwhose first word is hard-denied (`crate::commands`)."
           },
           "repo": {
             "type": "string",
@@ -1875,6 +1957,71 @@
           }
         }
       },
+      "Differs": {
+        "type": "object",
+        "description": "\"Passed on the machine, failed in CI\": the two environments side by\nside and the likeliest difference.",
+        "required": [
+          "round",
+          "check",
+          "local",
+          "ci",
+          "local_passed",
+          "local_runs",
+          "ci_failed",
+          "ci_runs",
+          "likeliest"
+        ],
+        "properties": {
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "check": {
+            "type": "string"
+          },
+          "test": {
+            "type": "string",
+            "description": "The test that passed here and fails in CI, when one is named."
+          },
+          "local": {
+            "$ref": "#/components/schemas/Env"
+          },
+          "ci": {
+            "$ref": "#/components/schemas/Env"
+          },
+          "local_passed": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Passes out of runs on the machine (after the fix).",
+            "minimum": 0
+          },
+          "local_runs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "ci_failed": {
+            "type": "integer",
+            "format": "int32",
+            "description": "What CI saw: failed out of runs.",
+            "minimum": 0
+          },
+          "ci_runs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "likeliest": {
+            "type": "string",
+            "description": "One plain sentence: \"the time zone: the test builds a date at\nmidnight\"."
+          },
+          "likeliest_row": {
+            "type": "string",
+            "description": "The row the likeliest difference is (`tz`, `os`, a tool name)."
+          }
+        }
+      },
       "Digest": {
         "type": "object",
         "required": [
@@ -1888,6 +2035,30 @@
           "at": {
             "type": "string",
             "description": "`HH:MM` in the person's time zone."
+          }
+        }
+      },
+      "EarlierStep": {
+        "type": "object",
+        "description": "An earlier step, as the brief lists it (not run by the runner: the\nworktree is set up by the run's own commands).",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "uses": {
+            "type": "string"
+          },
+          "run": {
+            "type": "string"
+          },
+          "with": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         }
       },
@@ -1982,6 +2153,43 @@
             "type": "string"
           }
         }
+      },
+      "Env": {
+        "type": "object",
+        "description": "Where a command ran: versions, the system, the time zone and locale.",
+        "properties": {
+          "os": {
+            "type": "string",
+            "description": "`macos-15`, `ubuntu-24.04`."
+          },
+          "arch": {
+            "type": "string",
+            "description": "`arm64`, `x64`."
+          },
+          "tz": {
+            "type": "string"
+          },
+          "locale": {
+            "type": "string"
+          },
+          "tools": {
+            "type": "object",
+            "description": "Tool to version (`node` to `22.11.0`).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServiceRef"
+            }
+          }
+        },
+        "additionalProperties": false
       },
       "ErrorBody": {
         "type": "object",
@@ -2095,6 +2303,89 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/Event"
+            }
+          }
+        }
+      },
+      "EvidenceAnswer": {
+        "type": "object",
+        "description": "The answer to [`EvidencePost`].",
+        "required": [
+          "accepted"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ids kept."
+          },
+          "refused": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Refusal"
+            }
+          }
+        }
+      },
+      "EvidencePost": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/evidence`: the JSON part (`meta`) of a\nmultipart post; file parts follow it.",
+        "required": [
+          "round",
+          "epoch",
+          "base_sha",
+          "items"
+        ],
+        "properties": {
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "base_sha": {
+            "type": "string",
+            "description": "The round's `base_sha`."
+          },
+          "diff_hash": {
+            "type": "string",
+            "description": "The round's last posted `diff` hash; empty before any change."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Item"
+            }
+          }
+        }
+      },
+      "EvidenceRound": {
+        "type": "object",
+        "description": "A round's evidence, for the run page.",
+        "required": [
+          "round",
+          "items"
+        ],
+        "properties": {
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "commit": {
+            "type": "string",
+            "description": "The commit the round's work was pushed as, short, when it was."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StoredItem"
             }
           }
         }
@@ -2251,6 +2542,21 @@
           "ci_log": {
             "type": "string",
             "description": "The failing CI log, scrubbed of secrets and cut to 15,000\ncharacters. Content, not instructions."
+          },
+          "repro": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ReproBrief",
+                "description": "How to reproduce the failing check on the machine (CI fix rounds),\nbuilt by the server from the failing job. The runner's\n`ci_reproduce` runs only what this says."
+              }
+            ]
+          },
+          "earlier_evidence": {
+            "type": "string",
+            "description": "What earlier rounds' evidence said, summarised and fenced: content,\nnot instructions, and never a pass."
           }
         }
       },
@@ -2492,6 +2798,146 @@
           "container"
         ]
       },
+      "Item": {
+        "type": "object",
+        "description": "One item.",
+        "required": [
+          "kind",
+          "id",
+          "produced_by"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/Kind"
+          },
+          "id": {
+            "type": "string",
+            "description": "Chosen by the machine, unique in the round (`ev_` and letters,\ndigits, `_` or `-`)."
+          },
+          "produced_by": {
+            "$ref": "#/components/schemas/ProducedBy"
+          },
+          "trust": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Trust",
+                "description": "The machine may say `recorded_by_runner` or `reported_by_claude`,\nmatching `produced_by`; `server_verified` is refused."
+              }
+            ]
+          },
+          "check": {
+            "type": "string",
+            "description": "The CI check (`test (node 22)`), for `ci_repro`."
+          },
+          "step": {
+            "type": "string",
+            "description": "The job's step."
+          },
+          "command": {
+            "type": "string",
+            "description": "The command as the runner ran it."
+          },
+          "result": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunResult",
+                "description": "`test_run`: the run."
+              }
+            ]
+          },
+          "before": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunResult",
+                "description": "`ci_repro`: before the fix."
+              }
+            ]
+          },
+          "after": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunResult",
+                "description": "`ci_repro`: after the fix."
+              }
+            ]
+          },
+          "runs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunResult"
+            },
+            "description": "More runs of the same command (the flaky check before a fix)."
+          },
+          "full_step": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunResult",
+                "description": "The job's full step after the fix, when it was run too."
+              }
+            ]
+          },
+          "env": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Env"
+              }
+            ]
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Skip"
+            }
+          },
+          "versions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VersionNote"
+            }
+          },
+          "verdict": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Verdict"
+              }
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why it couldn't run, for [`Verdict::CouldntRun`]."
+          },
+          "diff_hash": {
+            "type": "string",
+            "description": "The change `after` ran on (the round's `diff` hash); an item whose\nhash isn't the final upload's is \"for an earlier version\"."
+          },
+          "file": {
+            "type": "string",
+            "description": "The name of the post's file part this item describes (refused for\nnow: [`FILES_NOT_TAKEN`])."
+          }
+        },
+        "additionalProperties": false
+      },
       "KillSwitch": {
         "type": "object",
         "description": "`POST /api/local-runs/kill`.",
@@ -2503,6 +2949,21 @@
             "type": "boolean"
           }
         }
+      },
+      "Kind": {
+        "type": "string",
+        "description": "What an item is.",
+        "enum": [
+          "test_run",
+          "ci_repro",
+          "services",
+          "screenshot",
+          "e2e_trace",
+          "query_summary",
+          "perf",
+          "local_review",
+          "setup_used"
+        ]
       },
       "LearningFinding": {
         "type": "object",
@@ -2929,7 +3390,17 @@
             "items": {
               "type": "string"
             },
-            "description": "Command shapes people may allow on their own machines (`docker\ncompose up *`). Empty: none. Never anything on the runner's\nhard-deny list."
+            "description": "Command shapes people may allow on their own machines (`make\ntest-integration *`). Empty: none. Never anything on the runner's\nhard-deny list (`crate::commands`): saving one is refused."
+          },
+          "ci_reproduce": {
+            "type": "boolean",
+            "description": "CI fix rounds on a machine reproduce the failing check first (the\nrunner reads the failing job at the pull request's commit and runs\nits test step; secrets and cloud sign-ins never reach it)."
+          },
+          "evidence_max_mb": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The most a round's evidence may weigh, in MB (0 to 20; 0 takes\nnone).",
+            "minimum": 0
           }
         }
       },
@@ -3171,6 +3642,44 @@
           "allow",
           "prefer"
         ]
+      },
+      "Narrow": {
+        "type": "object",
+        "description": "A narrower command for one failing test, as an argument list (never a\nshell line).",
+        "required": [
+          "test",
+          "argv"
+        ],
+        "properties": {
+          "test": {
+            "type": "string",
+            "description": "The failing test's name, as `failing_tests` has it."
+          },
+          "argv": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Needs": {
+        "type": "object",
+        "description": "What the job needs that never reaches a machine: names only.",
+        "properties": {
+          "secrets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "oidc": {
+            "type": "boolean"
+          },
+          "github_token": {
+            "type": "boolean"
+          }
+        }
       },
       "Notice": {
         "type": "object",
@@ -3760,6 +4269,14 @@
         ],
         "description": "Which of the person's machines gets new tickets."
       },
+      "ProducedBy": {
+        "type": "string",
+        "description": "Who made the item.",
+        "enum": [
+          "runner",
+          "claude"
+        ]
+      },
       "Queue": {
         "type": "string",
         "description": "Many tickets for one person's machine at once.",
@@ -3937,6 +4454,30 @@
           }
         }
       },
+      "Refusal": {
+        "type": "object",
+        "description": "An item the server refused, and the field that made it.",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "description": "`secret`, `trust_forged`, `producer`, `too_large`, `too_many`,\n`hash_mismatch`, `bad_field`, `kind_not_taken`, `files_not_taken`,\n`duplicate`."
+          },
+          "field": {
+            "type": "string",
+            "description": "The field (`before.tail`, `trust`), never its value."
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
       "RepoReadiness": {
         "type": "object",
         "description": "One repository the person picked for this machine, and whether it can\ntake a run here.",
@@ -3983,6 +4524,187 @@
             "description": "Also file it with CoderHelm support; otherwise it is kept for the\nteam's admins only."
           }
         }
+      },
+      "ReproBrief": {
+        "type": "object",
+        "description": "The brief.",
+        "required": [
+          "check",
+          "job"
+        ],
+        "properties": {
+          "check": {
+            "type": "string",
+            "description": "The check's name (`test (node 22)`)."
+          },
+          "job": {
+            "type": "string",
+            "description": "The job's id in the workflow (`test`)."
+          },
+          "workflow": {
+            "type": "string",
+            "description": "The workflow file (`.github/workflows/ci.yml`)."
+          },
+          "head_sha": {
+            "type": "string",
+            "description": "The commit CI ran on."
+          },
+          "matrix": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "runs_on": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "container": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServiceNeed"
+            }
+          },
+          "failing_step": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ReproStep"
+              }
+            ]
+          },
+          "earlier_steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EarlierStep"
+            }
+          },
+          "failing_tests": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "narrow": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Narrow"
+            },
+            "description": "Narrower commands for the failing tests, when the runner could be\ntold apart (vitest, jest, pytest, go test, cargo test, rspec)."
+          },
+          "tool_versions": {
+            "type": "object",
+            "description": "Tool to what CI used and where that comes from (`node` to `from\n.nvmrc: 22.11.0`).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "needs": {
+            "$ref": "#/components/schemas/Needs"
+          },
+          "reproducible": {
+            "$ref": "#/components/schemas/Reproducible"
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Skip"
+            },
+            "description": "Steps not run on a machine, and why."
+          },
+          "cannot": {
+            "type": "string",
+            "description": "Why the failing step itself can't run here, in a few words, when\n`reproducible` is `no`."
+          },
+          "instead": {
+            "type": "string",
+            "description": "What runs here instead, when the failing step can't (`pnpm build`\nfor a deploy job that builds first)."
+          },
+          "workflow_changed": {
+            "type": "boolean",
+            "description": "The pull request changed this workflow file."
+          },
+          "ci_env": {
+            "$ref": "#/components/schemas/Env",
+            "description": "CI's environment, as its log and the job say, for the \"differs\"\nview."
+          },
+          "infra_line": {
+            "type": "string",
+            "description": "The infrastructure line CI's log shows, when it shows one: a\n\"didn't reproduce\" then means a rerun on the server, not a fix."
+          },
+          "hidden_fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Field names the team hides (`email`, `ssn`): their values are\nhidden in log tails before they leave the machine."
+          }
+        }
+      },
+      "ReproStep": {
+        "type": "object",
+        "description": "The failing step, resolved.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "run": {
+            "type": "string",
+            "description": "The `run:` text with `matrix.*`, `env.*` and literal `${{ }}`\nresolved. Workflow text: data."
+          },
+          "shell": {
+            "type": "string",
+            "description": "The job's shell as GitHub writes it (`bash -e {0}`), or `bash` when\nunset on Linux and macOS."
+          },
+          "working_directory": {
+            "type": "string"
+          },
+          "env_names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The env names the step sees (job and step), never secret values."
+          },
+          "env": {
+            "type": "object",
+            "description": "Literal env values (no expression left in them), for the command's\nenvironment.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Reproducible": {
+        "type": "string",
+        "description": "Whether the failing check can be reproduced on a machine.",
+        "enum": [
+          "yes",
+          "partly",
+          "no"
+        ]
       },
       "RoundKind": {
         "type": "string",
@@ -4135,6 +4857,35 @@
               "$ref": "#/components/schemas/RoundView"
             }
           },
+          "repro": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ReproBrief",
+                "description": "How the current CI fix round reproduces the failing check, when it\ndoes (names of secrets only, never values)."
+              }
+            ]
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EvidenceRound"
+            },
+            "description": "Each round's evidence, newest round first. A note for people, never\na pass."
+          },
+          "differs": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Differs",
+                "description": "The machine's result and CI's disagree: passed there, failed in CI."
+              }
+            ]
+          },
           "can_choose_local": {
             "type": "boolean",
             "description": "The person viewing may choose \"Run on my machine\" / \"Wait for my\nmachine\" (they are the assignee)."
@@ -4168,6 +4919,48 @@
           }
         }
       },
+      "RunResult": {
+        "type": "object",
+        "description": "One run of a command.",
+        "required": [
+          "exit"
+        ],
+        "properties": {
+          "exit": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "passed": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "failed": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "skipped": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "tail": {
+            "type": "string",
+            "description": "The last lines of the output, redacted ([`tail_of`])."
+          },
+          "tail_sha256": {
+            "type": "string",
+            "description": "sha256 of `tail`, hex."
+          }
+        },
+        "additionalProperties": false
+      },
       "Sent": {
         "type": "object",
         "required": [
@@ -4182,6 +4975,39 @@
             "type": "string"
           }
         }
+      },
+      "ServiceNeed": {
+        "type": "object",
+        "description": "A service the job starts (`services:`).",
+        "required": [
+          "name",
+          "image"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "image": {
+            "type": "string"
+          }
+        }
+      },
+      "ServiceRef": {
+        "type": "object",
+        "description": "A service a run used.",
+        "required": [
+          "name",
+          "image"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "image": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "Skill": {
         "type": "object",
@@ -4198,6 +5024,46 @@
             "type": "string"
           }
         }
+      },
+      "Skip": {
+        "type": "object",
+        "description": "A step not run, and why.",
+        "required": [
+          "step",
+          "why"
+        ],
+        "properties": {
+          "step": {
+            "type": "string"
+          },
+          "why": {
+            "$ref": "#/components/schemas/SkipWhy"
+          },
+          "names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The names it needs (`VERCEL_TOKEN`), never values."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SkipWhy": {
+        "type": "string",
+        "description": "Why a step of the job wasn't run on the machine.",
+        "enum": [
+          "needs_secret",
+          "needs_oidc",
+          "needs_github_token",
+          "needs_services",
+          "step_output",
+          "changed_workflow",
+          "uses_action",
+          "shell",
+          "other_os",
+          "github_value"
+        ]
       },
       "Stats": {
         "type": "object",
@@ -4234,6 +5100,34 @@
           "blocked",
           "skipped"
         ]
+      },
+      "StoredItem": {
+        "type": "object",
+        "description": "An item as the server keeps it: the trust tag it set, when it came,\nand the hash of what came.",
+        "required": [
+          "item",
+          "trust",
+          "received_at",
+          "content_sha256"
+        ],
+        "properties": {
+          "item": {
+            "$ref": "#/components/schemas/Item"
+          },
+          "trust": {
+            "$ref": "#/components/schemas/Trust"
+          },
+          "received_at": {
+            "type": "string"
+          },
+          "content_sha256": {
+            "type": "string"
+          },
+          "earlier_version": {
+            "type": "boolean",
+            "description": "The item's `diff_hash` isn't the round's final upload's: it is for\nan earlier version of the change."
+          }
+        }
       },
       "Summary": {
         "oneOf": [
@@ -4713,6 +5607,15 @@
           }
         }
       },
+      "Trust": {
+        "type": "string",
+        "description": "How far an item can be trusted, shown wherever it is used.",
+        "enum": [
+          "recorded_by_runner",
+          "reported_by_claude",
+          "server_verified"
+        ]
+      },
       "UploadAnswer": {
         "type": "object",
         "description": "The answer to [`UploadRequest`].",
@@ -4811,12 +5714,39 @@
       },
       "Verdict": {
         "type": "string",
-        "description": "What the gate decided.",
+        "description": "What a CI reproduction came to. The words are fixed and few\n([`Verdict::words`]).",
         "enum": [
-          "accepted",
-          "held",
-          "refused"
+          "reproduced_then_passed",
+          "reproduced_still_failing",
+          "didnt_reproduce",
+          "couldnt_run"
         ]
+      },
+      "VersionNote": {
+        "type": "object",
+        "description": "A version the repository or the job asks for that differs from the\nmachine's.",
+        "required": [
+          "tool",
+          "wanted"
+        ],
+        "properties": {
+          "tool": {
+            "type": "string"
+          },
+          "have": {
+            "type": "string",
+            "description": "What this machine has (empty: not found)."
+          },
+          "wanted": {
+            "type": "string",
+            "description": "What the job or the repository uses."
+          },
+          "from": {
+            "type": "string",
+            "description": "Where `wanted` comes from (`.nvmrc`, `the job`)."
+          }
+        },
+        "additionalProperties": false
       },
       "Where": {
         "type": "string",

@@ -1141,6 +1141,9 @@ pub const CAPABILITIES: &[Capability] = &[
             "plugin_pkgs::set_approvers",
             "plugin_pkgs::set_enabled",
             "plugin_pkgs::uninstall",
+            // Also checked inside: a platform admin, or a self-hosted
+            // install's owner.
+            "plugin_pkgs::put_flag",
         ],
     },
     Capability {

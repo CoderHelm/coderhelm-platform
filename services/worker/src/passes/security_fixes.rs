@@ -38,6 +38,7 @@ use std::time::Instant;
 
 use aws_sdk_dynamodb::types::AttributeValue;
 use chrono::{Duration, Utc};
+use common::followup_tickets::Tracker;
 use common::security_fixes::{
     self as sec, DailySlots, Dep, Evidence, EvidenceLine, Finding, FindingState, FixUnit,
     Observation, Scope, SecurityConfig, Stage, Status, Verdict,
@@ -3697,22 +3698,47 @@ async fn issue_only(
         .title
         .replacen("fix(deps): bump", "Security: upgrade", 1);
     let body = sec::pr_body(unit, &pairs, "A major version is needed. The team chose to track major upgrades as issues instead of pull requests.");
-    let issue = cx.gh.create_issue(o, n, &title, &body).await;
+    // The team's tracker decides: a team on Jira gets a Jira ticket, never
+    // a GitHub issue; one with no project for the repo gets the reason on
+    // the finding instead.
+    let (tracker, j) =
+        super::followups::ticket_tracker(cx.state, cx.team_id, &unit.repo, Some(&cx.gh)).await;
+    let opened: Result<(String, String), String> = match &tracker {
+        Tracker::Jira { project, .. } => {
+            super::followups::open_in_jira(
+                cx.state,
+                &j,
+                project,
+                &title,
+                &body,
+                &["coderhelm-security"],
+            )
+            .await
+        }
+        Tracker::Github { .. } => cx
+            .gh
+            .create_issue(o, n, &title, &body)
+            .await
+            .map(|(num, url)| (format!("#{num}"), url))
+            .map_err(|e| e.to_string()),
+        Tracker::Comment(why) => Err(why.clone()),
+    };
     for i in members {
         let (f, st) = &mut findings[*i];
         st.hold_until = Some((Utc::now() + Duration::days(30)).to_rfc3339());
         f.updated_at = Utc::now().to_rfc3339();
         save_finding(cx.state, cx.team_id, f, st).await;
-        if let Ok((num, url)) = &issue {
-            add_event(
-                cx.state,
-                cx.team_id,
-                &f.id,
-                &format!("Issue #{num} opened (a major version is needed)"),
-                Some(url),
-            )
-            .await;
-        }
+        let (line, url) = match &opened {
+            Ok((key, url)) => (
+                format!("{key} opened (a major version is needed)"),
+                Some(url.as_str()).filter(|u| !u.is_empty()),
+            ),
+            Err(why) => (
+                format!("A major version is needed; no ticket was opened because {why}"),
+                None,
+            ),
+        };
+        add_event(cx.state, cx.team_id, &f.id, &line, url).await;
     }
 }
 
