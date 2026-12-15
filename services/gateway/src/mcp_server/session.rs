@@ -30,9 +30,12 @@ pub fn pr_of(args: &Value) -> Result<(String, u64), String> {
 /// A run id from `run`: the id, or a run page's link (`...?id=<run>`).
 pub fn run_id_of(raw: &str) -> Option<String> {
     let raw = raw.trim();
+    // A run page's link (`...?id=<run>`), or the id itself; a path is
+    // neither.
     let id = match raw.split_once("id=") {
         Some((_, rest)) => rest.split(['&', '#']).next().unwrap_or(""),
-        None => raw.rsplit('/').next().unwrap_or(raw),
+        None if raw.contains('/') => "",
+        None => raw,
     };
     let id = urlencoding::decode(id)
         .map(|c| c.into_owned())

@@ -20,7 +20,10 @@ pub const HELP: &str =
   coderhelm fix                 each problem with its fix
   coderhelm claude-login        sign in Claude for CoderHelm runs again
   coderhelm update [--rollback] check and apply a verified update now
-  coderhelm logs
+  coderhelm runs [--json]       what runs here, what waits for your yes, what ran
+  coderhelm logs <ticket> [-f] [--full]   one run's log (followed while it runs)
+  coderhelm watch               every run here, live
+  coderhelm logs                the runner's own log
   coderhelm diagnose [--save-only]
   coderhelm uninstall
 ";
@@ -384,6 +387,7 @@ pub fn status() -> i32 {
             println!("Repos: {}", parts.join(", "));
         }
     }
+    println!("Runs: coderhelm runs · a run's log: coderhelm logs <ticket> · live: coderhelm watch");
     0
 }
 

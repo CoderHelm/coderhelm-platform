@@ -427,6 +427,7 @@ pub fn daemon(once: bool) -> i32 {
                 continue;
             }
             if !may_claim(offer, person.ask_before_start) {
+                crate::runs::awaiting(offer);
                 if cfg.first_showing(&format!("offer:{}", offer.offer_id)) {
                     let _ = cfg.save();
                     notify::show(

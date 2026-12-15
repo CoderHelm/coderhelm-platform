@@ -2994,7 +2994,9 @@ mod tests {
         // The run and review tools, the knowledge tools, and the lookups a
         // runs-only connection reaches (search, fetch, list_bases), and the
         // learning tools (learning_trying, _pin, _stop, _restore), and the team rules tools.
-        assert_eq!(tools.len(), 33);
+        // Plus the plugin's five session tools (get_pr_review_brief,
+        // ci_repro_brief, send_evidence, person_review_note, takeover).
+        assert_eq!(tools.len(), 33 + 5);
         // A knowledge key sees the knowledge tools only.
         let keys = tools_for(true, &BTreeSet::new(), false);
         let names: Vec<&str> = keys["tools"]
@@ -3027,6 +3029,8 @@ mod tests {
                     | "ticket_details"
                     | "list_team_rules"
                     | "learning_trying"
+                    | "get_pr_review_brief"
+                    | "ci_repro_brief"
             );
             assert_eq!(read_only, want, "{name}");
             assert_eq!(t["annotations"]["destructiveHint"], false, "{name}");
@@ -3488,7 +3492,7 @@ mod tests {
         let all = tools_for(false, &scopes, false);
         assert_eq!(
             all["tools"].as_array().unwrap().len(),
-            26 + 3 + 4 + 7 + 4 + 4
+            26 + 3 + 4 + 7 + 4 + 4 + 5
         );
         assert!(all["tools"]
             .as_array()

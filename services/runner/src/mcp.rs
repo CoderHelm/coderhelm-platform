@@ -30,6 +30,10 @@ pub fn socket_path(run_id: &str) -> PathBuf {
 pub enum Seen {
     Step(Summary),
     Asked(u32),
+    /// One of the round's own tools answered (`ci_reproduce`,
+    /// `run_check`): its name, the first line of its answer, and whether
+    /// it was an error. For the run's log on this machine only.
+    Tool(String, String, bool),
 }
 
 /// Applies the run's rules to one JSON-RPC message from Claude: the answer
@@ -268,6 +272,18 @@ fn handle(reader: BufReader<UnixStream>, mut out: UnixStream, b: &Bridge) {
             Decision::Answer(a) => a,
             Decision::Local(m) => {
                 let a = local_answer(&m, b.local.as_ref());
+                let _ = b.seen.send(Seen::Tool(
+                    m["params"]["name"].as_str().unwrap_or("").to_string(),
+                    a["result"]["content"][0]["text"]
+                        .as_str()
+                        .or(a["error"]["message"].as_str())
+                        .unwrap_or("")
+                        .lines()
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    a["result"]["isError"].as_bool().unwrap_or(true),
+                ));
                 // A reproduction's counts show on the run page as they
                 // come, like the tests Claude runs.
                 if let Some(t) = b

@@ -1,4 +1,4 @@
-use coderhelm_runner::{cli, daemon, follow, mcp, preflight};
+use coderhelm_runner::{cli, daemon, follow, mcp, preflight, runs};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -19,7 +19,12 @@ fn main() {
         "pause" => cli::pause(true),
         "resume" => cli::pause(false),
         "start" => cli::start(rest),
-        "logs" => cli::logs(),
+        "logs" => match rest.first().filter(|a| !a.starts_with('-')) {
+            Some(key) => runs::cmd_logs(key, &rest[1..]),
+            None => cli::logs(),
+        },
+        "runs" => runs::cmd_runs(rest),
+        "watch" => runs::cmd_watch(rest),
         "diagnose" | "report" => cli::diagnose(rest),
         "uninstall" | "remove" => cli::uninstall(),
         "fix" => cli::fix(),

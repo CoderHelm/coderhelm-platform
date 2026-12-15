@@ -256,11 +256,33 @@ async fn a_takeover_fences_the_machine_out_and_the_run_waits_on_the_person() {
     assert!(t.work(TEAM, PRIYA, "RUNT1").await.unwrap().is_none());
 
     // The run waits on Priya, for a person's action.
-    let item = f.store.get("runs", TEAM, "RUNT1").unwrap();
-    assert_eq!(item["status"]["S"], "needs_input", "{item}");
-    let wait: Value = serde_json::from_str(item["waiting_on"]["S"].as_str().unwrap()).unwrap();
-    assert_eq!(wait["handback"], "person_action");
-    assert_eq!(wait["action"], "Priya Raman took over");
+    let item = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key(
+            "team_id",
+            aws_sdk_dynamodb::types::AttributeValue::S(TEAM.into()),
+        )
+        .key(
+            "run_id",
+            aws_sdk_dynamodb::types::AttributeValue::S("RUNT1".into()),
+        )
+        .send()
+        .await
+        .unwrap()
+        .item()
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        item.get("status")
+            .and_then(|v| v.as_s().ok())
+            .map(String::as_str),
+        Some("needs_input")
+    );
+    let wait = common::run_wait::WaitingOn::of_item(&item).unwrap();
+    assert_eq!(wait.handback, "person_action");
+    assert_eq!(wait.action, "Priya Raman took over");
 
     // Once: a second takeover is refused.
     let (s, _) = take(&state, priya, "RUNT1").await;
@@ -275,8 +297,9 @@ async fn a_takeover_fences_the_machine_out_and_the_run_waits_on_the_person() {
 
 #[tokio::test]
 async fn a_cloud_or_ended_run_is_not_taken_over() {
+    // One run per stand-in: the AWS stand-in keys a team's runs by team.
+    let priya = claims(PRIYA, "member", Some("priya-raman"));
     let (f, state) = setup().await;
-    seed_claimed(&f, &state, "RUNT2").await;
     f.store.put(
         "runs",
         &[
@@ -287,10 +310,10 @@ async fn a_cloud_or_ended_run_is_not_taken_over() {
             ("executor", json!("cloud")),
         ],
     );
-    let priya = claims(PRIYA, "member", Some("priya-raman"));
     let (s, v) = take(&state, priya.clone(), "RUNT3").await;
     assert_eq!(s, StatusCode::CONFLICT);
     assert!(v["message"].as_str().unwrap().contains("CoderHelm's cloud"));
+    let (f, state) = setup().await;
     f.store.put(
         "runs",
         &[
@@ -303,6 +326,7 @@ async fn a_cloud_or_ended_run_is_not_taken_over() {
     );
     let (s, _) = take(&state, priya.clone(), "RUNT4").await;
     assert_eq!(s, StatusCode::CONFLICT);
+    let (_f, state) = setup().await;
     let (s, _) = take(&state, priya, "NOPE").await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
