@@ -91,7 +91,7 @@ impl Kind {
     /// Kinds the server takes today. The others come with the build steps
     /// that produce them (services, screenshots, the local review).
     pub fn taken(self) -> bool {
-        matches!(self, Kind::TestRun | Kind::CiRepro)
+        matches!(self, Kind::TestRun | Kind::CiRepro | Kind::Services)
     }
 }
 
@@ -224,7 +224,7 @@ impl SkipWhy {
             SkipWhy::NeedsSecret => "needs the team's secrets",
             SkipWhy::NeedsOidc => "needs GitHub's sign-in to a cloud account",
             SkipWhy::NeedsGithubToken => "needs GitHub's token",
-            SkipWhy::NeedsServices => "needs services local runs don't start yet",
+            SkipWhy::NeedsServices => "needs services this machine doesn't start",
             SkipWhy::StepOutput => "reads another step's outputs",
             SkipWhy::ChangedWorkflow => {
                 "comes from a workflow this pull request changed, not yet approved by someone with write access"
@@ -366,6 +366,10 @@ pub struct Item {
     /// hash isn't the final upload's is "for an earlier version".
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub diff_hash: String,
+    /// `services`: what the round's local services came to (recorded by the
+    /// runner only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<crate::services::ServicesUsed>,
     /// The name of the post's file part this item describes (refused for
     /// now: [`FILES_NOT_TAKEN`]).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -715,6 +719,31 @@ pub fn check_item(it: &Item) -> Result<(), Refusal> {
         }
         _ => {}
     }
+    if it.kind == Kind::Services {
+        if it.produced_by != ProducedBy::Runner {
+            return Err(refusal(
+                id,
+                "producer",
+                "produced_by",
+                "Local services are recorded by the runner only.".into(),
+            ));
+        }
+        match &it.services {
+            None => {
+                return Err(refusal(
+                    id,
+                    "bad_field",
+                    "services",
+                    "A services item says what the services were.".into(),
+                ))
+            }
+            Some(u) => {
+                if let Some(why) = u.invalid() {
+                    return Err(refusal(id, "bad_field", "services", why.into()));
+                }
+            }
+        }
+    }
     if it.kind == Kind::CiRepro && it.produced_by != ProducedBy::Runner {
         return Err(refusal(
             id,
@@ -889,6 +918,7 @@ mod tests {
             verdict: Some(Verdict::ReproducedThenPassed),
             reason: String::new(),
             diff_hash: String::new(),
+            services: None,
             file: String::new(),
         }
     }

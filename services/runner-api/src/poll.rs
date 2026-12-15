@@ -91,6 +91,10 @@ pub struct PollRequest {
     pub toolchain: Vec<(String, String)>,
     #[serde(default)]
     pub held: Vec<HeldRun>,
+    /// Docker on this machine, when the person turned local services on
+    /// for a repository here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker: Option<crate::services::DockerFound>,
     /// How long the server may hold the poll (at most
     /// [`crate::LONG_POLL_SECS`]); 0 answers at once.
     #[serde(default)]
@@ -253,4 +257,8 @@ pub struct PersonState {
     /// follow (the grid's desktop column, quiet hours).
     #[serde(default)]
     pub notify: crate::notify::RunnerNotify,
+    /// Local services this machine may start, per repository: the team's
+    /// block and the person's choice, clamped. Empty: none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<crate::services::Grant>,
 }

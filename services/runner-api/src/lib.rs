@@ -44,6 +44,7 @@ pub mod progress;
 pub mod repro;
 pub mod run;
 pub mod scan;
+pub mod services;
 pub mod summary;
 pub mod upload;
 

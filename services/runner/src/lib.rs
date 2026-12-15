@@ -23,6 +23,7 @@ pub mod profile;
 pub mod prompt;
 pub mod repro;
 pub mod run;
+pub mod services;
 pub mod stream;
 pub mod unit;
 pub mod update;

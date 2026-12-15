@@ -308,8 +308,8 @@ pub fn service_label(name: &str, image: &str) -> String {
     }
 }
 
-/// The sentence for a job that needs services (local services come in a
-/// later version of local runs).
+/// The sentence for a job that needs services the machine can't start
+/// (local services are off for the repo there, or no engine runs).
 pub fn services_line(services: &[ServiceNeed]) -> String {
     let mut names: Vec<String> = Vec::new();
     for s in services {
@@ -326,7 +326,7 @@ pub fn services_line(services: &[ServiceNeed]) -> String {
             format!("{} and {last}", names.join(", "))
         }
     };
-    format!("This job needs {what}; local services aren't available in local runs yet")
+    format!("This job needs {what}, and local services are off for this repo on this machine")
 }
 
 /// Builds the brief.
@@ -382,9 +382,30 @@ pub fn build(i: &JobInput<'_>) -> ReproBrief {
             Yaml::String(s) => s.clone(),
             other => get(other, "image").and_then(ystr).unwrap_or_default(),
         };
+        let mut env = BTreeMap::new();
+        let mut secret_env = Vec::new();
+        for (k, val) in map_of(get(v, "env")) {
+            match resolve(&val, &b.matrix, &BTreeMap::new()) {
+                Ok(lit) => {
+                    env.insert(k, lit);
+                }
+                Err(_) => secret_env.push(k),
+            }
+        }
+        let ports: Vec<String> = match get(v, "ports") {
+            Some(Yaml::Sequence(s)) => s
+                .iter()
+                .filter_map(|p| ystr(p).or_else(|| p.as_u64().map(|n| n.to_string())))
+                .collect(),
+            _ => vec![],
+        };
         b.services.push(ServiceNeed {
             name: ystr(name).unwrap_or_default(),
             image: resolve(&image, &b.matrix, &BTreeMap::new()).unwrap_or(image),
+            env,
+            secret_env,
+            ports,
+            options: get(v, "options").and_then(ystr).unwrap_or_default(),
         });
     }
     b.ci_env.services = b
@@ -636,14 +657,8 @@ pub fn build(i: &JobInput<'_>) -> ReproBrief {
             },
         );
     }
-    if b.cannot.is_empty() && !b.services.is_empty() {
-        b.cannot = services_line(&b.services);
-        b.skipped.push(Skip {
-            step: b.headline(),
-            why: SkipWhy::NeedsServices,
-            names: b.services.iter().map(|s| s.name.clone()).collect(),
-        });
-    }
+    // A job's services run on the machine when its person turned local
+    // services on there; the runner says so when they didn't.
     b.reproducible = if !b.cannot.is_empty() {
         Reproducible::No
     } else if b.skipped.is_empty() {
@@ -1085,6 +1100,11 @@ jobs:
     services:
       postgres:
         image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          LICENSE_KEY: ${{ secrets.LICENSE_KEY }}
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s
       redis:
         image: redis:7
     steps:
@@ -1216,19 +1236,28 @@ jobs:
     }
 
     #[test]
-    fn a_job_with_services_is_not_reproduced_yet() {
+    fn a_job_with_services_runs_with_local_services() {
         let j = job("e2e", "End to end");
         let f = files();
         let b = build(&input(&j, &f, ""));
         assert_eq!(b.services.len(), 2);
-        assert_eq!(b.reproducible, Reproducible::No);
-        assert_eq!(
-            b.cannot,
-            "This job needs Postgres and Redis; local services aren't available in local runs yet"
-        );
-        assert!(b.skipped.iter().any(|s| s.why == SkipWhy::NeedsServices));
+        assert_eq!(b.reproducible, Reproducible::Yes);
+        assert!(b.cannot.is_empty());
+        assert!(!b.skipped.iter().any(|s| s.why == SkipWhy::NeedsServices));
         assert_eq!(b.ci_env.services[0].image, "postgres:16");
-        assert!(b.instead.is_empty());
+        // Literal env goes to the service; a secret is a name only.
+        let pg = &b.services[0];
+        assert_eq!(
+            pg.env.get("POSTGRES_PASSWORD").map(String::as_str),
+            Some("postgres")
+        );
+        assert_eq!(pg.secret_env, vec!["LICENSE_KEY".to_string()]);
+        assert_eq!(pg.ports, vec!["5432:5432".to_string()]);
+        assert!(pg.options.contains("--health-cmd"));
+        assert_eq!(
+            services_line(&b.services),
+            "This job needs Postgres and Redis, and local services are off for this repo on this machine"
+        );
     }
 
     #[test]
@@ -1360,10 +1389,11 @@ rspec ./spec/models/cart_spec.rb:12 # Cart keeps the note\n";
         let s = vec![ServiceNeed {
             name: "db".into(),
             image: "postgres:16".into(),
+            ..Default::default()
         }];
         assert_eq!(
             services_line(&s),
-            "This job needs Postgres; local services aren't available in local runs yet"
+            "This job needs Postgres, and local services are off for this repo on this machine"
         );
     }
 }

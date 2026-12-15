@@ -272,10 +272,13 @@ fn send_evidence(
     worktree: &Path,
     ob: &mut Outbox,
     local: Option<&Arc<Mutex<crate::repro::Session>>>,
+    services: Option<&Arc<Mutex<crate::services::Round>>>,
     key: [u8; 32],
     before_upload: Option<UploadKind>,
 ) -> bool {
-    let Some(session) = local else { return false };
+    if local.is_none() && services.is_none() {
+        return false;
+    }
     if let Some(kind) = before_upload {
         // The same commit the upload would make; the upload then finds
         // nothing new to commit and sends the same change.
@@ -291,10 +294,24 @@ fn send_evidence(
     } else {
         runner_api::upload::diff_hash(&commits)
     };
-    let items = session
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .items(&diff);
+    let mut items = local
+        .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).items(&diff))
+        .unwrap_or_default();
+    // What the round's services came to, recorded by the runner.
+    if let Some(item) = services.and_then(|s| {
+        let used = s.lock().unwrap_or_else(|e| e.into_inner()).used().clone();
+        let started =
+            !used.services.is_empty() || matches!(used.state.as_str(), "refused" | "unavailable");
+        let mut used = used;
+        used.redact();
+        started
+            .then(|| {
+                runner_api::services::evidence_item(&format!("ev_services_{}", c.round), &used)
+            })
+            .and_then(|v| serde_json::from_value::<runner_api::evidence::Item>(v).ok())
+    }) {
+        items.push(item);
+    }
     if items.is_empty() {
         return false;
     }
@@ -327,6 +344,9 @@ pub struct Ctx {
     pub device_id: String,
     pub team: TeamState,
     pub allowed: Vec<AllowedCommand>,
+    /// Local services this machine may start, per repository (empty:
+    /// none; the services tools aren't offered).
+    pub services: Vec<runner_api::services::Grant>,
     pub runner_bin: PathBuf,
     pub cfg: home::Config,
 }
@@ -533,11 +553,17 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         limits,
         keep_sessions: ctx.team.keep_sessions,
     };
+    // Local services, when the team and the person allow them here.
+    let services = services_for(ctx, c, &worktree, &run_dir);
+    let settings = match &services {
+        Some(_) => crate::services::with_local_binding(prof.settings()),
+        None => prof.settings(),
+    };
     let nonce = hex::encode(rand::random::<[u8; 16]>());
     let settings_file = run_dir.join("settings.json");
     let mcp_file = run_dir.join("mcp.json");
     let wrote = home::private_dir(&run_dir).is_ok()
-        && home::write_private(&settings_file, prof.settings().to_string().as_bytes()).is_ok()
+        && home::write_private(&settings_file, settings.to_string().as_bytes()).is_ok()
         && home::write_private(
             &mcp_file,
             prof.mcp_config(
@@ -569,6 +595,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     // runner in its sandbox and recorded as evidence.
     let scratch = home::work_dir().join(".scratch").join(&c.run_id);
     let local = local_tools(b, &prof.limits.commands, &worktree, &scratch);
+    if let (Some(l), Some(svc)) = (&local, &services) {
+        l.lock().unwrap_or_else(|e| e.into_inner()).services = Some(svc.clone());
+    }
 
     // The MCP bridge.
     let (seen_tx, seen_rx) = mpsc::channel();
@@ -579,6 +608,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             token: shared.token.clone(),
             api: ctx.api.clone(),
             seen: seen_tx,
+            services: services.clone(),
             local: local.clone(),
         },
     );
@@ -691,6 +721,18 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => eof = true,
         }
+        if let Some(svc) = &services {
+            let mut r = svc.lock().unwrap_or_else(|e| e.into_inner());
+            r.tick();
+            for used in r.take_events() {
+                ob.push(
+                    Summary::Services {
+                        used: Box::new(used),
+                    },
+                    true,
+                );
+            }
+        }
         while let Ok(s) = seen_rx.try_recv() {
             match s {
                 mcp::Seen::Step(sum) => {
@@ -779,6 +821,20 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     }
     let _ = child.wait();
     shared.alive.store(false, Ordering::SeqCst);
+    // The round's services go with it, volumes and all: at its end, on a
+    // lost lease, a stop, the kill switch or a wipe.
+    if let Some(svc) = &services {
+        let mut r = svc.lock().unwrap_or_else(|e| e.into_inner());
+        r.end();
+        for used in r.take_events() {
+            ob.push(
+                Summary::Services {
+                    used: Box::new(used),
+                },
+                true,
+            );
+        }
+    }
     // Anything still in the stream.
     while let Ok(line) = line_rx.try_recv() {
         for item in parser.feed(&line, (started.elapsed().as_secs() / 60) as u32) {
@@ -804,6 +860,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             &worktree,
             &mut ob,
             local.as_ref(),
+            services.as_ref(),
             key,
             Some(kind),
         );
@@ -841,6 +898,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             &worktree,
             &mut ob,
             local.as_ref(),
+            services.as_ref(),
             key,
             None,
         );
@@ -850,6 +908,52 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     ob.buffer.delete();
     cleanup(&worktree);
     end
+}
+
+/// The round's services, when the grant covers its repository.
+fn services_for(
+    ctx: &Ctx,
+    c: &Claimed,
+    worktree: &Path,
+    run_dir: &Path,
+) -> Option<Arc<Mutex<crate::services::Round>>> {
+    let grant = ctx
+        .services
+        .iter()
+        .find(|g| g.repo.eq_ignore_ascii_case(&c.brief.repo))?
+        .clone();
+    let cfg = crate::services::RoundCfg {
+        run_id: c.run_id.clone(),
+        round: c.round,
+        epoch: c.epoch,
+        repo: c.brief.repo.clone(),
+        base_sha: c.brief.base_sha.clone(),
+        worktree: worktree.to_path_buf(),
+        scratch: run_dir.join("services"),
+        root: home::root(),
+        home: home::user_home(),
+        grant,
+        // A CI fix round's job services come with the repro brief.
+        job_services: c
+            .brief
+            .fix
+            .as_ref()
+            .and_then(|f| f.repro.as_ref())
+            .map(|r| r.services.iter().map(|s| s.job_service()).collect())
+            .unwrap_or_default(),
+        compose_dir: c
+            .brief
+            .fix
+            .as_ref()
+            .and_then(|f| f.repro.as_ref())
+            .and_then(|r| r.failing_step.as_ref())
+            .and_then(|s| runner_api::paths::normal(s.working_directory.trim_start_matches("./")))
+            .unwrap_or_default(),
+    };
+    Some(Arc::new(Mutex::new(crate::services::Round::new(
+        cfg,
+        home::clone_dir(&c.brief.repo),
+    ))))
 }
 
 #[cfg(test)]
