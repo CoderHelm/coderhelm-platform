@@ -705,24 +705,8 @@ async fn land(
                     .await;
                     // The round's evidence in the pull request: its clause
                     // after the where-and-why, and what only the machine saw.
-                    super::evidence::record_pr(
-                        state,
-                        &github,
-                        team,
-                        run_id,
-                        m.round,
-                        &owner,
-                        &repo,
-                        &super::fix_route::machine_line(
-                            m.round,
-                            &label,
-                            match brief.kind {
-                                RoundKind::CiFix => "CI fix",
-                                RoundKind::ReviewFix => "review fix",
-                                _ => "a person's review",
-                            },
-                        ),
-                        &sha,
+                    super::evidence::record_unverified(
+                        state, &github, team, run_id, m.round, &owner, &repo,
                     )
                     .await;
                     super::notice(
@@ -735,12 +719,19 @@ async fn land(
                         run_id,
                     )
                     .await;
+                    let head = github
+                        .get_ref(&owner, &repo, &pr_branch)
+                        .await
+                        .unwrap_or_default();
+                    super::fix_route::landed(state, team, run_id, m.round, &label, &head, &message)
+                        .await;
                     Ok(())
                 }
                 crate::passes::round::Landed::Nothing => {
                     sets.push(("local_fix_pending", s("")));
                     t.set_run(team, run_id, &sets).await?;
                     crate::passes::round::clear(state, team, run_id).await;
+                    super::fix_route::landed(state, team, run_id, m.round, &label, "", "").await;
                     Ok(())
                 }
                 crate::passes::round::Landed::Refused(why) => Err(why),

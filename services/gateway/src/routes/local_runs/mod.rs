@@ -13,6 +13,7 @@ mod e2e;
 pub mod evidence;
 #[cfg(test)]
 mod evidence_tests;
+pub mod follow;
 pub mod mcp;
 #[cfg(test)]
 pub mod openapi;
@@ -80,6 +81,11 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/local-runs/kill", "dash::kill"),
     ("GET", "/runs/:run_id/local", "dash::run_local"),
     ("POST", "/runs/:run_id/local/where", "dash::run_where"),
+    (
+        "POST",
+        "/runs/:run_id/local/follow-up",
+        "follow::run_follow_up",
+    ),
     ("POST", "/runs/:run_id/local/held", "dash::run_held"),
     ("POST", "/runs/:run_id/local/start", "dash::run_start"),
     ("POST", "/runs/:run_id/local/rating", "dash::run_rating"),

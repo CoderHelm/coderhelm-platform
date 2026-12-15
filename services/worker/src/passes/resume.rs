@@ -5242,7 +5242,7 @@ async fn run_fix_round(
                 &msg.run_id,
                 pr.branch,
                 kind,
-                &round.feedback,
+                super::local_run::fix_brief::FixSource::text(&round.feedback),
                 scope,
                 "",
                 &crate::models::WorkerMessage::Resume(msg.clone()),

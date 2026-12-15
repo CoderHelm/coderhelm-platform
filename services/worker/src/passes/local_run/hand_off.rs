@@ -232,10 +232,7 @@ async fn offer(
     let probe =
         crate::passes::dep_fix::probe_steps(github, msg, &base_sha, plan_scope(&tasks)).await;
     let commands: Vec<String> = probe.steps.iter().map(|s| s.cmd.clone()).collect();
-    let mut rules = crate::passes::load_rules(state, msg).await;
-    if !msg.team_instructions.trim().is_empty() {
-        rules.push(msg.team_instructions.clone());
-    }
+    let rules = super::fix_brief::team_rules(state, msg).await;
     // A run that picks up answers to an earlier run's questions is offered
     // as the answer's round, with the answers in its brief.
     let kind = if msg.answers.is_empty() {
@@ -268,7 +265,10 @@ async fn offer(
         team_rules: rules,
         limits: limits(&policy.local_runs, commands),
     };
-    write_round(state, &t, msg, run_id, &brief, d, policy, person, kind).await?;
+    write_round(
+        state, &t, msg, run_id, &brief, d, policy, person, kind, None,
+    )
+    .await?;
     let _ = t
         .set_run(
             &msg.team_id,
@@ -293,6 +293,17 @@ async fn offer(
     Ok(())
 }
 
+/// What makes a waiting round a follow-up (sticky follow-through): the
+/// machine it goes to, the reason recorded when its wait ends, what started
+/// it and what it is for.
+#[derive(Debug, Clone)]
+pub(crate) struct FollowWork {
+    pub target_device: String,
+    pub late_reason: RouteReason,
+    pub triggers: Vec<String>,
+    pub what: Vec<String>,
+}
+
 /// Writes a round for the person's machines: the brief, the message the
 /// cloud goes on from, the waiting round, the route and the first check.
 #[allow(clippy::too_many_arguments)]
@@ -306,6 +317,7 @@ pub(crate) async fn write_round(
     policy: &common::agent_policy::TeamPolicy,
     person: &super::Member,
     kind: RoundKind,
+    follow: Option<&FollowWork>,
 ) -> Result<(), String> {
     let team = &msg.team_id;
     t.put_blob(&Tables::blob_key(team, run_id, brief.round, "brief"), brief)
@@ -334,6 +346,11 @@ pub(crate) async fn write_round(
         created_at: chrono::Utc::now().to_rfc3339(),
         fallback_at,
         hold_until,
+        follow_up: follow.is_some(),
+        target_device: follow.map(|f| f.target_device.clone()).unwrap_or_default(),
+        late_reason: follow.map(|f| f.late_reason),
+        triggers: follow.map(|f| f.triggers.clone()).unwrap_or_default(),
+        what: follow.map(|f| f.what.clone()).unwrap_or_default(),
         ..Default::default()
     };
     t.put_work(&w).await?;
