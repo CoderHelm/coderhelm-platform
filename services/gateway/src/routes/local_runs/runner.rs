@@ -568,7 +568,7 @@ async fn renew_held(
                     verdict: LeaseVerdict::Held,
                     epoch: h.epoch,
                     lease_until: rfc(until),
-                    run_token: run_token(state, c, &rec, team, until),
+                    run_token: run_token(state, c, &rec, team, until, &rec.repos),
                     reason: String::new(),
                 });
             }
@@ -596,8 +596,9 @@ fn run_token(
     rec: &RunRecord,
     team: &super::Team,
     until: i64,
+    repos: &[String],
 ) -> String {
-    token::issue_run(
+    token::issue_run_with_repos(
         &c.device.person_id,
         &c.device.team_id,
         &c.device.device_id,
@@ -607,6 +608,7 @@ fn run_token(
         &rec.repo,
         &rec.ticket_key,
         &team.policy.local_runs.knowledge_bases,
+        repos,
         until,
         &state.secrets.jwt_secret,
         now() as u64,
@@ -938,6 +940,7 @@ pub async fn claim(
         ("runner_person_name", s(&c.device.person_name)),
         ("runner_machine", s(&c.device.machine_name)),
         ("local_base_sha", s(&brief.base_sha)),
+        ("local_repos", s(&brief.brain.repos.join(","))),
     ];
     let lease = match t
         .claim_lease(&team_id, &run_id, &holder, w.round, w.kind(), t_now, &extra)
@@ -991,12 +994,28 @@ pub async fn claim(
     )
     .await;
     schedule_check(&state, &team_id, &run_id, w.round, lease.epoch).await;
+    // The memories in the brief reach the coder now: their use is counted
+    // here, when the machine takes the brief, never when it is written.
+    if let Some((owner, name)) = w.repo.split_once('/') {
+        common::memory_meta::record_use(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            "coder",
+            &team_id,
+            owner,
+            name,
+            &run_id,
+            &brief.ticket_title,
+            &brief.brain.memory_ids(),
+        )
+        .await;
+    }
     ok(Claimed {
         run_id: run_id.clone(),
         round: w.round,
         epoch: lease.epoch,
         lease_until: rfc(lease.until),
-        run_token: run_token(&state, &c, &rec, &team, lease.until),
+        run_token: run_token(&state, &c, &rec, &team, lease.until, &brief.brain.repos),
         clone: CloneGrant {
             url: format!("https://github.com/{owner}/{name}.git"),
             username: "x-access-token".into(),

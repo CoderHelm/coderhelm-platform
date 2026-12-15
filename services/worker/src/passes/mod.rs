@@ -1312,7 +1312,7 @@ async fn record_memory_use(
     msg: &TicketMessage,
     run_id: &str,
     mem: &crate::memory::AgentMemory,
-) -> String {
+) -> crate::memory::recall::Block {
     use crate::memory::recall::{self, Agent};
     let (team, owner, name) = (&msg.team_id, &msg.repo_owner, &msg.repo_name);
     recall::record(
@@ -1326,19 +1326,33 @@ async fn record_memory_use(
         &mem.last_recalled,
     )
     .await;
-    let coder = recall::block(Agent::Coder, &mem.last_picked);
+    // The coder's own block is counted once the coder has it
+    // ([`record_coder_memory_use`]): a run that goes to a person's machine
+    // hands its memories over in the machine's brief, counted when the
+    // machine takes it.
+    recall::block(Agent::Coder, &mem.last_picked)
+}
+
+/// Counts the coding agent's use of the memories in its block, once the
+/// cloud's coder is the one that reads them.
+async fn record_coder_memory_use(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    ids: &[String],
+) {
+    use crate::memory::recall::{self, Agent};
     recall::record(
         state,
         Agent::Coder,
-        team,
-        owner,
-        name,
+        &msg.team_id,
+        &msg.repo_owner,
+        &msg.repo_name,
         run_id,
         &msg.title,
-        &coder.ids(),
+        ids,
     )
     .await;
-    coder.text
 }
 
 async fn close_memory(state: &WorkerState, mem: Option<crate::memory::AgentMemory>) {
@@ -3241,11 +3255,13 @@ async fn run_passes(
                 .recall_context(&format!("{} {} {}", msg.title, msg.body, msg.repo_name), 5)
                 .await;
             let coder = record_memory_use(state, msg, run_id, mem).await;
-            (ctx, coder)
+            (ctx, coder.text, coder.ids())
         }
-        None => (String::new(), String::new()),
+        None => (String::new(), String::new(), Vec::new()),
     };
-    let (memory_context, coder_memory) = memory_context;
+    // The coder's memories, counted once the cloud's coder has them (not
+    // when the run goes to a person's machine: see `local_run::brain`).
+    let (memory_context, coder_memory, mut coder_memory_ids) = memory_context;
     // What outcomes taught the coder in this repository: changes merged as
     // written and ones closed, rewritten or reverted, and evidence-backed
     // lessons, for the planner; the lessons and the prompt variant the
@@ -3992,7 +4008,8 @@ async fn run_passes(
                         .recall_context(&format!("{} {} {}", msg.title, msg.body, msg.repo_name), 5)
                         .await;
                     let coder = record_memory_use(state, msg, run_id, mem).await;
-                    msg.coder_learning.push_str(&coder);
+                    msg.coder_learning.push_str(&coder.text);
+                    coder_memory_ids = coder.ids();
                     if !ctx.is_empty() {
                         triage_result.summary.push_str("\n\n");
                         triage_result.summary.push_str(&ctx);
@@ -4993,6 +5010,7 @@ async fn run_passes(
         close_memory(state, agent_memory.take()).await;
         return Ok(());
     }
+    record_coder_memory_use(state, msg, run_id, &coder_memory_ids).await;
 
     // --- Steps: a run continues while its steps make progress ---
     // A step resumes where the last one handed off (a gate after implement,

@@ -15,6 +15,7 @@ pub mod gate;
 pub mod learning;
 pub mod lease;
 pub mod notify;
+pub mod proposals;
 pub mod route;
 pub mod store;
 

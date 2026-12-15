@@ -769,6 +769,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "memory::create_memory",
             "memory::update_memory",
             "memory::delete_memory",
+            "memory_proposals::keep_proposal",
+            "memory_proposals::dismiss_proposal",
         ],
     },
     Capability {

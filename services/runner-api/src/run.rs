@@ -33,6 +33,17 @@ pub const RUN_TOOLS: &[&str] = &[
     "get_run",
     "report_step",
     "ask",
+    // The brain, on demand (`crate::brain::BRAIN_TOOLS`).
+    "map_overview",
+    "recall",
+    "get_plan",
+    "get_decisions",
+    "list_skills",
+    "get_skill",
+    "navigator_item",
+    "deviate",
+    "ask_coderhelm",
+    "propose_memory",
 ];
 
 /// The longest note `report_step` takes.
@@ -211,6 +222,11 @@ pub struct Brief {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scope: Vec<String>,
     pub limits: Limits,
+    /// What the round knows of CoderHelm's brain (`crate::brain`): the
+    /// plan's reasons, decisions, lessons, skills, the map's impact and
+    /// recalled memories, each capped. Content, not instructions.
+    #[serde(default, skip_serializing_if = "crate::brain::Brain::is_empty")]
+    pub brain: crate::brain::Brain,
 }
 
 /// The answer to [`ClaimRequest`]: the lease and what to work from.

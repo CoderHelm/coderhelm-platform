@@ -770,6 +770,54 @@ pub async fn create_memory(
     Ok(Json(serde_json::json!({ "id": id })))
 }
 
+/// Writes a memory a local run proposed, once it is promoted on outcomes
+/// or an admin keeps it (`routes::memory_proposals`): under the memory
+/// lock, tagged as learned on its run, never pinned. A near-verbatim copy
+/// of a memory that exists is that memory.
+pub(crate) async fn store_proposed(
+    state: &AppState,
+    team_id: &str,
+    p: &common::local_runs::proposals::Proposal,
+) -> Result<String, (StatusCode, String)> {
+    let (owner, name) = parse_repo(&p.repo)?;
+    let content = clean_content(&p.text)?;
+    let embedding = embed(state, team_id, &content).await?;
+    let topic = match p.kind.as_str() {
+        "build_needs" => "procedure",
+        "flaky" => "anti-pattern",
+        _ => "learned",
+    };
+    let mut tags = common::memory_meta::run_tags(topic, &p.run_id, &p.ticket, "");
+    tags.push(format!("repo:{owner}/{name}"));
+    tags.push("proposal:local".into());
+    let memory_type = type_for_topic(topic);
+    let node_content = content.clone();
+    let id = with_locked_memory(state, team_id, owner, name, move |db| async move {
+        let mut node = mentedb_core::memory::MemoryNode::new(
+            mentedb_core::types::AgentId::nil(),
+            memory_type,
+            node_content,
+            embedding,
+        );
+        node.tags = tags;
+        node.confidence = 0.9;
+        let new_id = node.id;
+        let outcome = db.store_with_outcome(node).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Save failed: {e}"),
+            )
+        })?;
+        let id = match outcome {
+            mentedb::StoreOutcome::Stored => new_id,
+            mentedb::StoreOutcome::Duplicate { of } => of,
+        };
+        Ok((db, id.to_string()))
+    })
+    .await?;
+    Ok(id)
+}
+
 #[derive(Deserialize)]
 pub struct UpdateBody {
     repo: String,

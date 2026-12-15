@@ -5061,6 +5061,27 @@ impl GitHubClient {
         self.get(&url).await
     }
 
+    /// Whether `login` can read the repository now (any collaborator
+    /// permission from read up), from GitHub's collaborator permission.
+    /// False when the login isn't a plain GitHub login or the answer can't
+    /// be read: what a person can't be shown to read is left out.
+    pub async fn can_read(&self, owner: &str, repo: &str, login: &str) -> bool {
+        let valid = !login.is_empty()
+            && login.len() <= 39
+            && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if !valid {
+            return false;
+        }
+        let url = format!("{API_BASE}/repos/{owner}/{repo}/collaborators/{login}/permission");
+        match self.get(&url).await {
+            Ok(v) => matches!(
+                v["role_name"].as_str().or(v["permission"].as_str()),
+                Some("admin" | "maintain" | "write" | "triage" | "read")
+            ),
+            Err(_) => false,
+        }
+    }
+
     /// Whether `login` has write access or higher to the repository, from
     /// GitHub's collaborator permission (the same check the comment commands
     /// make, `common::merge_gate::has_write_access`). False when the login

@@ -40,9 +40,6 @@ const MAX_MEMORY_CHARS: usize = 500;
 /// for the planner).
 pub const READ_K: usize = 5;
 
-/// Days the per-agent counts are kept.
-const AGENT_USE_DAYS: i64 = 45;
-
 impl Agent {
     pub fn id(self) -> &'static str {
         match self {
@@ -267,15 +264,12 @@ pub async fn for_agent(
     b
 }
 
-/// One agent's reads of a repository's memories on one day. `reads` is a
-/// DynamoDB reserved word, so it is named through `#reads`: written bare,
-/// DynamoDB refused this update on every run (common::dynamo_names).
-const AGENT_USE_UPDATE: &str = "ADD #reads :one, memories :n SET last_at = :now, #ttl = :ttl";
-
 /// Counts that `agent` was handed the memories `ids`: each memory's use
 /// (`common::memory_meta::usage_sk`, what the memory list shows) and the
 /// agent's reads for the day (`agent_use_sk`, what "Who uses memory"
-/// shows). Best effort: a failed count never fails the work.
+/// shows), through `common::memory_meta::record_use` (the gateway counts a
+/// local run's the same way when its brief is delivered). Best effort: a
+/// failed count never fails the work.
 #[allow(clippy::too_many_arguments)]
 pub async fn record(
     state: &WorkerState,
@@ -287,77 +281,18 @@ pub async fn record(
     title: &str,
     ids: &[String],
 ) {
-    if ids.is_empty() {
-        return;
-    }
-    let now = chrono::Utc::now();
-    let at = now.to_rfc3339();
-    let table = &state.config.settings_table_name;
-    for id in ids {
-        let res = state
-            .dynamo
-            .update_item()
-            .table_name(table)
-            .key("pk", AttributeValue::S(team_id.to_string()))
-            .key(
-                "sk",
-                AttributeValue::S(common::memory_meta::usage_sk(owner, name, id)),
-            )
-            .update_expression(
-                "ADD uses :one SET last_used_at = :now, last_run_id = :run, last_title = :title, last_agent = :agent",
-            )
-            .expression_attribute_values(":one", AttributeValue::N("1".into()))
-            .expression_attribute_values(":now", AttributeValue::S(at.clone()))
-            .expression_attribute_values(":run", AttributeValue::S(run_ref.to_string()))
-            .expression_attribute_values(
-                ":title",
-                AttributeValue::S(common::truncate_str(title, 120).to_string()),
-            )
-            .expression_attribute_values(":agent", AttributeValue::S(agent.id().to_string()))
-            .send()
-            .await;
-        if let Err(e) = res {
-            warn!(
-                run_ref,
-                error_kind = %common::aws_error::kind(&e),
-                error = %common::aws_error::detail(&e),
-                "Could not count a memory's use"
-            );
-        }
-    }
-    let day = now.format("%Y-%m-%d").to_string();
-    let ttl = (now + chrono::Duration::days(AGENT_USE_DAYS)).timestamp();
-    let res = state
-        .dynamo
-        .update_item()
-        .table_name(table)
-        .key("pk", AttributeValue::S(team_id.to_string()))
-        .key(
-            "sk",
-            AttributeValue::S(common::memory_meta::agent_use_sk(
-                owner,
-                name,
-                agent.id(),
-                &day,
-            )),
-        )
-        .update_expression(AGENT_USE_UPDATE)
-        .expression_attribute_names("#reads", "reads")
-        .expression_attribute_names("#ttl", "ttl")
-        .expression_attribute_values(":one", AttributeValue::N("1".into()))
-        .expression_attribute_values(":n", AttributeValue::N(ids.len().to_string()))
-        .expression_attribute_values(":now", AttributeValue::S(at))
-        .expression_attribute_values(":ttl", AttributeValue::N(ttl.to_string()))
-        .send()
-        .await;
-    if let Err(e) = res {
-        warn!(
-            run_ref,
-            error_kind = %common::aws_error::kind(&e),
-            error = %common::aws_error::detail(&e),
-            "Could not count the agent's memory reads"
-        );
-    }
+    common::memory_meta::record_use(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        agent.id(),
+        team_id,
+        owner,
+        name,
+        run_ref,
+        title,
+        ids,
+    )
+    .await;
 }
 
 /// A memory the reviewer found the code contradicts: kept on the memory's
@@ -471,15 +406,6 @@ pub async fn learn_from_feedback(
 mod tests {
     use super::*;
     use mentedb_core::memory::MemoryType;
-
-    #[test]
-    fn the_agent_read_count_names_no_reserved_word_bare() {
-        // Written as "ADD reads ...", DynamoDB refused it on every run.
-        assert!(common::dynamo_names::bare_reserved(AGENT_USE_UPDATE).is_empty());
-        assert!(AGENT_USE_UPDATE.contains("#reads"));
-        let src = include_str!("recall.rs");
-        assert!(src.contains(".expression_attribute_names(\"#reads\", \"reads\")"));
-    }
 
     fn p(id: &str, kind: PickKind, content: &str) -> Picked {
         Picked {

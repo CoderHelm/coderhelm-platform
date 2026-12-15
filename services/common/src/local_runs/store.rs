@@ -1224,6 +1224,9 @@ pub struct RunRecord {
     pub ticket_key: String,
     pub assignee_id: String,
     pub held_upload: String,
+    /// Other repositories the round may read (`local_repos`, from its
+    /// brief), for the run token's `repos` claim at each renewal.
+    pub repos: Vec<String>,
 }
 
 impl RunRecord {
@@ -1260,6 +1263,11 @@ impl RunRecord {
             repo: format!("{}/{}", gs(i, "repo_owner"), gs(i, "repo_name"))
                 .trim_matches('/')
                 .to_string(),
+            repos: gs(i, "local_repos")
+                .split(',')
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty())
+                .collect(),
             ticket_key: gs(i, "ticket_id"),
             assignee_id: gs(i, "assignee_id"),
             held_upload: gs(i, "local_held_upload"),

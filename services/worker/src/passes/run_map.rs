@@ -327,6 +327,28 @@ impl RunMap {
         out
     }
 
+    /// The other repositories whose code calls one file of the work's
+    /// repository (`callers_elsewhere`), lowercase: what a local run's
+    /// `repos` claim may add, each still checked against the person's
+    /// GitHub access.
+    pub fn reach_repos(&self, repo: &str, path: &str) -> Vec<String> {
+        let Some(p) = self.map_path(repo, path) else {
+            return Vec::new();
+        };
+        let Some(v) = self.with(|l| am::impact(&l.graph, &p)) else {
+            return Vec::new();
+        };
+        let mut out: Vec<String> = Vec::new();
+        for c in v["callers_elsewhere"].as_array().into_iter().flatten() {
+            if let Some(r) = c["repo"].as_str().map(str::to_ascii_lowercase) {
+                if r.contains('/') && !r.eq_ignore_ascii_case(repo) && !out.contains(&r) {
+                    out.push(r);
+                }
+            }
+        }
+        out
+    }
+
     /// Plan gaps: the planned files the map shows reaching other
     /// repositories, screens or services, when design.md has no
     /// `## Affected elsewhere` section. Sent back once with what the map

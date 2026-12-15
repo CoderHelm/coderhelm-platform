@@ -386,6 +386,16 @@ impl TeamSkills {
         skill_apply::prompt_section(&self.standards, false)
     }
 
+    /// The items given in full, as `(name, text)`: what a local run's brief
+    /// carries of the team's always-apply skills.
+    pub fn always_applied(&self) -> Vec<(String, String)> {
+        self.standards
+            .full
+            .iter()
+            .map(|s| (s.name.clone(), s.text.clone()))
+            .collect()
+    }
+
     /// The names of the items given in full, for the run's and review's
     /// pages.
     pub fn applied_names(&self) -> Vec<String> {

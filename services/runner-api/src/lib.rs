@@ -26,6 +26,7 @@
 //! - [`scan`]: the secret scan both sides run.
 //! - [`paths`]: which paths may be named or written.
 
+pub mod brain;
 pub mod enrol;
 pub mod machines;
 pub mod paths;
