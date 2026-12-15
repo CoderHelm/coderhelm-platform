@@ -1078,7 +1078,7 @@ Rules:
             &msg.run_id,
             &branch,
             kind,
-            &formatted,
+            super::local_run::fix_brief::FixSource::from_feedback(&formatted, &msg),
             changed_files.clone(),
             &msg.trigger_author,
             &crate::models::WorkerMessage::Feedback(msg.clone()),
@@ -1087,10 +1087,10 @@ Rules:
         {
             super::local_run::fix_route::Routed::Cloud => {}
             super::local_run::fix_route::Routed::Local => return Ok(()),
-            super::local_run::fix_route::Routed::Busy => {
-                let _ = send_delayed_feedback(state, &msg, 300).await;
-                return Ok(());
-            }
+            // A round works on the machine now: this feedback waits for the
+            // round after it (`fix_route::release_next`), never re-sent on a
+            // timer.
+            super::local_run::fix_route::Routed::Busy => return Ok(()),
         }
     }
     // The round writes its checkpoints to its own WIP branch; the pull

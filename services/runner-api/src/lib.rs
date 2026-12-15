@@ -25,6 +25,7 @@
 //! - [`machines`]: the dashboard's views of machines and local runs.
 //! - [`scan`]: the secret scan both sides run.
 //! - [`paths`]: which paths may be named or written.
+//! - [`summary`]: the words a fix round's tasks may carry.
 
 pub mod brain;
 pub mod enrol;
@@ -35,6 +36,7 @@ pub mod poll;
 pub mod progress;
 pub mod run;
 pub mod scan;
+pub mod summary;
 pub mod upload;
 
 use serde::{Deserialize, Serialize};

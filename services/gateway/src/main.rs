@@ -2118,6 +2118,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::local_runs::dash::run_where),
         )
         .route(
+            "/runs/:run_id/local/follow-up",
+            post(routes::local_runs::follow::run_follow_up),
+        )
+        .route(
             "/runs/:run_id/local/held",
             post(routes::local_runs::dash::run_held),
         )
