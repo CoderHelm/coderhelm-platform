@@ -2393,6 +2393,22 @@
         ],
         "type": "object"
       },
+      "FromPlan": {
+        "description": "Turning a plan into a voyage.",
+        "properties": {
+          "title": {
+            "description": "A new title; the plan's own title when missing.",
+            "examples": [
+              "Saved addresses at checkout"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "FromTickets": {
         "description": "Existing tickets to start from. They are linked, not copied.",
         "properties": {
@@ -3524,6 +3540,37 @@
           "url",
           "tracker",
           "linked"
+        ],
+        "type": "object"
+      },
+      "MadeFromPlan": {
+        "description": "The plan a voyage was made from.",
+        "properties": {
+          "chat_id": {
+            "description": "The plan chat the plan was written in, when it had one: the voyage\nlinks to it.",
+            "examples": [
+              "01JF2QD4E6G8J0K2M4P6R8T0V2"
+            ],
+            "type": "string"
+          },
+          "plan_id": {
+            "description": "The plan's id (the voyage's own id: the plan became the voyage).",
+            "examples": [
+              "01JF2Q8V5K3M7R9T1W3Y5A7C9E"
+            ],
+            "type": "string"
+          },
+          "title": {
+            "description": "The plan's title when it became a voyage.",
+            "examples": [
+              "Saved addresses at checkout"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "plan_id",
+          "title"
         ],
         "type": "object"
       },
@@ -5148,6 +5195,27 @@
                   "$ref": "#/components/schemas/PlanTask"
                 },
                 "type": "array"
+              },
+              "voyage_id": {
+                "description": "The voyage this plan became (the same id), when it became one. Open\nit with `GET /api/voyages/{voyage_id}`.",
+                "examples": [
+                  "01JB8V0K3M5P7R9T1W3Y5A7C9E"
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "voyage_suggestion": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/VoyageSuggestion",
+                    "description": "Set when the plan looks too big for one run: why, and which signals\nsaid so. `POST /api/plans/{plan_id}/voyage` turns it into a voyage."
+                  }
+                ]
               }
             },
             "required": [
@@ -11946,6 +12014,17 @@
             "minimum": 0,
             "type": "integer"
           },
+          "made_from_plan": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MadeFromPlan",
+                "description": "The plan this voyage grew from, when it was made from one. The voyage\nkeeps the plan's id, so links and runs to the plan still work."
+              }
+            ]
+          },
           "milestones": {
             "description": "Milestones.",
             "items": {
@@ -12198,6 +12277,36 @@
           "abandoned"
         ],
         "type": "string"
+      },
+      "VoyageSuggestion": {
+        "description": "CoderHelm's suggestion that a plan is too big for one run and would do\nbetter as a voyage, with the signals that said so.",
+        "properties": {
+          "reason": {
+            "description": "The reason in plain words, naming what said so.",
+            "examples": [
+              "This plan touches 3 repositories and its 9 tasks are more than one run handles well."
+            ],
+            "type": "string"
+          },
+          "signals": {
+            "description": "The signals that fired: `tasks`, `repos`, `estimate`.",
+            "examples": [
+              [
+                "tasks",
+                "repos"
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "reason",
+          "signals"
+        ],
+        "type": "object"
       },
       "VoyageSummary": {
         "description": "One voyage in the list.",
@@ -13587,6 +13696,163 @@
         "summary": "Approve and run a plan",
         "tags": [
           "Plans"
+        ]
+      }
+    },
+    "/api/plans/{plan_id}/voyage": {
+      "post": {
+        "description": "The plan becomes a voyage in place and keeps its id, so links and runs stay valid. Every task becomes an item in one milestone, with its order, files, ticket, acceptance criteria, covered criteria and runs; a task that is running keeps its run. The plan's success criteria become requirements and its decisions are kept. The voyage opens in `breakdown`, so you can split items and add milestones. Nothing is made in Jira or GitHub.",
+        "operationId": "turnPlanIntoVoyage",
+        "parameters": [
+          {
+            "description": "The plan's id.",
+            "example": "01JB8V0K3M5P7R9T1W3Y5A7C9E",
+            "in": "path",
+            "name": "plan_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FromPlan"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Voyage"
+                }
+              }
+            },
+            "description": "The new voyage.",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No plan with this id in the team."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The plan is already a voyage."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Over the key's rate limit (`rate_limited`), or, for endpoints that start work, over the team's monthly token limit (`token_limit_reached`).",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Retry-After": {
+                "description": "With `rate_limited`: seconds to wait before trying again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Something failed on CoderHelm's side. Safe to retry reads."
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "plans"
+            ]
+          }
+        ],
+        "summary": "Turn a plan into a voyage",
+        "tags": [
+          "Voyages"
         ]
       }
     },

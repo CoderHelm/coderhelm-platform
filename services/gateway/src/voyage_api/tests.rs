@@ -315,9 +315,14 @@ async fn edits_apply_refuse_and_write_the_order_store() {
         .find(|i| i.title == "Help page")
         .unwrap();
     assert!(added.key.starts_with("HELM-"), "{}", added.key);
-    assert_eq!(r.voyage.scope.at_start, 3);
-    assert_eq!(r.voyage.scope.now, 4);
-    assert_eq!(r.voyage.scope.changes.len(), 1);
+    // What the edit kept (the page's scope is worked out again on read).
+    let (head, _) = store::load_head(&voyages(&st), TEAM, "V1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(head.scope.at_start, 3);
+    assert_eq!(head.scope.now, 4);
+    assert_eq!(head.scope.changes.len(), 1);
     // One rule per edge, with its condition.
     let rules = order_store(&st).read(TEAM).await.unwrap().rules;
     let staged = rules.iter().find(|r| r.id == "plan-V1-C-A").unwrap();

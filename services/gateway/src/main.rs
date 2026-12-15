@@ -1484,6 +1484,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::plans::use_template),
         )
         .route(
+            "/plans/:plan_id/voyage",
+            post(routes::voyages::turn_plan_into_voyage),
+        )
+        .route(
             "/plans/:plan_id",
             get(routes::plans::get_plan)
                 .put(routes::plans::update_plan)
