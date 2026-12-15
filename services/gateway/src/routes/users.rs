@@ -356,12 +356,12 @@ fn check_role_change(
         claims,
         target_role,
         custom,
-        "Only an owner can change an admin's or owner's role.",
+        "Only an owner can change an owner's role.",
     )?;
     if custom_role_id(new_role).is_none() && !can_grant(&claims.role, new_role) {
         return Err(fail(
             StatusCode::FORBIDDEN,
-            "Only an owner can make someone an admin or owner.",
+            "Only an owner can make someone an owner.",
         ));
     }
     check_grant(claims, new_role, custom)?;
@@ -398,7 +398,7 @@ fn check_removal(
         claims,
         target_role,
         custom,
-        "Only an owner can remove an admin or owner.",
+        "Only an owner can remove an owner.",
     )?;
     if target_role == "owner" && status_of(target) == "active" && owners <= 1 {
         return Err(fail(
@@ -462,7 +462,7 @@ fn plan_link(claims: &Claims, person: &Item, github: &Item) -> Result<LinkPlan, 
         if !can_manage(&claims.role, role) {
             return Err(fail(
                 StatusCode::FORBIDDEN,
-                "Only an owner can link records of admins or owners.",
+                "Only an owner can link an owner's records.",
             ));
         }
     }
@@ -819,7 +819,7 @@ pub async fn invite_user(
         if !can_grant(&claims.role, role) {
             return Err(fail(
                 StatusCode::FORBIDDEN,
-                "Only an owner can invite an admin.",
+                "Only an owner can invite an owner.",
             ));
         }
     }
@@ -2602,12 +2602,9 @@ mod tests {
         let admin = claims("USER#me", "admin");
         let owner = claims("USER#me", "owner");
         assert!(check_role_change(&admin, "x", "member", "viewer", 1, &[]).is_ok());
-        assert_eq!(
-            check_role_change(&admin, "x", "member", "admin", 1, &[])
-                .unwrap_err()
-                .0,
-            StatusCode::FORBIDDEN,
-            "admins can't promote to admin"
+        assert!(
+            check_role_change(&admin, "x", "member", "admin", 1, &[]).is_ok(),
+            "admins promote to admin"
         );
         assert_eq!(
             check_role_change(&admin, "x", "member", "owner", 1, &[])
@@ -2653,14 +2650,27 @@ mod tests {
         // An owner makes a member an admin, and makes them a member again.
         assert!(check_role_change(&owner, "x", "member", "admin", 1, &[]).is_ok());
         assert!(check_role_change(&owner, "x", "admin", "member", 1, &[]).is_ok());
-        assert!(check_role_change(&owner, "x", "viewer", "admin", 1, &[]).is_ok());
-        // An admin can't, either way, and the refusal says who can.
-        for (from, to) in [("member", "admin"), ("admin", "member")] {
-            let err = check_role_change(&admin, "x", from, to, 1, &[]).unwrap_err();
+        // An admin promotes a member to admin, and demotes another admin.
+        assert!(check_role_change(&admin, "x", "member", "admin", 1, &[]).is_ok());
+        assert!(check_role_change(&admin, "x", "viewer", "admin", 1, &[]).is_ok());
+        assert!(check_role_change(&admin, "x", "admin", "member", 1, &[]).is_ok());
+        assert!(check_role_change(&admin, "x", "admin", "viewer", 1, &[]).is_ok());
+        // An admin removes another admin.
+        assert!(check_removal(&admin, "x", &email_member("USER#x", "admin"), 1, &[]).is_ok());
+        // Ownership stays the owner's: an admin can't make an owner, nor
+        // change or remove one, and the refusal says who can.
+        for (from, to) in [("member", "owner"), ("admin", "owner"), ("owner", "admin")] {
+            let err = check_role_change(&admin, "x", from, to, 2, &[]).unwrap_err();
             assert_eq!(err.0, StatusCode::FORBIDDEN, "{from} to {to}");
             assert!(err.1 .0.to_string().contains("owner"), "{from} to {to}");
         }
-        // Nobody raises their own role, an admin included.
+        assert_eq!(
+            check_removal(&admin, "x", &email_member("USER#x", "owner"), 2, &[])
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        // Nobody raises (or changes) their own role, an admin included.
         for me in [&admin, &owner] {
             assert_eq!(
                 check_role_change(me, "USER#me", me.role.as_str(), "owner", 1, &[])
@@ -2674,6 +2684,10 @@ mod tests {
             let c = claims("USER#me", role);
             assert!(check_role_change(&c, "x", "member", "admin", 1, &[]).is_err());
         }
+        // A custom role never gives admin, whatever it holds.
+        let mut custom = claims("USER#me", "member");
+        custom.custom = Some(crate::permissions::Holder::custom("r1", None));
+        assert!(check_role_change(&custom, "x", "member", "admin", 1, &[]).is_err());
     }
 
     #[test]
@@ -2716,8 +2730,9 @@ mod tests {
         let admin = claims("USER#me", "admin");
         let owner = claims("USER#me", "owner");
         assert!(check_removal(&admin, "x", &email_member("USER#x", "viewer"), 1, &[]).is_ok());
+        assert!(check_removal(&admin, "x", &email_member("USER#x", "admin"), 1, &[]).is_ok());
         assert_eq!(
-            check_removal(&admin, "x", &email_member("USER#x", "admin"), 1, &[])
+            check_removal(&admin, "x", &email_member("USER#x", "owner"), 1, &[])
                 .unwrap_err()
                 .0,
             StatusCode::FORBIDDEN
@@ -2803,13 +2818,15 @@ mod tests {
         // Same account again is fine (idempotent).
         linked.insert("github_id".into(), AttributeValue::N("4242".into()));
         assert!(plan_link(&admin, &linked, &gh).is_ok());
-        // Admin can't touch an admin's or owner's records; an owner can.
+        // An admin links an admin's records too; an owner's are the owner's.
         let admin_gh = github_only("USER#4242", "admin");
+        assert_eq!(plan_link(&admin, &person, &admin_gh).unwrap().role, "admin");
+        let owner_gh = github_only("USER#4242", "owner");
         assert_eq!(
-            code(plan_link(&admin, &person, &admin_gh)),
+            code(plan_link(&admin, &person, &owner_gh)),
             StatusCode::FORBIDDEN
         );
-        assert_eq!(plan_link(&owner, &person, &admin_gh).unwrap().role, "admin");
+        assert_eq!(plan_link(&owner, &person, &owner_gh).unwrap().role, "owner");
     }
 
     #[test]
@@ -2866,9 +2883,9 @@ mod tests {
                 assert!(check_removal(&owner, "invite_01", &item, 1, &[]).is_ok());
             }
         }
-        // Seated admins and owners are still an owner's call.
+        // Seated owners are still an owner's call.
         assert_eq!(
-            check_removal(&admin, "x", &email_member("USER#x", "admin"), 1, &[])
+            check_removal(&admin, "x", &email_member("USER#x", "owner"), 2, &[])
                 .unwrap_err()
                 .0,
             StatusCode::FORBIDDEN

@@ -1029,9 +1029,9 @@ mod tests {
             check_replacement(&admin, "r1", "member", &roles).unwrap(),
             "member"
         );
-        // Never owner; admin only from an owner.
+        // Never owner; admins and owners may move people to admin.
         assert!(check_replacement(&claims("owner"), "r1", "owner", &roles).is_err());
-        assert!(check_replacement(&admin, "r1", "admin", &roles).is_err());
+        assert!(check_replacement(&admin, "r1", "admin", &roles).is_ok());
         assert!(check_replacement(&claims("owner"), "r1", "admin", &roles).is_ok());
         assert!(check_replacement(&admin, "r1", "superuser", &roles).is_err());
 

@@ -30,7 +30,7 @@ There are three ways for them to get the set-up email, the invite email with the
 
 Each person gets at most one set-up email an hour and five a week, however it was asked for. The row shows when the last one went. Once they've signed in, it's gone.
 
-The team keeps the roles it had, so its owner may be someone who never signs in here, and only an owner can make someone an admin. So an install admin from the config (`admins`, or the Launch Stack's **Your email**) who is on the moved team becomes an owner at their sign-in when none of the team's owners has signed in on this install yet. **Role changes** records it with the reason. Once an owner has signed in here, roles are theirs to set and nobody is promoted this way.
+The team keeps the roles it had, so its owner may be someone who never signs in here, and only an owner can make someone an owner or change an owner's role. So an install admin from the config (`admins`, or the Launch Stack's **Your email**) who is on the moved team becomes an owner at their sign-in when none of the team's owners has signed in on this install yet. **Role changes** records it with the reason. Once an owner has signed in here, roles are theirs to set and nobody is promoted this way.
 
 ### Forgot password
 

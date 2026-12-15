@@ -3846,7 +3846,7 @@ pub async fn reset_two_factor(
         "" => "member",
         r => r,
     };
-    if !crate::permissions::can_manage(&claims.role, target_role) {
+    if !crate::permissions::outranks(&claims.role, target_role) {
         return Err(fail(
             StatusCode::FORBIDDEN,
             "Only an owner can reset an admin's or owner's two-factor sign-in.",
@@ -3940,9 +3940,8 @@ pub fn may_reset_on(admin: Option<&Item>, target: &Item, others: usize) -> bool 
     if others == 0 {
         return true;
     }
-    admin.is_some_and(|a| {
-        !is_invite(a) && crate::permissions::can_manage(role_of(a), role_of(target))
-    })
+    admin
+        .is_some_and(|a| !is_invite(a) && crate::permissions::outranks(role_of(a), role_of(target)))
 }
 
 /// Hosted: how many other teams of the person (beyond the acting one) the
@@ -4524,7 +4523,7 @@ mod tests {
         assert!(before(f, "reset_reason", "roles::record"));
         assert!(before(f, "roles::record", "admin_set_user_mfa_preference"));
         assert!(before(f, "roles::record", "clear_app_factor"));
-        assert!(f.contains("can_manage"));
+        assert!(f.contains("outranks"));
         let u = body(include_str!("sign_in.rs"), "update_settings");
         assert!(before(u, "set_up_yours_first", "roles::record"));
         assert!(before(u, "roles::record", ".update_item()"));
