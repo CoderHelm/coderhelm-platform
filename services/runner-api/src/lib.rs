@@ -26,6 +26,7 @@
 //! - [`notify`]: notifications: moments, channels, notices and their words.
 //! - [`scan`]: the secret scan both sides run.
 //! - [`paths`]: which paths may be named or written.
+//! - [`summary`]: the words a fix round's tasks may carry.
 
 pub mod enrol;
 pub mod machines;
@@ -36,6 +37,7 @@ pub mod poll;
 pub mod progress;
 pub mod run;
 pub mod scan;
+pub mod summary;
 pub mod upload;
 
 use serde::{Deserialize, Serialize};

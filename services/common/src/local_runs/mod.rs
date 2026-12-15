@@ -3,6 +3,7 @@
 //! The pieces, server side:
 //! - [`route`]: where a started run goes (the assignee decides).
 //! - [`fix_router`]: where each round after the pull request goes.
+//! - [`follow`]: sticky follow-through, a round goes where its run started.
 //! - [`lease`]: the fenced lease every write under a run carries.
 //! - [`gate`]: the upload gate.
 //! - [`store`]: where it is all kept.
@@ -12,6 +13,7 @@
 //! `runner-api` crate, re-exported here as [`api`].
 
 pub mod fix_router;
+pub mod follow;
 pub mod gate;
 pub mod learning;
 pub mod lease;

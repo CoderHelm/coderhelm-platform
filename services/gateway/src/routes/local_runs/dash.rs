@@ -1017,7 +1017,7 @@ pub async fn kill(
 
 // ── A run's local side ─────────────────────────────────────────────────
 
-async fn run_item(state: &AppState, team: &str, run: &str) -> Result<Item, Response> {
+pub(crate) async fn run_item(state: &AppState, team: &str, run: &str) -> Result<Item, Response> {
     let r = state
         .dynamo
         .get_item()
@@ -1048,7 +1048,7 @@ fn assignee_of(rec: &RunRecord) -> &str {
     }
 }
 
-async fn run_view(
+pub(crate) async fn run_view(
     state: &AppState,
     claims: &Claims,
     team: &str,
@@ -1103,6 +1103,7 @@ async fn run_view(
         trust: rec.trust.clone(),
         rounds: rec.rounds.clone(),
         can_choose_local: mine && !assignee.is_empty(),
+        follow: super::follow::for_run(state, claims, team, &rec, &item, is_admin(claims)).await,
     })
 }
 

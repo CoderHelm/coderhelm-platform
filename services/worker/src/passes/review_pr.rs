@@ -4946,6 +4946,26 @@ async fn run_once(
     } else {
         own_open.into_iter().chain(own_late).collect()
     };
+    // The same findings, structured, for the run's next fix round when it
+    // goes to a person's machine (`local_run::fix_brief`).
+    if self_authored && !own_open.is_empty() {
+        let threads: Vec<(String, u64, String)> = prior_threads
+            .iter()
+            .map(|t| (t.path.clone(), t.line, t.body.clone()))
+            .collect();
+        let brief = super::own_review::brief_findings(&own_open, &findings, &held_late, &threads);
+        if let Some(run_id) = lookup_run_by_pr(
+            state,
+            &msg.team_id,
+            &msg.repo_owner,
+            &msg.repo_name,
+            msg.pr_number,
+        )
+        .await
+        {
+            super::local_run::fix_brief::keep_findings(state, &msg.team_id, &run_id, &brief).await;
+        }
+    }
     let mut description_after = pr_body.to_string();
     if self_authored {
         // What doesn't hold the merge is listed for the reviewer under the
