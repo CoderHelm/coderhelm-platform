@@ -1236,16 +1236,28 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/voyages/:voyage_id/approval",
             get(routes::voyages::get_approval),
         )
-        .route("/voyages/:voyage_id/approve", post(routes::voyages::approve))
+        .route(
+            "/voyages/:voyage_id/approve",
+            post(routes::voyages::approve),
+        )
         .route("/voyages/:voyage_id/pause", post(routes::voyages::pause))
         .route("/voyages/:voyage_id/resume", post(routes::voyages::resume))
         .route(
             "/voyages/:voyage_id/start-next",
             post(routes::voyages::start_next),
         )
-        .route("/voyages/:voyage_id/archive", post(routes::voyages::archive))
-        .route("/voyages/:voyage_id/abandon", post(routes::voyages::abandon))
-        .route("/voyages/:voyage_id/health", post(routes::voyages::set_health))
+        .route(
+            "/voyages/:voyage_id/archive",
+            post(routes::voyages::archive),
+        )
+        .route(
+            "/voyages/:voyage_id/abandon",
+            post(routes::voyages::abandon),
+        )
+        .route(
+            "/voyages/:voyage_id/health",
+            post(routes::voyages::set_health),
+        )
         .route(
             "/voyages/:voyage_id/decisions",
             get(routes::voyages::list_decisions),
