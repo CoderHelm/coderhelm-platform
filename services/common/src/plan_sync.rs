@@ -95,6 +95,21 @@ pub fn order_rules_of(
     tasks: &[Item],
     now: i64,
 ) -> Vec<crate::order_rules::Rule> {
+    // A voyage's items wait on several items each, with a condition: their
+    // rules come from the item docs, ids `plan-<voyage>-<item>-<dep>`.
+    if s(plan, "kind") == crate::voyage::KIND {
+        let items: Vec<crate::voyage::Item> = tasks
+            .iter()
+            .filter_map(|t| serde_json::from_str(&s(t, "doc")).ok())
+            .collect();
+        return crate::order_rules::voyage_rules(
+            plan_id,
+            &s(plan, "title"),
+            &items,
+            &|_| None,
+            now,
+        );
+    }
     let rows: Vec<(String, String, String)> = tasks
         .iter()
         .map(|t| {
