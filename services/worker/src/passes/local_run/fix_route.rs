@@ -37,14 +37,6 @@ pub(crate) enum Routed {
     Busy,
 }
 
-/// What the run's pending field says.
-pub(crate) fn pending_of(field: &str) -> Routed {
-    match field {
-        "local" => Routed::Busy,
-        _ => Routed::Cloud,
-    }
-}
-
 /// Today, for the daily caps (UTC).
 fn today() -> String {
     chrono::Utc::now().format("%Y-%m-%d").to_string()
@@ -775,13 +767,6 @@ pub(crate) async fn landed(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_round_a_machine_holds_makes_the_next_one_wait() {
-        assert_eq!(pending_of("local"), Routed::Busy);
-        assert_eq!(pending_of("cloud"), Routed::Cloud);
-        assert_eq!(pending_of(""), Routed::Cloud);
-    }
 
     #[test]
     fn mechanical_rounds_never_reach_a_machine() {
