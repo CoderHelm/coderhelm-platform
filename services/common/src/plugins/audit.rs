@@ -199,13 +199,78 @@ pub async fn page(
     cursor: Option<&str>,
     want: usize,
 ) -> Result<(Vec<Event>, Option<String>), String> {
+    page_of(kv, team, PREFIX, filter, cursor, want).await
+}
+
+/// The agent activity log: local runs, agent decisions and approvals,
+/// written in this stream's shape (`crate::agent_policy::audit`) until the
+/// two streams are one.
+pub const AGENT_LOG_PREFIX: &str = crate::agent_policy::store::LOG_PREFIX;
+
+/// One page of the team's whole audit log, newest first: this stream and
+/// the agent activity log merged by id (both are ULIDs, compared without
+/// case), and the cursor for the next page. What the audit page reads.
+pub async fn team_page(
+    kv: &dyn Kv,
+    team: &str,
+    filter: &Filter,
+    cursor: Option<&str>,
+    want: usize,
+) -> Result<(Vec<Event>, Option<String>), String> {
+    let key = |id: &str| id.to_ascii_lowercase();
+    let cursor = cursor.map(key);
+    // Each stream's ids keep their own case, so each reads after the cursor
+    // in that case.
+    let (ours, ours_next) = page_of(kv, team, PREFIX, filter, cursor.as_deref(), want).await?;
+    let agent_cursor = cursor.as_deref().map(str::to_ascii_uppercase);
+    let (agents, agents_next) = page_of(
+        kv,
+        team,
+        AGENT_LOG_PREFIX,
+        filter,
+        agent_cursor.as_deref(),
+        want,
+    )
+    .await?;
+    // A stream that stopped early (a full page, or the scan's bound) has
+    // unread events below where it stopped: nothing older than the highest
+    // such point can be shown yet, or the next page would skip them.
+    let floor = [ours_next, agents_next]
+        .into_iter()
+        .flatten()
+        .map(|id| key(&id))
+        .max();
+    let mut all: Vec<Event> = ours
+        .into_iter()
+        .chain(agents)
+        .filter(|e| floor.as_deref().is_none_or(|f| key(&e.id).as_str() >= f))
+        .collect();
+    all.sort_by_key(|e| std::cmp::Reverse(key(&e.id)));
+    let more = all.len() > want;
+    all.truncate(want);
+    let next = if more || (all.len() == want && floor.is_some()) {
+        all.last().map(|e| key(&e.id))
+    } else {
+        floor
+    };
+    Ok((all, next))
+}
+
+async fn page_of(
+    kv: &dyn Kv,
+    team: &str,
+    prefix: &str,
+    filter: &Filter,
+    cursor: Option<&str>,
+    want: usize,
+) -> Result<(Vec<Event>, Option<String>), String> {
     let mut out = Vec::new();
-    let mut after = cursor.map(|c| format!("{PREFIX}{c}"));
+    let mut after = cursor.map(|c| format!("{prefix}{c}"));
     // Read in chunks until the page is full or the stream ends; a filter
     // can skip many events, so the scan is bounded.
     for _ in 0..20 {
         let chunk = kv
-            .query(team, PREFIX, true, Some(200), after.as_deref())
+            .query(team, prefix, true, Some(200), after.as_deref())
             .await?;
         if chunk.is_empty() {
             return Ok((out, None));
@@ -217,7 +282,7 @@ pub async fn page(
                 if filter.matches(&e) {
                     out.push(e);
                     if out.len() == want {
-                        let next = sk.strip_prefix(PREFIX).map(str::to_string);
+                        let next = sk.strip_prefix(prefix).map(str::to_string);
                         return Ok((out, next));
                     }
                 }
@@ -225,7 +290,7 @@ pub async fn page(
         }
         after = last;
     }
-    let next = after.and_then(|a| a.strip_prefix(PREFIX).map(str::to_string));
+    let next = after.and_then(|a| a.strip_prefix(prefix).map(str::to_string));
     Ok((out, next))
 }
 
@@ -286,6 +351,69 @@ mod tests {
         );
         // Another team's stream is empty.
         assert!(page(&kv, "U", &Filter::default(), None, 50)
+            .await
+            .unwrap()
+            .0
+            .is_empty());
+    }
+
+    /// A local run's line as the agent log writes it: uppercase ULID under
+    /// `AGENT_LOG#`, the same shape plus fields this stream doesn't have.
+    async fn agent_line(kv: &Memory, team: &str, action: &str, detail: &str) {
+        let id = crate::agent_policy::next_id();
+        let v = serde_json::json!({
+            "id": id, "at": "2026-01-05T10:00:00Z", "actor": "runner:m1",
+            "actor_kind": "system", "action": action, "result": "ok",
+            "detail": detail, "policy": { "agent": "local" }
+        });
+        kv.put(team, &format!("{AGENT_LOG_PREFIX}{id}"), &v, Expect::Absent)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_team_page_merges_local_runs_into_one_stream_newest_first() {
+        let kv = Memory::new();
+        // Interleaved: a plugin event, a local run line, and so on.
+        for i in 0..6 {
+            if i % 2 == 0 {
+                let e = Event::new("a@x.io", ActorKind::Person, action::INSTALLED, "ok")
+                    .detail(format!("n{i}"));
+                record(&kv, "T", e).await;
+            } else {
+                agent_line(&kv, "T", "runner_registered", &format!("n{i}")).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let (all, next) = team_page(&kv, "T", &Filter::default(), None, 50)
+            .await
+            .unwrap();
+        let order: Vec<&str> = all.iter().map(|e| e.detail.as_str()).collect();
+        assert_eq!(order, ["n5", "n4", "n3", "n2", "n1", "n0"]);
+        assert_eq!(next, None);
+        // Paging by two walks both streams without a gap or a repeat.
+        let mut seen = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let (p, n) = team_page(&kv, "T", &Filter::default(), cursor.as_deref(), 2)
+                .await
+                .unwrap();
+            seen.extend(p.into_iter().map(|e| e.detail));
+            match n {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        assert_eq!(seen, ["n5", "n4", "n3", "n2", "n1", "n0"]);
+        // The action filter reaches the local run lines.
+        let only = Filter {
+            action: Some("runner_registered".into()),
+            ..Default::default()
+        };
+        let (p, _) = team_page(&kv, "T", &only, None, 50).await.unwrap();
+        assert_eq!(p.len(), 3);
+        // Another team sees none of it.
+        assert!(team_page(&kv, "U", &Filter::default(), None, 50)
             .await
             .unwrap()
             .0
