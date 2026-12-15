@@ -917,3 +917,4 @@ mod tests {
 pub mod voyage;
 pub mod voyage_forecast;
 pub mod voyage_pm;
+pub mod voyage_store;
