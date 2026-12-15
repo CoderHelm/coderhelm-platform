@@ -338,6 +338,76 @@ async fn digest(prefs: &impl Prefs, who: &Subscriber, confirm: bool) -> Response
     }
 }
 
+/// The purpose a voyage's daily digest signs its links with.
+pub const VOYAGE_DIGEST: &str = "voyage_digest";
+
+/// Where a person's "no voyage digests" choice is kept (settings table).
+pub fn voyage_digest_off_sk(user: &str) -> String {
+    common::voyage_pm::digest_off_sk(user)
+}
+
+/// A link from a voyage's daily digest, if it is one.
+fn voyage_digest_link(secret: &str, token: &str, now: i64) -> Option<Subscriber> {
+    unsubscribe::verify(secret, token.trim(), VOYAGE_DIGEST, now).ok()
+}
+
+/// A voyage's daily digest: ask, or turn it off for this person.
+async fn voyage_digest(state: &AppState, who: &Subscriber, confirm: bool) -> Response {
+    let voyages = format!("{}/voyages/", common::public_urls::app_url_from_env());
+    if !confirm {
+        return render(
+            StatusCode::OK,
+            "Stop the daily voyage digest?",
+            &format!(
+                "<p>You'll stop getting the daily email about your voyages. \
+                 Other CoderHelm emails stay as they are.</p>\
+                 <form method=\"post\"><button class=\"button\" type=\"submit\">Unsubscribe</button></form>\
+                 <p class=\"more\">Changed your mind? Just close this page. \
+                 <a href=\"{voyages}\">Voyages</a></p>"
+            ),
+        );
+    }
+    let put = state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.settings_table_name)
+        .item(
+            "pk",
+            aws_sdk_dynamodb::types::AttributeValue::S(who.team_id.clone()),
+        )
+        .item(
+            "sk",
+            aws_sdk_dynamodb::types::AttributeValue::S(voyage_digest_off_sk(&who.user_id)),
+        )
+        .item(
+            "at",
+            aws_sdk_dynamodb::types::AttributeValue::S(chrono::Utc::now().to_rfc3339()),
+        )
+        .send()
+        .await;
+    match put {
+        Ok(_) => {
+            info!(team_id = %who.team_id, "Voyage digest turned off from an email link");
+            render(
+                StatusCode::OK,
+                "You're unsubscribed",
+                &format!(
+                    "<p>You won't get the daily voyage digest any more.</p>\
+                     <a class=\"button\" href=\"{voyages}\">Open Voyages</a>"
+                ),
+            )
+        }
+        Err(e) => {
+            error!(error = %e, "Could not turn off the voyage digest");
+            render(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Something went wrong on our side",
+                "<p>Nothing was changed. Try again in a minute.</p>",
+            )
+        }
+    }
+}
+
 /// GET /email/unsubscribe?t= — the link in the email. Asks; changes nothing.
 pub async fn unsubscribe_link(
     State(state): State<Arc<AppState>>,
@@ -346,6 +416,9 @@ pub async fn unsubscribe_link(
     let now = chrono::Utc::now().timestamp();
     if let Some(who) = digest_link(&state.secrets.jwt_secret, &q.t, now) {
         return digest(&DynamoPrefs(&state), &who, false).await;
+    }
+    if let Some(who) = voyage_digest_link(&state.secrets.jwt_secret, &q.t, now) {
+        return voyage_digest(&state, &who, false).await;
     }
     page(&ask(&DynamoPrefs(&state), &state.secrets.jwt_secret, &q.t, now).await)
 }
@@ -360,6 +433,9 @@ pub async fn unsubscribe_one_click(
     let now = chrono::Utc::now().timestamp();
     if let Some(who) = digest_link(&state.secrets.jwt_secret, &q.t, now) {
         return digest(&DynamoPrefs(&state), &who, true).await;
+    }
+    if let Some(who) = voyage_digest_link(&state.secrets.jwt_secret, &q.t, now) {
+        return voyage_digest(&state, &who, true).await;
     }
     page(&handle(&DynamoPrefs(&state), &state.secrets.jwt_secret, &q.t, now).await)
 }
@@ -609,5 +685,29 @@ mod tests {
         let done = digest(&prefs, &who, true).await;
         assert_eq!(done.status(), StatusCode::OK);
         assert_eq!(prefs.off.lock().unwrap().as_slice(), &[who]);
+    }
+
+    #[tokio::test]
+    async fn a_voyage_digest_link_asks_then_records_the_choice() {
+        let fake = crate::fake_aws::start().await;
+        let state = crate::fake_aws::state_all_tables(&fake.url);
+        let t = unsubscribe::sign(SECRET, "TEAM#acme", "USER#sam", VOYAGE_DIGEST, NOW + 3600);
+        let who = voyage_digest_link(SECRET, &t, NOW).expect("a voyage digest link");
+        // Neither the local runs digest nor the weekly summary takes it.
+        assert!(digest_link(SECRET, &t, NOW).is_none());
+        assert_eq!(verify(SECRET, &t, NOW), Err(Outcome::Invalid));
+        let asked = voyage_digest(&state, &who, false).await;
+        assert_eq!(asked.status(), StatusCode::OK);
+        let table = state.config.settings_table_name.clone();
+        assert!(fake
+            .store
+            .get(&table, "TEAM#acme", "VOYAGE_DIGEST_OFF#USER#sam")
+            .is_none());
+        let done = voyage_digest(&state, &who, true).await;
+        assert_eq!(done.status(), StatusCode::OK);
+        assert!(fake
+            .store
+            .get(&table, "TEAM#acme", "VOYAGE_DIGEST_OFF#USER#sam")
+            .is_some());
     }
 }

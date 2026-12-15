@@ -2554,7 +2554,8 @@ async fn make_stuck(state: &Arc<AppState>, claims: &Claims, fresh: bool) -> Vec<
     let claims = &super::foryou_link::with_current_github(state, claims).await;
     let login = claims.github_login.clone().unwrap_or_default();
     let list = super::course::stuck_for_foryou(state, claims, fresh).await;
-    let rows = foryou_signals::course_items(&login, &list, &[]);
+    let mut rows = foryou_signals::course_items(&login, &list, &[]);
+    rows.extend(crate::voyage_api::run::pm::foryou_for(state, claims).await);
     foryou_cache::put(
         state,
         &claims.team_id,
