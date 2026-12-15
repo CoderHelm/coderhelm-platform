@@ -146,6 +146,7 @@ pub struct VoyageList {
 }
 
 #[derive(Debug, Clone, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct ListQuery {
     /// `active` (default), `planning`, `done` or `archived`.
     #[param(example = "active")]
@@ -869,6 +870,7 @@ pub struct DecisionList {
 }
 
 #[derive(Debug, Clone, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct DecisionsQuery {
     /// Words to search for.
     #[param(example = "household")]
