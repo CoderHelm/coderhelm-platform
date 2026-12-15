@@ -401,11 +401,9 @@ const PLAN_ATTRS: &[&str] = &[
 fn match_plans(rows: &[Item], terms: &Terms, limit: usize) -> Vec<Value> {
     let mut hits: Vec<&Item> = rows
         .iter()
-        // Task rows (`PLAN#<id>#TASK#…`) share the partition.
-        .filter(|it| {
-            let sk = s(it, "sk");
-            sk.starts_with("PLAN#") && !sk.contains("#TASK#")
-        })
+        // Task, milestone, source, question and requirement rows
+        // (`PLAN#<id>#…`) share the partition.
+        .filter(|it| super::plans::is_plan_row(s(it, "sk")))
         .filter(|it| terms.matches(&[s(it, "title"), s(it, "repo")], None))
         .collect();
     hits.sort_by(|a, b| s(b, "created_at").cmp(s(a, "created_at")));
@@ -584,6 +582,12 @@ mod tests {
                         ("pk", team),
                         ("sk", &format!("PLAN#{t}1#TASK#01")),
                         ("title", "login task row"),
+                    ]),
+                    // A voyage's milestone row shares the partition too.
+                    item(&[
+                        ("pk", team),
+                        ("sk", &format!("PLAN#{t}1#MS#01")),
+                        ("title", "login milestone row"),
                     ]),
                 ],
             }

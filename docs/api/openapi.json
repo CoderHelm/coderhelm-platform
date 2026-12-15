@@ -2688,6 +2688,13 @@
               }
             ]
           },
+          "run_where_by": {
+            "description": "Who chose `run_where` (a user id). A pick of a machine counts only\nwhen the assignee at start time made it.",
+            "examples": [
+              "USER#dana"
+            ],
+            "type": "string"
+          },
           "runner": {
             "oneOf": [
               {
@@ -9815,7 +9822,7 @@
         "description": "A voyage's settings. Team limits still apply on top.",
         "properties": {
           "auto_run": {
-            "description": "Start each item when its order rules are met. Needs `voyages.autorun`.",
+            "description": "Start each item when its order rules are met. Needs the \"Auto-run voyages\" permission (`voyages_autorun`).",
             "examples": [
               true
             ],

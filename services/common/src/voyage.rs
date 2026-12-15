@@ -192,7 +192,7 @@ pub enum DeletedTicket {
 /// A voyage's settings. Team limits still apply on top.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Settings {
-    /// Start each item when its order rules are met. Needs `voyages.autorun`.
+    /// Start each item when its order rules are met. Needs the "Auto-run voyages" permission (`voyages_autorun`).
     #[serde(default)]
     #[schema(example = json!(true))]
     pub auto_run: bool,

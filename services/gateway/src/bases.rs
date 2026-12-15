@@ -592,7 +592,7 @@ pub async fn size(state: &AppState, team_id: &str, key: &str) -> Size {
             );
             let plans: Vec<Item> = plans
                 .into_iter()
-                .filter(|i| !attr(i, "sk").contains("#TASK#"))
+                .filter(|i| crate::routes::plans::is_plan_row(attr(i, "sk")))
                 .collect();
             out.add("runs", &runs);
             out.add("plans", &plans);
