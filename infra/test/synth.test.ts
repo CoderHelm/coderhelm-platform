@@ -533,6 +533,67 @@ test("single origin: every public route the gateway serves outside /api reaches 
   assert.ok(covered("/agent-approvals/link"));
 });
 
+/** The paths main() registers on the top-level router itself (not in a nested router), with the first method of each. */
+function topLevelRoutes(): [string, string][] {
+  const main = fs.readFileSync(path.join(INFRA, "..", "services", "gateway", "src", "main.rs"), "utf8");
+  const start = main.indexOf("    Router::new()\n        // Root health/info");
+  assert.ok(start > 0, "found the top-level router");
+  const body = main.slice(start, main.indexOf("\n}\n", start));
+  return [...body.matchAll(/\.route\(\s*"([^"]+)",\s*(get|post|put|delete)\(/g)].map((m) => [m[2].toUpperCase(), m[1]]);
+}
+
+/** The behaviour CloudFront picks for a request path: the first whose pattern matches, else the default. */
+function behaviourFor(dist: any, requestPath: string): any {
+  const cfgD = dist.Properties.DistributionConfig;
+  const matches = (pattern: string) =>
+    new RegExp("^" + pattern.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$").test(requestPath);
+  return cfgD.CacheBehaviors.find((b: any) => matches(b.PathPattern)) ?? cfgD.DefaultCacheBehavior;
+}
+
+test("every route on the gateway's top-level router reaches it, hosted and self-hosted", () => {
+  const routes = topLevelRoutes();
+  assert.ok(routes.some(([, p]) => p === "/api/setup/status"), "found the top-level routes");
+  const hostedCfg = loadConfigFile(path.join(INFRA, "config", "hosted.prod.json"), { CDK_DEFAULT_ACCOUNT: "654654210434" });
+  const hosted = synth(hostedCfg, zoneContext("654654210434", "us-east-1", "coderhelm.com"))["coderhelm-prod-api"];
+  const hostedKeys = Object.values(hosted.findResources("AWS::ApiGatewayV2::Route")).map((r: any) => String(r.Properties.RouteKey));
+  const t = synth(selfHost());
+  const selfKeys = Object.values(t["coderhelm-prod-api"].findResources("AWS::ApiGatewayV2::Route")).map((r: any) => String(r.Properties.RouteKey));
+  const dist = Object.values(t["coderhelm-prod-web"].findResources("AWS::CloudFront::Distribution"))[0] as any;
+  const dashboard = dist.Properties.DistributionConfig.DefaultCacheBehavior.TargetOriginId;
+  // "/" is the gateway's own health line on its HTTP API address; the site's
+  // root is the dashboard.
+  for (const [m, p] of routes.filter(([, p]) => p !== "/")) {
+    const sample = p.replace(/:[a-z_]+/g, "x");
+    assert.ok(hostedKeys.some((k) => routeTakes(k, m, sample)), `hosted: no HTTP API route for ${m} ${p}`);
+    assert.ok(selfKeys.some((k) => routeTakes(k, m, sample)), `self-hosted: no HTTP API route for ${m} ${p}`);
+    assert.notEqual(behaviourFor(dist, sample).TargetOriginId, dashboard, `self-hosted: ${p} reaches the dashboard's bucket`);
+  }
+});
+
+test("the runner's install script, as the Your machine page's command fetches it, reaches the gateway everywhere", () => {
+  const runner = fs.readFileSync(path.join(INFRA, "..", "services", "gateway", "src", "routes", "local_runs", "runner.rs"), "utf8");
+  const installPath = runner.match(/pub const INSTALL_PATH: &str = "([^"]+)";/)?.[1];
+  assert.equal(installPath, "/api/runner/install.sh");
+  const dash = fs.readFileSync(path.join(INFRA, "..", "services", "gateway", "src", "routes", "local_runs", "dash.rs"), "utf8");
+  assert.match(dash, /"curl -fsSL \{api\}\{\} \| sh -s -- --server \{api\}",\s*super::runner::INSTALL_PATH/, "the self-hosted command uses INSTALL_PATH");
+
+  const hostedCfg = loadConfigFile(path.join(INFRA, "config", "hosted.prod.json"), { CDK_DEFAULT_ACCOUNT: "654654210434" });
+  const hosted = synth(hostedCfg, zoneContext("654654210434", "us-east-1", "coderhelm.com"))["coderhelm-prod-api"];
+  const hostedKeys = Object.values(hosted.findResources("AWS::ApiGatewayV2::Route")).map((r: any) => String(r.Properties.RouteKey));
+  assert.ok(hostedKeys.some((k) => routeTakes(k, "GET", installPath!)), "hosted HTTP API route");
+
+  const t = synth(selfHost());
+  const selfKeys = Object.values(t["coderhelm-prod-api"].findResources("AWS::ApiGatewayV2::Route")).map((r: any) => String(r.Properties.RouteKey));
+  assert.ok(selfKeys.some((k) => routeTakes(k, "GET", installPath!)), "self-hosted HTTP API route");
+  const dist = Object.values(t["coderhelm-prod-web"].findResources("AWS::CloudFront::Distribution"))[0] as any;
+  const b = behaviourFor(dist, installPath!);
+  assert.equal(b.PathPattern, "/api/*");
+  assert.notEqual(b.TargetOriginId, dist.Properties.DistributionConfig.DefaultCacheBehavior.TargetOriginId);
+  assert.ok(b.AllowedMethods.includes("GET"));
+  // The path #1133 first used fell through to the dashboard's bucket.
+  assert.equal(behaviourFor(dist, "/runner/install.sh").TargetOriginId, dist.Properties.DistributionConfig.DefaultCacheBehavior.TargetOriginId);
+});
+
 test("the MCP server and its sign-in reach the gateway, hosted and self-hosted", () => {
   const cfg = loadConfigFile(path.join(INFRA, "config", "hosted.prod.json"), { CDK_DEFAULT_ACCOUNT: "654654210434" });
   const api = synth(cfg, zoneContext("654654210434", "us-east-1", "coderhelm.com"))["coderhelm-prod-api"];

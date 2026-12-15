@@ -155,7 +155,10 @@ pub async fn rate_limit_runner(
     next.run(req).await
 }
 
-/// `GET /runner/install.sh`: the runner's install script, for a
+/// Where every install serves the runner's install script (`install_script`).
+pub const INSTALL_PATH: &str = "/api/runner/install.sh";
+
+/// `GET /api/runner/install.sh`: the runner's install script, for a
 /// self-hosted install's `curl ... | sh -s -- --server <url>`.
 pub async fn install_script() -> Response {
     axum::response::IntoResponse::into_response((
