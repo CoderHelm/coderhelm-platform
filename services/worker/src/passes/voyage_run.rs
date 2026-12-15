@@ -18,6 +18,7 @@
 //! [`Placement`] is what its lanes show and count.
 
 use async_trait::async_trait;
+use common::local_runs::api::policy::LocalRunsPolicy;
 use common::local_runs::route::Machine;
 use common::order_rules::{ItemState as Known, Rule};
 use common::voyage::{
@@ -27,7 +28,6 @@ use common::voyage::{
 use common::voyage_run::gates::{self, AfterCheck, EndStep, Failure, PlanGate, PlanShape, PlanYes};
 use common::voyage_run::replan::{self, Effect, Undo};
 use common::voyage_run::{self as vr, Advance, Hold, Person, Placement, Team, Trigger};
-use common::local_runs::api::policy::LocalRunsPolicy;
 use tracing::{info, warn};
 
 /// What the team looks like now, for one advance.
@@ -54,14 +54,36 @@ pub(crate) trait Ports: Send + Sync {
     async fn voyages(&self, team: &str) -> Vec<Voyage>;
     async fn facts(&self, team: &str) -> TeamFacts;
     async fn save_item(&self, team: &str, voyage_id: &str, item: &Item) -> Result<(), String>;
-    async fn save_milestone(&self, team: &str, voyage_id: &str, m: &Milestone) -> Result<(), String>;
-    async fn save_state(&self, team: &str, voyage_id: &str, state: VoyageState) -> Result<(), String>;
-    async fn answer(&self, team: &str, voyage_id: &str, qid: &str, option: &str) -> Result<(), String>;
+    async fn save_milestone(
+        &self,
+        team: &str,
+        voyage_id: &str,
+        m: &Milestone,
+    ) -> Result<(), String>;
+    async fn save_state(
+        &self,
+        team: &str,
+        voyage_id: &str,
+        state: VoyageState,
+    ) -> Result<(), String>;
+    async fn answer(
+        &self,
+        team: &str,
+        voyage_id: &str,
+        qid: &str,
+        option: &str,
+    ) -> Result<(), String>;
     async fn log(&self, team: &str, voyage_id: &str, d: Decision);
     async fn event(&self, team: &str, voyage_id: &str, e: Event);
     /// Start the item's run through the plan task path. Returns the run's
     /// status line ("Planning").
-    async fn start(&self, team: &str, v: &Voyage, it: &Item, p: &Placement) -> Result<String, String>;
+    async fn start(
+        &self,
+        team: &str,
+        v: &Voyage,
+        it: &Item,
+        p: &Placement,
+    ) -> Result<String, String>;
     /// Run a milestone's end check: e2e on the preview (`e2e.rs`,
     /// `preview.rs`), the requests suite on staging, or a person's look (a
     /// needs-you card).
@@ -73,7 +95,14 @@ pub(crate) trait Ports: Send + Sync {
     async fn yeses(&self, team: &str, voyage_id: &str) -> Vec<PlanYes>;
     async fn save_yes(&self, team: &str, voyage_id: &str, y: &PlanYes) -> Result<(), String>;
     /// Put an approval card (`agent_policy::approvals`) for a plan; its id.
-    async fn ask_approval(&self, team: &str, v: &Voyage, it: &Item, text: &str) -> Result<String, String>;
+    async fn ask_approval(
+        &self,
+        team: &str,
+        v: &Voyage,
+        it: &Item,
+        text: &str,
+        shape: &PlanShape,
+    ) -> Result<String, String>;
     /// Carry out the other effects of a press (fix rounds, moves to the
     /// cloud, splits, rules dropped).
     async fn effect(&self, team: &str, v: &Voyage, e: &Effect) -> Result<(), String>;
@@ -95,7 +124,14 @@ fn iso(now: i64) -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-fn ev(kind: &str, title: &str, detail: &str, item: &Item, runner: Option<Runner>, at: &str) -> Event {
+fn ev(
+    kind: &str,
+    title: &str,
+    detail: &str,
+    item: &Item,
+    runner: Option<Runner>,
+    at: &str,
+) -> Event {
     Event {
         at: at.to_string(),
         kind: kind.into(),
@@ -106,9 +142,17 @@ fn ev(kind: &str, title: &str, detail: &str, item: &Item, runner: Option<Runner>
     }
 }
 
-fn coderhelm_decision(kind: DecisionKind, text: String, affects: Vec<String>, at: &str) -> Decision {
+fn coderhelm_decision(
+    kind: DecisionKind,
+    text: String,
+    affects: Vec<String>,
+    at: &str,
+) -> Decision {
     Decision {
-        id: format!("{at}-{}", affects.first().map(String::as_str).unwrap_or("voyage")),
+        id: format!(
+            "{at}-{}",
+            affects.first().map(String::as_str).unwrap_or("voyage")
+        ),
         kind,
         text,
         by: "coderhelm".into(),
@@ -166,23 +210,85 @@ fn held_state(h: &Hold) -> ItemState {
 pub async fn on_message(state: &crate::WorkerState, msg: common::messages::VoyageAdvanceMessage) {
     let trigger = trigger_of(&msg);
     let now = chrono::Utc::now().timestamp();
-    let Some(ports) = live_ports(state) else {
-        return;
-    };
-    let r = advance(ports.as_ref(), &msg.team_id, &trigger, now).await;
+    let ports = super::voyage_run_live::Live::new(state);
+    if !msg.effects.is_empty() {
+        if let Some(v) = ports
+            .voyages(&msg.team_id)
+            .await
+            .into_iter()
+            .find(|v| v.id == msg.voyage_id)
+        {
+            for e in &msg.effects {
+                if let Err(err) = ports.effect(&msg.team_id, &v, e).await {
+                    warn!(team = %msg.team_id, effect = ?e, error = %err, "Voyage effect not carried out");
+                }
+            }
+        }
+    }
+    let r = advance(&ports, &msg.team_id, &trigger, now).await;
     if !r.started.is_empty() || !r.done.is_empty() || !r.over_budget.is_empty() {
         info!(team = %msg.team_id, started = ?r.started, done = ?r.done, over_budget = ?r.over_budget, "Voyages advanced");
     }
 }
 
-/// The live ports. Backed by `common::voyage_store` once it is on this
-/// branch: until then nothing advances.
-fn live_ports(_state: &crate::WorkerState) -> Option<Box<dyn Ports>> {
-    None
+/// The recovery sweep: every team with a running voyage moves on (a deploy
+/// or a rule change that no event reported, a question default due).
+pub async fn sweep(state: &crate::WorkerState) {
+    let teams = match teams_with_voyages(state).await {
+        Ok(t) => t,
+        Err(e) => {
+            warn!(error = %e, "Voyage sweep: teams not read");
+            return;
+        }
+    };
+    let now = chrono::Utc::now().timestamp();
+    let ports = super::voyage_run_live::Live::new(state);
+    for team in teams {
+        advance(&ports, &team, &Trigger::Auto, now).await;
+    }
+}
+
+/// Teams with a voyage running, paused or over budget: a scan of the plans
+/// table's voyage rows (`kind = voyage`).
+async fn teams_with_voyages(state: &crate::WorkerState) -> Result<Vec<String>, String> {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    let mut out = std::collections::BTreeSet::new();
+    let mut start = None;
+    for _ in 0..50 {
+        let r = state
+            .dynamo
+            .scan()
+            .table_name(&state.config.plans_table_name)
+            .filter_expression("#kind = :k AND voyage_state IN (:r, :p, :o)")
+            .expression_attribute_names("#kind", "kind")
+            .expression_attribute_values(":k", AttributeValue::S(common::voyage::KIND.into()))
+            .expression_attribute_values(":r", AttributeValue::S("running".into()))
+            .expression_attribute_values(":p", AttributeValue::S("paused".into()))
+            .expression_attribute_values(":o", AttributeValue::S("over_budget".into()))
+            .projection_expression("pk")
+            .set_exclusive_start_key(start.take())
+            .send()
+            .await
+            .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())?;
+        for i in r.items() {
+            if let Some(pk) = i.get("pk").and_then(|v| v.as_s().ok()) {
+                out.insert(pk.clone());
+            }
+        }
+        match r.last_evaluated_key() {
+            Some(k) => start = Some(k.clone()),
+            None => break,
+        }
+    }
+    Ok(out.into_iter().collect())
 }
 
 pub(crate) fn trigger_of(m: &common::messages::VoyageAdvanceMessage) -> Trigger {
-    match (m.trigger.as_str(), m.voyage_id.is_empty(), m.item_id.is_empty()) {
+    match (
+        m.trigger.as_str(),
+        m.voyage_id.is_empty(),
+        m.item_id.is_empty(),
+    ) {
         ("start", false, false) => Trigger::Start {
             voyage_id: m.voyage_id.clone(),
             item_id: m.item_id.clone(),
@@ -221,8 +327,12 @@ pub(crate) async fn advance(p: &dyn Ports, team: &str, trigger: &Trigger, now: i
                     .find(|q| q.id == qid)
                     .map(|q| q.affects.clone())
                     .unwrap_or_default();
-                p.log(team, &v.id, coderhelm_decision(DecisionKind::Answer, text, affects, &at))
-                    .await;
+                p.log(
+                    team,
+                    &v.id,
+                    coderhelm_decision(DecisionKind::Answer, text, affects, &at),
+                )
+                .await;
                 report.defaults += 1;
             }
         }
@@ -313,8 +423,12 @@ pub(crate) async fn advance(p: &dyn Ports, team: &str, trigger: &Trigger, now: i
                     warn!(team, item = %it.id, error = %e, "Started item not saved");
                 }
                 let title = format!("{} started", it.key);
-                p.event(team, &v.id, ev("started", &title, &it.title, &it, Some(runner), &at))
-                    .await;
+                p.event(
+                    team,
+                    &v.id,
+                    ev("started", &title, &it.title, &it, Some(runner), &at),
+                )
+                .await;
                 info!(team, voyage = %v.id, item = %it.key, on = ?s.placement, "Voyage item started");
                 report.started.push(it.key.clone());
             }
@@ -350,7 +464,12 @@ pub(crate) async fn plan_written(
     item_id: &str,
     shape: &PlanShape,
 ) -> PlanGate {
-    let Some(v) = p.voyages(team).await.into_iter().find(|v| v.id == voyage_id) else {
+    let Some(v) = p
+        .voyages(team)
+        .await
+        .into_iter()
+        .find(|v| v.id == voyage_id)
+    else {
         return PlanGate::Go { covered_by: None };
     };
     let Some(it) = v.items.iter().find(|i| i.id == item_id) else {
@@ -363,7 +482,7 @@ pub(crate) async fn plan_written(
         it.state = ItemState::AwaitingApproval;
         it.status_line = "Its plan waits for a yes".into();
         let _ = p.save_item(team, voyage_id, &it).await;
-        match p.ask_approval(team, &v, &it, covers_text).await {
+        match p.ask_approval(team, &v, &it, covers_text, shape).await {
             Ok(_) => {
                 let text = format!("The plan for {} waits for your yes. {covers_text}", it.key);
                 p.tell(team, &v, &v.owner, &text).await;
@@ -384,7 +503,11 @@ pub(crate) async fn failed(
     what: &str,
     now: i64,
 ) -> Option<String> {
-    let v = p.voyages(team).await.into_iter().find(|v| v.id == voyage_id)?;
+    let v = p
+        .voyages(team)
+        .await
+        .into_iter()
+        .find(|v| v.id == voyage_id)?;
     let mut it = v.items.iter().find(|i| i.id == item_id)?.clone();
     let why = gates::record_failure(&v.settings, &mut it, f);
     if why.is_some() {
@@ -393,21 +516,44 @@ pub(crate) async fn failed(
     let _ = p.save_item(team, voyage_id, &it).await;
     if let Some(w) = &why {
         let at = iso(now);
-        p.event(team, voyage_id, ev("stuck", &format!("{} marked stuck", it.key), w, &it, it.runner.clone(), &at))
-            .await;
+        p.event(
+            team,
+            voyage_id,
+            ev(
+                "stuck",
+                &format!("{} marked stuck", it.key),
+                w,
+                &it,
+                it.runner.clone(),
+                &at,
+            ),
+        )
+        .await;
         // Immediate only when it holds up the longest chain.
         let chains = vr::chains(&v);
         let longest = chains.values().copied().max().unwrap_or(1);
         if chains.get(&it.id).copied().unwrap_or(1) >= longest {
-            p.tell(team, &v, &v.owner, &format!("{} is stuck: {w}", it.key)).await;
+            p.tell(team, &v, &v.owner, &format!("{} is stuck: {w}", it.key))
+                .await;
         }
     }
     why
 }
 
 /// A merged item's change was reverted.
-pub(crate) async fn reverted(p: &dyn Ports, team: &str, voyage_id: &str, item_id: &str, now: i64) -> Vec<String> {
-    let Some(mut v) = p.voyages(team).await.into_iter().find(|v| v.id == voyage_id) else {
+pub(crate) async fn reverted(
+    p: &dyn Ports,
+    team: &str,
+    voyage_id: &str,
+    item_id: &str,
+    now: i64,
+) -> Vec<String> {
+    let Some(mut v) = p
+        .voyages(team)
+        .await
+        .into_iter()
+        .find(|v| v.id == voyage_id)
+    else {
         return Vec::new();
     };
     let flagged = gates::reverted(&mut v, item_id);
@@ -423,12 +569,32 @@ pub(crate) async fn reverted(p: &dyn Ports, team: &str, voyage_id: &str, item_id
         let detail = if keys.is_empty() {
             String::new()
         } else {
-            format!("Already merged and built on it: {}. Take a look.", keys.join(", "))
+            format!(
+                "Already merged and built on it: {}. Take a look.",
+                keys.join(", ")
+            )
         };
-        p.event(team, voyage_id, ev("reverted", &format!("{} was reverted", it.key), &detail, &it, None, &at))
-            .await;
+        p.event(
+            team,
+            voyage_id,
+            ev(
+                "reverted",
+                &format!("{} was reverted", it.key),
+                &detail,
+                &it,
+                None,
+                &at,
+            ),
+        )
+        .await;
         if !keys.is_empty() {
-            p.tell(team, &v, &v.owner, &format!("{} was reverted. {detail}", it.key)).await;
+            p.tell(
+                team,
+                &v,
+                &v.owner,
+                &format!("{} was reverted. {detail}", it.key),
+            )
+            .await;
         }
     }
     flagged
@@ -444,7 +610,12 @@ pub(crate) async fn end_checked(
     detail: &str,
     now: i64,
 ) {
-    let Some(v) = p.voyages(team).await.into_iter().find(|v| v.id == voyage_id) else {
+    let Some(v) = p
+        .voyages(team)
+        .await
+        .into_iter()
+        .find(|v| v.id == voyage_id)
+    else {
         return;
     };
     let Some(mut m) = v.milestones.iter().find(|m| m.id == milestone_id).cloned() else {
@@ -462,7 +633,11 @@ pub(crate) async fn end_checked(
         m.done_at = at.clone();
     }
     let _ = p.save_milestone(team, voyage_id, &m).await;
-    let kind = if passed { "milestone_checked" } else { "milestone_failed" };
+    let kind = if passed {
+        "milestone_checked"
+    } else {
+        "milestone_failed"
+    };
     p.event(
         team,
         voyage_id,
@@ -493,8 +668,13 @@ pub(crate) async fn end_checked(
             .await;
         }
         AfterCheck::FailedGoOn => {
-            p.tell(team, &v, &v.owner, &format!("Milestone {} failed its end check. {detail}", m.n))
-                .await;
+            p.tell(
+                team,
+                &v,
+                &v.owner,
+                &format!("Milestone {} failed its end check. {detail}", m.n),
+            )
+            .await;
             advance(p, team, &Trigger::Auto, now).await;
         }
     }
@@ -505,8 +685,19 @@ pub(crate) async fn end_checked(
 /// runners to drop their working copies, comment on tickets (left open),
 /// remove the voyage's order rules, and write one summary. Merged code
 /// stays. Run by `WorkerMessage::VoyageAbandon`.
-pub(crate) async fn abandon(p: &dyn Ports, team: &str, voyage_id: &str, by_name: &str, now: i64) -> Vec<String> {
-    let Some(v) = p.voyages(team).await.into_iter().find(|v| v.id == voyage_id) else {
+pub(crate) async fn abandon(
+    p: &dyn Ports,
+    team: &str,
+    voyage_id: &str,
+    by_name: &str,
+    now: i64,
+) -> Vec<String> {
+    let Some(v) = p
+        .voyages(team)
+        .await
+        .into_iter()
+        .find(|v| v.id == voyage_id)
+    else {
         return Vec::new();
     };
     let at = iso(now);

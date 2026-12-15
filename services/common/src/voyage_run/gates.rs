@@ -80,7 +80,11 @@ impl PlanShape {
         if !extra.is_empty() {
             out.push(format!(
                 "It changes {} too",
-                extra.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                extra
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
         let own: BTreeSet<String> = item.touches.iter().map(|f| dir_of(f)).collect();
@@ -97,7 +101,11 @@ impl PlanShape {
                 "It works in {} as well",
                 new_dirs
                     .iter()
-                    .map(|d| if d.is_empty() { "the top folder" } else { d.as_str() })
+                    .map(|d| if d.is_empty() {
+                        "the top folder"
+                    } else {
+                        d.as_str()
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
@@ -293,8 +301,7 @@ fn ms_done(v: &Voyage, m: &Milestone) -> bool {
         MilestoneState::Checked => true,
         _ => {
             m.end_check.kind == EndCheckKind::None
-                && v
-                    .items
+                && v.items
                     .iter()
                     .filter(|i| i.milestone_id == m.id)
                     .all(|i| i.state.is_finished())

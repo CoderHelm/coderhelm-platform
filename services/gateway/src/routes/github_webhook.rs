@@ -2509,7 +2509,10 @@ async fn handle_pull_request(
                 );
             }
             // A voyage item merged: the voyage moves on.
-            if !common::plan_dependents::MergedRun::from_item(item).plan_id.is_empty() {
+            if !common::plan_dependents::MergedRun::from_item(item)
+                .plan_id
+                .is_empty()
+            {
                 crate::voyage_api::run::nudge(state, team_id, "", "", "").await;
             }
         }

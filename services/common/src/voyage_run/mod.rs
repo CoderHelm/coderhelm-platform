@@ -31,6 +31,7 @@
 
 pub mod gates;
 pub mod replan;
+pub mod rows;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -278,7 +279,10 @@ pub fn chains(v: &Voyage) -> HashMap<String, u32> {
     let mut waiters: HashMap<&str, Vec<&str>> = HashMap::new();
     for it in &v.items {
         for d in &it.depends_on {
-            waiters.entry(d.item.as_str()).or_default().push(it.id.as_str());
+            waiters
+                .entry(d.item.as_str())
+                .or_default()
+                .push(it.id.as_str());
         }
     }
     fn walk<'a>(
@@ -499,7 +503,16 @@ fn voyage_hold(v: &Voyage, trigger: &Trigger, team: &Team<'_>) -> Option<Hold> {
 pub fn next_to_start(voyages: &[&Voyage], team: &Team<'_>, trigger: &Trigger) -> Advance {
     let mut out = Advance::default();
     let mut order: Vec<&Voyage> = voyages.to_vec();
-    order.sort_by_key(|v| (if v.priority == 0 { u32::MAX } else { v.priority }, v.created_at.clone()));
+    order.sort_by_key(|v| {
+        (
+            if v.priority == 0 {
+                u32::MAX
+            } else {
+                v.priority
+            },
+            v.created_at.clone(),
+        )
+    });
 
     // Files open now, and who holds them.
     let mut files: Vec<(String, String)> = team
@@ -573,7 +586,8 @@ pub fn next_to_start(voyages: &[&Voyage], team: &Team<'_>, trigger: &Trigger) ->
                 item_id: it.id.clone(),
                 hold: h,
             };
-            if it.readiness == Readiness::ForPerson || it.runs_where(&v.settings) == RunWhere::Person
+            if it.readiness == Readiness::ForPerson
+                || it.runs_where(&v.settings) == RunWhere::Person
             {
                 out.held.push(hold(Hold::Person));
                 continue;
@@ -595,8 +609,7 @@ pub fn next_to_start(voyages: &[&Voyage], team: &Team<'_>, trigger: &Trigger) ->
             // One item plans first in a milestone with no yes yet; the rest
             // wait for that yes (it covers them while they keep its shape).
             let first_unapproved = v.settings.plan_approval == PlanApproval::MilestoneFirst
-                && v
-                    .milestones
+                && v.milestones
                     .iter()
                     .any(|m| m.id == it.milestone_id && m.approved_by.is_empty());
             if first_unapproved && planning.contains(&it.milestone_id) {
@@ -730,14 +743,16 @@ pub fn run_context(v: &Voyage, item_id: &str) -> Option<RunContext> {
             push(o, "before");
         }
     }
-    for o in v.items.iter().filter(|o| o.depends_on.iter().any(|d| d.item == it.id)) {
-        push(o, "after");
-    }
     for o in v
         .items
         .iter()
-        .filter(|o| o.state != ItemState::Dropped && o.touches.iter().any(|f| it.touches.contains(f)))
+        .filter(|o| o.depends_on.iter().any(|d| d.item == it.id))
     {
+        push(o, "after");
+    }
+    for o in v.items.iter().filter(|o| {
+        o.state != ItemState::Dropped && o.touches.iter().any(|f| it.touches.contains(f))
+    }) {
         push(o, "same_files");
     }
     Some(RunContext {

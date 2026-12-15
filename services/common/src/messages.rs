@@ -1411,6 +1411,10 @@ pub struct VoyageAdvanceMessage {
     pub voyage_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub item_id: String,
+    /// What a person's press left for the worker (a move to the cloud, a
+    /// fix round), carried out before the advance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<crate::voyage_run::replan::Effect>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]

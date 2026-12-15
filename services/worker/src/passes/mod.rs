@@ -1520,7 +1520,6 @@ pub mod plan_chat;
 pub mod plan_continue;
 pub(crate) mod plan_coverage;
 pub mod plan_execute;
-pub(crate) mod voyage_run;
 mod plan_judge;
 pub(crate) mod plan_sections;
 mod plan_shape;
@@ -1599,6 +1598,8 @@ pub mod review_standards;
 pub mod review_visible;
 pub mod second_reading;
 pub mod ticket_approach;
+pub(crate) mod voyage_run;
+pub(crate) mod voyage_run_live;
 // Compiled by `build.rs` for the stamp; here only for its tests.
 pub mod map_use;
 pub mod plan_wake;

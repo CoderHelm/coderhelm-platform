@@ -190,7 +190,10 @@ fn the_parallel_limit_counts_cloud_and_laptops_together() {
 
 #[test]
 fn the_teams_cloud_slots_hold_the_rest() {
-    let v = voyage(vec![item("a", "ACME-1", "m1", 1), item("b", "ACME-2", "m1", 2)]);
+    let v = voyage(vec![
+        item("a", "ACME-1", "m1", 1),
+        item("b", "ACME-2", "m1", 2),
+    ]);
     let mut w = World::new();
     w.cloud_free = 1;
     let a = w.auto(&[&v]);
@@ -269,7 +272,10 @@ fn the_longest_chain_goes_first_then_milestone_order() {
     let a = World::new().auto(&[&v]);
     assert_eq!(started(&a), ["ACME-3", "ACME-1"]);
     assert_eq!(chains(&v)["c"], 3);
-    assert_eq!(hold_of(&a, "e").map(|h| h.words()), Some("After ACME-4 to merge".into()));
+    assert_eq!(
+        hold_of(&a, "e").map(|h| h.words()),
+        Some("After ACME-4 to merge".into())
+    );
 }
 
 #[test]
@@ -309,7 +315,10 @@ fn order_rules_from_the_store_hold_until_met() {
         jira_sync: String::new(),
     }];
     let a = w.run(&[&v], &Trigger::Auto, &unknown);
-    assert_eq!(hold_of(&a, "b"), Some(&Hold::Order(vec!["ACME-1 to merge".into()])));
+    assert_eq!(
+        hold_of(&a, "b"),
+        Some(&Hold::Order(vec!["ACME-1 to merge".into()]))
+    );
     let a = w.run(&[&v], &Trigger::Auto, &merged_known(&["ACME-1"]));
     assert_eq!(started(&a), ["ACME-2"]);
 }
@@ -327,7 +336,10 @@ fn deploy_before_next_waits_for_staging() {
     let v = voyage(vec![a1, b]);
     let w = World::new();
     let a = w.auto(&[&v]);
-    assert_eq!(hold_of(&a, "b"), Some(&Hold::Order(vec!["ACME-1 to reach staging".into()])));
+    assert_eq!(
+        hold_of(&a, "b"),
+        Some(&Hold::Order(vec!["ACME-1 to reach staging".into()]))
+    );
     let staged = |_: &str| Known {
         merged: Tri::Yes,
         on_staging: Tri::Yes,
@@ -339,7 +351,10 @@ fn deploy_before_next_waits_for_staging() {
 
 #[test]
 fn an_open_question_holds_only_what_it_affects() {
-    let mut v = voyage(vec![item("a", "ACME-1", "m1", 1), item("b", "ACME-2", "m1", 2)]);
+    let mut v = voyage(vec![
+        item("a", "ACME-1", "m1", 1),
+        item("b", "ACME-2", "m1", 2),
+    ]);
     v.questions = vec![serde_json::from_value(serde_json::json!({
         "id": "q1", "text": "How far back should addresses be copied?", "affects": ["b"]
     }))
@@ -358,24 +373,36 @@ fn stop_between_milestones_holds_the_next_until_its_check_passes() {
     v.milestones[0].end_check.kind = EndCheckKind::E2ePreview;
     let a = World::new().auto(&[&v]);
     assert_eq!(hold_of(&a, "b"), Some(&Hold::Milestone(1)));
-    assert_eq!(end_step(&v, &v.milestones[0]), EndStep::RunCheck(EndCheckKind::E2ePreview));
+    assert_eq!(
+        end_step(&v, &v.milestones[0]),
+        EndStep::RunCheck(EndCheckKind::E2ePreview)
+    );
     v.milestones[0].state = MilestoneState::Checked;
     assert_eq!(started(&World::new().auto(&[&v])), ["ACME-2"]);
     v.milestones[0].state = MilestoneState::CheckFailed;
-    assert_eq!(hold_of(&World::new().auto(&[&v]), "b"), Some(&Hold::Milestone(1)));
+    assert_eq!(
+        hold_of(&World::new().auto(&[&v]), "b"),
+        Some(&Hold::Milestone(1))
+    );
     v.settings.stop_between_milestones = false;
     assert_eq!(started(&World::new().auto(&[&v])), ["ACME-2"]);
 }
 
 #[test]
 fn the_first_item_of_a_milestone_plans_alone_until_its_yes() {
-    let mut v = voyage(vec![item("a", "ACME-1", "m1", 1), item("b", "ACME-2", "m1", 2)]);
+    let mut v = voyage(vec![
+        item("a", "ACME-1", "m1", 1),
+        item("b", "ACME-2", "m1", 2),
+    ]);
     v.settings.plan_approval = PlanApproval::MilestoneFirst;
     let a = World::new().auto(&[&v]);
     assert_eq!(started(&a), ["ACME-1"]);
     assert_eq!(hold_of(&a, "b"), Some(&Hold::Approval));
     v.items[0].state = ItemState::AwaitingApproval;
-    assert_eq!(hold_of(&World::new().auto(&[&v]), "b"), Some(&Hold::Approval));
+    assert_eq!(
+        hold_of(&World::new().auto(&[&v]), "b"),
+        Some(&Hold::Approval)
+    );
     v.milestones[0].approved_by = "Dana Ortiz".into();
     assert_eq!(started(&World::new().auto(&[&v])), ["ACME-2"]);
 }
@@ -390,25 +417,41 @@ fn paused_over_budget_and_auto_run_off_start_nothing_new() {
     v.settings.token_budget = 4_000_000;
     v.tokens = 3_900_000;
     v.laptop_tokens = 200_000;
-    assert_eq!(started(&World::new().auto(&[&v])), ["ACME-1"], "laptop tokens are not counted");
+    assert_eq!(
+        started(&World::new().auto(&[&v])),
+        ["ACME-1"],
+        "laptop tokens are not counted"
+    );
     v.settings.count_laptop_tokens = true;
     let a = World::new().auto(&[&v]);
     assert!(a.starts.is_empty());
     assert_eq!(a.budget_reached, ["v1"]);
     assert_eq!(hold_of(&a, "a"), Some(&Hold::Budget));
 
-    let mut v = voyage(vec![item("a", "ACME-1", "m1", 1), item("b", "ACME-2", "m1", 2)]);
+    let mut v = voyage(vec![
+        item("a", "ACME-1", "m1", 1),
+        item("b", "ACME-2", "m1", 2),
+    ]);
     let mut w = World::new();
     w.default_budget = 100;
     v.tokens = 100;
-    assert!(w.auto(&[&v]).starts.is_empty(), "the team default budget applies");
+    assert!(
+        w.auto(&[&v]).starts.is_empty(),
+        "the team default budget applies"
+    );
 
     v.tokens = 0;
     v.settings.auto_run = false;
     let a = World::new().auto(&[&v]);
     assert!(a.starts.is_empty());
     assert_eq!(hold_of(&a, "a"), Some(&Hold::AutoRunOff));
-    let a = World::new().run(&[&v], &Trigger::StartNext { voyage_id: "v1".into() }, &unknown);
+    let a = World::new().run(
+        &[&v],
+        &Trigger::StartNext {
+            voyage_id: "v1".into(),
+        },
+        &unknown,
+    );
     assert_eq!(started(&a), ["ACME-1"], "start next starts one");
     let a = World::new().run(
         &[&v],
@@ -453,7 +496,10 @@ fn an_online_machine_of_the_assignee_takes_it() {
             reason: RouteReason::AssigneeRunner
         }
     );
-    assert_eq!(a.starts[0].placement.label(&w.people), "Dana Ortiz's machine");
+    assert_eq!(
+        a.starts[0].placement.label(&w.people),
+        "Dana Ortiz's machine"
+    );
 }
 
 #[test]
@@ -519,7 +565,13 @@ fn only_the_assignee_can_pick_their_own_machine() {
     a1.run_where_by = "USER#dana".into();
     let v = voyage(vec![a1]);
     let p = &w.auto(&[&v]).starts[0].placement;
-    assert!(matches!(p, Placement::Machine { reason: RouteReason::OverrideLocal, .. }));
+    assert!(matches!(
+        p,
+        Placement::Machine {
+            reason: RouteReason::OverrideLocal,
+            ..
+        }
+    ));
     assert_eq!(p.route_override(), Some("local"));
 }
 
@@ -528,7 +580,12 @@ fn run_in_cloud_is_kept_and_a_full_machine_waits() {
     let (w, mut v) = on_dana(vec![laptop("dana-mbp", 5)]);
     v.items[0].run_where = Some(RunWhere::Cloud);
     let p = &w.auto(&[&v]).starts[0].placement;
-    assert_eq!(p, &Placement::Cloud { reason: RouteReason::OverrideCloud });
+    assert_eq!(
+        p,
+        &Placement::Cloud {
+            reason: RouteReason::OverrideCloud
+        }
+    );
     assert_eq!(p.route_override(), Some("cloud"));
 
     // One slot: the second item of hers waits for it.
@@ -538,8 +595,16 @@ fn run_in_cloud_is_kept_and_a_full_machine_waits() {
     v.items.push(b);
     let a = w.auto(&[&v]);
     assert!(matches!(a.starts[0].placement, Placement::Machine { .. }));
-    assert!(matches!(a.starts[1].placement, Placement::WaitForMachine { .. }));
-    assert_eq!(mechanical_round(), Placement::Cloud { reason: RouteReason::RoundCloudOnly });
+    assert!(matches!(
+        a.starts[1].placement,
+        Placement::WaitForMachine { .. }
+    ));
+    assert_eq!(
+        mechanical_round(),
+        Placement::Cloud {
+            reason: RouteReason::RoundCloudOnly
+        }
+    );
 }
 
 // ── Approvals and drift ─────────────────────────────────────────────────────
@@ -562,7 +627,12 @@ fn one_yes_covers_later_items_that_keep_the_shape() {
         &files(&["src/account/routes.ts", "src/account/AddressesPage.tsx"]),
     );
     let g = plan_gate(&v, &v.items[0], &shape, &[]);
-    let PlanGate::Ask { covers, covers_text, .. } = g else {
+    let PlanGate::Ask {
+        covers,
+        covers_text,
+        ..
+    } = g
+    else {
         panic!("asks")
     };
     assert_eq!(covers, ["b", "c"]);
@@ -572,7 +642,15 @@ fn one_yes_covers_later_items_that_keep_the_shape() {
     );
     assert_eq!(position_text(&v, &v.items[0]), "first item of milestone 1");
 
-    let yes = yes_for(&v, &v.items[0], &shape, &[], "USER#dana", "Dana Ortiz", "2026-12-14T09:00:00Z");
+    let yes = yes_for(
+        &v,
+        &v.items[0],
+        &shape,
+        &[],
+        "USER#dana",
+        "Dana Ortiz",
+        "2026-12-14T09:00:00Z",
+    );
     assert!(yes.milestone);
     let same = PlanShape::of("acme/web", 3, &files(&["src/account/AddressForm.tsx"]));
     assert_eq!(
@@ -585,15 +663,30 @@ fn one_yes_covers_later_items_that_keep_the_shape() {
 
 #[test]
 fn drift_past_the_shape_asks_again() {
-    let mut v = voyage(vec![item("a", "ACME-1", "m1", 1), item("b", "ACME-2", "m1", 2)]);
+    let mut v = voyage(vec![
+        item("a", "ACME-1", "m1", 1),
+        item("b", "ACME-2", "m1", 2),
+    ]);
     v.settings.plan_approval = PlanApproval::MilestoneFirst;
     let shape = PlanShape::of("acme/web", 4, &files(&["src/account/AddressesPage.tsx"]));
     let yes = yes_for(&v, &v.items[0], &shape, &[], "USER#dana", "Dana Ortiz", "t");
     for (plan, why) in [
-        (PlanShape::of("acme/api", 2, &files(&["src/account/x.ts"])), "acme/api"),
-        (PlanShape::of("acme/web", 2, &files(&["src/payments/Card.tsx"])), "src/payments"),
-        (PlanShape::of("acme/web", 2, &files(&[".github/workflows/ci.yml"])), "needs its own yes"),
-        (PlanShape::of("acme/web", 12, &files(&["src/account/x.ts"])), "12 steps"),
+        (
+            PlanShape::of("acme/api", 2, &files(&["src/account/x.ts"])),
+            "acme/api",
+        ),
+        (
+            PlanShape::of("acme/web", 2, &files(&["src/payments/Card.tsx"])),
+            "src/payments",
+        ),
+        (
+            PlanShape::of("acme/web", 2, &files(&[".github/workflows/ci.yml"])),
+            "needs its own yes",
+        ),
+        (
+            PlanShape::of("acme/web", 12, &files(&["src/account/x.ts"])),
+            "12 steps",
+        ),
     ] {
         let mut p = plan.clone();
         if why == "acme/api" {
@@ -609,21 +702,40 @@ fn drift_past_the_shape_asks_again() {
     }
     // The item's own breakdown folders keep the shape.
     v.items[1].touches = vec!["src/checkout/useDefaultAddress.ts".into()];
-    let p = PlanShape::of("acme/web", 3, &files(&["src/checkout/useDefaultAddress.ts"]));
-    assert!(matches!(plan_gate(&v, &v.items[1], &p, &[yes]), PlanGate::Go { .. }));
+    let p = PlanShape::of(
+        "acme/web",
+        3,
+        &files(&["src/checkout/useDefaultAddress.ts"]),
+    );
+    assert!(matches!(
+        plan_gate(&v, &v.items[1], &p, &[yes]),
+        PlanGate::Go { .. }
+    ));
 }
 
 #[test]
 fn every_item_asks_and_none_never_asks() {
-    let mut v = voyage(vec![item("a", "ACME-1", "m1", 1), item("b", "ACME-2", "m1", 2)]);
+    let mut v = voyage(vec![
+        item("a", "ACME-1", "m1", 1),
+        item("b", "ACME-2", "m1", 2),
+    ]);
     let s = PlanShape::of("acme/web", 2, &files(&["src/a.ts"]));
     v.settings.plan_approval = PlanApproval::None;
-    assert_eq!(plan_gate(&v, &v.items[0], &s, &[]), PlanGate::Go { covered_by: None });
+    assert_eq!(
+        plan_gate(&v, &v.items[0], &s, &[]),
+        PlanGate::Go { covered_by: None }
+    );
     v.settings.plan_approval = PlanApproval::Every;
     let yes = yes_for(&v, &v.items[0], &s, &[], "USER#dana", "Dana Ortiz", "t");
     assert!(!yes.milestone);
-    assert!(matches!(plan_gate(&v, &v.items[1], &s, std::slice::from_ref(&yes)), PlanGate::Ask { .. }));
-    assert!(matches!(plan_gate(&v, &v.items[0], &s, &[yes]), PlanGate::Go { .. }));
+    assert!(matches!(
+        plan_gate(&v, &v.items[1], &s, std::slice::from_ref(&yes)),
+        PlanGate::Ask { .. }
+    ));
+    assert!(matches!(
+        plan_gate(&v, &v.items[0], &s, &[yes]),
+        PlanGate::Go { .. }
+    ));
 }
 
 #[test]
@@ -636,7 +748,10 @@ fn question_defaults_are_taken_when_due_and_plans_have_none() {
     }))
     .unwrap()];
     assert!(due_defaults(&v, "2026-12-16T09:59:00Z").is_empty());
-    assert_eq!(due_defaults(&v, "2026-12-16T10:00:00Z"), [("q1".to_string(), "o1".to_string())]);
+    assert_eq!(
+        due_defaults(&v, "2026-12-16T10:00:00Z"),
+        [("q1".to_string(), "o1".to_string())]
+    );
     assert!(default_text(&v, "q1").contains("The last 12 months"));
     v.questions[0].answer = Some("o2".into());
     assert!(due_defaults(&v, "2026-12-17T00:00:00Z").is_empty());
@@ -657,7 +772,9 @@ fn stuck_after_the_voyages_limits() {
 
     let mut it = item("b", "ACME-2", "m1", 1);
     assert_eq!(record_failure(&s, &mut it, Failure::Run), None);
-    assert!(record_failure(&s, &mut it, Failure::Run).unwrap().contains("second failed run"));
+    assert!(record_failure(&s, &mut it, Failure::Run)
+        .unwrap()
+        .contains("second failed run"));
     let tight = Settings {
         fail_runs: 1,
         ..Settings::default()
@@ -701,13 +818,20 @@ fn stuck_voyage() -> Voyage {
 #[test]
 fn the_replan_page_suggests_from_the_evidence_and_drop_shows_coverage_lost() {
     let v = stuck_voyage();
-    let cs = choices(&v, &v.items[0], "Checks fail on cart_totals.spec.ts, a test this change doesn't touch.");
+    let cs = choices(
+        &v,
+        &v.items[0],
+        "Checks fail on cart_totals.spec.ts, a test this change doesn't touch.",
+    );
     assert_eq!(cs[0].0, "fix");
     assert!(cs[0].3);
     let drop = cs.iter().find(|c| c.0 == "drop").unwrap();
     assert!(drop.2.contains("ACME-522, ACME-523"));
     assert!(drop.2.contains("§4"));
-    assert_eq!(coverage_lost(&v, "a"), ["Quote again when the address changes (§4)"]);
+    assert_eq!(
+        coverage_lost(&v, "a"),
+        ["Quote again when the address changes (§4)"]
+    );
     let cs = choices(&v, &v.items[0], "The plan's change broke the build.");
     assert_eq!(cs[0].0, "approach");
 }
@@ -725,7 +849,10 @@ fn each_replan_choice_is_logged_and_does_its_part() {
         let a = replan(&mut v, "a", choice, Some("Sam Lee"), "").unwrap();
         assert_eq!(v.items[0].state, state, "{choice}");
         let fx = serde_json::to_value(&a.effects).unwrap();
-        assert!(fx.as_array().unwrap().iter().any(|e| e["do"] == effect), "{choice}: {fx}");
+        assert!(
+            fx.as_array().unwrap().iter().any(|e| e["do"] == effect),
+            "{choice}: {fx}"
+        );
         let d = decision(&a, "d1", "USER#dana", "Dana Ortiz", "t").unwrap();
         assert!(d.text.contains("ACME-518"));
         assert_eq!(d.affects, ["a"]);
@@ -735,9 +862,18 @@ fn each_replan_choice_is_logged_and_does_its_part() {
         }
     }
     let mut v = stuck_voyage();
-    assert_eq!(replan(&mut v, "a", "person", None, ""), Err(Refused::Bad("Say who gets it.".into())));
-    assert!(matches!(replan(&mut v, "a", "wish", None, ""), Err(Refused::Bad(_))));
-    assert_eq!(replan(&mut v, "zz", "fix", None, ""), Err(Refused::NotFound));
+    assert_eq!(
+        replan(&mut v, "a", "person", None, ""),
+        Err(Refused::Bad("Say who gets it.".into()))
+    );
+    assert!(matches!(
+        replan(&mut v, "a", "wish", None, ""),
+        Err(Refused::Bad(_))
+    ));
+    assert_eq!(
+        replan(&mut v, "zz", "fix", None, ""),
+        Err(Refused::NotFound)
+    );
 }
 
 #[test]
@@ -745,23 +881,38 @@ fn the_one_click_actions() {
     let mut v = stuck_voyage();
     let a = act(&mut v, "a", "mark_flaky", None, "").unwrap();
     assert_eq!(v.items[0].state, ItemState::Running);
-    assert!(a.effects.contains(&Effect::MarkFlaky { item_id: "a".into() }));
+    assert!(a.effects.contains(&Effect::MarkFlaky {
+        item_id: "a".into()
+    }));
     let a = act(&mut v, "a", "send_to_cloud", None, "").unwrap();
     assert_eq!(v.items[0].run_where, Some(RunWhere::Cloud));
-    assert!(a.effects.contains(&Effect::ToCloud { item_id: "a".into() }));
+    assert!(a.effects.contains(&Effect::ToCloud {
+        item_id: "a".into()
+    }));
     act(&mut v, "b", "give", Some("Sam Lee"), "").unwrap();
     assert_eq!(v.items[1].assignee, "Sam Lee");
     assert_eq!(v.items[1].state, ItemState::NotStarted);
     let a = act(&mut v, "b", "start", None, "").unwrap();
     assert_eq!(v.items[1].state, ItemState::Ready);
-    assert!(a.effects.contains(&Effect::StartItem { item_id: "b".into() }));
+    assert!(a.effects.contains(&Effect::StartItem {
+        item_id: "b".into()
+    }));
     v.items[2].state = ItemState::Draft;
     act(&mut v, "c", "reject_scope", None, "").unwrap();
     assert_eq!(v.items[2].state, ItemState::Dropped);
     let a = act(&mut v, "a", "keep_theirs", None, "").unwrap();
-    assert!(a.effects.contains(&Effect::SettleConflict { item_id: "a".into(), keep: "tracker".into() }));
-    assert!(matches!(act(&mut v, "a", "accept_scope", None, ""), Err(Refused::Conflict(_))));
-    assert!(matches!(act(&mut v, "a", "fly", None, ""), Err(Refused::Bad(_))));
+    assert!(a.effects.contains(&Effect::SettleConflict {
+        item_id: "a".into(),
+        keep: "tracker".into()
+    }));
+    assert!(matches!(
+        act(&mut v, "a", "accept_scope", None, ""),
+        Err(Refused::Conflict(_))
+    ));
+    assert!(matches!(
+        act(&mut v, "a", "fly", None, ""),
+        Err(Refused::Bad(_))
+    ));
 }
 
 #[test]
@@ -769,14 +920,21 @@ fn pause_resume_and_the_budget() {
     let mut v = voyage(vec![]);
     pause(&mut v, "Waiting on finance sign-off.").unwrap();
     assert_eq!(v.state, VoyageState::Paused);
-    assert!(matches!(resume(&mut v, "", true), Err(Refused::Conflict(_))));
+    assert!(matches!(
+        resume(&mut v, "", true),
+        Err(Refused::Conflict(_))
+    ));
     let a = resume(&mut v, "", false).unwrap();
     assert_eq!(v.state, VoyageState::Running);
     assert_eq!(a.effects, [Effect::Advance]);
     let a = budget_reached(&mut v, 4_000_000, 4_000_000);
     assert_eq!(v.state, VoyageState::OverBudget);
     assert!(matches!(&a.effects[0], Effect::TellOwner { text } if text.contains("4M of 4M")));
-    assert_eq!(budget_reached(&mut v, 1, 1), Applied::default(), "told once");
+    assert_eq!(
+        budget_reached(&mut v, 1, 1),
+        Applied::default(),
+        "told once"
+    );
     v.state = VoyageState::Done;
     assert!(pause(&mut v, "").is_err());
 }
@@ -844,13 +1002,23 @@ fn a_local_run_gets_the_goal_and_its_neighbours_kept_small() {
         .iter()
         .map(|n| (n.key.as_str(), n.relation.as_str()))
         .collect();
-    assert_eq!(rel, [("ACME-1", "before"), ("ACME-3", "after"), ("ACME-4", "same_files")]);
+    assert_eq!(
+        rel,
+        [
+            ("ACME-1", "before"),
+            ("ACME-3", "after"),
+            ("ACME-4", "same_files")
+        ]
+    );
     assert_eq!(ctx.neighbours[0].summary, "Add the saved_addresses table.");
     for i in 0..10 {
         let mut x = item(&format!("x{i}"), &format!("ACME-{}", 10 + i), "m1", 9);
         x.depends_on = vec![dep("b")];
         v.items.push(x);
     }
-    assert_eq!(run_context(&v, "b").unwrap().neighbours.len(), MAX_NEIGHBOURS);
+    assert_eq!(
+        run_context(&v, "b").unwrap().neighbours.len(),
+        MAX_NEIGHBOURS
+    );
     assert!(run_context(&v, "zz").is_none());
 }

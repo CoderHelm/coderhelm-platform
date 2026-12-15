@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::voyage::{
-    Decision, DecisionKind, Item, ItemState, QuestionOption, Runner, RunWhere, Voyage, VoyageState,
+    Decision, DecisionKind, Item, ItemState, QuestionOption, RunWhere, Runner, Voyage, VoyageState,
 };
 
 /// Something the caller does after a press.
@@ -70,10 +70,18 @@ pub fn pause(v: &mut Voyage, note: &str) -> Result<Applied, Refused> {
     match v.state {
         VoyageState::Running | VoyageState::OverBudget => {}
         VoyageState::Paused => return Ok(Applied::default()),
-        _ => return Err(Refused::Conflict("Only a running voyage can be paused.".into())),
+        _ => {
+            return Err(Refused::Conflict(
+                "Only a running voyage can be paused.".into(),
+            ))
+        }
     }
     v.state = VoyageState::Paused;
-    let running = v.items.iter().filter(|i| i.state == ItemState::Running).count();
+    let running = v
+        .items
+        .iter()
+        .filter(|i| i.state == ItemState::Running)
+        .count();
     let detail = match running {
         0 => "Nothing new starts.".to_string(),
         1 => "The running item finishes its round; nothing new starts.".to_string(),
@@ -81,7 +89,11 @@ pub fn pause(v: &mut Voyage, note: &str) -> Result<Applied, Refused> {
     };
     Ok(Applied {
         effects: Vec::new(),
-        decision: Some((DecisionKind::Setting, with_note("Paused the voyage", note), vec![])),
+        decision: Some((
+            DecisionKind::Setting,
+            with_note("Paused the voyage", note),
+            vec![],
+        )),
         event: Some(("paused".into(), "Voyage paused".into(), detail)),
     })
 }
@@ -90,7 +102,11 @@ pub fn resume(v: &mut Voyage, note: &str, over_budget: bool) -> Result<Applied, 
     match v.state {
         VoyageState::Paused | VoyageState::OverBudget => {}
         VoyageState::Running => return Ok(Applied::default()),
-        _ => return Err(Refused::Conflict("Only a paused voyage can be resumed.".into())),
+        _ => {
+            return Err(Refused::Conflict(
+                "Only a paused voyage can be resumed.".into(),
+            ))
+        }
     }
     if over_budget {
         return Err(Refused::Conflict(
@@ -101,7 +117,11 @@ pub fn resume(v: &mut Voyage, note: &str, over_budget: bool) -> Result<Applied, 
     v.state = VoyageState::Running;
     Ok(Applied {
         effects: vec![Effect::Advance],
-        decision: Some((DecisionKind::Setting, with_note("Resumed the voyage", note), vec![])),
+        decision: Some((
+            DecisionKind::Setting,
+            with_note("Resumed the voyage", note),
+            vec![],
+        )),
         event: Some((
             "resumed".into(),
             "Voyage resumed".into(),
@@ -149,9 +169,9 @@ pub fn coverage_lost(v: &Voyage, item_id: &str) -> Vec<String> {
     it.covers
         .iter()
         .filter(|r| {
-            !v.items.iter().any(|o| {
-                o.id != it.id && o.state != ItemState::Dropped && o.covers.contains(r)
-            })
+            !v.items
+                .iter()
+                .any(|o| o.id != it.id && o.state != ItemState::Dropped && o.covers.contains(r))
         })
         .map(|r| {
             v.requirements
@@ -180,7 +200,10 @@ pub fn choices(v: &Voyage, it: &Item, failure: &str) -> Vec<(String, String, Str
     let lost = coverage_lost(v, &it.id);
     let flaky = {
         let f = failure.to_ascii_lowercase();
-        f.contains("flaky") || f.contains("on main") || f.contains("doesn't touch") || f.contains("does not touch")
+        f.contains("flaky")
+            || f.contains("on main")
+            || f.contains("doesn't touch")
+            || f.contains("does not touch")
     };
     let mut out = vec![
         (
@@ -247,7 +270,15 @@ pub fn replan(
     let lost = coverage_lost(v, item_id);
     let it = find(v, item_id)?;
     if matches!(it.state, ItemState::Merged | ItemState::Dropped) {
-        return Err(Refused::Conflict(format!("{} is already {}.", it.key, if it.state == ItemState::Merged { "merged" } else { "dropped" })));
+        return Err(Refused::Conflict(format!(
+            "{} is already {}.",
+            it.key,
+            if it.state == ItemState::Merged {
+                "merged"
+            } else {
+                "dropped"
+            }
+        )));
     }
     let (id, key) = (it.id.clone(), it.key.clone());
     let mut fx = Vec::new();
@@ -265,7 +296,9 @@ pub fn replan(
         }
         "split" => {
             it.status_line = "A split is proposed; it waits for your yes".into();
-            fx.push(Effect::Split { item_id: id.clone() });
+            fx.push(Effect::Split {
+                item_id: id.clone(),
+            });
             format!("{key}: split it in two")
         }
         "approach" => {
@@ -280,9 +313,10 @@ pub fn replan(
             format!("{key}: try a different approach")
         }
         "person" => {
-            let who = to.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
-                Refused::Bad("Say who gets it.".into())
-            })?;
+            let who = to
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Refused::Bad("Say who gets it.".into()))?;
             give_to_person(it, who);
             fx.push(Effect::TellPerson {
                 item_id: id.clone(),
@@ -293,11 +327,16 @@ pub fn replan(
         "drop" => {
             it.state = ItemState::Dropped;
             it.status_line = "Dropped".into();
-            fx.push(Effect::DropRulesOn { item_id: id.clone() });
+            fx.push(Effect::DropRulesOn {
+                item_id: id.clone(),
+            });
             if lost.is_empty() {
                 format!("{key}: dropped from the voyage")
             } else {
-                format!("{key}: dropped from the voyage; then not covered: {}", lost.join("; "))
+                format!(
+                    "{key}: dropped from the voyage; then not covered: {}",
+                    lost.join("; ")
+                )
             }
         }
         _ => {
@@ -483,7 +522,15 @@ pub fn undo_plan(v: &Voyage) -> Undo {
     let mut u = Undo::default();
     for it in &v.items {
         let open_run = !it.run_id.is_empty() && !it.state.is_finished();
-        if open_run && matches!(it.state, ItemState::Running | ItemState::AwaitingApproval | ItemState::Stuck | ItemState::InReview) {
+        if open_run
+            && matches!(
+                it.state,
+                ItemState::Running
+                    | ItemState::AwaitingApproval
+                    | ItemState::Stuck
+                    | ItemState::InReview
+            )
+        {
             u.stop_runs.push(it.run_id.clone());
             if it.runner.as_ref().is_some_and(|r| r.kind == "machine") {
                 u.drop_worktrees.push(it.run_id.clone());
@@ -514,7 +561,10 @@ pub fn undo_summary(u: &Undo, rules_removed: usize, branches_deleted: usize) -> 
         }
     };
     let mut out = Vec::new();
-    out.push(format!("Stopped {} at their next checkpoint.", n(u.stop_runs.len(), "running item", "running items")));
+    out.push(format!(
+        "Stopped {} at their next checkpoint.",
+        n(u.stop_runs.len(), "running item", "running items")
+    ));
     out.push(format!(
         "Closed {} with a comment and deleted {}.",
         n(u.close_prs.len(), "open pull request", "open pull requests"),
@@ -530,12 +580,12 @@ pub fn undo_summary(u: &Undo, rules_removed: usize, branches_deleted: usize) -> 
         "Commented on {}; they stay open.",
         n(u.comment_tickets.len(), "ticket", "tickets")
     ));
-    out.push(format!("Removed {}.", n(rules_removed, "order rule", "order rules")));
+    out.push(format!(
+        "Removed {}.",
+        n(rules_removed, "order rule", "order rules")
+    ));
     if !u.kept_merged.is_empty() {
-        out.push(format!(
-            "Merged code stays: {}.",
-            u.kept_merged.join(", ")
-        ));
+        out.push(format!("Merged code stays: {}.", u.kept_merged.join(", ")));
     }
     out
 }

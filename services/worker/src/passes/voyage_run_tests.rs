@@ -55,7 +55,12 @@ impl Fake {
         );
     }
     fn started_keys(&self) -> Vec<String> {
-        self.started.lock().unwrap().iter().map(|s| s.0.clone()).collect()
+        self.started
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.0.clone())
+            .collect()
     }
 }
 
@@ -69,13 +74,21 @@ impl Ports for Fake {
     }
     async fn save_item(&self, _: &str, _: &str, item: &Item) -> Result<(), String> {
         let mut vs = self.voyages.lock().unwrap();
-        let it = vs[0].items.iter_mut().find(|i| i.id == item.id).ok_or("gone")?;
+        let it = vs[0]
+            .items
+            .iter_mut()
+            .find(|i| i.id == item.id)
+            .ok_or("gone")?;
         *it = item.clone();
         Ok(())
     }
     async fn save_milestone(&self, _: &str, _: &str, m: &Milestone) -> Result<(), String> {
         let mut vs = self.voyages.lock().unwrap();
-        let x = vs[0].milestones.iter_mut().find(|x| x.id == m.id).ok_or("gone")?;
+        let x = vs[0]
+            .milestones
+            .iter_mut()
+            .find(|x| x.id == m.id)
+            .ok_or("gone")?;
         *x = m.clone();
         Ok(())
     }
@@ -97,7 +110,10 @@ impl Ports for Fake {
         self.events.lock().unwrap().push(e);
     }
     async fn start(&self, _: &str, _: &Voyage, it: &Item, p: &Placement) -> Result<String, String> {
-        self.started.lock().unwrap().push((it.key.clone(), p.clone()));
+        self.started
+            .lock()
+            .unwrap()
+            .push((it.key.clone(), p.clone()));
         Ok("Planning".into())
     }
     async fn end_check(&self, _: &str, _: &Voyage, m: &Milestone) -> Result<(), String> {
@@ -114,7 +130,14 @@ impl Ports for Fake {
         self.yeses.lock().unwrap().push(y.clone());
         Ok(())
     }
-    async fn ask_approval(&self, _: &str, _: &Voyage, it: &Item, _: &str) -> Result<String, String> {
+    async fn ask_approval(
+        &self,
+        _: &str,
+        _: &Voyage,
+        it: &Item,
+        _: &str,
+        _: &PlanShape,
+    ) -> Result<String, String> {
         self.cards.lock().unwrap().push(it.id.clone());
         Ok(format!("card-{}", it.id))
     }
@@ -185,12 +208,21 @@ async fn a_voyage_runs_three_items_in_order() {
     assert_eq!(f.item("b").status_line, "After ACME-512 to merge");
 
     // Nothing new while the first runs.
-    assert!(advance(&f, "acme", &Trigger::Auto, NOW).await.started.is_empty());
+    assert!(advance(&f, "acme", &Trigger::Auto, NOW)
+        .await
+        .started
+        .is_empty());
 
     f.merge("a");
-    assert_eq!(advance(&f, "acme", &Trigger::Auto, NOW).await.started, ["ACME-513"]);
+    assert_eq!(
+        advance(&f, "acme", &Trigger::Auto, NOW).await.started,
+        ["ACME-513"]
+    );
     f.merge("b");
-    assert_eq!(advance(&f, "acme", &Trigger::Auto, NOW).await.started, ["ACME-514"]);
+    assert_eq!(
+        advance(&f, "acme", &Trigger::Auto, NOW).await.started,
+        ["ACME-514"]
+    );
     assert_eq!(f.started_keys(), ["ACME-512", "ACME-513", "ACME-514"]);
 
     // The last merges: the milestone's end check runs, then the voyage is done.
@@ -198,12 +230,30 @@ async fn a_voyage_runs_three_items_in_order() {
     let r = advance(&f, "acme", &Trigger::Auto, NOW).await;
     assert_eq!(r.checks, 1);
     assert_eq!(*f.checks.lock().unwrap(), ["m1"]);
-    end_checked(&f, "acme", "v1", "m1", true, "The requests suite passed on staging.", NOW).await;
+    end_checked(
+        &f,
+        "acme",
+        "v1",
+        "m1",
+        true,
+        "The requests suite passed on staging.",
+        NOW,
+    )
+    .await;
     let v = f.voyages.lock().unwrap()[0].clone();
     assert_eq!(v.milestones[0].state, MilestoneState::Checked);
     assert_eq!(v.state, VoyageState::Done);
-    let kinds: Vec<String> = f.events.lock().unwrap().iter().map(|e| e.kind.clone()).collect();
-    assert_eq!(kinds, ["started", "started", "started", "milestone_checked"]);
+    let kinds: Vec<String> = f
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|e| e.kind.clone())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["started", "started", "started", "milestone_checked"]
+    );
 }
 
 #[tokio::test]
@@ -211,7 +261,10 @@ async fn paused_and_auto_run_off_wait_for_a_press() {
     let mut v = three_in_order();
     v.settings.auto_run = false;
     let f = Fake::with(v);
-    assert!(advance(&f, "acme", &Trigger::Auto, NOW).await.started.is_empty());
+    assert!(advance(&f, "acme", &Trigger::Auto, NOW)
+        .await
+        .started
+        .is_empty());
     assert_eq!(f.item("a").state, ItemState::Ready);
     let next = Trigger::StartNext {
         voyage_id: "v1".into(),
@@ -269,8 +322,14 @@ async fn an_item_goes_to_its_assignees_online_machine() {
     }
     advance(&f, "acme", &Trigger::Auto, NOW).await;
     let runner = f.item("a").runner.unwrap();
-    assert_eq!((runner.kind.as_str(), runner.label.as_str()), ("machine", "Dana Ortiz's machine"));
-    assert_eq!(presence(&f.facts.lock().unwrap().people[0].machines[0], NOW), "online");
+    assert_eq!(
+        (runner.kind.as_str(), runner.label.as_str()),
+        ("machine", "Dana Ortiz's machine")
+    );
+    assert_eq!(
+        presence(&f.facts.lock().unwrap().people[0].machines[0], NOW),
+        "online"
+    );
 }
 
 #[tokio::test]
@@ -306,19 +365,47 @@ async fn a_plan_waits_for_a_yes_and_one_yes_covers_the_milestone() {
     let v = f.voyages.lock().unwrap()[0].clone();
     let yes = gates::yes_for(&v, &v.items[0], &shape, &[], "USER#dana", "Dana Ortiz", "t");
     f.save_yes("acme", "v1", &yes).await.unwrap();
-    let g = plan_written(&f, "acme", "v1", "b", &PlanShape::of("acme/api", 2, &["src/addresses/api.rs".to_string()])).await;
-    assert_eq!(g, PlanGate::Go { covered_by: Some("Dana Ortiz".into()) });
+    let g = plan_written(
+        &f,
+        "acme",
+        "v1",
+        "b",
+        &PlanShape::of("acme/api", 2, &["src/addresses/api.rs".to_string()]),
+    )
+    .await;
+    assert_eq!(
+        g,
+        PlanGate::Go {
+            covered_by: Some("Dana Ortiz".into())
+        }
+    );
 }
 
 #[tokio::test]
 async fn failures_make_an_item_stuck_and_a_revert_flags_merged_dependents() {
     let f = Fake::with(three_in_order());
     advance(&f, "acme", &Trigger::Auto, NOW).await;
-    assert_eq!(failed(&f, "acme", "v1", "a", Failure::Run, "The run failed.", NOW).await, None);
-    let why = failed(&f, "acme", "v1", "a", Failure::Run, "The run failed again.", NOW).await;
+    assert_eq!(
+        failed(&f, "acme", "v1", "a", Failure::Run, "The run failed.", NOW).await,
+        None
+    );
+    let why = failed(
+        &f,
+        "acme",
+        "v1",
+        "a",
+        Failure::Run,
+        "The run failed again.",
+        NOW,
+    )
+    .await;
     assert!(why.unwrap().contains("second failed run"));
     assert_eq!(f.item("a").state, ItemState::Stuck);
-    assert_eq!(f.told.lock().unwrap().len(), 1, "on the longest chain: told at once");
+    assert_eq!(
+        f.told.lock().unwrap().len(),
+        1,
+        "on the longest chain: told at once"
+    );
 
     f.merge("a");
     f.merge("b");
@@ -331,8 +418,20 @@ async fn a_failed_end_check_with_stop_between_opens_a_replan() {
     let mut v = three_in_order();
     v.milestones[0].end_check.kind = EndCheckKind::E2ePreview;
     let f = Fake::with(v);
-    end_checked(&f, "acme", "v1", "m1", false, "The checkout e2e suite failed on the preview.", NOW).await;
-    assert_eq!(f.voyages.lock().unwrap()[0].milestones[0].state, MilestoneState::CheckFailed);
+    end_checked(
+        &f,
+        "acme",
+        "v1",
+        "m1",
+        false,
+        "The checkout e2e suite failed on the preview.",
+        NOW,
+    )
+    .await;
+    assert_eq!(
+        f.voyages.lock().unwrap()[0].milestones[0].state,
+        MilestoneState::CheckFailed
+    );
     assert!(f.told.lock().unwrap()[0].contains("the next one waits"));
 }
 
