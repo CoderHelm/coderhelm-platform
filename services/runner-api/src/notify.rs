@@ -634,7 +634,7 @@ pub fn words(kind: &str, ticket_key: &str) -> (String, String) {
         ),
         "test" => (
             "CoderHelm test notification".into(),
-            "Notifications from CoderHelm reach this machine.",
+            "Its notifications reach this machine.",
         ),
         _ => (format!("{k}: an update"), "Open CoderHelm."),
     };

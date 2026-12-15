@@ -80,10 +80,13 @@ impl Machine {
     }
 }
 
+/// What the stand-in push service received: each push's headers and body.
+type Pushes = Arc<std::sync::Mutex<Vec<(HeaderMap, Vec<u8>)>>>;
+
 /// A stand-in push service: keeps each push (its headers and encrypted
 /// body); a path with `/gone` answers 410, as a browser that unsubscribed.
-async fn push_service() -> (String, Arc<std::sync::Mutex<Vec<(HeaderMap, Vec<u8>)>>>) {
-    let got: Arc<std::sync::Mutex<Vec<(HeaderMap, Vec<u8>)>>> = Arc::default();
+async fn push_service() -> (String, Pushes) {
+    let got: Pushes = Arc::default();
     let g = got.clone();
     let app = axum::Router::new().fallback(
         move |uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {

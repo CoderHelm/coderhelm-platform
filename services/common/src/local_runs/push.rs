@@ -224,7 +224,7 @@ impl Vapid {
         )
         .map_err(|_| "the stored key isn't valid".to_string())?;
         let aud = {
-            let rest = endpoint.split_once("://").map(|(s, r)| (s, r));
+            let rest = endpoint.split_once("://");
             match rest {
                 Some((scheme, r)) => format!("{scheme}://{}", r.split('/').next().unwrap_or("")),
                 None => return Err("the endpoint has no origin".into()),

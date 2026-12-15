@@ -174,7 +174,7 @@ fn s(v: &str) -> AttributeValue {
     AttributeValue::S(v.to_string())
 }
 
-fn err(e: impl std::fmt::Debug + std::error::Error + 'static) -> String {
+fn err(e: impl std::error::Error + 'static) -> String {
     aws_sdk_dynamodb::error::DisplayErrorContext(e).to_string()
 }
 

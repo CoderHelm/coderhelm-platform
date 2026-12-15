@@ -390,6 +390,7 @@ async fn put_notice(ctx: &Ctx<'_>, t: &Tell<'_>, key: &str) -> Result<(), String
 /// the notices it hasn't acknowledged yet, still offered. A machine that
 /// doesn't acknowledge (`acks_supported` false: a runner from before
 /// acknowledgements) is taken as having shown what it gets.
+#[allow(clippy::too_many_arguments)]
 pub async fn offer(
     dynamo: &aws_sdk_dynamodb::Client,
     table: &str,
@@ -1090,7 +1091,7 @@ pub async fn test(
             );
             params.insert(
                 "line".into(),
-                "A test from your notification settings. Email from CoderHelm reaches you".into(),
+                "A test from your notification settings. Its emails reach you".into(),
             );
             send_mail(
                 ctx,
