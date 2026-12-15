@@ -321,9 +321,8 @@ pub async fn approve(
         }
         a.effects = vec![Effect::Advance];
         let covers = if yes.milestone {
-            format!(
-                " It covers the later items of its milestone while their plans keep this shape."
-            )
+            " It covers the later items of its milestone while their plans keep this shape."
+                .to_string()
         } else {
             String::new()
         };
