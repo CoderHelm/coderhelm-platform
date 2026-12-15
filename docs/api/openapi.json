@@ -15057,14 +15057,11 @@
           {
             "description": "`active` (default), `planning`, `done` or `archived`.",
             "example": "active",
-            "in": "path",
+            "in": "query",
             "name": "tab",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           }
         ],
@@ -16737,14 +16734,11 @@
           {
             "description": "Words to search for.",
             "example": "household",
-            "in": "path",
+            "in": "query",
             "name": "q",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           }
         ],
