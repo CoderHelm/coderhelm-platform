@@ -1,84 +1,308 @@
-//! Desktop notifications: a ticket key and a fixed phrase, never a title,
-//! a question or code (the lock screen may show them). macOS through
-//! `osascript`, Linux through `notify-send`; the OS's hide-previews setting
-//! applies. `CODERHELM_NOTIFY=off` (tests) turns them off.
+//! Desktop notifications: a ticket key and fixed words, never a title, a
+//! question or code (the lock screen may show them). A click opens the
+//! notice's signed-in page; a notification never acts.
+//!
+//! What shows them, first found first:
+//! - macOS: `CoderHelm Notifier.app` (next to the binary, or in the
+//!   CoderHelm folder), a small signed helper that posts through
+//!   `UNUserNotificationCenter` and opens the link on a click; else
+//!   `terminal-notifier` with `-open`; else `osascript`, which can't open
+//!   anything on a click.
+//! - Linux: `notify-send` with a default action and `--wait` where it has
+//!   them (a click runs `xdg-open` on the link), else plain `notify-send`.
+//!
+//! A non-zero exit is logged and kept as the machine's notification health
+//! (sent with each poll, shown on the settings page), and each notice from
+//! the server is acknowledged as shown or not. `CODERHELM_NOTIFY=off`
+//! (tests) turns them off.
 
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::Duration;
 
-use runner_api::machines::Notice;
+use runner_api::notify::{DesktopHealth, Notice};
 
 /// A ticket key as shown: letters, digits, `-` and `#` only.
 pub fn key(k: &str) -> String {
-    k.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '#'))
-        .take(24)
-        .collect()
+    runner_api::notify::shown_key(k)
 }
 
-/// The fixed words for a notice kind.
-pub fn words(n: &Notice) -> (String, &'static str) {
-    let k = key(&n.ticket_key);
-    match n.kind.as_str() {
-        "needs_answer" => (
-            format!("{k} needs your answer"),
-            "CoderHelm asked a question.",
-        ),
-        "finished" => (
-            format!("{k} is ready for review"),
-            "The pull request is open.",
-        ),
-        "failed" => (format!("{k} stopped"), "Open the run in CoderHelm."),
-        "moved_to_cloud" => (
-            format!("{k} moved to the cloud"),
-            "CoderHelm's cloud is finishing it.",
-        ),
-        "limit" => (
-            "Your Claude plan hit its limit".into(),
-            "Runs wait for the reset.",
-        ),
-        "upload_refused" => (format!("{k} wasn't uploaded"), "Open the run in CoderHelm."),
-        "check_failed" => (
-            format!("{k} failed CoderHelm's check"),
-            "Open the run in CoderHelm.",
-        ),
-        "removed" => (
-            "This machine was removed".into(),
-            "CoderHelm deleted its repo copies.",
-        ),
-        _ => (format!("{k}: an update"), "Open CoderHelm."),
-    }
+/// The fixed words of a notice.
+pub fn words(n: &Notice) -> (String, String) {
+    n.words()
 }
 
 fn applescript_quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Shows one notification.
-pub fn show(title: &str, body: &str) {
+/// The app name of the macOS helper.
+pub const HELPER_APP: &str = "CoderHelm Notifier.app";
+
+/// The helper's bundle, when installed: next to the binary (the release
+/// archive), or in the CoderHelm folder.
+pub fn helper() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join(HELPER_APP)));
+    [beside, Some(crate::home::root().join(HELPER_APP))]
+        .into_iter()
+        .flatten()
+        .find(|p| p.join("Contents/MacOS/coderhelm-notifier").is_file())
+}
+
+/// What the helper wrote about its permission: `denied` when the person
+/// turned CoderHelm's notifications off in System Settings.
+fn helper_permission() -> Option<String> {
+    let p = crate::home::state_dir().join("notifier.json");
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(p).ok()?).ok()?;
+    v["authorization"].as_str().map(str::to_string)
+}
+
+fn on_path(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
+/// The tool this machine shows notifications with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tool {
+    Helper(PathBuf),
+    TerminalNotifier(PathBuf),
+    Osascript,
+    /// `notify-send`, and whether it has `--action` and `--wait`.
+    NotifySend {
+        actions: bool,
+    },
+}
+
+impl Tool {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Tool::Helper(_) => "helper",
+            Tool::TerminalNotifier(_) => "terminal-notifier",
+            Tool::Osascript => "osascript",
+            Tool::NotifySend { .. } => "notify-send",
+        }
+    }
+
+    /// A click opens the notice's page.
+    pub fn clickable(&self) -> bool {
+        !matches!(self, Tool::Osascript | Tool::NotifySend { actions: false })
+    }
+}
+
+/// The tool, found once.
+pub fn tool() -> Tool {
+    static FOUND: std::sync::OnceLock<Tool> = std::sync::OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            if cfg!(target_os = "macos") {
+                if let Some(h) = helper() {
+                    return Tool::Helper(h);
+                }
+                if let Some(t) = on_path("terminal-notifier") {
+                    return Tool::TerminalNotifier(t);
+                }
+                Tool::Osascript
+            } else {
+                let help = Command::new("notify-send")
+                    .arg("--help")
+                    .stderr(Stdio::null())
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default();
+                Tool::NotifySend {
+                    actions: help.contains("--action") && help.contains("--wait"),
+                }
+            }
+        })
+        .clone()
+}
+
+/// The command that shows one notification with `tool`.
+pub fn command(tool: &Tool, title: &str, body: &str, link: &str, group: &str) -> Command {
+    match tool {
+        Tool::Helper(app) => {
+            // Through Launch Services, so the notification is CoderHelm's
+            // (its name and icon) and a click reaches the helper again.
+            let mut c = Command::new("/usr/bin/open");
+            c.args(["-g", "-n", "-a"]).arg(app).args([
+                "--args", "--title", title, "--body", body, "--link", link, "--group", group,
+            ]);
+            c
+        }
+        Tool::TerminalNotifier(bin) => {
+            let mut c = Command::new(bin);
+            c.args(["-title", title, "-message", body, "-group", group]);
+            if link.starts_with("https://") || link.starts_with("http://") {
+                c.args(["-open", link]);
+            }
+            c
+        }
+        Tool::Osascript => {
+            let script = format!(
+                "display notification {} with title {}",
+                applescript_quote(body),
+                applescript_quote(title)
+            );
+            let mut c = Command::new("/usr/bin/osascript");
+            c.args(["-e", &script]);
+            c
+        }
+        Tool::NotifySend { actions } => {
+            let mut c = Command::new("notify-send");
+            // A unit started before the session imported its bus: the
+            // standard session bus of this user.
+            if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+                if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR") {
+                    let bus = PathBuf::from(run).join("bus");
+                    if bus.exists() {
+                        c.env(
+                            "DBUS_SESSION_BUS_ADDRESS",
+                            format!("unix:path={}", bus.display()),
+                        );
+                    }
+                }
+            }
+            c.arg("--app-name=CoderHelm");
+            if *actions && !link.is_empty() {
+                c.args(["--action=default=Open", "--wait"]);
+            }
+            c.args([title, body]);
+            c
+        }
+    }
+}
+
+static HEALTH: Mutex<Option<DesktopHealth>> = Mutex::new(None);
+
+/// The machine's notification health, as of the last notification.
+pub fn health() -> DesktopHealth {
+    let t = tool();
+    let mut h = HEALTH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or(DesktopHealth {
+            ok: true,
+            ..Default::default()
+        });
+    if let (Tool::Helper(_), Some(a)) = (&t, helper_permission()) {
+        if a == "denied" {
+            h.ok = false;
+            h.reason = OFF_FOR_CODERHELM.into();
+        }
+    }
+    h.tool = t.name().into();
+    h.clickable = t.clickable();
+    h
+}
+
+/// The readiness line when the OS refuses CoderHelm's notifications.
+pub const OFF_FOR_CODERHELM: &str = "Notifications are off for CoderHelm in System Settings";
+
+fn record(r: &Result<(), String>) {
+    let t = tool();
+    *HEALTH.lock().unwrap_or_else(|e| e.into_inner()) = Some(DesktopHealth {
+        ok: r.is_ok(),
+        reason: r.clone().err().unwrap_or_default(),
+        tool: t.name().into(),
+        clickable: t.clickable(),
+    });
+}
+
+/// Shows one notification that opens `link` on a click. `Err` says why it
+/// didn't show.
+pub fn show(title: &str, body: &str, link: &str) -> Result<(), String> {
     if std::env::var("CODERHELM_NOTIFY").as_deref() == Ok("off") {
+        return Err("notifications are turned off on this machine".into());
+    }
+    let t = tool();
+    let group = format!("coderhelm-{}", link.len() % 97);
+    let mut c = command(&t, title, body, link, &group);
+    c.stdin(Stdio::null()).stderr(Stdio::null());
+    let r = match &t {
+        Tool::NotifySend { actions: true } if !link.is_empty() => wait_for_click(c, link),
+        _ => c
+            .stdout(Stdio::null())
+            .status()
+            .map_err(|e| format!("{} didn't start: {e}", t.name()))
+            .and_then(|s| {
+                if s.success() {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "{} exited {}",
+                        t.name(),
+                        s.code().map_or("on a signal".into(), |c| c.to_string())
+                    ))
+                }
+            }),
+    };
+    if let Err(why) = &r {
+        crate::log::event("notify_failed", &[("tool", t.name()), ("why", why)]);
+    }
+    record(&r);
+    r
+}
+
+/// `notify-send --wait`: it waits until the notification closes. A quick
+/// non-zero exit is a failure; still running after a second, it showed.
+/// The rest is waited for on a thread, and a click on its default action
+/// opens the link.
+fn wait_for_click(mut c: Command, link: &str) -> Result<(), String> {
+    let mut child = c
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("notify-send didn't start: {e}"))?;
+    let until = std::time::Instant::now() + Duration::from_secs(1);
+    while std::time::Instant::now() < until {
+        match child.try_wait() {
+            Ok(Some(s)) if !s.success() => {
+                return Err(format!(
+                    "notify-send exited {}",
+                    s.code().map_or("on a signal".into(), |c| c.to_string())
+                ))
+            }
+            Ok(Some(_)) => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let link = link.to_string();
+    std::thread::spawn(move || {
+        let out = child.wait_with_output();
+        if let Ok(o) = out {
+            if String::from_utf8_lossy(&o.stdout).trim() == "default" {
+                open(&link);
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Opens a page in the person's browser (signed-in pages only: the
+/// server's links).
+pub fn open(link: &str) {
+    if !(link.starts_with("https://") || link.starts_with("http://")) {
         return;
     }
-    let r = if cfg!(target_os = "macos") {
-        let script = format!(
-            "display notification {} with title {}",
-            applescript_quote(body),
-            applescript_quote(title)
-        );
-        Command::new("/usr/bin/osascript")
-            .args(["-e", &script])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+    let bin = if cfg!(target_os = "macos") {
+        "/usr/bin/open"
     } else {
-        Command::new("notify-send")
-            .args(["--app-name=CoderHelm", title, body])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+        "xdg-open"
     };
-    if r.is_err() {
-        crate::log::event("notify_failed", &[]);
-    }
+    let _ = Command::new(bin)
+        .arg(link)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 #[cfg(test)]
@@ -86,17 +310,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_key_and_a_fixed_phrase() {
+    fn only_the_key_and_fixed_words() {
         let n = Notice {
             id: "n1".into(),
             kind: "needs_answer".into(),
-            ticket_key: "SHOP-412\" & do shell script \"x".into(),
+            ticket_key: "ACME-412\" & do shell script \"x".into(),
             run_id: "r".into(),
-            link: "https://app.coderhelm.com/runs/r".into(),
+            link: "https://app.coderhelm.com/foryou/answer?run=r".into(),
+            moment: None,
+            also: vec![],
         };
         let (t, b) = words(&n);
-        assert_eq!(t, "SHOP-412doshellscriptx needs your answer");
+        assert_eq!(t, "ACME-412doshellscriptx needs your answer");
         assert_eq!(b, "CoderHelm asked a question.");
         assert_eq!(applescript_quote("a\"b"), "\"a\\\"b\"");
+    }
+
+    fn args(c: &Command) -> Vec<String> {
+        c.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_click_opens_the_link_where_the_tool_can() {
+        let link = "https://app.example.com/runs/detail?id=r";
+        let tn = command(
+            &Tool::TerminalNotifier("/opt/homebrew/bin/terminal-notifier".into()),
+            "T",
+            "B",
+            link,
+            "g",
+        );
+        let a = args(&tn);
+        assert!(a.windows(2).any(|w| w == ["-open", link]));
+        let ns = command(&Tool::NotifySend { actions: true }, "T", "B", link, "g");
+        let a = args(&ns);
+        assert!(
+            a.contains(&"--action=default=Open".to_string()) && a.contains(&"--wait".to_string())
+        );
+        let old = command(&Tool::NotifySend { actions: false }, "T", "B", link, "g");
+        assert!(!args(&old).contains(&"--wait".to_string()));
+        let h = command(
+            &Tool::Helper("/x/CoderHelm Notifier.app".into()),
+            "T",
+            "B",
+            link,
+            "g",
+        );
+        let a = args(&h);
+        assert!(a.windows(2).any(|w| w == ["--link", link]));
+        assert!(Tool::Helper("/x".into()).clickable() && !Tool::Osascript.clickable());
+    }
+
+    #[test]
+    fn a_failed_tool_says_why() {
+        // A tool that exits 1 (as notify-send does without a session bus).
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "exit 1"]);
+        let s = c.status().unwrap();
+        assert!(!s.success() && s.code() == Some(1));
     }
 }

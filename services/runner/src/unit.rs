@@ -62,6 +62,16 @@ pub fn systemd(bin: &str, path_env: &str) -> String {
     )
 }
 
+/// `systemctl --user import-environment` of the session's bus and display.
+pub const IMPORT_ENV: &[&str] = &[
+    "--user",
+    "import-environment",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+];
+
 fn quiet(c: &mut Command) -> bool {
     c.stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -96,6 +106,9 @@ pub fn install(bin: &str) -> Result<(), String> {
             std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
         }
         std::fs::write(&p, systemd(bin, &path_env)).map_err(|e| e.to_string())?;
+        // The desktop session's bus and display, so notify-send in the
+        // unit reaches the person's screen.
+        quiet(Command::new("systemctl").args(IMPORT_ENV));
         quiet(Command::new("systemctl").args(["--user", "daemon-reload"]));
         if !quiet(Command::new("systemctl").args([
             "--user",
@@ -156,6 +169,10 @@ mod tests {
         let s = systemd("/home/priya/.local/bin/coderhelm", "/usr/bin");
         assert!(s.contains("ExecStart=/home/priya/.local/bin/coderhelm daemon"));
         assert!(s.contains("LimitCORE=0"));
+        assert!(
+            IMPORT_ENV.contains(&"DBUS_SESSION_BUS_ADDRESS")
+                && IMPORT_ENV.contains(&"WAYLAND_DISPLAY")
+        );
         assert_eq!(xml("a<b&"), "a&lt;b&amp;");
     }
 }

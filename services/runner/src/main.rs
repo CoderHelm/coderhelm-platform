@@ -22,6 +22,7 @@ fn main() {
         "diagnose" | "report" => cli::diagnose(rest),
         "uninstall" | "remove" => cli::uninstall(),
         "fix" => cli::fix(),
+        "notify" => cli::notify_cmd(rest),
         "claude-login" => cli::claude_login(),
         "update" => cli::update_cmd(rest),
         "daemon" => daemon::daemon(rest.iter().any(|a| a == "--once")),

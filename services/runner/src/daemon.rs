@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use runner_api::notify::{Moment, NoticeAck};
 use runner_api::poll::{
     Command, HeldRun, LeaseVerdict, Offer, PersonState, PollRequest, PollResponse, TeamState,
 };
@@ -226,6 +227,10 @@ pub fn daemon(once: bool) -> i32 {
     let mut claimed_once = false;
     let mut notified_ready: Option<Vec<Readiness>> = None;
     let mut backoff = 1u64;
+    // Notices shown (or not) since the last poll, acknowledged in the next.
+    let mut acks: Vec<NoticeAck> = Vec::new();
+    // Each held run's signed-in page (from its offer), for its own notices.
+    let mut links: HashMap<String, String> = HashMap::new();
 
     loop {
         cfg = home::Config::load();
@@ -243,6 +248,7 @@ pub fn daemon(once: bool) -> i32 {
             .map(|(k, _)| k.clone())
             .collect();
         for k in done {
+            links.remove(&k);
             if let Some(h) = held.remove(&k) {
                 let _ = h.handle.join();
             }
@@ -266,11 +272,13 @@ pub fn daemon(once: bool) -> i32 {
         }
         readiness.sort();
         readiness.dedup();
-        if notified_ready.as_ref() != Some(&readiness) {
+        // Shown once per change, outside quiet hours (held until they end).
+        if notified_ready.as_ref() != Some(&readiness) && !person.notify.quiet_now {
             if let Some(first) = readiness.iter().find(|r| **r != Readiness::PlanLimit) {
-                notify::show(
+                let _ = notify::show(
                     "CoderHelm can't use this machine",
                     &format!("{} Run: coderhelm fix", first.line()),
+                    "",
                 );
             }
             notified_ready = Some(readiness.clone());
@@ -308,6 +316,8 @@ pub fn daemon(once: bool) -> i32 {
                 })
                 .collect(),
             wait_secs: if held.is_empty() { LONG_POLL_SECS } else { 0 },
+            acks: std::mem::take(&mut acks),
+            desktop: Some(notify::health()),
         };
         let sent = Instant::now();
         let resp = api.poll(&cfg.device_id, &req);
@@ -322,6 +332,8 @@ pub fn daemon(once: bool) -> i32 {
                 return 0;
             }
             Err(e) => {
+                // Acknowledged with the next poll that goes through.
+                acks = req.acks.clone();
                 log::event("poll_failed", &[("error", &e.code())]);
                 if !held.is_empty() && last_ok.elapsed() > Duration::from_secs(LEASE_SECS as u64) {
                     // Three missed renewals: the lease lapsed on the
@@ -373,21 +385,40 @@ pub fn daemon(once: bool) -> i32 {
                 }
                 LeaseVerdict::EpochMoved => {
                     h.shared.signal(Signal::EpochMoved);
-                    notify::show(
-                        &format!("{} moved to the cloud", notify::key(&h.shared.ticket_key)),
-                        "CoderHelm's cloud is finishing it.",
+                    // The same key as the server's notice when the cloud
+                    // takes the round: shown once.
+                    let id = runner_api::notify::key(
+                        &h.shared.run_id,
+                        h.shared.round,
+                        Moment::MovedToCloud,
+                        h.shared.epoch.load(Ordering::SeqCst),
                     );
+                    if person.notify.show_now(Moment::MovedToCloud) && cfg.first_showing(&id) {
+                        let _ = cfg.save();
+                        let (t, b) =
+                            runner_api::notify::words("moved_to_cloud", &h.shared.ticket_key);
+                        let _ = notify::show(&t, &b, links.get(&l.run_id).map_or("", |s| s));
+                    }
                 }
                 LeaseVerdict::Stop => h.shared.signal(Signal::Stop),
             }
         }
         let mut cfg_changed = false;
         for n in &resp.notices {
-            if cfg.first_showing(&n.id) {
-                let (t, b) = notify::words(n);
-                notify::show(&t, b);
+            // Every notice is acknowledged: shown now, shown before (this
+            // machine's own, with the same key), or why not.
+            let shown = if cfg.first_showing(&n.id) {
                 cfg_changed = true;
-            }
+                let (t, b) = notify::words(n);
+                notify::show(&t, &b, &n.link)
+            } else {
+                Ok(())
+            };
+            acks.push(NoticeAck {
+                id: n.id.clone(),
+                shown: shown.is_ok(),
+                reason: shown.err().unwrap_or_default(),
+            });
         }
         if cfg_changed {
             let _ = cfg.save();
@@ -415,12 +446,12 @@ pub fn daemon(once: bool) -> i32 {
                 continue;
             }
             if !may_claim(offer, person.ask_before_start) {
-                if cfg.first_showing(&format!("offer:{}", offer.offer_id)) {
+                if person.notify.show_now(Moment::AskStart)
+                    && cfg.first_showing(&format!("offer:{}", offer.offer_id))
+                {
                     let _ = cfg.save();
-                    notify::show(
-                        &format!("Start {} on this machine?", notify::key(&offer.ticket_key)),
-                        "Run: coderhelm start, or let the cloud take it.",
-                    );
+                    let (t, b) = runner_api::notify::words("ask_start", &offer.ticket_key);
+                    let _ = notify::show(&t, &b, &offer.link);
                 }
                 continue;
             }
@@ -457,10 +488,20 @@ pub fn daemon(once: bool) -> i32 {
                     };
                     let s2 = shared.clone();
                     let handle = std::thread::spawn(move || run::run(ctx, claimed, s2));
-                    notify::show(
-                        &format!("CoderHelm started {}", notify::key(&offer.ticket_key)),
-                        "On your machine. You can keep working.",
+                    // The same key as the server's notice of the start, which
+                    // the person's other machines show.
+                    let id = runner_api::notify::key(
+                        &offer.run_id,
+                        shared.round,
+                        Moment::Started,
+                        shared.epoch.load(Ordering::SeqCst),
                     );
+                    if person.notify.show_now(Moment::Started) && cfg.first_showing(&id) {
+                        let _ = cfg.save();
+                        let (t, b) = runner_api::notify::words("started", &offer.ticket_key);
+                        let _ = notify::show(&t, &b, &offer.link);
+                    }
+                    links.insert(offer.run_id.clone(), offer.link.clone());
                     held.insert(
                         offer.run_id.clone(),
                         Held {
@@ -538,10 +579,8 @@ fn do_wipe(held: &mut HashMap<String, Held>, reason: &str) {
         let _ = h.handle.join();
     }
     wipe::wipe(reason, false);
-    notify::show(
-        "This machine was removed",
-        "CoderHelm deleted its repo copies.",
-    );
+    let (t, b) = runner_api::notify::words("removed", "");
+    let _ = notify::show(&t, &b, "");
 }
 
 fn write_status(
@@ -597,6 +636,7 @@ mod tests {
             repo: "larkspur/checkout".into(),
             expires_at: "2026-12-14T10:02:00Z".into(),
             approved,
+            link: String::new(),
         }
     }
 

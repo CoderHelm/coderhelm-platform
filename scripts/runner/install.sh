@@ -298,6 +298,12 @@ main() {
       mv -f "$dest" "$bin_dir/coderhelm.previous"
     fi
     mv -f "$bin_dir/.coderhelm.new" "$dest"
+    # macOS: the notification helper, when the release carries it (a click
+    # on a notification opens the run).
+    if tar -xzf "$tmp/$asset" -C "$tmp/x" "CoderHelm Notifier.app" 2>/dev/null && [ -d "$tmp/x/CoderHelm Notifier.app" ]; then
+      rm -rf "$home/CoderHelm Notifier.app"
+      cp -R "$tmp/x/CoderHelm Notifier.app" "$home/CoderHelm Notifier.app"
+    fi
     say "Installed the CoderHelm runner $version at $dest"
   fi
 

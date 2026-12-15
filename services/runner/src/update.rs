@@ -563,6 +563,17 @@ pub fn fetch_verified(tag: &str) -> Result<PathBuf, String> {
     if !st.success() || !meta.is_file() {
         return Err("the archive has no coderhelm binary".into());
     }
+    if cfg!(target_os = "macos") {
+        // The notification helper, when the release carries it.
+        let _ = Command::new("tar")
+            .arg("-xzf")
+            .arg(work.join(&asset))
+            .arg("-C")
+            .arg(&x)
+            .arg(crate::notify::HELPER_APP)
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
     log::event("update_verified", &[("tag", tag), ("commit", &commit)]);
     Ok(bin)
 }
@@ -580,6 +591,19 @@ pub fn apply(new_bin: &Path, tag: &str) -> Result<(), String> {
     std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
         .map_err(|e| e.to_string())?;
     std::fs::rename(&staged, &current).map_err(|e| e.to_string())?;
+    if let Some(app) = new_bin
+        .parent()
+        .map(|d| d.join(crate::notify::HELPER_APP))
+        .filter(|a| a.join("Contents/MacOS/coderhelm-notifier").is_file())
+    {
+        let dest = home::root().join(crate::notify::HELPER_APP);
+        let _ = std::fs::remove_dir_all(&dest);
+        let _ = Command::new("/bin/cp")
+            .arg("-R")
+            .arg(&app)
+            .arg(&dest)
+            .status();
+    }
     let mut cfg = home::Config::load();
     if let Some(v) = tag_version(tag) {
         cfg.highest_version = v;

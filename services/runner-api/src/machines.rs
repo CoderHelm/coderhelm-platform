@@ -11,6 +11,8 @@ use crate::run::RoundKind;
 use crate::upload::GateNote;
 use crate::{AuthKind, Os, Readiness};
 
+pub use crate::notify::{Channel, Digest, LocalNotify, Moment, Notice, Quiet};
+
 /// Where a run went, and why. Recorded on the run as `route_reason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -361,6 +363,9 @@ pub struct LocalForYou {
     pub running: Vec<LocalForYouRun>,
     /// Their tickets that went to the cloud (or another machine).
     pub elsewhere: Vec<LocalForYouRun>,
+    /// Runs parked on a question for the person ("Waiting on you").
+    #[serde(default)]
+    pub waiting: Vec<LocalForYouRun>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -451,181 +456,6 @@ pub struct LocalLearning {
     pub findings: Vec<LearningFinding>,
 }
 
-/// A moment a person may be told about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum Moment {
-    PlanReady,
-    NeedsAnswer,
-    Started,
-    PrReady,
-    Fixed,
-    Limit,
-    Failed,
-}
-
-impl Moment {
-    pub const ALL: [Moment; 7] = [
-        Moment::PlanReady,
-        Moment::NeedsAnswer,
-        Moment::Started,
-        Moment::PrReady,
-        Moment::Fixed,
-        Moment::Limit,
-        Moment::Failed,
-    ];
-
-    /// Someone is blocked on the person: shown in quiet hours when they let
-    /// urgent ones through.
-    pub fn urgent(self) -> bool {
-        matches!(
-            self,
-            Moment::PlanReady | Moment::NeedsAnswer | Moment::Limit
-        )
-    }
-}
-
-/// Where a person is told.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum Channel {
-    Desktop,
-    Push,
-    Email,
-    Digest,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct Quiet {
-    pub on: bool,
-    /// `HH:MM` in the person's time zone.
-    pub from: String,
-    pub to: String,
-    /// Urgent moments still come through.
-    pub urgent_through: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct Digest {
-    pub on: bool,
-    /// `HH:MM` in the person's time zone.
-    pub at: String,
-}
-
-/// "When my machine is closed".
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum Closed {
-    /// The cloud after the team's wait.
-    #[default]
-    Cloud,
-    /// Hold until the machine is back (bounded by `max_hold_hours`).
-    Hold,
-    /// Hold until `hold_until`, then the cloud.
-    HoldUntil,
-}
-
-/// `GET/PUT /api/local-runs/notifications`: a person's choices.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct LocalNotify {
-    pub grid: BTreeMap<Moment, BTreeMap<Channel, bool>>,
-    pub quiet: Quiet,
-    pub digest: Digest,
-    pub closed: Closed,
-    /// `HH:MM` in the person's time zone, for `hold_until`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hold_until: Option<String>,
-    /// The team's longest hold (read only; the team's policy sets it).
-    pub max_hold_hours: u32,
-    /// The person's IANA time zone (`Europe/Madrid`); UTC when absent.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub time_zone: String,
-    /// Bumped on every save; send it back in `If-Match`.
-    #[serde(default)]
-    pub version: u64,
-}
-
-impl LocalNotify {
-    /// The defaults of the design (15.3): desktop for every moment, push for
-    /// the urgent ones, email for plan ready and questions, digest for the
-    /// rest; quiet 19:00 to 08:00 with urgent ones through; a digest at
-    /// 08:30; the cloud when the machine is closed.
-    pub fn defaults(max_hold_hours: u32) -> Self {
-        let grid = Moment::ALL
-            .iter()
-            .map(|m| {
-                let urgent = m.urgent();
-                (
-                    *m,
-                    BTreeMap::from([
-                        (Channel::Desktop, true),
-                        (Channel::Push, urgent),
-                        (
-                            Channel::Email,
-                            matches!(m, Moment::PlanReady | Moment::NeedsAnswer),
-                        ),
-                        (Channel::Digest, !urgent),
-                    ]),
-                )
-            })
-            .collect();
-        LocalNotify {
-            grid,
-            quiet: Quiet {
-                on: true,
-                from: "19:00".into(),
-                to: "08:00".into(),
-                urgent_through: true,
-            },
-            digest: Digest {
-                on: true,
-                at: "08:30".into(),
-            },
-            closed: Closed::Cloud,
-            hold_until: None,
-            max_hold_hours,
-            time_zone: String::new(),
-            version: 0,
-        }
-    }
-
-    /// The person wants `m` on `c`.
-    pub fn wants(&self, m: Moment, c: Channel) -> bool {
-        self.grid
-            .get(&m)
-            .and_then(|r| r.get(&c))
-            .copied()
-            .unwrap_or(false)
-    }
-
-    /// Why the choices can't be saved, or `None`.
-    pub fn invalid(&self) -> Option<&'static str> {
-        let hm = |v: &str| {
-            let mut it = v.split(':');
-            matches!(
-                (it.next().and_then(|h| h.parse::<u32>().ok()), it.next().and_then(|m| m.parse::<u32>().ok()), it.next()),
-                (Some(h), Some(m), None) if h < 24 && m < 60 && v.len() == 5
-            )
-        };
-        if !hm(&self.quiet.from) || !hm(&self.quiet.to) || !hm(&self.digest.at) {
-            return Some("Times are written as 19:00.");
-        }
-        if self.closed == Closed::HoldUntil && !self.hold_until.as_deref().is_some_and(hm) {
-            return Some("Say until when to hold, as 09:00.");
-        }
-        if self.time_zone.len() > 64 {
-            return Some("That time zone isn't one CoderHelm knows.");
-        }
-        None
-    }
-}
-
 /// `POST /api/local-runs/kill`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -708,20 +538,4 @@ pub struct RunLocal {
     /// The person viewing may choose "Run on my machine" / "Wait for my
     /// machine" (they are the assignee).
     pub can_choose_local: bool,
-}
-
-/// A moment the machine shows as a desktop notification. Only the ticket
-/// key and a fixed phrase; the runner applies the OS's preview settings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct Notice {
-    pub id: String,
-    /// `needs_answer`, `finished`, `failed`, `moved_to_cloud`, `limit`,
-    /// `upload_refused`, `check_failed`, `removed`.
-    pub kind: String,
-    pub ticket_key: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub run_id: String,
-    /// The signed-in page that acts on it (a notification never acts).
-    pub link: String,
 }

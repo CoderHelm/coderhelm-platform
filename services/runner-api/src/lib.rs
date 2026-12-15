@@ -23,11 +23,13 @@
 //!   them to its progress posts.
 //! - [`policy`]: the team's `local_runs` policy block.
 //! - [`machines`]: the dashboard's views of machines and local runs.
+//! - [`notify`]: notifications: moments, channels, notices and their words.
 //! - [`scan`]: the secret scan both sides run.
 //! - [`paths`]: which paths may be named or written.
 
 pub mod enrol;
 pub mod machines;
+pub mod notify;
 pub mod paths;
 pub mod policy;
 pub mod poll;
