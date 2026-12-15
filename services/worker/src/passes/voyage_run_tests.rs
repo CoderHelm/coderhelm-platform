@@ -470,3 +470,98 @@ async fn abandon_undoes_open_work_and_writes_one_summary() {
     assert_eq!(e.len(), 1);
     assert_eq!(e[0].kind, "abandoned");
 }
+
+// ── A voyage item with no ticket: the marker survives every rebuild, and
+// the run never reads or counts as an alert fix ─────────────────────────────
+
+fn voyage_run_record() -> std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>
+{
+    use aws_sdk_dynamodb::types::AttributeValue as A;
+    [
+        ("team_id", A::S("acme".into())),
+        ("run_id", A::S("run-1".into())),
+        ("status", A::S("failed".into())),
+        ("ticket_source", A::S("alert".into())),
+        ("ticket_id", A::S("HELM-7".into())),
+        ("title", A::S("Preselect the default address".into())),
+        ("repo", A::S("acme/web".into())),
+        ("branch", A::S("coderhelm/helm-7-default-address".into())),
+        ("sender", A::S("voyage".into())),
+        ("installation_id", A::N("42".into())),
+        ("run_step", A::N("2".into())),
+        (common::voyage_run::FIELD_VOYAGE_ITEM, A::S("v1/i7".into())),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect()
+}
+
+#[test]
+fn the_voyage_item_survives_every_rebuild_from_the_run_record() {
+    let rec = voyage_run_record();
+    let want = Some("v1/i7".to_string());
+    assert_eq!(
+        super::super::run_wake::retry_ticket(&rec)
+            .unwrap()
+            .voyage_item,
+        want,
+        "run_wake"
+    );
+    assert_eq!(
+        super::super::stop_judge::restart_message(&rec, Vec::new())
+            .unwrap()
+            .voyage_item,
+        want,
+        "stop_judge"
+    );
+    match super::super::recover::resend_for(&rec) {
+        Some(super::super::recover::Resend::Ticket(t)) => {
+            assert_eq!(t.voyage_item, want, "recover")
+        }
+        _ => panic!("recover builds a ticket"),
+    }
+    assert_eq!(
+        super::super::recheck::message_of(&rec)
+            .unwrap()
+            .0
+            .voyage_item,
+        want,
+        "recheck"
+    );
+    assert_eq!(
+        super::super::release_run::ticket_of_run("acme", "run-1", &rec)
+            .unwrap()
+            .voyage_item,
+        want,
+        "release_run"
+    );
+}
+
+#[test]
+fn a_voyage_items_run_is_the_coders_never_an_alert_fix() {
+    let rec = voyage_run_record();
+    let msg = super::super::run_wake::retry_ticket(&rec).unwrap();
+    assert!(common::voyage_run::is_voyage_run(&msg));
+    assert_eq!(
+        super::super::earned::agent_for_ticket(&msg),
+        common::rewards::event::AGENT_CODER
+    );
+    assert_eq!(
+        super::super::no_change::origin_of(&msg),
+        super::super::no_change::Origin::Neither
+    );
+    assert_ne!(
+        crate::models::WorkerMessage::Ticket(msg.clone()).usage_feature(),
+        common::usage::feature::ALERT
+    );
+    let mut alert = msg.clone();
+    alert.voyage_item = None;
+    assert_eq!(
+        super::super::no_change::origin_of(&alert),
+        super::super::no_change::Origin::Alert
+    );
+    assert_ne!(
+        super::super::earned::agent_for_ticket(&alert),
+        common::rewards::event::AGENT_CODER
+    );
+}

@@ -925,6 +925,8 @@ pub fn ticket_of_run(
     let source = match s("ticket_source").as_str() {
         "jira" => TicketSource::Jira,
         "github" | "" if n("issue_number") > 0 => TicketSource::Github,
+        // A voyage item with no ticket: its release goes on like any ticket's.
+        "alert" if common::voyage_run::voyage_item_of(item).is_some() => TicketSource::Alert,
         _ => return None,
     };
     let repo = s("repo");

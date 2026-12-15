@@ -352,3 +352,28 @@ async fn a_proposed_scope_change_is_accepted_or_refused() {
     let v = act(&st, &dana(), "V1", "C", a).await.unwrap().0;
     assert_eq!(item(&v, "C").state, ItemState::Waiting);
 }
+
+#[tokio::test]
+async fn a_retry_of_a_voyage_items_run_keeps_the_item() {
+    use aws_sdk_dynamodb::types::AttributeValue as A;
+    let f = fake_aws::start().await;
+    let st = fake_aws::state_all_tables(&f.url);
+    let rec: std::collections::HashMap<String, A> = [
+        ("team_id", A::S(TEAM.into())),
+        ("run_id", A::S("run-1".into())),
+        ("ticket_source", A::S("alert".into())),
+        ("ticket_id", A::S("HELM-7".into())),
+        ("title", A::S("Preselect the default address".into())),
+        ("repo", A::S("acme/web".into())),
+        ("installation_id", A::N("42".into())),
+        (common::voyage_run::FIELD_VOYAGE_ITEM, A::S("V1/A".into())),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    let m = crate::routes::api::retry_message_as(&st, TEAM, "dana@acme.example".into(), None, &rec)
+        .await
+        .unwrap();
+    assert_eq!(m.voyage_item.as_deref(), Some("V1/A"));
+    assert!(common::voyage_run::is_voyage_run(&m));
+}
