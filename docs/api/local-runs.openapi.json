@@ -395,7 +395,7 @@
           }
         ],
         "requestBody": {
-          "description": "multipart/form-data: a `meta` part with this JSON, and up to 4 file parts (refused for now); or this JSON alone",
+          "description": "multipart/form-data: a `meta` part with this JSON, and up to 4 file parts (refused for now)",
           "content": {
             "application/json": {
               "schema": {

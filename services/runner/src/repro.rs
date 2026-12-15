@@ -130,6 +130,9 @@ pub struct Exec {
 /// Runs a plan. Swapped out in tests.
 pub type Runner = Box<dyn FnMut(&Plan) -> Exec + Send>;
 
+/// Whether the worktree differs from a base. Swapped out in tests.
+pub type Changed = Box<dyn FnMut(&Path, &str) -> bool + Send>;
+
 /// Credential places the sandbox hides (relative to the home folder).
 const HIDDEN: &[&str] = &[
     ".ssh",
@@ -616,7 +619,7 @@ pub struct Session {
     pub runner: Runner,
     /// Whether the worktree differs from the round's base (a fix was
     /// made). Swapped out in tests.
-    pub changed: Box<dyn FnMut(&Path, &str) -> bool + Send>,
+    pub changed: Changed,
     pub path: String,
     pub command: String,
     pub before: Vec<RunResult>,
