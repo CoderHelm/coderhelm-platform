@@ -423,14 +423,15 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
 
     // The profile, written fresh.
     let mut limits = b.limits.clone();
-    for a in &ctx.allowed {
-        if a.on
-            && a.repo == b.repo
-            && profile::hard_denied(a.shape.trim_end_matches(" *")).is_none()
-        {
-            limits
-                .commands
-                .push(a.shape.trim_end_matches(" *").to_string());
+    for a in ctx.allowed.iter().filter(|a| a.on && a.repo == b.repo) {
+        let shape = a.shape.trim_end_matches(" *");
+        match profile::hard_denied(shape) {
+            None => limits.commands.push(shape.to_string()),
+            // Said in the log, never dropped without a word.
+            Some(why) => log::event(
+                "allowed_command_dropped",
+                &[("run", &c.run_id), ("shape", shape), ("why", why)],
+            ),
         }
     }
     let prof = profile::RunProfile {

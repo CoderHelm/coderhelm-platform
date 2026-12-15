@@ -224,7 +224,8 @@ pub struct PersonSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AllowedCommand {
-    /// A `Bash(...)` rule body, as `docker compose up *`.
+    /// A `Bash(...)` rule body, as `make test-integration *`. Never one
+    /// whose first word is hard-denied (`crate::commands`).
     pub shape: String,
     /// `owner/name`.
     pub repo: String,

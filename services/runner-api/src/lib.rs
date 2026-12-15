@@ -25,7 +25,9 @@
 //! - [`machines`]: the dashboard's views of machines and local runs.
 //! - [`scan`]: the secret scan both sides run.
 //! - [`paths`]: which paths may be named or written.
+//! - [`commands`]: the first words no allowed command may start with.
 
+pub mod commands;
 pub mod enrol;
 pub mod machines;
 pub mod paths;

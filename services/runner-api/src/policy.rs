@@ -149,9 +149,9 @@ pub struct LocalRunsPolicy {
     pub stall_minutes: u32,
     #[serde(default)]
     pub isolation: Isolation,
-    /// Command shapes people may allow on their own machines (`docker
-    /// compose up *`). Empty: none. Never anything on the runner's
-    /// hard-deny list.
+    /// Command shapes people may allow on their own machines (`make
+    /// test-integration *`). Empty: none. Never anything on the runner's
+    /// hard-deny list (`crate::commands`): saving one is refused.
     #[serde(default)]
     pub allowable_commands: Vec<String>,
 }
@@ -257,6 +257,15 @@ impl LocalRunsPolicy {
         let bad_version = |v: &str| !v.is_empty() && crate::version_tuple(v).is_none();
         if bad_version(&self.min_claude_version) || bad_version(&self.min_runner_version) {
             return Some("Versions are written as 2.1.330.");
+        }
+        if self
+            .allowable_commands
+            .iter()
+            .any(|c| crate::commands::denied_first_word(c).is_some())
+        {
+            return Some(
+                "A command shape starts with a word runs never get (docker, curl, sudo and the like).",
+            );
         }
         if self.unlocked_paths.iter().any(|u| {
             u.split_once(':')
