@@ -141,9 +141,7 @@ pub fn read_post(headers: &HeaderMap, body: &[u8]) -> Result<(EvidencePost, usiz
         let files = ps.iter().filter(|p| p.name != "meta").count();
         return Ok((post, files));
     }
-    let post: EvidencePost = serde_json::from_slice(body)
-        .map_err(|e| format!("The post doesn't match the schema: {e}"))?;
-    Ok((post, 0))
+    Err("An evidence post is multipart/form-data with a `meta` part.".into())
 }
 
 fn invalid(msg: &str) -> Response {
@@ -161,7 +159,7 @@ fn moved() -> Response {
 /// Typed evidence for a round: checked, scanned, bound to the lease, kept
 /// as a note for people (never a pass).
 #[utoipa::path(post, path = "/api/runner/runs/{run_id}/evidence", tag = "Runner",
-    request_body(content = EvidencePost, description = "multipart/form-data: a `meta` part with this JSON, and up to 4 file parts (refused for now); or this JSON alone"),
+    request_body(content = EvidencePost, description = "multipart/form-data: a `meta` part with this JSON, and up to 4 file parts (refused for now)"),
     params(("run_id" = String, Path)),
     responses((status = 200, body = EvidenceAnswer), (status = 400, body = ErrorBody),
         (status = 403, body = ErrorBody), (status = 409, body = ErrorBody, description = "epoch_moved"),
