@@ -281,6 +281,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "local_runs::dash::notifications",
             "local_runs::dash::notify_health",
             "local_runs::dash::push_key",
+            "local_runs::session::review_brief",
+            "local_runs::session::ci_repro",
         ],
     },
     // ── Members ─────────────────────────────────────────────────────
@@ -302,10 +304,14 @@ pub const CAPABILITIES: &[Capability] = &[
             "local_runs::dash::send_link",
             "local_runs::dash::ask_admin",
             "local_runs::dash::run_where",
+            "memory_proposals::propose",
             "local_runs::follow::run_follow_up",
             "local_runs::dash::run_held",
             "local_runs::dash::run_start",
             "local_runs::dash::run_rating",
+            "local_runs::session::send_evidence",
+            "local_runs::session::review_note",
+            "local_runs::session::takeover",
         ],
     },
     Capability {
@@ -795,6 +801,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "memory::create_memory",
             "memory::update_memory",
             "memory::delete_memory",
+            "memory_proposals::keep_proposal",
+            "memory_proposals::dismiss_proposal",
         ],
     },
     Capability {

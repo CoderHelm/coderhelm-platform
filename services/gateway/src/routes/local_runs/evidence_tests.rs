@@ -58,7 +58,11 @@ fn repro(id: &str) -> Item {
         verdict: Some(Verdict::ReproducedThenPassed),
         reason: String::new(),
         diff_hash: String::new(),
+        services: None,
         file: String::new(),
+        query: None,
+        local_review: None,
+        setup_used: None,
     };
     redact(&mut it, &[]);
     it

@@ -211,6 +211,94 @@ pub fn agent_use_prefix(owner: &str, name: &str) -> String {
     format!("MEMAGENT#{owner}/{name}#")
 }
 
+/// One agent's read of a repository's memories on one day (`reads` is a
+/// DynamoDB reserved word, named through `#reads`).
+const AGENT_USE_UPDATE: &str = "ADD #reads :one, memories :n SET last_at = :now, #ttl = :ttl";
+
+/// Days the per-agent counts are kept.
+const AGENT_USE_DAYS: i64 = 45;
+
+/// Counts that `agent` was handed the memories `ids` for `run_ref`: each
+/// memory's use ([`usage_sk`], what the memory list shows) and the agent's
+/// reads for the day ([`agent_use_sk`]). The worker counts its own agents'
+/// reads here; the gateway counts a local run's when its brief is
+/// delivered to the machine, never before. Best effort: a failed count
+/// never fails the work.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_use(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    agent: &str,
+    team_id: &str,
+    owner: &str,
+    name: &str,
+    run_ref: &str,
+    title: &str,
+    ids: &[String],
+) {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    if ids.is_empty() {
+        return;
+    }
+    let now = chrono::Utc::now();
+    let at = now.to_rfc3339();
+    for id in ids {
+        let res = dynamo
+            .update_item()
+            .table_name(table)
+            .key("pk", AttributeValue::S(team_id.to_string()))
+            .key("sk", AttributeValue::S(usage_sk(owner, name, id)))
+            .update_expression(
+                "ADD uses :one SET last_used_at = :now, last_run_id = :run, last_title = :title, last_agent = :agent",
+            )
+            .expression_attribute_values(":one", AttributeValue::N("1".into()))
+            .expression_attribute_values(":now", AttributeValue::S(at.clone()))
+            .expression_attribute_values(":run", AttributeValue::S(run_ref.to_string()))
+            .expression_attribute_values(
+                ":title",
+                AttributeValue::S(crate::truncate_str(title, 120).to_string()),
+            )
+            .expression_attribute_values(":agent", AttributeValue::S(agent.to_string()))
+            .send()
+            .await;
+        if let Err(e) = res {
+            tracing::warn!(
+                run_ref,
+                error_kind = %crate::aws_error::kind(&e),
+                error = %crate::aws_error::detail(&e),
+                "Could not count a memory's use"
+            );
+        }
+    }
+    let day = now.format("%Y-%m-%d").to_string();
+    let ttl = (now + chrono::Duration::days(AGENT_USE_DAYS)).timestamp();
+    let res = dynamo
+        .update_item()
+        .table_name(table)
+        .key("pk", AttributeValue::S(team_id.to_string()))
+        .key(
+            "sk",
+            AttributeValue::S(agent_use_sk(owner, name, agent, &day)),
+        )
+        .update_expression(AGENT_USE_UPDATE)
+        .expression_attribute_names("#reads", "reads")
+        .expression_attribute_names("#ttl", "ttl")
+        .expression_attribute_values(":one", AttributeValue::N("1".into()))
+        .expression_attribute_values(":n", AttributeValue::N(ids.len().to_string()))
+        .expression_attribute_values(":now", AttributeValue::S(at))
+        .expression_attribute_values(":ttl", AttributeValue::N(ttl.to_string()))
+        .send()
+        .await;
+    if let Err(e) = res {
+        tracing::warn!(
+            run_ref,
+            error_kind = %crate::aws_error::kind(&e),
+            error = %crate::aws_error::detail(&e),
+            "Could not count the agent's memory reads"
+        );
+    }
+}
+
 /// One agent's reads in a window: how often it read the memories and how
 /// many it was handed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
@@ -247,6 +335,15 @@ pub fn agent_uses_since(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_agent_read_count_names_no_reserved_word_bare() {
+        // Written as "ADD reads ...", DynamoDB refused it on every run.
+        assert!(crate::dynamo_names::bare_reserved(AGENT_USE_UPDATE).is_empty());
+        assert!(AGENT_USE_UPDATE.contains("#reads"));
+        let src = include_str!("memory_meta.rs");
+        assert!(src.contains(".expression_attribute_names(\"#reads\", \"reads\")"));
+    }
 
     #[test]
     fn a_run_memory_says_where_it_came_from() {

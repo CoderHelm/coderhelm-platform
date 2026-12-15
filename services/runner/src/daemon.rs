@@ -46,6 +46,13 @@ pub struct RunLine {
     pub task: String,
     pub minutes: u64,
     pub total_tasks: usize,
+    /// The run, its repository and round, for `coderhelm status --json`.
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub round: u32,
 }
 
 pub fn status_path() -> std::path::PathBuf {
@@ -216,12 +223,21 @@ pub fn daemon(once: bool) -> i32 {
     };
     let runner_bin = std::env::current_exe().unwrap_or_else(|_| "coderhelm".into());
     recover(&api, &cfg.device_id);
+    // What rounds left before this start (a crash, a reboot): no round is
+    // held yet, so everything the runner labelled goes.
+    std::thread::spawn(|| crate::services::sweep_now(&[]));
+    let mut sweep_clock = SweepClock::new();
+    let mut docker_found = crate::services::FoundCache::default();
 
     let mut team = TeamState::default();
     let mut person = PersonState::default();
     let mut held: HashMap<String, Held> = HashMap::new();
     let mut picture = preflight::check(&team, &cfg.repos);
     let mut last_check = Instant::now();
+    // "Use my setup": what the machine has, listed when the team allows it
+    // and again every 10 minutes (names and descriptions only).
+    let mut own_setup: Option<runner_api::setup::SetupInventory> = None;
+    let mut own_setup_at: Option<Instant> = None;
     let mut last_ok = Instant::now();
     let mut last_update_check: Option<Instant> = None;
     let mut claimed_once = false;
@@ -240,6 +256,14 @@ pub fn daemon(once: bool) -> i32 {
                 h.shared.signal(Signal::Wipe);
             }
             return 0;
+        }
+        // The services sweep: every hour, and first thing after a sleep.
+        if sweep_clock.due() {
+            let live: Vec<(String, u32)> = held
+                .iter()
+                .map(|(k, h)| (k.clone(), h.shared.round))
+                .collect();
+            std::thread::spawn(move || crate::services::sweep_now(&live));
         }
         // Finished runs leave.
         let done: Vec<String> = held
@@ -292,6 +316,13 @@ pub fn daemon(once: bool) -> i32 {
         } else {
             slots.saturating_sub(held.len() as u32)
         };
+        if !team.own_setup.on {
+            own_setup = None;
+            own_setup_at = None;
+        } else if own_setup_at.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
+            own_setup = Some(crate::setup::inventory(&team.own_setup));
+            own_setup_at = Some(Instant::now());
+        }
         let req = PollRequest {
             protocol: PROTOCOL,
             runner_version: home::VERSION.into(),
@@ -318,6 +349,8 @@ pub fn daemon(once: bool) -> i32 {
             wait_secs: if held.is_empty() { LONG_POLL_SECS } else { 0 },
             acks: std::mem::take(&mut acks),
             desktop: Some(notify::health()),
+            docker: docker_found.get(!person.services.is_empty()),
+            setup: own_setup.clone(),
         };
         let sent = Instant::now();
         let resp = api.poll(&cfg.device_id, &req);
@@ -451,6 +484,7 @@ pub fn daemon(once: bool) -> i32 {
                 continue;
             }
             if !may_claim(offer, person.ask_before_start) {
+                crate::runs::awaiting(offer);
                 if person.notify.show_now(Moment::AskStart)
                     && cfg.first_showing(&format!("offer:{}", offer.offer_id))
                 {
@@ -488,6 +522,8 @@ pub fn daemon(once: bool) -> i32 {
                         device_id: cfg.device_id.clone(),
                         team: team.clone(),
                         allowed: person.allowed_commands.clone(),
+                        services: person.services.clone(),
+                        person: person.clone(),
                         runner_bin: runner_bin.clone(),
                         cfg: cfg.clone(),
                     };
@@ -568,6 +604,50 @@ pub fn daemon(once: bool) -> i32 {
     }
 }
 
+/// When the services sweep is due: hourly, or when the wall clock jumped
+/// past the monotonic one (the machine slept).
+pub struct SweepClock {
+    last: Instant,
+    wall: std::time::SystemTime,
+    mono: Instant,
+}
+
+impl SweepClock {
+    pub fn new() -> SweepClock {
+        SweepClock {
+            last: Instant::now(),
+            wall: std::time::SystemTime::now(),
+            mono: Instant::now(),
+        }
+    }
+
+    /// A sleep shows as wall time passing that the monotonic clock didn't
+    /// count (it stops while the machine sleeps).
+    pub fn slept(wall_gap: Duration, mono_gap: Duration) -> bool {
+        wall_gap > mono_gap + Duration::from_secs(120)
+    }
+
+    pub fn due(&mut self) -> bool {
+        let wall_gap = std::time::SystemTime::now()
+            .duration_since(self.wall)
+            .unwrap_or_default();
+        let woke = Self::slept(wall_gap, self.mono.elapsed());
+        self.wall = std::time::SystemTime::now();
+        self.mono = Instant::now();
+        if woke || self.last.elapsed() > Duration::from_secs(3600) {
+            self.last = Instant::now();
+            return true;
+        }
+        false
+    }
+}
+
+impl Default for SweepClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn repos_for(cfg: &home::Config, person: &PersonState) -> Vec<String> {
     if cfg.repos.is_empty() {
         person.repos.clone()
@@ -584,6 +664,9 @@ fn do_wipe(held: &mut HashMap<String, Held>, reason: &str) {
         let _ = h.handle.join();
     }
     wipe::wipe(reason, false);
+    // The rounds' services were stopped with their rounds; anything else
+    // the runner labelled goes too.
+    crate::services::sweep_now(&[]);
     let (t, b) = runner_api::notify::words("removed", "");
     let _ = notify::show(&t, &b, "");
 }
@@ -617,6 +700,9 @@ fn write_status(
                     .clone(),
                 minutes: h.shared.started.elapsed().as_secs() / 60,
                 total_tasks: h.total_tasks,
+                run_id: h.shared.run_id.clone(),
+                repo: h.shared.repo.clone(),
+                round: h.shared.round,
             })
             .collect(),
         connected,
@@ -629,6 +715,15 @@ fn write_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sleep_is_a_wall_clock_jump_the_monotonic_clock_missed() {
+        let m = Duration::from_secs(30);
+        assert!(!SweepClock::slept(Duration::from_secs(31), m));
+        assert!(SweepClock::slept(Duration::from_secs(3 * 3600), m));
+        let mut c = SweepClock::new();
+        assert!(!c.due());
+    }
     use runner_api::run::RoundKind;
 
     fn offer(approved: bool) -> Offer {

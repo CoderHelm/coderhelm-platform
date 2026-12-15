@@ -14,14 +14,18 @@ pub const HELP: &str =
     "coderhelm: runs your CoderHelm tickets on this machine with your own Claude Code.
 
   coderhelm setup [--server URL] [--proxy URL] [--ca PATH] [--yes]
-  coderhelm status
+  coderhelm status [--json] [--follow] [--repo owner/name]
   coderhelm pause | resume
   coderhelm start <ticket>      say yes to a ticket waiting to start here
   coderhelm fix                 each problem with its fix
   coderhelm claude-login        sign in Claude for CoderHelm runs again
   coderhelm update [--rollback] check and apply a verified update now
   coderhelm notify test          show one notification of each kind here
-  coderhelm logs
+  coderhelm data add | show | test | remove   your own dev database, if your team allows it
+  coderhelm runs [--json]       what runs here, what waits for your yes, what ran
+  coderhelm logs <ticket> [-f] [--full]   one run's log (followed while it runs)
+  coderhelm watch               every run here, live
+  coderhelm logs                the runner's own log
   coderhelm diagnose [--save-only]
   coderhelm uninstall
 ";
@@ -385,6 +389,7 @@ pub fn status() -> i32 {
             println!("Repos: {}", parts.join(", "));
         }
     }
+    println!("Runs: coderhelm runs · a run's log: coderhelm logs <ticket> · live: coderhelm watch");
     0
 }
 
@@ -560,4 +565,159 @@ pub fn notify_cmd(rest: &[String]) -> i32 {
     }
     println!("For a click, press Send a test next to Desktop in Settings, Notifications.");
     i32::from(failed > 0)
+}
+
+// ── Your own dev database ──────────────────────────────────────────────
+
+/// Reads a line without echoing it (a password).
+fn ask_hidden(prompt: &str) -> String {
+    print!("{prompt}");
+    let _ = std::io::stdout().flush();
+    // SAFETY: termios calls on stdin with a zeroed struct they fill.
+    let mut old: libc::termios = unsafe { std::mem::zeroed() };
+    let tty = unsafe { libc::tcgetattr(0, &mut old) } == 0;
+    if tty {
+        let mut quiet = old;
+        quiet.c_lflag &= !libc::ECHO;
+        // SAFETY: as above.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) };
+    }
+    let mut s = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut s);
+    if tty {
+        // SAFETY: restores what tcgetattr read.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &old) };
+        println!();
+    }
+    s.trim_end_matches(['\r', '\n']).to_string()
+}
+
+/// `coderhelm data add | show | test | remove`: the person's own dev
+/// database, kept in this machine's keychain. Never sent to CoderHelm.
+pub fn data(args: &[String]) -> i32 {
+    use crate::mydb::{self, Connection, Keychain, Tls};
+    use runner_api::data::Engine;
+    match args.first().map(String::as_str) {
+        Some("add") => {
+            if !interactive(args) {
+                eprintln!("coderhelm data add asks for the connection in a terminal.");
+                return 2;
+            }
+            println!("Your own dev database, for runs on this machine.");
+            println!("It is kept in this machine's keychain. It is never sent to CoderHelm, and Claude never sees it.");
+            let engine = loop {
+                let e = ask("Engine (postgres or mysql) [postgres]: ");
+                match Engine::parse(if e.is_empty() { "postgres" } else { &e }) {
+                    Some(e) => break e,
+                    None => println!("Postgres or MySQL."),
+                }
+            };
+            let host = {
+                let h = ask("Host [localhost]: ");
+                if h.is_empty() {
+                    "localhost".to_string()
+                } else {
+                    h
+                }
+            };
+            let port = {
+                let p = ask(&format!("Port [{}]: ", engine.default_port()));
+                p.parse().unwrap_or(engine.default_port())
+            };
+            let database = ask("Database: ");
+            let user = ask("User (a read-only one is best): ");
+            let password = ask_hidden("Password: ");
+            let tls = if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+                Tls::Disable
+            } else {
+                Tls::Require
+            };
+            let hide: Vec<String> =
+                ask("Extra fields to hide, comma separated (your team's are always hidden) []: ")
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            if database.is_empty() || user.is_empty() {
+                eprintln!("A database and a user are needed. Nothing was saved.");
+                return 2;
+            }
+            let c = Connection {
+                engine,
+                host,
+                port,
+                database,
+                user,
+                password,
+                tls,
+                hide,
+            };
+            match mydb::save(&Keychain, &c) {
+                Ok(()) => {
+                    println!("Saved: {}.", c.line());
+                    println!("Turn on \"My own dev database\" for this machine in CoderHelm, under Your machine, Settings. Your team's host rules are checked before every query.");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("The keychain didn't take it: {e}");
+                    1
+                }
+            }
+        }
+        Some("show") => match mydb::load(&Keychain) {
+            Some(c) => {
+                println!("{}", c.line());
+                0
+            }
+            None => {
+                println!("No dev database on this machine. Add one with: coderhelm data add");
+                0
+            }
+        },
+        Some("test") => {
+            let Some(c) = mydb::load(&Keychain) else {
+                println!("No dev database on this machine. Add one with: coderhelm data add");
+                return 1;
+            };
+            use crate::mydb::{Opener, Resolver};
+            let r = match mydb::SystemResolver.resolve(&c.host) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
+            let Some(addr) = r.addrs.first().copied() else {
+                eprintln!("{} has no address.", c.host);
+                return 1;
+            };
+            match mydb::Clients.open(&c, addr) {
+                Ok(mut db) => {
+                    let w = db.role_warnings();
+                    println!("Connected to {}.", c.line());
+                    if w.is_empty() {
+                        println!("The role is read only.");
+                    } else {
+                        println!("The role isn't read only: {} Queries still run read only, but a read-only role is safer.", w.join(" "));
+                    }
+                    println!("Your team's host rules are checked when a run uses it.");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("Couldn't connect: {e}");
+                    1
+                }
+            }
+        }
+        Some("remove") => {
+            mydb::forget(&Keychain);
+            crate::home::remove(&mydb::QueryLog::default_path());
+            println!("Removed your dev database and its query log from this machine.");
+            0
+        }
+        _ => {
+            println!("coderhelm data add | show | test | remove");
+            2
+        }
+    }
 }

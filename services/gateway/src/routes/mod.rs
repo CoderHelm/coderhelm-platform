@@ -104,6 +104,7 @@ pub mod log_findings;
 pub mod mcp_oauth;
 pub mod mcp_servers;
 pub mod memory;
+pub mod memory_proposals;
 pub mod merge_control;
 pub mod oauth_signin;
 pub mod oidc_signin;

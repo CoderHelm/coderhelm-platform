@@ -27,7 +27,9 @@
 
 use common::dynamo_names::bare_reserved;
 
-const RECALL: &str = include_str!("../../memory/recall.rs");
+// The counter moved to `common::memory_meta::record_use` (the gateway counts a
+// local run's memories with it too).
+const RECALL: &str = include_str!("../../../../common/src/memory_meta.rs");
 const READER: &str = include_str!("../../../../../lambda/native-reader/handler.py");
 const UPDATER: &str = include_str!("../../../../../lambda/updater/handler.py");
 const DEADLINE: &str = include_str!("../../../../gateway/src/middleware/deadline.rs");
@@ -45,7 +47,7 @@ fn the_memory_read_counter_names_no_reserved_word_and_logs_its_error_kind() {
         .find("Could not count the agent's memory reads")
         .unwrap()
         - 300..];
-    assert!(counter.contains("error_kind = %common::aws_error::kind(&e)"));
+    assert!(counter.contains("error_kind = %crate::aws_error::kind(&e)"));
 }
 
 #[test]

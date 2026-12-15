@@ -633,6 +633,11 @@ pub struct Session {
     pub have: BTreeMap<String, String>,
     calls_before: u32,
     calls_after: u32,
+    /// The round's local services, when the team and the person allow
+    /// them here: a job's `services:` start through them, and with "Run
+    /// job steps in the job's own container" on the step runs in the
+    /// job's image on their network.
+    pub services: Option<Arc<Mutex<crate::services::Round>>>,
 }
 
 fn worktree_changed(worktree: &Path, base: &str) -> bool {
@@ -677,6 +682,7 @@ impl Session {
             have: BTreeMap::new(),
             calls_before: 0,
             calls_after: 0,
+            services: None,
         }
     }
 
@@ -773,12 +779,34 @@ impl Session {
         if b.reproducible == Reproducible::No {
             return Err(Refuse::Couldnt(b.cannot.clone()));
         }
+        // The job's own container, or the repository's dev container, when
+        // the team turned it on; then the job's services by name on their
+        // network, as on GitHub.
+        let in_container = self.services.as_ref().is_some_and(|s| {
+            s.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .container_mode(b.container.is_some())
+        });
+        let mut svc_env: Vec<(String, String)> = Vec::new();
         if !b.services.is_empty() {
             let names: Vec<String> = b.services.iter().map(|s| s.name.clone()).collect();
-            return Err(Refuse::Couldnt(format!(
-                "this job needs {}; local services aren't available in local runs yet",
-                names.join(" and ")
-            )));
+            let Some(svc) = &self.services else {
+                return Err(Refuse::Couldnt(format!(
+                    "this job needs {}, and local services are off for this repo on this machine",
+                    names.join(" and ")
+                )));
+            };
+            if cfg!(target_os = "linux") && !in_container {
+                return Err(Refuse::Couldnt(format!(
+                    "this job needs {}; on Linux a step reaches them only in the job's own container, which your team hasn't turned on",
+                    names.join(" and ")
+                )));
+            }
+            svc_env = svc
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .test_env(in_container)
+                .map_err(|w| Refuse::Couldnt(format!("this job's services didn't start: {w}")))?;
         }
         let os = b.runs_on.join(" ").to_ascii_lowercase();
         if os.contains("windows") {
@@ -841,7 +869,7 @@ impl Session {
                     script.to_string_lossy().into(),
                 ]
             };
-            return self.sandboxed(inner, shown, cwd);
+            return self.place(inner, shown, cwd, svc_env, in_container);
         }
         let Some(shell) = b.shell_argv() else {
             return Err(Refuse::Couldnt(format!(
@@ -856,7 +884,76 @@ impl Session {
             .map_err(|_| Refuse::Couldnt("the step's script couldn't be written".into()))?;
         let mut inner = shell;
         inner.push(script.to_string_lossy().into());
-        self.sandboxed(inner, fs.run.trim().to_string(), cwd)
+        self.place(inner, fs.run.trim().to_string(), cwd, svc_env, in_container)
+    }
+
+    /// Where the command runs: in the sandbox (with the services' values
+    /// in its environment), or in the job's own container on the
+    /// services' network (`services::Round::step_in_container`).
+    fn place(
+        &self,
+        inner: Vec<String>,
+        shown: String,
+        cwd: PathBuf,
+        svc_env: Vec<(String, String)>,
+        in_container: bool,
+    ) -> Result<Plan, Refuse> {
+        if !in_container {
+            let mut p = self.sandboxed(inner, shown, cwd)?;
+            p.env.extend(svc_env);
+            return Ok(p);
+        }
+        let Some(svc) = &self.services else {
+            return Err(Refuse::Couldnt("local services are off here".into()));
+        };
+        // The command as a script the container's shell reads, quoted word
+        // by word: no other shell.
+        let script = self.scratch.join("container-step.sh");
+        let body = inner
+            .iter()
+            .map(|w| format!("'{}'", w.replace('\'', "'\\''")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        crate::home::write_private(&script, format!("{body}\n").as_bytes())
+            .map_err(|_| Refuse::Couldnt("the step's script couldn't be written".into()))?;
+        let host = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TERM"];
+        let mut env: Vec<(String, String)> = self
+            .env()
+            .into_iter()
+            .filter(|(k, _)| !host.contains(&k.as_str()))
+            .collect();
+        env.extend(svc_env);
+        let req = crate::services::container::StepRequest {
+            container: self
+                .brief
+                .as_ref()
+                .and_then(|b| b.container.clone())
+                .map(|image| crate::services::container::JobContainer {
+                    image,
+                    ..Default::default()
+                }),
+            cwd: cwd.clone(),
+            shell: vec![
+                "bash".into(),
+                "--noprofile".into(),
+                "--norc".into(),
+                "-eo".into(),
+                "pipefail".into(),
+            ],
+            script,
+            env,
+        };
+        let run = svc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .step_in_container(&req)
+            .map_err(Refuse::Couldnt)?;
+        Ok(Plan {
+            argv: run.argv,
+            cwd,
+            env: run.env,
+            shown: format!("{shown} ({})", run.how),
+        })
     }
 
     fn result(&self, e: &Exec) -> RunResult {
@@ -1153,7 +1250,30 @@ impl Session {
             tz: this_tz(),
             locale: std::env::var("LANG").unwrap_or_default(),
             tools,
-            services: Vec::<ServiceRef>::new(),
+            services: self
+                .services
+                .as_ref()
+                .map(|s| {
+                    s.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .used()
+                        .services
+                        .iter()
+                        .map(|u| ServiceRef {
+                            name: u.name.clone(),
+                            image: if u.digest.is_empty() {
+                                u.image.clone()
+                            } else {
+                                format!(
+                                    "{}@{}",
+                                    runner_api::services::image_repository(&u.image),
+                                    u.digest
+                                )
+                            },
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -1199,7 +1319,11 @@ impl Session {
                 } else {
                     diff_hash.to_string()
                 },
+                services: None,
                 file: String::new(),
+                query: None,
+                local_review: None,
+                setup_used: None,
             });
         }
         let skip = self.checks.len().saturating_sub(5);
@@ -1223,7 +1347,11 @@ impl Session {
                 verdict: None,
                 reason: String::new(),
                 diff_hash: diff_hash.to_string(),
+                services: None,
                 file: String::new(),
+                query: None,
+                local_review: None,
+                setup_used: None,
             });
         }
         let hidden = self
@@ -1383,10 +1511,11 @@ mod tests {
         b.services = vec![ServiceNeed {
             name: "postgres".into(),
             image: "postgres:16".into(),
+            ..Default::default()
         }];
         s.brief = Some(b);
         assert!(
-            matches!(s.plan("", &[], false), Err(Refuse::Couldnt(w)) if w.contains("local services aren't available"))
+            matches!(s.plan("", &[], false), Err(Refuse::Couldnt(w)) if w.contains("local services are off for this repo"))
         );
         let mut b = brief();
         b.failing_step.as_mut().unwrap().shell = "pwsh -command \". '{0}'\"".into();

@@ -128,6 +128,10 @@ pub enum LocalState {
     MovedToCloud,
     /// The work is pushed and the run goes on as any run.
     Pushed,
+    /// The person took the run over in their own session
+    /// (`/coderhelm:takeover`): the round ended at its next checkpoint and
+    /// nothing writes for the run until they hand it back.
+    TakenOver,
 }
 
 /// A machine, as the person's card and the admin's list show it.
@@ -159,6 +163,14 @@ pub struct Machine {
     #[serde(default)]
     pub running: Vec<RunRef>,
     pub created_at: String,
+    /// Docker as the runner found it, when the person turned local
+    /// services on here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker: Option<crate::services::DockerFound>,
+    /// What of the person's own Claude setup the machine has, for "Use my
+    /// setup" (names and descriptions only; shown to the person only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<crate::setup::SetupInventory>,
 }
 
 /// A run named by its ticket.
@@ -250,9 +262,27 @@ pub struct PersonSettings {
     /// Which machine gets new tickets.
     #[serde(default)]
     pub preferred_machine: PreferredMachine,
+    /// "Docker and local services" on each machine (device id to one
+    /// choice per repository), clamped to the team's bounds. Off unless
+    /// set.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub services: BTreeMap<String, Vec<crate::services::RepoServices>>,
+    /// "My own dev database" on each machine (device id to on), within
+    /// what the team allows. Off unless set.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub my_dev_database: BTreeMap<String, bool>,
     /// "Follow-ups on my runs".
     #[serde(default)]
     pub follow_ups: FollowUps,
+    /// "Review my change before it uploads": the local self-review. On
+    /// unless the person turned it off (and the team allows it).
+    #[serde(default = "yes")]
+    pub local_review: bool,
+    /// "Use my setup": per machine (device id), per repository
+    /// (`owner/name`), what of the person's own setup runs may use. Off
+    /// until they turn each item on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub setup: BTreeMap<String, BTreeMap<String, crate::setup::RepoSetup>>,
 }
 
 /// A command shape a person allows on one machine, for one repository.
@@ -310,6 +340,51 @@ pub struct TeamSide {
     /// absent under `wait`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_minutes: Option<u32>,
+    /// What the team allows for data from local runs.
+    #[serde(default)]
+    pub data: DataSide,
+}
+
+/// The team's data rules, as the person's settings show them.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct DataSide {
+    /// "Team data sources in local runs" is on.
+    #[serde(default)]
+    pub team_sources: bool,
+    /// "People's own dev databases" is on.
+    #[serde(default)]
+    pub own_databases: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub never_hosts: Vec<String>,
+}
+
+impl DataSide {
+    pub fn of(p: &crate::data::DataPolicy) -> Self {
+        DataSide {
+            team_sources: p.team_sources,
+            own_databases: p.own_databases,
+            allowed_hosts: if p.own_databases {
+                p.allowed_hosts.clone()
+            } else {
+                Vec::new()
+            },
+            never_hosts: if p.own_databases {
+                p.never_hosts.clone()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
+impl PersonSettings {
+    /// The person turned their own dev database on for this machine.
+    pub fn my_db_on(&self, device: &str) -> bool {
+        self.my_dev_database.get(device).copied().unwrap_or(false)
+    }
 }
 
 /// `GET /api/local-runs/me`.

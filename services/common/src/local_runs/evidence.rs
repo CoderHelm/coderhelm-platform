@@ -223,7 +223,7 @@ fn first_skip_words(item: &Item) -> Option<&'static str> {
         SkipWhy::NeedsSecret => "needs the team's secrets",
         SkipWhy::NeedsOidc => "needs GitHub's sign-in to a cloud account",
         SkipWhy::NeedsGithubToken => "needs GitHub's token",
-        SkipWhy::NeedsServices => "needs services local runs don't start yet",
+        SkipWhy::NeedsServices => "needs services this machine doesn't start",
         SkipWhy::ChangedWorkflow => "comes from a workflow this pull request changed",
         other => other.words(),
     })
@@ -235,6 +235,27 @@ fn first_skip_words(item: &Item) -> Option<&'static str> {
 /// can be public). The where-and-why part of the line is written apart.
 /// `None` when the round sent no evidence.
 pub fn evidence_clause(items: &[StoredItem]) -> Option<String> {
+    evidence_clause_for(items, "")
+}
+
+/// [`evidence_clause`], naming the machine's person ("Reviewed on Dana's
+/// machine"); `the author's` when `person` is empty.
+pub fn evidence_clause_for(items: &[StoredItem], person: &str) -> Option<String> {
+    let base = evidence_clause_checks(items);
+    // The local review's one line ("Reviewed on the author's machine
+    // before upload: 3 notes, 1 fixed."), after what the checks say.
+    let review = items
+        .iter()
+        .rev()
+        .find_map(|s| s.item.local_review.as_ref())
+        .map(|r| super::api::review::pr_line(r, person));
+    match (base, review) {
+        (Some(b), Some(r)) => Some(format!("{b} {r}")),
+        (b, r) => b.or(r),
+    }
+}
+
+fn evidence_clause_checks(items: &[StoredItem]) -> Option<String> {
     if let Some(s) = repro_item(items) {
         let it = &s.item;
         let what = what_failed(it);
@@ -284,6 +305,26 @@ pub fn evidence_clause(items: &[StoredItem]) -> Option<String> {
 /// The line `coderhelm:unverified` lists for a round: what only the
 /// machine saw. `None` when nothing is unverified.
 pub fn unverified_line(round: u32, items: &[StoredItem]) -> Option<String> {
+    unverified_line_for(round, items, "")
+}
+
+/// [`unverified_line`], naming the machine's person ("Used from Dana's
+/// setup"); `the author's` when `person` is empty.
+pub fn unverified_line_for(round: u32, items: &[StoredItem], person: &str) -> Option<String> {
+    let checks = unverified_checks(round, items);
+    // What of the author's own setup the round used: by name only.
+    let setup = items
+        .iter()
+        .rev()
+        .find_map(|s| s.item.setup_used.as_ref())
+        .and_then(|u| u.unverified_line(person));
+    match (checks, setup) {
+        (Some(c), Some(u)) => Some(format!("{c} {u}")),
+        (c, u) => c.or(u),
+    }
+}
+
+fn unverified_checks(round: u32, items: &[StoredItem]) -> Option<String> {
     let s = repro_item(items)?;
     let it = &s.item;
     let check = if it.check.is_empty() {
@@ -362,6 +403,62 @@ pub fn plain_lines(e: &EvidenceRound) -> Vec<String> {
         }
         for v in &it.versions {
             out.push(format!("Version: {}", v.line()));
+        }
+        // The person's own dev database: the query's shape and its answer's
+        // shape, never a row.
+        if let Some(q) = &it.query {
+            let cols: Vec<String> = q
+                .columns
+                .iter()
+                .map(|c| format!("{} {}", c.name, c.ty))
+                .collect();
+            out.push(format!(
+                "Query on the author's own dev database: {} ({} rows, {} ms; columns: {})",
+                q.shape,
+                q.rows,
+                q.ms,
+                if cols.is_empty() {
+                    "none".into()
+                } else {
+                    cols.join(", ")
+                }
+            ));
+        }
+        if let Some(r) = &it.local_review {
+            out.push(format!(
+                "{} Advisory: it never approves or blocks; don't repeat a note that was fixed.",
+                super::api::review::pr_line(r, "")
+            ));
+            for f in &r.findings {
+                let at = if f.line > 0 {
+                    format!("{}:{}", f.file, f.line)
+                } else {
+                    f.file.clone()
+                };
+                let what = if f.fixed {
+                    "fixed before upload".to_string()
+                } else if f.why_left.is_empty() {
+                    "left".to_string()
+                } else {
+                    format!("left: {}", f.why_left)
+                };
+                out.push(format!(
+                    "Note [{}] {at}: {} ({what})",
+                    f.severity.word(),
+                    f.text
+                ));
+            }
+        }
+        if let Some(u) = &it.setup_used {
+            if !u.is_empty() {
+                out.push(format!(
+                    "The author's own setup, which CoderHelm doesn't have: {}. Work from the code and the plan.",
+                    u.things().join(", ")
+                ));
+            }
+            for d in &u.dropped {
+                out.push(format!("Went on without {}: {}", d.item, d.why));
+            }
         }
     }
     out
@@ -580,7 +677,11 @@ mod tests {
                 String::new()
             },
             diff_hash: String::new(),
+            services: None,
             file: String::new(),
+            query: None,
+            local_review: None,
+            setup_used: None,
         };
         redact(&mut it, &[]);
         it

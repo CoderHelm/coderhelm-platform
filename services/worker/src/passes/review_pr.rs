@@ -2522,6 +2522,21 @@ async fn run_once(
         "{org_block}{}",
         review_agent::team_rules_block(&team_instructions)
     );
+    // People's own review notes on this pull request (`person_review_note`),
+    // fenced as data: never a verdict.
+    let person_notes = common::pr_notes::for_pr(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &msg.team_id,
+        &format!("{}/{}", msg.repo_owner, msg.repo_name),
+        msg.pr_number,
+    )
+    .await
+    .unwrap_or_default();
+    let org_block = format!(
+        "{org_block}{}",
+        common::pr_notes::reviewer_block(&person_notes)
+    );
 
     // No model key set up is the team's setup, not a service error: there
     // is nothing to retry.
@@ -3646,6 +3661,14 @@ async fn run_once(
             None => String::new(),
         }
     );
+    // Where a run on a person's machine said it left the plan, and why:
+    // the coder's own words, fenced as data (`local_run::brain`).
+    let deviation_context = match &own_run {
+        Some(run_id) => {
+            super::local_run::brain::reviewer_section(state, &msg.team_id, run_id).await
+        }
+        None => String::new(),
+    };
     // What the author's machine recorded (local runs): fenced and labelled
     // "Checked on the author's machine only", never a pass.
     let machine_evidence = match &own_run {
@@ -3653,7 +3676,7 @@ async fn run_once(
         None => String::new(),
     };
     let extra_context = format!(
-        "{graph_context}{ci_context}{quality_context}{plan_context}{ticket_context}{acceptance_context}{round_context}{machine_evidence}"
+        "{graph_context}{ci_context}{quality_context}{plan_context}{ticket_context}{acceptance_context}{round_context}{deviation_context}{machine_evidence}"
     );
 
     // CoderHelm's own threads from earlier reviews, with the replies under them.
@@ -4482,6 +4505,11 @@ async fn run_once(
     )
     .await;
     super::review_severity::finalize(&mut findings);
+    // How many of these the author's local review had already caught: one
+    // number, no reward weight (`local_run::own_setup`).
+    if let Some(run_id) = &own_run {
+        super::local_run::own_setup::record_caught(state, &msg.team_id, run_id, &findings).await;
+    }
     // What may hold the merge, from facts this review already has: a
     // blocking finding is actionable, doesn't move to another file, doesn't
     // undo an earlier request, isn't one CoderHelm's rounds deferred on

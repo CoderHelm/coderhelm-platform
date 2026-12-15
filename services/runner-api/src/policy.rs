@@ -175,6 +175,23 @@ pub struct LocalRunsPolicy {
     /// hard-deny list (`crate::commands`): saving one is refused.
     #[serde(default)]
     pub allowable_commands: Vec<String>,
+    /// Local services with Docker, owned by the runner (never a command
+    /// shape: Claude never gets `docker`). Off until an admin turns it on.
+    #[serde(default)]
+    pub services: crate::services::ServicesPolicy,
+    /// Team data sources, infra tools and team connections in local runs,
+    /// and people's own dev databases. All off by default.
+    #[serde(default)]
+    pub data: crate::data::DataPolicy,
+    /// The local self-review before upload ("Review my change before it
+    /// uploads"): on for teams with local runs; each person can turn it
+    /// off. Advisory: it never approves or blocks.
+    #[serde(default = "yes")]
+    pub local_review: bool,
+    /// "People's own setup": which parts of their own Claude setup people
+    /// may let runs use. Off until an admin turns it on.
+    #[serde(default)]
+    pub own_setup: crate::setup::SetupPolicy,
     /// CI fix rounds on a machine reproduce the failing check first (the
     /// runner reads the failing job at the pull request's commit and runs
     /// its test step; secrets and cloud sign-ins never reach it).
@@ -298,6 +315,15 @@ impl LocalRunsPolicy {
         if bad_version(&self.min_claude_version) || bad_version(&self.min_runner_version) {
             return Some("Versions are written as 2.1.330.");
         }
+        if let Some(why) = self.services.invalid() {
+            return Some(why);
+        }
+        if let Some(why) = self.data.invalid() {
+            return Some(why);
+        }
+        if let Some(why) = self.own_setup.invalid() {
+            return Some(why);
+        }
         if self.evidence_max_mb > 20 {
             return Some("A round sends back at most 20 MB.");
         }
@@ -344,6 +370,9 @@ mod tests {
         }
         .invalid()
         .is_some());
+        // The local review is on; people's own setup is off.
+        assert!(p.local_review);
+        assert!(!p.own_setup.on);
     }
 
     #[test]

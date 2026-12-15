@@ -382,8 +382,8 @@ pub(crate) fn with_unverified(body: &str, round: u32, line: &str) -> String {
 
 /// A round's review fixes line with the evidence clause after its
 /// where-and-why part (follow's `round_line`).
-pub(crate) fn with_clause(line: &str, items: &[StoredItem]) -> String {
-    match ev::evidence_clause(items) {
+pub(crate) fn with_clause(line: &str, items: &[StoredItem], person: &str) -> String {
+    match ev::evidence_clause_for(items, person) {
         Some(c) => format!("{} {c}", line.trim()),
         None => line.trim().to_string(),
     }
@@ -402,7 +402,15 @@ pub(crate) async fn record_unverified(
 ) {
     let t = tables(state);
     let items = round_evidence(&t, team, run_id, round).await;
-    let Some(line) = ev::unverified_line(round, &items) else {
+    // The machine's person, for "Used from Dana's setup".
+    let person = t
+        .run_local(team, run_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|r| r.person_name)
+        .unwrap_or_default();
+    let Some(line) = ev::unverified_line_for(round, &items, &person) else {
         return;
     };
     let pr = pr_number(state, team, run_id).await;

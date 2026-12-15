@@ -421,6 +421,7 @@ pub mod person_lines;
 pub mod person_only;
 /// Plugins: packages of skills, agents, tools, triggers and outputs a team installs.
 pub mod plugins;
+pub mod pr_notes;
 /// One shape for "something is wrong": set by a check, cleared by the same
 /// check passing, with when it recovered (every status producer uses it).
 pub mod problems;

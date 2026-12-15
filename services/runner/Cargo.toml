@@ -27,6 +27,18 @@ chrono = "0.4"
 rand = "0.9"
 libc = "0.2"
 aes-gcm = "0.10"
+serde_yaml = "0.9"
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "blocking"], default-features = false }
+# The person's own dev database (`my_db_query`): the server's single-SELECT
+# parser (common/src/live/sql.rs and redact.rs, compiled in from there), and
+# one client per engine. All MIT or Apache-2.0; TLS through rustls with ring,
+# as reqwest already uses, so no OpenSSL on the machine.
+sqlparser = { version = "0.59", features = ["visitor"] }
+regex = "1"
+postgres = "0.19"
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+mysql = { version = "28", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
 
 [dev-dependencies]

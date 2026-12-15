@@ -78,11 +78,39 @@ pub struct EarlierStep {
 }
 
 /// A service the job starts (`services:`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ServiceNeed {
     pub name: String,
     pub image: String,
+    /// Literal env values the job gives the service (`POSTGRES_PASSWORD:
+    /// postgres`); anything from an expression it can't resolve here is in
+    /// `secret_env` by name and never given a value.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_env: Vec<String>,
+    /// `ports:` as written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<String>,
+    /// `options:` as written (only health options are used).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub options: String,
+}
+
+impl ServiceNeed {
+    /// The service as local services start it (a compose fragment).
+    pub fn job_service(&self) -> crate::services::JobService {
+        crate::services::JobService {
+            name: self.name.clone(),
+            image: self.image.clone(),
+            env: self.env.clone(),
+            secret_env: self.secret_env.clone(),
+            ports: self.ports.clone(),
+            options: self.options.clone(),
+            credentials: false,
+        }
+    }
 }
 
 /// What the job needs that never reaches a machine: names only.

@@ -91,6 +91,10 @@ pub struct PollRequest {
     pub toolchain: Vec<(String, String)>,
     #[serde(default)]
     pub held: Vec<HeldRun>,
+    /// Docker on this machine, when the person turned local services on
+    /// for a repository here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker: Option<crate::services::DockerFound>,
     /// How long the server may hold the poll (at most
     /// [`crate::LONG_POLL_SECS`]); 0 answers at once.
     #[serde(default)]
@@ -101,6 +105,10 @@ pub struct PollRequest {
     /// Whether this machine can show notifications.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<crate::notify::DesktopHealth>,
+    /// What of the person's own Claude setup this machine has, for "Use my
+    /// setup": names and descriptions only. Sent when it changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<crate::setup::SetupInventory>,
 }
 
 /// Work offered to this machine. Claim it within `expires_at`
@@ -202,6 +210,10 @@ pub struct TeamState {
     /// Credential kinds the team allows (empty: any).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_auth: Vec<AuthKind>,
+    /// "People's own setup": what people may let runs use. The runner
+    /// applies it again to every pick.
+    #[serde(default)]
+    pub own_setup: crate::setup::SetupPolicy,
 }
 
 /// The answer to [`PollRequest`].
@@ -253,4 +265,16 @@ pub struct PersonState {
     /// follow (the grid's desktop column, quiet hours).
     #[serde(default)]
     pub notify: crate::notify::RunnerNotify,
+    /// Local services this machine may start, per repository: the team's
+    /// block and the person's choice, clamped. Empty: none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<crate::services::Grant>,
+    /// The local self-review before upload: the person's switch and the
+    /// team's, both on.
+    #[serde(default)]
+    pub local_review: bool,
+    /// This machine's "Use my setup" picks, per repository, within the
+    /// team's bounds.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub setup: std::collections::BTreeMap<String, crate::setup::RepoSetup>,
 }

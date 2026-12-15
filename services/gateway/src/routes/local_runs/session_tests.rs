@@ -1,0 +1,577 @@
+//! The person-grant routes the plugin calls (`session`), against the AWS
+//! stand-in and the test process's GitHub stand-in: who may call each, the
+//! takeover fencing the machine out at its next checkpoint, and evidence
+//! refused while a round writes. Invented data only.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use axum::{Extension, Json};
+use common::local_runs::store::{Tables, Work, Write};
+use runner_api::machines::LocalState;
+use runner_api::run::RoundKind;
+use serde_json::{json, Value};
+
+use super::session::{
+    self, PrQuery, ReviewNoteBody, RunResult, SessionEvidence, SessionEvidencePost,
+};
+use super::tables;
+use crate::fake_aws;
+use crate::models::Claims;
+use crate::AppState;
+
+const TEAM: &str = "TEAM#larkspur";
+const PRIYA: &str = "USER#priya";
+const SAM: &str = "USER#sam";
+const REPO: &str = "larkspur/checkout";
+const DEVICE: &str = "local:priyas-macbook";
+
+async fn read(r: Response) -> (StatusCode, Value) {
+    let status = r.status();
+    let b = axum::body::to_bytes(r.into_body(), 4 << 20).await.unwrap();
+    (status, serde_json::from_slice(&b).unwrap_or(Value::Null))
+}
+
+fn claims(sub: &str, role: &str, login: Option<&str>) -> Claims {
+    serde_json::from_value(json!({
+        "sub": sub, "team_id": TEAM, "email": format!("{}@larkspur.example", &sub[5..]),
+        "role": role, "github_login": login, "exp": 4_000_000_000u64, "iat": 1u64,
+    }))
+    .unwrap()
+}
+
+async fn setup() -> (fake_aws::Fake, Arc<AppState>) {
+    let f = fake_aws::start().await;
+    let state = fake_aws::state_all_tables(&f.url);
+    // The test process's GitHub stand-in: priya-raman can write
+    // larkspur/checkout; nobody else can read it.
+    super::e2e::github();
+    f.store.put(
+        "main",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!("META")),
+            ("github_install_id", json!(7)),
+        ],
+    );
+    (f, state)
+}
+
+/// A run on Priya's machine whose round 1 holds a live lease (epoch 1).
+async fn seed_claimed(f: &fake_aws::Fake, state: &Arc<AppState>, run: &str) -> Tables {
+    f.store.put(
+        "runs",
+        &[
+            ("team_id", json!(TEAM)),
+            ("run_id", json!(run)),
+            ("repo_owner", json!("larkspur")),
+            ("repo_name", json!("checkout")),
+            ("ticket_id", json!("SHOP-412")),
+            ("status", json!("running")),
+            ("branch", json!("coderhelm/SHOP-412-order-total")),
+            (
+                "pr_url",
+                json!("https://github.com/larkspur/checkout/pull/77"),
+            ),
+            ("assignee_id", json!(PRIYA)),
+            ("executor", json!("local")),
+            ("runner_person", json!(PRIYA)),
+            ("runner_person_name", json!("Priya Raman")),
+            ("runner_machine", json!("Priya's MacBook")),
+            ("local_state", json!("running")),
+        ],
+    );
+    let t = tables(state);
+    t.put_work(&Work {
+        team_id: TEAM.into(),
+        person_id: PRIYA.into(),
+        run_id: run.into(),
+        round: 1,
+        kind: Some(RoundKind::CiFix),
+        repo: REPO.into(),
+        ticket_key: "SHOP-412".into(),
+        installation_id: 7,
+        state: "claimed".into(),
+        created_at: super::rfc(super::now()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let brief = runner_api::run::Brief {
+        run_id: run.into(),
+        round: 1,
+        kind: RoundKind::CiFix,
+        ticket_key: "SHOP-412".into(),
+        ticket_title: "Show the order total".into(),
+        ticket_body: String::new(),
+        repo: REPO.into(),
+        base_branch: "main".into(),
+        base_sha: "1111111111111111111111111111111111111111".into(),
+        plan_summary: String::new(),
+        plan: vec![],
+        fix: None,
+        answers: vec![],
+        team_rules: vec![],
+        scope: vec![],
+        limits: runner_api::run::Limits {
+            max_turns: 50,
+            wall_minutes: 30,
+            stall_minutes: 10,
+            model: String::new(),
+            commands: vec![],
+        },
+        brain: Default::default(),
+        my_db: None,
+    };
+    t.put_blob(&Tables::blob_key(TEAM, run, 1, "brief"), &brief)
+        .await
+        .unwrap();
+    let lease = t
+        .claim_lease(TEAM, run, DEVICE, 1, RoundKind::CiFix, super::now(), &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.epoch, 1);
+    t
+}
+
+fn evidence(after_tail: &str) -> SessionEvidencePost {
+    SessionEvidencePost {
+        round: None,
+        items: vec![SessionEvidence {
+            kind: None,
+            check: "test (node 22)".into(),
+            command: "pnpm vitest run src/cart.test.ts".into(),
+            before: Some(RunResult {
+                exit: 1,
+                failed: Some(1),
+                passed: Some(23),
+                tail: "1 failed".into(),
+                ..Default::default()
+            }),
+            after: RunResult {
+                exit: 0,
+                passed: Some(24),
+                failed: Some(0),
+                tail: after_tail.into(),
+                ..Default::default()
+            },
+        }],
+    }
+}
+
+async fn post_evidence(
+    state: &Arc<AppState>,
+    who: Claims,
+    run: &str,
+    e: SessionEvidencePost,
+) -> (StatusCode, Value) {
+    read(
+        session::send_evidence(
+            State(state.clone()),
+            Extension(who),
+            Path(run.into()),
+            Json(e),
+        )
+        .await,
+    )
+    .await
+}
+
+async fn take(state: &Arc<AppState>, who: Claims, run: &str) -> (StatusCode, Value) {
+    read(session::takeover(State(state.clone()), Extension(who), Path(run.into())).await).await
+}
+
+#[tokio::test]
+async fn a_takeover_fences_the_machine_out_and_the_run_waits_on_the_person() {
+    let (f, state) = setup().await;
+    let t = seed_claimed(&f, &state, "RUNT1").await;
+    let priya = claims(PRIYA, "member", Some("priya-raman"));
+
+    // Someone else's run, or a viewer: refused, and nothing moves.
+    let (s, _) = take(&state, claims(SAM, "member", None), "RUNT1").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = take(
+        &state,
+        claims(PRIYA, "viewer", Some("priya-raman")),
+        "RUNT1",
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(
+        t.run_local(TEAM, "RUNT1")
+            .await
+            .unwrap()
+            .unwrap()
+            .lease
+            .epoch,
+        1
+    );
+
+    // Priya takes it over while the round is writing.
+    let (s, v) = take(&state, priya.clone(), "RUNT1").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["was_writing"], true);
+    assert_eq!(v["branch"], "coderhelm/SHOP-412-order-total");
+    assert_eq!(
+        v["pull_request"],
+        "https://github.com/larkspur/checkout/pull/77"
+    );
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Priya Raman took over."),
+        "{v}"
+    );
+
+    // The machine's next checkpoint is refused: its epoch moved on.
+    let rec = t.run_local(TEAM, "RUNT1").await.unwrap().unwrap();
+    assert_eq!(rec.lease.epoch, 2);
+    assert_eq!(rec.state, Some(LocalState::TakenOver));
+    assert_eq!(
+        t.renew(TEAM, "RUNT1", DEVICE, 1, super::now())
+            .await
+            .unwrap(),
+        Write::Refused
+    );
+    assert_eq!(
+        t.fenced(
+            TEAM,
+            "RUNT1",
+            DEVICE,
+            1,
+            &[(
+                "local_seq",
+                aws_sdk_dynamodb::types::AttributeValue::N("5".into())
+            )],
+            None
+        )
+        .await
+        .unwrap(),
+        Write::Refused
+    );
+    // Only Priya's session holds the run now, and its waiting round is gone.
+    assert_eq!(rec.lease.holder, session::person_holder(PRIYA));
+    assert!(t.work(TEAM, PRIYA, "RUNT1").await.unwrap().is_none());
+
+    // The run waits on Priya, for a person's action.
+    let item = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key(
+            "team_id",
+            aws_sdk_dynamodb::types::AttributeValue::S(TEAM.into()),
+        )
+        .key(
+            "run_id",
+            aws_sdk_dynamodb::types::AttributeValue::S("RUNT1".into()),
+        )
+        .send()
+        .await
+        .unwrap()
+        .item()
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        item.get("status")
+            .and_then(|v| v.as_s().ok())
+            .map(String::as_str),
+        Some("needs_input")
+    );
+    let wait = common::run_wait::WaitingOn::of_item(&item).unwrap();
+    assert_eq!(wait.handback, "person_action");
+    assert_eq!(wait.action, "Priya Raman took over");
+
+    // Once: a second takeover is refused.
+    let (s, _) = take(&state, priya, "RUNT1").await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let audit = f
+        .store
+        .items("settings", TEAM)
+        .iter()
+        .any(|i| i.to_string().contains(session::TAKEN_OVER));
+    assert!(audit);
+}
+
+#[tokio::test]
+async fn a_cloud_or_ended_run_is_not_taken_over() {
+    // One run per stand-in: the AWS stand-in keys a team's runs by team.
+    let priya = claims(PRIYA, "member", Some("priya-raman"));
+    let (f, state) = setup().await;
+    f.store.put(
+        "runs",
+        &[
+            ("team_id", json!(TEAM)),
+            ("run_id", json!("RUNT3")),
+            ("status", json!("running")),
+            ("assignee_id", json!(PRIYA)),
+            ("executor", json!("cloud")),
+        ],
+    );
+    let (s, v) = take(&state, priya.clone(), "RUNT3").await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(v["message"].as_str().unwrap().contains("CoderHelm's cloud"));
+    let (f, state) = setup().await;
+    f.store.put(
+        "runs",
+        &[
+            ("team_id", json!(TEAM)),
+            ("run_id", json!("RUNT4")),
+            ("status", json!("merged")),
+            ("assignee_id", json!(PRIYA)),
+            ("executor", json!("local")),
+        ],
+    );
+    let (s, _) = take(&state, priya.clone(), "RUNT4").await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (_f, state) = setup().await;
+    let (s, _) = take(&state, priya, "NOPE").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn session_evidence_waits_for_the_round_and_is_claudes() {
+    let (f, state) = setup().await;
+    let t = seed_claimed(&f, &state, "RUNE1").await;
+    let priya = claims(PRIYA, "member", Some("priya-raman"));
+
+    // Not Sam's run.
+    let (s, _) = post_evidence(
+        &state,
+        claims(SAM, "member", None),
+        "RUNE1",
+        evidence("24 passed"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    // A round is writing: never two writers.
+    let (s, v) = post_evidence(&state, priya.clone(), "RUNE1", evidence("24 passed")).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+
+    // After the takeover, Priya's proof is kept for the run's round.
+    let (s, _) = take(&state, priya.clone(), "RUNE1").await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = post_evidence(&state, priya.clone(), "RUNE1", evidence("24 passed")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let id = v["accepted"][0].as_str().unwrap().to_string();
+    assert!(id.starts_with("ev_"));
+    assert!(v["shown_as"]
+        .as_str()
+        .unwrap()
+        .contains("Reported by Claude in Priya Raman's own session"));
+    let kept: common::local_runs::evidence::Record = t
+        .blob(&Tables::blob_key(
+            TEAM,
+            "RUNE1",
+            1,
+            common::local_runs::evidence::BLOB,
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.items.len(), 1);
+    assert_eq!(kept.items[0].item.id, id);
+    assert_eq!(
+        kept.items[0].item.produced_by,
+        runner_api::evidence::ProducedBy::Claude
+    );
+    assert_eq!(
+        kept.items[0].trust,
+        runner_api::evidence::Trust::ReportedByClaude
+    );
+    assert_eq!(kept.items[0].item.result.as_ref().unwrap().passed, 24);
+    assert_eq!(kept.items[0].item.before.as_ref().unwrap().exit, 1);
+
+    // A tail with a secret is refused by field, and nothing is kept.
+    let (s, v) = post_evidence(&state, priya, "RUNE1", evidence("AKIAQWERTYUIOPASDFGH")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["accepted"], json!([]));
+    assert_eq!(v["refused"][0]["field"], "result.tail");
+    assert_eq!(v["refused"][0]["code"], "secret");
+    assert!(!v.to_string().contains("AKIAQWERTYUIOPASDFGH"));
+    let kept: common::local_runs::evidence::Record = t
+        .blob(&Tables::blob_key(
+            TEAM,
+            "RUNE1",
+            1,
+            common::local_runs::evidence::BLOB,
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.items.len(), 1);
+    // Only the run's current round.
+    let mut old = evidence("24 passed");
+    old.round = Some(0);
+    let (s, _) = post_evidence(
+        &state,
+        claims(PRIYA, "member", Some("priya-raman")),
+        "RUNE1",
+        old,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+}
+
+fn pr_query(number: u64) -> Query<PrQuery> {
+    Query(PrQuery {
+        repo: REPO.into(),
+        number,
+        check: None,
+    })
+}
+
+#[tokio::test]
+async fn pull_request_tools_follow_the_persons_github_access() {
+    let (_f, state) = setup().await;
+    // No GitHub link: CoderHelm can't check what they read.
+    let (s, v) = read(
+        session::review_brief(
+            State(state.clone()),
+            Extension(claims(SAM, "member", None)),
+            pr_query(77),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("no_github_link")),
+        "{v}"
+    );
+    // A login GitHub says can't read the repository.
+    let sam = claims(SAM, "member", Some("sam-lee"));
+    let (s, _) =
+        read(session::ci_repro(State(state.clone()), Extension(sam.clone()), pr_query(77)).await)
+            .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = read(
+        session::review_note(
+            State(state.clone()),
+            Extension(sam),
+            Json(ReviewNoteBody {
+                repo: REPO.into(),
+                number: 77,
+                head_sha: String::new(),
+                findings: vec![common::pr_notes::Finding {
+                    text: "The total skips tax".into(),
+                    ..Default::default()
+                }],
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    // Priya can read it; the stand-in has no such pull request.
+    let priya = claims(PRIYA, "member", Some("priya-raman"));
+    let (s, _) = read(
+        session::review_brief(State(state.clone()), Extension(priya.clone()), pr_query(77)).await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // A bad repository is refused before GitHub is asked.
+    let (s, _) = read(
+        session::ci_repro(
+            State(state.clone()),
+            Extension(priya.clone()),
+            Query(PrQuery {
+                repo: "not a repo".into(),
+                number: 1,
+                check: None,
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    // Notes need a finding with text; a viewer can't send them.
+    let empty = ReviewNoteBody {
+        repo: REPO.into(),
+        number: 77,
+        head_sha: String::new(),
+        findings: vec![],
+    };
+    let (s, _) = read(
+        session::review_note(State(state.clone()), Extension(priya), Json(empty.clone())).await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = read(
+        session::review_note(
+            State(state.clone()),
+            Extension(claims(PRIYA, "viewer", Some("priya-raman"))),
+            Json(empty),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+#[test]
+fn the_tools_reach_only_their_routes_with_the_right_scope_and_role() {
+    use crate::mcp_oauth::{READ_SCOPE, WRITE_SCOPE};
+    use crate::mcp_server::{decide, find_tool, Refusal};
+    use crate::permissions::Holder;
+    use std::collections::BTreeSet;
+    let read_only = BTreeSet::from([READ_SCOPE]);
+    let both = BTreeSet::from([READ_SCOPE, WRITE_SCOPE]);
+    let member = Holder::builtin("member");
+    let viewer = Holder::builtin("viewer");
+    for (tool, route, write) in [
+        (
+            "get_pr_review_brief",
+            "local_runs::session::review_brief",
+            false,
+        ),
+        ("ci_repro_brief", "local_runs::session::ci_repro", false),
+        ("send_evidence", "local_runs::session::send_evidence", true),
+        (
+            "person_review_note",
+            "local_runs::session::review_note",
+            true,
+        ),
+        ("takeover", "local_runs::session::takeover", true),
+    ] {
+        let t = find_tool(tool).unwrap();
+        assert_eq!(t.write, write, "{tool}");
+        assert!(t.handlers.contains(&route), "{tool}");
+        assert!(
+            decide(&both, t.handlers, &member, Some(route)).is_ok(),
+            "{tool}"
+        );
+        if write {
+            assert_eq!(
+                decide(&read_only, t.handlers, &member, Some(route)),
+                Err(Refusal::Scope(WRITE_SCOPE))
+            );
+            assert!(
+                matches!(
+                    decide(&both, t.handlers, &viewer, Some(route)),
+                    Err(Refusal::Role(_))
+                ),
+                "{tool}"
+            );
+        } else {
+            assert!(
+                decide(&read_only, t.handlers, &viewer, Some(route)).is_ok(),
+                "{tool}"
+            );
+        }
+        // A tool reaches no other tool's route.
+        assert_eq!(
+            decide(
+                &both,
+                t.handlers,
+                &member,
+                Some("local_runs::dash::save_policy")
+            ),
+            Err(Refusal::NotForApps)
+        );
+    }
+}

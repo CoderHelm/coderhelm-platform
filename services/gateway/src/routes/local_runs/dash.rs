@@ -225,6 +225,8 @@ pub fn machine_view(d: &Device, member_live: bool, works: &[Work], t_now: i64) -
             })
             .collect(),
         created_at: d.created_at.clone(),
+        docker: beat.docker.clone(),
+        setup: beat.setup.clone(),
     }
 }
 
@@ -253,6 +255,14 @@ async fn machines_of(
         .iter()
         .filter(|d| only.is_none_or(|p| d.person_id == p))
         .map(|d| machine_view(d, members.contains(&d.person_id), &works, t_now))
+        // What a machine has of its person's own setup is shown to that
+        // person only, never on the admin's list.
+        .map(|mut m| {
+            if only.is_none() {
+                m.setup = None;
+            }
+            m
+        })
         .collect();
     out.sort_by(|a, b| {
         (a.state == "removed")
@@ -386,6 +396,7 @@ fn team_side(team: &super::Team) -> TeamSide {
             .map(|p| p.by.clone())
             .unwrap_or_default(),
         fallback_minutes: p.wait_minutes(),
+        data: runner_api::machines::DataSide::of(&p.data),
     }
 }
 
@@ -643,6 +654,23 @@ pub fn settings_invalid(set: &PersonSettings) -> Option<&'static str> {
     {
         return Some("Too many commands, or one too long.");
     }
+    if set.services.values().map(Vec::len).sum::<usize>() > 200 {
+        return Some("Too many repositories with services.");
+    }
+    if let Some(why) = set.services.values().flatten().find_map(|c| c.invalid()) {
+        return Some(why);
+    }
+    if set.setup.len() > 10 || set.setup.values().any(|r| r.len() > 200) {
+        return Some("Too many machines or repos in Use my setup.");
+    }
+    if let Some(why) = set
+        .setup
+        .values()
+        .flat_map(|r| r.values())
+        .find_map(runner_api::setup::RepoSetup::invalid)
+    {
+        return Some(why);
+    }
     if set
         .allowed_commands
         .values()
@@ -682,7 +710,11 @@ pub async fn save_settings(
         return invalid(why);
     }
     // Commands only for the person's own machines.
-    if !set.allowed_commands.is_empty() || !set.machine_offline.is_empty() {
+    if !set.allowed_commands.is_empty()
+        || !set.machine_offline.is_empty()
+        || !set.services.is_empty()
+        || !set.my_dev_database.is_empty()
+    {
         let mine: BTreeSet<String> = tables(&state)
             .devices(&claims.team_id)
             .await
@@ -693,6 +725,8 @@ pub async fn save_settings(
             .collect();
         set.allowed_commands.retain(|k, _| mine.contains(k));
         set.machine_offline.retain(|k, _| mine.contains(k));
+        set.services.retain(|k, _| mine.contains(k));
+        set.my_dev_database.retain(|k, _| mine.contains(k));
     }
     let expect = if_match(&headers).unwrap_or(set.version);
     let t = tables(&state);
@@ -1622,6 +1656,7 @@ fn line_of(state: Option<LocalState>, machine: &str, task_title: Option<&str>) -
         Some(LocalState::Refused) => "The upload was refused".into(),
         Some(LocalState::MovedToCloud) => "Moved to CoderHelm's cloud".into(),
         Some(LocalState::Pushed) => "Pushed".into(),
+        Some(LocalState::TakenOver) => "You took it over".into(),
     }
 }
 

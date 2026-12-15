@@ -519,7 +519,74 @@ pub fn person_state(
             .unwrap_or_default(),
         // Filled in by the poll from the person's notification choices.
         notify: Default::default(),
+        services: services_grants(set, device, team),
+        local_review: set.local_review && team.policy.local_runs.local_review,
+        setup: own_setup_for(set, device, team),
     }
+}
+
+/// This machine's "Use my setup" picks, per repository, within the team's
+/// bounds and the machine's own list (only tools it says are read only).
+pub fn own_setup_for(
+    set: &runner_api::machines::PersonSettings,
+    device: &Device,
+    team: &super::Team,
+) -> std::collections::BTreeMap<String, runner_api::setup::RepoSetup> {
+    let policy = &team.policy.local_runs.own_setup;
+    let inv = device.beat.as_ref().and_then(|b| b.setup.as_ref());
+    set.setup
+        .get(&device.device_id)
+        .map(|by_repo| {
+            by_repo
+                .iter()
+                .map(|(repo, pick)| (repo.clone(), pick.within(policy, inv)))
+                .filter(|(_, pick)| !pick.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The machine's setup list, cut to what a heartbeat keeps.
+pub fn trim_inventory(inv: &mut runner_api::setup::SetupInventory) {
+    let cut = |s: &mut String, n: usize| {
+        if s.chars().count() > n {
+            *s = s.chars().take(n).collect();
+        }
+    };
+    inv.skills.truncate(50);
+    inv.agents.truncate(50);
+    inv.mcp.truncate(30);
+    inv.toolchains.truncate(20);
+    for i in inv.skills.iter_mut().chain(inv.agents.iter_mut()) {
+        cut(&mut i.description, 200);
+        cut(&mut i.source, 100);
+        cut(&mut i.refused, 120);
+        i.description = runner_api::scan::scrub(&i.description);
+    }
+    for m in &mut inv.mcp {
+        m.tools.truncate(50);
+    }
+}
+
+/// Local services this machine may start: the team's block and the
+/// person's choice for each repository on this machine, the person's
+/// numbers clamped to the team's. Empty when either side is off.
+pub fn services_grants(
+    set: &runner_api::machines::PersonSettings,
+    device: &Device,
+    team: &super::Team,
+) -> Vec<runner_api::services::Grant> {
+    let policy = &team.policy.local_runs;
+    set.services
+        .get(&device.device_id)
+        .map(|v| {
+            v.iter()
+                .filter(|c| policy.repo_allowed(&c.repo))
+                .filter_map(|c| runner_api::services::grant(&policy.services, c))
+                .take(200)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 async fn renew_held(
@@ -565,12 +632,17 @@ async fn renew_held(
         {
             Ok(Write::Done) => {
                 let until = t_now + runner_api::LEASE_SECS;
+                // The data claims are worked out again: an admin who turned
+                // a source off, or a person who lost access, is seen here.
+                let (data, _) =
+                    super::data::scope(state, &team.policy.local_runs.data, &rec.repo, &c.member)
+                        .await;
                 out.push(LeaseAnswer {
                     run_id: h.run_id.clone(),
                     verdict: LeaseVerdict::Held,
                     epoch: h.epoch,
                     lease_until: rfc(until),
-                    run_token: run_token(state, c, &rec, team, until),
+                    run_token: run_token(state, c, &rec, team, &data, until, &rec.repos),
                     reason: String::new(),
                 });
             }
@@ -597,9 +669,11 @@ fn run_token(
     c: &Caller,
     rec: &RunRecord,
     team: &super::Team,
+    data: &super::token::DataClaims,
     until: i64,
+    repos: &[String],
 ) -> String {
-    token::issue_run(
+    token::issue_run_with_repos(
         &c.device.person_id,
         &c.device.team_id,
         &c.device.device_id,
@@ -609,6 +683,8 @@ fn run_token(
         &rec.repo,
         &rec.ticket_key,
         &team.policy.local_runs.knowledge_bases,
+        data,
+        repos,
         until,
         &state.secrets.jwt_secret,
         now() as u64,
@@ -781,6 +857,13 @@ pub async fn poll(
     beat.toolchain.truncate(20);
     beat.repos.truncate(100);
     beat.held.truncate(10);
+    beat.docker = beat
+        .docker
+        .take()
+        .map(runner_api::services::DockerFound::fit);
+    if let Some(inv) = beat.setup.as_mut() {
+        trim_inventory(inv);
+    }
     if let Ok(Write::Refused) = t
         .beat(&c.device.team_id, &c.device.device_id, &beat, now())
         .await
@@ -909,7 +992,7 @@ pub async fn claim(
         Err(e) => return unavailable("Offer not taken", e),
     }
     let brief_key = Tables::blob_key(&team_id, &run_id, w.round, "brief");
-    let brief: Brief = match t.blob(&brief_key).await {
+    let mut brief: Brief = match t.blob(&brief_key).await {
         Ok(Some(b)) => b,
         Ok(None) => {
             let _ = super::send_to_cloud(&state, &team_id, &run_id, w.round, "no_brief").await;
@@ -931,6 +1014,20 @@ pub async fn claim(
         }
         Err(e) => return unavailable("GitHub access not checked", e),
     }
+    // The team's data block: the run token's data claims, and the rules
+    // for the person's own dev database when the team allows it and the
+    // person turned it on for this machine.
+    let (data, hidden) =
+        super::data::scope(&state, &team.policy.local_runs.data, &w.repo, &c.member).await;
+    let my_db_on = t
+        .settings_of(&team_id, &c.device.person_id)
+        .await
+        .is_ok_and(|set| set.my_db_on(&c.device.device_id));
+    brief.my_db = if my_db_on {
+        team.policy.local_runs.data.my_db_rules(hidden)
+    } else {
+        None
+    };
     let holder = c.holder();
     let extra = [
         ("executor", s("local")),
@@ -940,6 +1037,7 @@ pub async fn claim(
         ("runner_person_name", s(&c.device.person_name)),
         ("runner_machine", s(&c.device.machine_name)),
         ("local_base_sha", s(&brief.base_sha)),
+        ("local_repos", s(&brief.brain.repos.join(","))),
     ];
     let lease = match t
         .claim_lease(&team_id, &run_id, &holder, w.round, w.kind(), t_now, &extra)
@@ -1020,12 +1118,36 @@ pub async fn claim(
         lease.epoch,
     )
     .await;
+    // The memories in the brief reach the coder now: their use is counted
+    // here, when the machine takes the brief, never when it is written.
+    if let Some((owner, name)) = w.repo.split_once('/') {
+        common::memory_meta::record_use(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            "coder",
+            &team_id,
+            owner,
+            name,
+            &run_id,
+            &brief.ticket_title,
+            &brief.brain.memory_ids(),
+        )
+        .await;
+    }
     ok(Claimed {
         run_id: run_id.clone(),
         round: w.round,
         epoch: lease.epoch,
         lease_until: rfc(lease.until),
-        run_token: run_token(&state, &c, &rec, &team, lease.until),
+        run_token: run_token(
+            &state,
+            &c,
+            &rec,
+            &team,
+            &data,
+            lease.until,
+            &brief.brain.repos,
+        ),
         clone: CloneGrant {
             url: format!("https://github.com/{owner}/{name}.git"),
             username: "x-access-token".into(),
@@ -1708,4 +1830,69 @@ pub async fn report(
     )
     .await;
     ok(json!({ "sent": true }))
+}
+
+#[cfg(test)]
+mod services_tests {
+    use super::*;
+    use runner_api::machines::PersonSettings;
+    use runner_api::services::{RepoServices, ServicesPolicy};
+
+    fn mine(repo: &str, on: bool, cpus: u32) -> RepoServices {
+        RepoServices {
+            repo: repo.into(),
+            on,
+            engine: Default::default(),
+            cpus,
+            memory_gb: 2,
+            disk_gb: 5,
+            pull: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_machine_gets_services_only_where_both_sides_said_yes_clamped() {
+        let device = Device {
+            device_id: "dev_mac".into(),
+            ..Default::default()
+        };
+        let mut set = PersonSettings::default();
+        set.services.insert(
+            "dev_mac".into(),
+            vec![
+                mine("acme/web", true, 8),
+                mine("acme/api", false, 2),
+                mine("acme/other", true, 2),
+            ],
+        );
+        set.services
+            .insert("dev_other".into(), vec![mine("acme/web", true, 2)]);
+        let mut team = super::super::Team {
+            policy: Default::default(),
+        };
+        team.policy.local_runs.repos = vec!["acme/web".into(), "acme/api".into()];
+        // The team hasn't turned services on: nothing.
+        assert!(services_grants(&set, &device, &team).is_empty());
+        team.policy.local_runs.services = ServicesPolicy {
+            on: true,
+            max_cpus: 4,
+            ..Default::default()
+        };
+        let g = services_grants(&set, &device, &team);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].repo, "acme/web");
+        assert_eq!(g[0].cpus, 4);
+        assert_eq!(person_state(&set, &device, &team).services, g);
+    }
+
+    #[test]
+    fn the_persons_services_are_checked_on_save() {
+        let mut set = PersonSettings::default();
+        set.services
+            .insert("dev_mac".into(), vec![mine("acme/web", true, 0)]);
+        assert!(super::super::dash::settings_invalid(&set).is_some());
+        set.services
+            .insert("dev_mac".into(), vec![mine("acme/web", true, 2)]);
+        assert_eq!(super::super::dash::settings_invalid(&set), None);
+    }
 }
