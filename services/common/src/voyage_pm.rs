@@ -669,6 +669,44 @@ pub fn needs_you(v: &Voyage, f: &Facts, top: &[ItemStuck]) -> Vec<NeedsYou> {
     out
 }
 
+/// The needs-you entries the tracker sync raised (`conflict`,
+/// `scope_proposal`, `ticket_deleted`) added to the computed ones. A deleted
+/// ticket shows as a conflict card that says what happened; an entry the
+/// computed list already has (same kind and item) is not shown twice, and
+/// the sync's own words win.
+pub fn merge_sync_needs(
+    mine: Vec<NeedsYou>,
+    sync: Vec<NeedsYou>,
+    owner_name: &str,
+) -> Vec<NeedsYou> {
+    let mut out = mine;
+    for mut n in sync {
+        if n.kind == "ticket_deleted" {
+            n.kind = "conflict".into();
+            if n.title.is_empty() {
+                n.title = "Its ticket was deleted".into();
+            }
+            if n.actions.is_empty() {
+                n.actions = vec![
+                    opt("recreate", "Make the ticket again"),
+                    opt("drop", "Drop the item"),
+                ];
+            }
+        }
+        if n.waits_on.is_empty() {
+            n.waits_on = owner_name.to_string();
+        }
+        match out
+            .iter_mut()
+            .find(|m| m.kind == n.kind && (m.item_id == n.item_id || m.item_id.is_empty()))
+        {
+            Some(m) => *m = n,
+            None => out.push(n),
+        }
+    }
+    out
+}
+
 /// Items added after Create that wait for the owner's OK.
 pub fn proposals(v: &Voyage) -> Vec<&Item> {
     if matches!(

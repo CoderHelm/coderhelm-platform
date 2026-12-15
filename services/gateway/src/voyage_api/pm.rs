@@ -392,6 +392,21 @@ pub async fn enrich(state: &Arc<AppState>, claims: &Claims, voyage: &mut Voyage)
     }
     let (f, team) = facts(state, &claims.team_id, voyage).await;
     apply(voyage, &f, &team, &BTreeSet::new());
+    // What the tracker sync raised: conflicts, scope proposals, deleted tickets.
+    let sync = {
+        use common::voyage_sync::store::SyncRows;
+        crate::voyage_api::tickets::PlansSync::of(state)
+            .needs(&claims.team_id, &voyage.id)
+            .await
+            .unwrap_or_default()
+    };
+    if !sync.is_empty() {
+        let mine = std::mem::take(&mut voyage.needs_you);
+        voyage.needs_you = pm::merge_sync_needs(mine, sync, &voyage.owner_name);
+        if voyage.needs_you.iter().any(|n| n.kind == "conflict") {
+            voyage.sync.status = "conflict".into();
+        }
+    }
 }
 
 /// The viewer's voyage cards for For you: each running voyage's needs-you
@@ -654,6 +669,25 @@ mod tests {
         voyage_store::add_event(&st, "TEAM#acme", "v1", merged)
             .await
             .unwrap();
+        {
+            use common::voyage_sync::store::SyncRows;
+            let deleted = common::voyage::NeedsYou {
+                kind: "ticket_deleted".into(),
+                item_id: "i3".into(),
+                item_key: "ACME-518".into(),
+                item_title: "Quote again".into(),
+                title: String::new(),
+                text: "ACME-518 was deleted in Jira.".into(),
+                when: String::new(),
+                actions: vec![],
+                question_id: String::new(),
+                waits_on: String::new(),
+            };
+            crate::voyage_api::tickets::PlansSync::of(&state)
+                .add_needs("TEAM#acme", "v1", &deleted)
+                .await
+                .unwrap();
+        }
         let mut v = voyage_store::load(&st, "TEAM#acme", "v1")
             .await
             .unwrap()
@@ -679,7 +713,16 @@ mod tests {
         assert_eq!(labels, vec!["CoderHelm cloud", "Dana's MacBook"]);
         assert_eq!(v.lanes[1].runner.presence, "online");
         assert!(v.risks.iter().any(|r| r.kind == "open_question"));
-        assert_eq!(v.sync.status, "off");
+        // The sync's deleted ticket is a conflict card, and the rail says so.
+        let gone = v
+            .needs_you
+            .iter()
+            .find(|n| n.item_id == "i3" && n.kind == "conflict");
+        assert_eq!(
+            gone.map(|n| n.text.as_str()),
+            Some("ACME-518 was deleted in Jira.")
+        );
+        assert_eq!(v.sync.status, "conflict");
     }
 
     #[tokio::test]

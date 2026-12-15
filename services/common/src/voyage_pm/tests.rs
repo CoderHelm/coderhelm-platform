@@ -630,3 +630,44 @@ fn tokens_read_as_people_say_them() {
     assert_eq!(tokens_text(4_000_000), "4M");
     assert_eq!(tokens_text(950), "950");
 }
+
+#[test]
+fn sync_needs_join_the_computed_ones() {
+    let v = voyage();
+    let f = facts();
+    let mine = needs_you(&v, &f, &[]);
+    let n = |kind: &str, item: &str, title: &str| NeedsYou {
+        kind: kind.into(),
+        item_id: item.into(),
+        item_key: String::new(),
+        item_title: String::new(),
+        title: title.into(),
+        text: "From Jira.".into(),
+        when: String::new(),
+        actions: vec![],
+        question_id: String::new(),
+        waits_on: String::new(),
+    };
+    let merged = merge_sync_needs(
+        mine.clone(),
+        vec![
+            n("conflict", "i22", "Changed in both places"),
+            n("ticket_deleted", "i23", ""),
+            n("scope_proposal", "", "1 new item proposed"),
+        ],
+        &v.owner_name,
+    );
+    assert_eq!(merged.len(), mine.len() + 3);
+    let deleted = merged.iter().find(|x| x.item_id == "i23").unwrap();
+    assert_eq!(deleted.kind, "conflict");
+    assert_eq!(deleted.title, "Its ticket was deleted");
+    assert_eq!(deleted.actions[0].id, "recreate");
+    assert_eq!(deleted.waits_on, "Dana Ortiz");
+    // The same entry twice is shown once.
+    let again = merge_sync_needs(
+        merged.clone(),
+        vec![n("conflict", "i22", "Changed in both places")],
+        "Dana Ortiz",
+    );
+    assert_eq!(again.len(), merged.len());
+}
