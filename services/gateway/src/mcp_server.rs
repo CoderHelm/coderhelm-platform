@@ -3059,6 +3059,11 @@ mod tests {
                     | "list_team_rules"
                     | "learning_trying"
                     | "sprint_get"
+                    | "recall"
+                    | "get_plan"
+                    | "get_decisions"
+                    | "list_skills"
+                    | "get_skill"
             );
             assert_eq!(read_only, want, "{name}");
             assert_eq!(t["annotations"]["destructiveHint"], false, "{name}");

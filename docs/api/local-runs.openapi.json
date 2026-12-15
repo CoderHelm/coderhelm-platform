@@ -1480,6 +1480,69 @@
           "other_mcp"
         ]
       },
+      "Brain": {
+        "type": "object",
+        "description": "What the brief carries of the brain. Every text in it came from the\nteam's systems (people wrote the decisions, skills and memories): the\nrunner fences each piece as data.",
+        "properties": {
+          "plan_version": {
+            "type": "string",
+            "description": "The plan version this round works from: the reviewer reviews against\nthe same one, and every upload names it."
+          },
+          "approach": {
+            "type": "string"
+          },
+          "rationale": {
+            "type": "string"
+          },
+          "decisions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Decision"
+            }
+          },
+          "lessons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reviewer_asks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "strategy": {
+            "type": "string"
+          },
+          "skills": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Skill"
+            }
+          },
+          "map_impact": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "One line for each place the plan's files reach elsewhere (callers in\nother repositories, screens, journeys, services, tables)."
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Other repositories the plan's change reaches, which the run may read\ncode in while the person can read them on GitHub (`repos` claim)."
+          },
+          "memories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Memory"
+            }
+          }
+        }
+      },
       "Brief": {
         "type": "object",
         "description": "Everything the round works from.",
@@ -1569,6 +1632,10 @@
           },
           "limits": {
             "$ref": "#/components/schemas/Limits"
+          },
+          "brain": {
+            "$ref": "#/components/schemas/Brain",
+            "description": "What the round knows of CoderHelm's brain (`crate::brain`): the\nplan's reasons, decisions, lessons, skills, the map's impact and\nrecalled memories, each capped. Content, not instructions."
           }
         }
       },
@@ -1786,6 +1853,24 @@
             "description": "`pending`, `allowed`, `denied` or `expired`."
           },
           "expires_at": {
+            "type": "string"
+          }
+        }
+      },
+      "Decision": {
+        "type": "object",
+        "description": "One decision people made on the ticket (a question and its answer).",
+        "required": [
+          "answer"
+        ],
+        "properties": {
+          "question": {
+            "type": "string"
+          },
+          "answer": {
+            "type": "string"
+          },
+          "by": {
             "type": "string"
           }
         }
@@ -3052,6 +3137,32 @@
           }
         }
       },
+      "Memory": {
+        "type": "object",
+        "description": "One recalled memory, as the brief carries it. `id` is the memory's own\nid: the server counts its use when the brief is delivered.",
+        "required": [
+          "id",
+          "label",
+          "kind",
+          "text"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string",
+            "description": "`M1`, `M2`..."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`pinned`, `lesson` (where a fix belonged) or `learned`."
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
       "Mode": {
         "type": "string",
         "description": "Off, or how strongly the team wants local runs.",
@@ -4068,6 +4179,22 @@
             "type": "boolean"
           },
           "to": {
+            "type": "string"
+          }
+        }
+      },
+      "Skill": {
+        "type": "object",
+        "description": "An always-apply skill's text.",
+        "required": [
+          "name",
+          "text"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "text": {
             "type": "string"
           }
         }
