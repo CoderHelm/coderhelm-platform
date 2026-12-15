@@ -229,13 +229,17 @@ pub async fn tell(ctx: &Ctx<'_>, t: &Tell<'_>) -> Told {
 
 // ── Desktop: notices offered until acknowledged ──────────────────────────
 
+/// A machine was given the notice and hasn't answered yet.
+const OFFERED: &str = "offered";
+
 /// A desktop notice as kept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Kept {
     pub notice: Notice,
     /// When it was first kept (epoch seconds).
     pub at: i64,
-    /// Each machine's answer: `delivered`, or `failed: <reason>`.
+    /// Each machine's answer: `offered` (given, not answered yet),
+    /// `delivered`, or `failed: <reason>`.
     #[serde(default)]
     pub acks: BTreeMap<String, String>,
     /// `open`, then `delivered`, `undelivered` or `fell_back: email`.
@@ -404,8 +408,9 @@ pub async fn offer(
         return Vec::new();
     };
     let mut out = Vec::new();
-    for (k, _) in all {
-        if k.state == "open" && t - k.at < OFFER_AGAIN_SECS && !k.acks.contains_key(device) {
+    for (mut k, v) in all {
+        let answered = k.acks.get(device).is_some_and(|a| a != OFFERED);
+        if k.state == "open" && t - k.at < OFFER_AGAIN_SECS && !answered {
             if !acks_supported {
                 let a = NoticeAck {
                     id: k.notice.id.clone(),
@@ -413,6 +418,11 @@ pub async fn offer(
                     reason: String::new(),
                 };
                 ack(dynamo, table, team, person, device, machine_name, &a).await;
+            } else if !k.acks.contains_key(device) {
+                // Taken by a machine: a later moment of the run is its own
+                // notice, never folded into one a machine already showed.
+                k.acks.insert(device.to_string(), OFFERED.into());
+                let _ = put_kept(dynamo, table, team, person, &k, v).await;
             }
             out.push(k.notice);
         }
@@ -629,7 +639,7 @@ pub async fn offered(ctx: &Ctx<'_>, team: &str, person: &str, id: &str) {
         "undelivered".into()
     };
     let _ = put_kept(ctx.dynamo, ctx.table, team, person, &k, v).await;
-    let why = if k.acks.is_empty() {
+    let why = if k.acks.values().all(|a| a == OFFERED) {
         "No machine showed it within 10 minutes".to_string()
     } else {
         k.acks

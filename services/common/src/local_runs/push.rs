@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use aws_sdk_dynamodb::types::AttributeValue;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
-use ring::rand::{SecureRandom, SystemRandom};
+use ring::rand::SystemRandom;
 use ring::{aead, agreement, hkdf, signature};
 use serde::{Deserialize, Serialize};
 
@@ -90,8 +90,7 @@ pub fn browser_keys() -> (String, String) {
     let k =
         agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &rng).expect("a P-256 key");
     let public = k.compute_public_key().expect("its public key");
-    let mut auth = [0u8; 16];
-    rng.fill(&mut auth).expect("random bytes");
+    let auth: [u8; 16] = ring::rand::generate(&rng).expect("random bytes").expose();
     (
         URL_SAFE_NO_PAD.encode(public.as_ref()),
         URL_SAFE_NO_PAD.encode(auth),
@@ -163,8 +162,8 @@ pub fn encrypt(payload: &[u8], p256dh: &str, auth: &str) -> Result<Vec<u8>, Stri
         |s| s.to_vec(),
     )
     .map_err(|_| "the browser's key isn't valid".to_string())?;
-    let mut salt = [0u8; 16];
-    rng.fill(&mut salt).map_err(|_| "rng")?;
+    // A fresh random salt for every push (RFC 8291).
+    let salt: [u8; 16] = ring::rand::generate(&rng).map_err(|_| "rng")?.expose();
     let (cek, nonce) = keys(&ecdh, &auth, &ua_public, &as_public, &salt)?;
     let key =
         aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_128_GCM, &cek).map_err(|_| "cek")?);
@@ -472,8 +471,7 @@ mod tests {
         let rng = SystemRandom::new();
         let ua = agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &rng).unwrap();
         let ua_public = ua.compute_public_key().unwrap().as_ref().to_vec();
-        let mut auth = [0u8; 16];
-        rng.fill(&mut auth).unwrap();
+        let auth: [u8; 16] = ring::rand::generate(&rng).unwrap().expose();
         let p = Payload {
             title: "ACME-412 needs your answer".into(),
             body: "CoderHelm asked a question.".into(),

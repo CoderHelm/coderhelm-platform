@@ -554,7 +554,8 @@ async fn quiet_hours_settings_and_an_unshown_notice_follow_the_persons_choices()
         .into_iter()
         .filter(|p| p.release_at > 0)
         .collect();
-    assert_eq!(held.len(), 1);
+    // Desktop and push, the fix's channels.
+    assert_eq!(held.len(), 2);
     assert!(held[0].release_at > now.timestamp());
     assert!(f
         .store
@@ -562,16 +563,18 @@ async fn quiet_hours_settings_and_an_unshown_notice_follow_the_persons_choices()
         .iter()
         .any(|b| b.contains("\"check\":\"release\"")));
     // Quiet hours end: the worker's check shows it.
-    let mut due = held[0].clone();
-    due.release_at = chrono::Utc::now().timestamp() - 1;
-    common::local_runs::notify::put_pending(
-        &state.dynamo,
-        &state.config.settings_table_name,
-        TEAM,
-        &due,
-    )
-    .await
-    .unwrap();
+    for h in &held {
+        let mut due = h.clone();
+        due.release_at = chrono::Utc::now().timestamp() - 1;
+        common::local_runs::notify::put_pending(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            TEAM,
+            &due,
+        )
+        .await
+        .unwrap();
+    }
     send::check(
         &ctx,
         &NoticeMessage {
