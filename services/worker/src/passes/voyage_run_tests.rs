@@ -354,7 +354,7 @@ async fn a_plan_waits_for_a_yes_and_one_yes_covers_the_milestone() {
     let f = Fake::with(v);
     advance(&f, "acme", &Trigger::Auto, NOW).await;
     let shape = PlanShape::of("acme/api", 3, &["src/addresses/model.rs".to_string()]);
-    let g = plan_written(&f, "acme", "v1", "a", &shape).await;
+    let g = plan_written(&f, "acme", "v1", "a", &shape, false).await;
     assert!(matches!(g, PlanGate::Ask { .. }));
     assert_eq!(f.item("a").state, ItemState::AwaitingApproval);
     assert_eq!(*f.cards.lock().unwrap(), ["a"]);
@@ -368,6 +368,7 @@ async fn a_plan_waits_for_a_yes_and_one_yes_covers_the_milestone() {
         "v1",
         "b",
         &PlanShape::of("acme/api", 2, &["src/addresses/api.rs".to_string()]),
+        false,
     )
     .await;
     assert_eq!(

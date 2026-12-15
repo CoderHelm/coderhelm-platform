@@ -92,6 +92,7 @@ pub fn message_of(item: &HashMap<String, AttributeValue>) -> Option<(TicketMessa
             .unwrap_or_default(),
         continuation: last_step - 1,
         continuation_run_id: Some(s("run_id")).filter(|r| !r.is_empty()),
+        voyage_item: common::voyage_run::voyage_item_of(item),
         ..Default::default()
     };
     if let Some(b) = base_branch {

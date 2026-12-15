@@ -474,6 +474,7 @@ pub(crate) async fn plan_written(
     voyage_id: &str,
     item_id: &str,
     shape: &PlanShape,
+    force: bool,
 ) -> PlanGate {
     let Some(v) = p
         .voyages(team)
@@ -487,7 +488,15 @@ pub(crate) async fn plan_written(
         return PlanGate::Go { covered_by: None };
     };
     let yeses = p.yeses(team, voyage_id).await;
-    let gate = gates::plan_gate(&v, it, shape, &yeses);
+    let gate = match gates::plan_gate(&v, it, shape, &yeses) {
+        // A new approach always waits for a yes.
+        PlanGate::Go { .. } if force => PlanGate::Ask {
+            covers: Vec::new(),
+            covers_text: "A new approach: your yes covers this item only.".into(),
+            drift: Vec::new(),
+        },
+        g => g,
+    };
     if let PlanGate::Ask { covers_text, .. } = &gate {
         let mut it = it.clone();
         it.state = ItemState::AwaitingApproval;

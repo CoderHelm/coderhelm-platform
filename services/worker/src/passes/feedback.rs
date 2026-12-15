@@ -3745,6 +3745,7 @@ async fn handle_wrong_repo(
         after_merge: false,
         merged_note: None,
         attempt: None,
+        voyage_item: Some(field(common::voyage_run::FIELD_VOYAGE_ITEM)).filter(|v| !v.is_empty()),
     });
 
     if state.config.ticket_queue_url.is_empty() {
@@ -4366,6 +4367,7 @@ fn run_ticket_message(
         after_merge: false,
         merged_note: None,
         attempt: None,
+        voyage_item: None,
     }
 }
 

@@ -265,6 +265,8 @@ pub enum Origin {
 /// Where `msg` came from.
 pub fn origin_of(msg: &TicketMessage) -> Origin {
     match msg.source {
+        // A voyage item has no ticket and is no alert: nothing to answer.
+        TicketSource::Alert if common::voyage_run::is_voyage_run(msg) => Origin::Neither,
         TicketSource::Alert => Origin::Alert,
         TicketSource::Github if msg.issue_number > 0 => Origin::Ticket,
         TicketSource::Jira if !msg.ticket_id.is_empty() => Origin::Ticket,

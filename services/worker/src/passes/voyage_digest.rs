@@ -115,43 +115,7 @@ async fn one_voyage(
     let link = format!("{app}/voyages/detail?id={}", v.id);
     let mut sent = 0;
     // Moments: one post each.
-    let chain: Vec<String> = {
-        let days = |_: &common::voyage::Item| 1.0;
-        common::voyage_forecast::longest_chain(&v.items, &days)
-    };
-    for (key, item_key, moment) in pm::moments(&v, &needs, &top, &chain) {
-        let won = common::claim::claim(
-            &state.dynamo,
-            &state.config.settings_table_name,
-            team,
-            &key,
-            MOMENT_SECS,
-        )
-        .await;
-        if won != common::claim::Claim::Won {
-            continue;
-        }
-        let msg = pm::chat_card(&v, &item_key, moment, &link);
-        let channels = super::security_fixes::team_channels(state, team)
-            .await
-            .get(common::notify::route::Kind::Update);
-        let ok = common::notify::deliver_recorded(
-            &common::notify::Http(&state.http),
-            &channels,
-            &msg,
-            "voyage_moment",
-            &state.dynamo,
-            &state.config.settings_table_name,
-            team,
-        )
-        .await
-        .any_ok();
-        if ok {
-            sent += 1;
-        } else {
-            warn!(team, moment, "Voyages: a moment reached no chat channel");
-        }
-    }
+    sent += post_moments(state, team, &v, &needs, &top, &link).await;
     // The weekly summary, to everyone on the voyage, Monday at the digest hour.
     let wk_sk = format!("{WEEKLY_PREFIX}{}", v.id);
     let last_week = super::local_run::land::settings_text(state, team, &wk_sk).await;
@@ -243,6 +207,73 @@ async fn one_voyage(
         }
     }
     sent
+}
+
+/// Posts the voyage's moments that haven't posted yet (each once, by its
+/// claim): the periodic tick, and the run engine at the moment it happens
+/// ([`moments_now`]).
+async fn post_moments(
+    state: &WorkerState,
+    team: &str,
+    v: &Voyage,
+    needs: &[common::voyage::NeedsYou],
+    top: &[pm::ItemStuck],
+    link: &str,
+) -> usize {
+    let mut sent = 0;
+    let chain: Vec<String> = {
+        let days = |_: &common::voyage::Item| 1.0;
+        common::voyage_forecast::longest_chain(&v.items, &days)
+    };
+    for (key, item_key, moment) in pm::moments(v, needs, top, &chain) {
+        let won = common::claim::claim(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            team,
+            &key,
+            MOMENT_SECS,
+        )
+        .await;
+        if won != common::claim::Claim::Won {
+            continue;
+        }
+        let msg = pm::chat_card(v, &item_key, moment, link);
+        let channels = super::security_fixes::team_channels(state, team)
+            .await
+            .get(common::notify::route::Kind::Update);
+        let ok = common::notify::deliver_recorded(
+            &common::notify::Http(&state.http),
+            &channels,
+            &msg,
+            "voyage_moment",
+            &state.dynamo,
+            &state.config.settings_table_name,
+            team,
+        )
+        .await
+        .any_ok();
+        if ok {
+            sent += 1;
+        } else {
+            warn!(team, moment, "Voyages: a moment reached no chat channel");
+        }
+    }
+    sent
+}
+
+/// The run engine's "tell": the voyage's moments post now, not at the next
+/// tick (the same claims, so nothing posts twice).
+pub(crate) async fn moments_now(state: &WorkerState, team: &str, voyage_id: &str) -> usize {
+    let st = store(state);
+    let Ok(Some(v)) = voyage_store::load(&st, team, voyage_id).await else {
+        return 0;
+    };
+    let f = facts(&st, team, &v, Utc::now().timestamp()).await;
+    let top = pm::top_stuck(&pm::stuck(&v, &f));
+    let needs = pm::needs_you(&v, &f, &top);
+    let app = common::public_urls::app_url_from_env().trim_end_matches('/');
+    let link = format!("{app}/voyages/detail?id={}", v.id);
+    post_moments(state, team, &v, &needs, &top, &link).await
 }
 
 /// Sends the digest to one person, with a signed unsubscribe link.

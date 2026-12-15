@@ -160,7 +160,12 @@ impl RunRow {
             created_at: s(i, "created_at"),
             status: s(i, "status"),
             repo: s(i, "repo"),
-            source: s(i, "ticket_source"),
+            // A voyage item with no ticket counts as ticket work, not an alert.
+            source: if common::voyage_run::voyage_item_of(i).is_some() {
+                "voyage".into()
+            } else {
+                s(i, "ticket_source")
+            },
             sender: s(i, "sender"),
             requester_key: s(i, "requester_key"),
             requester_name: s(i, "requester_name"),

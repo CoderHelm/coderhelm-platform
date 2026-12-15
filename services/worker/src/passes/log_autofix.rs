@@ -144,6 +144,7 @@ impl StartEnv for WorkerEnv<'_> {
             after_merge: false,
             merged_note: None,
             attempt: None,
+            voyage_item: None,
         });
         let body = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
         self.state

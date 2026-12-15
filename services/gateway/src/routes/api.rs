@@ -3117,6 +3117,7 @@ pub(crate) async fn retry_message_as(
         // only the rest and didn't merge: the new run keeps building only that.
         merged_note: super::trigger_gate::retry_note(item),
         attempt: None,
+        voyage_item: common::voyage_run::voyage_item_of(item),
         ..Default::default()
     })
 }
@@ -3494,6 +3495,7 @@ pub async fn reset_and_rerun(
             .and_then(|v| v.as_s().ok())
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default(),
+        voyage_item: common::voyage_run::voyage_item_of(item),
         ..Default::default()
     });
     let body = serde_json::to_string(&message).map_err(|e| {

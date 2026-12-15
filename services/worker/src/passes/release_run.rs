@@ -967,6 +967,7 @@ pub fn ticket_of_run(
         after_merge: false,
         merged_note: None,
         attempt: None,
+        voyage_item: common::voyage_run::voyage_item_of(item),
     })
 }
 
