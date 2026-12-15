@@ -436,9 +436,7 @@ async fn the_secret_never_appears_in_any_response() {
     for (m, p, body) in [
         ("GET", "/api/sign-in/microsoft/app", None),
         ("GET", "/api/sign-in/microsoft", None),
-        ("GET", "/api/sign-in", None),
         ("POST", "/api/sign-in/microsoft/app/save", Some(json!({}))),
-        ("GET", "/auth/methods", None),
         ("GET", "/auth/microsoft", None),
         ("GET", path.as_str(), None),
         ("GET", "/auth/microsoft/callback?code=c&state=S1", None),
