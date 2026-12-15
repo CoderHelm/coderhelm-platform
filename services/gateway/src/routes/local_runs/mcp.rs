@@ -820,6 +820,8 @@ async fn ask(state: &AppState, call: &RunCall, id: &Value, args: &Value) -> Resp
         "needs_answer",
         &c.ticket,
         &c.run,
+        c.round,
+        c.epoch,
     )
     .await;
     text_ok(

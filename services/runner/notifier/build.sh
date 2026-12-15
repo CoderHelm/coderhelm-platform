@@ -1,0 +1,23 @@
+#!/bin/sh
+# Builds "CoderHelm Notifier.app" (the runner's macOS notifications) into
+# $1 for the target $2 (arm64-apple-macos12 or x86_64-apple-macos12).
+# Signs it with $APPLE_SIGNING_IDENTITY (Developer ID, hardened runtime)
+# when set, ad hoc otherwise (fine on the machine that built it).
+set -eu
+out=${1:?the folder the app goes in}
+target=${2:-$(uname -m)-apple-macos12}
+here=$(cd "$(dirname "$0")" && pwd)
+app="$out/CoderHelm Notifier.app"
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS"
+cp "$here/Info.plist" "$app/Contents/Info.plist"
+swiftc -O -target "$target" -framework AppKit -framework UserNotifications \
+  "$here/main.swift" -o "$app/Contents/MacOS/coderhelm-notifier"
+if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+  codesign --force --options runtime --timestamp ${APPLE_KEYCHAIN:+--keychain "$APPLE_KEYCHAIN"} \
+    --sign "$APPLE_SIGNING_IDENTITY" "$app"
+else
+  codesign --force --sign - "$app"
+fi
+codesign --verify --strict --verbose=2 "$app"
+echo "$app"

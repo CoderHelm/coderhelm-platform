@@ -25,6 +25,7 @@ pub const WORKER_MESSAGE_TYPES: &[&str] = &[
     "ticket",
     "LocalLand",
     "LocalTick",
+    "LocalNotice",
     "relay_retry",
     "relay_replay",
     "billing_event",

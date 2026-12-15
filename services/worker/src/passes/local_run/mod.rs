@@ -18,9 +18,7 @@ pub(crate) mod merge_rule;
 pub(crate) mod tick;
 
 use aws_sdk_dynamodb::types::AttributeValue;
-use common::local_runs::api::machines::{
-    Channel, Executor, LocalNotify, LocalState, Moment, Notice, RouteReason,
-};
+use common::local_runs::api::machines::{Executor, LocalNotify, LocalState, Moment, RouteReason};
 use common::local_runs::route::{self, Decision};
 use common::local_runs::store::{Device, Tables, Work};
 use tracing::warn;
@@ -338,10 +336,29 @@ pub(crate) async fn send_tick(
     }
 }
 
-/// Tell the person about a moment of their local run, on the channels
-/// their choices say now (`common::local_runs::notify::channels`): a
-/// desktop notice for their machines, and a pending record for the daily
-/// digest or for push. `kind` is the fixed phrase's code.
+/// The sender's context on the worker: the same sender as the gateway's
+/// (`common::local_runs::send`), with this service's clients.
+pub(crate) fn send_ctx(state: &WorkerState) -> common::local_runs::send::Ctx<'_> {
+    common::local_runs::send::Ctx {
+        dynamo: &state.dynamo,
+        table: &state.config.settings_table_name,
+        users_table: &state.config.users_table_name,
+        mail: crate::clients::email::sender(state),
+        sqs: &state.sqs,
+        queue_url: &state.config.ticket_queue_url,
+        jwt_secret: &state.secrets.jwt_secret,
+        app_url: common::public_urls::app_url_from_env(),
+        retry_ms: 1000,
+        kms: (!state.config.secrets_key_id.is_empty()).then_some(common::mcp_credentials::Kms {
+            client: &state.kms,
+            key_id: &state.config.secrets_key_id,
+        }),
+    }
+}
+
+/// Tell the person about a moment of their local run, once per state
+/// change (`round`, `version`: the round and its epoch), on the channels
+/// their choices say now. `kind` is the fixed words' code.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn notice(
     state: &WorkerState,
@@ -351,111 +368,34 @@ pub(crate) async fn notice(
     kind: &str,
     ticket_key: &str,
     run_id: &str,
+    round: u32,
+    version: u64,
 ) {
-    use common::local_runs::notify;
-    if person.is_empty() {
-        return;
-    }
-    let table = &state.config.settings_table_name;
-    let choices = notify_choices(state, team, person).await;
-    let link = format!("/runs/{run_id}");
-    for c in notify::channels(&choices, moment, chrono::Utc::now()) {
-        let id = ulid::Ulid::new().to_string();
-        let r = match c {
-            Channel::Desktop => {
-                notify::put_notice(
-                    &state.dynamo,
-                    table,
-                    team,
-                    person,
-                    &Notice {
-                        id,
-                        kind: kind.to_string(),
-                        ticket_key: ticket_key.to_string(),
-                        run_id: run_id.to_string(),
-                        link: link.clone(),
-                    },
-                )
-                .await
-            }
-            Channel::Digest | Channel::Push => {
-                notify::put_pending(
-                    &state.dynamo,
-                    table,
-                    team,
-                    &notify::Pending {
-                        id,
-                        person_id: person.to_string(),
-                        moment,
-                        channel: c,
-                        kind: kind.to_string(),
-                        ticket_key: ticket_key.to_string(),
-                        run_id: run_id.to_string(),
-                        link: link.clone(),
-                        at: now(),
-                    },
-                )
-                .await
-            }
-            // One email per run and moment, for the moments the person
-            // chose email for.
-            Channel::Email => {
-                if matches!(moment, Moment::PrReady | Moment::Fixed | Moment::Failed) {
-                    digest::moment_email(
-                        state,
-                        team,
-                        &notify::Pending {
-                            id,
-                            person_id: person.to_string(),
-                            moment,
-                            channel: c,
-                            kind: kind.to_string(),
-                            ticket_key: ticket_key.to_string(),
-                            run_id: run_id.to_string(),
-                            link: link.clone(),
-                            at: now(),
-                        },
-                    )
-                    .await;
-                }
-                Ok(())
-            }
-        };
-        if let Err(e) = r {
-            warn!(run_id, error = %e, "Local runs: a notice wasn't kept");
-        }
-    }
+    common::local_runs::send::tell(
+        &send_ctx(state),
+        &common::local_runs::send::Tell {
+            team,
+            person,
+            moment,
+            kind,
+            ticket_key,
+            run_id,
+            round,
+            version,
+        },
+    )
+    .await;
 }
 
 /// The person's notification choices, or the defaults.
 pub(crate) async fn notify_choices(state: &WorkerState, team: &str, person: &str) -> LocalNotify {
-    let saved = state
-        .dynamo
-        .get_item()
-        .table_name(&state.config.settings_table_name)
-        .key("pk", s(team))
-        .key(
-            "sk",
-            s(&format!(
-                "{}{person}",
-                common::local_runs::notify::NOTIFY_PREFIX
-            )),
-        )
-        .send()
-        .await
-        .ok()
-        .and_then(|r| r.item)
-        .and_then(|i| i.get("data").and_then(|v| v.as_s().ok()).cloned())
-        .and_then(|d| serde_json::from_str::<LocalNotify>(&d).ok());
-    match saved {
-        Some(n) => n,
-        None => LocalNotify::defaults(
-            team_policy(state, team)
-                .await
-                .map(|p| p.local_runs.max_hold_hours)
-                .unwrap_or(16),
-        ),
-    }
+    common::local_runs::notify::choices(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        team,
+        person,
+    )
+    .await
 }
 
 /// Record where the run goes and why (every run, cloud ones too).

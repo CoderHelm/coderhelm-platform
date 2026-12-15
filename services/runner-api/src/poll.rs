@@ -95,6 +95,12 @@ pub struct PollRequest {
     /// [`crate::LONG_POLL_SECS`]); 0 answers at once.
     #[serde(default)]
     pub wait_secs: u64,
+    /// The notices it showed (or failed to) since the last poll.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acks: Vec<crate::notify::NoticeAck>,
+    /// Whether this machine can show notifications.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<crate::notify::DesktopHealth>,
 }
 
 /// Work offered to this machine. Claim it within `expires_at`
@@ -114,6 +120,10 @@ pub struct Offer {
     /// The person pressed Start on the dashboard: claim without asking.
     #[serde(default)]
     pub approved: bool,
+    /// The run's signed-in page (an "ask before starting" notification
+    /// opens it).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub link: String,
 }
 
 /// What the server says about one held run.
@@ -207,7 +217,9 @@ pub struct PollResponse {
     pub team: TeamState,
     /// The person's own switches, set on the dashboard.
     pub person: PersonState,
-    /// Desktop notifications to show once each (deduplicated by `id`).
+    /// Desktop notifications to show once each (deduplicated by `id`), then
+    /// acknowledge in the next poll's `acks`. Offered again until then, for
+    /// [`crate::notify::OFFER_AGAIN_SECS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<crate::machines::Notice>,
     /// When to poll again at the latest, in milliseconds.
@@ -237,4 +249,8 @@ pub struct PersonState {
     /// (the runner still drops anything on its hard-deny list).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_commands: Vec<crate::machines::AllowedCommand>,
+    /// The person's notification choices this machine's own notifications
+    /// follow (the grid's desktop column, quiet hours).
+    #[serde(default)]
+    pub notify: crate::notify::RunnerNotify,
 }

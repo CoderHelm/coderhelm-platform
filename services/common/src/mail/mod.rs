@@ -434,6 +434,24 @@ pub fn own_email(template: &str, params: &Map<String, Value>) -> Option<template
     ))
 }
 
+/// [`own_email`] for an email whose links also go to the API's host (an
+/// unsubscribe link, `common::unsubscribe::url`): the app's host and the
+/// API's both pass.
+pub fn own_email_with_api(
+    template: &str,
+    params: &Map<String, Value>,
+) -> Option<templates::Rendered> {
+    let app = crate::public_urls::host_of(crate::public_urls::app_url_from_env()).to_string();
+    let api = crate::public_urls::host_of(crate::public_urls::api_url_from_env()).to_string();
+    let (t, v) = templates::check(template, params, &[app.clone(), api], false).ok()?;
+    Some(templates::render_own(
+        t,
+        &v,
+        &app,
+        deployment() == Deployment::Hosted,
+    ))
+}
+
 async fn send_ses(s: &Sender<'_>, mail: &Mail) -> Result<(), SendError> {
     use aws_sdk_sesv2::types::{
         Body, Content, Destination, EmailContent, Message, MessageHeader, Template,

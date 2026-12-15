@@ -517,6 +517,8 @@ pub fn person_state(
                     .collect()
             })
             .unwrap_or_default(),
+        // Filled in by the poll from the person's notification choices.
+        notify: Default::default(),
     }
 }
 
@@ -732,55 +734,31 @@ fn offer_of(w: &Work) -> Offer {
         repo: w.repo.clone(),
         expires_at: rfc(w.offer_until),
         approved: w.start_approved,
+        link: common::local_runs::links::Page::Run(&w.run_id).url(),
     }
 }
 
-/// Notices waiting for the person's machines (`LOCAL_NOTICE#<person>#`),
-/// taken once.
-async fn take_notices(state: &AppState, c: &Caller) -> Vec<Notice> {
-    let r = state
-        .dynamo
-        .query()
-        .table_name(&state.config.settings_table_name)
-        .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
-        .expression_attribute_values(":pk", s(&c.device.team_id))
-        .expression_attribute_values(
-            ":p",
-            s(&format!(
-                "{}{}#",
-                common::local_runs::notify::NOTICE_PREFIX,
-                c.device.person_id
-            )),
-        )
-        .limit(20)
-        .send()
-        .await;
-    let Ok(r) = r else { return Vec::new() };
-    let mut out = Vec::new();
-    for i in r.items() {
-        let sk = i
-            .get("sk")
-            .and_then(|v| v.as_s().ok())
-            .cloned()
-            .unwrap_or_default();
-        let data = i
-            .get("data")
-            .and_then(|v| v.as_s().ok())
-            .cloned()
-            .unwrap_or_default();
-        if let Ok(nt) = serde_json::from_str::<Notice>(&data) {
-            out.push(nt);
-        }
-        let _ = state
-            .dynamo
-            .delete_item()
-            .table_name(&state.config.settings_table_name)
-            .key("pk", s(&c.device.team_id))
-            .key("sk", s(&sk))
-            .send()
-            .await;
-    }
-    out
+/// Notices for the person's machines this machine hasn't acknowledged
+/// yet, after recording the ones it acknowledged
+/// (`common::local_runs::send::offer`). A notice stays for the person's
+/// other machines, and is offered again until acknowledged.
+async fn take_notices(
+    state: &AppState,
+    c: &Caller,
+    acks: &[runner_api::notify::NoticeAck],
+    acks_supported: bool,
+) -> Vec<Notice> {
+    common::local_runs::send::offer(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &c.device.team_id,
+        &c.device.person_id,
+        &c.device.device_id,
+        &c.device.machine_name,
+        acks,
+        acks_supported,
+    )
+    .await
 }
 
 /// The long poll and heartbeat.
@@ -828,13 +806,30 @@ pub async fn poll(
         .settings_of(&c.device.team_id, &c.device.person_id)
         .await
         .unwrap_or_default();
-    let person = person_state(&settings, &c.device, &team);
+    let mut person = person_state(&settings, &c.device, &team);
+    let choices = super::dash::notify_of(&state, &c.device.team_id, &c.device.person_id).await;
+    person.notify = common::local_runs::notify::for_runner(&choices, chrono::Utc::now());
+    if let Some(h) = &req.desktop {
+        common::local_runs::send::desktop_health(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            &c.device.team_id,
+            &c.device.person_id,
+            &c.device.machine_name,
+            h,
+        )
+        .await;
+    }
     let wait = req.wait_secs.min(runner_api::LONG_POLL_SECS);
     let started = std::time::Instant::now();
+    let mut first = true;
     loop {
         let leases = renew_held(&state, &c, &team, &req).await;
         let offers = make_offers(&state, &c, &team, &req, &person).await;
-        let notices = take_notices(&state, &c).await;
+        // Acknowledgements are recorded once, on the first pass.
+        let acks: &[runner_api::notify::NoticeAck] = if first { &req.acks } else { &[] };
+        first = false;
+        let notices = take_notices(&state, &c, acks, req.desktop.is_some()).await;
         let command = team.paused().then_some(Command::StopAll);
         let done =
             !leases.is_empty() || !offers.is_empty() || !notices.is_empty() || command.is_some();
@@ -1011,6 +1006,20 @@ pub async fn claim(
     )
     .await;
     schedule_check(&state, &team_id, &run_id, w.round, lease.epoch).await;
+    // The person's other machines hear it too; this one showed its own,
+    // with the same key.
+    super::dash::notify(
+        &state,
+        &team_id,
+        &c.device.person_id,
+        runner_api::machines::Moment::Started,
+        "started",
+        &w.ticket_key,
+        &run_id,
+        w.round,
+        lease.epoch,
+    )
+    .await;
     ok(Claimed {
         run_id: run_id.clone(),
         round: w.round,
@@ -1384,6 +1393,8 @@ pub async fn upload(
                 "upload_refused",
                 &w.ticket_key,
                 &run_id,
+                req.round,
+                req.epoch,
             )
             .await;
         }
@@ -1551,6 +1562,8 @@ pub async fn finish(
                 "limit",
                 &ticket,
                 &run_id,
+                req.round,
+                req.epoch,
             )
             .await;
         }
@@ -1567,6 +1580,8 @@ pub async fn finish(
             "needs_answer",
             &ticket,
             &run_id,
+            req.round,
+            req.epoch,
         )
         .await;
     }

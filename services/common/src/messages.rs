@@ -33,6 +33,9 @@ pub enum WorkerMessage {
     /// A local run's wait, lease or move to the cloud
     /// (`crate::local_runs::TickMessage`), self-scheduled.
     LocalTick(crate::local_runs::TickMessage),
+    /// A local-run notice's delivery check, or the end of quiet hours
+    /// (`crate::local_runs::send::NoticeMessage`), self-scheduled.
+    LocalNotice(crate::local_runs::send::NoticeMessage),
     #[serde(rename = "tool_proposals")]
     ToolProposals(ToolProposalsMessage),
     #[serde(rename = "hidden_suggest")]
@@ -596,7 +599,8 @@ impl WorkerMessage {
             | WorkerMessage::AgentResumeSweep
             | WorkerMessage::SelfHealSweep
             | WorkerMessage::LocalLand(_)
-            | WorkerMessage::LocalTick(_) => f::RUN,
+            | WorkerMessage::LocalTick(_)
+            | WorkerMessage::LocalNotice(_) => f::RUN,
             // A pull request after it opened: bringing its base in, writing
             // its description again, its merge, its release and the check
             // after it.
@@ -670,6 +674,7 @@ impl WorkerMessage {
             WorkerMessage::Resume(m) => Some((m.team_id.as_str(), m.run_id.as_str())),
             WorkerMessage::LocalLand(m) => Some((m.team_id.as_str(), m.run_id.as_str())),
             WorkerMessage::LocalTick(m) => Some((m.team_id.as_str(), m.run_id.as_str())),
+            WorkerMessage::LocalNotice(_) => None,
             WorkerMessage::ToolProposals(_)
             | WorkerMessage::HiddenSuggest(_)
             | WorkerMessage::Onboard(_)

@@ -7,6 +7,7 @@
 //! - [`lease`]: the fenced lease every write under a run carries.
 //! - [`gate`]: the upload gate.
 //! - [`store`]: where it is all kept.
+//! - [`notify`], [`send`], [`links`]: telling the person, once per change.
 //! - [`repro`]: the repro brief a CI fix round reproduces the check from.
 //! - [`evidence`]: typed evidence a machine sent back: where it is kept and
 //!   the words it becomes (never a pass).
@@ -20,9 +21,12 @@ pub mod follow;
 pub mod gate;
 pub mod learning;
 pub mod lease;
+pub mod links;
 pub mod notify;
+pub mod push;
 pub mod repro;
 pub mod route;
+pub mod send;
 pub mod store;
 
 pub use runner_api as api;

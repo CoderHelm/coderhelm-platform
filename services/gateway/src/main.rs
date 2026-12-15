@@ -2116,6 +2116,26 @@ fn build_app(state: Arc<AppState>) -> Router {
                 .put(routes::local_runs::dash::save_notifications),
         )
         .route(
+            "/local-runs/notifications/health",
+            get(routes::local_runs::dash::notify_health),
+        )
+        .route(
+            "/local-runs/notifications/test",
+            post(routes::local_runs::dash::notify_test),
+        )
+        .route(
+            "/local-runs/push/key",
+            get(routes::local_runs::dash::push_key),
+        )
+        .route(
+            "/local-runs/push/subscriptions",
+            post(routes::local_runs::dash::push_subscribe),
+        )
+        .route(
+            "/local-runs/push/subscriptions/:id",
+            axum::routing::delete(routes::local_runs::dash::push_forget),
+        )
+        .route(
             "/local-runs/send-link",
             post(routes::local_runs::dash::send_link),
         )

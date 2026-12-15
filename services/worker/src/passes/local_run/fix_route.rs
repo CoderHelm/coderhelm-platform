@@ -302,6 +302,7 @@ pub(crate) async fn route_round(
             );
             if started_local {
                 note_cloud(state, team, run_id, &rec, *reason, &what).await;
+                tell_cloud_round(state, team, run_id, &person_id, &rec, kind).await;
             }
             return Routed::Cloud;
         }
@@ -314,6 +315,7 @@ pub(crate) async fn route_round(
             if d.executor != Executor::Local {
                 if started_local {
                     note_cloud(state, team, run_id, &rec, d.reason, &what).await;
+                    tell_cloud_round(state, team, run_id, &person_id, &rec, kind).await;
                 }
                 return Routed::Cloud;
             }
@@ -676,6 +678,35 @@ pub(crate) async fn merge_status_line(
         &first_name(&rec.person_name),
         working,
     ))
+}
+
+/// A follow-up of a run that started on the person's machine goes to the
+/// cloud: they hear its cause, and where it is fixed.
+async fn tell_cloud_round(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    person: &str,
+    rec: &common::local_runs::store::RunRecord,
+    kind: RoundKind,
+) {
+    use common::local_runs::api::machines::Moment;
+    let (moment, words) = match kind {
+        RoundKind::CiFix => (Moment::CiFailed, "ci_failed_cloud"),
+        _ => (Moment::ReviewFindings, "review_findings_cloud"),
+    };
+    super::notice(
+        state,
+        team,
+        person,
+        moment,
+        words,
+        &rec.ticket_key,
+        run_id,
+        rec.round + 1,
+        rec.lease.epoch,
+    )
+    .await;
 }
 
 async fn run_number(state: &WorkerState, team: &str, run: &str, field: &str) -> u32 {

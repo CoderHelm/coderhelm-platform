@@ -569,6 +569,8 @@ pub(crate) async fn run(state: &WorkerState, m: LandMessage) -> Result<(), BoxEr
             "check_failed",
             &rec.ticket_key,
             run_id,
+            m.round,
+            m.epoch,
         )
         .await;
         crate::passes::add_progress_note(
@@ -717,6 +719,8 @@ async fn land(
                         "fixed",
                         &ticket.ticket_id,
                         run_id,
+                        m.round,
+                        m.epoch,
                     )
                     .await;
                     let head = github
@@ -763,6 +767,8 @@ async fn land(
                 "finished",
                 &ticket.ticket_id,
                 run_id,
+                m.round,
+                m.epoch,
             )
             .await;
             crate::passes::add_progress_note(

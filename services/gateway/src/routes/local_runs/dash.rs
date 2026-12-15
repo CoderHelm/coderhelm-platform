@@ -24,7 +24,7 @@ use common::local_runs::store::{action, Accepted, Device, RunRecord, Work};
 use runner_api::enrol::{ConsentAnswer, ConsentView};
 use runner_api::machines::{
     Channel, Executor, KillSwitch, LearningFinding, LocalForYou, LocalForYouRun, LocalLearning,
-    LocalNotify, LocalState, Machine, MachinePool, Me, Moment, Notice, PersonSettings, PoolStats,
+    LocalNotify, LocalState, Machine, MachinePool, Me, Moment, PersonSettings, PoolStats,
     PoolStatus, QueueItem, RecentOutcome, RecentRun, RouteReason, RunLocal, RunRef, Stats,
     TeamSide, Where, WhereRequest,
 };
@@ -68,15 +68,6 @@ fn role_refused(_: StatusCode) -> Response {
 
 fn is_admin(c: &Claims) -> bool {
     c.role_level() >= 3
-}
-
-/// The app page a run's notice or email links to.
-pub fn run_link(run_id: &str) -> String {
-    format!(
-        "{}/runs/detail?id={}",
-        common::public_urls::app_url_from_env().trim_end_matches('/'),
-        urlencoding::encode(run_id)
-    )
 }
 
 fn app_page(path: &str) -> String {
@@ -1682,6 +1673,31 @@ pub async fn foryou(State(state): State<Shared>, Extension(claims): Extension<Cl
             awaiting_start: rec.state == Some(LocalState::AwaitingStart),
         });
     }
+    // A round parked on a question leaves the queue; the run still waits
+    // on the person ("Waiting on you").
+    for i in &runs {
+        let rec = RunRecord::from_item(i);
+        if rec.assignee_id != claims.sub
+            || in_queue.contains(&rec.run_id)
+            || rec.executor != Executor::Local
+            || rec.state != Some(LocalState::NeedsAnswer)
+            || common::run_status::OVER.contains(&gs(i, "status").as_str())
+        {
+            continue;
+        }
+        out.waiting.push(LocalForYouRun {
+            run_id: rec.run_id.clone(),
+            ticket_key: rec.ticket_key.clone(),
+            title: gs(i, "title"),
+            task: 0,
+            of: 0,
+            line: "Waiting on you: answer its question".into(),
+            executor: Executor::Local,
+            machine_name: rec.machine_name.clone(),
+            fallback_at: String::new(),
+            awaiting_start: false,
+        });
+    }
     for i in &runs {
         let rec = RunRecord::from_item(i);
         if rec.assignee_id != claims.sub
@@ -1919,28 +1935,14 @@ pub async fn learning(
 // ── Notification choices ───────────────────────────────────────────────
 
 /// The person's notification choices, or the defaults.
-pub async fn notify_of(
-    state: &AppState,
-    team: &str,
-    person: &str,
-    max_hold_hours: u32,
-) -> LocalNotify {
-    let r = state
-        .dynamo
-        .get_item()
-        .table_name(&state.config.settings_table_name)
-        .key("pk", s(team))
-        .key("sk", s(&format!("{}{person}", nt::NOTIFY_PREFIX)))
-        .consistent_read(true)
-        .send()
-        .await;
-    let mut n = r
-        .ok()
-        .and_then(|o| o.item().cloned())
-        .and_then(|i| serde_json::from_str::<LocalNotify>(&gs(&i, "data")).ok())
-        .unwrap_or_else(|| LocalNotify::defaults(max_hold_hours));
-    n.max_hold_hours = max_hold_hours;
-    n
+pub async fn notify_of(state: &AppState, team: &str, person: &str) -> LocalNotify {
+    nt::choices(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        team,
+        person,
+    )
+    .await
 }
 
 /// `GET /api/local-runs/notifications`.
@@ -1950,17 +1952,7 @@ pub async fn notifications(
     State(state): State<Shared>,
     Extension(claims): Extension<Claims>,
 ) -> Response {
-    let pol = match super::team_policy(&state, &claims.team_id).await {
-        Ok(p) => p,
-        Err(e) => return unavailable("Team policy not read", e),
-    };
-    ok(notify_of(
-        &state,
-        &claims.team_id,
-        &claims.sub,
-        pol.local_runs.max_hold_hours,
-    )
-    .await)
+    ok(notify_of(&state, &claims.team_id, &claims.sub).await)
 }
 
 /// `PUT /api/local-runs/notifications`, with `If-Match` the `version` read
@@ -1984,12 +1976,7 @@ pub async fn save_notifications(
     if !n.time_zone.is_empty() && !nt::known_zone(&n.time_zone) {
         return invalid("That time zone isn't one CoderHelm knows.");
     }
-    let pol = match super::team_policy(&state, &claims.team_id).await {
-        Ok(p) => p,
-        Err(e) => return unavailable("Team policy not read", e),
-    };
     let expect = if_match(&headers).unwrap_or(n.version);
-    n.max_hold_hours = pol.local_runs.max_hold_hours;
     n.version = expect + 1;
     let data = match serde_json::to_string(&n) {
         Ok(d) => d,
@@ -2021,12 +2008,16 @@ pub async fn save_notifications(
     }
 }
 
-/// The person's daily digest off (the digest email's unsubscribe link):
-/// their choices with `digest.on` false, the version moved on.
-pub async fn digest_off(state: &AppState, team: &str, person: &str) -> Result<(), String> {
-    let pol = super::team_policy(state, team).await?;
-    let mut n = notify_of(state, team, person, pol.local_runs.max_hold_hours).await;
-    n.digest.on = false;
+/// Changes the person's choices from an email's unsubscribe link, the
+/// version moved on.
+async fn change_choices(
+    state: &AppState,
+    team: &str,
+    person: &str,
+    change: impl FnOnce(&mut LocalNotify),
+) -> Result<(), String> {
+    let mut n = notify_of(state, team, person).await;
+    change(&mut n);
     n.version += 1;
     let data = serde_json::to_string(&n).map_err(|e| e.to_string())?;
     state
@@ -2041,6 +2032,135 @@ pub async fn digest_off(state: &AppState, team: &str, person: &str) -> Result<()
         .await
         .map(|_| ())
         .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())
+}
+
+/// The person's daily digest off (the digest email's unsubscribe link).
+pub async fn digest_off(state: &AppState, team: &str, person: &str) -> Result<(), String> {
+    change_choices(state, team, person, |n| n.digest.on = false).await
+}
+
+/// Email off for one moment (that moment's email's unsubscribe link); the
+/// digest and the other moments stay as they are.
+pub async fn moment_email_off(
+    state: &AppState,
+    team: &str,
+    person: &str,
+    moment: Moment,
+) -> Result<(), String> {
+    change_choices(state, team, person, |n| {
+        n.grid
+            .entry(moment)
+            .or_default()
+            .insert(Channel::Email, false);
+    })
+    .await
+}
+
+/// `GET /api/local-runs/notifications/health`: each channel's last
+/// delivery and last failure, with its reason.
+#[utoipa::path(get, path = "/api/local-runs/notifications/health", tag = "Local runs",
+    responses((status = 200, body = runner_api::notify::NotifyHealth)))]
+pub async fn notify_health(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+) -> Response {
+    let mut channels = common::local_runs::send::read_health(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &claims.team_id,
+        &claims.sub,
+    )
+    .await;
+    let devices = tables(&state)
+        .devices(&claims.team_id)
+        .await
+        .unwrap_or_default();
+    let names: Vec<String> = devices
+        .iter()
+        .filter(|d| d.person_id == claims.sub && d.state == "active")
+        .map(|d| d.machine_name.clone())
+        .collect();
+    let push_on = kms_of(&state).is_some();
+    channels.retain(|c| c.channel != "push" || push_on);
+    let subs = if push_on {
+        common::local_runs::push::subscriptions(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            &claims.team_id,
+            &claims.sub,
+        )
+        .await
+    } else {
+        Vec::new()
+    };
+    for c in &mut channels {
+        if c.channel == "push" {
+            c.target = subs
+                .iter()
+                .map(|s| s.label.as_str())
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if c.target.is_empty() && !subs.is_empty() {
+                c.target = "A browser".into();
+            }
+        }
+        if c.channel == "desktop" {
+            c.target = if names.is_empty() {
+                "No machine connected".into()
+            } else {
+                names.join(", ")
+            };
+        } else if c.channel == "email" && c.target.is_empty() {
+            c.target = me_member(&state, &claims)
+                .await
+                .map(|m| m.email)
+                .unwrap_or_default();
+        }
+    }
+    ok(runner_api::notify::NotifyHealth { channels })
+}
+
+/// `POST /api/local-runs/notifications/test`: one test notification on a
+/// channel. Five an hour.
+#[utoipa::path(post, path = "/api/local-runs/notifications/test", tag = "Local runs",
+    request_body = runner_api::notify::TestRequest,
+    responses((status = 200, body = runner_api::notify::TestAnswer), (status = 429, body = ErrorBody)))]
+pub async fn notify_test(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Json(req): Json<runner_api::notify::TestRequest>,
+) -> Response {
+    if let Err(r) = claims.require_role(1).map_err(role_refused) {
+        return r;
+    }
+    if crate::middleware::rate_limit::allow_shared(
+        &state,
+        "local_notify_test",
+        &claims.sub,
+        5,
+        3600,
+    )
+    .await
+    .is_err()
+    {
+        return fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RateLimited,
+            "A few tests were sent already. Try again in an hour.",
+        );
+    }
+    let r = common::local_runs::send::test(
+        &send_ctx(&state),
+        &claims.team_id,
+        &claims.sub,
+        req.channel,
+    )
+    .await;
+    ok(match r {
+        Ok(line) => runner_api::notify::TestAnswer { sent: true, line },
+        Err(line) => runner_api::notify::TestAnswer { sent: false, line },
+    })
 }
 
 // ── Mail: the setup link, asking an admin ──────────────────────────────
@@ -2201,25 +2321,26 @@ pub async fn ask_admin(
 
 // ── The notification hook ──────────────────────────────────────────────
 
-/// The phrase each notice kind shows (never the ticket's text).
-pub fn phrase(kind: &str) -> &'static str {
-    match kind {
-        "needs_answer" => "needs your answer",
-        "limit" => "paused on your Claude plan's limit",
-        "upload_refused" => "upload refused; nothing was pushed",
-        "check_failed" => "CoderHelm's check failed",
-        "moved_to_cloud" => "moved to CoderHelm's cloud",
-        "finished" => "finished on your machine",
-        "started" => "started on your machine",
-        "pr_ready" => "pull request is ready",
-        "removed" => "this machine was removed",
-        _ => "has news",
+/// The sender's context on the gateway: the same sender as the worker's
+/// (`common::local_runs::send`), with this service's clients.
+pub fn send_ctx(state: &AppState) -> common::local_runs::send::Ctx<'_> {
+    common::local_runs::send::Ctx {
+        dynamo: &state.dynamo,
+        table: &state.config.settings_table_name,
+        users_table: &state.config.users_table_name,
+        mail: crate::routes::email_settings::sender(state),
+        sqs: &state.sqs,
+        queue_url: &state.config.ticket_queue_url,
+        jwt_secret: &state.secrets.jwt_secret,
+        app_url: common::public_urls::app_url_from_env(),
+        retry_ms: 500,
+        kms: kms_of(state),
     }
 }
 
-/// Tell the person about a local-run moment, as their choices say: a
-/// desktop notice for their machines, an email, or a record for the digest
-/// (and for push, which waits for a sender).
+/// Tell the person about a local-run moment, once per state change
+/// (`round`, `version`: the round and its epoch), on the channels their
+/// choices say now.
 #[allow(clippy::too_many_arguments)]
 pub async fn notify(
     state: &AppState,
@@ -2229,66 +2350,133 @@ pub async fn notify(
     kind: &str,
     ticket_key: &str,
     run_id: &str,
-) {
-    let max_hold = super::team_policy(state, team)
-        .await
-        .map(|p| p.local_runs.max_hold_hours)
-        .unwrap_or(16);
-    let choices = notify_of(state, team, person, max_hold).await;
-    let link = run_link(run_id);
-    let table = &state.config.settings_table_name;
-    for c in nt::channels(&choices, moment, Utc::now()) {
-        match c {
-            Channel::Desktop => {
-                let n = Notice {
-                    id: ulid::Ulid::new().to_string(),
-                    kind: kind.to_string(),
-                    ticket_key: ticket_key.to_string(),
-                    run_id: run_id.to_string(),
-                    link: link.clone(),
-                };
-                if let Err(e) = nt::put_notice(&state.dynamo, table, team, person, &n).await {
-                    warn!(error = %e, "Desktop notice not kept");
-                }
-            }
-            Channel::Email => {
-                let Ok(Some(m)) = super::member(state, team, person).await else {
-                    continue;
-                };
-                if m.email.is_empty() {
-                    continue;
-                }
-                let what = phrase(kind);
-                send_mail(
-                    state,
-                    team,
-                    "local_run",
-                    &m.email,
-                    "local_run",
-                    json!({ "ticket": common::mail::templates::fit(ticket_key, 40), "what": what, "link": link }),
-                    &format!("{ticket_key}: {what}"),
-                    &format!("{ticket_key}: {what}.\n\n{link}\n"),
-                )
-                .await;
-            }
-            Channel::Digest | Channel::Push => {
-                let p = nt::Pending {
-                    id: ulid::Ulid::new().to_string(),
-                    person_id: person.to_string(),
-                    moment,
-                    channel: c,
-                    kind: kind.to_string(),
-                    ticket_key: ticket_key.to_string(),
-                    run_id: run_id.to_string(),
-                    link: link.clone(),
-                    at: now(),
-                };
-                if let Err(e) = nt::put_pending(&state.dynamo, table, team, &p).await {
-                    warn!(error = %e, "Pending notice not kept");
-                }
-            }
+    round: u32,
+    version: u64,
+) -> common::local_runs::send::Told {
+    common::local_runs::send::tell(
+        &send_ctx(state),
+        &common::local_runs::send::Tell {
+            team,
+            person,
+            moment,
+            kind,
+            ticket_key,
+            run_id,
+            round,
+            version,
+        },
+    )
+    .await
+}
+
+// ── Web Push ───────────────────────────────────────────────────────────
+
+/// The deployment's secrets key, which seals the team's push key.
+pub fn kms_of(state: &AppState) -> Option<common::mcp_credentials::Kms<'_>> {
+    (!state.config.secrets_key_id.is_empty()).then_some(common::mcp_credentials::Kms {
+        client: &state.kms,
+        key_id: &state.config.secrets_key_id,
+    })
+}
+
+/// `GET /api/local-runs/push/key`: whether this install sends Web Push,
+/// and the team's public key a browser subscribes with.
+#[utoipa::path(get, path = "/api/local-runs/push/key", tag = "Local runs",
+    responses((status = 200, body = runner_api::notify::PushKey)))]
+pub async fn push_key(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+) -> Response {
+    let kms = kms_of(&state);
+    let cipher = kms
+        .as_ref()
+        .map(|k| k as &dyn common::mcp_credentials::Cipher);
+    match common::local_runs::push::vapid(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        cipher,
+        &claims.team_id,
+    )
+    .await
+    {
+        Ok(Some(v)) => ok(runner_api::notify::PushKey {
+            available: true,
+            public_key: v.public,
+        }),
+        Ok(None) => ok(runner_api::notify::PushKey {
+            available: false,
+            public_key: String::new(),
+        }),
+        Err(e) => {
+            warn!(error = %e, "Push key not read");
+            ok(runner_api::notify::PushKey {
+                available: false,
+                public_key: String::new(),
+            })
         }
     }
+}
+
+/// `POST /api/local-runs/push/subscriptions`: keeps this browser's
+/// subscription for the signed-in person.
+#[utoipa::path(post, path = "/api/local-runs/push/subscriptions", tag = "Local runs",
+    request_body = runner_api::notify::PushSubscription,
+    responses((status = 200, body = runner_api::notify::PushSubscribed), (status = 400, body = ErrorBody)))]
+pub async fn push_subscribe(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Json(mut sub): Json<runner_api::notify::PushSubscription>,
+) -> Response {
+    if let Err(r) = claims.require_role(1).map_err(role_refused) {
+        return r;
+    }
+    if kms_of(&state).is_none() {
+        return invalid("This install doesn't send notifications to phones.");
+    }
+    sub.label = common::truncate_str(sub.label.trim(), 40).to_string();
+    if let Some(why) = common::local_runs::push::invalid(&sub) {
+        return invalid(why);
+    }
+    let table = &state.config.settings_table_name;
+    if common::local_runs::push::subscriptions(&state.dynamo, table, &claims.team_id, &claims.sub)
+        .await
+        .len()
+        >= 10
+    {
+        return invalid("You have 10 devices with notifications on. Turn one off first.");
+    }
+    match common::local_runs::push::keep(&state.dynamo, table, &claims.team_id, &claims.sub, &sub)
+        .await
+    {
+        Ok(()) => ok(runner_api::notify::PushSubscribed {
+            id: common::local_runs::push::id_of(&sub),
+        }),
+        Err(e) => unavailable("Push subscription not kept", e),
+    }
+}
+
+/// `DELETE /api/local-runs/push/subscriptions/{id}`: one of the person's
+/// own devices stops getting notifications.
+#[utoipa::path(delete, path = "/api/local-runs/push/subscriptions/{id}", tag = "Local runs",
+    params(("id" = String, Path)),
+    responses((status = 200, body = runner_api::notify::PushSubscribed)))]
+pub async fn push_forget(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = claims.require_role(1).map_err(role_refused) {
+        return r;
+    }
+    common::local_runs::push::forget(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &claims.team_id,
+        &claims.sub,
+        &id,
+    )
+    .await;
+    ok(runner_api::notify::PushSubscribed { id })
 }
 
 #[cfg(test)]

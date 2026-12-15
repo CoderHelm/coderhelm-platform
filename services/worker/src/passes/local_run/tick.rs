@@ -177,10 +177,14 @@ pub(crate) async fn to_cloud(
         state,
         team,
         &rec.person,
-        Moment::Failed,
+        Moment::MovedToCloud,
         "moved_to_cloud",
         &rec.ticket_key,
         run_id,
+        rec.round,
+        // The machine's epoch: the runner's own "moved" notice, on the
+        // lease it lost, has the same key.
+        rec.lease.epoch,
     )
     .await;
     let kind = work.as_ref().map(Work::kind).unwrap_or(rec.kind);

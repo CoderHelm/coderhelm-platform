@@ -1,0 +1,678 @@
+//! Local runs' notifications end to end, against the AWS stand-in (its
+//! SES is the mail sink, its SQS keeps the checks queued for the worker):
+//! two fake runners of one person poll the real `/api/runner/poll`, every
+//! moment is fired in order (the start and the question through the real
+//! claim and finish routes; the worker's moments through the one sender
+//! both services call, `common::local_runs::send`), and the test checks:
+//! - each machine gets each desktop notice once, acknowledges it, and is
+//!   not offered it again;
+//! - the mail sink holds exactly the emails the person's choices ask for,
+//!   each with its one-click unsubscribe header and HTML;
+//! - quiet hours send to the digest, or hold until they end;
+//! - a notice no machine showed falls back to email, once;
+//! - settings changed through the API change what the sender does;
+//! - every link opens a real dashboard page.
+//!
+//! Invented data only: Larkspur, Priya Raman, SHOP-412.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::{Extension, Json};
+use common::local_runs::links::page_of;
+use common::local_runs::send::{self, NoticeCheck, NoticeMessage};
+use runner_api::notify::{DesktopHealth, LocalNotify, Moment, Notice, NoticeAck};
+use runner_api::run::{ClaimRequest, FinishRequest, Outcome};
+use serde_json::Value;
+
+use super::tests::{beat, claims, enrol, poll, read, seed_run, setup, PRIYA, TEAM};
+use super::{dash, runner};
+use crate::fake_aws::Fake;
+use crate::AppState;
+
+/// A fake runner: polls with what it showed since the last poll.
+struct Machine {
+    token: String,
+    /// Every notice id it was offered, in order.
+    got: Vec<String>,
+    links: Vec<String>,
+    acks: Vec<NoticeAck>,
+}
+
+impl Machine {
+    async fn new(state: &Arc<AppState>, name: &str) -> Machine {
+        let (token, _, _) = enrol(state, name).await;
+        Machine {
+            token,
+            got: vec![],
+            links: vec![],
+            acks: vec![],
+        }
+    }
+
+    /// One poll: acknowledges what it showed, takes what is offered.
+    async fn poll(&mut self, state: &Arc<AppState>, free_slots: u32) -> Value {
+        let mut req = beat();
+        req.free_slots = free_slots;
+        req.wait_secs = 0;
+        req.acks = std::mem::take(&mut self.acks);
+        req.desktop = Some(DesktopHealth {
+            ok: true,
+            tool: "notify-send".into(),
+            clickable: true,
+            ..Default::default()
+        });
+        let (s, v) = poll(state, &self.token, req).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let notices: Vec<Notice> = serde_json::from_value(v["notices"].clone()).unwrap_or_default();
+        for n in notices {
+            self.got.push(n.id.clone());
+            self.links.push(n.link.clone());
+            self.acks.push(NoticeAck {
+                id: n.id,
+                shown: true,
+                reason: String::new(),
+            });
+        }
+        v
+    }
+}
+
+/// What the stand-in push service received: each push's headers and body.
+type Pushes = Arc<std::sync::Mutex<Vec<(HeaderMap, Vec<u8>)>>>;
+
+/// A stand-in push service: keeps each push (its headers and encrypted
+/// body); a path with `/gone` answers 410, as a browser that unsubscribed.
+async fn push_service() -> (String, Pushes) {
+    let got: Pushes = Arc::default();
+    let g = got.clone();
+    let app = axum::Router::new().fallback(
+        move |uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| {
+            let g = g.clone();
+            async move {
+                if uri.path().contains("/gone") {
+                    return StatusCode::GONE;
+                }
+                g.lock().unwrap().push((headers, body.to_vec()));
+                StatusCode::CREATED
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), got)
+}
+
+/// Subscribes a stand-in browser of Priya's through the API.
+async fn subscribe(state: &Arc<AppState>, endpoint: &str, label: &str) -> StatusCode {
+    let (p256dh, auth) = common::local_runs::push::browser_keys();
+    let (s, v) = read(
+        dash::push_subscribe(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+            Json(runner_api::notify::PushSubscription {
+                endpoint: endpoint.into(),
+                p256dh,
+                auth,
+                label: label.into(),
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert!(s == StatusCode::OK || s == StatusCode::BAD_REQUEST, "{v}");
+    s
+}
+
+/// The stand-in's state, with a sender address so SES is used.
+fn with_mail(state: Arc<AppState>) -> Arc<AppState> {
+    let mut s = Arc::try_unwrap(state).ok().expect("one owner");
+    s.config.ses_from_address = "coderhelm@larkspur.example".into();
+    Arc::new(s)
+}
+
+async fn choices(state: &Arc<AppState>) -> LocalNotify {
+    let (s, v) = read(
+        dash::notifications(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    serde_json::from_value(v).unwrap()
+}
+
+/// Saves the person's choices through `PUT /api/local-runs/notifications`.
+async fn save(state: &Arc<AppState>, n: &LocalNotify) -> LocalNotify {
+    let (s, v) = read(
+        dash::save_notifications(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+            HeaderMap::new(),
+            Json(n.clone()),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    serde_json::from_value(v).unwrap()
+}
+
+async fn tell(
+    state: &Arc<AppState>,
+    moment: Moment,
+    kind: &str,
+    run: &str,
+    round: u32,
+) -> send::Told {
+    dash::notify(state, TEAM, PRIYA, moment, kind, "SHOP-412", run, round, 1).await
+}
+
+fn pending(f: &Fake, state: &Arc<AppState>) -> Vec<common::local_runs::notify::Pending> {
+    f.store
+        .items(&state.config.settings_table_name, TEAM)
+        .into_iter()
+        .filter(|i| i["sk"].as_str().unwrap_or("").starts_with("LOCAL_PENDING#"))
+        .filter_map(|i| serde_json::from_str(i["data"].as_str()?).ok())
+        .collect()
+}
+
+/// The links in an email the sink kept (its HTML and text).
+fn email_links(e: &Value) -> Vec<String> {
+    let simple = &e["Content"]["Simple"];
+    let text = format!(
+        "{} {}",
+        simple["Body"]["Html"]["Data"].as_str().unwrap_or(""),
+        simple["Body"]["Text"]["Data"].as_str().unwrap_or("")
+    );
+    let re = regex::Regex::new(r#"https?://[^\s"<>)]+"#).unwrap();
+    re.find_iter(&text)
+        .map(|m| m.as_str().replace("&amp;", "&"))
+        .collect()
+}
+
+fn header(e: &Value, name: &str) -> Option<String> {
+    e["Content"]["Simple"]["Headers"]
+        .as_array()?
+        .iter()
+        .find(|h| h["Name"].as_str() == Some(name))
+        .and_then(|h| h["Value"].as_str().map(str::to_string))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_moment_reaches_each_machine_once_and_email_and_digest_as_chosen() {
+    let (f, state) = setup().await;
+    let state = with_mail(state);
+    // The person's choices, through the API: quiet hours off for this
+    // test, email on for the pull request too; the rest as the defaults.
+    let mut n = choices(&state).await;
+    assert!(
+        n.time_zone.is_empty(),
+        "UTC until the settings page saves the browser's"
+    );
+    n.quiet.on = false;
+    n.time_zone = "Europe/Madrid".into();
+    n.grid
+        .get_mut(&Moment::PrReady)
+        .unwrap()
+        .insert(runner_api::notify::Channel::Email, true);
+    let n = save(&state, &n).await;
+    assert_eq!(n.version, 1);
+
+    let mut a = Machine::new(&state, "Priya's MacBook").await;
+    let mut b = Machine::new(&state, "Priya's desktop").await;
+    seed_run(&f, &state, "RUN1", "SHOP-412").await;
+
+    // Priya's phone subscribes to Web Push; an address that isn't a push
+    // service is refused.
+    let (push_origin, pushes) = push_service().await;
+    std::env::set_var("CODERHELM_TEST_PUSH_ORIGIN", &push_origin);
+    let (s, key) = read(
+        dash::push_key(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(key["available"], true, "{key}");
+    assert_eq!(
+        key["public_key"].as_str().unwrap().len(),
+        87,
+        "an uncompressed P-256 point"
+    );
+    assert_eq!(
+        subscribe(&state, "https://169.254.169.254/latest/meta-data", "x").await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        subscribe(
+            &state,
+            &format!("{push_origin}/push/phone"),
+            "iPhone, Safari"
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    // Started, through the real claim.
+    let v = a.poll(&state, 1).await;
+    let offer = v["offers"][0].clone();
+    assert!(
+        page_of(offer["link"].as_str().unwrap()).is_some(),
+        "{offer}"
+    );
+    let (s, claimed) = read(
+        runner::claim(
+            State(state.clone()),
+            super::tests::bearer(&a.token),
+            Path("RUN1".into()),
+            Json(ClaimRequest {
+                offer_id: offer["offer_id"].as_str().unwrap().into(),
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{claimed}");
+    let epoch = claimed["epoch"].as_u64().unwrap();
+    let started = runner_api::notify::key("RUN1", 1, Moment::Started, epoch);
+    for m in [&mut a, &mut b] {
+        m.poll(&state, 0).await;
+    }
+
+    // The question, through the real finish (the round parks on it).
+    let (s, fin) = read(
+        runner::finish(
+            State(state.clone()),
+            super::tests::bearer(&a.token),
+            Path("RUN1".into()),
+            Json(FinishRequest {
+                round: 1,
+                epoch,
+                outcome: Outcome::Parked,
+                code: String::new(),
+                resets_at: String::new(),
+                readiness: None,
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{fin}");
+    // The question was asked before the round parked (the `ask` tool):
+    // the same key, so nothing new (gap 8).
+    let again = tell(&state, Moment::NeedsAnswer, "needs_answer", "RUN1", 1).await;
+    assert!(again.duplicate, "{again:?}");
+    let asked = runner_api::notify::key("RUN1", 1, Moment::NeedsAnswer, epoch);
+    for m in [&mut a, &mut b] {
+        m.poll(&state, 0).await;
+    }
+
+    // The worker's moments, through the same sender, in order. Each run
+    // its own, so none batch.
+    let worker: [(Moment, &str, &str); 9] = [
+        (Moment::PlanReady, "plan_ready", "RUN2"),
+        (Moment::PrReady, "finished", "RUN3"),
+        (Moment::ReviewFindings, "review_findings_local", "RUN4"),
+        (Moment::CiFailed, "ci_failed_cloud", "RUN5"),
+        (Moment::Fixed, "fixed", "RUN6"),
+        (Moment::MachineOff, "machine_off", "RUN7"),
+        (Moment::Limit, "limit", "RUN8"),
+        (Moment::MovedToCloud, "moved_to_cloud", "RUN9"),
+        (Moment::Failed, "check_failed", "RUN10"),
+    ];
+    let mut desktop = vec![started.clone(), asked.clone()];
+    for (moment, kind, run) in worker {
+        let told = tell(&state, moment, kind, run, 1).await;
+        assert!(!told.duplicate);
+        let d = runner_api::notify::LocalNotify::defaults()
+            .wants(moment, runner_api::notify::Channel::Desktop);
+        assert_eq!(told.desktop, d, "{moment:?}");
+        if d {
+            desktop.push(runner_api::notify::key(run, 1, moment, 1));
+        }
+        for m in [&mut a, &mut b] {
+            m.poll(&state, 0).await;
+        }
+    }
+    // Acknowledged, and offered no more.
+    for m in [&mut a, &mut b] {
+        m.poll(&state, 0).await;
+        let v = m.poll(&state, 0).await;
+        assert!(v["notices"].as_array().is_none_or(|n| n.is_empty()), "{v}");
+    }
+
+    // Each machine got each desktop notice once (gap 11: none taken by
+    // the first poller only).
+    for m in [&a, &b] {
+        assert_eq!(m.got, desktop, "every notice once, in order");
+        assert_eq!(m.got.iter().collect::<BTreeSet<_>>().len(), m.got.len());
+        for l in &m.links {
+            assert!(page_of(l).is_some(), "{l} is a real page");
+        }
+    }
+    let kept = send::kept(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        TEAM,
+        PRIYA,
+    )
+    .await;
+    for k in &kept {
+        assert_eq!(
+            k.acks.len(),
+            2,
+            "both machines acknowledged {}",
+            k.notice.id
+        );
+        assert!(k.acks.values().all(|v| v == "delivered"));
+    }
+    // A check is queued for each notice, for when its offer ends.
+    let checks = f
+        .store
+        .sent()
+        .iter()
+        .filter(|b| b.contains("LocalNotice"))
+        .count();
+    assert_eq!(checks, desktop.len());
+
+    // The mail sink: a plan, a question and the machine off (the
+    // defaults), and the pull request (chosen above). Exactly those.
+    let emails = f.store.emails();
+    let subjects: Vec<String> = emails
+        .iter()
+        .map(|e| {
+            e["Content"]["Simple"]["Subject"]["Data"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(emails.len(), 4, "{subjects:?}");
+    for e in &emails {
+        assert_eq!(e["Destination"]["ToAddresses"][0], "priya@larkspur.example");
+        let u = header(e, "List-Unsubscribe").expect("an unsubscribe header");
+        assert!(u.contains("/email/unsubscribe?t="), "{u}");
+        assert_eq!(
+            header(e, "List-Unsubscribe-Post").as_deref(),
+            Some("List-Unsubscribe=One-Click")
+        );
+        assert!(e["Content"]["Simple"]["Body"]["Html"]["Data"]
+            .as_str()
+            .is_some_and(|h| h.contains("SHOP-412")));
+        let app_links: Vec<String> = email_links(e)
+            .into_iter()
+            .filter(|l| {
+                l.starts_with(common::public_urls::app_url_from_env().trim_end_matches('/'))
+            })
+            .collect();
+        assert!(!app_links.is_empty());
+        for l in app_links {
+            assert!(page_of(&l).is_some(), "{l} is a real page");
+        }
+    }
+    // The phone got the moments with push on (the urgent ones and the
+    // fix), each once, encrypted and signed with the team's key.
+    let got = pushes.lock().unwrap().clone();
+    let want = [
+        Moment::NeedsAnswer,
+        Moment::PlanReady,
+        Moment::Fixed,
+        Moment::MachineOff,
+        Moment::Limit,
+    ];
+    assert_eq!(got.len(), want.len(), "one push per moment with push on");
+    for (h, body) in &got {
+        assert_eq!(h["content-encoding"], "aes128gcm");
+        assert!(h["authorization"].to_str().unwrap().starts_with("vapid t="));
+        assert_eq!(h["ttl"], "86400");
+        assert!(body.len() > 86, "salt, header and the encrypted record");
+        assert!(
+            !String::from_utf8_lossy(body).contains("SHOP-412"),
+            "never in the clear"
+        );
+    }
+    assert!(got.iter().filter(|(h, _)| h["urgency"] == "high").count() >= 4);
+    // The question's email opens the answer box.
+    assert!(emails.iter().any(|e| email_links(e)
+        .iter()
+        .any(|l| l.contains("/foryou/answer?run=RUN1"))));
+
+    // The digest holds the pull request, the move and the failure.
+    let mut digest: Vec<(String, Moment)> = pending(&f, &state)
+        .into_iter()
+        .filter(|p| p.channel == runner_api::notify::Channel::Digest)
+        .map(|p| (p.run_id, p.moment))
+        .collect();
+    digest.sort();
+    assert_eq!(
+        digest,
+        vec![
+            ("RUN10".to_string(), Moment::Failed),
+            ("RUN3".to_string(), Moment::PrReady),
+            ("RUN9".to_string(), Moment::MovedToCloud),
+        ]
+    );
+    for p in pending(&f, &state) {
+        assert!(page_of(&p.link).is_some(), "{}", p.link);
+    }
+
+    // Two moments of one run within a minute, before any machine took
+    // the first: one notification.
+    tell(&state, Moment::CiFailed, "ci_failed_local", "RUN11", 2).await;
+    tell(
+        &state,
+        Moment::ReviewFindings,
+        "review_findings_local",
+        "RUN11",
+        2,
+    )
+    .await;
+    a.poll(&state, 0).await;
+    let last = a.got.last().unwrap().clone();
+    let k = send::kept(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        TEAM,
+        PRIYA,
+    )
+    .await
+    .into_iter()
+    .find(|k| k.notice.id == last)
+    .unwrap();
+    assert_eq!(k.notice.also, vec!["review_findings_local".to_string()]);
+    assert_eq!(
+        k.notice.words().0,
+        "SHOP-412: CI failed, and review findings"
+    );
+
+    // A phone that unsubscribed is forgotten on the next push.
+    assert_eq!(
+        subscribe(
+            &state,
+            &format!("{push_origin}/gone/tablet"),
+            "iPad, Safari"
+        )
+        .await,
+        StatusCode::OK
+    );
+    tell(&state, Moment::Limit, "limit", "RUN12", 1).await;
+    let left = common::local_runs::push::subscriptions(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        TEAM,
+        PRIYA,
+    )
+    .await;
+    assert_eq!(
+        left.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(),
+        vec!["iPhone, Safari"]
+    );
+    for m in [&mut a, &mut b] {
+        m.poll(&state, 0).await;
+        m.poll(&state, 0).await;
+    }
+
+    assert_eq!(pushes.lock().unwrap().len(), 6, "the phone still got it");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quiet_hours_settings_and_an_unshown_notice_follow_the_persons_choices() {
+    use chrono::Timelike;
+    let (f, state) = setup().await;
+    let state = with_mail(state);
+    let mut a = Machine::new(&state, "Priya's MacBook").await;
+    let ctx = dash::send_ctx(&state);
+
+    // Quiet now (UTC), the digest on: a pull request goes to the digest.
+    let now = chrono::Utc::now();
+    let hm = |h: u32| format!("{:02}:{:02}", h % 24, now.minute());
+    let mut n = choices(&state).await;
+    n.time_zone = "UTC".into();
+    n.quiet.on = true;
+    n.quiet.from = hm(now.hour() + 23);
+    n.quiet.to = hm(now.hour() + 2);
+    let n = save(&state, &n).await;
+    let told = tell(&state, Moment::PrReady, "finished", "RUN1", 1).await;
+    assert!(told.digest && !told.desktop && !told.later, "{told:?}");
+    a.poll(&state, 0).await;
+    assert!(a.got.is_empty(), "nothing shown in quiet hours");
+
+    // The digest off: held until quiet hours end, never dropped (gap 16).
+    let mut off = n.clone();
+    off.digest.on = false;
+    let off = save(&state, &off).await;
+    let told = tell(&state, Moment::Fixed, "fixed", "RUN2", 1).await;
+    assert!(told.later && !told.digest, "{told:?}");
+    let held: Vec<_> = pending(&f, &state)
+        .into_iter()
+        .filter(|p| p.release_at > 0)
+        .collect();
+    // Desktop and push, the fix's channels.
+    assert_eq!(held.len(), 2);
+    assert!(held[0].release_at > now.timestamp());
+    assert!(f
+        .store
+        .sent()
+        .iter()
+        .any(|b| b.contains("\"check\":\"release\"")));
+    // Quiet hours end: the worker's check shows it.
+    for h in &held {
+        let mut due = h.clone();
+        due.release_at = chrono::Utc::now().timestamp() - 1;
+        common::local_runs::notify::put_pending(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            TEAM,
+            &due,
+        )
+        .await
+        .unwrap();
+    }
+    send::check(
+        &ctx,
+        &NoticeMessage {
+            team_id: TEAM.into(),
+            person: PRIYA.into(),
+            check: NoticeCheck::Release,
+        },
+    )
+    .await;
+    a.poll(&state, 0).await;
+    assert_eq!(a.got.len(), 1, "the held notice, once quiet hours ended");
+    assert!(pending(&f, &state).iter().all(|p| p.release_at == 0));
+
+    // Settings drive the sender: quiet off, desktop off for the pull
+    // request, email off for a question.
+    let mut s2 = off.clone();
+    s2.quiet.on = false;
+    s2.grid
+        .get_mut(&Moment::PrReady)
+        .unwrap()
+        .insert(runner_api::notify::Channel::Desktop, false);
+    s2.grid
+        .get_mut(&Moment::NeedsAnswer)
+        .unwrap()
+        .insert(runner_api::notify::Channel::Email, false);
+    save(&state, &s2).await;
+    let told = tell(&state, Moment::PrReady, "finished", "RUN3", 1).await;
+    assert!(!told.desktop && !told.email, "{told:?}");
+    let told = tell(&state, Moment::NeedsAnswer, "needs_answer", "RUN4", 1).await;
+    assert!(told.desktop && !told.email, "{told:?}");
+    assert!(f.store.emails().is_empty());
+
+    // Nobody shows the question for 10 minutes: undelivered, and emailed
+    // instead, once (gap 11).
+    let id = runner_api::notify::key("RUN4", 1, Moment::NeedsAnswer, 1);
+    let table = &state.config.settings_table_name;
+    let sk = format!("LOCAL_NOTICE#{PRIYA}#{id}");
+    let mut item = f.store.get(table, TEAM, &sk).unwrap();
+    let mut k: send::Kept = serde_json::from_str(item["data"].as_str().unwrap()).unwrap();
+    k.at -= 700;
+    item["data"] = Value::String(serde_json::to_string(&k).unwrap());
+    let row: Vec<(&str, Value)> = item
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(key, v)| (key.as_str(), v.clone()))
+        .collect();
+    f.store.put(table, &row);
+    for _ in 0..2 {
+        send::offered(&ctx, TEAM, PRIYA, &id).await;
+    }
+    let emails = f.store.emails();
+    assert_eq!(emails.len(), 1, "one fallback email");
+    assert!(email_links(&emails[0])
+        .iter()
+        .any(|l| l.contains("/foryou/answer?run=RUN4")));
+    let k = send::kept(&state.dynamo, table, TEAM, PRIYA)
+        .await
+        .into_iter()
+        .find(|k| k.notice.id == id)
+        .unwrap();
+    assert_eq!(k.state, "fell_back: email");
+    // Past its offer, the machine isn't offered it any more (and this
+    // poll acknowledges the held notice it showed).
+    let before = a.got.len();
+    a.poll(&state, 0).await;
+    assert_eq!(a.got.len(), before);
+    // The settings page's health: the desktop's last delivery and failure.
+    let (s, h) = read(
+        dash::notify_health(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{h}");
+    let desk = h["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["channel"] == "desktop")
+        .unwrap()
+        .clone();
+    assert_eq!(desk["target"], "Priya's MacBook");
+    assert!(
+        desk["last_ok_at"].as_str().is_some_and(|v| !v.is_empty()),
+        "{desk}"
+    );
+    let mail = h["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["channel"] == "email")
+        .unwrap()
+        .clone();
+    assert_eq!(mail["state"], "delivered", "{mail}");
+}

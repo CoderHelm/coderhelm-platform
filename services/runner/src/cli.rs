@@ -20,6 +20,7 @@ pub const HELP: &str =
   coderhelm fix                 each problem with its fix
   coderhelm claude-login        sign in Claude for CoderHelm runs again
   coderhelm update [--rollback] check and apply a verified update now
+  coderhelm notify test          show one notification of each kind here
   coderhelm logs
   coderhelm diagnose [--save-only]
   coderhelm uninstall
@@ -521,4 +522,42 @@ pub fn uninstall() -> i32 {
 
 pub fn diagnose(args: &[String]) -> i32 {
     crate::diagnose::run(args.iter().any(|a| a == "--save-only"))
+}
+
+/// `coderhelm notify test`: one notification of each kind, as this machine
+/// shows them, and what shows them (before a release: check each one
+/// appears, then use Send a test in Settings, Notifications for a click).
+pub fn notify_cmd(rest: &[String]) -> i32 {
+    if rest.first().map(String::as_str) != Some("test") {
+        println!("Run: coderhelm notify test");
+        return 2;
+    }
+    let t = crate::notify::tool();
+    println!(
+        "Notifications show with {}{}.",
+        t.name(),
+        if t.clickable() {
+            "; a click opens the run"
+        } else {
+            "; a click opens nothing (install terminal-notifier for that)"
+        }
+    );
+    let mut failed = 0;
+    for k in runner_api::notify::KINDS {
+        let (title, body) = runner_api::notify::words(k, "ACME-412");
+        match crate::notify::show(&title, &body, "") {
+            Ok(()) => println!("  shown: {title}"),
+            Err(why) => {
+                failed += 1;
+                println!("  not shown: {title} ({why})");
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+    let h = crate::notify::health();
+    if !h.ok {
+        println!("{}", h.reason);
+    }
+    println!("For a click, press Send a test next to Desktop in Settings, Notifications.");
+    i32::from(failed > 0)
 }
