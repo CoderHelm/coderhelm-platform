@@ -821,6 +821,11 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schema(example = json!("Sam Lee"))]
     pub assignee: String,
+    /// Who chose `run_where` (a user id). A pick of a machine counts only
+    /// when the assignee at start time made it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("USER#dana"))]
+    pub run_where_by: String,
     /// State.
     #[serde(default)]
     pub state: ItemState,

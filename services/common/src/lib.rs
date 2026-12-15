@@ -920,4 +920,5 @@ pub mod voyage;
 pub mod voyage_fence;
 /// Voyages: from an idea, files, links or tickets to a breakdown.
 pub mod voyage_intake;
+pub mod voyage_run;
 pub mod voyage_store;

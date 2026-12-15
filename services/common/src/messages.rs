@@ -54,6 +54,11 @@ pub enum WorkerMessage {
     /// the bookkeeping (states, order rules, the decision).
     #[serde(rename = "voyage_abandon")]
     VoyageAbandon(VoyageAbandonMessage),
+    /// A voyage's auto-advance (`worker::passes::voyage_run`): sent after a
+    /// merge, a deploy or an order rule change, a person's press, and from
+    /// the recovery sweep.
+    #[serde(rename = "voyage_advance")]
+    VoyageAdvance(VoyageAdvanceMessage),
     #[serde(rename = "infra_analyze")]
     InfraAnalyze(InfraAnalyzeMessage),
     #[serde(rename = "resume")]
@@ -580,7 +585,8 @@ impl WorkerMessage {
             WorkerMessage::PlanExecute(_)
             | WorkerMessage::PlanTaskContinue(_)
             | WorkerMessage::VoyageRead(_)
-            | WorkerMessage::VoyageAbandon(_) => f::PLAN,
+            | WorkerMessage::VoyageAbandon(_)
+            | WorkerMessage::VoyageAdvance(_) => f::PLAN,
             WorkerMessage::InfraAnalyze(_) => f::INFRA,
             WorkerMessage::Review(_)
             | WorkerMessage::ReviewLesson(_)
@@ -691,6 +697,7 @@ impl WorkerMessage {
             | WorkerMessage::PlanExecute(_)
             | WorkerMessage::PlanTaskContinue(_)
             | WorkerMessage::VoyageAbandon(_)
+            | WorkerMessage::VoyageAdvance(_)
             | WorkerMessage::InfraAnalyze(_)
             | WorkerMessage::Review(_)
             | WorkerMessage::ReviewReminder
@@ -1416,6 +1423,23 @@ pub struct PlanExecuteMessage {
     pub plan_id: String,
     pub triggered_by: String,
     pub tasks: Vec<String>,
+}
+
+/// `WorkerMessage::VoyageAdvance`: one team's voyages move on.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, Eq)]
+pub struct VoyageAdvanceMessage {
+    pub team_id: String,
+    /// `auto` (default), `start_next` or `start`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub trigger: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub voyage_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub item_id: String,
+    /// What a person's press left for the worker (a move to the cloud, a
+    /// fix round), carried out before the advance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<crate::voyage_run::replan::Effect>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
