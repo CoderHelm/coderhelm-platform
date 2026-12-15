@@ -4,7 +4,7 @@ The Jira app (Atlassian Forge, in `coderhelm-jira/`) publishes itself. Nobody ru
 
 ## How it works
 
-`.github/workflows/jira-app-release.yml` runs on every push to `main` that changes `coderhelm-jira/`, and on demand from the Actions tab (**Jira app release → Run workflow**). Only one release runs at a time; a second one waits, and a release is never cancelled halfway.
+`.github/workflows/jira-app-release.yml` runs on every push to `main` that changes `coderhelm-jira/`, and on demand from the Actions tab (**Run workflow** on the **Jira app release** workflow). Only one release runs at a time; a second one waits, and a release is never cancelled halfway.
 
 Each run:
 
@@ -44,7 +44,7 @@ Forge makes two kinds of version:
 
 A major version does not deploy by itself. The run stops at "Lint and check for new permissions", before staging or production, with "Stopped: this Jira app release is a major version ... needs the owner's OK. Nothing was deployed." and the reasons (`forge_release.py gate`). Pull requests get the same classification in CI ("Jira app stays a minor version"), so a change like that is seen before it merges.
 
-To release it, the owner runs **Jira app release → Run workflow** with **allow_major** ticked. That is the only way: a push never sets it. The run log and summary say the major version was approved that way. The run then:
+To release it, the owner runs **Run workflow** on the **Jira app release** workflow with **allow_major** ticked. That is the only way: a push never sets it. The run log and summary say the major version was approved that way. The run then:
 
 - writes what changed to the run summary
 - runs `forge install --upgrade` itself, which succeeds only on sites where the token's account is a site admin
