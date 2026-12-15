@@ -119,7 +119,9 @@ pub fn read_runner(token: &str, secret: &str, now: u64) -> Option<RunnerClaims> 
         .filter(|c| c.scope == runner_api::SCOPE)
 }
 
-/// A run token that expires with the lease (`lease_until`).
+/// A run token that expires with the lease (`lease_until`), with no
+/// `repos` claim (tests; the claim issues [`issue_run_with_repos`]).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn issue_run(
     person: &str,
