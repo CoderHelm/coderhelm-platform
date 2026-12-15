@@ -101,8 +101,7 @@ pub fn host_pattern_ok(p: &str) -> bool {
         });
     let not_ip = !labels.iter().all(|l| l.chars().all(|c| c.is_ascii_digit()));
     let wide_enough = !p.starts_with("*.") || labels.len() >= 2;
-    let one_word_ok = p.starts_with("*.") || labels.len() >= 1;
-    all_ok && not_ip && wide_enough && one_word_ok && !name.contains('*')
+    all_ok && not_ip && wide_enough && !name.contains('*')
 }
 
 /// An MCP server name as Claude Code writes it in a tool rule.
