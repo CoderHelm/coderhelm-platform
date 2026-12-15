@@ -45,7 +45,7 @@ use crate::voyage::{
 };
 
 /// Settings-table sort key of the team's voyage settings.
-pub const TEAM_SETTINGS_SK: &str = "VOYAGE_SETTINGS";
+pub const VOYAGE_SETTINGS_SK: &str = "VOYAGE_SETTINGS";
 /// Plans-table sort key of the team's `HELM-<n>` counter.
 pub const KEY_COUNTER_SK: &str = "VOYAGEKEY";
 /// The token budget of a voyage when the team set none.
@@ -1295,7 +1295,7 @@ impl VoyageStore for DynamoVoyages {
             .get_item()
             .table_name(&self.settings_table)
             .key("pk", av(team))
-            .key("sk", av(TEAM_SETTINGS_SK))
+            .key("sk", av(VOYAGE_SETTINGS_SK))
             .send()
             .await
             .map_err(derr)?
