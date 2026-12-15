@@ -276,6 +276,26 @@ fn cases() -> Vec<(&'static str, &'static str, Value, Option<&'static str>)> {
             }),
             Some("Acme"),
         ),
+        (
+            "voyage_weekly",
+            "voyage_weekly",
+            json!({
+                "voyage": "Saved addresses at checkout", "week": "The week to Monday 14 December",
+                "likely": "Tuesday 22 December", "p80": "Wednesday 30 December",
+                "merged": 7, "total": 12, "merged_week": 2, "needs": 1,
+                "link": format!("{APP}/voyages/detail?id=v1"),
+                "settings": format!("{APP}/settings/notifications/"),
+                "unsubscribe": format!("{APP}/email/unsubscribe?t=test"),
+                "need1_title": "ACME-521: how far back should addresses be copied?",
+                "need1_note": "Waits on Dana Ortiz",
+                "need1_link": format!("{APP}/voyages/detail?id=v1&item=i21"),
+                "merged1_title": "ACME-520 Edit and remove an address, with undo",
+                "merged1_link": format!("{APP}/voyages/detail?id=v1&item=i20"),
+                "merged2_title": "ACME-519 Addresses page in account settings",
+                "merged2_link": format!("{APP}/voyages/detail?id=v1&item=i19"),
+            }),
+            Some("Acme"),
+        ),
         // What an install older than the summary's items still sends.
         (
             "weekly_summary_legacy",

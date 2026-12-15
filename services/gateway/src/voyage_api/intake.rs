@@ -547,6 +547,10 @@ pub async fn create(state: &Arc<AppState>, claims: &Claims, body: NewVoyage) -> 
         .unwrap_or_else(|| idea::UNTITLED.to_string());
     let id = store::new_id();
     let mut v = blank(claims, &id, &title, repos);
+    // The parallel room earned by the team's finished voyages (pm).
+    v.settings.parallel = super::run::pm::earned_room(state, &claims.team_id, v.settings.parallel)
+        .await
+        .0;
     v.so_far.repos = v.repos.clone();
     if let Some(t) = &text {
         v.turns.push(Turn {

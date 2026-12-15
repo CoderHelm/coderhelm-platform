@@ -25,6 +25,7 @@ use crate::WorkerState;
 /// The unsubscribe purpose of the digest's signed link.
 pub(crate) const UNSUBSCRIBE_PURPOSE: &str = "voyage_digest";
 const SENT_PREFIX: &str = "VOYAGE_DIGEST_SENT#";
+const WEEKLY_PREFIX: &str = "VOYAGE_WEEKLY_SENT#";
 /// A moment's claim lasts this long; the same moment never posts twice.
 const MOMENT_SECS: u64 = 30 * 86_400;
 
@@ -78,14 +79,15 @@ async fn team_voyages(state: &WorkerState, team: &str, now: DateTime<Utc>) -> us
 async fn facts(st: &DynamoVoyages, team: &str, v: &Voyage, now: i64) -> Facts {
     use common::voyage_store::VoyageStore;
     let since = pm::iso(pm::yesterday_from(now) - 2 * 86_400);
-    let (events, decisions, settings) = tokio::join!(
+    let (events, decisions, settings, tz) = tokio::join!(
         voyage_store::events_since(st, team, &v.id, &since),
         voyage_store::decisions(st, team, &v.id, None, 50),
         st.team_settings(team),
+        pm::team_time_zone(&st.dynamo, &st.settings_table, team, &v.owner),
     );
     Facts {
         now,
-        tz: "UTC".into(),
+        tz,
         events: events.unwrap_or_default(),
         decisions: decisions.unwrap_or_default(),
         budget: if v.settings.token_budget > 0 {
@@ -150,6 +152,52 @@ async fn one_voyage(
             warn!(team, moment, "Voyages: a moment reached no chat channel");
         }
     }
+    // The weekly summary, to everyone on the voyage, Monday at the digest hour.
+    let wk_sk = format!("{WEEKLY_PREFIX}{}", v.id);
+    let last_week = super::local_run::land::settings_text(state, team, &wk_sk).await;
+    if let Some(week) = pm::weekly_due(&v, &f.tz, &last_week, now.timestamp()) {
+        let _ = state
+            .dynamo
+            .put_item()
+            .table_name(&state.config.settings_table_name)
+            .item("pk", s(team))
+            .item("sk", s(&wk_sk))
+            .item("data", s(&week))
+            .send()
+            .await;
+        let since = pm::iso(now.timestamp() - 7 * 86_400);
+        let week_events = voyage_store::events_since(st, team, &v.id, &since)
+            .await
+            .unwrap_or_default();
+        let (mut ids, names) = pm::weekly_people(&v);
+        if !names.is_empty() {
+            for (id, name) in super::weekly_summary::member_names(state, team).await {
+                if names.iter().any(|n| n.eq_ignore_ascii_case(&name)) && !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        let settings = format!("{app}/settings/notifications/");
+        for person in ids {
+            let ok =
+                super::weekly_summary::send_voyage_weekly(state, team, &person, |unsubscribe| {
+                    pm::weekly_params(
+                        &v,
+                        &needs,
+                        &week_events,
+                        f.now,
+                        &f.tz,
+                        &link,
+                        &settings,
+                        unsubscribe,
+                    )
+                })
+                .await;
+            if ok {
+                sent += 1;
+            }
+        }
+    }
     // The daily digest.
     let last =
         super::local_run::land::settings_text(state, team, &format!("{SENT_PREFIX}{}", v.id)).await;
@@ -167,7 +215,13 @@ async fn one_voyage(
         .send()
         .await;
     let since = pm::since_yesterday(&f.events, f.now);
+    let mut off = std::collections::BTreeSet::new();
     for person in pm::digest_to(&v) {
+        if digest_off(state, team, &person).await {
+            off.insert(person);
+        }
+    }
+    for person in pm::digest_recipients(&v, &off) {
         let reason = if person == v.owner { "owner" } else { "chosen" };
         let settings = format!("{link}&tab=settings");
         let ok = send(state, team, &person, |unsubscribe| {
@@ -199,21 +253,6 @@ async fn send(
     params: impl FnOnce(&str) -> serde_json::Map<String, serde_json::Value>,
 ) -> bool {
     let template = "voyage_digest";
-    // The person turned voyage digests off from an email link.
-    let off = state
-        .dynamo
-        .get_item()
-        .table_name(&state.config.settings_table_name)
-        .key("pk", s(team))
-        .key("sk", s(&format!("VOYAGE_DIGEST_OFF#{person}")))
-        .send()
-        .await
-        .ok()
-        .and_then(|r| r.item)
-        .is_some();
-    if off {
-        return false;
-    }
     let Some(m) = super::local_run::member(state, team, person).await else {
         return false;
     };
@@ -312,4 +351,20 @@ async fn record_quality(state: &WorkerState, st: &DynamoVoyages, team: &str, hea
     if put.send().await.is_ok() {
         info!(team, voyage = %v.id, "Voyages: breakdown quality recorded");
     }
+}
+
+/// The person turned voyage digests off from an email link
+/// (`voyage_pm::digest_off_sk`).
+async fn digest_off(state: &WorkerState, team: &str, person: &str) -> bool {
+    state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", s(team))
+        .key("sk", s(&pm::digest_off_sk(person)))
+        .send()
+        .await
+        .ok()
+        .and_then(|r| r.item)
+        .is_some()
 }

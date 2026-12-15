@@ -343,7 +343,7 @@ pub const VOYAGE_DIGEST: &str = "voyage_digest";
 
 /// Where a person's "no voyage digests" choice is kept (settings table).
 pub fn voyage_digest_off_sk(user: &str) -> String {
-    format!("VOYAGE_DIGEST_OFF#{user}")
+    common::voyage_pm::digest_off_sk(user)
 }
 
 /// A link from a voyage's daily digest, if it is one.
@@ -685,5 +685,29 @@ mod tests {
         let done = digest(&prefs, &who, true).await;
         assert_eq!(done.status(), StatusCode::OK);
         assert_eq!(prefs.off.lock().unwrap().as_slice(), &[who]);
+    }
+
+    #[tokio::test]
+    async fn a_voyage_digest_link_asks_then_records_the_choice() {
+        let fake = crate::fake_aws::start().await;
+        let state = crate::fake_aws::state_all_tables(&fake.url);
+        let t = unsubscribe::sign(SECRET, "TEAM#acme", "USER#sam", VOYAGE_DIGEST, NOW + 3600);
+        let who = voyage_digest_link(SECRET, &t, NOW).expect("a voyage digest link");
+        // Neither the local runs digest nor the weekly summary takes it.
+        assert!(digest_link(SECRET, &t, NOW).is_none());
+        assert_eq!(verify(SECRET, &t, NOW), Err(Outcome::Invalid));
+        let asked = voyage_digest(&state, &who, false).await;
+        assert_eq!(asked.status(), StatusCode::OK);
+        let table = state.config.settings_table_name.clone();
+        assert!(fake
+            .store
+            .get(&table, "TEAM#acme", "VOYAGE_DIGEST_OFF#USER#sam")
+            .is_none());
+        let done = voyage_digest(&state, &who, true).await;
+        assert_eq!(done.status(), StatusCode::OK);
+        assert!(fake
+            .store
+            .get(&table, "TEAM#acme", "VOYAGE_DIGEST_OFF#USER#sam")
+            .is_some());
     }
 }

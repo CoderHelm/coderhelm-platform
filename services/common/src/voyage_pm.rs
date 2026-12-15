@@ -86,6 +86,70 @@ pub fn local_date(t: i64, tz: &str) -> chrono::NaiveDate {
     }
 }
 
+/// The team's time zone for voyages. CoderHelm keeps no team-wide zone;
+/// the nearest are what people already chose: the voyage owner's own zone
+/// (their notification choices for runs on their machine), else the zone
+/// most of the team's scheduled skill runs use, else UTC. Only zones chrono
+/// knows count.
+pub fn pick_zone(owner: Option<&str>, schedules: &[String]) -> String {
+    let ok = |z: &str| !z.trim().is_empty() && z.trim().parse::<chrono_tz::Tz>().is_ok();
+    if let Some(z) = owner.filter(|z| ok(z)) {
+        return z.trim().to_string();
+    }
+    let mut count: BTreeMap<&str, usize> = BTreeMap::new();
+    for z in schedules
+        .iter()
+        .map(|z| z.trim())
+        .filter(|z| ok(z) && *z != "UTC")
+    {
+        *count.entry(z).or_default() += 1;
+    }
+    count
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0)))
+        .map(|(z, _)| z.to_string())
+        .unwrap_or_else(|| "UTC".into())
+}
+
+/// Reads what [`pick_zone`] needs from the settings table.
+pub async fn team_time_zone(
+    dynamo: &aws_sdk_dynamodb::Client,
+    settings_table: &str,
+    team: &str,
+    owner: &str,
+) -> String {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    let owner_zone = dynamo
+        .get_item()
+        .table_name(settings_table)
+        .key("pk", AttributeValue::S(team.to_string()))
+        .key(
+            "sk",
+            AttributeValue::S(format!(
+                "{}{owner}",
+                crate::local_runs::notify::NOTIFY_PREFIX
+            )),
+        )
+        .send()
+        .await
+        .ok()
+        .and_then(|r| r.item)
+        .and_then(|i| i.get("data").and_then(|v| v.as_s().ok()).cloned())
+        .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
+        .and_then(|d| d["time_zone"].as_str().map(str::to_string));
+    let kv = crate::plugins::kv::Dynamo {
+        client: dynamo.clone(),
+        table: settings_table.to_string(),
+    };
+    let schedules: Vec<String> = crate::skill_runs::list(&kv, team)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.timezone)
+        .collect();
+    pick_zone(owner_zone.as_deref(), &schedules)
+}
+
 /// "18:40" in the team's time zone.
 pub fn clock_text(at: i64, tz: &str) -> String {
     let Some(d) = DateTime::<Utc>::from_timestamp(at, 0) else {
@@ -1768,6 +1832,20 @@ pub fn digest_to(v: &Voyage) -> Vec<String> {
     }
 }
 
+/// Where a person's "no voyage digests" choice is kept on the settings
+/// table: written by the digest's unsubscribe link, read before sending.
+pub fn digest_off_sk(user: &str) -> String {
+    format!("VOYAGE_DIGEST_OFF#{user}")
+}
+
+/// Who gets today's digest: [`digest_to`] less those who turned it off.
+pub fn digest_recipients(v: &Voyage, off: &BTreeSet<String>) -> Vec<String> {
+    digest_to(v)
+        .into_iter()
+        .filter(|p| !off.contains(p))
+        .collect()
+}
+
 /// Everyone on the voyage, for the weekly summary: the owner, the digest
 /// list and every assignee (by name; the caller matches names to members).
 pub fn weekly_people(v: &Voyage) -> (Vec<String>, Vec<String>) {
@@ -1811,6 +1889,83 @@ pub fn weekly_lines(v: &Voyage, needs: &[NeedsYou]) -> Vec<String> {
         ));
     }
     out
+}
+
+/// The weekly summary is due: on, a Monday in the team's zone, the digest
+/// hour passed (9 when the daily digest is off), and not sent this week.
+/// Returns the week's key ("2026-W51") to mark it sent.
+pub fn weekly_due(v: &Voyage, tz: &str, last_week: &str, now: i64) -> Option<String> {
+    if !v.settings.weekly {
+        return None;
+    }
+    let d = DateTime::<Utc>::from_timestamp(now, 0)?;
+    let (wd, hr, week) = match tz.parse::<chrono_tz::Tz>() {
+        Ok(z) => {
+            let l = d.with_timezone(&z);
+            (l.weekday(), chrono::Timelike::hour(&l), l.iso_week())
+        }
+        Err(_) => (d.weekday(), chrono::Timelike::hour(&d), d.iso_week()),
+    };
+    let key = format!("{}-W{:02}", week.year(), week.week());
+    (wd == Weekday::Mon && hr >= v.settings.digest_hour.unwrap_or(9) as u32 && last_week != key)
+        .then_some(key)
+}
+
+/// The weekly summary's parameters for the `voyage_weekly` template: the
+/// forecast, what waits on someone, and what merged in the last seven days.
+#[allow(clippy::too_many_arguments)]
+pub fn weekly_params(
+    v: &Voyage,
+    needs: &[NeedsYou],
+    events: &[Event],
+    now: i64,
+    tz: &str,
+    link: &str,
+    settings: &str,
+    unsubscribe: &str,
+) -> serde_json::Map<String, Value> {
+    use crate::mail::templates::{fit, LIST_MAX};
+    use crate::voyage_forecast::long_date;
+    let date = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok();
+    let fc = &v.forecast;
+    let merged: Vec<&Event> = events
+        .iter()
+        .filter(|e| e.kind == "merged" && ts(&e.at) >= now - 7 * DAY && ts(&e.at) <= now)
+        .collect();
+    let mut m = json!({
+        "voyage": fit(&v.title, 120),
+        "week": format!("The week to {}", long_date(local_date(now, tz))),
+        "likely": date(&fc.likely).map(long_date).unwrap_or_else(|| "Not started yet".into()),
+        "merged": fc.merged,
+        "total": fc.total,
+        "merged_week": merged.len(),
+        "needs": needs.len(),
+        "link": link,
+        "settings": settings,
+        "unsubscribe": unsubscribe,
+    });
+    if let Some(p) = date(&fc.p80) {
+        m["p80"] = json!(long_date(p));
+    }
+    for (k, n) in needs.iter().take(LIST_MAX).enumerate() {
+        let k = k + 1;
+        let title = if n.item_key.is_empty() {
+            n.title.clone()
+        } else {
+            format!("{}: {}", n.item_key, lower_first(&n.title))
+        };
+        m[format!("need{k}_title")] = json!(fit(&title, 200));
+        m[format!("need{k}_link")] = json!(link);
+        if !n.waits_on.is_empty() {
+            m[format!("need{k}_note")] = json!(fit(&format!("Waits on {}", n.waits_on), 300));
+        }
+    }
+    for (k, e) in merged.iter().take(LIST_MAX).enumerate() {
+        let k = k + 1;
+        m[format!("merged{k}_title")] = json!(fit(&e.title, 200));
+        m[format!("merged{k}_link")] = json!(link);
+    }
+    m.as_object().cloned().unwrap_or_default()
 }
 
 // ── Learning when a voyage ends ─────────────────────────────────────────────

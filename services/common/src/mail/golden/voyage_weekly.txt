@@ -1,0 +1,26 @@
+From: "Acme CoderHelm" <notifications@notify.coderhelm.com>
+Subject: Acme CoderHelm: your voyage this week: 7 of 12 merged
+
+Likely done Tuesday 22 December
+Saved addresses at checkout · The week to Monday 14 December
+
+8 in 10 by Wednesday 30 December. 7 of 12 merged, 2 of them this week.
+
+WAITING ON SOMEONE · 1
+- ACME-521: how far back should addresses be copied?
+  Waits on Dana Ortiz
+  https://helm.example.org/voyages/detail?id=v1&item=i21
+
+MERGED THIS WEEK · 2
+- ACME-520 Edit and remove an address, with undo
+  https://helm.example.org/voyages/detail?id=v1&item=i20
+- ACME-519 Addresses page in account settings
+  https://helm.example.org/voyages/detail?id=v1&item=i19
+
+Open the voyage: https://helm.example.org/voyages/detail?id=v1
+
+--
+You get this every Monday because you are on this voyage and weekly summaries are on for your account.
+Email settings: https://helm.example.org/settings/notifications/
+Unsubscribe: https://helm.example.org/email/unsubscribe?t=test
+Sent for the self-hosted CoderHelm install at helm.example.org; its links go only there. Questions go to its admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.

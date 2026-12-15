@@ -671,3 +671,90 @@ fn sync_needs_join_the_computed_ones() {
     );
     assert_eq!(again.len(), merged.len());
 }
+
+#[test]
+fn the_team_zone_is_the_owners_then_the_schedules_then_utc() {
+    let sch = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        pick_zone(Some("Europe/Madrid"), &sch(&["America/New_York"])),
+        "Europe/Madrid"
+    );
+    assert_eq!(
+        pick_zone(
+            Some("Mars/Base"),
+            &sch(&["America/New_York", "UTC", "America/New_York", "Asia/Tokyo"])
+        ),
+        "America/New_York"
+    );
+    assert_eq!(pick_zone(None, &sch(&["", "Nowhere"])), "UTC");
+    assert_eq!(pick_zone(Some(""), &[]), "UTC");
+}
+
+#[test]
+fn the_weekly_is_monday_at_the_digest_hour_once_a_week() {
+    let mut v = voyage();
+    // NOW is Monday 15:00 UTC, 10:00 in New York.
+    assert_eq!(
+        weekly_due(&v, "America/New_York", "", NOW).as_deref(),
+        Some("2026-W51")
+    );
+    assert_eq!(weekly_due(&v, "America/New_York", "2026-W51", NOW), None);
+    // Tuesday is not Monday.
+    assert_eq!(weekly_due(&v, "UTC", "", NOW + DAY), None);
+    // Before the hour.
+    v.settings.digest_hour = Some(11);
+    assert_eq!(weekly_due(&v, "America/New_York", "", NOW), None);
+    v.settings.weekly = false;
+    assert_eq!(weekly_due(&v, "UTC", "", NOW), None);
+}
+
+#[test]
+fn the_weekly_names_the_forecast_waits_and_this_weeks_merges() {
+    let mut v = voyage();
+    v.forecast = Forecast {
+        likely: "2026-12-22".into(),
+        p80: "2026-12-30".into(),
+        merged: 7,
+        total: 12,
+        ..Forecast::default()
+    };
+    let f = facts();
+    let n = needs_you(&v, &f, &[]);
+    let ev = |secs_ago: i64, title: &str| Event {
+        at: at(secs_ago),
+        kind: "merged".into(),
+        title: title.into(),
+        detail: String::new(),
+        runner: None,
+        item_id: String::new(),
+    };
+    let events = vec![
+        ev(2 * DAY, "ACME-520 Edit and remove an address"),
+        ev(9 * DAY, "ACME-513 Addresses API"),
+    ];
+    let p = weekly_params(
+        &v,
+        &n,
+        &events,
+        NOW,
+        "UTC",
+        "https://helm.example.org/voyages/detail?id=v1",
+        "s",
+        "u",
+    );
+    assert_eq!(p["likely"], "Tuesday 22 December");
+    assert_eq!(p["week"], "The week to Monday 14 December");
+    assert_eq!(p["merged_week"], 1);
+    assert_eq!(p["merged1_title"], "ACME-520 Edit and remove an address");
+    assert_eq!(p["need1_note"], "Waits on Dana Ortiz");
+    assert!(!Value::Object(p).to_string().contains('$'));
+}
+
+#[test]
+fn a_person_who_unsubscribed_gets_no_digest() {
+    let mut v = voyage();
+    v.settings.digest_to = vec!["USER#dana".into(), "USER#sam".into()];
+    let off: BTreeSet<String> = ["USER#sam".to_string()].into();
+    assert_eq!(digest_recipients(&v, &off), vec!["USER#dana"]);
+    assert_eq!(digest_off_sk("USER#sam"), "VOYAGE_DIGEST_OFF#USER#sam");
+}

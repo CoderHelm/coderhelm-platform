@@ -232,9 +232,16 @@ pub fn apply(v: &mut Voyage, f: &Facts, team: &[TeamSample], quiet: &BTreeSet<Na
     }
 }
 
-/// The team's time zone, for times in words; UTC until one is set.
-pub async fn team_tz(_state: &AppState, _team: &str) -> String {
-    "UTC".into()
+/// The team's time zone for words, the digest hour and working days
+/// (`voyage_pm::team_time_zone`: the owner's, else the team's schedules').
+pub async fn team_tz(state: &AppState, team: &str, owner: &str) -> String {
+    pm::team_time_zone(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        team,
+        owner,
+    )
+    .await
 }
 
 /// The voyage store on the plans table.
@@ -337,7 +344,7 @@ pub async fn facts(state: &AppState, team: &str, v: &Voyage) -> (Facts, Vec<Team
     let (machines, runs, tz, events, decisions, settings, others) = tokio::join!(
         machines(state, team, t),
         item_runs(state, team, v),
-        team_tz(state, team),
+        team_tz(state, team, &v.owner),
         voyage_store::events_since(&st, team, &v.id, ""),
         voyage_store::decisions(&st, team, &v.id, None, voyage_store::MAX_DECISIONS),
         st.team_settings(team),
@@ -471,7 +478,6 @@ pub async fn foryou_for(state: &Arc<AppState>, claims: &Claims) -> Vec<serde_jso
 /// The parallel room the team's next voyage has earned, and the sentence
 /// that says so, from its finished voyages' breakdown-quality records
 /// (newest first). Shown as it is; never used as a threat in a prompt.
-#[allow(dead_code)] // read by the new-voyage default once the model builder wires it
 pub async fn earned_room(state: &AppState, team: &str, base: u8) -> (u8, String) {
     let r = state
         .dynamo
@@ -568,7 +574,7 @@ pub async fn capacity(state: &Arc<AppState>, claims: &Claims) -> Vec<CapacityTil
     let st = store(state);
     let (machines, tz, all) = tokio::join!(
         machines(state, &claims.team_id, t),
-        team_tz(state, &claims.team_id),
+        team_tz(state, &claims.team_id, &claims.sub),
         others(&st, &claims.team_id, "")
     );
     capacity_of(&all, machines, &tz)
