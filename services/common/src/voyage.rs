@@ -1523,7 +1523,7 @@ pub struct Voyage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct MadeFromPlan {
     /// The plan's id (the voyage's own id: the plan became the voyage).
-    #[schema(example = json!("01JF2Q8V5K3M7R9T1W3Y5A7C9E"))]
+    #[schema(example = json!("01JB8V0K3M5P7R9T1W3Y5A7C9E"))]
     pub plan_id: String,
     /// The plan's title when it became a voyage.
     #[schema(example = json!("Saved addresses at checkout"))]
@@ -1531,7 +1531,7 @@ pub struct MadeFromPlan {
     /// The plan chat the plan was written in, when it had one: the voyage
     /// links to it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    #[schema(example = json!("01JF2QD4E6G8J0K2M4P6R8T0V2"))]
+    #[schema(example = json!("01JB8W2Q7N4D6R8S0T2V4X6Z8A"))]
     pub chat_id: String,
 }
 

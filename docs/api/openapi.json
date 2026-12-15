@@ -3549,14 +3549,14 @@
           "chat_id": {
             "description": "The plan chat the plan was written in, when it had one: the voyage\nlinks to it.",
             "examples": [
-              "01JF2QD4E6G8J0K2M4P6R8T0V2"
+              "01JB8W2Q7N4D6R8S0T2V4X6Z8A"
             ],
             "type": "string"
           },
           "plan_id": {
             "description": "The plan's id (the voyage's own id: the plan became the voyage).",
             "examples": [
-              "01JF2Q8V5K3M7R9T1W3Y5A7C9E"
+              "01JB8V0K3M5P7R9T1W3Y5A7C9E"
             ],
             "type": "string"
           },
