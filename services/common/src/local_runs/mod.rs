@@ -6,6 +6,7 @@
 //! - [`lease`]: the fenced lease every write under a run carries.
 //! - [`gate`]: the upload gate.
 //! - [`store`]: where it is all kept.
+//! - [`notify`], [`send`], [`links`]: telling the person, once per change.
 //!
 //! The wire types and the rules shared with the runner are in the
 //! `runner-api` crate, re-exported here as [`api`].
@@ -14,8 +15,11 @@ pub mod fix_router;
 pub mod gate;
 pub mod learning;
 pub mod lease;
+pub mod links;
 pub mod notify;
+pub mod push;
 pub mod route;
+pub mod send;
 pub mod store;
 
 pub use runner_api as api;

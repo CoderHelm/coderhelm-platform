@@ -12,6 +12,8 @@ pub mod dash;
 mod e2e;
 pub mod mcp;
 #[cfg(test)]
+mod notify_e2e;
+#[cfg(test)]
 pub mod openapi;
 pub mod runner;
 #[cfg(test)]
@@ -79,6 +81,27 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "PUT",
         "/local-runs/notifications",
         "dash::save_notifications",
+    ),
+    (
+        "GET",
+        "/local-runs/notifications/health",
+        "dash::notify_health",
+    ),
+    (
+        "POST",
+        "/local-runs/notifications/test",
+        "dash::notify_test",
+    ),
+    ("GET", "/local-runs/push/key", "dash::push_key"),
+    (
+        "POST",
+        "/local-runs/push/subscriptions",
+        "dash::push_subscribe",
+    ),
+    (
+        "DELETE",
+        "/local-runs/push/subscriptions/:id",
+        "dash::push_forget",
     ),
     ("POST", "/local-runs/send-link", "dash::send_link"),
     ("POST", "/local-runs/ask-admin", "dash::ask_admin"),

@@ -1,0 +1,1291 @@
+//! The one sender of local runs' notifications. The gateway (a question, a
+//! limit, a start, a refused upload) and the worker (a plan, a pull
+//! request, a fix, a move to the cloud) both tell a person through [`tell`],
+//! so every moment gets the same choices, dedupe, links and emails.
+//!
+//! - **Once per state change.** [`tell`] first claims
+//!   `LOCAL_SENT#<key>` (`runner_api::notify::key`) with a conditional put:
+//!   a second tell of the same change (the question asked, then the round
+//!   parked on it) does nothing.
+//! - **Desktop.** One notice for all the person's machines
+//!   (`LOCAL_NOTICE#<person>#<key>`), never deleted when read: each machine
+//!   that polls gets it until it acknowledges it ([`offer`]), for
+//!   [`OFFER_AGAIN_SECS`]. A check queued for then ([`check`]) marks it
+//!   undelivered when no machine showed it, and emails it if the moment
+//!   allows. Moments of one run within [`BATCH_SECS`] that no machine took
+//!   yet become one notice.
+//! - **Email.** `LOCAL_MAILED#<key>` claims each email once; 3 tries with a
+//!   backoff; an unsubscribe header that turns off email for that moment
+//!   only; HTML and text from the `local_moment` template.
+//! - **Quiet hours.** What they hold goes to the digest, or, with the digest
+//!   off, waits for their end (a pending record and a check queued for
+//!   then, [`release`]).
+//! - **Health.** Each channel's last delivery and last failure
+//!   (`LOCAL_HEALTH#<person>`) for the settings page.
+
+use std::collections::{BTreeMap, HashMap};
+
+use aws_sdk_dynamodb::types::AttributeValue;
+use chrono::Utc;
+use runner_api::notify::{
+    self as wire, Channel, ChannelHealth, DesktopHealth, Moment, Notice, NoticeAck, BATCH_SECS,
+    OFFER_AGAIN_SECS,
+};
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+use super::links::{self, Page};
+use super::notify::{self as nt, Pending, NOTICE_PREFIX};
+
+const SENT_PREFIX: &str = "LOCAL_SENT#";
+const MAILED_PREFIX: &str = "LOCAL_MAILED#";
+const HEALTH_PREFIX: &str = "LOCAL_HEALTH#";
+/// How long a notice record is kept (its delivery shows on the settings
+/// page meanwhile).
+const NOTICE_DAYS: i64 = 2;
+/// A dedupe claim lasts this long.
+const CLAIM_DAYS: i64 = 30;
+/// The unsubscribe purpose of a moment's email: `local_moment:<moment>`.
+pub const MOMENT_PURPOSE: &str = "local_moment:";
+/// Email tries, and the wait before each retry.
+pub const EMAIL_TRIES: usize = 3;
+
+/// What the sender works with: the same on the gateway and the worker.
+pub struct Ctx<'a> {
+    pub dynamo: &'a aws_sdk_dynamodb::Client,
+    /// The settings table (choices, notices, pending records, claims).
+    pub table: &'a str,
+    /// The users table (the person's email address).
+    pub users_table: &'a str,
+    pub mail: crate::mail::Sender<'a>,
+    pub sqs: &'a aws_sdk_sqs::Client,
+    /// The worker's queue the delivery checks go to (empty: none queued).
+    pub queue_url: &'a str,
+    /// Signs the unsubscribe links (empty: no email).
+    pub jwt_secret: &'a str,
+    /// The app's address.
+    pub app_url: &'a str,
+    /// Milliseconds before the first email retry (doubled each time).
+    pub retry_ms: u64,
+    /// The deployment's secrets key, which seals the team's Web Push key.
+    /// `None`: this install doesn't send Web Push.
+    pub kms: Option<crate::mcp_credentials::Kms<'a>>,
+}
+
+/// One moment of one run, for one person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tell<'a> {
+    pub team: &'a str,
+    /// `USER#...`.
+    pub person: &'a str,
+    pub moment: Moment,
+    /// The fixed words' code (`runner_api::notify::KINDS`).
+    pub kind: &'a str,
+    pub ticket_key: &'a str,
+    pub run_id: &'a str,
+    pub round: u32,
+    /// What moved: the round's epoch, or 0.
+    pub version: u64,
+}
+
+impl Tell<'_> {
+    pub fn key(&self) -> String {
+        wire::key(self.run_id, self.round, self.moment, self.version)
+    }
+}
+
+/// What [`tell`] did.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Told {
+    /// The same change was told before: nothing sent.
+    pub duplicate: bool,
+    pub desktop: bool,
+    pub email: bool,
+    /// Pushed to at least one of the person's phones or browsers.
+    pub push: bool,
+    pub digest: bool,
+    /// Held for the end of quiet hours.
+    pub later: bool,
+}
+
+fn s(v: &str) -> AttributeValue {
+    AttributeValue::S(v.to_string())
+}
+fn n(v: i64) -> AttributeValue {
+    AttributeValue::N(v.to_string())
+}
+fn now() -> i64 {
+    Utc::now().timestamp()
+}
+fn rfc(t: i64) -> String {
+    chrono::DateTime::from_timestamp(t, 0)
+        .unwrap_or_default()
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+fn dynamo_err(e: impl std::error::Error + 'static) -> String {
+    aws_sdk_dynamodb::error::DisplayErrorContext(e).to_string()
+}
+
+/// Claims `sk` once (conditional put). True for the first claim; false when
+/// claimed before, or when the claim couldn't be written (nothing is sent
+/// twice).
+async fn claim(ctx: &Ctx<'_>, team: &str, sk: &str) -> bool {
+    ctx.dynamo
+        .put_item()
+        .table_name(ctx.table)
+        .item("pk", s(team))
+        .item("sk", s(sk))
+        .item("ttl", n(now() + CLAIM_DAYS * 86_400))
+        .condition_expression("attribute_not_exists(sk)")
+        .send()
+        .await
+        .is_ok()
+}
+
+/// Tell the person about a moment of their local run, on the channels
+/// their choices say now. Once per state change.
+pub async fn tell(ctx: &Ctx<'_>, t: &Tell<'_>) -> Told {
+    let mut told = Told::default();
+    if t.person.is_empty() || t.run_id.is_empty() {
+        return told;
+    }
+    let key = t.key();
+    if !claim(ctx, t.team, &format!("{SENT_PREFIX}{key}")).await {
+        told.duplicate = true;
+        return told;
+    }
+    let choices = nt::choices(ctx.dynamo, ctx.table, t.team, t.person).await;
+    let r = nt::route(&choices, t.moment, Utc::now());
+    let link_path = links::for_moment(t.moment, t.run_id).path();
+    for c in &r.now {
+        match c {
+            Channel::Desktop => match put_notice(ctx, t, &key).await {
+                Ok(()) => told.desktop = true,
+                Err(e) => warn!(run_id = t.run_id, error = %e, "Local runs: a notice wasn't kept"),
+            },
+            Channel::Email => {
+                told.email = email(
+                    ctx,
+                    t.team,
+                    t.person,
+                    &key,
+                    t.moment,
+                    t.kind,
+                    t.ticket_key,
+                    t.run_id,
+                )
+                .await
+                .is_ok();
+            }
+            Channel::Push => {
+                told.push = push(
+                    ctx,
+                    t.team,
+                    t.person,
+                    t.moment,
+                    t.kind,
+                    t.ticket_key,
+                    t.run_id,
+                )
+                .await;
+            }
+            Channel::Digest => {}
+        }
+    }
+    let pending = |channel: Channel, release_at: i64| Pending {
+        id: ulid::Ulid::new().to_string(),
+        person_id: t.person.to_string(),
+        moment: t.moment,
+        channel,
+        kind: t.kind.to_string(),
+        ticket_key: t.ticket_key.to_string(),
+        run_id: t.run_id.to_string(),
+        link: link_path.clone(),
+        at: now(),
+        key: key.clone(),
+        release_at,
+    };
+    if r.digest {
+        match nt::put_pending(ctx.dynamo, ctx.table, t.team, &pending(Channel::Digest, 0)).await {
+            Ok(()) => told.digest = true,
+            Err(e) => warn!(run_id = t.run_id, error = %e, "Local runs: a digest item wasn't kept"),
+        }
+    }
+    if let Some(at) = r.release_at {
+        let at = at.timestamp();
+        for c in &r.later {
+            if let Err(e) = nt::put_pending(ctx.dynamo, ctx.table, t.team, &pending(*c, at)).await {
+                warn!(run_id = t.run_id, error = %e, "Local runs: a held moment wasn't kept");
+            } else {
+                told.later = true;
+            }
+        }
+        if told.later {
+            queue(ctx, t.team, t.person, NoticeCheck::Release, at - now()).await;
+        }
+    }
+    told
+}
+
+// ── Desktop: notices offered until acknowledged ──────────────────────────
+
+/// A desktop notice as kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kept {
+    pub notice: Notice,
+    /// When it was first kept (epoch seconds).
+    pub at: i64,
+    /// Each machine's answer: `delivered`, or `failed: <reason>`.
+    #[serde(default)]
+    pub acks: BTreeMap<String, String>,
+    /// `open`, then `delivered`, `undelivered` or `fell_back: email`.
+    pub state: String,
+}
+
+impl Kept {
+    fn delivered(&self) -> bool {
+        self.acks.values().any(|v| v == "delivered")
+    }
+}
+
+fn notice_sk(person: &str, id: &str) -> String {
+    format!("{NOTICE_PREFIX}{person}#{id}")
+}
+
+async fn get_kept(ctx: &Ctx<'_>, team: &str, person: &str, id: &str) -> Option<(Kept, i64)> {
+    get_kept_in(ctx.dynamo, ctx.table, team, person, id).await
+}
+
+async fn get_kept_in(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    person: &str,
+    id: &str,
+) -> Option<(Kept, i64)> {
+    let i = dynamo
+        .get_item()
+        .table_name(table)
+        .key("pk", s(team))
+        .key("sk", s(&notice_sk(person, id)))
+        .consistent_read(true)
+        .send()
+        .await
+        .ok()?
+        .item?;
+    kept_of(&i)
+}
+
+fn kept_of(i: &HashMap<String, AttributeValue>) -> Option<(Kept, i64)> {
+    let k = serde_json::from_str::<Kept>(i.get("data")?.as_s().ok()?).ok()?;
+    let v = i
+        .get("v")
+        .and_then(|v| v.as_n().ok())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    Some((k, v))
+}
+
+/// Writes `k` over version `v` (0: a new record). False when it changed
+/// meanwhile.
+async fn put_kept(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    person: &str,
+    k: &Kept,
+    v: i64,
+) -> Result<bool, String> {
+    let data = serde_json::to_string(k).map_err(|e| e.to_string())?;
+    let q = dynamo
+        .put_item()
+        .table_name(table)
+        .item("pk", s(team))
+        .item("sk", s(&notice_sk(person, &k.notice.id)))
+        .item("data", s(&data))
+        .item("v", n(v + 1))
+        .item("ttl", n(k.at + NOTICE_DAYS * 86_400));
+    let q = if v == 0 {
+        q.condition_expression("attribute_not_exists(sk)")
+    } else {
+        q.condition_expression("v = :v")
+            .expression_attribute_values(":v", n(v))
+    };
+    match q.send().await {
+        Ok(_) => Ok(true),
+        Err(e) if format!("{e:?}").contains("ConditionalCheckFailed") => Ok(false),
+        Err(e) => Err(dynamo_err(e)),
+    }
+}
+
+/// Every notice kept for the person, every page.
+async fn all_kept(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    person: &str,
+) -> Result<Vec<(Kept, i64)>, String> {
+    Ok(nt::query_all(
+        dynamo,
+        table,
+        team,
+        &format!("{NOTICE_PREFIX}{person}#"),
+        None,
+    )
+    .await?
+    .iter()
+    .filter_map(kept_of)
+    .collect())
+}
+
+/// Keeps the desktop notice: added to a notice of the same run kept in the
+/// last minute that no machine took yet, or a new one.
+async fn put_notice(ctx: &Ctx<'_>, t: &Tell<'_>, key: &str) -> Result<(), String> {
+    let at = now();
+    for (mut k, v) in all_kept(ctx.dynamo, ctx.table, t.team, t.person).await? {
+        if k.notice.run_id == t.run_id
+            && k.state == "open"
+            && k.acks.is_empty()
+            && at - k.at <= BATCH_SECS
+            && k.notice.kind != t.kind
+        {
+            k.notice.also.push(t.kind.to_string());
+            if put_kept(ctx.dynamo, ctx.table, t.team, t.person, &k, v).await? {
+                return Ok(());
+            }
+            break;
+        }
+    }
+    let k = Kept {
+        notice: Notice {
+            id: key.to_string(),
+            kind: t.kind.to_string(),
+            ticket_key: t.ticket_key.to_string(),
+            run_id: t.run_id.to_string(),
+            link: links::for_moment(t.moment, t.run_id).url_on(ctx.app_url),
+            moment: Some(t.moment),
+            also: vec![],
+        },
+        at,
+        acks: BTreeMap::new(),
+        state: "open".into(),
+    };
+    put_kept(ctx.dynamo, ctx.table, t.team, t.person, &k, 0).await?;
+    queue(
+        ctx,
+        t.team,
+        t.person,
+        NoticeCheck::Offered { id: k.notice.id },
+        OFFER_AGAIN_SECS + 5,
+    )
+    .await;
+    Ok(())
+}
+
+/// The poll's side: records the machine's acknowledgements, then answers
+/// the notices it hasn't acknowledged yet, still offered. A machine that
+/// doesn't acknowledge (`acks_supported` false: a runner from before
+/// acknowledgements) is taken as having shown what it gets.
+pub async fn offer(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    person: &str,
+    device: &str,
+    machine_name: &str,
+    acks: &[NoticeAck],
+    acks_supported: bool,
+) -> Vec<Notice> {
+    for a in acks.iter().take(100) {
+        ack(dynamo, table, team, person, device, machine_name, a).await;
+    }
+    let t = now();
+    let Ok(all) = all_kept(dynamo, table, team, person).await else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (k, _) in all {
+        if k.state == "open" && t - k.at < OFFER_AGAIN_SECS && !k.acks.contains_key(device) {
+            if !acks_supported {
+                let a = NoticeAck {
+                    id: k.notice.id.clone(),
+                    shown: true,
+                    reason: String::new(),
+                };
+                ack(dynamo, table, team, person, device, machine_name, &a).await;
+            }
+            out.push(k.notice);
+        }
+    }
+    out
+}
+
+async fn ack(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    person: &str,
+    device: &str,
+    machine_name: &str,
+    a: &NoticeAck,
+) {
+    let answer = if a.shown {
+        "delivered".to_string()
+    } else {
+        format!(
+            "failed: {}",
+            crate::truncate_str(
+                if a.reason.is_empty() {
+                    "not shown"
+                } else {
+                    &a.reason
+                },
+                200
+            )
+        )
+    };
+    for _ in 0..3 {
+        let Some((mut k, v)) = get_kept_in(dynamo, table, team, person, &a.id).await else {
+            return;
+        };
+        if k.acks.get(device) == Some(&answer) {
+            return;
+        }
+        k.acks.insert(device.to_string(), answer.clone());
+        match put_kept(dynamo, table, team, person, &k, v).await {
+            Ok(true) => {
+                let what = k.notice.words().0;
+                let target = if machine_name.is_empty() {
+                    "a machine".to_string()
+                } else {
+                    machine_name.to_string()
+                };
+                if a.shown {
+                    health(
+                        dynamo,
+                        table,
+                        team,
+                        person,
+                        Channel::Desktop,
+                        Ok(&what),
+                        &target,
+                    )
+                    .await;
+                } else {
+                    let why = format!("{target}: {}", answer.trim_start_matches("failed: "));
+                    health(
+                        dynamo,
+                        table,
+                        team,
+                        person,
+                        Channel::Desktop,
+                        Err(&why),
+                        &target,
+                    )
+                    .await;
+                }
+                return;
+            }
+            Ok(false) => continue,
+            Err(e) => {
+                warn!(error = %e, "Local runs: a notice's acknowledgement wasn't kept");
+                return;
+            }
+        }
+    }
+}
+
+/// A machine said whether it can show notifications at all.
+pub async fn desktop_health(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    person: &str,
+    machine_name: &str,
+    h: &DesktopHealth,
+) {
+    if h.ok {
+        return;
+    }
+    let why = if h.reason.is_empty() {
+        "notifications didn't show"
+    } else {
+        &h.reason
+    };
+    health(
+        dynamo,
+        table,
+        team,
+        person,
+        Channel::Desktop,
+        Err(&format!("{machine_name}: {why}")),
+        machine_name,
+    )
+    .await;
+}
+
+// ── Checks the worker runs later ─────────────────────────────────────────
+
+/// A check queued for later (`WorkerMessage::LocalNotice`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "check", rename_all = "snake_case")]
+pub enum NoticeCheck {
+    /// The notice's offer is over: undelivered, emailed if it may be.
+    Offered { id: String },
+    /// Quiet hours may have ended: send what they held.
+    Release,
+}
+
+/// `WorkerMessage::LocalNotice`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoticeMessage {
+    pub team_id: String,
+    pub person: String,
+    #[serde(flatten)]
+    pub check: NoticeCheck,
+}
+
+/// The longest SQS delay.
+const MAX_HOP_SECS: i64 = 900;
+
+async fn queue(ctx: &Ctx<'_>, team: &str, person: &str, check: NoticeCheck, delay: i64) {
+    if ctx.queue_url.is_empty() {
+        return;
+    }
+    let msg = crate::messages::WorkerMessage::LocalNotice(NoticeMessage {
+        team_id: team.to_string(),
+        person: person.to_string(),
+        check,
+    });
+    let Ok(body) = serde_json::to_string(&msg) else {
+        return;
+    };
+    if let Err(e) = ctx
+        .sqs
+        .send_message()
+        .queue_url(ctx.queue_url)
+        .message_body(body)
+        .delay_seconds(delay.clamp(0, MAX_HOP_SECS) as i32)
+        .send()
+        .await
+    {
+        warn!(error = %aws_sdk_sqs::error::DisplayErrorContext(&e), "Local runs: a notice check wasn't queued");
+    }
+}
+
+/// The worker's side of a queued check.
+pub async fn check(ctx: &Ctx<'_>, m: &NoticeMessage) {
+    match &m.check {
+        NoticeCheck::Offered { id } => offered(ctx, &m.team_id, &m.person, id).await,
+        NoticeCheck::Release => release(ctx, &m.team_id, &m.person).await,
+    }
+}
+
+/// A notice's offer is over. Shown by a machine: delivered. Otherwise
+/// undelivered, and emailed when the moment may fall back to email.
+pub async fn offered(ctx: &Ctx<'_>, team: &str, person: &str, id: &str) {
+    let Some((mut k, v)) = get_kept(ctx, team, person, id).await else {
+        return;
+    };
+    if k.state != "open" {
+        return;
+    }
+    if now() - k.at < OFFER_AGAIN_SECS {
+        // Kept again meanwhile (a batch): check when its own offer ends.
+        queue(
+            ctx,
+            team,
+            person,
+            NoticeCheck::Offered { id: id.to_string() },
+            OFFER_AGAIN_SECS - (now() - k.at) + 5,
+        )
+        .await;
+        return;
+    }
+    if k.delivered() {
+        k.state = "delivered".into();
+        let _ = put_kept(ctx.dynamo, ctx.table, team, person, &k, v).await;
+        return;
+    }
+    let moment = k.notice.moment;
+    let fell_back = match moment {
+        Some(m) if m.email_fallback() => email(
+            ctx,
+            team,
+            person,
+            &k.notice.id,
+            m,
+            &k.notice.kind,
+            &k.notice.ticket_key,
+            &k.notice.run_id,
+        )
+        .await
+        .is_ok(),
+        _ => false,
+    };
+    k.state = if fell_back {
+        "fell_back: email".into()
+    } else {
+        "undelivered".into()
+    };
+    let _ = put_kept(ctx.dynamo, ctx.table, team, person, &k, v).await;
+    let why = if k.acks.is_empty() {
+        "No machine showed it within 10 minutes".to_string()
+    } else {
+        k.acks
+            .values()
+            .next()
+            .map(|a| a.trim_start_matches("failed: ").to_string())
+            .unwrap_or_default()
+    };
+    health(
+        ctx.dynamo,
+        ctx.table,
+        team,
+        person,
+        Channel::Desktop,
+        Err(&why),
+        "",
+    )
+    .await;
+}
+
+/// Sends what quiet hours held once they ended; checks again later when
+/// some still wait.
+pub async fn release(ctx: &Ctx<'_>, team: &str, person: &str) {
+    let Ok(items) = nt::pending(ctx.dynamo, ctx.table, team, person).await else {
+        return;
+    };
+    let t = now();
+    let mut next: Option<i64> = None;
+    for p in items.iter().filter(|p| p.release_at > 0) {
+        if p.release_at > t {
+            next = Some(next.map_or(p.release_at, |n| n.min(p.release_at)));
+            continue;
+        }
+        let key = if p.key.is_empty() {
+            p.id.clone()
+        } else {
+            p.key.clone()
+        };
+        let tl = Tell {
+            team,
+            person,
+            moment: p.moment,
+            kind: &p.kind,
+            ticket_key: &p.ticket_key,
+            run_id: &p.run_id,
+            round: 0,
+            version: 0,
+        };
+        match p.channel {
+            Channel::Desktop => {
+                if let Err(e) = put_notice(ctx, &tl, &key).await {
+                    warn!(error = %e, "Local runs: a held notice wasn't kept");
+                    continue;
+                }
+            }
+            Channel::Email => {
+                let _ = email(
+                    ctx,
+                    team,
+                    person,
+                    &key,
+                    p.moment,
+                    &p.kind,
+                    &p.ticket_key,
+                    &p.run_id,
+                )
+                .await;
+            }
+            Channel::Push => {
+                push(
+                    ctx,
+                    team,
+                    person,
+                    p.moment,
+                    &p.kind,
+                    &p.ticket_key,
+                    &p.run_id,
+                )
+                .await;
+            }
+            Channel::Digest => continue,
+        }
+        nt::delete_pending(ctx.dynamo, ctx.table, team, p).await;
+    }
+    if let Some(at) = next {
+        queue(ctx, team, person, NoticeCheck::Release, at - t).await;
+    }
+}
+
+// ── Email ────────────────────────────────────────────────────────────────
+
+/// The person's email address, when they are an active member.
+async fn email_of(ctx: &Ctx<'_>, team: &str, person: &str) -> Option<String> {
+    let i = ctx
+        .dynamo
+        .get_item()
+        .table_name(ctx.users_table)
+        .key("pk", s(team))
+        .key("sk", s(person))
+        .send()
+        .await
+        .ok()?
+        .item?;
+    let get = |k: &str| {
+        i.get(k)
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_default()
+    };
+    (get("status") != "invited" && !get("email").is_empty()).then(|| get("email"))
+}
+
+/// The headers of a one-click unsubscribe (RFC 8058).
+pub fn unsubscribe_headers(link: &str) -> Vec<(String, String)> {
+    vec![
+        ("List-Unsubscribe".into(), format!("<{link}>")),
+        (
+            "List-Unsubscribe-Post".into(),
+            "List-Unsubscribe=One-Click".into(),
+        ),
+    ]
+}
+
+/// The template's parameters for one moment's email.
+pub fn moment_params(
+    app: &str,
+    kind: &str,
+    ticket_key: &str,
+    link: &str,
+    unsubscribe: &str,
+) -> serde_json::Map<String, serde_json::Value> {
+    use crate::mail::templates::fit;
+    let (title, body) = wire::words(kind, ticket_key);
+    let line = format!("{title}. {}", body.trim_end_matches('.'));
+    let m = serde_json::json!({
+        "ticket": fit(ticket_key, 60),
+        "line": fit(&line, 200),
+        "link": links::absolute(app, link),
+        "settings": Page::Notifications.url_on(app),
+        "unsubscribe": unsubscribe,
+    });
+    m.as_object().cloned().unwrap_or_default()
+}
+
+/// One moment's email, once per key (`LOCAL_MAILED#<key>`), with 3 tries.
+#[allow(clippy::too_many_arguments)]
+pub async fn email(
+    ctx: &Ctx<'_>,
+    team: &str,
+    person: &str,
+    key: &str,
+    moment: Moment,
+    kind: &str,
+    ticket_key: &str,
+    run_id: &str,
+) -> Result<(), String> {
+    if ctx.jwt_secret.is_empty() {
+        return Err("no signing secret".into());
+    }
+    let Some(to) = email_of(ctx, team, person).await else {
+        return Err("no email address".into());
+    };
+    if !claim(ctx, team, &format!("{MAILED_PREFIX}{key}")).await {
+        return Ok(());
+    }
+    let token = crate::unsubscribe::sign(
+        ctx.jwt_secret,
+        team,
+        person,
+        &format!("{MOMENT_PURPOSE}{}", moment.code()),
+        now() + crate::unsubscribe::VALID_SECS,
+    );
+    let unsubscribe = crate::unsubscribe::url(&token);
+    let link = links::for_moment(moment, run_id).path();
+    let params = moment_params(ctx.app_url, kind, ticket_key, &link, &unsubscribe);
+    send_mail(
+        ctx,
+        team,
+        person,
+        &to,
+        "local_moment",
+        params,
+        &unsubscribe,
+        &wire::words(kind, ticket_key).0,
+    )
+    .await
+}
+
+/// Sends one local-run email with retries, and records it (Deliveries and
+/// the channel's health).
+#[allow(clippy::too_many_arguments)]
+async fn send_mail(
+    ctx: &Ctx<'_>,
+    team: &str,
+    person: &str,
+    to: &str,
+    template: &'static str,
+    params: serde_json::Map<String, serde_json::Value>,
+    unsubscribe: &str,
+    what: &str,
+) -> Result<(), String> {
+    let Some(rendered) = crate::mail::own_email_with_api(template, &params) else {
+        warn!(
+            team,
+            template, "Local runs: an email didn't pass its template's check"
+        );
+        return Err("the email didn't pass its template's check".into());
+    };
+    let mail = crate::mail::Mail {
+        kind: template.into(),
+        to: to.to_string(),
+        template,
+        params,
+        ses: crate::mail::SesBody::Simple {
+            subject: rendered.subject,
+            text: rendered.text,
+            html: Some(rendered.html),
+            headers: unsubscribe_headers(unsubscribe),
+        },
+    };
+    let mut wait = ctx.retry_ms;
+    let mut last = Err(String::new());
+    for attempt in 0..EMAIL_TRIES {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            wait = wait.saturating_mul(4);
+        }
+        let clock = crate::deliveries::Clock::start();
+        let sent = crate::mail::send(&ctx.mail, &mail).await;
+        crate::deliveries::record(
+            ctx.dynamo,
+            ctx.table,
+            team,
+            &crate::mail::delivery(template, to, &sent, clock.ms()),
+        )
+        .await;
+        match sent {
+            Ok(_) => {
+                last = Ok(());
+                break;
+            }
+            Err(e) => last = Err(e.message),
+        }
+    }
+    let target = to.to_string();
+    match &last {
+        Ok(()) => {
+            health(
+                ctx.dynamo,
+                ctx.table,
+                team,
+                person,
+                Channel::Email,
+                Ok(what),
+                &target,
+            )
+            .await
+        }
+        Err(e) => {
+            health(
+                ctx.dynamo,
+                ctx.table,
+                team,
+                person,
+                Channel::Email,
+                Err(e),
+                &target,
+            )
+            .await
+        }
+    }
+    last
+}
+
+// ── Web Push ─────────────────────────────────────────────────────────────
+
+/// The team's push key, when this install sends Web Push.
+pub async fn vapid(ctx: &Ctx<'_>, team: &str) -> Option<super::push::Vapid> {
+    let cipher = ctx
+        .kms
+        .as_ref()
+        .map(|k| k as &dyn crate::mcp_credentials::Cipher);
+    match super::push::vapid(ctx.dynamo, ctx.table, cipher, team).await {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(team, error = %e, "Local runs: the push key wasn't read");
+            None
+        }
+    }
+}
+
+/// Pushes a moment to every phone or browser of the person (2 tries
+/// each); a browser that unsubscribed is forgotten. True when one took it.
+#[allow(clippy::too_many_arguments)]
+async fn push(
+    ctx: &Ctx<'_>,
+    team: &str,
+    person: &str,
+    moment: Moment,
+    kind: &str,
+    ticket_key: &str,
+    run_id: &str,
+) -> bool {
+    let (title, body) = wire::words(kind, ticket_key);
+    let link = links::for_moment(moment, run_id).url_on(ctx.app_url);
+    push_payload(
+        ctx,
+        team,
+        person,
+        &super::push::Payload { title, body, link },
+        moment.urgent(),
+    )
+    .await
+    .is_ok()
+}
+
+async fn push_payload(
+    ctx: &Ctx<'_>,
+    team: &str,
+    person: &str,
+    p: &super::push::Payload,
+    urgent: bool,
+) -> Result<String, String> {
+    let subs = super::push::subscriptions(ctx.dynamo, ctx.table, team, person).await;
+    if subs.is_empty() {
+        return Err("No phone or browser has notifications on.".into());
+    }
+    let Some(v) = vapid(ctx, team).await else {
+        return Err("This install doesn't send notifications to phones.".into());
+    };
+    let subject = if ctx.app_url.starts_with("https://") {
+        ctx.app_url.trim_end_matches('/').to_string()
+    } else {
+        "mailto:notifications@coderhelm.invalid".to_string()
+    };
+    let name = |s: &super::push::Subscription| {
+        if s.label.is_empty() {
+            "A browser".to_string()
+        } else {
+            s.label.clone()
+        }
+    };
+    let mut ok: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    for s in &subs {
+        match super::push::push_one(ctx.mail.http, &v, &subject, s, p, urgent).await {
+            super::push::Pushed::Sent => ok.push(name(s)),
+            super::push::Pushed::Gone => {
+                super::push::forget(ctx.dynamo, ctx.table, team, person, &super::push::id_of(s))
+                    .await;
+                failed.push(format!(
+                    "{} turned notifications off, so it was removed",
+                    name(s)
+                ));
+            }
+            super::push::Pushed::Failed(why) => failed.push(format!("{}: {why}", name(s))),
+        }
+    }
+    let target = subs.iter().map(name).collect::<Vec<_>>().join(", ");
+    if !failed.is_empty() {
+        let why = failed.join("; ");
+        health(
+            ctx.dynamo,
+            ctx.table,
+            team,
+            person,
+            Channel::Push,
+            Err(&why),
+            &target,
+        )
+        .await;
+    }
+    if ok.is_empty() {
+        Err(failed.join("; "))
+    } else {
+        health(
+            ctx.dynamo,
+            ctx.table,
+            team,
+            person,
+            Channel::Push,
+            Ok(&p.title),
+            &target,
+        )
+        .await;
+        Ok(ok.join(", "))
+    }
+}
+
+// ── Send a test ──────────────────────────────────────────────────────────
+
+/// A test notification on `channel`: a desktop notice for the person's
+/// machines, or an email. Never deduplicated, never batched.
+pub async fn test(
+    ctx: &Ctx<'_>,
+    team: &str,
+    person: &str,
+    channel: Channel,
+) -> Result<String, String> {
+    match channel {
+        Channel::Desktop => {
+            let k = Kept {
+                notice: Notice {
+                    id: format!("test:{}", ulid::Ulid::new()),
+                    kind: "test".into(),
+                    ticket_key: String::new(),
+                    run_id: String::new(),
+                    link: Page::Notifications.url_on(ctx.app_url),
+                    moment: None,
+                    also: vec![],
+                },
+                at: now(),
+                acks: BTreeMap::new(),
+                state: "open".into(),
+            };
+            put_kept(ctx.dynamo, ctx.table, team, person, &k, 0).await?;
+            queue(
+                ctx,
+                team,
+                person,
+                NoticeCheck::Offered { id: k.notice.id },
+                OFFER_AGAIN_SECS + 5,
+            )
+            .await;
+            Ok("Sent to your machines. It shows within a minute on each one that's on.".into())
+        }
+        Channel::Email => {
+            if ctx.jwt_secret.is_empty() {
+                return Err("Email isn't set up on this install.".into());
+            }
+            let Some(to) = email_of(ctx, team, person).await else {
+                return Err("Your account has no email address.".into());
+            };
+            let token = crate::unsubscribe::sign(
+                ctx.jwt_secret,
+                team,
+                person,
+                &format!("{MOMENT_PURPOSE}test"),
+                now() + crate::unsubscribe::VALID_SECS,
+            );
+            let unsubscribe = crate::unsubscribe::url(&token);
+            let mut params = moment_params(
+                ctx.app_url,
+                "test",
+                "Test",
+                &Page::Notifications.path(),
+                &unsubscribe,
+            );
+            params.insert(
+                "line".into(),
+                "A test from your notification settings. Email from CoderHelm reaches you".into(),
+            );
+            send_mail(
+                ctx,
+                team,
+                person,
+                &to,
+                "local_moment",
+                params,
+                &unsubscribe,
+                "Test",
+            )
+            .await
+            .map(|_| format!("Sent to {to}."))
+            .map_err(|e| format!("Not sent: {e}"))
+        }
+        Channel::Push => {
+            let (title, body) = wire::words("test", "");
+            let p = super::push::Payload {
+                title,
+                body,
+                link: Page::Notifications.url_on(ctx.app_url),
+            };
+            push_payload(ctx, team, person, &p, false)
+                .await
+                .map(|to| format!("Sent to {to}."))
+        }
+        Channel::Digest => Err("The digest has no test: it goes at its time.".into()),
+    }
+}
+
+// ── Health ───────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Health {
+    #[serde(default)]
+    channels: BTreeMap<String, ChannelHealth>,
+}
+
+/// Records a delivery (`Ok(what)`) or a failure (`Err(why)`) on a channel.
+async fn health(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    person: &str,
+    channel: Channel,
+    result: Result<&str, &str>,
+    target: &str,
+) {
+    let sk = format!("{HEALTH_PREFIX}{person}");
+    let mut h = read_health_in(dynamo, table, team, person).await;
+    let c = h.channels.entry(channel.code().to_string()).or_default();
+    c.channel = channel.code().to_string();
+    if !target.is_empty() {
+        c.target = target.to_string();
+    }
+    let at = rfc(now());
+    match result {
+        Ok(what) => {
+            c.state = "delivered".into();
+            c.last_ok_what = crate::truncate_str(what, 120).to_string();
+            c.last_ok_at = at;
+        }
+        Err(why) => {
+            c.state = "failed".into();
+            c.last_fail_reason = crate::truncate_str(why, 200).to_string();
+            c.last_fail_at = at;
+        }
+    }
+    let Ok(data) = serde_json::to_string(&h) else {
+        return;
+    };
+    let _ = dynamo
+        .put_item()
+        .table_name(table)
+        .item("pk", s(team))
+        .item("sk", s(&sk))
+        .item("data", s(&data))
+        .send()
+        .await;
+}
+
+async fn read_health_in(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    person: &str,
+) -> Health {
+    dynamo
+        .get_item()
+        .table_name(table)
+        .key("pk", s(team))
+        .key("sk", s(&format!("{HEALTH_PREFIX}{person}")))
+        .send()
+        .await
+        .ok()
+        .and_then(|o| o.item)
+        .and_then(|i| i.get("data").and_then(|v| v.as_s().ok()).cloned())
+        .and_then(|d| serde_json::from_str(&d).ok())
+        .unwrap_or_default()
+}
+
+/// Each channel's last delivery and failure, for the settings page.
+pub async fn read_health(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    person: &str,
+) -> Vec<ChannelHealth> {
+    let h = read_health_in(dynamo, table, team, person).await;
+    [Channel::Desktop, Channel::Push, Channel::Email]
+        .iter()
+        .map(|c| {
+            h.channels.get(c.code()).cloned().unwrap_or(ChannelHealth {
+                channel: c.code().to_string(),
+                state: "none".into(),
+                ..Default::default()
+            })
+        })
+        .collect()
+}
+
+/// The notices kept for a person (tests and the settings page's history).
+pub async fn kept(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    person: &str,
+) -> Vec<Kept> {
+    all_kept(dynamo, table, team, person)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_moment_email_names_the_ticket_its_words_and_a_real_page() {
+        let app = crate::public_urls::app_url_from_env();
+        let app = app.trim_end_matches('/');
+        let p = moment_params(
+            app,
+            "fixed",
+            "ACME-412",
+            &Page::Run("run-1").path(),
+            &crate::unsubscribe::url("t.s"),
+        );
+        assert_eq!(
+            p["line"],
+            "ACME-412: fix pushed. CoderHelm checked the fix and pushed it to the pull request"
+        );
+        assert_eq!(p["link"], format!("{app}/runs/detail?id=run-1"));
+        assert!(links::page_of(p["link"].as_str().unwrap()).is_some());
+        assert!(links::page_of(p["settings"].as_str().unwrap()).is_some());
+        let r = crate::mail::own_email_with_api("local_moment", &p).expect("passes its template");
+        assert!(r.html.contains("ACME-412") && r.text.contains("ACME-412"));
+    }
+
+    #[test]
+    fn every_moment_email_passes_its_template() {
+        let app = crate::public_urls::app_url_from_env();
+        let app = app.trim_end_matches('/');
+        for k in wire::KINDS {
+            let p = moment_params(
+                app,
+                k,
+                "ACME-412",
+                "/runs/detail?id=r",
+                &crate::unsubscribe::url("t.s"),
+            );
+            assert!(
+                crate::mail::own_email_with_api("local_moment", &p).is_some(),
+                "{k}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_unsubscribe_header_is_one_click() {
+        let h = unsubscribe_headers("https://api.example/email/unsubscribe?t=x");
+        assert_eq!(h[0].1, "<https://api.example/email/unsubscribe?t=x>");
+        assert_eq!(h[1].1, "List-Unsubscribe=One-Click");
+    }
+
+    #[test]
+    fn a_check_message_reads_back() {
+        let m = crate::messages::WorkerMessage::LocalNotice(NoticeMessage {
+            team_id: "TEAM#acme".into(),
+            person: "USER#dana".into(),
+            check: NoticeCheck::Offered {
+                id: "r:1:needs_answer:2".into(),
+            },
+        });
+        let j = serde_json::to_string(&m).unwrap();
+        let back: crate::messages::WorkerMessage = serde_json::from_str(&j).unwrap();
+        assert!(matches!(
+            back,
+            crate::messages::WorkerMessage::LocalNotice(NoticeMessage {
+                check: NoticeCheck::Offered { .. },
+                ..
+            })
+        ));
+    }
+}

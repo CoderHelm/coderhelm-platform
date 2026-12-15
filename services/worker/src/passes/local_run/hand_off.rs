@@ -280,6 +280,18 @@ async fn offer(
         )
         .await;
     info!(run_id, person = %person.user_id, "Local runs: the run waits for the assignee's machine");
+    super::notice(
+        state,
+        &msg.team_id,
+        &person.user_id,
+        common::local_runs::api::machines::Moment::PlanReady,
+        "plan_ready",
+        &msg.ticket_id,
+        run_id,
+        FIRST_ROUND,
+        0,
+    )
+    .await;
     crate::passes::add_progress_note(
         state,
         &msg.team_id,
@@ -376,7 +388,49 @@ pub(crate) async fn write_round(
         tick: Tick::Check { epoch },
     };
     super::send_tick(state, &tick, super::next_check_delay(due_at(&w), at)).await;
+    tell_round(state, msg, run_id, brief, d, person, kind, epoch).await;
     Ok(())
+}
+
+/// What the person hears about a round offered to their machines: a fix
+/// round's cause, and when no machine of theirs is on, that work waits.
+#[allow(clippy::too_many_arguments)]
+async fn tell_round(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    brief: &Brief,
+    d: &Decision,
+    person: &super::Member,
+    kind: RoundKind,
+    epoch: u64,
+) {
+    use common::local_runs::api::machines::Moment;
+    let cause = match kind {
+        RoundKind::ReviewFix | RoundKind::HumanReview => {
+            Some((Moment::ReviewFindings, "review_findings_local"))
+        }
+        RoundKind::CiFix => Some((Moment::CiFailed, "ci_failed_local")),
+        _ => None,
+    };
+    let off = d
+        .device
+        .is_none()
+        .then_some((Moment::MachineOff, "machine_off"));
+    for (moment, words) in cause.into_iter().chain(off) {
+        super::notice(
+            state,
+            &msg.team_id,
+            &person.user_id,
+            moment,
+            words,
+            &msg.ticket_id,
+            run_id,
+            brief.round,
+            epoch,
+        )
+        .await;
+    }
 }
 
 #[cfg(test)]

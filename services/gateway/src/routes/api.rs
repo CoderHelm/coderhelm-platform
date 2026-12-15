@@ -5516,8 +5516,6 @@ pub async fn update_notification_prefs(
         .table_name(&state.config.settings_table_name)
         .item("pk", attr_s(&claims.team_id))
         .item("sk", attr_s(&sk))
-        .item("email_run_complete", attr_bool(prefs.email_run_complete))
-        .item("email_run_failed", attr_bool(prefs.email_run_failed))
         .item(
             "email_weekly_summary",
             attr_bool(prefs.email_weekly_summary),

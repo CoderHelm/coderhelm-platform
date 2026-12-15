@@ -2,10 +2,12 @@
 //! each person whose digest is on and due (their `digest.at`, in their time
 //! zone, once a local day) gets one email with what waited for it
 //! (`notify::Pending` with channel digest), oldest first, then those are
-//! gone. Nothing pending, no email. Push records stay for a push sender.
+//! gone. Nothing pending, no email. Every link comes from
+//! `common::local_runs::links`, made absolute once.
 
 use chrono::{DateTime, Utc};
-use common::local_runs::api::machines::{Channel, LocalNotify, Moment};
+use common::local_runs::api::machines::{Channel, LocalNotify};
+use common::local_runs::links::{self, Page};
 use common::local_runs::notify::{self, Pending};
 use tracing::{info, warn};
 
@@ -45,19 +47,11 @@ pub(crate) fn due(n: &LocalNotify, last_sent: &str, now: DateTime<Utc>) -> bool 
 
 /// The fixed line for a moment.
 pub(crate) fn line(p: &Pending) -> String {
-    let what = match (p.moment, p.kind.as_str()) {
-        (_, "moved_to_cloud") => "moved to CoderHelm's cloud",
-        (_, "check_failed") => "didn't pass CoderHelm's checks",
-        (_, "upload_refused") => "the upload was refused",
-        (Moment::PrReady, _) => "pull request ready",
-        (Moment::Fixed, _) => "a fix round landed",
-        (Moment::Failed, _) => "the run stopped",
-        (Moment::NeedsAnswer, _) => "waiting for your answer",
-        (Moment::Limit, _) => "waiting for your Claude plan to reset",
-        (Moment::PlanReady, _) => "the plan is ready",
-        (Moment::Started, _) => "started on your machine",
-    };
-    format!("{}: {what}", p.ticket_key)
+    format!(
+        "{}: {}",
+        p.ticket_key,
+        common::local_runs::api::notify::phrase(&p.kind)
+    )
 }
 
 /// The template's parameters for the items.
@@ -72,21 +66,21 @@ pub(crate) fn params(
     let mut m = json!({
         "team": fit(if team.is_empty() { "Your team" } else { team }, 80),
         "total": items.len(),
-        "link": format!("{app}/local-runs/"),
-        "settings": format!("{app}/local-runs/notifications/"),
+        "link": Page::ForYou.url_on(app),
+        "settings": Page::Notifications.url_on(app),
         "unsubscribe": unsubscribe,
     });
     for (i, p) in items.iter().take(LIST_MAX).enumerate() {
         let k = i + 1;
         m[format!("item{k}_title")] = json!(fit(&line(p), 200));
-        m[format!("item{k}_link")] = json!(format!("{app}{}", p.link));
+        m[format!("item{k}_link")] = json!(links::absolute(app, &p.link));
     }
     m.as_object().cloned().unwrap_or_default()
 }
 
-/// Sends one of the local-run emails (`template`) to the person, with a
-/// signed unsubscribe link for the local-run emails (one switch for the
-/// digest and the single moments). `params` gets the link. True when sent.
+/// Sends the digest (`template`) to the person, with a signed unsubscribe
+/// link that turns off the digest only. `params` gets the link. True when
+/// sent.
 pub(crate) async fn send_mail(
     state: &WorkerState,
     team: &str,
@@ -110,7 +104,7 @@ pub(crate) async fn send_mail(
     );
     let link = common::unsubscribe::url(&token);
     let p = params(&link);
-    let Some(email) = common::mail::own_email(template, &p) else {
+    let Some(email) = common::mail::own_email_with_api(template, &p) else {
         warn!(
             team,
             template, "Local runs: an email didn't pass its template's check"
@@ -144,56 +138,6 @@ pub(crate) async fn send_mail(
     sent.is_ok()
 }
 
-/// The parameters of one moment's email.
-pub(crate) fn moment_params(
-    p: &Pending,
-    app: &str,
-    unsubscribe: &str,
-) -> serde_json::Map<String, serde_json::Value> {
-    use common::mail::templates::fit;
-    let m = serde_json::json!({
-        "ticket": fit(&p.ticket_key, 60),
-        "line": fit(&line(p), 200),
-        "link": format!("{app}{}", p.link),
-        "settings": format!("{app}/local-runs/notifications/"),
-        "unsubscribe": unsubscribe,
-    });
-    m.as_object().cloned().unwrap_or_default()
-}
-
-const MAILED_PREFIX: &str = "LOCAL_MAILED#";
-
-/// One email for a moment of a run, once per run and moment: the first
-/// claim of `LOCAL_MAILED#<run>#<moment>` sends it.
-pub(crate) async fn moment_email(state: &WorkerState, team: &str, p: &Pending) {
-    let moment = serde_json::to_value(p.moment)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default();
-    let claimed = state
-        .dynamo
-        .put_item()
-        .table_name(&state.config.settings_table_name)
-        .item("pk", s(team))
-        .item("sk", s(&format!("{MAILED_PREFIX}{}#{moment}", p.run_id)))
-        .item(
-            "ttl",
-            aws_sdk_dynamodb::types::AttributeValue::N((p.at + 30 * 86_400).to_string()),
-        )
-        .condition_expression("attribute_not_exists(sk)")
-        .send()
-        .await
-        .is_ok();
-    if !claimed {
-        return;
-    }
-    let app = common::public_urls::app_url_from_env().trim_end_matches('/');
-    let _ = send_mail(state, team, &p.person_id, "local_moment", |unsubscribe| {
-        moment_params(p, app, unsubscribe)
-    })
-    .await;
-}
-
 /// The periodic tick: every team's pending digests.
 pub(crate) async fn sweep(state: &WorkerState) {
     let now = Utc::now();
@@ -207,36 +151,20 @@ pub(crate) async fn sweep(state: &WorkerState) {
 }
 
 async fn team_digests(state: &WorkerState, team: &str, now: DateTime<Utc>) -> usize {
-    // The people with anything pending.
-    let r = state
-        .dynamo
-        .query()
-        .table_name(&state.config.settings_table_name)
-        .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
-        .expression_attribute_values(":pk", s(team))
-        .expression_attribute_values(":p", s(notify::PENDING_PREFIX))
-        .projection_expression("sk")
-        .send()
-        .await;
-    let Ok(r) = r else {
-        return 0;
-    };
-    let mut people: Vec<String> = Vec::new();
-    for i in r.items() {
-        let sk = i
-            .get("sk")
-            .and_then(|v| v.as_s().ok())
-            .cloned()
-            .unwrap_or_default();
-        if let Some((person, _)) = sk
-            .trim_start_matches(notify::PENDING_PREFIX)
-            .rsplit_once('#')
-        {
-            if !people.iter().any(|p| p == person) {
-                people.push(person.to_string());
-            }
+    // The people with anything pending, every page.
+    let people = match notify::pending_people(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        team,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            warn!(team, error = %e, "Local runs: pending digest items unreadable");
+            return 0;
         }
-    }
+    };
     let mut sent = 0;
     for person in people {
         if person_digest(state, team, &person, now).await {
@@ -296,7 +224,7 @@ mod tests {
     use chrono::TimeZone;
 
     fn choices(at: &str, tz: &str) -> LocalNotify {
-        let mut n = LocalNotify::defaults(16);
+        let mut n = LocalNotify::defaults();
         n.digest.at = at.into();
         n.time_zone = tz.into();
         n
@@ -317,6 +245,8 @@ mod tests {
         assert!(!due(&off, "", now));
     }
 
+    use common::local_runs::api::machines::Moment;
+
     fn pending(moment: Moment, kind: &str) -> Pending {
         Pending {
             id: "01J".into(),
@@ -326,8 +256,10 @@ mod tests {
             kind: kind.into(),
             ticket_key: "SHOP-412".into(),
             run_id: "run-1".into(),
-            link: "/runs/run-1".into(),
+            link: Page::Run("run-1").path(),
             at: 0,
+            key: String::new(),
+            release_at: 0,
         }
     }
 
@@ -335,10 +267,10 @@ mod tests {
     fn items_are_ticket_keys_and_fixed_lines() {
         assert_eq!(
             line(&pending(Moment::PrReady, "finished")),
-            "SHOP-412: pull request ready"
+            "SHOP-412: pull request open"
         );
         assert_eq!(
-            line(&pending(Moment::Failed, "moved_to_cloud")),
+            line(&pending(Moment::MovedToCloud, "moved_to_cloud")),
             "SHOP-412: moved to CoderHelm's cloud"
         );
         let items: Vec<Pending> = (0..7).map(|_| pending(Moment::Fixed, "fixed")).collect();
@@ -349,22 +281,15 @@ mod tests {
             "https://helm.example.org/email/unsubscribe?t=x",
         );
         assert_eq!(p["total"], 7);
-        assert_eq!(p["item1_link"], "https://helm.example.org/runs/run-1");
-        assert!(p.contains_key("item5_title") && !p.contains_key("item6_title"));
-    }
-
-    #[test]
-    fn a_moment_email_names_the_ticket_and_a_fixed_line() {
-        let app = common::public_urls::app_url_from_env();
-        let app = app.trim_end_matches('/');
-        let p = moment_params(
-            &pending(Moment::Fixed, "fixed"),
-            app,
-            &format!("{app}/email/unsubscribe?t=x"),
+        // A real page, with the host once (gaps 5 and 6).
+        assert_eq!(
+            p["item1_link"],
+            "https://helm.example.org/runs/detail?id=run-1"
         );
-        assert_eq!(p["line"], "SHOP-412: a fix round landed");
-        assert_eq!(p["link"], format!("{app}/runs/run-1"));
-        assert!(common::mail::own_email("local_moment", &p).is_some());
+        for k in ["link", "settings", "item1_link"] {
+            assert!(links::page_of(p[k].as_str().unwrap()).is_some(), "{k}");
+        }
+        assert!(p.contains_key("item5_title") && !p.contains_key("item6_title"));
     }
 
     #[test]
@@ -378,6 +303,6 @@ mod tests {
             app,
             &format!("{app}/email/unsubscribe?t=x"),
         );
-        assert!(common::mail::own_email("local_digest", &p).is_some());
+        assert!(common::mail::own_email_with_api("local_digest", &p).is_some());
     }
 }

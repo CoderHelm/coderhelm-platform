@@ -277,6 +277,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "local_runs::dash::foryou",
             "local_runs::dash::learning",
             "local_runs::dash::notifications",
+            "local_runs::dash::notify_health",
+            "local_runs::dash::push_key",
         ],
     },
     // ── Members ─────────────────────────────────────────────────────
@@ -292,6 +294,9 @@ pub const CAPABILITIES: &[Capability] = &[
             "local_runs::dash::pause_machine",
             "local_runs::dash::remove_machine",
             "local_runs::dash::save_notifications",
+            "local_runs::dash::notify_test",
+            "local_runs::dash::push_subscribe",
+            "local_runs::dash::push_forget",
             "local_runs::dash::send_link",
             "local_runs::dash::ask_admin",
             "local_runs::dash::run_where",

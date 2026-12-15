@@ -1,7 +1,7 @@
 //! A small in-process stand-in for the AWS services sign-in calls (DynamoDB,
 //! Cognito and KMS) and the App map's (SQS messages it records, and S3
 //! objects kept in memory: put, get and head by key, with their content type,
-//! encoding and time), so tests run the real handlers end to end against
+//! encoding and time; SES emails, kept as a mail sink), so tests run the real handlers end to end against
 //! records they set up. It speaks the services' JSON protocols on a local
 //! port; the SDK clients are pointed at it with an endpoint override.
 //!
@@ -53,6 +53,8 @@ pub struct Store {
     cancel_transactions: std::sync::atomic::AtomicBool,
     /// SQS messages sent: `(queue url, body)`.
     sent: Mutex<Vec<(String, String)>>,
+    /// SES (v2) emails sent: each `SendEmail` request as sent.
+    emails: Mutex<Vec<Value>>,
     /// S3 objects by path (`/bucket/key`).
     objects: Mutex<HashMap<String, S3Object>>,
     /// Every DynamoDB call as IAM authorizes it: `(action, resource)`, the
@@ -118,6 +120,11 @@ impl Store {
             .unwrap()
             .get(&format!("/{bucket}/{key}"))
             .cloned()
+    }
+
+    /// The SES `SendEmail` requests made so far (the mail sink).
+    pub fn emails(&self) -> Vec<Value> {
+        self.emails.lock().unwrap().clone()
     }
 
     /// The bodies of the SQS messages sent so far.
@@ -351,6 +358,18 @@ async fn handle(
     } else {
         None
     };
+    // SES v2: every email is kept, none goes anywhere.
+    if target.is_empty() && method == Method::POST && uri.path() == "/v2/email/outbound-emails" {
+        let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let mut emails = store.emails.lock().unwrap();
+        emails.push(req);
+        return (
+            StatusCode::OK,
+            [("content-type", "application/json")],
+            json!({ "MessageId": format!("e-{}", emails.len()) }).to_string(),
+        )
+            .into_response();
+    }
     // S3: objects by path, kept in memory; a read of one not there is not found.
     if target.is_empty() && method == Method::PUT {
         let h = |k: &str| {

@@ -203,6 +203,7 @@ pub(crate) async fn route_round(
             reason = reason.as_str(),
             "Local runs: the fix round runs in the cloud"
         );
+        tell_cloud_round(state, team, run_id, &assignee, &rec, kind).await;
         return Routed::Cloud;
     }
     let a = super::assign(state, github, team, owner, repo, &assignee, "", None, false).await;
@@ -271,6 +272,38 @@ pub(crate) async fn route_round(
     )
     .await;
     Routed::Local
+}
+
+/// A fix round of a run that ran on the person's machine goes to the
+/// cloud: they hear its cause, and where it is fixed.
+async fn tell_cloud_round(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    person: &str,
+    rec: &common::local_runs::store::RunRecord,
+    kind: RoundKind,
+) {
+    use common::local_runs::api::machines::Moment;
+    if rec.executor != Executor::Local {
+        return;
+    }
+    let (moment, words) = match kind {
+        RoundKind::CiFix => (Moment::CiFailed, "ci_failed_cloud"),
+        _ => (Moment::ReviewFindings, "review_findings_cloud"),
+    };
+    super::notice(
+        state,
+        team,
+        person,
+        moment,
+        words,
+        &rec.ticket_key,
+        run_id,
+        rec.round + 1,
+        rec.lease.epoch,
+    )
+    .await;
 }
 
 async fn run_number(state: &WorkerState, team: &str, run: &str, field: &str) -> u32 {
