@@ -1,5 +1,7 @@
 //! A round's services against a scripted CLI: nothing here needs Docker.
 
+use std::sync::{Arc, Mutex};
+
 use super::docker::fake::FakeCli;
 use super::*;
 use runner_api::services::{Engine, EngineChoice};
@@ -648,4 +650,68 @@ fn real_docker_round() {
         .unwrap();
     assert!(String::from_utf8_lossy(&vols.stdout).trim().is_empty());
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A CI reproduction whose job needs Postgres, with "Run job steps in the
+/// job's own container" on: the services start first, and the step runs in
+/// the job's image on their network, reaching Postgres by its name.
+#[test]
+fn a_ci_step_runs_in_the_jobs_container_with_its_services() {
+    use runner_api::repro::{ReproBrief, ReproStep, Reproducible, ServiceNeed};
+    let cli = FakeCli::default();
+    cli.on(&["context", "ls"], 0, r#"{"Name":"desktop-linux","Current":true,"DockerEndpoint":"unix:///Users/dana/.docker/run/docker.sock"}"#, "");
+    cli.on(&["info"], 0, r#"{"Architecture":"aarch64"}"#, "");
+    cli.on(&["config"], 0, r#"{"services":{"postgres":{"image":"postgres:16","environment":{"POSTGRES_PASSWORD":"postgres"},"expose":["5432"]}}}"#, "");
+    cli.on(&["ps", "-a", "--format", "json"], 0, r#"{"Service":"postgres","Name":"ch-run1-2-postgres-1","State":"running","Health":"healthy","Publishers":[{"URL":"127.0.0.1","TargetPort":5432,"PublishedPort":55432}]}"#, "");
+    cli.on(&["network", "ls"], 0, "ch-run1-2_default\n", "");
+    let need = ServiceNeed {
+        name: "postgres".into(),
+        image: "postgres:16".into(),
+        env: [("POSTGRES_PASSWORD".to_string(), "postgres".to_string())].into(),
+        ..Default::default()
+    };
+    let (mut r, _) = round(Some(cli.clone()), &[], vec![need.job_service()]);
+    r.cfg.grant.job_container = true;
+    let svc = Arc::new(Mutex::new(r));
+    let brief = ReproBrief {
+        check: "test".into(),
+        job: "test".into(),
+        runs_on: vec!["ubuntu-latest".into()],
+        container: Some("node:22".into()),
+        services: vec![need],
+        failing_step: Some(ReproStep {
+            name: "Run unit tests".into(),
+            run: "pnpm test".into(),
+            shell: "bash -e {0}".into(),
+            ..Default::default()
+        }),
+        reproducible: Reproducible::Yes,
+        ..Default::default()
+    };
+    let scratch = std::env::temp_dir().join(format!("ch-step-{}", rand::random::<u32>()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut s = crate::repro::Session::new(
+        std::env::temp_dir(),
+        scratch.clone(),
+        "base",
+        Some(brief.clone()),
+        vec![],
+    );
+    // Without services for the round, the step says why it can't run.
+    assert!(
+        matches!(s.plan("", &[], true), Err(crate::repro::Refuse::Couldnt(w)) if w.contains("local services are off"))
+    );
+    s.services = Some(svc.clone());
+    let plan = s.plan("", &[], true).unwrap();
+    let a = plan.argv.join(" ");
+    assert!(a.starts_with("docker run --rm"), "{a}");
+    assert!(a.contains("--network ch-run1-2_default"));
+    assert!(
+        a.contains("-e DATABASE_URL=postgres://postgres:postgres@postgres:5432/postgres"),
+        "{a}"
+    );
+    assert!(a.contains("node:22 bash --noprofile --norc -eo pipefail"));
+    assert!(plan.shown.contains("in the job's container node:22"));
+    assert_eq!(cli.calls_with(&["up", "-d", "--wait"]).len(), 1);
+    let _ = std::fs::remove_dir_all(&scratch);
 }

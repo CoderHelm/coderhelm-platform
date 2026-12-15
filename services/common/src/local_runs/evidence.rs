@@ -223,7 +223,7 @@ fn first_skip_words(item: &Item) -> Option<&'static str> {
         SkipWhy::NeedsSecret => "needs the team's secrets",
         SkipWhy::NeedsOidc => "needs GitHub's sign-in to a cloud account",
         SkipWhy::NeedsGithubToken => "needs GitHub's token",
-        SkipWhy::NeedsServices => "needs services local runs don't start yet",
+        SkipWhy::NeedsServices => "needs services this machine doesn't start",
         SkipWhy::ChangedWorkflow => "comes from a workflow this pull request changed",
         other => other.words(),
     })
