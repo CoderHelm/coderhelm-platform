@@ -1981,10 +1981,9 @@ pub(crate) async fn finish_oidc(
 pub async fn methods(State(state): State<Arc<AppState>>) -> Response {
     let github = own_github_client(&state) || super::github_hybrid::available();
     let self_hosted = super::setup_checks::self_hosted();
-    let microsoft = super::oidc_signin::microsoft_ready(
-        state.secrets.microsoft_client_id.as_deref(),
-        state.secrets.microsoft_client_secret.as_deref(),
-    );
+    // The deployment's Entra app, or on self-hosted the organization's own
+    // (Settings, Sign-in, Microsoft).
+    let microsoft = super::entra_app::plain_ready(&state).await;
     let okta = super::oidc_signin::okta_available(&state).await;
     let m = oauth_signin::sign_in_methods(self_hosted, github, microsoft, okta);
     let mut v = serde_json::to_value(m).unwrap_or_default();

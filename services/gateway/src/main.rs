@@ -1195,6 +1195,23 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/sign-in/microsoft/enabled",
             put(routes::entra_sso::set_enabled),
         )
+        // The team's own Microsoft Entra app (routes::entra_app).
+        .route(
+            "/sign-in/microsoft/app",
+            get(routes::entra_app::app_get).delete(routes::entra_app::app_delete),
+        )
+        .route(
+            "/sign-in/microsoft/app/test",
+            post(routes::entra_app::app_test),
+        )
+        .route(
+            "/sign-in/microsoft/app/save",
+            post(routes::entra_app::app_save),
+        )
+        .route(
+            "/sign-in/microsoft/app/draft",
+            delete(routes::entra_app::app_discard_draft),
+        )
         .route(
             "/users/microsoft/link",
             get(routes::entra_sso::link_status)
@@ -2280,6 +2297,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/okta/test", get(routes::oidc_signin::okta_test_start))
         .route("/okta/link", get(routes::oidc_signin::link_begin))
         .route("/microsoft/test", get(routes::entra_sso::test_begin))
+        .route("/microsoft/app/test", get(routes::entra_app::test_begin))
         .route("/microsoft/link", get(routes::entra_sso::link_begin))
         .route("/sso/claim", get(routes::sso_claim::start))
         // An install's GitHub sign-in through CoderHelm's GitHub App comes

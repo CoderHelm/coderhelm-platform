@@ -1,12 +1,12 @@
 ---
 title: Sign in with Microsoft and Okta
-description: Set up Sign in with Microsoft (an Entra app registration) and Sign in with Okta (an Okta OIDC Web app), what each checks, which email CoderHelm trusts, and Require single sign-on with Okta or a team's own Microsoft Entra tenant.
+description: Set up Sign in with Microsoft (an Entra app registration, entered in Settings or the deployment's secret) and Sign in with Okta (an Okta OIDC Web app), what each checks, which email CoderHelm trusts, and Require single sign-on with Okta or a team's own Microsoft Entra tenant.
 order: 6.6
 ---
 
 CoderHelm signs people in with Microsoft (work, school and personal accounts) and with an organization's own Okta. Both use OpenID Connect with PKCE, run by CoderHelm's API itself, the way GitHub sign-in is. Neither replaces the rules in [Sign-in and people](./sign-in.md). Microsoft follows them like Google and GitHub: on a self-hosted install a person still needs an invite or an allowed email domain, and their member record is found by email. Okta never finds anyone by email: it signs in only a member who linked their Okta account themselves (below). The person's second factor is asked for after both.
 
-The sign-in page shows **Continue with Microsoft** and **Continue with Okta** only when they work (it asks the API, `GET /auth/methods`).
+The sign-in page shows **Continue with Microsoft** and **Continue with Okta** only when they work (it asks the API, `GET /auth/methods`). On a self-hosted install, Microsoft works once the organization's owner saved an Entra app in Settings, or the deployment's secret has one.
 
 ## What CoderHelm checks
 
@@ -28,13 +28,13 @@ When something fails, the person lands on the sign-in screen with one plain sent
 
 ## Sign in with Microsoft
 
-One app registration in Microsoft Entra serves every Microsoft account. Create it once per deployment.
+Register one app in Microsoft Entra. Its client ID and secret go in **Settings, Sign-in rules, Microsoft Entra** (step 4), or in the deployment's secret.
 
 ### 1. Register the app
 
 1. In the [Microsoft Entra admin center](https://entra.microsoft.com), open **Identity, Applications, App registrations** and choose **New registration**.
 2. **Name:** CoderHelm (people see it on Microsoft's consent page).
-3. **Supported account types:** *Accounts in any organizational directory (Any Microsoft Entra ID tenant, Multitenant) and personal Microsoft accounts (e.g. Skype, Xbox)*.
+3. **Supported account types:** for your organization only, *Accounts in this organizational directory only (Single tenant)*, then enter its tenant ID in Settings. For any work or school account, *Accounts in any organizational directory (Multitenant)*, entered as `organizations` on a self-hosted install. For the deployment's secret, the app may also take personal accounts: *... and personal Microsoft accounts (e.g. Skype, Xbox)*.
 4. **Redirect URI:** platform **Web**, address `<API URL>/auth/microsoft/callback`:
    - hosted CoderHelm: `https://api.coderhelm.com/auth/microsoft/callback`;
    - a self-hosted install: its own address, for example `https://coderhelm.example.com/auth/microsoft/callback` (the dashboard and API share one address; with no domain it is the `https://<id>.cloudfront.net` address).
@@ -56,7 +56,21 @@ API permissions: the default `User.Read` with `openid`, `email` and `profile` is
 
 ### 4. Give CoderHelm the client ID and secret
 
-They go in the deployment's secret in AWS Secrets Manager, next to the other keys (the same JSON that holds `jwt_secret` and `github_app_id`):
+Enter them in the dashboard, the way an Okta app is set up: nobody needs to touch AWS Secrets Manager.
+
+In **Settings, Sign-in rules, Microsoft Entra**, card **Your Microsoft Entra app (optional)** (on a self-hosted install, from the organization's team; admins prepare and test it, only the owner saves or removes it):
+
+1. **Tenant ID:** asked once on the page, shared with the **Require Microsoft** card: the tenant on the app's Overview, a GUID. On a self-hosted install it can also be `organizations`, for an app registered as multitenant that any work or school account may use. Never `common` or the personal-accounts tenant: an app saved here signs in work and school accounts only.
+2. **Client ID** (the Application (client) ID) and **Client secret** (the secret's Value). The secret is encrypted with the deployment's AWS KMS key before it is saved, exactly as an Okta client secret is, and is never shown again, sent back by the API or logged. Leave the box empty to keep the saved one while the tenant and Client ID stay the same.
+3. The section shows the **Redirect URI** to put in the app (with a **Copy** button): `<API URL>/auth/microsoft/callback`.
+4. Choose **Test sign-in**. Microsoft opens at the app's tenant and asks you to sign in again. CoderHelm runs every check a real sign-in makes: the code exchange with the secret, Microsoft's signing keys, the client ID, the nonce, an issuer that is exactly the tenant's (for `organizations`, the token's own work tenant), no guest accounts for a tenant GUID, and an email Microsoft vouches for (`xms_edov`). At exactly the organization's tenant, a passed test also counts as the tenant's own Test sign-in (below), so one test covers both. Nothing changes for anyone else. The test link works only in your own browser, signed in as you.
+5. The owner chooses **Save and turn on** within an hour of their own passed test. From the next sign-in on, Microsoft sign-in uses this app.
+
+Which app a sign-in uses: the team's own (on a self-hosted install, the organization's) when one is saved, else the deployment's from its secret, so an install that already has one keeps working. On a self-hosted install the organization's app serves both **Continue with Microsoft** and the trips through the organization's tenant (below). On hosted CoderHelm a team's own app is used for the trips through that team's tenant; the plain **Continue with Microsoft** button stays on CoderHelm's app, since it signs in people of every team.
+
+To rotate the secret, make a new one in **Certificates & secrets**, enter it in the same section, run **Test sign-in** and save; the saved app keeps working until then. Then delete the old secret in Entra. **Remove** takes the app out (and Microsoft sign-in goes back to the deployment's app, or off when there is none); it is refused while single sign-on with Microsoft is required. While it is required, a new app is saved only by the owner from their own session through the tenant, after their own Test sign-in with the new app as that same account. Every save, test, discard and removal is in the team's audit log (**Settings, Roles**).
+
+**Or in the deployment's secret.** The deployment's own app still works as before: the two keys in its secret in AWS Secrets Manager, next to the other keys (the same JSON that holds `jwt_secret` and `github_app_id`). Use this for an app that also takes personal Microsoft accounts.
 
 ```json
 { "microsoft_client_id": "<Application (client) ID>", "microsoft_client_secret": "<client secret Value>" }
@@ -65,9 +79,7 @@ They go in the deployment's secret in AWS Secrets Manager, next to the other key
 - **Hosted CoderHelm:** `coderhelm/prod/secrets` (the gateway reads `SECRETS_NAME`).
 - **A self-hosted install:** `coderhelm/<stage>/secrets`, or `<prefix>/secrets` for a custom prefix.
 
-Add the two keys to the JSON that is there (keep every other key), then redeploy or wait for the gateway to start a new instance. The sign-in page then shows **Continue with Microsoft**. The secret is never shown in the dashboard and never logged. To turn Microsoft sign-in off, remove the two keys.
-
-When the secret is near its expiry, make a new one in **Certificates & secrets**, replace `microsoft_client_secret`, then delete the old one in Entra.
+Add the two keys to the JSON that is there (keep every other key), then redeploy or wait for the gateway to start a new instance. To turn that app off, remove the two keys.
 
 ## Sign in with Okta
 
@@ -122,9 +134,9 @@ In **Settings, Sign-in rules**, beside **Require two-factor sign-in**, the owner
 
 ### The team's own Microsoft Entra tenant
 
-Sign in with Microsoft is one app for the whole deployment and finds people by email, which is fine as one way in among several. To make Microsoft the only way in, a team records its own tenant, so only its own directory's accounts count:
+Sign in with Microsoft finds people by email, which is fine as one way in among several. To make Microsoft the only way in, a team records its own tenant, so only its own directory's accounts count:
 
-1. In **Settings, Sign-in rules, Microsoft Entra**, the owner enters the tenant ID (Microsoft Entra admin center, Overview: a GUID) and, on hosted CoderHelm, the email domains the tenant signs people in for. The personal-accounts tenant is never accepted. Each domain is proven with the same DNS TXT record as an Okta domain (**Verify domains**).
+1. In **Settings, Sign-in rules, Microsoft Entra**, the owner enters the tenant ID (Microsoft Entra admin center, Overview: a GUID). The trip uses the team's own Entra app when one is saved (step 4 above; a single-tenant app must be for this same tenant), else the deployment's and, on hosted CoderHelm, the email domains the tenant signs people in for. The personal-accounts tenant is never accepted. Each domain is proven with the same DNS TXT record as an Okta domain (**Verify domains**).
 2. The owner chooses **Test sign-in**. Microsoft asks them to sign in through that tenant only (`login.microsoftonline.com/<tenant id>`), every check a real sign-in makes runs, and the token's issuer must be exactly the tenant's. Microsoft's email counts only with `xms_edov` true, as for every Microsoft sign-in.
 3. The owner turns it on. That needs their own Test sign-in within the last hour and, on hosted CoderHelm, every domain proven in DNS at that moment. Saving another tenant turns it off, needs a new test, and drops every member's link.
 4. Guests in the tenant (accounts another directory signs in, B2B) never count: a token whose `idp` names another directory, or with `acct` = 1, is refused. Each member links their own account in **Settings, Security, Microsoft**, from a session of theirs: a trip through the tenant that stores the tenant ID and the account's object ID on their member record. One account links to one member of a team. A sign-in through the team's tenant (the sign-in page starts it for a team that requires it) lands only on the member who linked exactly that tenant and object ID, never by email. Its session is held to the team on hosted CoderHelm, as an Okta session is, and is never a platform admin. It ends when the link changes or the tenant is turned off.
@@ -195,6 +207,7 @@ What the deployment's owner sets up once:
 | Entra app registration: multitenant and personal accounts, Web redirect URI `https://api.coderhelm.com/auth/microsoft/callback`, optional ID token claims `email` and `xms_edov` | Microsoft Entra admin center |
 | `microsoft_client_id` (Application (client) ID) | `coderhelm/prod/secrets` |
 | `microsoft_client_secret` (client secret Value) | `coderhelm/prod/secrets` |
+| A team's own Entra app | Nothing: each team's owner may add one in Settings |
 | Okta | Nothing: each team's admins set up their own in Settings |
 
 A staging deployment uses its own API address in the redirect URI (add it to the same registration, or make a second one) and its own `coderhelm/<stage>/secrets`.
