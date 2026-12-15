@@ -473,6 +473,7 @@ async fn brief_for(
         team_rules: fix_brief::team_rules(state, ticket).await,
         scope,
         limits: super::hand_off::limits(&policy.local_runs, commands),
+        brain: Default::default(),
     })
 }
 

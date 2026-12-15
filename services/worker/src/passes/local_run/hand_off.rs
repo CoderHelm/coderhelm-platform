@@ -240,7 +240,7 @@ async fn offer(
     } else {
         RoundKind::Answer
     };
-    let brief = Brief {
+    let mut brief = Brief {
         run_id: run_id.to_string(),
         round: FIRST_ROUND,
         kind,
@@ -264,7 +264,20 @@ async fn offer(
             .collect(),
         team_rules: rules,
         limits: limits(&policy.local_runs, commands),
+        brain: Default::default(),
     };
+    // What the round knows of the brain: the plan's reasons from the
+    // planner's own words, lessons, skills, the map and memories.
+    super::brain::fill(
+        state,
+        &t,
+        msg,
+        run_id,
+        &mut brief,
+        &person.github_login,
+        Some(&super::brain::PlanWords::of(plan)),
+    )
+    .await;
     write_round(
         state, &t, msg, run_id, &brief, d, policy, person, kind, None,
     )
@@ -332,6 +345,17 @@ pub(crate) async fn write_round(
     follow: Option<&FollowWork>,
 ) -> Result<(), String> {
     let team = &msg.team_id;
+    // A round written without the brain (a follow-up round) gets it here:
+    // the plan's parts from the first round, the rest read fresh.
+    let filled;
+    let brief = if brief.brain.is_empty() {
+        let mut b = brief.clone();
+        super::brain::fill(state, t, msg, run_id, &mut b, &person.github_login, None).await;
+        filled = b;
+        &filled
+    } else {
+        brief
+    };
     t.put_blob(&Tables::blob_key(team, run_id, brief.round, "brief"), brief)
         .await?;
     // The run's own ticket message, kept once for the cloud to go on from

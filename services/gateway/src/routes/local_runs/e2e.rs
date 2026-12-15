@@ -654,6 +654,7 @@ impl World {
                 model: String::new(),
                 commands: vec!["npx jest".into(), "npm run lint".into()],
             },
+            brain: Default::default(),
         };
         t.put_blob(&Tables::blob_key(TEAM, &self.run_id, 1, "brief"), &brief)
             .await

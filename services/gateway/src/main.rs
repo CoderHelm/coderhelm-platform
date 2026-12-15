@@ -1902,6 +1902,19 @@ fn build_app(state: Arc<AppState>) -> Router {
             get(routes::memory::list_memories).post(routes::memory::create_memory),
         )
         .route("/memories/agents", get(routes::memory::agent_profiles))
+        // Proposals from local runs: the Memory page's review list.
+        .route(
+            "/memories/proposals",
+            get(routes::memory_proposals::list_proposals).post(routes::memory_proposals::propose),
+        )
+        .route(
+            "/memories/proposals/:id/keep",
+            post(routes::memory_proposals::keep_proposal),
+        )
+        .route(
+            "/memories/proposals/:id/dismiss",
+            post(routes::memory_proposals::dismiss_proposal),
+        )
         // Agent permissions: rules, presets, switches, pause, sandbox lists,
         // the "test a call" box, approval cards and sign-in prompts.
         .route(
@@ -2080,6 +2093,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         // Local runs (routes::local_runs): a person's machines and
         // settings, the team's policy, a run's local side.
         .route("/local-runs/me", get(routes::local_runs::dash::me))
+        .route(
+            "/local-runs/plan",
+            get(routes::local_runs::dash_brain::plan),
+        )
         .route(
             "/local-runs/me/settings",
             put(routes::local_runs::dash::save_settings),

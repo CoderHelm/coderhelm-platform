@@ -4,6 +4,7 @@
 //! of Claude's reach.
 
 pub mod api;
+pub mod brain_prompt;
 pub mod claude;
 pub mod cli;
 pub mod crypto;

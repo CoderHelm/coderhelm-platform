@@ -24,6 +24,7 @@ pub mod lease;
 pub mod links;
 pub mod notify;
 pub mod push;
+pub mod proposals;
 pub mod repro;
 pub mod route;
 pub mod send;

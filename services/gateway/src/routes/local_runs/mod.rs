@@ -7,7 +7,11 @@
 //! The dashboard's contract is its own OpenAPI document,
 //! `docs/api/local-runs.openapi.json` ([`openapi`]).
 
+pub mod brain;
+#[cfg(test)]
+mod brain_tests;
 pub mod dash;
+pub mod dash_brain;
 #[cfg(test)]
 mod e2e;
 pub mod evidence;

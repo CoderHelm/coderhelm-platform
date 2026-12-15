@@ -31,6 +31,7 @@
 //! - [`commands`]: the first words no allowed command may start with.
 //! - [`summary`]: the words a fix round's tasks may carry.
 
+pub mod brain;
 pub mod commands;
 pub mod enrol;
 pub mod evidence;

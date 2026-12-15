@@ -302,6 +302,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "local_runs::dash::send_link",
             "local_runs::dash::ask_admin",
             "local_runs::dash::run_where",
+            "memory_proposals::propose",
             "local_runs::follow::run_follow_up",
             "local_runs::dash::run_held",
             "local_runs::dash::run_start",
@@ -790,6 +791,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "memory::create_memory",
             "memory::update_memory",
             "memory::delete_memory",
+            "memory_proposals::keep_proposal",
+            "memory_proposals::dismiss_proposal",
         ],
     },
     Capability {

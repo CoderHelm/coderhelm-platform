@@ -122,6 +122,21 @@ pub fn decide(msg: &Value) -> Decision {
                     args["questions"] = json!(qs);
                     Some(Seen::Asked(n))
                 }
+                // The brain tools' free text: the same secret scan, capped
+                // (`runner_api::brain`).
+                "deviate" | "propose_memory" | "ask_coderhelm" => {
+                    for (k, max) in [
+                        ("reason", runner_api::brain::DEVIATE_WHY_MAX),
+                        ("change", runner_api::brain::DEVIATE_WHY_MAX),
+                        ("text", runner_api::brain::PROPOSAL_MAX),
+                        ("question", runner_api::brain::ASK_QUESTION_MAX),
+                    ] {
+                        if let Some(v) = args[k].as_str().map(str::to_string) {
+                            args[k] = json!(scrub(&v, max));
+                        }
+                    }
+                    None
+                }
                 _ => None,
             };
             Decision::Relay(m, seen)
@@ -391,6 +406,20 @@ mod tests {
             panic!("ask relays")
         };
         assert!(!m.to_string().contains("AKIA"));
+        for (tool, key) in [
+            ("deviate", "reason"),
+            ("propose_memory", "text"),
+            ("ask_coderhelm", "question"),
+        ] {
+            let d = decide(&call(
+                tool,
+                json!({ key: "the token ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5 failed" }),
+            ));
+            let Decision::Relay(m, None) = d else {
+                panic!("{tool} relays")
+            };
+            assert!(!m.to_string().contains("ghp_"), "{tool}");
+        }
         assert!(matches!(
             decide(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})),
             Decision::Answer(None)
