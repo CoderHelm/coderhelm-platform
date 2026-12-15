@@ -413,6 +413,10 @@ pub fn brief_from(f: &JobFacts) -> Value {
     });
     let mut v = serde_json::to_value(brief).unwrap_or(Value::Null);
     if v.is_object() {
+        // The check's name as GitHub lists it on the pull request.
+        if !f.check.is_empty() {
+            v["check"] = json!(f.check);
+        }
         v["log_tail"] = json!(tail(&f.log));
     }
     v
@@ -634,14 +638,10 @@ pub struct SessionEvidence {
     /// `test_run`, the only kind a session sends.
     #[serde(default)]
     pub kind: Option<String>,
-    #[serde(default)]
-    pub pr: String,
+    /// The check it reproduces, such as `test (node 22)`.
     #[serde(default)]
     pub check: String,
     pub command: String,
-    /// The commit the person ran it on.
-    #[serde(default)]
-    pub commit: String,
     #[serde(default)]
     pub before: Option<RunResult>,
     pub after: RunResult,
@@ -1171,10 +1171,8 @@ mod tests {
     fn a_session_item_is_claudes_and_the_server_check_takes_it() {
         let e = SessionEvidence {
             kind: None,
-            pr: "acme/web#1287".into(),
             check: "test (node 22)".into(),
             command: "pnpm vitest run web/src/cart/SaveForLater.test.tsx".into(),
-            commit: "9c1e".into(),
             before: Some(RunResult {
                 exit: 1,
                 passed: Some(23),
@@ -1213,36 +1211,18 @@ mod tests {
 
     #[test]
     fn a_live_lease_of_anyone_else_is_writing() {
-        let mut rec = RunRecord {
-            run_id: "r".into(),
-            status: "running".into(),
-            executor: Executor::Local,
-            route_reason: None,
-            state: Some(LocalState::Running),
-            lease: common::local_runs::lease::Lease {
-                epoch: 4,
-                holder: "local:d1".into(),
-                until: 1_000,
-            },
-            round: 1,
-            kind: runner_api::run::RoundKind::CiFix,
-            seq: 0,
-            diff_hash: String::new(),
-            base_sha: String::new(),
-            device: "d1".into(),
-            person: "USER#dana".into(),
-            person_name: "Dana Ortiz".into(),
-            machine_name: String::new(),
-            fallback_at: 0,
-            resets_at: String::new(),
-            trust: String::new(),
-            gate: vec![],
-            rounds: vec![],
-            repo: "acme/web".into(),
-            ticket_key: "ACME-412".into(),
-            assignee_id: String::new(),
-            held_upload: String::new(),
-        };
+        let item: std::collections::HashMap<String, AttributeValue> = [
+            ("run_id", s("r")),
+            ("status", s("running")),
+            ("executor", s("local")),
+            ("lease_epoch", AttributeValue::N("4".into())),
+            ("lease_holder", s("local:d1")),
+            ("lease_until", AttributeValue::N("1000".into())),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let mut rec = RunRecord::from_item(&item);
         assert!(writing_now(&rec, "USER#dana", 900));
         assert!(
             !writing_now(&rec, "USER#dana", 1_001),

@@ -734,10 +734,8 @@ pub const TOOLS: &[Tool] = &[
                             "type": "object",
                             "properties": {
                                 "kind": { "type": "string", "enum": ["test_run"] },
-                                "pr": { "type": "string", "description": "The pull request, acme/web#1287." },
                                 "check": { "type": "string", "description": "The check it reproduces, such as test (node 22)." },
                                 "command": { "type": "string", "description": "The command as it was run." },
-                                "commit": { "type": "string", "description": "The commit it ran on (git rev-parse HEAD)." },
                                 "before": result.clone(),
                                 "after": result
                             },

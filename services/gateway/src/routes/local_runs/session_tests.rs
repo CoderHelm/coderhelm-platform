@@ -122,7 +122,6 @@ async fn seed_claimed(f: &fake_aws::Fake, state: &Arc<AppState>, run: &str) -> T
             model: String::new(),
             commands: vec![],
         },
-        ..Default::default()
     };
     t.put_blob(&Tables::blob_key(TEAM, run, 1, "brief"), &brief)
         .await
@@ -141,10 +140,8 @@ fn evidence(after_tail: &str) -> SessionEvidencePost {
         round: None,
         items: vec![SessionEvidence {
             kind: None,
-            pr: "larkspur/checkout#77".into(),
             check: "test (node 22)".into(),
             command: "pnpm vitest run src/cart.test.ts".into(),
-            commit: "1111111".into(),
             before: Some(RunResult {
                 exit: 1,
                 failed: Some(1),
@@ -167,7 +164,7 @@ async fn post_evidence(
     state: &Arc<AppState>,
     who: Claims,
     run: &str,
-    e: SessionEvidence,
+    e: SessionEvidencePost,
 ) -> (StatusCode, Value) {
     read(
         session::send_evidence(
