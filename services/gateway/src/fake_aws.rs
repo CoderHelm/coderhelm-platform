@@ -1,6 +1,6 @@
 //! A small in-process stand-in for the AWS services sign-in calls (DynamoDB,
 //! Cognito and KMS) and the App map's (SQS messages it records, and S3
-//! objects kept in memory: put, get and head by key, with their content type,
+//! objects kept in memory: put, get, head and delete by key, with their content type,
 //! encoding and time), so tests run the real handlers end to end against
 //! records they set up. It speaks the services' JSON protocols on a local
 //! port; the SDK clients are pointed at it with an endpoint override.
@@ -370,6 +370,10 @@ async fn handle(
             },
         );
         return (StatusCode::OK, [("etag", "\"stand-in\"")], "").into_response();
+    }
+    if target.is_empty() && method == Method::DELETE {
+        store.objects.lock().unwrap().remove(uri.path());
+        return StatusCode::NO_CONTENT.into_response();
     }
     if target.is_empty() && matches!(method, Method::GET | Method::HEAD) {
         let Some(o) = store.objects.lock().unwrap().get(uri.path()).cloned() else {

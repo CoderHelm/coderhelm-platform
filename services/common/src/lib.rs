@@ -916,3 +916,8 @@ mod tests {
 /// code; a plan grown up (milestones, sources, settings, forecast, decisions).
 pub mod voyage;
 pub mod voyage_store;
+/// Voyages: source text is data, never instructions (the fence and the
+/// instruction detector).
+pub mod voyage_fence;
+/// Voyages: from an idea, files, links or tickets to a breakdown.
+pub mod voyage_intake;
