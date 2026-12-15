@@ -167,7 +167,8 @@ pub fn decide(i: &Input<'_>) -> Decision {
     }
     let local_asked = i.over == Some(Override::Local) && i.override_by_assignee;
     let settings_on = i.settings.is_some_and(|s| {
-        s.on && !s.paused && s.repos.iter().any(|r| r.eq_ignore_ascii_case(i.repo))
+        s.on && !s.paused
+            && (s.repos.is_empty() || s.repos.iter().any(|r| r.eq_ignore_ascii_case(i.repo)))
     });
     if !settings_on && !local_asked {
         return Decision::cloud(RouteReason::NoRunner);
@@ -348,7 +349,10 @@ mod tests {
             ..priya()
         });
         assert_eq!(decide(&i).reason, RouteReason::PolicyDenied);
-        let off = PersonSettings::default();
+        let off = PersonSettings {
+            on: false,
+            ..settings()
+        };
         assert_eq!(decide(&input(&p, &off, &ms)).reason, RouteReason::NoRunner);
         assert_eq!(decide(&input(&p, &s, &[])).reason, RouteReason::NoRunner);
         let only_web = LocalRunsPolicy {
@@ -414,6 +418,25 @@ mod tests {
         busy.busy = 1;
         let d = decide(&input(&p, &s, &[busy]));
         assert_eq!((d.executor, d.device), (Executor::Local, None));
+    }
+
+    #[test]
+    fn a_fresh_person_is_on_for_every_repo_their_machine_has_ready() {
+        // Nothing saved yet: on, every repository the machine reports ready.
+        let fresh = PersonSettings::default();
+        assert!(fresh.on);
+        assert!(fresh.repos.is_empty());
+        let p = policy();
+        let ms = [machine("d", 5)];
+        let d = decide(&input(&p, &fresh, &ms));
+        assert_eq!(
+            (d.executor, d.device.as_deref()),
+            (Executor::Local, Some("d"))
+        );
+        // A repository the machine doesn't have ready waits, as any other.
+        let mut i = input(&p, &fresh, &ms);
+        i.repo = "larkspur/web";
+        assert_eq!(decide(&i).device, None);
     }
 
     #[test]

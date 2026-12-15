@@ -2966,14 +2966,14 @@
         "properties": {
           "on": {
             "type": "boolean",
-            "description": "\"Run my tickets on my machine\"."
+            "description": "\"Run my tickets on my machine\". On unless the person turned it off:\nnothing reaches a machine they haven't installed and allowed."
           },
           "repos": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "Repositories (`owner/name`) that run here."
+            "description": "Repositories (`owner/name`) that run here; empty: every repository\nthe machine reports ready."
           },
           "fixes": {
             "$ref": "#/components/schemas/FixChoice"

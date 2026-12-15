@@ -1011,3 +1011,85 @@ async fn people_rate_a_local_run_once_each() {
         .iter()
         .any(|i| i.to_string().contains("local_run_rated")));
 }
+
+#[tokio::test]
+async fn a_fresh_person_who_enrols_is_on_and_their_next_ticket_routes_to_the_machine() {
+    let (_f, state) = setup().await;
+    let t = super::tables(&state);
+    let team = claims(PRIYA, "member", Some("priya-raman")).team_id;
+    // A person with nothing saved (the fixture's settings removed).
+    state
+        .dynamo
+        .delete_item()
+        .table_name(&state.config.settings_table_name)
+        .key(
+            "pk",
+            aws_sdk_dynamodb::types::AttributeValue::S(team.clone()),
+        )
+        .key(
+            "sk",
+            aws_sdk_dynamodb::types::AttributeValue::S(format!(
+                "{}{PRIYA}",
+                common::local_runs::store::PERSON_PREFIX
+            )),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(t.settings_of(&team, PRIYA).await.unwrap().version, 0);
+    let (_tok, _refresh, device) = enrol(&state, "Priya's MacBook").await;
+    // Allowing the machine saved "on" for her.
+    let set = t.settings_of(&team, PRIYA).await.unwrap();
+    assert!(set.on);
+    assert_eq!(set.version, 1);
+    // The next labelled ticket: the router reads exactly these settings and
+    // this machine (as its heartbeat reports it).
+    let policy = runner_api::policy::LocalRunsPolicy::default();
+    let mut m = t
+        .device(&team, &device)
+        .await
+        .unwrap()
+        .unwrap()
+        .for_route(0);
+    m.last_seen = super::now();
+    m.ready_repos = vec!["larkspur/checkout".into()];
+    m.free_slots = 1;
+    m.claude_version = "2.1.352".into();
+    m.runner_version = "0.1.0".into();
+    let d = common::local_runs::route::decide(&common::local_runs::route::Input {
+        policy: Some(&policy),
+        repo: "larkspur/checkout",
+        assignee_name: "Priya Raman",
+        assignee: Some(common::local_runs::route::Assignee {
+            user_id: PRIYA.into(),
+            role: "member".into(),
+            github_linked: true,
+            can_read: true,
+        }),
+        settings: Some(&set),
+        machines: &[m],
+        now: super::now(),
+        ..Default::default()
+    });
+    assert_eq!(d.executor, runner_api::machines::Executor::Local);
+    assert_eq!(d.device.as_deref(), Some(device.as_str()));
+}
+
+#[tokio::test]
+async fn a_person_who_turned_it_off_stays_off_after_enrolling() {
+    let (_f, state) = setup().await;
+    let t = super::tables(&state);
+    let team = claims(PRIYA, "member", Some("priya-raman")).team_id;
+    let off = runner_api::machines::PersonSettings {
+        on: false,
+        ..Default::default()
+    };
+    // Priya saves "off" herself (over whatever the fixture saved).
+    let before = t.settings_of(&team, PRIYA).await.unwrap().version;
+    let w = t.save_settings(&team, PRIYA, &off, before).await.unwrap();
+    assert_eq!(w, common::local_runs::store::Write::Done);
+    enrol(&state, "Priya's MacBook").await;
+    let set = t.settings_of(&team, PRIYA).await.unwrap();
+    assert!(!set.on);
+    assert_eq!(set.version, before + 1);
+}

@@ -180,10 +180,12 @@ pub enum LimitChoice {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct PersonSettings {
-    /// "Run my tickets on my machine".
-    #[serde(default)]
+    /// "Run my tickets on my machine". On unless the person turned it off:
+    /// nothing reaches a machine they haven't installed and allowed.
+    #[serde(default = "yes")]
     pub on: bool,
-    /// Repositories (`owner/name`) that run here.
+    /// Repositories (`owner/name`) that run here; empty: every repository
+    /// the machine reports ready.
     #[serde(default)]
     pub repos: Vec<String>,
     #[serde(default)]

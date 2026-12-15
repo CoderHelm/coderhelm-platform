@@ -395,4 +395,63 @@ mod tests {
         assert!(NoBrain.stuck(&facts, 0).is_empty());
         assert!(NoBrain.suggest(&facts, 0).is_empty());
     }
+
+    #[test]
+    fn runs_on_is_filled_from_the_runs_local_state() {
+        // Running on the assignee's machine: who, where, and the plan task.
+        let r = RunsOn::of_record(
+            "local",
+            "assignee_runner",
+            "running",
+            "Priya's MacBook",
+            "Priya Raman",
+            2,
+            5,
+        )
+        .unwrap();
+        assert_eq!(r.executor, "local");
+        assert_eq!(r.machine_name.as_deref(), Some("Priya's MacBook"));
+        assert_eq!(r.person_name.as_deref(), Some("Priya Raman"));
+        assert_eq!((r.task, r.of), (Some(2), Some(5)));
+        assert!(!r.offline);
+        // Waiting for a machine that stopped reporting: offline.
+        let w = RunsOn::of_record(
+            "local",
+            "assignee_runner",
+            "waiting_for_machine",
+            "Priya's MacBook",
+            "Priya Raman",
+            0,
+            0,
+        )
+        .unwrap();
+        assert!(w.offline);
+        assert_eq!((w.task, w.of), (None, None));
+        // In the cloud: no machine or person named.
+        let c = RunsOn::of_record(
+            "cloud",
+            "override_cloud",
+            "",
+            "Priya's MacBook",
+            "Priya Raman",
+            2,
+            5,
+        )
+        .unwrap();
+        assert_eq!(c.executor, "cloud");
+        assert_eq!((c.machine_name, c.person_name, c.task), (None, None, None));
+        // A run local runs never touched carries none.
+        assert_eq!(RunsOn::of_record("", "", "", "", "", 0, 0), None);
+        let v = serde_json::to_value(&r).unwrap();
+        for k in [
+            "executor",
+            "machine_name",
+            "person_name",
+            "task",
+            "of",
+            "offline",
+        ] {
+            assert!(v.get(k).is_some(), "{k}");
+        }
+    }
 }

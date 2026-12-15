@@ -458,3 +458,88 @@ pub fn route_override_for(owner: &str, route: &str, assignee: Option<&str>) -> O
 }
 
 pub type Shared = Arc<AppState>;
+
+#[cfg(test)]
+mod give_route_tests {
+    use super::route_override_for;
+    use common::local_runs::route::{decide, Assignee, Input, Machine, Override};
+    use runner_api::machines::{Executor, PersonSettings};
+    use runner_api::policy::LocalRunsPolicy;
+
+    const NOW: i64 = 1_800_000_000;
+    const PRIYA: &str = "USER#priya";
+
+    fn machine() -> Machine {
+        Machine {
+            device_id: "priyas-macbook".into(),
+            last_seen: NOW - 5,
+            ready_repos: vec!["larkspur/checkout".into()],
+            free_slots: 1,
+            claude_version: "2.1.352".into(),
+            runner_version: "0.1.0".into(),
+            ..Default::default()
+        }
+    }
+
+    /// The give's `where`, as the Jira start reads it, then the run's
+    /// routing: the same two steps the gateway and the worker take.
+    fn route(giver: &str, choice: &str, settings_on: bool) -> (Executor, Option<String>) {
+        let over = route_override_for(giver, choice, Some(PRIYA));
+        let over = match over.as_deref() {
+            Some("cloud") => Some(Override::Cloud),
+            Some("local") => Some(Override::Local),
+            _ => None,
+        };
+        let policy = LocalRunsPolicy::default();
+        let settings = PersonSettings {
+            on: settings_on,
+            repos: vec!["larkspur/checkout".into()],
+            ..Default::default()
+        };
+        let machines = [machine()];
+        let d = decide(&Input {
+            policy: Some(&policy),
+            repo: "larkspur/checkout",
+            assignee_name: "Priya Raman",
+            assignee: Some(Assignee {
+                user_id: PRIYA.into(),
+                role: "member".into(),
+                github_linked: true,
+                can_read: true,
+            }),
+            settings: Some(&settings),
+            machines: &machines,
+            over,
+            override_by_assignee: over == Some(Override::Local),
+            now: NOW,
+            ..Default::default()
+        });
+        (d.executor, d.device)
+    }
+
+    #[test]
+    fn give_with_cloud_never_offers_to_a_machine() {
+        // Whoever gives it, and even with the assignee's machine ready and on.
+        assert_eq!(route(PRIYA, "cloud", true), (Executor::Cloud, None));
+        assert_eq!(route("USER#sam", "cloud", true), (Executor::Cloud, None));
+        assert_eq!(
+            route_override_for("USER#sam", "cloud", Some(PRIYA)).as_deref(),
+            Some("cloud")
+        );
+    }
+
+    #[test]
+    fn give_with_local_routes_to_the_givers_machine_when_they_are_the_assignee() {
+        // The assignee's own choice reaches their machine, even with the
+        // switch off for the rest of their tickets.
+        assert_eq!(
+            route(PRIYA, "local", false),
+            (Executor::Local, Some("priyas-macbook".into()))
+        );
+        // Someone else's "local" is not taken: the usual rule applies.
+        assert_eq!(route_override_for("USER#sam", "local", Some(PRIYA)), None);
+        assert_eq!(route("USER#sam", "local", false).0, Executor::Cloud);
+        // Anything else is no choice at all.
+        assert_eq!(route_override_for(PRIYA, "moon", Some(PRIYA)), None);
+    }
+}

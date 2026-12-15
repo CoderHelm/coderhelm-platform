@@ -851,6 +851,9 @@ pub async fn answer_consent(
         }
         Err(e) => return unavailable("Consent not saved", e),
     }
+    if body.allow {
+        turn_on_unless_chosen(&t, &claims.team_id, &claims.sub).await;
+    }
     t.audit(
         &claims.team_id,
         &claims.email,
@@ -864,6 +867,30 @@ pub async fn answer_consent(
     )
     .await;
     ok(consent_view(&next, &name, linked(&member), team.on()))
+}
+
+/// A machine the person just allowed takes their tickets: "Run my tickets
+/// on my machine" is turned on, unless the person saved a choice of their
+/// own before (a saved record keeps whatever they chose).
+pub async fn turn_on_unless_chosen(
+    t: &common::local_runs::store::Tables,
+    team: &str,
+    person: &str,
+) {
+    let set = match t.settings_of(team, person).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(error = %e, "Settings not read after a machine was allowed");
+            return;
+        }
+    };
+    if set.version > 0 {
+        return;
+    }
+    let on = runner_api::machines::PersonSettings { on: true, ..set };
+    if let Err(e) = t.save_settings(team, person, &on, 0).await {
+        tracing::warn!(error = %e, "Settings not turned on after a machine was allowed");
+    }
 }
 
 // ── Policy and the kill switch ─────────────────────────────────────────
