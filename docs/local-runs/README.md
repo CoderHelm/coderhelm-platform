@@ -48,7 +48,7 @@ brew install coderhelm/tap/coderhelm && coderhelm setup
 If your team runs CoderHelm on its own AWS account, your install serves the same script. Point it at your install:
 
 ```sh
-curl -fsSL https://coderhelm.larkspur.dev/runner/install.sh | sh -s -- --server https://coderhelm.larkspur.dev
+curl -fsSL https://coderhelm.larkspur.dev/api/runner/install.sh | sh -s -- --server https://coderhelm.larkspur.dev
 ```
 
 The runner still comes from CoderHelm's signed GitHub releases, never from your install, so nobody with access to an install can hand your machine a different program.
