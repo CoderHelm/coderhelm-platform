@@ -354,6 +354,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "plans::use_template",
             "voyages::set_priority",
             "voyages::create_voyage",
+            "voyages::turn_plan_into_voyage",
             "voyages::say",
             "voyages::answer",
             "voyages::add_source",

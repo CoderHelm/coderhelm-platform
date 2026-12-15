@@ -951,6 +951,40 @@ pub async fn create_voyage(
     crate::voyage_api::intake::create(&state, &claims, body).await
 }
 
+/// Turning a plan into a voyage.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
+pub struct FromPlan {
+    /// A new title; the plan's own title when missing.
+    #[serde(default)]
+    #[schema(example = json!("Saved addresses at checkout"))]
+    pub title: Option<String>,
+}
+
+/// POST /api/plans/:plan_id/voyage
+#[utoipa::path(post, path = "/api/plans/{plan_id}/voyage", tag = "Voyages", operation_id = "turnPlanIntoVoyage",
+    summary = "Turn a plan into a voyage",
+    description = "The plan becomes a voyage in place and keeps its id, so links and runs stay valid. \
+        Every task becomes an item in one milestone, with its order, files, ticket, acceptance \
+        criteria, covered criteria and runs; a task that is running keeps its run. The plan's \
+        success criteria become requirements and its decisions are kept. The voyage opens in \
+        `breakdown`, so you can split items and add milestones. Nothing is made in Jira or GitHub.",
+    params(("plan_id" = String, Path, description = "The plan's id.", example = "01JB8V0K3M5P7R9T1W3Y5A7C9E")),
+    request_body = FromPlan,
+    responses((status = 200, description = "The new voyage.", body = Voyage),
+        (status = 404, description = "No plan with this id in the team.", body = crate::openapi::ErrorBody),
+        (status = 409, description = "The plan is already a voyage.", body = crate::openapi::ErrorBody)),
+    security(("api_key" = ["plans"])))]
+pub async fn turn_plan_into_voyage(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Path(plan_id): Path<String>,
+    body: Option<Json<FromPlan>>,
+) -> Res<Voyage> {
+    claims.require_role(1)?;
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    crate::voyage_api::from_plan::turn(&state, &claims, &plan_id, body).await
+}
+
 /// GET /api/voyages/:voyage_id
 #[utoipa::path(get, path = "/api/voyages/{voyage_id}", tag = "Voyages", operation_id = "getVoyage",
     description = "One voyage: its forecast (a likely date and an 8 in 10 date), what needs a person, lanes, since yesterday, milestones, items, decisions, scope and sync. Model cost is in tokens.",

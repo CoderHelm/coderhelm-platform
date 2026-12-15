@@ -283,6 +283,7 @@ fn the_log_line_never_holds_a_spec_or_an_ideas_words() {
 fn api(state: &Arc<AppState>) -> McpApi {
     let routes = Router::new()
         .route("/voyages", get(r::list_voyages).post(r::create_voyage))
+        .route("/plans/:plan_id/voyage", post(r::turn_plan_into_voyage))
         .route("/voyages/:voyage_id", get(r::get_voyage))
         .route("/voyages/:voyage_id/answer", post(r::answer))
         .route(
@@ -385,6 +386,7 @@ fn args_for(tool: &str) -> Value {
         "voyage_new" => {
             json!({ "text": "Let signed-in shoppers reuse an address", "repos": ["acme/web"] })
         }
+        "voyage_from_plan" => json!({ "plan": "P1" }),
         "voyage_add_file" => {
             json!({ "voyage": "v1", "name": "spec.md", "content_type": "text/markdown", "text": "# Saved addresses\nShoppers pick a saved address." })
         }
@@ -401,10 +403,11 @@ fn args_for(tool: &str) -> Value {
     }
 }
 
-const VOYAGE_TOOLS: [&str; 11] = [
+const VOYAGE_TOOLS: [&str; 12] = [
     "voyage_list",
     "voyage_status",
     "voyage_new",
+    "voyage_from_plan",
     "voyage_add_file",
     "voyage_answer",
     "voyage_breakdown",

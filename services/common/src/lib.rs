@@ -919,10 +919,11 @@ pub mod voyage;
 /// instruction detector).
 pub mod voyage_fence;
 pub mod voyage_forecast;
+pub mod voyage_from_plan;
 /// Voyages: from an idea, files, links or tickets to a breakdown.
 pub mod voyage_intake;
-pub mod voyage_run;
 pub mod voyage_pm;
+pub mod voyage_run;
 pub mod voyage_store;
 
 /// Voyages' tickets in Jira and GitHub: Create, two-way sync, release.

@@ -665,6 +665,15 @@ pub struct PlanWithTasks {
     /// left to start or retry.
     #[schema(value_type = Option<StartEstimate>)]
     pub estimate: Option<common::plan_sync::Estimate>,
+    /// The voyage this plan became (the same id), when it became one. Open
+    /// it with `GET /api/voyages/{voyage_id}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = json!("01JB8V0K3M5P7R9T1W3Y5A7C9E"))]
+    pub voyage_id: Option<String>,
+    /// Set when the plan looks too big for one run: why, and which signals
+    /// said so. `POST /api/plans/{plan_id}/voyage` turns it into a voyage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voyage_suggestion: Option<common::voyage::VoyageSuggestion>,
 }
 
 /// GET /api/plans/:plan_id — get plan with all tasks.
@@ -711,9 +720,13 @@ pub async fn get_plan(
         return Err(StatusCode::NOT_FOUND);
     }
 
-    // Separate plan from tasks
+    // Separate plan from tasks (a voyage's milestone, source and question
+    // rows, and other plans whose ids start the same, are neither).
     let mut plan_data: Option<Plan> = None;
     let mut tasks: Vec<PlanTask> = Vec::new();
+    let own = format!("PLAN#{plan_id}");
+    let task_prefix = format!("{own}#TASK#");
+    let mut voyage_id: Option<String> = None;
 
     for item in items {
         let sk = item
@@ -722,9 +735,13 @@ pub async fn get_plan(
             .map(|s| s.as_str())
             .unwrap_or("");
 
-        if sk.contains("#TASK#") {
+        if sk.starts_with(&task_prefix) {
             tasks.push(task_of(item));
-        } else {
+        } else if sk == own {
+            if is_voyage(item) {
+                // The plan became a voyage: the plan page links to it.
+                voyage_id = Some(plan_id.clone());
+            }
             plan_data = Some(plan_of(item));
         }
     }
@@ -766,12 +783,30 @@ pub async fn get_plan(
         None
     };
 
+    // Too big for one run? Only from signals CoderHelm already has.
+    let voyage_suggestion = if voyage_id.is_some() || plan.state.as_deref() == Some("done") {
+        None
+    } else {
+        let open = tasks
+            .iter()
+            .filter(|t| !matches!(t.state.as_deref(), Some("merged") | Some("dropped")))
+            .count();
+        let repos: Vec<String> = plan
+            .repo
+            .iter()
+            .chain(tasks.iter().filter_map(|t| t.repo.as_ref()))
+            .cloned()
+            .collect();
+        common::voyage_from_plan::suggestion(open, &repos, estimate.as_ref().map(|e| e.runs_high))
+    };
     Ok(Json(PlanWithTasks {
         plan,
         tasks,
         criteria,
         needs,
         estimate,
+        voyage_id,
+        voyage_suggestion,
     }))
 }
 

@@ -41,6 +41,7 @@ pub(super) async fn run(api: &McpApi, c: &McpCaller, name: &str, args: &Value) -
         "voyage_list" => list(api, c, args).await,
         "voyage_status" => status(api, c, args).await,
         "voyage_new" => new(api, c, args).await,
+        "voyage_from_plan" => from_plan(api, c, args).await,
         "voyage_add_file" => add_file(api, c, args).await,
         "voyage_answer" => answer(api, c, args).await,
         "voyage_breakdown" => breakdown(api, c, args).await,
@@ -663,6 +664,23 @@ async fn new(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
         "repos": repos,
     });
     let v = send(api, c, Method::POST, "/api/voyages", Some(body)).await?;
+    Ok(intake_view(&v))
+}
+
+/// A plan grown into a voyage, as the breakdown it opens on.
+async fn from_plan(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
+    let Some(plan) = arg(args, "plan") else {
+        return Err("Give plan: the plan's id.".into());
+    };
+    let body = json!({ "title": arg(args, "title") });
+    let uri = format!("/api/plans/{}/voyage", q(plan));
+    let v = call(api, c, Method::POST, &uri, Some(body))
+        .await
+        .map_err(|e| match e.status {
+            404 => "CoderHelm found no plan like that in your team.".to_string(),
+            409 => "That plan is already a voyage: voyage_status shows it.".to_string(),
+            _ => failed(e),
+        })?;
     Ok(intake_view(&v))
 }
 

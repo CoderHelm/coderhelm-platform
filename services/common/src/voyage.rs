@@ -1513,6 +1513,38 @@ pub struct Voyage {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schema(example = json!("2026-12-22T16:40:00Z"))]
     pub done_at: String,
+    /// The plan this voyage grew from, when it was made from one. The voyage
+    /// keeps the plan's id, so links and runs to the plan still work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_from_plan: Option<MadeFromPlan>,
+}
+
+/// The plan a voyage was made from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct MadeFromPlan {
+    /// The plan's id (the voyage's own id: the plan became the voyage).
+    #[schema(example = json!("01JF2Q8V5K3M7R9T1W3Y5A7C9E"))]
+    pub plan_id: String,
+    /// The plan's title when it became a voyage.
+    #[schema(example = json!("Saved addresses at checkout"))]
+    pub title: String,
+    /// The plan chat the plan was written in, when it had one: the voyage
+    /// links to it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("01JF2QD4E6G8J0K2M4P6R8T0V2"))]
+    pub chat_id: String,
+}
+
+/// CoderHelm's suggestion that a plan is too big for one run and would do
+/// better as a voyage, with the signals that said so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct VoyageSuggestion {
+    /// The reason in plain words, naming what said so.
+    #[schema(example = json!("This plan touches 3 repositories and its 9 tasks are more than one run handles well."))]
+    pub reason: String,
+    /// The signals that fired: `tasks`, `repos`, `estimate`.
+    #[schema(example = json!(["tasks", "repos"]))]
+    pub signals: Vec<String>,
 }
 
 // ── Keys ────────────────────────────────────────────────────────────────────

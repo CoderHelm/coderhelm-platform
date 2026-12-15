@@ -4,6 +4,7 @@
 //! functions. Every read and write goes through [`common::voyage_store`].
 
 pub mod edits;
+pub mod from_plan;
 pub mod intake;
 pub mod run;
 pub mod tickets;
