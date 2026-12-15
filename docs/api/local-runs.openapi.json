@@ -1651,6 +1651,17 @@
           },
           "limits": {
             "$ref": "#/components/schemas/Limits"
+          },
+          "my_db": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MyDbRules",
+                "description": "The person's own dev database, when the team allows it and the\nperson turned it on for this machine: the hosts the runner may\nconnect to and the fields it hides. The connection itself never\nleaves the machine."
+              }
+            ]
           }
         }
       },
@@ -1755,6 +1766,22 @@
           "hold",
           "hold_until"
         ]
+      },
+      "Column": {
+        "type": "object",
+        "description": "A column of a query's answer: its name and type, never a value.",
+        "required": [
+          "name",
+          "type"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        }
       },
       "Command": {
         "oneOf": [
@@ -1872,6 +1899,89 @@
           }
         }
       },
+      "DataPolicy": {
+        "type": "object",
+        "description": "The team's data block of the `local_runs` policy. Everything is off\nuntil an admin turns it on.",
+        "properties": {
+          "team_sources": {
+            "type": "boolean",
+            "description": "\"Team data sources in local runs\": `db_query`, `logs_search` and\n`api_get` on the run token, run by the server."
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Source ids local runs may use; empty: every source the repository\nmay use in the cloud."
+          },
+          "infra_tools": {
+            "type": "boolean",
+            "description": "\"Infra tools in local runs\": [`INFRA_TOOLS`], read only."
+          },
+          "team_tools": {
+            "type": "boolean",
+            "description": "\"Team connections in local runs\": [`TEAM_TOOL`], read tools only."
+          },
+          "team_tool_connections": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Connection (server) ids runs may use; empty: every connection whose\ntools agents may use."
+          },
+          "own_databases": {
+            "type": "boolean",
+            "description": "\"People's own dev databases\"."
+          },
+          "allowed_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Hosts a dev database may be on: a name (`localhost`), a suffix\npattern (`*.dev.acme.internal`), an address or a range (`10.20.0.0/16`)."
+          },
+          "never_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Never these, whatever the allowed list says: a word any part of the\nname or its canonical name contains (`prod`), a suffix pattern, an\naddress or a range."
+          },
+          "engines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Engine"
+            },
+            "description": "Engines people may use; empty: Postgres and MySQL."
+          }
+        }
+      },
+      "DataSide": {
+        "type": "object",
+        "description": "The team's data rules, as the person's settings show them.",
+        "properties": {
+          "team_sources": {
+            "type": "boolean",
+            "description": "\"Team data sources in local runs\" is on."
+          },
+          "own_databases": {
+            "type": "boolean",
+            "description": "\"People's own dev databases\" is on."
+          },
+          "allowed_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "never_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "Differs": {
         "type": "object",
         "description": "\"Passed on the machine, failed in CI\": the two environments side by\nside and the likeliest difference.",
@@ -1976,6 +2086,14 @@
             }
           }
         }
+      },
+      "Engine": {
+        "type": "string",
+        "description": "A dev database engine.",
+        "enum": [
+          "postgres",
+          "mysql"
+        ]
       },
       "EnrolStart": {
         "type": "object",
@@ -2849,6 +2967,17 @@
           "file": {
             "type": "string",
             "description": "The name of the post's file part this item describes (refused for\nnow: [`FILES_NOT_TAKEN`])."
+          },
+          "query": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/QuerySummary",
+                "description": "`query_summary`: the shape of one query on the person's own dev\ndatabase (`crate::data::QuerySummary`), never a row."
+              }
+            ]
           }
         },
         "additionalProperties": false
@@ -3307,6 +3436,10 @@
             },
             "description": "Command shapes people may allow on their own machines (`make\ntest-integration *`). Empty: none. Never anything on the runner's\nhard-deny list (`crate::commands`): saving one is refused."
           },
+          "data": {
+            "$ref": "#/components/schemas/DataPolicy",
+            "description": "Team data sources, infra tools and team connections in local runs,\nand people's own dev databases. All off by default."
+          },
           "ci_reproduce": {
             "type": "boolean",
             "description": "CI fix rounds on a machine reproduce the failing check first (the\nrunner reads the failing job at the pull request's commit and runs\nits test step; secrets and cloud sign-ins never reach it)."
@@ -3531,6 +3664,42 @@
           "allow",
           "prefer"
         ]
+      },
+      "MyDbRules": {
+        "type": "object",
+        "description": "What the brief tells the runner about the person's own dev database:\npresent only when the team allows it and the person turned it on for\nthis machine.",
+        "required": [
+          "allowed_hosts",
+          "never_hosts",
+          "engines"
+        ],
+        "properties": {
+          "allowed_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "never_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "engines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Engine"
+            }
+          },
+          "hidden_fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The team's hidden field names (the same list the server's lookups\nhide), replaced before Claude sees a row."
+          }
+        }
       },
       "Narrow": {
         "type": "object",
@@ -3798,6 +3967,16 @@
           "preferred_machine": {
             "$ref": "#/components/schemas/PreferredMachine",
             "description": "Which machine gets new tickets."
+          },
+          "my_dev_database": {
+            "type": "object",
+            "description": "\"My own dev database\" on each machine (device id to on), within\nwhat the team allows. Off unless set.",
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           },
           "follow_ups": {
             "$ref": "#/components/schemas/FollowUps",
@@ -4165,6 +4344,47 @@
           "runner",
           "claude"
         ]
+      },
+      "QuerySummary": {
+        "type": "object",
+        "description": "The `query_summary` evidence item's fields: the shape of a query and\nits answer, never a row.",
+        "required": [
+          "source",
+          "shape",
+          "rows",
+          "ms"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "description": "`mine` (the person's own dev database) or `team:<source id>`."
+          },
+          "shape": {
+            "type": "string",
+            "description": "The query with every literal replaced by `?`."
+          },
+          "rows": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "columns": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Column"
+            }
+          },
+          "ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "engine": {
+            "type": "string",
+            "description": "The engine, for `mine`."
+          }
+        },
+        "additionalProperties": false
       },
       "Queue": {
         "type": "string",
@@ -5386,6 +5606,10 @@
             "format": "int32",
             "description": "Minutes before the cloud takes a run whose machine is offline;\nabsent under `wait`.",
             "minimum": 0
+          },
+          "data": {
+            "$ref": "#/components/schemas/DataSide",
+            "description": "What the team allows for data from local runs."
           }
         }
       },

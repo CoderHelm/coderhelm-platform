@@ -419,6 +419,7 @@ mod tests {
             }],
             comments: INJECTED_COMMENT.into(),
             ci_log: INJECTED_LOG.into(),
+            ..Default::default()
         });
         let p = build(&b);
         let out = outside_fences(&p);
