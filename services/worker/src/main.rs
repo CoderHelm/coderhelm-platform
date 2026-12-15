@@ -1284,6 +1284,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 error!("Billing event failed: {e}");
             }
         }
+        models::WorkerMessage::VoyageRead(msg) => {
+            info!(team_id = %msg.team_id, voyage = %msg.voyage_id, "Voyage read");
+            passes::voyage_read::run(&state, msg).await;
+        }
         models::WorkerMessage::PlanWake(msg) => {
             let started = passes::plan_wake::wake_team(&state, &msg.team_id, None).await;
             info!(team_id = %msg.team_id, started, "Plan wake");
@@ -1300,6 +1304,9 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             None => info!("Billing sweep: billing doesn't apply here"),
         },
         models::WorkerMessage::DlqCleanup => {
+            // The daily tick also deletes ended voyages' sources past retention.
+            let deleted = passes::voyage_read::sweep(&state).await;
+            info!(deleted, "Voyage sources past retention deleted");
             info!("DLQ cleanup");
             match passes::dlq_cleanup::run(&state).await {
                 Ok(report) => info!(
