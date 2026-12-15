@@ -80,7 +80,10 @@ async fn an_idea_gets_what_coderhelm_found_then_four_questions() {
     .0;
     assert_eq!(v.state, VoyageState::Describing);
     assert_eq!(v.title, "Saved addresses at checkout");
-    assert_eq!(v.repos, vec!["acme/web".to_string(), "acme/api".to_string()]);
+    assert_eq!(
+        v.repos,
+        vec!["acme/web".to_string(), "acme/api".to_string()]
+    );
     assert_eq!(v.turns.len(), 2);
     assert_eq!(v.turns[0].by, "USER#dana");
     let t = &v.turns[1];
@@ -107,15 +110,24 @@ async fn an_idea_gets_what_coderhelm_found_then_four_questions() {
                 "out_of_scope": [], "still_open": [], "can_draft": true, "draft_text": "", "one_run": true}})
         .to_string(),
     );
-    let v = say(&st, &c, &v.id, Say { text: "Only signed-in shoppers.".into() })
-        .await
-        .unwrap()
-        .0;
+    let v = say(
+        &st,
+        &c,
+        &v.id,
+        Say {
+            text: "Only signed-in shoppers.".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .0;
     assert_eq!(v.turns.len(), 4);
     assert_eq!(v.turns[3].text, "That's enough to draft the breakdown.");
     assert!(v.so_far.one_run, "one repository, one run: Just run it");
     assert_eq!(
-        say(&st, &c, &v.id, Say { text: "  ".into() }).await.unwrap_err(),
+        say(&st, &c, &v.id, Say { text: "  ".into() })
+            .await
+            .unwrap_err(),
         StatusCode::BAD_REQUEST
     );
 }
@@ -149,7 +161,11 @@ async fn nothing_to_start_from_is_refused_and_links_need_a_connection() {
     assert_eq!(v.sources.len(), 3);
     for s in &v.sources {
         assert_eq!(s.status, "failed");
-        assert_eq!(s.problems[0].kind, SourceProblemKind::LinkNotFetched, "{s:?}");
+        assert_eq!(
+            s.problems[0].kind,
+            SourceProblemKind::LinkNotFetched,
+            "{s:?}"
+        );
     }
     assert!(v.sources.iter().any(|s| s.name == "ACME-12"));
     // Nothing was asked of a model without an idea.
@@ -167,15 +183,25 @@ async fn uploads_are_signed_checked_and_confirmed() {
         bytes,
     };
     assert_eq!(
-        upload_source(&st, &c, &v.id, refused("tool.exe", "application/octet-stream", 10))
-            .await
-            .unwrap_err(),
+        upload_source(
+            &st,
+            &c,
+            &v.id,
+            refused("tool.exe", "application/octet-stream", 10)
+        )
+        .await
+        .unwrap_err(),
         StatusCode::UNSUPPORTED_MEDIA_TYPE
     );
     assert_eq!(
-        upload_source(&st, &c, &v.id, refused("spec.pdf", "application/pdf", 26 * 1024 * 1024))
-            .await
-            .unwrap_err(),
+        upload_source(
+            &st,
+            &c,
+            &v.id,
+            refused("spec.pdf", "application/pdf", 26 * 1024 * 1024)
+        )
+        .await
+        .unwrap_err(),
         StatusCode::PAYLOAD_TOO_LARGE
     );
     assert_eq!(
@@ -191,14 +217,23 @@ async fn uploads_are_signed_checked_and_confirmed() {
     assert_eq!(t.kind, SourceKind::Markdown);
     assert_eq!(t.expires_in, 900);
     let key = vi::source_key("TEAM#up", &v.id, &t.source_id, 1);
-    assert!(t.upload_url.contains(&key.replace('#', "%23")), "{}", t.upload_url);
+    assert!(
+        t.upload_url.contains(&key.replace('#', "%23")),
+        "{}",
+        t.upload_url
+    );
     // Not there yet.
     assert_eq!(
-        source_uploaded(&st, &c, &v.id, &t.source_id).await.unwrap_err(),
+        source_uploaded(&st, &c, &v.id, &t.source_id)
+            .await
+            .unwrap_err(),
         StatusCode::BAD_REQUEST
     );
     f.store.put_object("bucket", &key, b"# Saved addr".to_vec());
-    let s = source_uploaded(&st, &c, &v.id, &t.source_id).await.unwrap().0;
+    let s = source_uploaded(&st, &c, &v.id, &t.source_id)
+        .await
+        .unwrap()
+        .0;
     assert_eq!(s.status, "uploaded");
     assert_eq!(s.bytes, 12);
     // The same name again is the next version of the same source.
@@ -250,9 +285,18 @@ async fn pasted_text_is_kept_and_removing_deletes_it_now() {
     assert_eq!(link.kind, SourceKind::Figma);
     assert_eq!(link.problems[0].kind, SourceProblemKind::LinkNotFetched);
     assert_eq!(
-        add_source(&st, &c, &v.id, AddSource { text: None, url: None, name: None })
-            .await
-            .unwrap_err(),
+        add_source(
+            &st,
+            &c,
+            &v.id,
+            AddSource {
+                text: None,
+                url: None,
+                name: None
+            }
+        )
+        .await
+        .unwrap_err(),
         StatusCode::BAD_REQUEST
     );
     // An extracted text kept beside it goes too.
@@ -262,7 +306,10 @@ async fn pasted_text_is_kept_and_removing_deletes_it_now() {
     assert!(after.sources.iter().all(|x| x.id != s.id));
     assert!(f.store.object("bucket", &key).is_none());
     assert!(f.store.object("bucket", &tkey).is_none());
-    assert!(after.recent_decisions.iter().any(|d| d.text.contains("Call notes")));
+    assert!(after
+        .recent_decisions
+        .iter()
+        .any(|d| d.text.contains("Call notes")));
     assert_eq!(
         remove_source(&st, &c, &v.id, "nope").await.unwrap_err(),
         StatusCode::NOT_FOUND
@@ -275,7 +322,10 @@ async fn read_marks_reading_and_queues_the_worker() {
     let c = claims("TEAM#read");
     let v = new_voyage(&st, &c).await;
     // Nothing to read yet.
-    assert_eq!(read(&st, &c, &v.id).await.unwrap_err(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        read(&st, &c, &v.id).await.unwrap_err(),
+        StatusCode::BAD_REQUEST
+    );
     let _ = add_source(
         &st,
         &c,
@@ -299,7 +349,11 @@ async fn read_marks_reading_and_queues_the_worker() {
     assert_eq!(msg["team_id"], "TEAM#read");
 }
 
-async fn with_source(st: &Arc<AppState>, c: &Claims, problems: Vec<SourceProblem>) -> (Voyage, Source) {
+async fn with_source(
+    st: &Arc<AppState>,
+    c: &Claims,
+    problems: Vec<SourceProblem>,
+) -> (Voyage, Source) {
     let v = new_voyage(st, c).await;
     let mut s = add_source(
         st,
@@ -315,7 +369,9 @@ async fn with_source(st: &Arc<AppState>, c: &Claims, problems: Vec<SourceProblem
     .unwrap()
     .0;
     s.problems = problems;
-    store::save_source(&voyages(st), &c.team_id, &v.id, &s).await.unwrap();
+    store::save_source(&voyages(st), &c.team_id, &v.id, &s)
+        .await
+        .unwrap();
     (v, s)
 }
 
@@ -338,7 +394,10 @@ async fn an_injection_is_removed_or_kept_as_information() {
         &st,
         &c,
         &v.id,
-        ResolveProblem { source_id: s.id.clone(), choice: "keep_as_information".into() },
+        ResolveProblem {
+            source_id: s.id.clone(),
+            choice: "keep_as_information".into(),
+        },
     )
     .await
     .unwrap()
@@ -349,7 +408,10 @@ async fn an_injection_is_removed_or_kept_as_information() {
         &st,
         &c,
         &v.id,
-        ResolveProblem { source_id: s.id.clone(), choice: "remove_file".into() },
+        ResolveProblem {
+            source_id: s.id.clone(),
+            choice: "remove_file".into(),
+        },
     )
     .await
     .unwrap()
@@ -360,9 +422,17 @@ async fn an_injection_is_removed_or_kept_as_information() {
         .object("bucket", &vi::source_key("TEAM#inj", &v.id, &s.id, 1))
         .is_none());
     assert_eq!(
-        resolve_problem(&st, &c, &v.id, ResolveProblem { source_id: s.id, choice: "guess".into() })
-            .await
-            .unwrap_err(),
+        resolve_problem(
+            &st,
+            &c,
+            &v.id,
+            ResolveProblem {
+                source_id: s.id,
+                choice: "guess".into()
+            }
+        )
+        .await
+        .unwrap_err(),
         StatusCode::BAD_REQUEST
     );
 }
@@ -374,9 +444,17 @@ async fn a_missing_repo_is_kept_for_a_person_and_the_read_goes_on() {
     let (v, s) = with_source(&st, &c, vec![]).await;
     // Not stopped on a repo: nothing to resolve.
     assert_eq!(
-        resolve_problem(&st, &c, &v.id, ResolveProblem { source_id: s.id.clone(), choice: "for_a_person".into() })
-            .await
-            .unwrap_err(),
+        resolve_problem(
+            &st,
+            &c,
+            &v.id,
+            ResolveProblem {
+                source_id: s.id.clone(),
+                choice: "for_a_person".into()
+            }
+        )
+        .await
+        .unwrap_err(),
         StatusCode::CONFLICT
     );
     store::patch(&voyages(&st), "TEAM#repo", &v.id, |x| {
@@ -395,7 +473,10 @@ async fn a_missing_repo_is_kept_for_a_person_and_the_read_goes_on() {
         &st,
         &c,
         &v.id,
-        ResolveProblem { source_id: String::new(), choice: "for_a_person".into() },
+        ResolveProblem {
+            source_id: String::new(),
+            choice: "for_a_person".into(),
+        },
     )
     .await
     .unwrap()
@@ -418,7 +499,10 @@ async fn a_huge_spec_is_kept_whole_or_split_by_area() {
     let x = vi::extract::Extracted {
         sections: ["Checkout > Shipping", "Checkout > Pay", "Account", "Orders"]
             .iter()
-            .map(|a| vi::extract::Section { anchor: format!("§{a}"), text: "Shoppers can save addresses.".into() })
+            .map(|a| vi::extract::Section {
+                anchor: format!("§{a}"),
+                text: "Shoppers can save addresses.".into(),
+            })
             .collect(),
         pages: 212,
         ..Default::default()
@@ -432,25 +516,40 @@ async fn a_huge_spec_is_kept_whole_or_split_by_area() {
         &st,
         &c,
         &v.id,
-        ResolveProblem { source_id: s.id.clone(), choice: "split".into() },
+        ResolveProblem {
+            source_id: s.id.clone(),
+            choice: "split".into(),
+        },
     )
     .await
     .unwrap()
     .0;
     let splits: Vec<_> = out.risks.iter().filter(|r| r.kind == "split").collect();
     assert_eq!(splits.len(), 3);
-    let first = splits[0].action.as_ref().unwrap().id.trim_start_matches("/voyages/").to_string();
+    let first = splits[0]
+        .action
+        .as_ref()
+        .unwrap()
+        .id
+        .trim_start_matches("/voyages/")
+        .to_string();
     let nv = load(&st, &c, &first).await.unwrap();
     assert_eq!(nv.title, "Saved addresses: Checkout");
     assert_eq!(nv.sources.len(), 1);
-    assert!(out.sources[0].problems.iter().all(|p| p.kind != SourceProblemKind::Huge));
+    assert!(out.sources[0]
+        .problems
+        .iter()
+        .all(|p| p.kind != SourceProblemKind::Huge));
 
     let (v2, s2) = with_source(&st, &c, vec![problem(SourceProblemKind::Huge)]).await;
     let out = resolve_problem(
         &st,
         &c,
         &v2.id,
-        ResolveProblem { source_id: s2.id.clone(), choice: "keep_as_one".into() },
+        ResolveProblem {
+            source_id: s2.id.clone(),
+            choice: "keep_as_one".into(),
+        },
     )
     .await
     .unwrap()

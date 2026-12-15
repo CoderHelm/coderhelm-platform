@@ -138,7 +138,10 @@ pub fn spec_diff(old: &[Requirement], new: &[Requirement], items: &[Item]) -> Sp
                 change: Change::Change,
                 item_id: it.id.clone(),
                 requirement: nw.id.clone(),
-                text: format!("{} changes: the spec now says \u{201c}{}\u{201d}", it.n, nw.text),
+                text: format!(
+                    "{} changes: the spec now says \u{201c}{}\u{201d}",
+                    it.n, nw.text
+                ),
                 before: o.text.clone(),
                 after: nw.text.clone(),
                 after_round: it.state == ItemState::Running,
@@ -309,7 +312,10 @@ mod tests {
         let done = apply(&d, &yes, &mut items2);
         assert_eq!(done.changed, vec!["a".to_string()]);
         assert_eq!(done.dropped, vec!["c".to_string()]);
-        assert_eq!(items2[0].done_when[0].text, "Shoppers can save up to 10 addresses.");
+        assert_eq!(
+            items2[0].done_when[0].text,
+            "Shoppers can save up to 10 addresses."
+        );
         assert_eq!(items2[2].state, ItemState::Dropped);
         assert!(done.to_add.is_empty());
     }
@@ -317,7 +323,11 @@ mod tests {
     #[test]
     fn a_running_item_finishes_its_round_first() {
         let old = vec![r("R1", "§2", "Preselect the default address.")];
-        let new = vec![r("R1", "§2", "Preselect the default address unless it is a PO box.")];
+        let new = vec![r(
+            "R1",
+            "§2",
+            "Preselect the default address unless it is a PO box.",
+        )];
         let mut items = vec![it("b", "2.3", &["R1"], ItemState::Running)];
         let d = spec_diff(&old, &new, &items);
         assert!(d.proposals[0].after_round);

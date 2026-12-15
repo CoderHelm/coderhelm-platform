@@ -89,7 +89,15 @@ async fn load(state: &AppState, claims: &Claims, voyage_id: &str) -> Result<Voya
 /// The voyage as the page reads it, with its newest decisions.
 async fn view(state: &AppState, claims: &Claims, voyage_id: &str) -> Result<Voyage, StatusCode> {
     let mut v = load(state, claims, voyage_id).await?;
-    if let Ok(d) = store::decisions(&voyages(state), &claims.team_id, voyage_id, None, store::MAX_DECISIONS).await {
+    if let Ok(d) = store::decisions(
+        &voyages(state),
+        &claims.team_id,
+        voyage_id,
+        None,
+        store::MAX_DECISIONS,
+    )
+    .await
+    {
         v.decision_count = d.len() as u32;
         v.recent_decisions = d.into_iter().take(5).collect();
     }
@@ -183,7 +191,10 @@ fn not_fetched(src: &mut Source, why: &str) {
 /// Which of the link services the team has connected.
 pub async fn connected(state: &AppState, team: &str) -> Vec<LinkService> {
     let mut out = Vec::new();
-    if crate::routes::graph::installation_id(state, team).await.is_some() {
+    if crate::routes::graph::installation_id(state, team)
+        .await
+        .is_some()
+    {
         out.push(LinkService::Github);
     }
     let jira = state
@@ -291,7 +302,10 @@ fn ticket_sources(claims: &Claims, from: &FromTickets, connected: &[LinkService]
         if jira_on {
             s.status = "uploaded".into();
         } else {
-            not_fetched(&mut s, "Jira isn't connected. Connect it in Settings to read these tickets.");
+            not_fetched(
+                &mut s,
+                "Jira isn't connected. Connect it in Settings to read these tickets.",
+            );
         }
         s
     };
@@ -300,7 +314,12 @@ fn ticket_sources(claims: &Claims, from: &FromTickets, connected: &[LinkService]
             out.push(jira(k));
         }
     }
-    if let Some(e) = from.jira_epic.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+    if let Some(e) = from
+        .jira_epic
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
         out.push(jira(format!("Epic {}", e.to_ascii_uppercase())));
     }
     if let Some(repo) = from.github_repo.as_deref().and_then(repo_name) {
@@ -310,7 +329,10 @@ fn ticket_sources(claims: &Claims, from: &FromTickets, connected: &[LinkService]
             if gh_on {
                 s.status = "uploaded".into();
             } else {
-                not_fetched(&mut s, "The GitHub App isn't installed. Install it to read these issues.");
+                not_fetched(
+                    &mut s,
+                    "The GitHub App isn't installed. Install it to read these issues.",
+                );
             }
             s
         };
@@ -339,8 +361,7 @@ fn ticket_sources(claims: &Claims, from: &FromTickets, connected: &[LinkService]
 /// What the App map says about the person's words: the names of the parts,
 /// screens and journeys `map_find` returns for them.
 async fn map_found(state: &AppState, team: &str, text: &str) -> Vec<String> {
-    let Some(graph) =
-        common::app_map::load_graph(&state.s3, &state.config.bucket_name, team).await
+    let Some(graph) = common::app_map::load_graph(&state.s3, &state.config.bucket_name, team).await
     else {
         return Vec::new();
     };
@@ -360,7 +381,9 @@ async fn map_found(state: &AppState, team: &str, text: &str) -> Vec<String> {
         }
     }
     out.truncate(8);
-    out.into_iter().map(|n| format!("On the App map: {n}")).collect()
+    out.into_iter()
+        .map(|n| format!("On the App map: {n}"))
+        .collect()
 }
 
 fn collect_names(v: &Value, out: &mut Vec<String>) {
@@ -430,7 +453,8 @@ async fn ask_model(state: &AppState, team: &str, system: &str, user: &str) -> Op
                 .filter(|s| !s.is_empty())
                 .cloned()
         };
-        let api_key = get("api_key").or_else(|| common::model_provider::is_bedrock().then(String::new))?;
+        let api_key =
+            get("api_key").or_else(|| common::model_provider::is_bedrock().then(String::new))?;
         let model_id = get("heavy_model")
             .or_else(|| get("primary_model"))
             .unwrap_or_else(|| "claude-sonnet-5-5".to_string());
@@ -517,9 +541,9 @@ pub async fn create(state: &Arc<AppState>, claims: &Claims, body: NewVoyage) -> 
         return Err(StatusCode::BAD_REQUEST);
     }
     let repos: Vec<String> = body.repos.iter().filter_map(|r| repo_name(r)).collect();
+    // Untitled until CoderHelm names it from the idea.
     let title = title_given
         .clone()
-        .or_else(|| text.as_deref().map(idea::title_from))
         .unwrap_or_else(|| idea::UNTITLED.to_string());
     let id = store::new_id();
     let mut v = blank(claims, &id, &title, repos);
@@ -547,15 +571,22 @@ pub async fn create(state: &Arc<AppState>, claims: &Claims, body: NewVoyage) -> 
     // An idea gets CoderHelm's first turn now.
     if let Some(t) = &text {
         coderhelm_turn(state, &team, &mut v, t).await;
-        if title_given.is_some() {
-            v.title = title_given.clone().unwrap_or_default();
+        if let Some(given) = &title_given {
+            v.title = given.clone();
+        } else if v.title == idea::UNTITLED {
+            v.title = idea::title_from(t);
         }
         store::save_head(&s, &team, &v).await.map_err(store_err)?;
     }
     Ok(Json(view(state, claims, &id).await?))
 }
 
-pub async fn say(state: &Arc<AppState>, claims: &Claims, voyage_id: &str, body: Say) -> Res<Voyage> {
+pub async fn say(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    voyage_id: &str,
+    body: Say,
+) -> Res<Voyage> {
     let text = body.text.trim();
     if text.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
@@ -579,7 +610,11 @@ pub async fn say(state: &Arc<AppState>, claims: &Claims, voyage_id: &str, body: 
     Ok(Json(view(state, claims, voyage_id).await?))
 }
 
-pub async fn list_sources(state: &Arc<AppState>, claims: &Claims, voyage_id: &str) -> Res<SourceList> {
+pub async fn list_sources(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    voyage_id: &str,
+) -> Res<SourceList> {
     let v = load(state, claims, voyage_id).await?;
     Ok(Json(SourceList { sources: v.sources }))
 }
@@ -619,7 +654,11 @@ pub async fn upload_source(
         return Err(StatusCode::BAD_REQUEST);
     }
     // A file with the same name is a new version of it (the spec update).
-    let same = v.sources.iter().find(|s| is_file(s) && s.name == name).cloned();
+    let same = v
+        .sources
+        .iter()
+        .find(|s| is_file(s) && s.name == name)
+        .cloned();
     let files_now = v.sources.iter().filter(|s| is_file(s)).count() - usize::from(same.is_some());
     let kind = match extract::check_upload(name, &body.content_type, body.bytes, files_now) {
         Ok(k) => k,
@@ -681,10 +720,16 @@ pub async fn source_uploaded(
         let _ = delete_keys(state, &[key]).await;
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
-    let (src, _) = store::patch_source(&voyages(state), &claims.team_id, voyage_id, source_id, |s| {
-        s.status = "uploaded".into();
-        s.bytes = size;
-    })
+    let (src, _) = store::patch_source(
+        &voyages(state),
+        &claims.team_id,
+        voyage_id,
+        source_id,
+        |s| {
+            s.status = "uploaded".into();
+            s.bytes = size;
+        },
+    )
     .await
     .map_err(store_err)?;
     Ok(Json(src))
@@ -700,7 +745,11 @@ pub async fn add_source(
     if !open_for_sources(v.state) {
         return Err(StatusCode::CONFLICT);
     }
-    let text = body.text.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let text = body
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
     let url = body.url.as_deref().map(str::trim).filter(|t| !t.is_empty());
     let src = match (text, url) {
         (Some(t), None) => {
@@ -735,7 +784,12 @@ pub async fn add_source(
         (None, Some(u)) => {
             let on = connected(state, &claims.team_id).await;
             let mut s = link_source(claims, u, &on);
-            if let Some(n) = body.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            if let Some(n) = body
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+            {
                 s.name = common::truncate_str(n, 200).to_string();
             }
             s
@@ -776,7 +830,12 @@ fn source_keys(team: &str, voyage_id: &str, src: &Source) -> Vec<String> {
         .collect()
 }
 
-async fn drop_source(state: &AppState, claims: &Claims, v: &mut Voyage, source_id: &str) -> Result<(), StatusCode> {
+async fn drop_source(
+    state: &AppState,
+    claims: &Claims,
+    v: &mut Voyage,
+    source_id: &str,
+) -> Result<(), StatusCode> {
     let Some(src) = v.sources.iter().find(|s| s.id == source_id).cloned() else {
         return Err(StatusCode::NOT_FOUND);
     };
@@ -796,7 +855,9 @@ async fn drop_source(state: &AppState, claims: &Claims, v: &mut Voyage, source_i
     {
         v.reading.stopped = None;
     }
-    store::save_head(&s, &claims.team_id, v).await.map_err(store_err)?;
+    store::save_head(&s, &claims.team_id, v)
+        .await
+        .map_err(store_err)?;
     info!(voyage_id = %v.id, source_id, "Voyage source and its text deleted");
     Ok(())
 }
@@ -828,7 +889,11 @@ pub async fn remove_source(
 }
 
 /// Puts the read on the worker's queue.
-async fn enqueue_read(state: &AppState, claims: &Claims, voyage_id: &str) -> Result<(), StatusCode> {
+async fn enqueue_read(
+    state: &AppState,
+    claims: &Claims,
+    voyage_id: &str,
+) -> Result<(), StatusCode> {
     let msg = WorkerMessage::VoyageRead(VoyageReadMessage {
         team_id: claims.team_id.clone(),
         voyage_id: voyage_id.to_string(),
@@ -842,7 +907,12 @@ async fn enqueue_read(state: &AppState, claims: &Claims, voyage_id: &str) -> Res
         .message_body(body)
         .send()
         .await
-        .map_err(|e| internal("queueing the read", aws_sdk_sqs::error::DisplayErrorContext(e)))?;
+        .map_err(|e| {
+            internal(
+                "queueing the read",
+                aws_sdk_sqs::error::DisplayErrorContext(e),
+            )
+        })?;
     Ok(())
 }
 
@@ -856,11 +926,18 @@ pub async fn read(
         return Err(StatusCode::CONFLICT);
     }
     let has_idea = v.turns.iter().any(|t| t.by != "coderhelm");
-    if !has_idea && v.sources.iter().all(|s| s.status == "uploading" || s.status == "failed") {
+    if !has_idea
+        && v.sources
+            .iter()
+            .all(|s| s.status == "uploading" || s.status == "failed")
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
     start_read(state, claims, voyage_id).await?;
-    Ok((StatusCode::ACCEPTED, Json(view(state, claims, voyage_id).await?)))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(view(state, claims, voyage_id).await?),
+    ))
 }
 
 /// Marks the voyage as reading and queues the read.
@@ -891,22 +968,49 @@ pub async fn resolve_problem(
         "remove_file" => {
             let src = src.ok_or(StatusCode::NOT_FOUND)?;
             drop_source(state, claims, &mut v, &src.id).await?;
-            log(state, claims, voyage_id, DecisionKind::Scope,
-                format!("Removed {} after it asked CoderHelm to do something.", src.name), Vec::new()).await;
+            log(
+                state,
+                claims,
+                voyage_id,
+                DecisionKind::Scope,
+                format!(
+                    "Removed {} after it asked CoderHelm to do something.",
+                    src.name
+                ),
+                Vec::new(),
+            )
+            .await;
         }
         "keep_as_information" => {
             let src = src.ok_or(StatusCode::NOT_FOUND)?;
             store::patch_source(&s, &team, voyage_id, &src.id, |x| {
-                for p in x.problems.iter_mut().filter(|p| p.kind == SourceProblemKind::Injection) {
+                for p in x
+                    .problems
+                    .iter_mut()
+                    .filter(|p| p.kind == SourceProblemKind::Injection)
+                {
                     if !p.text.starts_with("Kept as information") {
-                        p.text = format!("Kept as information. CoderHelm still doesn't follow it. {}", p.text);
+                        p.text = format!(
+                            "Kept as information. CoderHelm still doesn't follow it. {}",
+                            p.text
+                        );
                     }
                 }
             })
             .await
             .map_err(store_err)?;
-            log(state, claims, voyage_id, DecisionKind::Scope,
-                format!("Kept {} as information; the flagged lines stay out of every item.", src.name), Vec::new()).await;
+            log(
+                state,
+                claims,
+                voyage_id,
+                DecisionKind::Scope,
+                format!(
+                    "Kept {} as information; the flagged lines stay out of every item.",
+                    src.name
+                ),
+                Vec::new(),
+            )
+            .await;
         }
         // A huge spec.
         "keep_as_one" => {
@@ -917,8 +1021,15 @@ pub async fn resolve_problem(
             })
             .await
             .map_err(store_err)?;
-            log(state, claims, voyage_id, DecisionKind::Scope,
-                format!("Kept {} as one voyage.", src.name), Vec::new()).await;
+            log(
+                state,
+                claims,
+                voyage_id,
+                DecisionKind::Scope,
+                format!("Kept {} as one voyage.", src.name),
+                Vec::new(),
+            )
+            .await;
             start_read(state, claims, voyage_id).await?;
         }
         "split" => {
@@ -938,14 +1049,24 @@ pub async fn resolve_problem(
                         title: format!("Split into its own voyage: {title}"),
                         text: String::new(),
                         tone: "info".into(),
-                        action: Some(QuestionOption { id: format!("/voyages/{id}"), label: "Open it".into() }),
+                        action: Some(QuestionOption {
+                            id: format!("/voyages/{id}"),
+                            label: "Open it".into(),
+                        }),
                     });
                 }
             })
             .await
             .map_err(store_err)?;
-            log(state, claims, voyage_id, DecisionKind::Split,
-                format!("Split {} into {} voyages by area.", src.name, made.len()), Vec::new()).await;
+            log(
+                state,
+                claims,
+                voyage_id,
+                DecisionKind::Split,
+                format!("Split {} into {} voyages by area.", src.name, made.len()),
+                Vec::new(),
+            )
+            .await;
         }
         // A repository CoderHelm can't open.
         "connected" | "for_a_person" => {
@@ -964,13 +1085,23 @@ pub async fn resolve_problem(
                         title: format!("Items in {repo} are for a person"),
                         text: "CoderHelm writes their brief; a person does them.".into(),
                         tone: "info".into(),
-                        action: Some(QuestionOption { id: repo.clone(), label: format!("Connect {repo}") }),
+                        action: Some(QuestionOption {
+                            id: repo.clone(),
+                            label: format!("Connect {repo}"),
+                        }),
                     });
                 })
                 .await
                 .map_err(store_err)?;
-                log(state, claims, voyage_id, DecisionKind::Scope,
-                    format!("Kept the items in {repo} for a person."), Vec::new()).await;
+                log(
+                    state,
+                    claims,
+                    voyage_id,
+                    DecisionKind::Scope,
+                    format!("Kept the items in {repo} for a person."),
+                    Vec::new(),
+                )
+                .await;
             }
             start_read(state, claims, voyage_id).await?;
         }
@@ -1019,7 +1150,11 @@ async fn split(
             .map(|sec| format!("{}\n{}", sec.anchor, sec.text))
             .collect::<Vec<_>>()
             .join("\n\n");
-        let mut ns = source(claims, SourceKind::Text, &format!("{} ({})", src.name, a.title));
+        let mut ns = source(
+            claims,
+            SourceKind::Text,
+            &format!("{} ({})", src.name, a.title),
+        );
         ns.bytes = text.len() as u64;
         ns.status = "uploaded".into();
         state
@@ -1033,7 +1168,9 @@ async fn split(
             .await
             .map_err(|e| internal("a split's text", aws_sdk_s3::error::DisplayErrorContext(e)))?;
         nv.sources.push(ns);
-        store::save_new(&s, &claims.team_id, &nv).await.map_err(store_err)?;
+        store::save_new(&s, &claims.team_id, &nv)
+            .await
+            .map_err(store_err)?;
         out.push((id, title));
     }
     Ok(out)

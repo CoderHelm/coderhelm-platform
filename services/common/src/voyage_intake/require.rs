@@ -19,8 +19,22 @@ const MAX_QUOTE: usize = 400;
 
 /// Words that make a sentence a requirement.
 const SHAPED: &[&str] = &[
-    " must ", " should ", " shall ", " can ", " cannot ", " can't ", " will ", " won't ",
-    " needs ", " need ", " may ", " never ", " always ", " only ", " up to ", " at most ",
+    " must ",
+    " should ",
+    " shall ",
+    " can ",
+    " cannot ",
+    " can't ",
+    " will ",
+    " won't ",
+    " needs ",
+    " need ",
+    " may ",
+    " never ",
+    " always ",
+    " only ",
+    " up to ",
+    " at most ",
     " at least ",
 ];
 
@@ -125,10 +139,10 @@ pub struct Contradiction {
 }
 
 const STOP: &[&str] = &[
-    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "is", "are", "be",
-    "can", "should", "must", "shall", "will", "may", "it", "its", "their", "they", "them",
-    "that", "this", "as", "at", "by", "from", "up", "most", "least", "only", "all", "any",
-    "not", "no", "never", "always", "each", "every", "per", "than", "who", "which",
+    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "is", "are", "be", "can",
+    "should", "must", "shall", "will", "may", "it", "its", "their", "they", "them", "that", "this",
+    "as", "at", "by", "from", "up", "most", "least", "only", "all", "any", "not", "no", "never",
+    "always", "each", "every", "per", "than", "who", "which",
 ];
 
 /// Opposite words: one side in each requirement makes them disagree.
@@ -240,7 +254,10 @@ pub fn contradictions(
             };
             let where_a = place(&name_of(&a.source_id), &a.anchor);
             let where_b = place(&name_of(&b.source_id), &b.anchor);
-            let why = format!("{where_a}: \u{201c}{}\u{201d} {where_b}: \u{201c}{}\u{201d}", a.text, b.text);
+            let why = format!(
+                "{where_a}: \u{201c}{}\u{201d} {where_b}: \u{201c}{}\u{201d}",
+                a.text, b.text
+            );
             let n = out.len() + 1;
             let question = Question {
                 id: format!("qc{n}"),
@@ -468,10 +485,19 @@ mod tests {
     #[test]
     fn contradictions_quote_both_sides() {
         let spec = x(&[("§2", "Shoppers can save up to 5 addresses.")]);
-        let mut csv = x(&[("row 14", "A shopper with 12 saved addresses picks the 9th address.")]);
+        let mut csv = x(&[(
+            "row 14",
+            "A shopper with 12 saved addresses picks the 9th address.",
+        )]);
         csv.columns = Some(Default::default());
-        let pdf = x(&[("page 4", "The picker lists addresses from recent orders only.")]);
-        let pdf2 = x(&[("page 7", "The picker should list addresses from all orders.")]);
+        let pdf = x(&[(
+            "page 4",
+            "The picker lists addresses from recent orders only.",
+        )]);
+        let pdf2 = x(&[(
+            "page 7",
+            "The picker should list addresses from all orders.",
+        )]);
         let mut reqs = requirements("spec", &spec, 0);
         reqs.extend(requirements("cases", &csv, reqs.len()));
         reqs.extend(requirements("pdf", &pdf, reqs.len()));

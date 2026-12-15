@@ -35,10 +35,7 @@ pub fn sources_prefix(team: &str, voyage_id: &str) -> String {
 
 /// Where one uploaded file is kept.
 pub fn source_key(team: &str, voyage_id: &str, source_id: &str, version: u32) -> String {
-    format!(
-        "{}{source_id}/v{version}",
-        sources_prefix(team, voyage_id)
-    )
+    format!("{}{source_id}/v{version}", sources_prefix(team, voyage_id))
 }
 
 /// Where one source's extracted text is kept (JSON of
@@ -177,7 +174,9 @@ mod tests {
             source_key("TEAM#acme", "v1", "s1", 2),
             "teams/TEAM#acme/voyages/v1/sources/s1/v2"
         );
-        assert!(text_key("TEAM#acme", "v1", "s1", 1).starts_with(&sources_prefix("TEAM#acme", "v1")));
+        assert!(
+            text_key("TEAM#acme", "v1", "s1", 1).starts_with(&sources_prefix("TEAM#acme", "v1"))
+        );
     }
 
     #[test]
@@ -186,7 +185,11 @@ mod tests {
             .unwrap()
             .timestamp();
         let done = v("done", "2026-11-10T00:00:00Z", 30);
-        assert!(due_for_deletion(&done, &ended_at(&done, None).unwrap(), now));
+        assert!(due_for_deletion(
+            &done,
+            &ended_at(&done, None).unwrap(),
+            now
+        ));
         let recent = v("done", "2026-12-01T00:00:00Z", 30);
         assert!(!due_for_deletion(&recent, "2026-12-01T00:00:00Z", now));
         let short = v("abandoned", "", 7);
@@ -199,19 +202,27 @@ mod tests {
     #[test]
     fn links_only_through_connected_services() {
         assert_eq!(
-            link_service("https://acme.atlassian.net/browse/ACME-517").unwrap().0,
+            link_service("https://acme.atlassian.net/browse/ACME-517")
+                .unwrap()
+                .0,
             LinkService::Jira
         );
         assert_eq!(
-            link_service("https://acme.atlassian.net/wiki/spaces/X/pages/1").unwrap().1,
+            link_service("https://acme.atlassian.net/wiki/spaces/X/pages/1")
+                .unwrap()
+                .1,
             SourceKind::Doc
         );
         assert_eq!(
-            link_service("https://github.com/acme/web/issues/12").unwrap().0,
+            link_service("https://github.com/acme/web/issues/12")
+                .unwrap()
+                .0,
             LinkService::Github
         );
         assert_eq!(
-            link_service("https://www.figma.com/file/abc/Checkout").unwrap().0,
+            link_service("https://www.figma.com/file/abc/Checkout")
+                .unwrap()
+                .0,
             LinkService::Figma
         );
         assert!(link_service("https://example.com/spec").is_none());
@@ -223,7 +234,12 @@ mod tests {
     fn passes_report_live() {
         let mut r = fresh_reading();
         assert_eq!(r.passes.len(), 6);
-        set_pass(&mut r, ReadPass::Code, "running", Some(vec!["23 files".into()]));
+        set_pass(
+            &mut r,
+            ReadPass::Code,
+            "running",
+            Some(vec!["23 files".into()]),
+        );
         assert_eq!(r.passes[2].status, "running");
         assert_eq!(r.passes[2].lines, vec!["23 files".to_string()]);
         assert!(may_read(VoyageState::Describing));

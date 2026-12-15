@@ -258,8 +258,18 @@ pub fn similar(a: &str, b: &str) -> f32 {
 pub fn layer_only(title: &str) -> bool {
     let t = title.trim().to_lowercase();
     [
-        "frontend", "front end", "backend", "back end", "ui for", "api for", "database for",
-        "db for", "models for", "the ui", "the api", "the database",
+        "frontend",
+        "front end",
+        "backend",
+        "back end",
+        "ui for",
+        "api for",
+        "database for",
+        "db for",
+        "models for",
+        "the ui",
+        "the api",
+        "the database",
     ]
     .iter()
     .any(|p| t.starts_with(p))
@@ -428,7 +438,8 @@ pub fn build(mut draft: Draft, ctx: &Context) -> Breakdown {
     let mut kept = Vec::new();
     for it in draft.items.drain(..) {
         if let Some(e) = duplicate_of(&it, ctx.existing) {
-            out.notes.push(format!("{}: {}.", it.reference, already_text(e)));
+            out.notes
+                .push(format!("{}: {}.", it.reference, already_text(e)));
             out.risks.push(Risk {
                 kind: "already_exists".into(),
                 title: already_text(e),
@@ -664,10 +675,7 @@ pub fn build(mut draft: Draft, ctx: &Context) -> Breakdown {
                 .iter()
                 .filter_map(|a| out.items.iter().find(|i| i.id == *a).map(|i| i.n.clone()))
                 .collect();
-            format!(
-                "{} only. Everything else can start.",
-                ns.join(" and ")
-            )
+            format!("{} only. Everything else can start.", ns.join(" and "))
         };
         for i in out.items.iter_mut().filter(|i| affects.contains(&i.id)) {
             i.open_questions.push(qid.clone());
@@ -766,8 +774,11 @@ pub fn shared_files(b: &mut Breakdown) {
         );
     }
     let inf = crate::course_infer::analyze(&board);
-    let ids_by_n: HashMap<String, String> =
-        b.items.iter().map(|i| (i.n.clone(), i.id.clone())).collect();
+    let ids_by_n: HashMap<String, String> = b
+        .items
+        .iter()
+        .map(|i| (i.n.clone(), i.id.clone()))
+        .collect();
     let id_of = |n: &str| ids_by_n.get(n).cloned();
     for c in inf.conflicts {
         let (Some(a), Some(z)) = (id_of(&c.a), id_of(&c.b)) else {
@@ -852,8 +863,11 @@ pub fn refuse_cycles(b: &mut Breakdown) {
             .collect();
         let mut removed = false;
         for id in in_loop.iter().rev() {
-            let ns: HashMap<String, String> =
-                b.items.iter().map(|i| (i.id.clone(), i.n.clone())).collect();
+            let ns: HashMap<String, String> = b
+                .items
+                .iter()
+                .map(|i| (i.id.clone(), i.n.clone()))
+                .collect();
             if let Some(it) = b.items.iter_mut().find(|i| i.id == *id) {
                 if let Some(pos) = it
                     .depends_on
@@ -900,19 +914,43 @@ mod tests {
     #[test]
     fn small_items_sharing_files_are_merged() {
         let mut items = vec![
-            item("2.3", 2, "Preselect the default address", &["src/checkout/ShippingStep.tsx"], 20),
-            item("2.4", 2, "Show the default badge", &["src/checkout/ShippingStep.tsx"], 12),
+            item(
+                "2.3",
+                2,
+                "Preselect the default address",
+                &["src/checkout/ShippingStep.tsx"],
+                20,
+            ),
+            item(
+                "2.4",
+                2,
+                "Show the default badge",
+                &["src/checkout/ShippingStep.tsx"],
+                12,
+            ),
             item("2.5", 2, "Quote tax again", &["src/checkout/Tax.tsx"], 10),
-            item("3.1", 3, "Addresses page", &["src/checkout/ShippingStep.tsx"], 10),
+            item(
+                "3.1",
+                3,
+                "Addresses page",
+                &["src/checkout/ShippingStep.tsx"],
+                10,
+            ),
         ];
         items[3].after.push(DraftDep {
             reference: "2.4".into(),
             ..Default::default()
         });
         let notes = merge_small(&mut items);
-        assert_eq!(notes, vec!["Merged 2 small items: 2.3 and 2.4.".to_string()]);
+        assert_eq!(
+            notes,
+            vec!["Merged 2 small items: 2.3 and 2.4.".to_string()]
+        );
         assert_eq!(items.len(), 3);
-        assert_eq!(items[0].title, "Preselect the default address; show the default badge");
+        assert_eq!(
+            items[0].title,
+            "Preselect the default address; show the default badge"
+        );
         assert_eq!(items[0].est_lines, 32);
         assert_eq!(items[0].checks.len(), 2);
         // What waited on the merged item waits on the one it joined.
@@ -946,23 +984,53 @@ mod tests {
                 covered_by: vec![],
             })
             .collect();
-        let mut a = item("1.1", 1, "Add the saved_addresses table", &["api/db/addresses.sql"], 60);
+        let mut a = item(
+            "1.1",
+            1,
+            "Add the saved_addresses table",
+            &["api/db/addresses.sql"],
+            60,
+        );
         a.enabler = true;
         a.covers = vec!["R1".into(), "R9".into()];
-        let mut b = item("2.1", 2, "Address picker on the shipping step", &["src/checkout/ShippingStep.tsx", ".github/workflows/ci.yml"], 120);
+        let mut b = item(
+            "2.1",
+            2,
+            "Address picker on the shipping step",
+            &["src/checkout/ShippingStep.tsx", ".github/workflows/ci.yml"],
+            120,
+        );
         b.after.push(DraftDep {
             reference: "1.1".into(),
             condition: "on_staging".into(),
             why: "It reads the new table.".into(),
         });
         b.covers = vec!["R2".into()];
-        let c = item("2.2", 2, "Quote shipping again when the address changes", &["src/checkout/ShippingStep.tsx"], 90);
-        let d = item("2.3", 2, "Use the default address hook", &["src/hooks/useDefaultAddress.ts"], 40);
+        let c = item(
+            "2.2",
+            2,
+            "Quote shipping again when the address changes",
+            &["src/checkout/ShippingStep.tsx"],
+            90,
+        );
+        let d = item(
+            "2.3",
+            2,
+            "Use the default address hook",
+            &["src/hooks/useDefaultAddress.ts"],
+            40,
+        );
         let mut d2 = d.clone();
         d2.brief = "Wrap `useDefaultAddress` for the picker.".into();
         d2.reference = "2.4".into();
         d2.title = "Read the default address".into();
-        let e = item("3.1", 3, "Frontend for addresses", &["src/account/Addresses.tsx"], 100);
+        let e = item(
+            "3.1",
+            3,
+            "Frontend for addresses",
+            &["src/account/Addresses.tsx"],
+            100,
+        );
         let draft = Draft {
             goal: "Signed-in shoppers check out without typing an address again.".into(),
             out_of_scope: vec!["Guest checkout".into()],
@@ -983,7 +1051,11 @@ mod tests {
                 DraftQuestion {
                     text: "Copy addresses from past orders?".into(),
                     why: "It adds one backfill job.".into(),
-                    options: vec!["Last 12 months".into(), "All orders".into(), "Not now".into()],
+                    options: vec![
+                        "Last 12 months".into(),
+                        "All orders".into(),
+                        "Not now".into(),
+                    ],
                     affects: vec!["2.2".into()],
                     changes: "size".into(),
                     default: Some(2),
@@ -1026,11 +1098,17 @@ mod tests {
             .risks
             .iter()
             .any(|r| r.title == "Already exists: `useDefaultAddress` in acme/web"));
-        assert!(bd.risks.iter().any(|r| r.title.starts_with("Already a ticket: ACME-12")));
+        assert!(bd
+            .risks
+            .iter()
+            .any(|r| r.title.starts_with("Already a ticket: ACME-12")));
         assert_eq!(bd.milestones.len(), 3);
         assert_eq!(bd.milestones[1].end_check.kind, EndCheckKind::E2ePreview);
         let picker = bd.items.iter().find(|i| i.n == "2.1").unwrap();
-        assert_eq!(picker.touches, vec!["src/checkout/ShippingStep.tsx".to_string()]);
+        assert_eq!(
+            picker.touches,
+            vec!["src/checkout/ShippingStep.tsx".to_string()]
+        );
         assert_eq!(picker.depends_on.len(), 1);
         assert_eq!(picker.depends_on[0].condition, Condition::OnStaging);
         assert_eq!(picker.depends_on[0].why, "It reads the new table.");
@@ -1040,7 +1118,10 @@ mod tests {
         // Shared file with no order: a risk with "Add the rule" and a note.
         assert!(bd.risks.iter().any(|r| r.kind == "shared_files"
             && r.action.as_ref().is_some_and(|a| a.label == "Add the rule")));
-        assert!(bd.items.iter().any(|i| i.touches_note.contains("ShippingStep.tsx too")));
+        assert!(bd
+            .items
+            .iter()
+            .any(|i| i.touches_note.contains("ShippingStep.tsx too")));
         // The layer-only item is flagged.
         assert!(bd.risks.iter().any(|r| r.kind == "layer_only"));
         // Only the size question is kept, with its default.
@@ -1052,7 +1133,10 @@ mod tests {
         let quote = bd.items.iter().find(|i| i.n == "2.2").unwrap();
         assert_eq!(quote.readiness, Readiness::NeedsAnswer);
         assert_eq!(quote.open_questions, vec![q.id.clone()]);
-        assert!(bd.notes.iter().any(|n| n.contains(".github/workflows/ci.yml")));
+        assert!(bd
+            .notes
+            .iter()
+            .any(|n| n.contains(".github/workflows/ci.yml")));
     }
 
     #[test]

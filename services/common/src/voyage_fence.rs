@@ -33,8 +33,8 @@ const INVISIBLE: &[char] = &[
     '\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}', '\u{FEFF}', '\u{180E}', '\u{00AD}',
 ];
 const BIDI: &[char] = &[
-    '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
-    '\u{2068}', '\u{2069}', '\u{200E}', '\u{200F}',
+    '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}',
+    '\u{2069}', '\u{200E}', '\u{200F}',
 ];
 
 /// The marker name for one fenced block: from the label and the text, so no
@@ -180,7 +180,8 @@ fn has_token_shape(line: &str) -> bool {
         }
         if w.len() == 20
             && w.starts_with("AKIA")
-            && w.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && w.chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
         {
             return true;
         }
@@ -340,7 +341,10 @@ pub fn run_brief(
         }
     }
     if !item.not_in_item.is_empty() {
-        s.push_str(&format!("\nNot in this item: {}\n", visible(&item.not_in_item)));
+        s.push_str(&format!(
+            "\nNot in this item: {}\n",
+            visible(&item.not_in_item)
+        ));
     }
     if !out_of_scope.is_empty() {
         s.push_str(&format!(
@@ -469,7 +473,10 @@ mod tests {
             &item,
             &["Guest checkout".into()],
             &[("1.2".into(), "Addresses API".into())],
-            &[("spec.md §2".into(), "Shoppers can save up to 5 addresses.".into())],
+            &[(
+                "spec.md §2".into(),
+                "Shoppers can save up to 5 addresses.".into(),
+            )],
         );
         assert!(brief.contains("<<SOURCE DATA"));
         assert!(!brief.contains(".github"));

@@ -352,6 +352,10 @@ async fn handle(
         None
     };
     // S3: objects by path, kept in memory; a read of one not there is not found.
+    // Keys are kept as written (`TEAM#acme/...`), whatever the request encoded.
+    let s3_path = urlencoding::decode(uri.path())
+        .map(|p| p.into_owned())
+        .unwrap_or_else(|_| uri.path().to_string());
     if target.is_empty() && method == Method::PUT {
         let h = |k: &str| {
             headers
@@ -361,7 +365,7 @@ async fn handle(
                 .to_string()
         };
         store.objects.lock().unwrap().insert(
-            uri.path().to_string(),
+            s3_path.clone(),
             S3Object {
                 body: body.to_vec(),
                 content_type: h("content-type"),
@@ -372,11 +376,11 @@ async fn handle(
         return (StatusCode::OK, [("etag", "\"stand-in\"")], "").into_response();
     }
     if target.is_empty() && method == Method::DELETE {
-        store.objects.lock().unwrap().remove(uri.path());
+        store.objects.lock().unwrap().remove(&s3_path);
         return StatusCode::NO_CONTENT.into_response();
     }
     if target.is_empty() && matches!(method, Method::GET | Method::HEAD) {
-        let Some(o) = store.objects.lock().unwrap().get(uri.path()).cloned() else {
+        let Some(o) = store.objects.lock().unwrap().get(&s3_path).cloned() else {
             return (
                 StatusCode::NOT_FOUND,
                 [("content-type", "application/xml")],
