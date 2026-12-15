@@ -106,7 +106,7 @@ pub struct Tracker {
     pub jira_project: Option<String>,
     /// With `jira`: an existing epic to link instead of making one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(example = json!("ACME-511"))]
+    #[schema(example = json!("ENG-142"))]
     pub jira_epic: Option<String>,
     /// With `github`: the repository the parent issue lives in, `owner/name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -412,7 +412,7 @@ pub struct SourceProblem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Source {
     /// Id.
-    #[schema(example = json!("01JF2Q8V5K3M7R9T1W3Y5A7C9E"))]
+    #[schema(example = json!("01JB8V0K3M5P7R9T1W3Y5A7C9E"))]
     pub id: String,
     /// Kind.
     pub kind: SourceKind,
@@ -429,7 +429,7 @@ pub struct Source {
     pub pages: u32,
     /// The link, for `figma`, `doc`, `jira` and `github`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    #[schema(example = json!("https://acme.atlassian.net/browse/ACME-517"))]
+    #[schema(example = json!("https://acme.atlassian.net/browse/WEB-42"))]
     pub url: String,
     /// `uploading`, `uploaded`, `reading`, `read`, `failed`.
     #[schema(example = json!("done"))]
@@ -461,20 +461,20 @@ fn one() -> u32 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Requirement {
     /// `R1`, `R2`, ...
-    #[schema(example = json!("01JF2Q8V5K3M7R9T1W3Y5A7C9E"))]
+    #[schema(example = json!("01JB8V0K3M5P7R9T1W3Y5A7C9E"))]
     pub id: String,
     /// Text.
     #[schema(example = json!("Keep the old one-off address form for guests."))]
     pub text: String,
     /// Source id.
-    #[schema(example = json!("01JF2QB7N4P2R8S6T5V3W1X9Y0"))]
+    #[schema(example = json!("01JB8Z3N5Q7S9V1X3Z5B7D9F1H"))]
     pub source_id: String,
     /// "§3.2", "page 4", "Figma: Shipping, saved".
     #[schema(example = json!("§3.2"))]
     pub anchor: String,
     /// The item ids that cover it; empty means uncovered.
     #[serde(default)]
-    #[schema(example = json!(["01JF2QA1B2C3D4E5F6G7H8J9K0"]))]
+    #[schema(example = json!(["01JB8W2Q7N4D6R8S0T2V4X6Z8A"]))]
     pub covered_by: Vec<String>,
 }
 
@@ -600,7 +600,7 @@ pub enum MilestoneState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Milestone {
     /// Id.
-    #[schema(example = json!("01JF2Q8V5K3M7R9T1W3Y5A7C9E"))]
+    #[schema(example = json!("01JB8V0K3M5P7R9T1W3Y5A7C9E"))]
     pub id: String,
     /// 1-based position.
     #[schema(example = json!(1))]
@@ -681,7 +681,7 @@ impl ItemState {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 pub struct Dep {
     /// The item id it waits on (may be in another voyage: `<voyage>/<item>`).
-    #[schema(example = json!("01JF2QA1B2C3D4E5F6G7H8J9K0"))]
+    #[schema(example = json!("01JB8W2Q7N4D6R8S0T2V4X6Z8A"))]
     pub item: String,
     /// `merged` (default), `on_staging` or `in_production`.
     #[serde(default = "merged")]
@@ -718,11 +718,11 @@ pub struct TicketLink {
     /// `jira` or `github`.
     #[schema(example = json!("jira"))]
     pub tracker: String,
-    /// `ACME-517` or `acme/web#212`.
-    #[schema(example = json!("ACME-517"))]
+    /// `WEB-42` or `acme/web#212`.
+    #[schema(example = json!("WEB-42"))]
     pub key: String,
     /// Url.
-    #[schema(example = json!("https://acme.atlassian.net/browse/ACME-517"))]
+    #[schema(example = json!("https://acme.atlassian.net/browse/WEB-42"))]
     pub url: String,
     /// Linked to an existing ticket (never rewritten without asking) or made.
     #[serde(default)]
@@ -753,21 +753,21 @@ pub struct Runner {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Item {
     /// The plan task id.
-    #[schema(example = json!("01JF2Q8V5K3M7R9T1W3Y5A7C9E"))]
+    #[schema(example = json!("01JB8V0K3M5P7R9T1W3Y5A7C9E"))]
     pub id: String,
     /// "2.1": milestone and position, for the breakdown.
     #[schema(example = json!("2.1"))]
     pub n: String,
     /// The key the order store and pages use: the ticket key, or `HELM-<n>`
     /// for an item with no ticket. A GitHub issue is `owner/repo#n`.
-    #[schema(example = json!("ACME-517"))]
+    #[schema(example = json!("WEB-42"))]
     pub key: String,
     /// Older keys this item had (a `HELM-<n>` after a ticket was made).
     #[serde(default)]
-    #[schema(example = json!(["HELM-7"]))]
+    #[schema(example = json!(["KEY-123"]))]
     pub aliases: Vec<String>,
     /// Milestone id.
-    #[schema(example = json!("01JF2QC3D5F7H9K1M3P5R7T9V1"))]
+    #[schema(example = json!("01JB7Z2R4T6V8X0Z2B4D6F8H0K"))]
     pub milestone_id: String,
     /// The outcome, not the layer ("Preselect the default address").
     #[schema(example = json!("Saved addresses at checkout"))]
@@ -845,7 +845,7 @@ pub struct Item {
     pub open_questions: Vec<String>,
     /// The latest run, its PR and where it is.
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    #[schema(example = json!("01JF2R0K3M5P7R9T1W3Y5A7C9E"))]
+    #[schema(example = json!("01JB8X6F4M2C9QZ3T7V5W1K0HA"))]
     pub run_id: String,
     /// Pr url.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -905,7 +905,7 @@ impl Item {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct QuestionOption {
     /// Id.
-    #[schema(example = json!("01JF2Q8V5K3M7R9T1W3Y5A7C9E"))]
+    #[schema(example = json!("01JB8V0K3M5P7R9T1W3Y5A7C9E"))]
     pub id: String,
     /// Label.
     #[schema(example = json!("The last 12 months"))]
@@ -917,7 +917,7 @@ pub struct QuestionOption {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Question {
     /// Id.
-    #[schema(example = json!("01JF2Q8V5K3M7R9T1W3Y5A7C9E"))]
+    #[schema(example = json!("01JB8V0K3M5P7R9T1W3Y5A7C9E"))]
     pub id: String,
     /// Text.
     #[schema(example = json!("Keep the old one-off address form for guests."))]
@@ -932,7 +932,7 @@ pub struct Question {
     pub options: Vec<QuestionOption>,
     /// Item ids it affects; empty means the whole voyage.
     #[serde(default)]
-    #[schema(example = json!(["01JF2QA1B2C3D4E5F6G7H8J9K0"]))]
+    #[schema(example = json!(["01JB8W2Q7N4D6R8S0T2V4X6Z8A"]))]
     pub affects: Vec<String>,
     /// The words for what it affects ("3.3 only. Everything else can start").
     #[serde(default)]
@@ -985,7 +985,7 @@ pub enum DecisionKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Decision {
     /// Id.
-    #[schema(example = json!("01JF2Q8V5K3M7R9T1W3Y5A7C9E"))]
+    #[schema(example = json!("01JB8V0K3M5P7R9T1W3Y5A7C9E"))]
     pub id: String,
     /// Kind.
     pub kind: DecisionKind,
@@ -1007,7 +1007,7 @@ pub struct Decision {
     pub at: String,
     /// Affects.
     #[serde(default)]
-    #[schema(example = json!(["01JF2QA1B2C3D4E5F6G7H8J9K0"]))]
+    #[schema(example = json!(["01JB8W2Q7N4D6R8S0T2V4X6Z8A"]))]
     pub affects: Vec<String>,
 }
 
@@ -1021,10 +1021,10 @@ pub struct NeedsYou {
     #[schema(example = json!("cloud"))]
     pub kind: String,
     /// Item id.
-    #[schema(example = json!("01JF2QA1B2C3D4E5F6G7H8J9K0"))]
+    #[schema(example = json!("01JB8W2Q7N4D6R8S0T2V4X6Z8A"))]
     pub item_id: String,
     /// Item key.
-    #[schema(example = json!("ACME-517"))]
+    #[schema(example = json!("WEB-42"))]
     pub item_key: String,
     /// Item title.
     #[schema(example = json!("Item title"))]
@@ -1100,7 +1100,7 @@ pub struct Event {
     pub runner: Option<Runner>,
     /// Item id.
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    #[schema(example = json!("01JF2QA1B2C3D4E5F6G7H8J9K0"))]
+    #[schema(example = json!("01JB8W2Q7N4D6R8S0T2V4X6Z8A"))]
     pub item_id: String,
 }
 
@@ -1162,9 +1162,9 @@ pub struct Forecast {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schema(example = json!("24 to 31 December count as quiet days."))]
     pub quiet_text: String,
-    /// What moved it last ("1 day later: ACME-518 is on the longest chain").
+    /// What moved it last ("1 day later: PROJ-123 is on the longest chain").
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    #[schema(example = json!("1 day later: ACME-518 is on the longest chain."))]
+    #[schema(example = json!("1 day later: PROJ-123 is on the longest chain."))]
     pub moved: String,
     /// The one item that matters most, with why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1184,10 +1184,10 @@ pub struct Forecast {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Slip {
     /// Item id.
-    #[schema(example = json!("01JF2QA1B2C3D4E5F6G7H8J9K0"))]
+    #[schema(example = json!("01JB8W2Q7N4D6R8S0T2V4X6Z8A"))]
     pub item_id: String,
     /// Item key.
-    #[schema(example = json!("ACME-517"))]
+    #[schema(example = json!("WEB-42"))]
     pub item_key: String,
     /// Title.
     #[schema(example = json!("Saved addresses at checkout"))]
@@ -1249,15 +1249,15 @@ pub struct SyncState {
     pub status: String,
     /// The epic or parent issue: key and link.
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    #[schema(example = json!("ACME-511"))]
+    #[schema(example = json!("ENG-142"))]
     pub parent_key: String,
     /// Parent url.
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    #[schema(example = json!("https://acme.atlassian.net/browse/ACME-511"))]
+    #[schema(example = json!("https://acme.atlassian.net/browse/ENG-142"))]
     pub parent_url: String,
-    /// "Last change from Jira 12 min ago: Sam moved ACME-523 to Sprint 49."
+    /// "Last change from Jira 12 min ago: Sam moved KEY-123 to Sprint 49."
     #[serde(default)]
-    #[schema(example = json!("Last change from Jira 12 min ago: Sam moved ACME-523 to Sprint 49."))]
+    #[schema(example = json!("Last change from Jira 12 min ago: Sam moved KEY-123 to Sprint 49."))]
     pub last_change: String,
 }
 
@@ -1390,7 +1390,7 @@ pub struct SoFar {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct Voyage {
     /// The plan id.
-    #[schema(example = json!("01JF2Q8V5K3M7R9T1W3Y5A7C9E"))]
+    #[schema(example = json!("01JB8V0K3M5P7R9T1W3Y5A7C9E"))]
     pub id: String,
     /// Title.
     #[schema(example = json!("Saved addresses at checkout"))]
@@ -1494,7 +1494,7 @@ pub struct Voyage {
     #[serde(default)]
     #[schema(example = json!(400000))]
     pub laptop_tokens: u64,
-    /// Cross-voyage waits: "Waits on Saved addresses: ACME-522".
+    /// Cross-voyage waits: "Waits on Saved addresses: ABC-123".
     #[serde(default)]
     #[schema(example = json!([]))]
     pub waits_on: Vec<String>,
@@ -1570,12 +1570,12 @@ mod tests {
             parse_github_key("acme/web#12"),
             Some(("acme/web".into(), 12))
         );
-        assert_eq!(parse_github_key("ACME-12"), None);
+        assert_eq!(parse_github_key("ABC-123"), None);
     }
 
     #[test]
     fn helm_keys_and_prefixes() {
-        assert_eq!(helm_key("helm", 7), "HELM-7");
+        assert_eq!(helm_key("helm", 7), "KEY-123");
         assert!(prefix_ok("HELM", &["ACME".into()]));
         assert!(!prefix_ok("ACME", &["acme".into()]));
         assert!(!prefix_ok("H", &[]));

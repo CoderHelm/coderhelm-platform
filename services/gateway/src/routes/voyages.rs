@@ -30,7 +30,7 @@ use crate::AppState;
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct VoyageSummary {
     /// Id.
-    #[schema(example = json!("01JF2Q8V5K3M7R9T1W3Y5A7C9E"))]
+    #[schema(example = json!("01JB8V0K3M5P7R9T1W3Y5A7C9E"))]
     pub id: String,
     /// Title.
     #[schema(example = json!("Saved addresses at checkout"))]
@@ -51,8 +51,8 @@ pub struct VoyageSummary {
     /// Repos.
     #[schema(example = json!(["acme/web", "acme/api"]))]
     pub repos: Vec<String>,
-    /// "Jira ACME-511", "GitHub issues", "Jira and GitHub", "CoderHelm only".
-    #[schema(example = json!("Jira ACME-511"))]
+    /// "Jira ENG-142", "GitHub issues", "Jira and GitHub", "CoderHelm only".
+    #[schema(example = json!("Jira ENG-142"))]
     pub tracker_text: String,
     /// Merged.
     #[schema(example = json!(7))]
@@ -68,10 +68,10 @@ pub struct VoyageSummary {
     /// "8 in 10 by Wed 30 Dec", "Target was Thu 31 Dec".
     #[schema(example = json!("8 in 10 by Wed 30 Dec"))]
     pub forecast_sub: String,
-    /// What needs the caller or anyone ("ACME-521 needs your answer").
-    #[schema(example = json!(["ACME-521 needs your answer"]))]
+    /// What needs the caller or anyone ("PROJ-123 needs your answer").
+    #[schema(example = json!(["PROJ-123 needs your answer"]))]
     pub needs: Vec<String>,
-    /// Cross-voyage waits ("Waits on Saved addresses: ACME-522").
+    /// Cross-voyage waits ("Waits on Saved addresses: ABC-123").
     #[schema(example = json!([]))]
     pub waits_on: Vec<String>,
     /// Paused: by whom and why.
@@ -157,7 +157,7 @@ pub struct ListQuery {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct VoyageTemplate {
     /// Id.
-    #[schema(example = json!("01JF2Q8V5K3M7R9T1W3Y5A7C9E"))]
+    #[schema(example = json!("01JB8V0K3M5P7R9T1W3Y5A7C9E"))]
     pub id: String,
     /// Title.
     #[schema(example = json!("Saved addresses at checkout"))]
@@ -189,13 +189,13 @@ pub struct PriorityOrder {
 /// Existing tickets to start from. They are linked, not copied.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
 pub struct FromTickets {
-    /// Jira keys (`ACME-12`).
+    /// Jira keys (`ABC-123`).
     #[serde(default)]
-    #[schema(example = json!(["ACME-12", "ACME-13"]))]
+    #[schema(example = json!(["ABC-123", "KEY-123"]))]
     pub jira_keys: Vec<String>,
     /// A Jira epic: its children become items.
     #[serde(default)]
-    #[schema(example = json!("ACME-511"))]
+    #[schema(example = json!("ENG-142"))]
     pub jira_epic: Option<String>,
     /// A GitHub repository with an issue list or milestone.
     #[serde(default)]
@@ -259,7 +259,7 @@ pub struct NewSource {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct UploadTicket {
     /// Source id.
-    #[schema(example = json!("01JF2QB7N4P2R8S6T5V3W1X9Y0"))]
+    #[schema(example = json!("01JB8Z3N5Q7S9V1X3Z5B7D9F1H"))]
     pub source_id: String,
     /// Kind.
     pub kind: SourceKind,
@@ -280,7 +280,7 @@ pub struct AddSource {
     pub text: Option<String>,
     /// Url.
     #[serde(default)]
-    #[schema(example = json!("https://acme.atlassian.net/browse/ACME-517"))]
+    #[schema(example = json!("https://acme.atlassian.net/browse/WEB-42"))]
     pub url: Option<String>,
     /// Name.
     #[serde(default)]
@@ -320,7 +320,7 @@ pub struct Answer {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ResolveProblem {
     /// Source id.
-    #[schema(example = json!("01JF2QB7N4P2R8S6T5V3W1X9Y0"))]
+    #[schema(example = json!("01JB8Z3N5Q7S9V1X3Z5B7D9F1H"))]
     pub source_id: String,
     /// `injection`: `remove_file` or `keep_as_information`. `huge`:
     /// `split` or `keep_as_one`. `repo_missing`: `connected` or
@@ -462,10 +462,10 @@ pub struct EditResult {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct LinkTicket {
     /// Item.
-    #[schema(example = json!("01JF2QA1B2C3D4E5F6G7H8J9K0"))]
+    #[schema(example = json!("01JB8W2Q7N4D6R8S0T2V4X6Z8A"))]
     pub item: String,
-    /// `ACME-12` or `acme/web#12`.
-    #[schema(example = json!("ACME-517"))]
+    /// `ABC-123` or `acme/web#12`.
+    #[schema(example = json!("WEB-42"))]
     pub key: String,
 }
 
@@ -505,7 +505,7 @@ pub struct CreateRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TrackerField {
     /// Id.
-    #[schema(example = json!("01JF2Q8V5K3M7R9T1W3Y5A7C9E"))]
+    #[schema(example = json!("01JB8V0K3M5P7R9T1W3Y5A7C9E"))]
     pub id: String,
     /// Name.
     #[schema(example = json!("saved-addresses-spec.md"))]
@@ -541,13 +541,13 @@ pub struct PreCheck {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Made {
     /// Item id.
-    #[schema(example = json!("01JF2QA1B2C3D4E5F6G7H8J9K0"))]
+    #[schema(example = json!("01JB8W2Q7N4D6R8S0T2V4X6Z8A"))]
     pub item_id: String,
     /// Key.
-    #[schema(example = json!("ACME-517"))]
+    #[schema(example = json!("WEB-42"))]
     pub key: String,
     /// Url.
-    #[schema(example = json!("https://acme.atlassian.net/browse/ACME-517"))]
+    #[schema(example = json!("https://acme.atlassian.net/browse/WEB-42"))]
     pub url: String,
     /// `jira` or `github`.
     #[schema(example = json!("jira"))]
@@ -560,7 +560,7 @@ pub struct Made {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct NotMade {
     /// Item id.
-    #[schema(example = json!("01JF2QA1B2C3D4E5F6G7H8J9K0"))]
+    #[schema(example = json!("01JB8W2Q7N4D6R8S0T2V4X6Z8A"))]
     pub item_id: String,
     /// Title.
     #[schema(example = json!("Saved addresses at checkout"))]
@@ -607,11 +607,11 @@ pub struct CreateResult {
 pub struct Approve {
     /// Item.
     #[serde(default)]
-    #[schema(example = json!("01JF2QA1B2C3D4E5F6G7H8J9K0"))]
+    #[schema(example = json!("01JB8W2Q7N4D6R8S0T2V4X6Z8A"))]
     pub item: Option<String>,
     /// Milestone.
     #[serde(default)]
-    #[schema(example = json!("01JF2QC3D5F7H9K1M3P5R7T9V1"))]
+    #[schema(example = json!("01JB7Z2R4T6V8X0Z2B4D6F8H0K"))]
     pub milestone: Option<String>,
     /// `approve` (default) or `changes`.
     #[serde(default)]
@@ -627,10 +627,10 @@ pub struct Approve {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PlanToApprove {
     /// Item id.
-    #[schema(example = json!("01JF2QA1B2C3D4E5F6G7H8J9K0"))]
+    #[schema(example = json!("01JB8W2Q7N4D6R8S0T2V4X6Z8A"))]
     pub item_id: String,
     /// Item key.
-    #[schema(example = json!("ACME-517"))]
+    #[schema(example = json!("WEB-42"))]
     pub item_key: String,
     /// Title.
     #[schema(example = json!("Saved addresses at checkout"))]
@@ -709,7 +709,7 @@ pub struct SwitchTracker {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Stage {
     /// `plan`, `code`, `check`, `review`, `merge`.
-    #[schema(example = json!("01JF2Q8V5K3M7R9T1W3Y5A7C9E"))]
+    #[schema(example = json!("01JB8V0K3M5P7R9T1W3Y5A7C9E"))]
     pub id: String,
     /// Label.
     #[schema(example = json!("The last 12 months"))]
@@ -737,7 +737,7 @@ pub struct Touch {
     /// Path.
     #[schema(example = json!("src/checkout/useDefaultAddress.ts"))]
     pub path: String,
-    /// "new", "also ACME-518, after this".
+    /// "new", "also PROJ-123, after this".
     #[serde(default)]
     #[schema(example = json!("Waiting on finance sign-off."))]
     pub note: String,
@@ -807,7 +807,7 @@ pub struct ReplanView {
     #[schema(example = json!("CoderHelm stopped trying after the third failed check, as the voyage settings say."))]
     pub why_stopped: String,
     /// Waiting.
-    #[schema(example = json!(["ACME-522", "ACME-523"]))]
+    #[schema(example = json!(["ABC-123", "KEY-123"]))]
     pub waiting: Vec<String>,
     /// Forecast if fixed today.
     #[schema(example = json!("Tue 22 Dec"))]
@@ -825,7 +825,7 @@ pub struct ReplanView {
     #[schema(example = json!("Checks fail on cart_totals.spec.ts line 88, a test this change does not touch."))]
     pub failure: String,
     /// Run id.
-    #[schema(example = json!("01JF2R0K3M5P7R9T1W3Y5A7C9E"))]
+    #[schema(example = json!("01JB8X6F4M2C9QZ3T7V5W1K0HA"))]
     pub run_id: String,
     /// Choices.
     pub choices: Vec<ReplanChoice>,
@@ -834,7 +834,7 @@ pub struct ReplanView {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ReplanChoice {
     /// `fix`, `split`, `approach`, `person`, `drop`.
-    #[schema(example = json!("01JF2Q8V5K3M7R9T1W3Y5A7C9E"))]
+    #[schema(example = json!("01JB8V0K3M5P7R9T1W3Y5A7C9E"))]
     pub id: String,
     /// Label.
     #[schema(example = json!("The last 12 months"))]

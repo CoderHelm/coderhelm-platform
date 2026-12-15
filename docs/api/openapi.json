@@ -147,7 +147,7 @@
           "url": {
             "description": "Url.",
             "examples": [
-              "https://acme.atlassian.net/browse/ACME-517"
+              "https://acme.atlassian.net/browse/WEB-42"
             ],
             "type": [
               "string",
@@ -274,7 +274,7 @@
           "item": {
             "description": "Item.",
             "examples": [
-              "01JF2QA1B2C3D4E5F6G7H8J9K0"
+              "01JB8W2Q7N4D6R8S0T2V4X6Z8A"
             ],
             "type": [
               "string",
@@ -284,7 +284,7 @@
           "milestone": {
             "description": "Milestone.",
             "examples": [
-              "01JF2QC3D5F7H9K1M3P5R7T9V1"
+              "01JB7Z2R4T6V8X0Z2B4D6F8H0K"
             ],
             "type": [
               "string",
@@ -900,7 +900,7 @@
             "description": "Affects.",
             "examples": [
               [
-                "01JF2QA1B2C3D4E5F6G7H8J9K0"
+                "01JB8W2Q7N4D6R8S0T2V4X6Z8A"
               ]
             ],
             "items": {
@@ -939,7 +939,7 @@
           "id": {
             "description": "Id.",
             "examples": [
-              "01JF2Q8V5K3M7R9T1W3Y5A7C9E"
+              "01JB8V0K3M5P7R9T1W3Y5A7C9E"
             ],
             "type": "string"
           },
@@ -1344,7 +1344,7 @@
           "item": {
             "description": "The item id it waits on (may be in another voyage: `<voyage>/<item>`).",
             "examples": [
-              "01JF2QA1B2C3D4E5F6G7H8J9K0"
+              "01JB8W2Q7N4D6R8S0T2V4X6Z8A"
             ],
             "type": "string"
           },
@@ -2215,7 +2215,7 @@
           "item_id": {
             "description": "Item id.",
             "examples": [
-              "01JF2QA1B2C3D4E5F6G7H8J9K0"
+              "01JB8W2Q7N4D6R8S0T2V4X6Z8A"
             ],
             "type": "string"
           },
@@ -2341,9 +2341,9 @@
             "type": "integer"
           },
           "moved": {
-            "description": "What moved it last (\"1 day later: ACME-518 is on the longest chain\").",
+            "description": "What moved it last (\"1 day later: PROJ-123 is on the longest chain\").",
             "examples": [
-              "1 day later: ACME-518 is on the longest chain."
+              "1 day later: PROJ-123 is on the longest chain."
             ],
             "type": "string"
           },
@@ -2431,7 +2431,7 @@
           "jira_epic": {
             "description": "A Jira epic: its children become items.",
             "examples": [
-              "ACME-511"
+              "ENG-142"
             ],
             "type": [
               "string",
@@ -2439,11 +2439,11 @@
             ]
           },
           "jira_keys": {
-            "description": "Jira keys (`ACME-12`).",
+            "description": "Jira keys (`ABC-123`).",
             "examples": [
               [
-                "ACME-12",
-                "ACME-13"
+                "ABC-123",
+                "KEY-123"
               ]
             ],
             "items": {
@@ -2502,7 +2502,7 @@
             "description": "Older keys this item had (a `HELM-<n>` after a ticket was made).",
             "examples": [
               [
-                "HELM-7"
+                "KEY-123"
               ]
             ],
             "items": {
@@ -2583,21 +2583,21 @@
           "id": {
             "description": "The plan task id.",
             "examples": [
-              "01JF2Q8V5K3M7R9T1W3Y5A7C9E"
+              "01JB8V0K3M5P7R9T1W3Y5A7C9E"
             ],
             "type": "string"
           },
           "key": {
             "description": "The key the order store and pages use: the ticket key, or `HELM-<n>`\nfor an item with no ticket. A GitHub issue is `owner/repo#n`.",
             "examples": [
-              "ACME-517"
+              "WEB-42"
             ],
             "type": "string"
           },
           "milestone_id": {
             "description": "Milestone id.",
             "examples": [
-              "01JF2QC3D5F7H9K1M3P5R7T9V1"
+              "01JB7Z2R4T6V8X0Z2B4D6F8H0K"
             ],
             "type": "string"
           },
@@ -2673,7 +2673,7 @@
           "run_id": {
             "description": "The latest run, its PR and where it is.",
             "examples": [
-              "01JF2R0K3M5P7R9T1W3Y5A7C9E"
+              "01JB8X6F4M2C9QZ3T7V5W1K0HA"
             ],
             "type": "string"
           },
@@ -3415,14 +3415,14 @@
           "item": {
             "description": "Item.",
             "examples": [
-              "01JF2QA1B2C3D4E5F6G7H8J9K0"
+              "01JB8W2Q7N4D6R8S0T2V4X6Z8A"
             ],
             "type": "string"
           },
           "key": {
-            "description": "`ACME-12` or `acme/web#12`.",
+            "description": "`ABC-123` or `acme/web#12`.",
             "examples": [
-              "ACME-517"
+              "WEB-42"
             ],
             "type": "string"
           }
@@ -3485,14 +3485,14 @@
           "item_id": {
             "description": "Item id.",
             "examples": [
-              "01JF2QA1B2C3D4E5F6G7H8J9K0"
+              "01JB8W2Q7N4D6R8S0T2V4X6Z8A"
             ],
             "type": "string"
           },
           "key": {
             "description": "Key.",
             "examples": [
-              "ACME-517"
+              "WEB-42"
             ],
             "type": "string"
           },
@@ -3513,7 +3513,7 @@
           "url": {
             "description": "Url.",
             "examples": [
-              "https://acme.atlassian.net/browse/ACME-517"
+              "https://acme.atlassian.net/browse/WEB-42"
             ],
             "type": "string"
           }
@@ -3763,7 +3763,7 @@
           "id": {
             "description": "Id.",
             "examples": [
-              "01JF2Q8V5K3M7R9T1W3Y5A7C9E"
+              "01JB8V0K3M5P7R9T1W3Y5A7C9E"
             ],
             "type": "string"
           },
@@ -3821,14 +3821,14 @@
           "item_id": {
             "description": "Item id.",
             "examples": [
-              "01JF2QA1B2C3D4E5F6G7H8J9K0"
+              "01JB8W2Q7N4D6R8S0T2V4X6Z8A"
             ],
             "type": "string"
           },
           "item_key": {
             "description": "Item key.",
             "examples": [
-              "ACME-517"
+              "WEB-42"
             ],
             "type": "string"
           },
@@ -4086,7 +4086,7 @@
           "item_id": {
             "description": "Item id.",
             "examples": [
-              "01JF2QA1B2C3D4E5F6G7H8J9K0"
+              "01JB8W2Q7N4D6R8S0T2V4X6Z8A"
             ],
             "type": "string"
           },
@@ -5014,14 +5014,14 @@
           "item_id": {
             "description": "Item id.",
             "examples": [
-              "01JF2QA1B2C3D4E5F6G7H8J9K0"
+              "01JB8W2Q7N4D6R8S0T2V4X6Z8A"
             ],
             "type": "string"
           },
           "item_key": {
             "description": "Item key.",
             "examples": [
-              "ACME-517"
+              "WEB-42"
             ],
             "type": "string"
           },
@@ -5456,7 +5456,7 @@
             "description": "Item ids it affects; empty means the whole voyage.",
             "examples": [
               [
-                "01JF2QA1B2C3D4E5F6G7H8J9K0"
+                "01JB8W2Q7N4D6R8S0T2V4X6Z8A"
               ]
             ],
             "items": {
@@ -5522,7 +5522,7 @@
           "id": {
             "description": "Id.",
             "examples": [
-              "01JF2Q8V5K3M7R9T1W3Y5A7C9E"
+              "01JB8V0K3M5P7R9T1W3Y5A7C9E"
             ],
             "type": "string"
           },
@@ -5559,7 +5559,7 @@
           "id": {
             "description": "Id.",
             "examples": [
-              "01JF2Q8V5K3M7R9T1W3Y5A7C9E"
+              "01JB8V0K3M5P7R9T1W3Y5A7C9E"
             ],
             "type": "string"
           },
@@ -5860,7 +5860,7 @@
           "id": {
             "description": "`fix`, `split`, `approach`, `person`, `drop`.",
             "examples": [
-              "01JF2Q8V5K3M7R9T1W3Y5A7C9E"
+              "01JB8V0K3M5P7R9T1W3Y5A7C9E"
             ],
             "type": "string"
           },
@@ -5946,7 +5946,7 @@
           "run_id": {
             "description": "Run id.",
             "examples": [
-              "01JF2R0K3M5P7R9T1W3Y5A7C9E"
+              "01JB8X6F4M2C9QZ3T7V5W1K0HA"
             ],
             "type": "string"
           },
@@ -5954,8 +5954,8 @@
             "description": "Waiting.",
             "examples": [
               [
-                "ACME-522",
-                "ACME-523"
+                "ABC-123",
+                "KEY-123"
               ]
             ],
             "items": {
@@ -6148,7 +6148,7 @@
             "description": "The item ids that cover it; empty means uncovered.",
             "examples": [
               [
-                "01JF2QA1B2C3D4E5F6G7H8J9K0"
+                "01JB8W2Q7N4D6R8S0T2V4X6Z8A"
               ]
             ],
             "items": {
@@ -6159,14 +6159,14 @@
           "id": {
             "description": "`R1`, `R2`, ...",
             "examples": [
-              "01JF2Q8V5K3M7R9T1W3Y5A7C9E"
+              "01JB8V0K3M5P7R9T1W3Y5A7C9E"
             ],
             "type": "string"
           },
           "source_id": {
             "description": "Source id.",
             "examples": [
-              "01JF2QB7N4P2R8S6T5V3W1X9Y0"
+              "01JB8Z3N5Q7S9V1X3Z5B7D9F1H"
             ],
             "type": "string"
           },
@@ -6199,7 +6199,7 @@
           "source_id": {
             "description": "Source id.",
             "examples": [
-              "01JF2QB7N4P2R8S6T5V3W1X9Y0"
+              "01JB8Z3N5Q7S9V1X3Z5B7D9F1H"
             ],
             "type": "string"
           }
@@ -10044,14 +10044,14 @@
           "item_id": {
             "description": "Item id.",
             "examples": [
-              "01JF2QA1B2C3D4E5F6G7H8J9K0"
+              "01JB8W2Q7N4D6R8S0T2V4X6Z8A"
             ],
             "type": "string"
           },
           "item_key": {
             "description": "Item key.",
             "examples": [
-              "ACME-517"
+              "WEB-42"
             ],
             "type": "string"
           },
@@ -10297,7 +10297,7 @@
           "id": {
             "description": "Id.",
             "examples": [
-              "01JF2Q8V5K3M7R9T1W3Y5A7C9E"
+              "01JB8V0K3M5P7R9T1W3Y5A7C9E"
             ],
             "type": "string"
           },
@@ -10347,7 +10347,7 @@
           "url": {
             "description": "The link, for `figma`, `doc`, `jira` and `github`.",
             "examples": [
-              "https://acme.atlassian.net/browse/ACME-517"
+              "https://acme.atlassian.net/browse/WEB-42"
             ],
             "type": "string"
           },
@@ -10630,7 +10630,7 @@
           "id": {
             "description": "`plan`, `code`, `check`, `review`, `merge`.",
             "examples": [
-              "01JF2Q8V5K3M7R9T1W3Y5A7C9E"
+              "01JB8V0K3M5P7R9T1W3Y5A7C9E"
             ],
             "type": "string"
           },
@@ -10881,23 +10881,23 @@
         "description": "The tracker's sync, for the rail.",
         "properties": {
           "last_change": {
-            "description": "\"Last change from Jira 12 min ago: Sam moved ACME-523 to Sprint 49.\"",
+            "description": "\"Last change from Jira 12 min ago: Sam moved KEY-123 to Sprint 49.\"",
             "examples": [
-              "Last change from Jira 12 min ago: Sam moved ACME-523 to Sprint 49."
+              "Last change from Jira 12 min ago: Sam moved KEY-123 to Sprint 49."
             ],
             "type": "string"
           },
           "parent_key": {
             "description": "The epic or parent issue: key and link.",
             "examples": [
-              "ACME-511"
+              "ENG-142"
             ],
             "type": "string"
           },
           "parent_url": {
             "description": "Parent url.",
             "examples": [
-              "https://acme.atlassian.net/browse/ACME-511"
+              "https://acme.atlassian.net/browse/ENG-142"
             ],
             "type": "string"
           },
@@ -11021,9 +11021,9 @@
         "description": "The ticket an item is mirrored to.",
         "properties": {
           "key": {
-            "description": "`ACME-517` or `acme/web#212`.",
+            "description": "`WEB-42` or `acme/web#212`.",
             "examples": [
-              "ACME-517"
+              "WEB-42"
             ],
             "type": "string"
           },
@@ -11044,7 +11044,7 @@
           "url": {
             "description": "Url.",
             "examples": [
-              "https://acme.atlassian.net/browse/ACME-517"
+              "https://acme.atlassian.net/browse/WEB-42"
             ],
             "type": "string"
           }
@@ -11179,7 +11179,7 @@
       "Touch": {
         "properties": {
           "note": {
-            "description": "\"new\", \"also ACME-518, after this\".",
+            "description": "\"new\", \"also PROJ-123, after this\".",
             "examples": [
               "Waiting on finance sign-off."
             ],
@@ -11250,7 +11250,7 @@
           "jira_epic": {
             "description": "With `jira`: an existing epic to link instead of making one.",
             "examples": [
-              "ACME-511"
+              "ENG-142"
             ],
             "type": [
               "string",
@@ -11276,7 +11276,7 @@
           "id": {
             "description": "Id.",
             "examples": [
-              "01JF2Q8V5K3M7R9T1W3Y5A7C9E"
+              "01JB8V0K3M5P7R9T1W3Y5A7C9E"
             ],
             "type": "string"
           },
@@ -11465,7 +11465,7 @@
           "source_id": {
             "description": "Source id.",
             "examples": [
-              "01JF2QB7N4P2R8S6T5V3W1X9Y0"
+              "01JB8Z3N5Q7S9V1X3Z5B7D9F1H"
             ],
             "type": "string"
           },
@@ -11919,7 +11919,7 @@
           "id": {
             "description": "The plan id.",
             "examples": [
-              "01JF2Q8V5K3M7R9T1W3Y5A7C9E"
+              "01JB8V0K3M5P7R9T1W3Y5A7C9E"
             ],
             "type": "string"
           },
@@ -12110,7 +12110,7 @@
             "type": "array"
           },
           "waits_on": {
-            "description": "Cross-voyage waits: \"Waits on Saved addresses: ACME-522\".",
+            "description": "Cross-voyage waits: \"Waits on Saved addresses: ABC-123\".",
             "examples": [
               []
             ],
@@ -12241,7 +12241,7 @@
           "id": {
             "description": "Id.",
             "examples": [
-              "01JF2Q8V5K3M7R9T1W3Y5A7C9E"
+              "01JB8V0K3M5P7R9T1W3Y5A7C9E"
             ],
             "type": "string"
           },
@@ -12255,10 +12255,10 @@
             "type": "integer"
           },
           "needs": {
-            "description": "What needs the caller or anyone (\"ACME-521 needs your answer\").",
+            "description": "What needs the caller or anyone (\"PROJ-123 needs your answer\").",
             "examples": [
               [
-                "ACME-521 needs your answer"
+                "PROJ-123 needs your answer"
               ]
             ],
             "items": {
@@ -12330,14 +12330,14 @@
             "type": "integer"
           },
           "tracker_text": {
-            "description": "\"Jira ACME-511\", \"GitHub issues\", \"Jira and GitHub\", \"CoderHelm only\".",
+            "description": "\"Jira ENG-142\", \"GitHub issues\", \"Jira and GitHub\", \"CoderHelm only\".",
             "examples": [
-              "Jira ACME-511"
+              "Jira ENG-142"
             ],
             "type": "string"
           },
           "waits_on": {
-            "description": "Cross-voyage waits (\"Waits on Saved addresses: ACME-522\").",
+            "description": "Cross-voyage waits (\"Waits on Saved addresses: ABC-123\").",
             "examples": [
               []
             ],
@@ -12380,7 +12380,7 @@
           "id": {
             "description": "Id.",
             "examples": [
-              "01JF2Q8V5K3M7R9T1W3Y5A7C9E"
+              "01JB8V0K3M5P7R9T1W3Y5A7C9E"
             ],
             "type": "string"
           },
