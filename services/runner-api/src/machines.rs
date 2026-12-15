@@ -142,6 +142,10 @@ pub struct Machine {
     #[serde(default)]
     pub running: Vec<RunRef>,
     pub created_at: String,
+    /// Docker as the runner found it, when the person turned local
+    /// services on here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker: Option<crate::services::DockerFound>,
 }
 
 /// A run named by its ticket.
@@ -218,6 +222,11 @@ pub struct PersonSettings {
     /// Which machine gets new tickets.
     #[serde(default)]
     pub preferred_machine: PreferredMachine,
+    /// "Docker and local services" on each machine (device id to one
+    /// choice per repository), clamped to the team's bounds. Off unless
+    /// set.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub services: BTreeMap<String, Vec<crate::services::RepoServices>>,
 }
 
 /// A command shape a person allows on one machine, for one repository.

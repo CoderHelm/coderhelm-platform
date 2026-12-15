@@ -156,6 +156,11 @@ pub enum Summary {
     Stall { minutes: u32 },
     /// Claude asked; the round ends.
     Waiting { questions: u32 },
+    /// The round's local services, as the runner started, saw or removed
+    /// them (the run page's "Local services" panel). Runner-made only.
+    Services {
+        used: Box<crate::services::ServicesUsed>,
+    },
 }
 
 /// One summary with its place in the round.
@@ -240,6 +245,7 @@ pub fn redact(s: &mut Summary) {
         }
         Summary::Tests { framework, .. } => *framework = short(framework, 20),
         Summary::Diff { hash, .. } => *hash = short(hash, 80),
+        Summary::Services { used } => used.redact(),
         _ => {}
     }
 }
@@ -306,6 +312,11 @@ pub fn check(e: &Event) -> Option<&'static str> {
         }
         Summary::Diff { hash, .. } if !crate::upload::looks_like_hash(hash) => {
             return Some("a diff hash is sha256 hex");
+        }
+        Summary::Services { used } => {
+            if let Some(why) = used.invalid() {
+                return Some(why);
+            }
         }
         _ => {}
     }
@@ -392,6 +403,30 @@ mod tests {
             serde_json::json!("curl")
         );
         assert_eq!(check(&ev(s)), None);
+    }
+
+    #[test]
+    fn a_services_summary_is_redacted_and_checked() {
+        let mut s = Summary::Services {
+            used: Box::new(crate::services::ServicesUsed {
+                state: "running".into(),
+                source: "docker-compose.yml".into(),
+                note: "token AKIAQWERTYUIOPASDFGH".into(),
+                ..Default::default()
+            }),
+        };
+        redact(&mut s);
+        assert_eq!(check(&ev(s.clone())), None);
+        let v = serde_json::to_value(ev(s)).unwrap();
+        assert_eq!(v["kind"], "services");
+        assert_eq!(v["used"]["note"], HIDDEN);
+        let bad = Summary::Services {
+            used: Box::new(crate::services::ServicesUsed {
+                state: "exploded".into(),
+                ..Default::default()
+            }),
+        };
+        assert!(check(&ev(bad)).is_some());
     }
 
     #[test]

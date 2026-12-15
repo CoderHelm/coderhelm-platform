@@ -40,6 +40,9 @@ pub enum Decision {
     /// Relay this (possibly scrubbed) message to the server; `seen` is what
     /// it means for progress.
     Relay(Value, Option<Seen>),
+    /// One of the runner's services tools: the daemon answers it itself,
+    /// never the server, and never Claude's sandbox.
+    Services(Value),
 }
 
 fn rpc_error(id: &Value, code: i64, msg: &str) -> Value {
@@ -63,6 +66,9 @@ pub fn decide(msg: &Value) -> Decision {
         "initialize" | "tools/list" | "ping" => Decision::Relay(msg.clone(), None),
         "tools/call" => {
             let name = msg["params"]["name"].as_str().unwrap_or("");
+            if crate::services::is_tool(name) {
+                return Decision::Services(msg.clone());
+            }
             if !RUN_TOOLS.contains(&name) {
                 return Decision::Answer(Some(rpc_error(
                     &id,
@@ -140,6 +146,39 @@ pub struct Bridge {
     pub api: Arc<crate::api::Api>,
     /// Where tool calls report what they mean for progress.
     pub seen: std::sync::mpsc::Sender<Seen>,
+    /// The round's local services, when the team and the person allow
+    /// them for this repository on this machine.
+    pub services: Option<Arc<Mutex<crate::services::Round>>>,
+}
+
+/// The answer to a services tool. Without services for the round, the
+/// tool doesn't exist.
+pub fn services_answer(
+    msg: &Value,
+    services: Option<&Arc<Mutex<crate::services::Round>>>,
+) -> Value {
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let Some(svc) = services else {
+        return rpc_error(&id, -32601, "That tool isn't available to this run.");
+    };
+    let name = msg["params"]["name"].as_str().unwrap_or("");
+    let args = &msg["params"]["arguments"];
+    let (text, is_error) = svc
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .call(name, args);
+    json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": text}], "isError": is_error}})
+}
+
+/// The server's tool list with the services tools added, when the round
+/// has services.
+pub fn with_services_tools(mut answer: Value, services: bool) -> Value {
+    if services {
+        if let Some(tools) = answer["result"]["tools"].as_array_mut() {
+            tools.extend(crate::services::tool_list());
+        }
+    }
+    answer
 }
 
 /// The peer's uid of a Unix stream.
@@ -223,6 +262,7 @@ fn handle(reader: BufReader<UnixStream>, mut out: UnixStream, b: &Bridge) {
         };
         let answer = match decide(&msg) {
             Decision::Answer(a) => a,
+            Decision::Services(m) => Some(services_answer(&m, b.services.as_ref())),
             Decision::Relay(m, seen) => {
                 let token = b.token.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let id = m.get("id").cloned().unwrap_or(Value::Null);
@@ -234,7 +274,7 @@ fn handle(reader: BufReader<UnixStream>, mut out: UnixStream, b: &Bridge) {
                             }
                         }
                         if m["method"] == "tools/list" {
-                            Some(filter_tools(a))
+                            Some(with_services_tools(filter_tools(a), b.services.is_some()))
                         } else {
                             Some(a)
                         }
@@ -343,6 +383,39 @@ mod tests {
     }
 
     #[test]
+    fn services_tools_are_answered_by_the_runner_only_when_allowed() {
+        let call = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"services_up","arguments":{}}});
+        assert!(matches!(decide(&call), Decision::Services(_)));
+        // The person or the team said no: the tool doesn't exist.
+        assert_eq!(services_answer(&call, None)["error"]["code"], -32601);
+        let listed =
+            with_services_tools(json!({"result":{"tools":[{"name":"report_step"}]}}), false);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 1);
+        let listed =
+            with_services_tools(json!({"result":{"tools":[{"name":"report_step"}]}}), true);
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "report_step",
+                "services_up",
+                "services_status",
+                "services_logs",
+                "services_reset",
+                "services_down",
+                "services_query"
+            ]
+        );
+        // Docker itself is never a tool, and the server never sees these.
+        assert!(!RUN_TOOLS.iter().any(|t| t.starts_with("services_")));
+    }
+
+    #[test]
     fn the_child_uses_the_socket_it_was_given() {
         let _h = home::testenv::home("sock");
         let given = "/Users/priya/custom-root/run/run_9/mcp.sock";
@@ -374,6 +447,7 @@ mod tests {
                 token: Arc::new(Mutex::new(hex::encode(rand::random::<[u8; 8]>()))),
                 api: Arc::new(crate::api::Api::new(&cfg).unwrap()),
                 seen: tx,
+                services: None,
             },
         )
         .unwrap();

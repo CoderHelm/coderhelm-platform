@@ -234,6 +234,7 @@ pub fn machine_view(d: &Device, member_live: bool, works: &[Work], t_now: i64) -
             })
             .collect(),
         created_at: d.created_at.clone(),
+        docker: beat.docker.clone(),
     }
 }
 
@@ -643,6 +644,12 @@ pub fn settings_invalid(set: &PersonSettings) -> Option<&'static str> {
     {
         return Some("Too many commands, or one too long.");
     }
+    if set.services.values().map(Vec::len).sum::<usize>() > 200 {
+        return Some("Too many repositories with services.");
+    }
+    if let Some(why) = set.services.values().flatten().find_map(|c| c.invalid()) {
+        return Some(why);
+    }
     None
 }
 
@@ -664,7 +671,10 @@ pub async fn save_settings(
         return invalid(why);
     }
     // Commands only for the person's own machines.
-    if !set.allowed_commands.is_empty() || !set.machine_offline.is_empty() {
+    if !set.allowed_commands.is_empty()
+        || !set.machine_offline.is_empty()
+        || !set.services.is_empty()
+    {
         let mine: BTreeSet<String> = tables(&state)
             .devices(&claims.team_id)
             .await
@@ -675,6 +685,7 @@ pub async fn save_settings(
             .collect();
         set.allowed_commands.retain(|k, _| mine.contains(k));
         set.machine_offline.retain(|k, _| mine.contains(k));
+        set.services.retain(|k, _| mine.contains(k));
     }
     let expect = if_match(&headers).unwrap_or(set.version);
     let t = tables(&state);

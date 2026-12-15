@@ -517,7 +517,29 @@ pub fn person_state(
                     .collect()
             })
             .unwrap_or_default(),
+        services: services_grants(set, device, team),
     }
+}
+
+/// Local services this machine may start: the team's block and the
+/// person's choice for each repository on this machine, the person's
+/// numbers clamped to the team's. Empty when either side is off.
+pub fn services_grants(
+    set: &runner_api::machines::PersonSettings,
+    device: &Device,
+    team: &super::Team,
+) -> Vec<runner_api::services::Grant> {
+    let policy = &team.policy.local_runs;
+    set.services
+        .get(&device.device_id)
+        .map(|v| {
+            v.iter()
+                .filter(|c| policy.repo_allowed(&c.repo))
+                .filter_map(|c| runner_api::services::grant(&policy.services, c))
+                .take(200)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 async fn renew_held(
@@ -796,6 +818,10 @@ pub async fn poll(
     beat.toolchain.truncate(20);
     beat.repos.truncate(100);
     beat.held.truncate(10);
+    beat.docker = beat
+        .docker
+        .take()
+        .map(runner_api::services::DockerFound::fit);
     if let Ok(Write::Refused) = t
         .beat(&c.device.team_id, &c.device.device_id, &beat, now())
         .await
@@ -1673,4 +1699,69 @@ pub async fn report(
     )
     .await;
     ok(json!({ "sent": true }))
+}
+
+#[cfg(test)]
+mod services_tests {
+    use super::*;
+    use runner_api::machines::PersonSettings;
+    use runner_api::services::{RepoServices, ServicesPolicy};
+
+    fn mine(repo: &str, on: bool, cpus: u32) -> RepoServices {
+        RepoServices {
+            repo: repo.into(),
+            on,
+            engine: Default::default(),
+            cpus,
+            memory_gb: 2,
+            disk_gb: 5,
+            pull: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_machine_gets_services_only_where_both_sides_said_yes_clamped() {
+        let device = Device {
+            device_id: "dev_mac".into(),
+            ..Default::default()
+        };
+        let mut set = PersonSettings::default();
+        set.services.insert(
+            "dev_mac".into(),
+            vec![
+                mine("acme/web", true, 8),
+                mine("acme/api", false, 2),
+                mine("acme/other", true, 2),
+            ],
+        );
+        set.services
+            .insert("dev_other".into(), vec![mine("acme/web", true, 2)]);
+        let mut team = super::super::Team {
+            policy: Default::default(),
+        };
+        team.policy.local_runs.repos = vec!["acme/web".into(), "acme/api".into()];
+        // The team hasn't turned services on: nothing.
+        assert!(services_grants(&set, &device, &team).is_empty());
+        team.policy.local_runs.services = ServicesPolicy {
+            on: true,
+            max_cpus: 4,
+            ..Default::default()
+        };
+        let g = services_grants(&set, &device, &team);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].repo, "acme/web");
+        assert_eq!(g[0].cpus, 4);
+        assert_eq!(person_state(&set, &device, &team).services, g);
+    }
+
+    #[test]
+    fn the_persons_services_are_checked_on_save() {
+        let mut set = PersonSettings::default();
+        set.services
+            .insert("dev_mac".into(), vec![mine("acme/web", true, 0)]);
+        assert!(super::super::dash::settings_invalid(&set).is_some());
+        set.services
+            .insert("dev_mac".into(), vec![mine("acme/web", true, 2)]);
+        assert_eq!(super::super::dash::settings_invalid(&set), None);
+    }
 }

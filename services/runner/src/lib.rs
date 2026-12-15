@@ -20,6 +20,7 @@ pub mod preflight;
 pub mod profile;
 pub mod prompt;
 pub mod run;
+pub mod services;
 pub mod stream;
 pub mod unit;
 pub mod update;

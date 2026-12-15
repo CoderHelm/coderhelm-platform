@@ -34,6 +34,7 @@ pub mod poll;
 pub mod progress;
 pub mod run;
 pub mod scan;
+pub mod services;
 pub mod upload;
 
 use serde::{Deserialize, Serialize};
