@@ -179,6 +179,10 @@ pub struct LocalRunsPolicy {
     /// shape: Claude never gets `docker`). Off until an admin turns it on.
     #[serde(default)]
     pub services: crate::services::ServicesPolicy,
+    /// Team data sources, infra tools and team connections in local runs,
+    /// and people's own dev databases. All off by default.
+    #[serde(default)]
+    pub data: crate::data::DataPolicy,
     /// CI fix rounds on a machine reproduce the failing check first (the
     /// runner reads the failing job at the pull request's commit and runs
     /// its test step; secrets and cloud sign-ins never reach it).
@@ -303,6 +307,9 @@ impl LocalRunsPolicy {
             return Some("Versions are written as 2.1.330.");
         }
         if let Some(why) = self.services.invalid() {
+            return Some(why);
+        }
+        if let Some(why) = self.data.invalid() {
             return Some(why);
         }
         if self.evidence_max_mb > 20 {

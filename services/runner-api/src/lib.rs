@@ -26,6 +26,8 @@
 //! - [`notify`]: notifications: moments, channels, notices and their words.
 //! - [`scan`]: the secret scan both sides run.
 //! - [`paths`]: which paths may be named or written.
+//! - [`data`]: team data sources, infra and team connections from local
+//!   runs, and people's own dev databases.
 //! - [`evidence`]: typed evidence a machine sends back, never a pass.
 //! - [`repro`]: the brief a CI fix round reproduces the failing check from.
 //! - [`commands`]: the first words no allowed command may start with.
@@ -33,6 +35,7 @@
 
 pub mod brain;
 pub mod commands;
+pub mod data;
 pub mod enrol;
 pub mod evidence;
 pub mod machines;

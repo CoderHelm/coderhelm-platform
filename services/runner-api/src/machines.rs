@@ -259,6 +259,10 @@ pub struct PersonSettings {
     /// set.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub services: BTreeMap<String, Vec<crate::services::RepoServices>>,
+    /// "My own dev database" on each machine (device id to on), within
+    /// what the team allows. Off unless set.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub my_dev_database: BTreeMap<String, bool>,
     /// "Follow-ups on my runs".
     #[serde(default)]
     pub follow_ups: FollowUps,
@@ -319,6 +323,51 @@ pub struct TeamSide {
     /// absent under `wait`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_minutes: Option<u32>,
+    /// What the team allows for data from local runs.
+    #[serde(default)]
+    pub data: DataSide,
+}
+
+/// The team's data rules, as the person's settings show them.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct DataSide {
+    /// "Team data sources in local runs" is on.
+    #[serde(default)]
+    pub team_sources: bool,
+    /// "People's own dev databases" is on.
+    #[serde(default)]
+    pub own_databases: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub never_hosts: Vec<String>,
+}
+
+impl DataSide {
+    pub fn of(p: &crate::data::DataPolicy) -> Self {
+        DataSide {
+            team_sources: p.team_sources,
+            own_databases: p.own_databases,
+            allowed_hosts: if p.own_databases {
+                p.allowed_hosts.clone()
+            } else {
+                Vec::new()
+            },
+            never_hosts: if p.own_databases {
+                p.never_hosts.clone()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
+impl PersonSettings {
+    /// The person turned their own dev database on for this machine.
+    pub fn my_db_on(&self, device: &str) -> bool {
+        self.my_dev_database.get(device).copied().unwrap_or(false)
+    }
 }
 
 /// `GET /api/local-runs/me`.

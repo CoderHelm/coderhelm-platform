@@ -387,6 +387,7 @@ fn team_side(team: &super::Team) -> TeamSide {
             .map(|p| p.by.clone())
             .unwrap_or_default(),
         fallback_minutes: p.wait_minutes(),
+        data: runner_api::machines::DataSide::of(&p.data),
     }
 }
 
@@ -692,6 +693,7 @@ pub async fn save_settings(
     if !set.allowed_commands.is_empty()
         || !set.machine_offline.is_empty()
         || !set.services.is_empty()
+        || !set.my_dev_database.is_empty()
     {
         let mine: BTreeSet<String> = tables(&state)
             .devices(&claims.team_id)
@@ -704,6 +706,7 @@ pub async fn save_settings(
         set.allowed_commands.retain(|k, _| mine.contains(k));
         set.machine_offline.retain(|k, _| mine.contains(k));
         set.services.retain(|k, _| mine.contains(k));
+        set.my_dev_database.retain(|k, _| mine.contains(k));
     }
     let expect = if_match(&headers).unwrap_or(set.version);
     let t = tables(&state);

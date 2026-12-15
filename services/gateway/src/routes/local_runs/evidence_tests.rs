@@ -60,6 +60,7 @@ fn repro(id: &str) -> Item {
         diff_hash: String::new(),
         services: None,
         file: String::new(),
+        query: None,
     };
     redact(&mut it, &[]);
     it

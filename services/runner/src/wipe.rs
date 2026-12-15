@@ -20,6 +20,9 @@ pub fn wipe(reason: &str, everything: bool) {
     }
     keystore::delete(keystore::REFRESH);
     keystore::delete(keystore::BUFFER_KEY);
+    // The person's own dev database: its connection and the query log.
+    keystore::delete(crate::mydb::KEY);
+    home::remove(&crate::mydb::QueryLog::default_path());
     if everything {
         home::remove(&home::root());
         return;

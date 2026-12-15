@@ -16,6 +16,7 @@ pub mod home;
 pub mod keystore;
 pub mod log;
 pub mod mcp;
+pub mod mydb;
 pub mod notify;
 pub mod outbox;
 pub mod preflight;
@@ -24,8 +25,22 @@ pub mod prompt;
 pub mod repro;
 pub mod run;
 pub mod services;
+pub mod sqlcheck;
 pub mod stream;
 pub mod unit;
 pub mod update;
 pub mod upload;
 pub mod wipe;
+
+/// At most `max_bytes` of `s`, on a character boundary (the server's
+/// `common::truncate_str`, which the compiled-in redaction rules use).
+pub fn truncate_str(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}

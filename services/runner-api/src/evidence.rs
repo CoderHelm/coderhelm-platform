@@ -91,7 +91,10 @@ impl Kind {
     /// Kinds the server takes today. The others come with the build steps
     /// that produce them (services, screenshots, the local review).
     pub fn taken(self) -> bool {
-        matches!(self, Kind::TestRun | Kind::CiRepro | Kind::Services)
+        matches!(
+            self,
+            Kind::TestRun | Kind::CiRepro | Kind::Services | Kind::QuerySummary
+        )
     }
 }
 
@@ -374,6 +377,10 @@ pub struct Item {
     /// now: [`FILES_NOT_TAKEN`]).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub file: String,
+    /// `query_summary`: the shape of one query on the person's own dev
+    /// database (`crate::data::QuerySummary`), never a row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<crate::data::QuerySummary>,
 }
 
 /// `POST /api/runner/runs/{run_id}/evidence`: the JSON part (`meta`) of a
@@ -575,6 +582,15 @@ impl Item {
             out.push((format!("versions[{i}].have"), v.have.as_str()));
             out.push((format!("versions[{i}].wanted"), v.wanted.as_str()));
             out.push((format!("versions[{i}].from"), v.from.as_str()));
+        }
+        if let Some(q) = &self.query {
+            out.push(("query.source".into(), q.source.as_str()));
+            out.push(("query.shape".into(), q.shape.as_str()));
+            out.push(("query.engine".into(), q.engine.as_str()));
+            for (i, c) in q.columns.iter().enumerate() {
+                out.push((format!("query.columns[{i}].name"), c.name.as_str()));
+                out.push((format!("query.columns[{i}].type"), c.ty.as_str()));
+            }
         }
         out
     }
@@ -858,6 +874,54 @@ pub fn check_item(it: &Item) -> Result<(), Refusal> {
                 ));
             }
         }
+        Kind::QuerySummary => {
+            // The shape of a query on the person's own dev database, as
+            // the runner recorded it: no tails, no runs, nowhere for a row
+            // to sit.
+            let Some(q) = &it.query else {
+                return Err(refusal(
+                    id,
+                    "bad_field",
+                    "query",
+                    "A query summary has its query's shape.".into(),
+                ));
+            };
+            if it.produced_by != ProducedBy::Runner || q.source != "mine" {
+                return Err(refusal(
+                    id,
+                    "producer",
+                    "produced_by",
+                    "A query summary from a machine is recorded by the runner, for its own dev database.".into(),
+                ));
+            }
+            if it.result.is_some()
+                || it.before.is_some()
+                || it.after.is_some()
+                || it.full_step.is_some()
+                || !it.runs.is_empty()
+                || !it.command.is_empty()
+            {
+                return Err(refusal(
+                    id,
+                    "bad_field",
+                    "query",
+                    "A query summary carries the query's shape only.".into(),
+                ));
+            }
+            if q.shape.len() > crate::data::SHAPE_MAX
+                || q.columns.len() > crate::data::SUMMARY_COLUMNS_MAX
+                || q.columns
+                    .iter()
+                    .any(|c| c.name.len() > 128 || c.ty.len() > 64)
+            {
+                return Err(refusal(
+                    id,
+                    "too_large",
+                    "query",
+                    "A query summary's shape or columns are too long.".into(),
+                ));
+            }
+        }
         Kind::TestRun if it.result.is_none() || it.command.trim().is_empty() => {
             return Err(refusal(
                 id,
@@ -920,6 +984,7 @@ mod tests {
             diff_hash: String::new(),
             services: None,
             file: String::new(),
+            query: None,
         }
     }
 
@@ -1010,6 +1075,58 @@ mod tests {
         assert!(!h.contains("dana@example.com"));
         assert!(!h.contains("123-45-6789"));
         assert!(h.contains("id: 4"));
+    }
+
+    #[test]
+    fn a_query_summary_carries_a_shape_and_never_rows() {
+        let q = crate::data::QuerySummary {
+            source: "mine".into(),
+            shape: "SELECT user_id FROM saved_carts WHERE token = ?".into(),
+            rows: 3,
+            columns: vec![crate::data::Column {
+                name: "user_id".into(),
+                ty: "int8".into(),
+            }],
+            ms: 12,
+            engine: "postgres".into(),
+        };
+        let mut it = repro();
+        it.kind = Kind::QuerySummary;
+        it.verdict = None;
+        it.before = None;
+        it.after = None;
+        it.command = String::new();
+        it.check = String::new();
+        it.step = String::new();
+        it.env = None;
+        it.skipped = Vec::new();
+        it.query = Some(q.clone());
+        assert_eq!(check_item(&it), Ok(()));
+        // A log tail would be a place for rows: refused.
+        let mut t = it.clone();
+        t.result = Some(run(0, 0, 0, "7 | dana@acme.test"));
+        assert_eq!(check_item(&t).unwrap_err().field, "query");
+        // Claude can't report one, and team sources are the server's.
+        let mut c = it.clone();
+        c.produced_by = ProducedBy::Claude;
+        c.trust = None;
+        assert_eq!(check_item(&c).unwrap_err().code, "producer");
+        let mut team = it.clone();
+        team.query = Some(crate::data::QuerySummary {
+            source: "team:src_orders".into(),
+            ..q.clone()
+        });
+        assert_eq!(check_item(&team).unwrap_err().code, "producer");
+        // A secret in the shape is refused like any text field.
+        let mut sec = it.clone();
+        sec.query = Some(crate::data::QuerySummary {
+            shape: "SELECT 1 -- ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5".into(),
+            ..q
+        });
+        assert_eq!(check_item(&sec).unwrap_err().code, "secret");
+        let mut none = it;
+        none.query = None;
+        assert_eq!(check_item(&none).unwrap_err().field, "query");
     }
 
     #[test]

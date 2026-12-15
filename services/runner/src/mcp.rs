@@ -40,6 +40,9 @@ pub enum Decision {
     /// Relay this (possibly scrubbed) message to the server; `seen` is what
     /// it means for progress.
     Relay(Value, Option<Seen>),
+    /// `my_db_query`: answered here, by the runner, from the person's own
+    /// dev database. Never relayed.
+    MyDb(Value),
     /// One of the runner's own tools (`crate::repro::LOCAL_TOOLS`): the
     /// runner answers it itself, never the server.
     Local(Value),
@@ -72,10 +75,15 @@ pub fn decide(msg: &Value) -> Decision {
             if crate::services::is_tool(name) {
                 return Decision::Services(msg.clone());
             }
+            if name == runner_api::data::MY_DB_QUERY {
+                return Decision::MyDb(msg.clone());
+            }
             if crate::repro::LOCAL_TOOLS.contains(&name) {
                 return Decision::Local(msg.clone());
             }
-            if !RUN_TOOLS.contains(&name) {
+            // The team's data tools are on the run token only when the
+            // team turned them on; the server checks the token's claims.
+            if !RUN_TOOLS.contains(&name) && !runner_api::data::opt_in_tool(name) {
                 return Decision::Answer(Some(rpc_error(
                     &id,
                     -32601,
@@ -154,7 +162,22 @@ pub fn decide(msg: &Value) -> Decision {
 /// Keeps only the run's tools in a `tools/list` answer.
 pub fn filter_tools(mut answer: Value) -> Value {
     if let Some(tools) = answer["result"]["tools"].as_array_mut() {
-        tools.retain(|t| t["name"].as_str().is_some_and(|n| RUN_TOOLS.contains(&n)));
+        tools.retain(|t| {
+            t["name"]
+                .as_str()
+                .is_some_and(|n| RUN_TOOLS.contains(&n) || runner_api::data::opt_in_tool(n))
+        });
+    }
+    answer
+}
+
+/// Adds `my_db_query` to a `tools/list` answer, when this round has the
+/// person's own dev database.
+pub fn with_my_db(mut answer: Value, on: bool) -> Value {
+    if on {
+        if let Some(tools) = answer["result"]["tools"].as_array_mut() {
+            tools.push(crate::mydb::MyDb::listing());
+        }
     }
     answer
 }
@@ -167,6 +190,9 @@ pub struct Bridge {
     pub api: Arc<crate::api::Api>,
     /// Where tool calls report what they mean for progress.
     pub seen: std::sync::mpsc::Sender<Seen>,
+    /// The person's own dev database, when the team and the person allow
+    /// it for this round.
+    pub my_db: Option<Arc<crate::mydb::MyDb>>,
     /// The round's own tools (`ci_reproduce`, `run_check`), when it has
     /// any.
     pub local: Option<Arc<Mutex<crate::repro::Session>>>,
@@ -321,6 +347,13 @@ fn handle(reader: BufReader<UnixStream>, mut out: UnixStream, b: &Bridge) {
         let answer = match decide(&msg) {
             Decision::Answer(a) => a,
             Decision::Services(m) => Some(services_answer(&m, b.services.as_ref())),
+            Decision::MyDb(m) => {
+                let id = m.get("id").cloned().unwrap_or(Value::Null);
+                Some(match &b.my_db {
+                    Some(db) => db.answer(&id, &m["params"]["arguments"]),
+                    None => rpc_error(&id, -32601, "That tool isn't available to this run."),
+                })
+            }
             Decision::Local(m) => {
                 let a = local_answer(&m, b.local.as_ref());
                 // A reproduction's counts show on the run page as they
@@ -347,9 +380,12 @@ fn handle(reader: BufReader<UnixStream>, mut out: UnixStream, b: &Bridge) {
                             }
                         }
                         if m["method"] == "tools/list" {
-                            Some(with_services_tools(
-                                with_local_tools(filter_tools(a), b.local.as_ref()),
-                                b.services.is_some(),
+                            Some(with_my_db(
+                                with_services_tools(
+                                    with_local_tools(filter_tools(a), b.local.as_ref()),
+                                    b.services.is_some(),
+                                ),
+                                b.my_db.is_some(),
                             ))
                         } else {
                             Some(a)
@@ -506,6 +542,48 @@ mod tests {
     }
 
     #[test]
+    fn data_tools_reach_the_server_and_my_db_never_does() {
+        let call = |name: &str, args: Value| json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":name,"arguments":args}});
+        // The server checks the token's claims for the team's data tools.
+        for t in [
+            "db_query",
+            "logs_search",
+            "api_get",
+            "infra_resources",
+            "team_tool",
+        ] {
+            assert!(
+                matches!(decide(&call(t, json!({}))), Decision::Relay(_, None)),
+                "{t}"
+            );
+        }
+        // The person's own dev database is answered here, never relayed.
+        assert!(matches!(
+            decide(&call("my_db_query", json!({"sql": "SELECT 1"}))),
+            Decision::MyDb(_)
+        ));
+        let list = json!({"result":{"tools":[{"name":"db_query"},{"name":"my_db_query"},{"name":"start_run"}]}});
+        let names = |v: &Value| -> Vec<String> {
+            v["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        // A my_db_query the server listed is dropped; only the runner adds it.
+        assert_eq!(names(&filter_tools(list.clone())), vec!["db_query"]);
+        assert_eq!(
+            names(&with_my_db(filter_tools(list.clone()), true)),
+            vec!["db_query", "my_db_query"]
+        );
+        assert_eq!(
+            names(&with_my_db(filter_tools(list), false)),
+            vec!["db_query"]
+        );
+    }
+
+    #[test]
     fn the_runners_own_tools_are_answered_here_never_relayed() {
         let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ci_reproduce","arguments":{"step":"x"}}});
         assert!(matches!(decide(&call), Decision::Local(_)));
@@ -566,6 +644,7 @@ mod tests {
                 token: Arc::new(Mutex::new(hex::encode(rand::random::<[u8; 8]>()))),
                 api: Arc::new(crate::api::Api::new(&cfg).unwrap()),
                 seen: tx,
+                my_db: None,
                 local: None,
                 services: None,
             },

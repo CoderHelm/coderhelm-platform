@@ -330,6 +330,7 @@ mod tests {
                 commands: vec![],
             },
             brain: Default::default(),
+            my_db: None,
         }
     }
 

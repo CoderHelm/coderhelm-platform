@@ -587,12 +587,17 @@ async fn renew_held(
         {
             Ok(Write::Done) => {
                 let until = t_now + runner_api::LEASE_SECS;
+                // The data claims are worked out again: an admin who turned
+                // a source off, or a person who lost access, is seen here.
+                let (data, _) =
+                    super::data::scope(state, &team.policy.local_runs.data, &rec.repo, &c.member)
+                        .await;
                 out.push(LeaseAnswer {
                     run_id: h.run_id.clone(),
                     verdict: LeaseVerdict::Held,
                     epoch: h.epoch,
                     lease_until: rfc(until),
-                    run_token: run_token(state, c, &rec, team, until, &rec.repos),
+                    run_token: run_token(state, c, &rec, team, &data, until, &rec.repos),
                     reason: String::new(),
                 });
             }
@@ -619,6 +624,7 @@ fn run_token(
     c: &Caller,
     rec: &RunRecord,
     team: &super::Team,
+    data: &super::token::DataClaims,
     until: i64,
     repos: &[String],
 ) -> String {
@@ -632,6 +638,7 @@ fn run_token(
         &rec.repo,
         &rec.ticket_key,
         &team.policy.local_runs.knowledge_bases,
+        data,
         repos,
         until,
         &state.secrets.jwt_secret,
@@ -937,7 +944,7 @@ pub async fn claim(
         Err(e) => return unavailable("Offer not taken", e),
     }
     let brief_key = Tables::blob_key(&team_id, &run_id, w.round, "brief");
-    let brief: Brief = match t.blob(&brief_key).await {
+    let mut brief: Brief = match t.blob(&brief_key).await {
         Ok(Some(b)) => b,
         Ok(None) => {
             let _ = super::send_to_cloud(&state, &team_id, &run_id, w.round, "no_brief").await;
@@ -959,6 +966,20 @@ pub async fn claim(
         }
         Err(e) => return unavailable("GitHub access not checked", e),
     }
+    // The team's data block: the run token's data claims, and the rules
+    // for the person's own dev database when the team allows it and the
+    // person turned it on for this machine.
+    let (data, hidden) =
+        super::data::scope(&state, &team.policy.local_runs.data, &w.repo, &c.member).await;
+    let my_db_on = t
+        .settings_of(&team_id, &c.device.person_id)
+        .await
+        .is_ok_and(|set| set.my_db_on(&c.device.device_id));
+    brief.my_db = if my_db_on {
+        team.policy.local_runs.data.my_db_rules(hidden)
+    } else {
+        None
+    };
     let holder = c.holder();
     let extra = [
         ("executor", s("local")),
@@ -1070,7 +1091,15 @@ pub async fn claim(
         round: w.round,
         epoch: lease.epoch,
         lease_until: rfc(lease.until),
-        run_token: run_token(&state, &c, &rec, &team, lease.until, &brief.brain.repos),
+        run_token: run_token(
+            &state,
+            &c,
+            &rec,
+            &team,
+            &data,
+            lease.until,
+            &brief.brain.repos,
+        ),
         clone: CloneGrant {
             url: format!("https://github.com/{owner}/{name}.git"),
             username: "x-access-token".into(),

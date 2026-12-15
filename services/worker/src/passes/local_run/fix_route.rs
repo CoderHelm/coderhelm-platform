@@ -474,6 +474,9 @@ async fn brief_for(
         scope,
         limits: super::hand_off::limits(&policy.local_runs, commands),
         brain: Default::default(),
+        // Set at claim time, from the team's data block and the person's
+        // choice for the machine that claims it.
+        my_db: None,
     })
 }
 

@@ -265,6 +265,9 @@ async fn offer(
         team_rules: rules,
         limits: limits(&policy.local_runs, commands),
         brain: Default::default(),
+        // Set at claim time, from the team's data block and the person's
+        // choice for the machine that claims it.
+        my_db: None,
     };
     // What the round knows of the brain: the plan's reasons from the
     // planner's own words, lessons, skills, the map and memories.

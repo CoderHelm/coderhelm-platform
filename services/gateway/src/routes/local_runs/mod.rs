@@ -12,6 +12,7 @@ pub mod brain;
 mod brain_tests;
 pub mod dash;
 pub mod dash_brain;
+pub mod data;
 #[cfg(test)]
 mod e2e;
 pub mod evidence;

@@ -200,7 +200,9 @@ pub fn gate(
         _ => return Err(Gate::DeviceRevoked),
     }
     if let Some(t) = tool {
-        if !c.tools.iter().any(|x| x == t) || !runner_api::run::RUN_TOOLS.contains(&t) {
+        if !c.tools.iter().any(|x| x == t)
+            || !(runner_api::run::RUN_TOOLS.contains(&t) || runner_api::data::opt_in_tool(t))
+        {
             return Err(Gate::ToolNotAllowed);
         }
     }
@@ -471,7 +473,15 @@ pub async fn post(state: &Arc<AppState>, api: &McpApi, c: RunClaims, body: &[u8]
         }
         "ping" => rpc_result(&id, json!({})),
         "tools/list" => match check(state, &c, None).await {
-            Ok(_) => rpc_result(&id, tools_list()),
+            Ok(_) => {
+                let mut list = tools_list();
+                // The team's data tools, when its data block gave them.
+                let names = super::data::source_names(state, &c).await;
+                if let Some(a) = list["tools"].as_array_mut() {
+                    a.extend(super::data::listing(&c, &names));
+                }
+                rpc_result(&id, list)
+            }
             Err(r) => r,
         },
         "tools/call" => {
@@ -502,6 +512,11 @@ pub async fn post(state: &Arc<AppState>, api: &McpApi, c: RunClaims, body: &[u8]
                         "This run moved on; its token ended.",
                     );
                 }
+            }
+            // Data calls write their own audit line (source, query hash,
+            // rows), after the call.
+            if runner_api::data::opt_in_tool(&name) {
+                return Box::pin(super::data::call(state, &call, &id, &name, &args)).await;
             }
             // The brain tools write their own line, with the answer's size.
             if !super::brain::is_brain(&name) {
@@ -878,6 +893,7 @@ mod unit {
             "larkspur/checkout",
             "SHOP-412",
             &[],
+            &Default::default(),
             2_000_000_000,
             "test-secret-at-least-thirty-two-bytes!",
             1_800_000_000,
@@ -968,6 +984,7 @@ mod unit {
             "larkspur/checkout",
             "SHOP-412",
             &[],
+            &Default::default(),
             1_800_000_100,
             "test-secret-at-least-thirty-two-bytes!",
             1_800_000_000,

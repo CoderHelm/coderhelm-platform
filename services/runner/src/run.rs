@@ -273,10 +273,11 @@ fn send_evidence(
     ob: &mut Outbox,
     local: Option<&Arc<Mutex<crate::repro::Session>>>,
     services: Option<&Arc<Mutex<crate::services::Round>>>,
+    my_db: Option<&crate::mydb::MyDb>,
     key: [u8; 32],
     before_upload: Option<UploadKind>,
 ) -> bool {
-    if local.is_none() && services.is_none() {
+    if local.is_none() && services.is_none() && my_db.is_none() {
         return false;
     }
     if let Some(kind) = before_upload {
@@ -295,7 +296,12 @@ fn send_evidence(
         runner_api::upload::diff_hash(&commits)
     };
     let mut items = local
-        .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).items(&diff))
+        .map(|session| {
+            session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .items(&diff)
+        })
         .unwrap_or_default();
     // What the round's services came to, recorded by the runner.
     if let Some(item) = services.and_then(|s| {
@@ -311,6 +317,10 @@ fn send_evidence(
             .and_then(|v| serde_json::from_value::<runner_api::evidence::Item>(v).ok())
     }) {
         items.push(item);
+    }
+    // The person's own dev database: each query's shape, never a row.
+    if let Some(db) = my_db {
+        items.extend(crate::mydb::evidence(&db.take_summaries()));
     }
     if items.is_empty() {
         return false;
@@ -590,6 +600,12 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         return e;
     }
 
+    // The person's own dev database, when the team and the person allow
+    // it for this round.
+    let my_db = b
+        .my_db
+        .clone()
+        .map(|rules| Arc::new(crate::mydb::MyDb::new(rules, &c.run_id)));
     // The runner's own tools for the round: the CI reproduction (a CI fix
     // round with a repro brief) and the round's commands, run by the
     // runner in its sandbox and recorded as evidence.
@@ -609,6 +625,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             api: ctx.api.clone(),
             seen: seen_tx,
             services: services.clone(),
+            my_db: my_db.clone(),
             local: local.clone(),
         },
     );
@@ -861,6 +878,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             &mut ob,
             local.as_ref(),
             services.as_ref(),
+            my_db.as_deref(),
             key,
             Some(kind),
         );
@@ -899,6 +917,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             &mut ob,
             local.as_ref(),
             services.as_ref(),
+            my_db.as_deref(),
             key,
             None,
         );

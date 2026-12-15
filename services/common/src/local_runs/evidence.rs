@@ -363,6 +363,26 @@ pub fn plain_lines(e: &EvidenceRound) -> Vec<String> {
         for v in &it.versions {
             out.push(format!("Version: {}", v.line()));
         }
+        // The person's own dev database: the query's shape and its answer's
+        // shape, never a row.
+        if let Some(q) = &it.query {
+            let cols: Vec<String> = q
+                .columns
+                .iter()
+                .map(|c| format!("{} {}", c.name, c.ty))
+                .collect();
+            out.push(format!(
+                "Query on the author's own dev database: {} ({} rows, {} ms; columns: {})",
+                q.shape,
+                q.rows,
+                q.ms,
+                if cols.is_empty() {
+                    "none".into()
+                } else {
+                    cols.join(", ")
+                }
+            ));
+        }
     }
     out
 }
@@ -582,6 +602,7 @@ mod tests {
             diff_hash: String::new(),
             services: None,
             file: String::new(),
+            query: None,
         };
         redact(&mut it, &[]);
         it

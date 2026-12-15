@@ -1321,6 +1321,7 @@ impl Session {
                 },
                 services: None,
                 file: String::new(),
+                query: None,
             });
         }
         let skip = self.checks.len().saturating_sub(5);
@@ -1346,6 +1347,7 @@ impl Session {
                 diff_hash: diff_hash.to_string(),
                 services: None,
                 file: String::new(),
+                query: None,
             });
         }
         let hidden = self
