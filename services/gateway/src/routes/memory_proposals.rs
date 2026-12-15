@@ -189,7 +189,8 @@ pub async fn list_proposals(
     Ok(Json(json!({
         "proposals": shown,
         "waiting": waiting,
-        "can_decide": claims.require_role(3).is_ok(),
+        // Admins decide (the `memory` capability); everyone may read.
+        "can_decide": claims.role_level() >= 3,
     })))
 }
 

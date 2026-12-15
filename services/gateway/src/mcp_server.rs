@@ -3022,8 +3022,10 @@ mod tests {
         // The run and review tools, the knowledge tools, and the lookups a
         // runs-only connection reaches (search, fetch, list_bases), and the
         // learning tools (learning_trying, _pin, _stop, _restore), and the team rules tools,
-        // and the four sprint planning tools.
-        assert_eq!(tools.len(), 33 + 4);
+        // and the four sprint planning tools, and the six brain tools
+        // (recall, get_plan, get_decisions, list_skills, get_skill,
+        // propose_memory).
+        assert_eq!(tools.len(), 33 + 4 + 6);
         // A knowledge key sees the knowledge tools only.
         let keys = tools_for(true, &BTreeSet::new(), false);
         let names: Vec<&str> = keys["tools"]
@@ -3518,7 +3520,7 @@ mod tests {
         let all = tools_for(false, &scopes, false);
         assert_eq!(
             all["tools"].as_array().unwrap().len(),
-            26 + 3 + 4 + 7 + 4 + 4 + 4
+            26 + 3 + 4 + 7 + 4 + 4 + 4 + 6
         );
         assert!(all["tools"]
             .as_array()

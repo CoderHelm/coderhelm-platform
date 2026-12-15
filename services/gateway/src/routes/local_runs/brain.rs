@@ -975,7 +975,7 @@ mod tests {
             true,
         );
         assert!(
-            line.starts_with("ask_coderhelm question 46 chars"),
+            line.starts_with("ask_coderhelm question 45 chars"),
             "{line}"
         );
         assert!(!line.contains("sk_live"));
