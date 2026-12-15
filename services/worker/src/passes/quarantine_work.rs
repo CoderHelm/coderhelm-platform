@@ -907,7 +907,7 @@ async fn sweep_team(
             refresh_fix(&gh, owner, name, &mut r, now).await;
             refresh_removal(state, &gh, team, owner, name, &mut r, now).await;
             if ticket_due(&r, settings, now) {
-                file_ticket(&gh, owner, name, settings, &mut r).await;
+                file_ticket(state, team, &gh, owner, name, settings, &mut r).await;
             }
             // What the row says can change with the date alone (a cool-off
             // that ended, a test that stopped running): the saved summary

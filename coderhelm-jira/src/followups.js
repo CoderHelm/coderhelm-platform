@@ -41,6 +41,17 @@ function isIssueKey(key) {
 }
 
 /**
+ * The id of what a follow-up came from: a Jira issue key, or the id
+ * CoderHelm gives a source that is no Jira ticket (a log finding such as
+ * LOG-1A2B3C4D, an alert such as ALERT-9F00AA12). A team on Jira files those
+ * follow-ups in Jira too, unlinked. Uppercase letters, digits, `_` and one
+ * `-`, so it can't end a JQL string.
+ */
+function isSourceId(id) {
+  return typeof id === "string" && /^[A-Z][A-Z0-9_]{0,19}-[A-Z0-9]{1,40}$/.test(id);
+}
+
+/**
  * The label every follow-up of one source ticket carries. Jira labels hold
  * no spaces, so the key is used as it is.
  */
@@ -106,7 +117,7 @@ function sameSummary(a, b) {
  */
 function dedupeJql(projectKey, sourceKey) {
   if (!/^[A-Z][A-Z0-9_]{0,19}$/.test(String(projectKey || ""))) return null;
-  if (!isIssueKey(sourceKey)) return null;
+  if (!isSourceId(sourceKey)) return null;
   return `project = "${projectKey}" AND labels = "${followupLabel(sourceKey)}" ORDER BY created DESC`;
 }
 
@@ -248,6 +259,7 @@ module.exports = {
   PERMISSION_NAMES,
   MAX_DEDUPE,
   isIssueKey,
+  isSourceId,
   followupLabel,
   followupLabels,
   isFollowupLabel,

@@ -10,6 +10,22 @@ test("a follow-up search can't close its string and add clauses", () => {
   assert.equal(f.dedupeJql('ABC" OR project = X', "ABC-12"), null);
   assert.equal(f.dedupeJql("ABC", 'ABC-12" OR 1=1'), null);
   assert.equal(f.dedupeJql("abc", "ABC-12"), null);
+  // A log finding or an alert is a source too, never a JQL escape.
+  assert.equal(
+    f.dedupeJql("OPS", "LOG-1A2B3C4D"),
+    'project = "OPS" AND labels = "coderhelm:followup:LOG-1A2B3C4D" ORDER BY created DESC'
+  );
+  assert.equal(f.dedupeJql("OPS", 'LOG-1A2B" OR 1=1'), null);
+});
+
+test("a source is a Jira key or a CoderHelm source id; only a key is linked", () => {
+  assert.ok(f.isSourceId("ABC-12"));
+  assert.ok(f.isSourceId("LOG-1A2B3C4D"));
+  assert.ok(f.isSourceId("ALERT-9F00AA12"));
+  assert.ok(!f.isSourceId("log-1a2b"));
+  assert.ok(!f.isSourceId("#12"));
+  assert.ok(!f.isSourceId("LOG-1A 2B"));
+  assert.ok(!f.isIssueKey("LOG-1A2B3C4D"));
 });
 
 test("the same draft is the same summary, case, spacing and the last dot aside", () => {
