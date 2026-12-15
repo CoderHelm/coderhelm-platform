@@ -377,7 +377,9 @@ pub fn run(ctx: Ctx, claimed: Claimed, shared: Arc<Shared>) {
         "run_start",
         &[("run", &run_id), ("round", &claimed.round.to_string())],
     );
+    crate::runs::started(&run_id, &claimed.brief);
     let end = work(&ctx, &claimed, &shared);
+    crate::runs::ended(&run_id, end.outcome, end.code);
     log::event("run_end", &[("run", &run_id), ("code", end.code)]);
     shared.alive.store(false, Ordering::SeqCst);
     shared.done.store(true, Ordering::SeqCst);
@@ -428,6 +430,7 @@ fn upload_work(
     if commits.is_empty() {
         return Ok(None);
     }
+    crate::runs::update(&c.run_id, |e| e.state = "uploading".into());
     let req = upload::request(
         c.round,
         shared.epoch.load(Ordering::SeqCst),
@@ -447,6 +450,15 @@ fn upload_work(
     for i in 0..4 {
         match ctx.api.upload(&ctx.device_id, &c.run_id, &req) {
             Ok(a) => {
+                crate::runlog::write(
+                    &c.run_id,
+                    "upload",
+                    &format!(
+                        "Uploaded {} commit(s): CoderHelm answered {}",
+                        req.commits.len(),
+                        format!("{:?}", a.verdict).to_lowercase()
+                    ),
+                );
                 log::event(
                     "uploaded",
                     &[
@@ -760,10 +772,12 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         match line_rx.recv_timeout(Duration::from_millis(500)) {
             Ok(line) => {
                 own_usage.feed(&line);
+                crate::runlog::raw(&c.run_id, &line);
                 for item in parser.feed(&line, minutes) {
                     if item.progress {
                         last_progress = Instant::now();
                     }
+                    crate::runs::seen(&c.run_id, &item.summary);
                     ob.push(item.summary, item.urgent);
                 }
                 if journal.session_id.is_empty() && !parser.session_id.is_empty() {
@@ -788,7 +802,15 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
         while let Ok(s) = seen_rx.try_recv() {
             match s {
+                mcp::Seen::Tool(name, first, is_error) => {
+                    crate::runlog::write(
+                        &c.run_id,
+                        "tool",
+                        &format!("{name}{}: {first}", if is_error { " (error)" } else { "" }),
+                    );
+                }
                 mcp::Seen::Step(sum) => {
+                    crate::runs::seen(&c.run_id, &sum);
                     if let Summary::PlanTask { task_id, .. } = &sum {
                         *shared.task.lock().unwrap_or_else(|e| e.into_inner()) = task_id.clone();
                     }

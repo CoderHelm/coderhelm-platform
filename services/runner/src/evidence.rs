@@ -68,6 +68,21 @@ fn note(run_id: &str, a: &EvidenceAnswer) {
         .map(|r| format!("{}:{}", r.code, r.field))
         .collect::<Vec<_>>()
         .join(",");
+    crate::runlog::write(
+        run_id,
+        "evidence",
+        &if refused.is_empty() {
+            format!(
+                "Sent {} proof item(s); CoderHelm took them",
+                a.accepted.len()
+            )
+        } else {
+            format!(
+                "Sent proof: CoderHelm took {}, refused {refused}",
+                a.accepted.len()
+            )
+        },
+    );
     log::event(
         "evidence_sent",
         &[

@@ -1649,6 +1649,347 @@
           }
         }
       }
+    },
+    "/api/pulls/review-brief": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/pulls/review-brief?repo=&number=`.",
+        "operationId": "review_brief",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "`owner/name`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "acme/web"
+          },
+          {
+            "name": "number",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "example": 1287
+          },
+          {
+            "name": "check",
+            "in": "query",
+            "description": "For `ci-repro`: the failed check to brief, by name. The first failed\nGitHub Actions check when left out.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "test (node 22)"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The pull request, its changed files, the files to ask the app map about, and the review lessons",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pulls/ci-repro": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/pulls/ci-repro?repo=&number=[&check=]`.",
+        "operationId": "ci_repro",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "`owner/name`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "acme/web"
+          },
+          {
+            "name": "number",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "example": 1287
+          },
+          {
+            "name": "check",
+            "in": "query",
+            "description": "For `ci-repro`: the failed check to brief, by name. The first failed\nGitHub Actions check when left out.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "test (node 22)"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The failed checks at the head, and the repro brief of one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/local/session-evidence": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/runs/{run_id}/local/session-evidence`.",
+        "operationId": "send_evidence",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionEvidencePost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "What was kept and what was refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A round is writing for the run",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pulls/review-notes": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/pulls/review-notes`.",
+        "operationId": "review_note",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviewNoteBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "How many findings were kept",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/local/takeover": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/runs/{run_id}/local/takeover`.",
+        "operationId": "takeover",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The run's branch and pull request, and whether a round was writing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -3552,7 +3893,8 @@
           "held_files",
           "refused",
           "moved_to_cloud",
-          "pushed"
+          "pushed",
+          "taken_over"
         ]
       },
       "Machine": {
@@ -4962,6 +5304,36 @@
           "no"
         ]
       },
+      "ReviewNoteBody": {
+        "type": "object",
+        "required": [
+          "repo",
+          "number",
+          "findings"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "example": "acme/web"
+          },
+          "number": {
+            "type": "integer",
+            "format": "int64",
+            "example": 1287,
+            "minimum": 0
+          },
+          "head_sha": {
+            "type": "string"
+          },
+          "findings": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Each `{path, line, severity, text}`."
+          }
+        }
+      },
       "RoundKind": {
         "type": "string",
         "description": "What a round is for.",
@@ -5177,7 +5549,6 @@
       },
       "RunResult": {
         "type": "object",
-        "description": "One run of a command.",
         "required": [
           "exit"
         ],
@@ -5187,35 +5558,41 @@
             "format": "int32"
           },
           "passed": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int32",
             "minimum": 0
           },
           "failed": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int32",
             "minimum": 0
           },
           "skipped": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int32",
             "minimum": 0
           },
           "ms": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int64",
             "minimum": 0
           },
           "tail": {
-            "type": "string",
-            "description": "The last lines of the output, redacted ([`tail_of`])."
-          },
-          "tail_sha256": {
-            "type": "string",
-            "description": "sha256 of `tail`, hex."
+            "type": "string"
           }
-        },
-        "additionalProperties": false
+        }
       },
       "RunnerNotify": {
         "type": "object",
@@ -5285,6 +5662,65 @@
           }
         },
         "additionalProperties": false
+      },
+      "SessionEvidence": {
+        "type": "object",
+        "required": [
+          "command",
+          "after"
+        ],
+        "properties": {
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`test_run`, the only kind a session sends."
+          },
+          "check": {
+            "type": "string",
+            "description": "The check it reproduces, such as `test (node 22)`."
+          },
+          "command": {
+            "type": "string"
+          },
+          "before": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunResult"
+              }
+            ]
+          },
+          "after": {
+            "$ref": "#/components/schemas/RunResult"
+          }
+        }
+      },
+      "SessionEvidencePost": {
+        "type": "object",
+        "description": "What `send_evidence` posts: the round it is for (the run's current one\nwhen left out) and at most 40 items.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "round": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionEvidence"
+            }
+          }
+        }
       },
       "Skip": {
         "type": "object",

@@ -128,6 +128,10 @@ pub enum LocalState {
     MovedToCloud,
     /// The work is pushed and the run goes on as any run.
     Pushed,
+    /// The person took the run over in their own session
+    /// (`/coderhelm:takeover`): the round ended at its next checkpoint and
+    /// nothing writes for the run until they hand it back.
+    TakenOver,
 }
 
 /// A machine, as the person's card and the admin's list show it.

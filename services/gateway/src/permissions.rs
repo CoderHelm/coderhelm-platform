@@ -281,6 +281,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "local_runs::dash::notifications",
             "local_runs::dash::notify_health",
             "local_runs::dash::push_key",
+            "local_runs::session::review_brief",
+            "local_runs::session::ci_repro",
         ],
     },
     // ── Members ─────────────────────────────────────────────────────
@@ -307,6 +309,9 @@ pub const CAPABILITIES: &[Capability] = &[
             "local_runs::dash::run_held",
             "local_runs::dash::run_start",
             "local_runs::dash::run_rating",
+            "local_runs::session::send_evidence",
+            "local_runs::session::review_note",
+            "local_runs::session::takeover",
         ],
     },
     Capability {

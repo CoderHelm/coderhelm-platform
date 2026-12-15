@@ -14,7 +14,7 @@ pub const HELP: &str =
     "coderhelm: runs your CoderHelm tickets on this machine with your own Claude Code.
 
   coderhelm setup [--server URL] [--proxy URL] [--ca PATH] [--yes]
-  coderhelm status
+  coderhelm status [--json] [--follow] [--repo owner/name]
   coderhelm pause | resume
   coderhelm start <ticket>      say yes to a ticket waiting to start here
   coderhelm fix                 each problem with its fix
@@ -22,7 +22,10 @@ pub const HELP: &str =
   coderhelm update [--rollback] check and apply a verified update now
   coderhelm notify test          show one notification of each kind here
   coderhelm data add | show | test | remove   your own dev database, if your team allows it
-  coderhelm logs
+  coderhelm runs [--json]       what runs here, what waits for your yes, what ran
+  coderhelm logs <ticket> [-f] [--full]   one run's log (followed while it runs)
+  coderhelm watch               every run here, live
+  coderhelm logs                the runner's own log
   coderhelm diagnose [--save-only]
   coderhelm uninstall
 ";
@@ -386,6 +389,7 @@ pub fn status() -> i32 {
             println!("Repos: {}", parts.join(", "));
         }
     }
+    println!("Runs: coderhelm runs · a run's log: coderhelm logs <ticket> · live: coderhelm watch");
     0
 }
 

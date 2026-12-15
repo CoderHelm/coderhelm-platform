@@ -61,6 +61,11 @@ refresh token). Saves that carry a `version` take it back in `If-Match`. Errors 
         super::dash::push_forget,
         super::dash::send_link,
         super::dash::ask_admin,
+        super::session::review_brief,
+        super::session::ci_repro,
+        super::session::send_evidence,
+        super::session::review_note,
+        super::session::takeover,
     ),
     components(schemas(
         runner_api::ErrorBody,
@@ -70,6 +75,10 @@ refresh token). Saves that carry a `version` take it back in `If-Match`. Errors 
         super::dash::HeldBody,
         super::dash::RatingBody,
         super::dash::Sent,
+        super::session::SessionEvidencePost,
+        super::session::SessionEvidence,
+        super::session::RunResult,
+        super::session::ReviewNoteBody,
     )),
     tags(
         (name = "Local runs", description = "The dashboard's local runs screens: a person's machines and settings, the team's policy, a run's local side."),

@@ -2522,6 +2522,21 @@ async fn run_once(
         "{org_block}{}",
         review_agent::team_rules_block(&team_instructions)
     );
+    // People's own review notes on this pull request (`person_review_note`),
+    // fenced as data: never a verdict.
+    let person_notes = common::pr_notes::for_pr(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &msg.team_id,
+        &format!("{}/{}", msg.repo_owner, msg.repo_name),
+        msg.pr_number,
+    )
+    .await
+    .unwrap_or_default();
+    let org_block = format!(
+        "{org_block}{}",
+        common::pr_notes::reviewer_block(&person_notes)
+    );
 
     // No model key set up is the team's setup, not a service error: there
     // is nothing to retry.
