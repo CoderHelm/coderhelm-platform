@@ -142,6 +142,10 @@ pub enum WorkerMessage {
     /// (`common::billing::plan_effects`, `worker::passes::plan_wake`).
     #[serde(rename = "plan_wake")]
     PlanWake(PlanWakeMessage),
+    /// Read a voyage's sources with the code and App map and draft its
+    /// breakdown (`worker::passes::voyage_read`).
+    #[serde(rename = "voyage_read")]
+    VoyageRead(VoyageReadMessage),
     /// An event for the team's webhook endpoints (`crate::webhooks`), put on
     /// the webhooks queue by `emit_event` wherever the work happened.
     #[serde(rename = "webhook_emit")]
@@ -580,8 +584,9 @@ impl WorkerMessage {
             WorkerMessage::Onboard(_) | WorkerMessage::SetupAnalyze(_) => f::ONBOARD,
             WorkerMessage::PlanExecute(_)
             | WorkerMessage::PlanTaskContinue(_)
-            | WorkerMessage::VoyageAdvance(_)
-            | WorkerMessage::VoyageAbandon(_) => f::PLAN,
+            | WorkerMessage::VoyageRead(_)
+            | WorkerMessage::VoyageAbandon(_)
+            | WorkerMessage::VoyageAdvance(_) => f::PLAN,
             WorkerMessage::InfraAnalyze(_) => f::INFRA,
             WorkerMessage::Review(_)
             | WorkerMessage::ReviewLesson(_)
@@ -711,6 +716,7 @@ impl WorkerMessage {
             | WorkerMessage::BillingEvent(_)
             | WorkerMessage::BillingSweep
             | WorkerMessage::PlanWake(_)
+            | WorkerMessage::VoyageRead(_)
             | WorkerMessage::WebhookEmit(_)
             | WorkerMessage::WebhookSend(_)
             | WorkerMessage::TagSweep(_)
@@ -1247,6 +1253,16 @@ pub struct FollowedDeploy {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlanWakeMessage {
     pub team_id: String,
+}
+
+/// A voyage to read ([`WorkerMessage::VoyageRead`]).
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, Eq)]
+pub struct VoyageReadMessage {
+    pub team_id: String,
+    pub voyage_id: String,
+    /// Who asked (a user id).
+    #[serde(default)]
+    pub by: String,
 }
 
 /// A label-triggered code-review job for an existing PR. Keyed by (pr_number,
