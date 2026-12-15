@@ -1415,7 +1415,7 @@ const ERROR_WINDOW_LINES: usize = 80;
 /// suite, a deploy) fails mid-log and then runs its upload and comment
 /// steps, so a head-and-tail cut showed only those and the fixer read the
 /// wrong part. Logs without markers keep the head and the tail.
-fn focus_failing_log(log: &str, budget: usize) -> String {
+pub(crate) fn focus_failing_log(log: &str, budget: usize) -> String {
     let lines: Vec<&str> = log.lines().collect();
     let marks: Vec<usize> = lines
         .iter()
@@ -2704,7 +2704,15 @@ pub async fn run(
             .await?;
             return Ok(());
         }
-        let infra = looks_infra(&logs);
+        // A machine that ran the failing check three times and saw it pass
+        // (or saw no failure and CI's log shows an infrastructure line)
+        // asks for one rerun on the server, never a fix.
+        let infra = looks_infra(&logs).or(super::local_run::evidence::take_rerun_reason(
+            state,
+            &msg.team_id,
+            &msg.run_id,
+        )
+        .await);
         let (judgement, touch) = super::flaky::judge(
             state,
             &github,

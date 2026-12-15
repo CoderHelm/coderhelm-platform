@@ -627,6 +627,15 @@ fn if_match(headers: &HeaderMap) -> Option<u64> {
         .and_then(|v| v.parse().ok())
 }
 
+/// The words for the first command shape a run would never get (its
+/// first word is on the runner's hard-deny list), naming the shape and the
+/// word: saved, the runner would only drop it.
+pub fn refused_shape<'a>(shapes: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    shapes
+        .into_iter()
+        .find_map(runner_api::commands::shape_refusal)
+}
+
 /// Why the person's settings can't be saved.
 pub fn settings_invalid(set: &PersonSettings) -> Option<&'static str> {
     if !(1..=3).contains(&set.slots) {
@@ -644,6 +653,16 @@ pub fn settings_invalid(set: &PersonSettings) -> Option<&'static str> {
     {
         return Some("Too many commands, or one too long.");
     }
+    if set
+        .allowed_commands
+        .values()
+        .flatten()
+        .any(|c| runner_api::commands::denied_first_word(&c.shape).is_some())
+    {
+        return Some(
+            "A command starts with a word runs never get (docker, curl, sudo and the like), so the runner would drop it.",
+        );
+    }
     None
 }
 
@@ -660,6 +679,14 @@ pub async fn save_settings(
 ) -> Response {
     if let Err(r) = claims.require_role(1).map_err(role_refused) {
         return r;
+    }
+    if let Some(why) = refused_shape(
+        set.allowed_commands
+            .values()
+            .flatten()
+            .map(|c| c.shape.as_str()),
+    ) {
+        return invalid(&why);
     }
     if let Some(why) = settings_invalid(&set) {
         return invalid(why);
@@ -959,6 +986,9 @@ pub async fn save_policy(
     if let Err(r) = claims.require_role(3).map_err(role_refused) {
         return r;
     }
+    if let Some(why) = refused_shape(p.allowable_commands.iter().map(String::as_str)) {
+        return invalid(&why);
+    }
     if let Some(why) = p.invalid() {
         return invalid(why);
     }
@@ -1090,6 +1120,9 @@ async fn run_view(
     } else {
         String::new()
     };
+    // Evidence and the repro brief are shown only to people who can read
+    // the run's repository on GitHub now.
+    let sees_repo = super::evidence::sees_repo(state, claims, &item, &rec.repo).await;
     let lease_until = if rec.lease.until > 0 && !rec.lease.holder.is_empty() {
         rfc(rec.lease.until)
     } else {
@@ -1116,6 +1149,17 @@ async fn run_view(
         gate: rec.gate.clone(),
         trust: rec.trust.clone(),
         rounds: rec.rounds.clone(),
+        repro: if sees_repo {
+            super::evidence::repro_of(&tables(state), team, run_id, rec.round).await
+        } else {
+            None
+        },
+        evidence: if sees_repo {
+            super::evidence::rounds_of(&tables(state), team, run_id, &rec.evidence).await
+        } else {
+            Vec::new()
+        },
+        differs: rec.differs.clone().filter(|_| sees_repo),
         can_choose_local: mine && !assignee.is_empty(),
     })
 }

@@ -43,6 +43,9 @@ pub enum Decision {
     /// `my_db_query`: answered here, by the runner, from the person's own
     /// dev database. Never relayed.
     MyDb(Value),
+    /// One of the runner's own tools (`crate::repro::LOCAL_TOOLS`): the
+    /// runner answers it itself, never the server.
+    Local(Value),
 }
 
 fn rpc_error(id: &Value, code: i64, msg: &str) -> Value {
@@ -68,6 +71,9 @@ pub fn decide(msg: &Value) -> Decision {
             let name = msg["params"]["name"].as_str().unwrap_or("");
             if name == runner_api::data::MY_DB_QUERY {
                 return Decision::MyDb(msg.clone());
+            }
+            if crate::repro::LOCAL_TOOLS.contains(&name) {
+                return Decision::Local(msg.clone());
             }
             // The team's data tools are on the run token only when the
             // team turned them on; the server checks the token's claims.
@@ -166,6 +172,43 @@ pub struct Bridge {
     /// The person's own dev database, when the team and the person allow
     /// it for this round.
     pub my_db: Option<Arc<crate::mydb::MyDb>>,
+    /// The round's own tools (`ci_reproduce`, `run_check`), when it has
+    /// any.
+    pub local: Option<Arc<Mutex<crate::repro::Session>>>,
+}
+
+/// The answer to one of the runner's own tools.
+pub fn local_answer(msg: &Value, local: Option<&Arc<Mutex<crate::repro::Session>>>) -> Value {
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let Some(session) = local else {
+        return rpc_error(&id, -32601, "That tool isn't available to this run.");
+    };
+    let name = msg["params"]["name"].as_str().unwrap_or("");
+    let args = &msg["params"]["arguments"];
+    let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+    let (text, is_error) = match name {
+        "ci_reproduce" if s.has_tools().0 => s.ci_reproduce(args),
+        "run_check" if s.has_tools().1 => s.run_check(args),
+        _ => return rpc_error(&id, -32601, "That tool isn't available to this run."),
+    };
+    json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": text}], "isError": is_error}})
+}
+
+/// The server's tool list with the round's own tools added.
+pub fn with_local_tools(
+    mut answer: Value,
+    local: Option<&Arc<Mutex<crate::repro::Session>>>,
+) -> Value {
+    if let Some(session) = local {
+        let (brief, commands) = session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_tools();
+        if let Some(tools) = answer["result"]["tools"].as_array_mut() {
+            tools.extend(crate::repro::tool_list(brief, commands));
+        }
+    }
+    answer
 }
 
 /// The peer's uid of a Unix stream.
@@ -256,6 +299,21 @@ fn handle(reader: BufReader<UnixStream>, mut out: UnixStream, b: &Bridge) {
                     None => rpc_error(&id, -32601, "That tool isn't available to this run."),
                 })
             }
+            Decision::Local(m) => {
+                let a = local_answer(&m, b.local.as_ref());
+                // A reproduction's counts show on the run page as they
+                // come, like the tests Claude runs.
+                if let Some(t) = b
+                    .local
+                    .as_ref()
+                    .and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).last_tests())
+                {
+                    if m["params"]["name"] == "ci_reproduce" {
+                        let _ = b.seen.send(Seen::Step(t));
+                    }
+                }
+                Some(a)
+            }
             Decision::Relay(m, seen) => {
                 let token = b.token.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let id = m.get("id").cloned().unwrap_or(Value::Null);
@@ -267,7 +325,10 @@ fn handle(reader: BufReader<UnixStream>, mut out: UnixStream, b: &Bridge) {
                             }
                         }
                         if m["method"] == "tools/list" {
-                            Some(with_my_db(filter_tools(a), b.my_db.is_some()))
+                            Some(with_my_db(
+                                with_local_tools(filter_tools(a), b.local.as_ref()),
+                                b.my_db.is_some(),
+                            ))
                         } else {
                             Some(a)
                         }
@@ -418,6 +479,35 @@ mod tests {
     }
 
     #[test]
+    fn the_runners_own_tools_are_answered_here_never_relayed() {
+        let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ci_reproduce","arguments":{"step":"x"}}});
+        assert!(matches!(decide(&call), Decision::Local(_)));
+        // Without a session (no failing check this round): refused.
+        assert_eq!(local_answer(&call, None)["error"]["code"], -32601);
+        let s = crate::repro::Session::new(
+            std::env::temp_dir(),
+            std::env::temp_dir(),
+            "base",
+            None,
+            vec!["npm test".into()],
+        );
+        let s = Arc::new(Mutex::new(s));
+        // ci_reproduce isn't offered without a brief; run_check is.
+        assert_eq!(local_answer(&call, Some(&s))["error"]["code"], -32601);
+        let listed = with_local_tools(
+            json!({"result":{"tools":[{"name":"report_step"}]}}),
+            Some(&s),
+        );
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["report_step", "run_check"]);
+    }
+
+    #[test]
     fn the_child_uses_the_socket_it_was_given() {
         let _h = home::testenv::home("sock");
         let given = "/Users/priya/custom-root/run/run_9/mcp.sock";
@@ -450,6 +540,7 @@ mod tests {
                 api: Arc::new(crate::api::Api::new(&cfg).unwrap()),
                 seen: tx,
                 my_db: None,
+                local: None,
             },
         )
         .unwrap();

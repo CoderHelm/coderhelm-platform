@@ -17,13 +17,16 @@
 //! (`local_seq`, `local_diff_hash`), `local_base_sha`, the machine
 //! (`runner_device`, `runner_person`, `runner_person_name`,
 //! `runner_machine`), `local_fallback_at`, `local_resets_at`, `local_gate`,
-//! `local_trust`, `local_rounds`.
+//! `local_trust`, `local_rounds`, and evidence: `local_evidence` (each
+//! round's digest), `local_ev_n` (bumped by each post), `local_differs`,
+//! `local_repro_rerun`.
 //!
 //! Events table: progress summaries under the run (`run_events`), sort key
 //! `LOCAL#<round>#<seq>`.
 //!
 //! Bucket: `local-runs/<team>/<run>/<round>/brief.json` (what a round works
-//! from) and `.../upload.json` (the gate's accepted commits).
+//! from), `.../upload.json` (the gate's accepted commits) and
+//! `.../evidence.json` (the round's typed evidence).
 
 use std::collections::HashMap;
 
@@ -1038,6 +1041,7 @@ pub mod action {
     pub const HELD_DECIDED: &str = "local_run_held_files";
     pub const RUNNER_REPORT: &str = "runner_report";
     pub const RATED: &str = "local_run_rated";
+    pub const EVIDENCE_REFUSED: &str = "local_evidence_refused";
 }
 
 fn cond<T, E: std::fmt::Debug + std::fmt::Display + std::error::Error + 'static>(
@@ -1224,6 +1228,13 @@ pub struct RunRecord {
     pub ticket_key: String,
     pub assignee_id: String,
     pub held_upload: String,
+    /// Each round's evidence digest (`local_evidence`), oldest first.
+    pub evidence: Vec<super::evidence::Digest>,
+    /// Bumped by each evidence post (`local_ev_n`): the next post's write
+    /// must find the number its record read.
+    pub ev_n: u64,
+    /// The machine passed it, CI failed it (`local_differs`).
+    pub differs: Option<runner_api::evidence::Differs>,
 }
 
 impl RunRecord {
@@ -1263,6 +1274,9 @@ impl RunRecord {
             ticket_key: gs(i, "ticket_id"),
             assignee_id: gs(i, "assignee_id"),
             held_upload: gs(i, "local_held_upload"),
+            evidence: serde_json::from_str(&gs(i, "local_evidence")).unwrap_or_default(),
+            ev_n: gn(i, "local_ev_n").max(0) as u64,
+            differs: serde_json::from_str(&gs(i, "local_differs")).ok(),
         }
     }
 }

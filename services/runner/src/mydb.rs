@@ -889,6 +889,16 @@ pub fn evidence_items(summaries: &[QuerySummary]) -> Vec<Value> {
         .collect()
 }
 
+/// The round's `query_summary` items, typed for the evidence post. Items
+/// the server's own check would refuse are left out here already.
+pub fn evidence(summaries: &[QuerySummary]) -> Vec<runner_api::evidence::Item> {
+    evidence_items(summaries)
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<runner_api::evidence::Item>(v).ok())
+        .filter(|it| runner_api::evidence::check_item(it).is_ok())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1210,6 +1220,10 @@ mod tests {
         assert_eq!(items[0]["produced_by"], "runner");
         assert!(items[0]["query"]["columns"].is_array());
         assert!(m.take_summaries().is_empty());
+        // The typed items pass the server's own check.
+        let typed = evidence(&sums);
+        assert_eq!(typed.len(), 1);
+        assert_eq!(runner_api::evidence::check_item(&typed[0]), Ok(()));
     }
 
     #[test]

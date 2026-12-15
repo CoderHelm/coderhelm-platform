@@ -27,14 +27,20 @@
 //! - [`paths`]: which paths may be named or written.
 //! - [`data`]: team data sources, infra and team connections from local
 //!   runs, and people's own dev databases.
+//! - [`evidence`]: typed evidence a machine sends back, never a pass.
+//! - [`repro`]: the brief a CI fix round reproduces the failing check from.
+//! - [`commands`]: the first words no allowed command may start with.
 
+pub mod commands;
 pub mod data;
 pub mod enrol;
+pub mod evidence;
 pub mod machines;
 pub mod paths;
 pub mod policy;
 pub mod poll;
 pub mod progress;
+pub mod repro;
 pub mod run;
 pub mod scan;
 pub mod upload;

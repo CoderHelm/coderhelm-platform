@@ -11,6 +11,9 @@ pub mod dash;
 pub mod data;
 #[cfg(test)]
 mod e2e;
+pub mod evidence;
+#[cfg(test)]
+mod evidence_tests;
 pub mod mcp;
 #[cfg(test)]
 pub mod openapi;
@@ -43,6 +46,11 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/runner/runs/:run_id/claim", "runner::claim"),
     ("POST", "/runner/runs/:run_id/events", "runner::events"),
     ("POST", "/runner/runs/:run_id/upload", "runner::upload"),
+    (
+        "POST",
+        "/runner/runs/:run_id/evidence",
+        "evidence::evidence",
+    ),
     ("POST", "/runner/runs/:run_id/finish", "runner::finish"),
     ("POST", "/runner/signout", "runner::signout"),
     ("POST", "/runner/report", "runner::report"),
