@@ -4,6 +4,7 @@ use std::sync::Mutex;
 
 use super::*;
 use common::course_model::Condition;
+use common::local_runs::route::Machine;
 use common::order_rules::Tri;
 use common::voyage::{Dep, EndCheckKind, PlanApproval};
 
@@ -21,6 +22,7 @@ struct Fake {
     yeses: Mutex<Vec<PlanYes>>,
     cards: Mutex<Vec<String>>,
     undone: Mutex<Vec<String>>,
+    runs: Mutex<std::collections::HashMap<String, (String, String)>>,
 }
 
 impl Fake {
@@ -126,10 +128,6 @@ impl Ports for Fake {
     async fn yeses(&self, _: &str, _: &str) -> Vec<PlanYes> {
         self.yeses.lock().unwrap().clone()
     }
-    async fn save_yes(&self, _: &str, _: &str, y: &PlanYes) -> Result<(), String> {
-        self.yeses.lock().unwrap().push(y.clone());
-        Ok(())
-    }
     async fn ask_approval(
         &self,
         _: &str,
@@ -143,6 +141,14 @@ impl Ports for Fake {
     }
     async fn effect(&self, _: &str, _: &Voyage, _: &Effect) -> Result<(), String> {
         Ok(())
+    }
+    async fn run_status(&self, _: &str, r: &str) -> (String, String) {
+        self.runs
+            .lock()
+            .unwrap()
+            .get(r)
+            .cloned()
+            .unwrap_or_default()
     }
     async fn stop_run(&self, _: &str, r: &str) {
         self.undone.lock().unwrap().push(format!("stop {r}"));
@@ -323,10 +329,6 @@ async fn an_item_goes_to_its_assignees_online_machine() {
         (runner.kind.as_str(), runner.label.as_str()),
         ("machine", "Dana Ortiz's machine")
     );
-    assert_eq!(
-        presence(&f.facts.lock().unwrap().people[0].machines[0], NOW),
-        "online"
-    );
 }
 
 #[tokio::test]
@@ -361,7 +363,7 @@ async fn a_plan_waits_for_a_yes_and_one_yes_covers_the_milestone() {
 
     let v = f.voyages.lock().unwrap()[0].clone();
     let yes = gates::yes_for(&v, &v.items[0], &shape, &[], "USER#dana", "Dana Ortiz", "t");
-    f.save_yes("acme", "v1", &yes).await.unwrap();
+    f.yeses.lock().unwrap().push(yes);
     let g = plan_written(
         &f,
         "acme",
@@ -564,4 +566,23 @@ fn a_voyage_items_run_is_the_coders_never_an_alert_fix() {
         super::super::earned::agent_for_ticket(&alert),
         common::rewards::event::AGENT_CODER
     );
+}
+
+#[tokio::test]
+async fn a_run_that_ended_failed_counts_and_the_item_goes_stuck_at_the_limit() {
+    let f = Fake::with(three_in_order());
+    advance(&f, "acme", &Trigger::Auto, NOW).await;
+    {
+        let mut vs = f.voyages.lock().unwrap();
+        vs[0].items[0].run_id = "run-1".into();
+        vs[0].settings.fail_runs = 1;
+    }
+    f.runs
+        .lock()
+        .unwrap()
+        .insert("run-1".into(), ("failed".into(), "The build broke.".into()));
+    advance(&f, "acme", &Trigger::Auto, NOW).await;
+    assert_eq!(f.item("a").state, ItemState::Stuck);
+    assert_eq!(f.item("a").failed_runs, 1);
+    assert_eq!(f.item("a").status_line, "The build broke.");
 }

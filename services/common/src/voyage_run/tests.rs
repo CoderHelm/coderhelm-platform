@@ -1082,3 +1082,35 @@ fn one_stuck_actions_the_project_managers() {
     let a = stuck_actions(&v, &v.items[0], "The build broke.");
     assert_eq!(a[0].id, "fix");
 }
+
+#[test]
+fn a_persons_look_at_an_end_check() {
+    let mut v = stuck_voyage();
+    let a = act(
+        &mut v,
+        "m1",
+        "check_passed",
+        None,
+        "Looks right on staging.",
+    )
+    .unwrap();
+    assert!(
+        matches!(&a.effects[0], Effect::EndChecked { milestone_id, passed: true, .. } if milestone_id == "m1")
+    );
+    let a = act(&mut v, "m1", "rerun_check", None, "").unwrap();
+    assert_eq!(
+        a.effects,
+        [Effect::RerunCheck {
+            milestone_id: "m1".into()
+        }]
+    );
+    assert_eq!(
+        act(&mut v, "zz", "check_failed", None, ""),
+        Err(Refused::NotFound)
+    );
+    let a = act(&mut v, "a", "keep_tracker", None, "").unwrap();
+    assert!(a.effects.contains(&Effect::SettleConflict {
+        item_id: "a".into(),
+        keep: "tracker".into()
+    }));
+}

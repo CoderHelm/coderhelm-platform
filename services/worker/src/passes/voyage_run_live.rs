@@ -514,10 +514,6 @@ impl Ports for Live<'_> {
         rows::yeses(&self.store, team, voyage_id).await
     }
 
-    async fn save_yes(&self, team: &str, voyage_id: &str, y: &PlanYes) -> Result<(), String> {
-        rows::put_yes(&self.store, team, voyage_id, y).await
-    }
-
     async fn ask_approval(
         &self,
         team: &str,
@@ -650,6 +646,30 @@ impl Ports for Live<'_> {
         }
     }
 
+    async fn run_status(&self, team: &str, run_id: &str) -> (String, String) {
+        let item = self
+            .state
+            .dynamo
+            .get_item()
+            .table_name(&self.state.config.runs_table_name)
+            .key("team_id", AttributeValue::S(team.into()))
+            .key("run_id", AttributeValue::S(run_id.into()))
+            .projection_expression("#s, error_message")
+            .expression_attribute_names("#s", "status")
+            .send()
+            .await
+            .ok()
+            .and_then(|r| r.item);
+        let g = |k: &str| {
+            item.as_ref()
+                .and_then(|i| i.get(k))
+                .and_then(|v| v.as_s().ok())
+                .cloned()
+                .unwrap_or_default()
+        };
+        (g("status"), g("error_message"))
+    }
+
     async fn stop_run(&self, team: &str, run_id: &str) {
         use common::run_ending::EndWrite;
         let r = self
@@ -690,7 +710,8 @@ impl Ports for Live<'_> {
             return false;
         };
         let (o, r) = split(&repo);
-        let _ = gh.create_issue_comment(o, r, n, comment).await;
+        let say = common::conversation::Say::note("voyage-abandoned", comment);
+        let _ = super::conversation::github(&gh, o, r, n, say).await;
         let Ok(pr) = gh.close_pull_request(o, r, n).await else {
             return false;
         };
@@ -723,7 +744,8 @@ impl Ports for Live<'_> {
         if let Some((repo, n)) = common::voyage::parse_github_key(key) {
             if let Some(gh) = self.github(team).await {
                 let (o, r) = split(&repo);
-                let _ = gh.create_issue_comment(o, r, n, comment).await;
+                let say = common::conversation::Say::note("voyage-note", comment);
+                let _ = super::conversation::github(&gh, o, r, n, say).await;
             }
         }
         // A Jira ticket's comment goes through the sync builder's Jira writes.

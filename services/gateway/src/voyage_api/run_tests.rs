@@ -377,3 +377,31 @@ async fn a_retry_of_a_voyage_items_run_keeps_the_item() {
     assert_eq!(m.voyage_item.as_deref(), Some("V1/A"));
     assert!(common::voyage_run::is_voyage_run(&m));
 }
+
+#[test]
+fn a_revert_branch_names_the_pull_request_it_undoes() {
+    use crate::routes::github_webhook::reverted_pr;
+    assert_eq!(reverted_pr("coderhelm/revert-846-1a2b3c4"), Some(846));
+    assert_eq!(reverted_pr("coderhelm/helm-7-default-address"), None);
+    assert_eq!(reverted_pr("coderhelm/revert-x-1a2b"), None);
+}
+
+#[tokio::test]
+async fn a_persons_look_at_an_end_check_goes_to_the_worker() {
+    let (_f, st) = seeded(sample("running")).await;
+    let look = Replan {
+        choice: "check_passed".into(),
+        to: None,
+        note: Some("Looks right.".into()),
+    };
+    assert!(act(&st, &dana(), "V1", "M1", look).await.is_ok());
+    let bad = Replan {
+        choice: "check_passed".into(),
+        to: None,
+        note: None,
+    };
+    assert_eq!(
+        act(&st, &dana(), "V1", "M9", bad).await.unwrap_err(),
+        StatusCode::NOT_FOUND
+    );
+}

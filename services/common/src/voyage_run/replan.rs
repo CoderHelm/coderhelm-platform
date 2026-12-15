@@ -65,6 +65,14 @@ pub enum Effect {
     SettleConflict { item_id: String, keep: String },
     /// A proposed scope change was accepted or refused.
     Scope { item_id: String, accept: bool },
+    /// A person's look at a milestone's end check: it passed or failed.
+    EndChecked {
+        milestone_id: String,
+        passed: bool,
+        note: String,
+    },
+    /// Run a milestone's end check again.
+    RerunCheck { milestone_id: String },
 }
 
 /// The outcome of a press.
@@ -408,6 +416,46 @@ pub fn act(
     to: Option<&str>,
     note: &str,
 ) -> Result<Applied, Refused> {
+    // A milestone's end check: `item_id` is the milestone.
+    if matches!(action, "check_passed" | "check_failed" | "rerun_check") {
+        let m = v
+            .milestones
+            .iter()
+            .find(|m| m.id == item_id)
+            .ok_or(Refused::NotFound)?;
+        let (mid, n) = (m.id.clone(), m.n);
+        let (fx, text) = match action {
+            "rerun_check" => (
+                Effect::RerunCheck {
+                    milestone_id: mid.clone(),
+                },
+                format!("Milestone {n}: its end check runs again"),
+            ),
+            a => {
+                let passed = a == "check_passed";
+                (
+                    Effect::EndChecked {
+                        milestone_id: mid.clone(),
+                        passed,
+                        note: note.to_string(),
+                    },
+                    format!(
+                        "Milestone {n}: {}",
+                        if passed {
+                            "its end check passed on a person's look"
+                        } else {
+                            "its end check failed on a person's look"
+                        }
+                    ),
+                )
+            }
+        };
+        return Ok(Applied {
+            effects: vec![fx],
+            decision: Some((DecisionKind::Approval, with_note(&text, note), vec![mid])),
+            event: None,
+        });
+    }
     let it = find(v, item_id)?;
     let (id, key) = (it.id.clone(), it.key.clone());
     let mut fx = Vec::new();
@@ -485,8 +533,8 @@ pub fn act(
                 ),
             )
         }
-        "keep_ours" | "keep_theirs" => {
-            let keep = if action == "keep_ours" { "coderhelm" } else { "tracker" };
+        "keep_ours" | "keep_theirs" | "keep_coderhelm" | "keep_tracker" => {
+            let keep = if matches!(action, "keep_ours" | "keep_coderhelm") { "coderhelm" } else { "tracker" };
             fx.push(Effect::SettleConflict {
                 item_id: id.clone(),
                 keep: keep.into(),

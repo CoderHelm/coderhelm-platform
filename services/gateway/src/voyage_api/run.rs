@@ -132,6 +132,8 @@ async fn effects(state: &Arc<AppState>, claims: &Claims, v: &Voyage, fx: &[Effec
                     | Effect::TellPerson { .. }
                     | Effect::SettleConflict { .. }
                     | Effect::Scope { .. }
+                    | Effect::EndChecked { .. }
+                    | Effect::RerunCheck { .. }
             )
         })
         .cloned()
