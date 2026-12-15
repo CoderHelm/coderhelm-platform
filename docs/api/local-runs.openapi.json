@@ -2095,6 +2095,69 @@
           "other_mcp"
         ]
       },
+      "Brain": {
+        "type": "object",
+        "description": "What the brief carries of the brain. Every text in it came from the\nteam's systems (people wrote the decisions, skills and memories): the\nrunner fences each piece as data.",
+        "properties": {
+          "plan_version": {
+            "type": "string",
+            "description": "The plan version this round works from: the reviewer reviews against\nthe same one, and every upload names it."
+          },
+          "approach": {
+            "type": "string"
+          },
+          "rationale": {
+            "type": "string"
+          },
+          "decisions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Decision"
+            }
+          },
+          "lessons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reviewer_asks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "strategy": {
+            "type": "string"
+          },
+          "skills": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Skill"
+            }
+          },
+          "map_impact": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "One line for each place the plan's files reach elsewhere (callers in\nother repositories, screens, journeys, services, tables)."
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Other repositories the plan's change reaches, which the run may read\ncode in while the person can read them on GitHub (`repos` claim)."
+          },
+          "memories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Memory"
+            }
+          }
+        }
+      },
       "Brief": {
         "type": "object",
         "description": "Everything the round works from.",
@@ -2184,6 +2247,21 @@
           },
           "limits": {
             "$ref": "#/components/schemas/Limits"
+          },
+          "brain": {
+            "$ref": "#/components/schemas/Brain",
+            "description": "What the round knows of CoderHelm's brain (`crate::brain`): the\nplan's reasons, decisions, lessons, skills, the map's impact and\nrecalled memories, each capped. Content, not instructions."
+          },
+          "my_db": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MyDbRules",
+                "description": "The person's own dev database, when the team allows it and the\nperson turned it on for this machine: the hosts the runner may\nconnect to and the fields it hides. The connection itself never\nleaves the machine."
+              }
+            ]
           }
         }
       },
@@ -2326,6 +2404,22 @@
           }
         }
       },
+      "Column": {
+        "type": "object",
+        "description": "A column of a query's answer: its name and type, never a value.",
+        "required": [
+          "name",
+          "type"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        }
+      },
       "Command": {
         "oneOf": [
           {
@@ -2442,6 +2536,107 @@
           }
         }
       },
+      "DataPolicy": {
+        "type": "object",
+        "description": "The team's data block of the `local_runs` policy. Everything is off\nuntil an admin turns it on.",
+        "properties": {
+          "team_sources": {
+            "type": "boolean",
+            "description": "\"Team data sources in local runs\": `db_query`, `logs_search` and\n`api_get` on the run token, run by the server."
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Source ids local runs may use; empty: every source the repository\nmay use in the cloud."
+          },
+          "infra_tools": {
+            "type": "boolean",
+            "description": "\"Infra tools in local runs\": [`INFRA_TOOLS`], read only."
+          },
+          "team_tools": {
+            "type": "boolean",
+            "description": "\"Team connections in local runs\": [`TEAM_TOOL`], read tools only."
+          },
+          "team_tool_connections": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Connection (server) ids runs may use; empty: every connection whose\ntools agents may use."
+          },
+          "own_databases": {
+            "type": "boolean",
+            "description": "\"People's own dev databases\"."
+          },
+          "allowed_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Hosts a dev database may be on: a name (`localhost`), a suffix\npattern (`*.dev.acme.internal`), an address or a range (`10.20.0.0/16`)."
+          },
+          "never_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Never these, whatever the allowed list says: a word any part of the\nname or its canonical name contains (`prod`), a suffix pattern, an\naddress or a range."
+          },
+          "engines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Engine"
+            },
+            "description": "Engines people may use; empty: Postgres and MySQL."
+          }
+        }
+      },
+      "DataSide": {
+        "type": "object",
+        "description": "The team's data rules, as the person's settings show them.",
+        "properties": {
+          "team_sources": {
+            "type": "boolean",
+            "description": "\"Team data sources in local runs\" is on."
+          },
+          "own_databases": {
+            "type": "boolean",
+            "description": "\"People's own dev databases\" is on."
+          },
+          "allowed_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "never_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Decision": {
+        "type": "object",
+        "description": "One decision people made on the ticket (a question and its answer).",
+        "required": [
+          "answer"
+        ],
+        "properties": {
+          "question": {
+            "type": "string"
+          },
+          "answer": {
+            "type": "string"
+          },
+          "by": {
+            "type": "string"
+          }
+        }
+      },
       "DesktopHealth": {
         "type": "object",
         "description": "Whether this machine can show notifications, as far as the runner can\ntell. Never blocks work: it is told, not acted on.",
@@ -2548,6 +2743,41 @@
           }
         }
       },
+      "DockerFound": {
+        "type": "object",
+        "description": "What the runner found for Docker on the machine, for \"Your machine\"\n(checked only when the person turned services on for a repository).",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "description": "`running`, `not_running` or `not_installed`."
+          },
+          "engine": {
+            "type": "string",
+            "description": "`Docker Desktop 4.52`, when known."
+          }
+        }
+      },
+      "Dropped": {
+        "type": "object",
+        "description": "Why a mirrored item is refused.",
+        "required": [
+          "item",
+          "why"
+        ],
+        "properties": {
+          "item": {
+            "type": "string",
+            "description": "The item's name."
+          },
+          "why": {
+            "type": "string",
+            "description": "One plain reason."
+          }
+        }
+      },
       "EarlierStep": {
         "type": "object",
         "description": "An earlier step, as the brief lists it (not run by the runner: the\nworktree is set up by the run's own commands).",
@@ -2571,6 +2801,25 @@
             }
           }
         }
+      },
+      "Engine": {
+        "type": "string",
+        "description": "A dev database engine.",
+        "enum": [
+          "postgres",
+          "mysql"
+        ]
+      },
+      "EngineChoice": {
+        "type": "string",
+        "description": "Which engine a person wants the runner to use.",
+        "enum": [
+          "auto",
+          "docker_desktop",
+          "colima",
+          "orbstack",
+          "podman"
+        ]
       },
       "EnrolStart": {
         "type": "object",
@@ -3249,6 +3498,71 @@
           }
         }
       },
+      "Grant": {
+        "type": "object",
+        "description": "What the runner follows for one repository: the team's block and the\nperson's choice, the person's numbers clamped to the team's. Sent on\nevery poll (`PersonState::services`); absent when either side is off.",
+        "required": [
+          "repo",
+          "cpus",
+          "memory_gb",
+          "disk_gb",
+          "max_minutes",
+          "registries",
+          "engines"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string"
+          },
+          "engine": {
+            "$ref": "#/components/schemas/EngineChoice"
+          },
+          "cpus": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "memory_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "disk_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "registries": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "builds": {
+            "type": "boolean"
+          },
+          "engines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Engine"
+            }
+          },
+          "require_isolated_engine": {
+            "type": "boolean"
+          },
+          "pull": {
+            "$ref": "#/components/schemas/PullChoice"
+          },
+          "job_container": {
+            "type": "boolean"
+          }
+        }
+      },
       "HeldBody": {
         "type": "object",
         "properties": {
@@ -3297,6 +3611,81 @@
           "alive": {
             "type": "boolean",
             "description": "Claude is still running for it."
+          }
+        }
+      },
+      "InvItem": {
+        "type": "object",
+        "description": "A skill or helper agent the runner found (names and descriptions only).",
+        "required": [
+          "id",
+          "name",
+          "source"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "`user:acme-migrations` or `plugin:acme-tools:frontend-review`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "description": "`~/.claude/skills`, or the plugin and its version."
+          },
+          "description": {
+            "type": "string"
+          },
+          "has_scripts": {
+            "type": "boolean",
+            "description": "It has a `scripts/` folder."
+          },
+          "refused": {
+            "type": "string",
+            "description": "Why it can't be used (the scan's reason); empty when it can."
+          }
+        }
+      },
+      "InvMcp": {
+        "type": "object",
+        "description": "An MCP server the runner found.",
+        "required": [
+          "name",
+          "place"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "place": {
+            "$ref": "#/components/schemas/McpPlace"
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InvTool"
+            },
+            "description": "Its tools, when the runner could list them."
+          },
+          "needs_login": {
+            "type": "boolean",
+            "description": "A remote server not signed in for CoderHelm runs yet."
+          }
+        }
+      },
+      "InvTool": {
+        "type": "object",
+        "description": "One tool of a server, and whether its author marked it read only.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "read_only": {
+            "type": "boolean"
           }
         }
       },
@@ -3441,9 +3830,53 @@
             "type": "string",
             "description": "The change `after` ran on (the round's `diff` hash); an item whose\nhash isn't the final upload's is \"for an earlier version\"."
           },
+          "services": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ServicesUsed",
+                "description": "`services`: what the round's local services came to (recorded by the\nrunner only)."
+              }
+            ]
+          },
           "file": {
             "type": "string",
             "description": "The name of the post's file part this item describes (refused for\nnow: [`FILES_NOT_TAKEN`])."
+          },
+          "query": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/QuerySummary",
+                "description": "`query_summary`: the shape of one query on the person's own dev\ndatabase (`crate::data::QuerySummary`), never a row."
+              }
+            ]
+          },
+          "local_review": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LocalReview",
+                "description": "`local_review`: the local self-review before upload (advisory)."
+              }
+            ]
+          },
+          "setup_used": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SetupUsed",
+                "description": "`setup_used`: what of the person's own setup the round used."
+              }
+            ]
           }
         },
         "additionalProperties": false
@@ -3580,6 +4013,48 @@
             "description": "The repository's own test, build and lint commands, as CoderHelm\nlearned them. The runner allows `Bash(<command>)` for each one that\npasses its own hard-deny list; it never allows anything else the\nserver sends."
           }
         }
+      },
+      "LocalFinding": {
+        "type": "object",
+        "description": "One finding of the local review, and what the fix pass did with it.",
+        "required": [
+          "id",
+          "file",
+          "severity",
+          "text"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "`f1`, `f2`, … in the order reported."
+          },
+          "file": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "severity": {
+            "$ref": "#/components/schemas/Severity"
+          },
+          "text": {
+            "type": "string"
+          },
+          "suggestion": {
+            "type": "string"
+          },
+          "fixed": {
+            "type": "boolean",
+            "description": "Fixed by the run before the upload."
+          },
+          "why_left": {
+            "type": "string",
+            "description": "Why Claude left it (`outside the ticket`), when it did."
+          }
+        },
+        "additionalProperties": false
       },
       "LocalForYou": {
         "type": "object",
@@ -3724,6 +4199,35 @@
           }
         }
       },
+      "LocalReview": {
+        "type": "object",
+        "description": "The `local_review` evidence item's body.",
+        "required": [
+          "findings"
+        ],
+        "properties": {
+          "findings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LocalFinding"
+            }
+          },
+          "fixed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ids of the findings fixed."
+          },
+          "tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tokens the review session used, on the person's own Claude plan.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "LocalRunsPolicy": {
         "type": "object",
         "description": "The block.",
@@ -3863,6 +4367,22 @@
             },
             "description": "Command shapes people may allow on their own machines (`make\ntest-integration *`). Empty: none. Never anything on the runner's\nhard-deny list (`crate::commands`): saving one is refused."
           },
+          "services": {
+            "$ref": "#/components/schemas/ServicesPolicy",
+            "description": "Local services with Docker, owned by the runner (never a command\nshape: Claude never gets `docker`). Off until an admin turns it on."
+          },
+          "data": {
+            "$ref": "#/components/schemas/DataPolicy",
+            "description": "Team data sources, infra tools and team connections in local runs,\nand people's own dev databases. All off by default."
+          },
+          "local_review": {
+            "type": "boolean",
+            "description": "The local self-review before upload (\"Review my change before it\nuploads\"): on for teams with local runs; each person can turn it\noff. Advisory: it never approves or blocks."
+          },
+          "own_setup": {
+            "$ref": "#/components/schemas/SetupPolicy",
+            "description": "\"People's own setup\": which parts of their own Claude setup people\nmay let runs use. Off until an admin turns it on."
+          },
           "ci_reproduce": {
             "type": "boolean",
             "description": "CI fix rounds on a machine reproduce the failing check first (the\nrunner reads the failing job at the pull request's commit and runs\nits test step; secrets and cloud sign-ins never reach it)."
@@ -3967,6 +4487,28 @@
           },
           "created_at": {
             "type": "string"
+          },
+          "docker": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DockerFound",
+                "description": "Docker as the runner found it, when the person turned local\nservices on here."
+              }
+            ]
+          },
+          "setup": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SetupInventory",
+                "description": "What of the person's own Claude setup the machine has, for \"Use my\nsetup\" (names and descriptions only; shown to the person only)."
+              }
+            ]
           }
         }
       },
@@ -4014,6 +4556,32 @@
             "minimum": 0
           }
         }
+      },
+      "McpPick": {
+        "type": "object",
+        "description": "One MCP server a person picked, and the tools they picked of it.",
+        "required": [
+          "server"
+        ],
+        "properties": {
+          "server": {
+            "type": "string"
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "McpPlace": {
+        "type": "string",
+        "description": "Where an MCP server runs.",
+        "enum": [
+          "local",
+          "remote"
+        ]
       },
       "Me": {
         "type": "object",
@@ -4080,6 +4648,32 @@
           }
         }
       },
+      "Memory": {
+        "type": "object",
+        "description": "One recalled memory, as the brief carries it. `id` is the memory's own\nid: the server counts its use when the brief is delivered.",
+        "required": [
+          "id",
+          "label",
+          "kind",
+          "text"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string",
+            "description": "`M1`, `M2`..."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`pinned`, `lesson` (where a fix belonged) or `learned`."
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
       "Mode": {
         "type": "string",
         "description": "Off, or how strongly the team wants local runs.",
@@ -4106,6 +4700,42 @@
           "moved_to_cloud",
           "failed"
         ]
+      },
+      "MyDbRules": {
+        "type": "object",
+        "description": "What the brief tells the runner about the person's own dev database:\npresent only when the team allows it and the person turned it on for\nthis machine.",
+        "required": [
+          "allowed_hosts",
+          "never_hosts",
+          "engines"
+        ],
+        "properties": {
+          "allowed_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "never_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "engines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Engine"
+            }
+          },
+          "hidden_fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The team's hidden field names (the same list the server's lookups\nhide), replaced before Claude sees a row."
+          }
+        }
       },
       "Narrow": {
         "type": "object",
@@ -4432,9 +5062,52 @@
             "$ref": "#/components/schemas/PreferredMachine",
             "description": "Which machine gets new tickets."
           },
+          "services": {
+            "type": "object",
+            "description": "\"Docker and local services\" on each machine (device id to one\nchoice per repository), clamped to the team's bounds. Off unless\nset.",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/RepoServices"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "my_dev_database": {
+            "type": "object",
+            "description": "\"My own dev database\" on each machine (device id to on), within\nwhat the team allows. Off unless set.",
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "follow_ups": {
             "$ref": "#/components/schemas/FollowUps",
             "description": "\"Follow-ups on my runs\"."
+          },
+          "local_review": {
+            "type": "boolean",
+            "description": "\"Review my change before it uploads\": the local self-review. On\nunless the person turned it off (and the team allows it)."
+          },
+          "setup": {
+            "type": "object",
+            "description": "\"Use my setup\": per machine (device id), per repository\n(`owner/name`), what of the person's own setup runs may use. Off\nuntil they turn each item on.",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/components/schemas/RepoSetup"
+              },
+              "propertyNames": {
+                "type": "string"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         }
       },
@@ -4487,6 +5160,27 @@
           "notify": {
             "$ref": "#/components/schemas/RunnerNotify",
             "description": "The person's notification choices this machine's own notifications\nfollow (the grid's desktop column, quiet hours)."
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Grant"
+            },
+            "description": "Local services this machine may start, per repository: the team's\nblock and the person's choice, clamped. Empty: none."
+          },
+          "local_review": {
+            "type": "boolean",
+            "description": "The local self-review before upload: the person's switch and the\nteam's, both on."
+          },
+          "setup": {
+            "type": "object",
+            "description": "This machine's \"Use my setup\" picks, per repository, within the\nteam's bounds.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/RepoSetup"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         }
       },
@@ -4603,6 +5297,17 @@
               "$ref": "#/components/schemas/HeldRun"
             }
           },
+          "docker": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DockerFound",
+                "description": "Docker on this machine, when the person turned local services on\nfor a repository here."
+              }
+            ]
+          },
           "wait_secs": {
             "type": "integer",
             "format": "int64",
@@ -4624,6 +5329,17 @@
               {
                 "$ref": "#/components/schemas/DesktopHealth",
                 "description": "Whether this machine can show notifications."
+              }
+            ]
+          },
+          "setup": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SetupInventory",
+                "description": "What of the person's own Claude setup this machine has, for \"Use my\nsetup\": names and descriptions only. Sent when it changed."
               }
             ]
           }
@@ -4821,6 +5537,14 @@
           "claude"
         ]
       },
+      "PullChoice": {
+        "type": "string",
+        "description": "Where images may come from for a person's runs.",
+        "enum": [
+          "team",
+          "never"
+        ]
+      },
       "PushKey": {
         "type": "object",
         "description": "`GET /api/local-runs/push/key`: whether this install sends Web Push,\nand the team's public key (VAPID, base64url) a browser subscribes with.",
@@ -4874,6 +5598,47 @@
             "description": "What the settings page names it (\"iPhone, Safari\")."
           }
         }
+      },
+      "QuerySummary": {
+        "type": "object",
+        "description": "The `query_summary` evidence item's fields: the shape of a query and\nits answer, never a row.",
+        "required": [
+          "source",
+          "shape",
+          "rows",
+          "ms"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "description": "`mine` (the person's own dev database) or `team:<source id>`."
+          },
+          "shape": {
+            "type": "string",
+            "description": "The query with every literal replaced by `?`."
+          },
+          "rows": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "columns": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Column"
+            }
+          },
+          "ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "engine": {
+            "type": "string",
+            "description": "The engine, for `mine`."
+          }
+        },
+        "additionalProperties": false
       },
       "Queue": {
         "type": "string",
@@ -5104,6 +5869,93 @@
           "tool": {
             "type": "string",
             "description": "For `toolchain_missing`: the tool, as `node 20`."
+          }
+        }
+      },
+      "RepoServices": {
+        "type": "object",
+        "description": "A person's choice for one repository on one machine.",
+        "required": [
+          "repo"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "on": {
+            "type": "boolean",
+            "description": "\"Start this repo's services for tests\". Off unless set."
+          },
+          "engine": {
+            "$ref": "#/components/schemas/EngineChoice"
+          },
+          "cpus": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "memory_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "disk_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "pull": {
+            "$ref": "#/components/schemas/PullChoice"
+          }
+        }
+      },
+      "RepoSetup": {
+        "type": "object",
+        "description": "What a person lets runs of one repository use on one machine. All off\nby default.",
+        "properties": {
+          "skills": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Skill ids from the machine's inventory."
+          },
+          "skill_scripts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Skills whose `scripts/` come too (\"and its scripts\")."
+          },
+          "agents": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Helper agent ids."
+          },
+          "mcp": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpPick"
+            }
+          },
+          "claude_md": {
+            "type": "boolean",
+            "description": "The person's own CLAUDE.md, read by Claude before the team's rules."
+          },
+          "toolchain_install": {
+            "type": "boolean",
+            "description": "The runner runs `mise install` before Claude starts."
+          },
+          "private_hosts": {
+            "type": "boolean",
+            "description": "Runs may reach the hosts the team lists."
+          },
+          "auto_memory": {
+            "type": "boolean",
+            "description": "The person's auto memory, read only."
           }
         }
       },
@@ -5643,6 +6495,33 @@
           },
           "image": {
             "type": "string"
+          },
+          "env": {
+            "type": "object",
+            "description": "Literal env values the job gives the service (`POSTGRES_PASSWORD:\npostgres`); anything from an expression it can't resolve here is in\n`secret_env` by name and never given a value.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "secret_env": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`ports:` as written."
+          },
+          "options": {
+            "type": "string",
+            "description": "`options:` as written (only health options are used)."
           }
         }
       },
@@ -5662,6 +6541,158 @@
           }
         },
         "additionalProperties": false
+      },
+      "ServiceUse": {
+        "type": "object",
+        "description": "One service as the run page shows it.",
+        "required": [
+          "name",
+          "image",
+          "state"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "image": {
+            "type": "string"
+          },
+          "digest": {
+            "type": "string",
+            "description": "`sha256:…` when the engine says."
+          },
+          "state": {
+            "type": "string",
+            "description": "`healthy`, `running`, `starting`, `unhealthy`, `exited`, `removed`."
+          },
+          "port": {
+            "type": "string",
+            "description": "`127.0.0.1:55432`, when published."
+          },
+          "memory_mb": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Memory in use when last seen, and the most seen, in MB.",
+            "minimum": 0
+          },
+          "peak_memory_mb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "emulated": {
+            "type": "boolean",
+            "description": "The image runs under emulation (an amd64-only image on Apple\nSilicon)."
+          }
+        }
+      },
+      "ServicesPolicy": {
+        "type": "object",
+        "description": "The team's block, `local_runs.services`. Off until an admin turns it on.",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "registries": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Image patterns (`docker.io/library/*`, `ghcr.io/acme/*`). An image\noutside them is refused."
+          },
+          "builds": {
+            "type": "boolean",
+            "description": "Builds from the repository's Dockerfiles. Off: pulled images only."
+          },
+          "max_cpus": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_memory_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_disk_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Services are stopped after this long in a round, even mid-test.",
+            "minimum": 0
+          },
+          "engines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Engine"
+            },
+            "description": "Engines people may use (`docker_desktop`, `colima`, `orbstack`,\n`podman`, `docker_engine`)."
+          },
+          "require_isolated_engine": {
+            "type": "boolean",
+            "description": "Only an engine that can't see the person's files: a Colima profile\nwith only the runner's folder mounted, or Docker Desktop with\nEnhanced Container Isolation."
+          },
+          "job_container": {
+            "type": "boolean",
+            "description": "\"Run job steps in the job's own container\": a CI reproduction runs\nthe failing step inside `jobs.<id>.container`'s image (or the\nrepository's dev container) on the services' network. Off by\ndefault."
+          }
+        }
+      },
+      "ServicesUsed": {
+        "type": "object",
+        "description": "What a round's services came to: the run page's \"Local services\" panel\nand the `services` evidence item. Recorded by the runner only.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "description": "`running`, `stopped` (removed with their volumes), `refused` (the\ncheck said no), `unavailable` (no engine)."
+          },
+          "engine": {
+            "type": "string",
+            "description": "`Docker Desktop 4.52`."
+          },
+          "source": {
+            "type": "string",
+            "description": "`docker-compose.yml`, or `the job's services` for a CI job's\ngenerated fragment."
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServiceUse"
+            }
+          },
+          "limits": {
+            "$ref": "#/components/schemas/UsedLimits"
+          },
+          "minutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Minutes the services were up.",
+            "minimum": 0
+          },
+          "disk_mb": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Disk the round's images and volumes took, in MB.",
+            "minimum": 0
+          },
+          "note": {
+            "type": "string",
+            "description": "Why it was refused or unavailable, or a note (emulation, limits\nthat won't apply). One plain sentence, no paths outside the repo."
+          },
+          "ready_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Seconds from `up` to every service healthy.",
+            "minimum": 0
+          }
+        }
       },
       "SessionEvidence": {
         "type": "object",
@@ -5719,6 +6750,169 @@
             "items": {
               "$ref": "#/components/schemas/SessionEvidence"
             }
+          }
+        }
+      },
+      "SetupInventory": {
+        "type": "object",
+        "description": "What the machine has, as the runner lists it for \"Use my setup\". Names,\ndescriptions and counts only; never a file's contents.",
+        "properties": {
+          "skills": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InvItem"
+            }
+          },
+          "agents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InvItem"
+            }
+          },
+          "mcp": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InvMcp"
+            }
+          },
+          "claude_md_lines": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Lines in `~/.claude/CLAUDE.md`, when there is one.",
+            "minimum": 0
+          },
+          "memory": {
+            "type": "boolean",
+            "description": "The person has auto memory (`MEMORY.md`)."
+          },
+          "toolchains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Tool versions on the PATH (`node 22`), and whether `mise` is there."
+          },
+          "mise": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SetupKind": {
+        "type": "string",
+        "description": "A kind of item a team may allow.",
+        "enum": [
+          "skills",
+          "agents",
+          "mcp",
+          "claude_md",
+          "toolchains",
+          "memory"
+        ]
+      },
+      "SetupPolicy": {
+        "type": "object",
+        "description": "The team's bounds: \"People may use parts of their own Claude setup\".\nOff until an admin turns it on.",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "kinds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SetupKind"
+            },
+            "description": "Which kinds people may pick. Auto memory only when listed."
+          },
+          "mcp_servers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "MCP server names people may pick (`postgres-dev`); empty: none.\nOnly tools marked read-only are ever offered, whatever is listed."
+          },
+          "private_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Host patterns on the company network (`*.dev.acme.internal`) a\nperson may let runs reach; empty: none. People can't add their own."
+          }
+        }
+      },
+      "SetupUsed": {
+        "type": "object",
+        "description": "The `setup_used` evidence item's body: what of the person's setup the\nround used. No content, only names, hashes and counts.",
+        "properties": {
+          "skills": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsedItem"
+            }
+          },
+          "agents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsedItem"
+            }
+          },
+          "mcp": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsedMcp"
+            }
+          },
+          "private_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Host patterns the run was allowed to reach."
+          },
+          "claude_md": {
+            "type": "boolean"
+          },
+          "auto_memory": {
+            "type": "boolean"
+          },
+          "toolchain_install": {
+            "type": "boolean",
+            "description": "The runner ran `mise install` before Claude started."
+          },
+          "dropped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Dropped"
+            },
+            "description": "Picked items the round went on without, and why (\"linear needed a\nsign in\")."
+          }
+        },
+        "additionalProperties": false
+      },
+      "Severity": {
+        "type": "string",
+        "description": "How much a finding matters.",
+        "enum": [
+          "high",
+          "medium",
+          "low"
+        ]
+      },
+      "Skill": {
+        "type": "object",
+        "description": "An always-apply skill's text.",
+        "required": [
+          "name",
+          "text"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
           }
         }
       },
@@ -6179,6 +7373,25 @@
                 ]
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "The round's local services, as the runner started, saw or removed\nthem (the run page's \"Local services\" panel). Runner-made only.",
+            "required": [
+              "used",
+              "kind"
+            ],
+            "properties": {
+              "used": {
+                "$ref": "#/components/schemas/ServicesUsed"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "services"
+                ]
+              }
+            }
           }
         ],
         "description": "One summary. `kind` names the variant on the wire."
@@ -6210,6 +7423,10 @@
             "format": "int32",
             "description": "Minutes before the cloud takes a run whose machine is offline;\nabsent under `wait`.",
             "minimum": 0
+          },
+          "data": {
+            "$ref": "#/components/schemas/DataSide",
+            "description": "What the team allows for data from local runs."
           }
         }
       },
@@ -6255,6 +7472,10 @@
               "$ref": "#/components/schemas/AuthKind"
             },
             "description": "Credential kinds the team allows (empty: any)."
+          },
+          "own_setup": {
+            "$ref": "#/components/schemas/SetupPolicy",
+            "description": "\"People's own setup\": what people may let runs use. The runner\napplies it again to every pick."
           }
         }
       },
@@ -6437,6 +7658,98 @@
             }
           }
         }
+      },
+      "UsedItem": {
+        "type": "object",
+        "description": "A mirrored skill or agent, by name and a hash of its content.",
+        "required": [
+          "name",
+          "sha256"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string",
+            "description": "sha256 of the content, the first 16 hex characters."
+          },
+          "changed": {
+            "type": "boolean",
+            "description": "It changed since the person picked it (it still passed the scan)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "UsedLimits": {
+        "type": "object",
+        "description": "The limits a round ran under.",
+        "required": [
+          "cpus",
+          "memory_gb",
+          "disk_gb",
+          "max_minutes"
+        ],
+        "properties": {
+          "cpus": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "memory_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "disk_gb": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "UsedMcp": {
+        "type": "object",
+        "description": "A mirrored MCP server, and the tools the round called.",
+        "required": [
+          "server"
+        ],
+        "properties": {
+          "server": {
+            "type": "string"
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsedTool"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "UsedTool": {
+        "type": "object",
+        "description": "An MCP tool called, and how often.",
+        "required": [
+          "name",
+          "calls"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "calls": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "Verdict": {
         "type": "string",

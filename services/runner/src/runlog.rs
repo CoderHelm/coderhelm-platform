@@ -211,6 +211,11 @@ pub fn summary_line(s: &Summary) -> Option<String> {
         Summary::Waiting { questions } => {
             format!("Asked {questions} question(s); waiting for an answer")
         }
+        Summary::Services { used } => format!(
+            "Local services {}: {} service(s)",
+            used.state,
+            used.services.len()
+        ),
         Summary::ToolRunning { .. } | Summary::Usage { .. } => return None,
     })
 }

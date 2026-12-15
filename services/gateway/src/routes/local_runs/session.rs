@@ -685,7 +685,11 @@ pub fn session_item(e: &SessionEvidence, id: &str) -> runner_api::evidence::Item
         verdict: None,
         reason: String::new(),
         diff_hash: String::new(),
+        services: None,
         file: String::new(),
+        query: None,
+        local_review: None,
+        setup_used: None,
     }
 }
 

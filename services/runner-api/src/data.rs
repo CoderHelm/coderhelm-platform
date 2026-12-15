@@ -534,14 +534,18 @@ pub fn query_shape(sql: &str, engine: Engine) -> String {
             while i < b.len() && b[i] != '\n' {
                 i += 1;
             }
-            out.push(' ');
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
             continue;
         }
         if c == '#' && engine == Engine::Mysql {
             while i < b.len() && b[i] != '\n' {
                 i += 1;
             }
-            out.push(' ');
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
             continue;
         }
         if c == '/' && b.get(i + 1) == Some(&'*') {
@@ -550,7 +554,9 @@ pub fn query_shape(sql: &str, engine: Engine) -> String {
                 i += 1;
             }
             i = (i + 2).min(b.len());
-            out.push(' ');
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
             continue;
         }
         // Strings: '…' with '' and backslash escapes, E'…', N'…', X'…', B'…'.
@@ -888,10 +894,11 @@ mod tests {
             engine: "postgres".into(),
         };
         let v = serde_json::to_value(&q).unwrap();
-        let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+        let mut keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+        keys.sort();
         assert_eq!(
             keys,
-            vec!["source", "shape", "rows", "columns", "ms", "engine"]
+            vec!["columns", "engine", "ms", "rows", "shape", "source"]
         );
         // Anything with rows in it is refused when read back.
         let mut bad = v.clone();
