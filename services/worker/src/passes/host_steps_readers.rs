@@ -60,6 +60,7 @@ mod tests {
     /// Files that name such instructions without following their steps.
     const NOT_A_READER: &[(&str, &str)] = &[
         ("common/src/host_steps.rs", "the shared module itself"),
+        ("common/src/local_runs/gate.rs", "refuses an upload that changes a guide file; reads none"),
         ("common/src/agent_file.rs", "writes CoderHelm's own agent file"),
         ("common/src/guide.rs", "writes the repository's guide"),
         ("common/src/repo_read.rs", "lists files for reading code"),

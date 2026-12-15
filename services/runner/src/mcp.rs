@@ -1,0 +1,413 @@
+//! CoderHelm's MCP server for one run, as Claude sees it: a stdio child
+//! (`coderhelm mcp --run <id> --nonce <n>`) that only pipes JSON-RPC lines
+//! to the daemon over a Unix socket at `~/.coderhelm/run/<id>/mcp.sock`.
+//!
+//! The socket is 0600 in a 0700 folder; the daemon checks the peer's uid
+//! and a one-time nonce (the first line) before it reads anything else.
+//! The daemon holds the run token in memory and makes the HTTPS calls
+//! itself (`POST {server}/mcp`), so the token is never in Claude's
+//! environment, a file Claude can read, or the sandbox. It answers only
+//! the run's tools (`runner_api::run::RUN_TOOLS`), and scrubs the free text
+//! of `report_step` and `ask` with the secret scan before relaying.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use runner_api::progress::{StepStatus, Summary};
+use runner_api::run::{NOTE_MAX, QUESTIONS_MAX, QUESTION_MAX, RUN_TOOLS};
+use serde_json::{json, Value};
+
+use crate::home;
+
+pub fn socket_path(run_id: &str) -> PathBuf {
+    home::run_dir().join(run_id).join("mcp.sock")
+}
+
+/// What a tool call becomes on the run's progress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Seen {
+    Step(Summary),
+    Asked(u32),
+}
+
+/// Applies the run's rules to one JSON-RPC message from Claude: the answer
+/// to send back now (refusals, notifications), or the message to relay.
+pub enum Decision {
+    /// Answer Claude with this (or nothing, for a notification).
+    Answer(Option<Value>),
+    /// Relay this (possibly scrubbed) message to the server; `seen` is what
+    /// it means for progress.
+    Relay(Value, Option<Seen>),
+}
+
+fn rpc_error(id: &Value, code: i64, msg: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg}})
+}
+
+fn scrub(s: &str, max: usize) -> String {
+    let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut: String = one.chars().take(max).collect();
+    runner_api::scan::scrub(&cut)
+}
+
+pub fn decide(msg: &Value) -> Decision {
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let method = msg["method"].as_str().unwrap_or("");
+    if msg.get("id").is_none() {
+        // A notification (initialized, cancelled): nothing to answer.
+        return Decision::Answer(None);
+    }
+    match method {
+        "initialize" | "tools/list" | "ping" => Decision::Relay(msg.clone(), None),
+        "tools/call" => {
+            let name = msg["params"]["name"].as_str().unwrap_or("");
+            if !RUN_TOOLS.contains(&name) {
+                return Decision::Answer(Some(rpc_error(
+                    &id,
+                    -32601,
+                    "That tool isn't available to this run.",
+                )));
+            }
+            let mut m = msg.clone();
+            let args = &mut m["params"]["arguments"];
+            let seen = match name {
+                "report_step" => {
+                    let note = scrub(args["note"].as_str().unwrap_or(""), NOTE_MAX);
+                    args["note"] = json!(note);
+                    let status = match args["status"].as_str().unwrap_or("") {
+                        "started" => Some(StepStatus::Started),
+                        "done" => Some(StepStatus::Done),
+                        "blocked" => Some(StepStatus::Blocked),
+                        "skipped" => Some(StepStatus::Skipped),
+                        _ => None,
+                    };
+                    let task = args["task_id"].as_str().unwrap_or("").to_string();
+                    status.filter(|_| !task.is_empty()).map(|status| {
+                        Seen::Step(Summary::PlanTask {
+                            task_id: task,
+                            status,
+                            note,
+                        })
+                    })
+                }
+                "ask" => {
+                    let qs: Vec<Value> = args["questions"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .take(QUESTIONS_MAX)
+                        .map(|q| match q {
+                            Value::String(s) => json!(scrub(&s, QUESTION_MAX)),
+                            Value::Object(mut o) => {
+                                for k in ["question", "text", "default", "why"] {
+                                    if let Some(Value::String(s)) = o.get(k).cloned() {
+                                        o.insert(k.into(), json!(scrub(&s, QUESTION_MAX)));
+                                    }
+                                }
+                                Value::Object(o)
+                            }
+                            other => other,
+                        })
+                        .collect();
+                    let n = qs.len() as u32;
+                    args["questions"] = json!(qs);
+                    Some(Seen::Asked(n))
+                }
+                _ => None,
+            };
+            Decision::Relay(m, seen)
+        }
+        _ => Decision::Answer(Some(rpc_error(&id, -32601, "Method not found"))),
+    }
+}
+
+/// Keeps only the run's tools in a `tools/list` answer.
+pub fn filter_tools(mut answer: Value) -> Value {
+    if let Some(tools) = answer["result"]["tools"].as_array_mut() {
+        tools.retain(|t| t["name"].as_str().is_some_and(|n| RUN_TOOLS.contains(&n)));
+    }
+    answer
+}
+
+/// The daemon side: what one connection needs.
+pub struct Bridge {
+    pub nonce: String,
+    /// The current run token (renewed by heartbeats).
+    pub token: Arc<Mutex<String>>,
+    pub api: Arc<crate::api::Api>,
+    /// Where tool calls report what they mean for progress.
+    pub seen: std::sync::mpsc::Sender<Seen>,
+}
+
+/// The peer's uid of a Unix stream.
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
+pub fn peer_uid(s: &UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    // SAFETY: getpeereid writes two integers through valid pointers.
+    let r = unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) };
+    (r == 0).then_some(uid)
+}
+
+/// The peer's uid of a Unix stream.
+#[cfg(target_os = "linux")]
+pub fn peer_uid(s: &UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: SO_PEERCRED fills a ucred of the length we pass.
+    let r = unsafe {
+        libc::getsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut libc::ucred as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    (r == 0).then_some(cred.uid)
+}
+
+/// Listens for the run's one MCP child. The nonce is good once: after the
+/// first good connection the listener refuses others.
+pub fn serve(path: &Path, bridge: Bridge) -> std::io::Result<std::thread::JoinHandle<()>> {
+    if let Some(dir) = path.parent() {
+        home::private_dir(dir)?;
+    }
+    home::remove(path);
+    let listener = UnixListener::bind(path)?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(std::thread::spawn(move || {
+        // SAFETY: getuid has no preconditions.
+        let me = unsafe { libc::getuid() };
+        for conn in listener.incoming() {
+            let Ok(stream) = conn else { break };
+            if peer_uid(&stream) != Some(me) {
+                crate::log::event("mcp_refused", &[("why", "peer")]);
+                continue;
+            }
+            let mut reader = BufReader::new(match stream.try_clone() {
+                Ok(s) => s,
+                Err(_) => continue,
+            });
+            let mut first = String::new();
+            if reader.read_line(&mut first).is_err() || first.trim() != bridge.nonce {
+                crate::log::event("mcp_refused", &[("why", "nonce")]);
+                continue;
+            }
+            // The nonce is good once: after this connection, no other.
+            handle(reader, stream, &bridge);
+            break;
+        }
+    }))
+}
+
+fn handle(reader: BufReader<UnixStream>, mut out: UnixStream, b: &Bridge) {
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            let _ = writeln!(out, "{}", rpc_error(&Value::Null, -32700, "Parse error"));
+            continue;
+        };
+        let answer = match decide(&msg) {
+            Decision::Answer(a) => a,
+            Decision::Relay(m, seen) => {
+                let token = b.token.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let id = m.get("id").cloned().unwrap_or(Value::Null);
+                match b.api.mcp(&token, &m) {
+                    Ok(a) => {
+                        if let Some(s) = seen {
+                            if a.get("error").is_none() && a["result"]["isError"] != json!(true) {
+                                let _ = b.seen.send(s);
+                            }
+                        }
+                        if m["method"] == "tools/list" {
+                            Some(filter_tools(a))
+                        } else {
+                            Some(a)
+                        }
+                    }
+                    Err(e) => {
+                        crate::log::event("mcp_relay_failed", &[("error", &e.code())]);
+                        Some(rpc_error(
+                            &id,
+                            -32603,
+                            "CoderHelm couldn't be reached for this call.",
+                        ))
+                    }
+                }
+            }
+        };
+        if let Some(a) = answer {
+            if writeln!(out, "{a}").is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// The stdio child: connects, sends the nonce, then pipes lines both ways
+/// until either side closes.
+/// The socket the child connects to: the `--socket` the daemon wrote into
+/// the MCP config (an absolute path to an `mcp.sock`), or the default for
+/// the run under this process's own root.
+pub fn child_socket(run_id: &str, socket: &str) -> PathBuf {
+    let p = Path::new(socket);
+    if p.is_absolute() && p.file_name().is_some_and(|n| n == "mcp.sock") {
+        p.to_path_buf()
+    } else {
+        socket_path(run_id)
+    }
+}
+
+pub fn child(run_id: &str, nonce: &str, socket: &str) -> i32 {
+    let path = child_socket(run_id, socket);
+    let Ok(stream) = UnixStream::connect(&path) else {
+        eprintln!("coderhelm mcp: the runner isn't serving this run");
+        return 1;
+    };
+    let Ok(mut up) = stream.try_clone() else {
+        return 1;
+    };
+    if writeln!(up, "{nonce}").is_err() {
+        return 1;
+    }
+    let down = std::thread::spawn(move || {
+        let mut stdout = std::io::stdout();
+        for line in BufReader::new(stream).lines() {
+            let Ok(line) = line else { break };
+            if writeln!(stdout, "{line}").is_err() || stdout.flush().is_err() {
+                break;
+            }
+        }
+    });
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if writeln!(up, "{line}").is_err() {
+            break;
+        }
+    }
+    let _ = up.shutdown(std::net::Shutdown::Write);
+    let _ = down.join();
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_run_tools_and_scrubbed_text_reach_the_server() {
+        let call = |name: &str, args: Value| json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":name,"arguments":args}});
+        match decide(&call("start_run", json!({}))) {
+            Decision::Answer(Some(a)) => assert_eq!(a["error"]["code"], -32601),
+            _ => panic!("start_run must be refused"),
+        }
+        let d = decide(&call(
+            "report_step",
+            json!({"task_id":"t1","status":"done","note":"used ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5 to test"}),
+        ));
+        let Decision::Relay(m, Some(Seen::Step(Summary::PlanTask { note, .. }))) = d else {
+            panic!("report_step relays")
+        };
+        assert!(!m.to_string().contains("ghp_"));
+        assert!(!note.contains("ghp_"));
+        let d = decide(&call(
+            "ask",
+            json!({"questions":["Which key? AKIAQWERTYUIOPASDFGH", {"question":"Keep it?"}]}),
+        ));
+        let Decision::Relay(m, Some(Seen::Asked(2))) = d else {
+            panic!("ask relays")
+        };
+        assert!(!m.to_string().contains("AKIA"));
+        assert!(matches!(
+            decide(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})),
+            Decision::Answer(None)
+        ));
+        let listed =
+            filter_tools(json!({"result":{"tools":[{"name":"report_step"},{"name":"start_run"}]}}));
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_child_uses_the_socket_it_was_given() {
+        let _h = home::testenv::home("sock");
+        let given = "/Users/priya/custom-root/run/run_9/mcp.sock";
+        assert_eq!(child_socket("run_9", given), PathBuf::from(given));
+        // Anything else falls back to the default under this root.
+        assert_eq!(child_socket("run_9", ""), socket_path("run_9"));
+        assert_eq!(
+            child_socket("run_9", "relative/mcp.sock"),
+            socket_path("run_9")
+        );
+        assert_eq!(child_socket("run_9", "/etc/passwd"), socket_path("run_9"));
+    }
+
+    #[test]
+    fn the_socket_wants_the_nonce_once() {
+        let _h = home::testenv::home("mcp");
+        home::ensure().unwrap();
+        let cfg = home::Config {
+            server: "http://127.0.0.1:9".into(),
+            ..Default::default()
+        };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let path = socket_path("run_9");
+        let nonce = hex::encode(rand::random::<[u8; 16]>());
+        let h = serve(
+            &path,
+            Bridge {
+                nonce: nonce.clone(),
+                token: Arc::new(Mutex::new(hex::encode(rand::random::<[u8; 8]>()))),
+                api: Arc::new(crate::api::Api::new(&cfg).unwrap()),
+                seen: tx,
+            },
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // A wrong nonce gets nothing.
+        let mut bad = UnixStream::connect(&path).unwrap();
+        writeln!(bad, "wrong").unwrap();
+        writeln!(
+            bad,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"start_run"}})
+        )
+        .unwrap();
+        bad.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut got = String::new();
+        let _ = BufReader::new(&bad).read_line(&mut got);
+        assert!(got.is_empty());
+        // The right nonce gets answers.
+        let mut good = UnixStream::connect(&path).unwrap();
+        writeln!(good, "{nonce}").unwrap();
+        writeln!(
+            good,
+            "{}",
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"start_run"}})
+        )
+        .unwrap();
+        good.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut line = String::new();
+        BufReader::new(&good).read_line(&mut line).unwrap();
+        assert!(line.contains("-32601"));
+        h.join().unwrap();
+    }
+}

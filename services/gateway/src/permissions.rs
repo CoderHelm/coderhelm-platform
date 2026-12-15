@@ -262,7 +262,44 @@ pub const CAPABILITIES: &[Capability] = &[
             "plugin_pkgs::brain_sources",
         ],
     },
+    Capability {
+        key: "local_runs.view",
+        label: "See their own machines, the team's local runs policy and where each run ran",
+
+        short_label: "See local runs",
+        min_role: "viewer",
+        handlers: &[
+            "local_runs::dash::me",
+            "local_runs::dash::consent",
+            "local_runs::dash::machines",
+            "local_runs::dash::policy",
+            "local_runs::dash::run_local",
+            "local_runs::dash::foryou",
+            "local_runs::dash::learning",
+            "local_runs::dash::notifications",
+        ],
+    },
     // ── Members ─────────────────────────────────────────────────────
+    Capability {
+        key: "local_runs",
+        label: "Run their own tickets on their own machine: connect, pause or remove it, and choose where a run goes",
+
+        short_label: "Run tickets on their machine",
+        min_role: "member",
+        handlers: &[
+            "local_runs::dash::save_settings",
+            "local_runs::dash::answer_consent",
+            "local_runs::dash::pause_machine",
+            "local_runs::dash::remove_machine",
+            "local_runs::dash::save_notifications",
+            "local_runs::dash::send_link",
+            "local_runs::dash::ask_admin",
+            "local_runs::dash::run_where",
+            "local_runs::dash::run_held",
+            "local_runs::dash::run_start",
+            "local_runs::dash::run_rating",
+        ],
+    },
     Capability {
         key: "brain_ask",
         label: "Ask questions in Chat, attach files, rate answers, and rename, share or delete their own chats",
@@ -692,6 +729,14 @@ pub const CAPABILITIES: &[Capability] = &[
             "agent_policy::pause_all",
             "agent_policy::resume_all",
         ],
+    },
+    Capability {
+        key: "local_runs.manage",
+        label: "Set the team's local runs policy, see and remove anyone's machine, and pause every machine at once",
+
+        short_label: "Manage local runs",
+        min_role: "admin",
+        handlers: &["local_runs::dash::save_policy", "local_runs::dash::kill"],
     },
     Capability {
         key: "learning",
@@ -1529,15 +1574,34 @@ mod tests {
         let mut routed = BTreeSet::new();
         for chunk in main.split("routes::").skip(1) {
             let mut parts = chunk.splitn(3, "::");
-            let file = parts.next().unwrap_or("");
-            let rest = parts.next().unwrap_or("");
+            let mut file = parts.next().unwrap_or("").to_string();
+            let mut rest = parts.next().unwrap_or("");
+            // A submodule of a module kept in its own folder
+            // (`routes::local_runs::dash::me`).
+            let sub: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let third = parts.next().unwrap_or("");
+            if rest.len() == sub.len()
+                && dir
+                    .join("routes")
+                    .join(&file)
+                    .join(format!("{sub}.rs"))
+                    .exists()
+            {
+                file = format!("{file}/{sub}");
+                rest = third;
+            }
             let func: String = rest
                 .chars()
                 .take_while(|c| c.is_alphanumeric() || *c == '_')
                 .collect();
-            let is_ident = file.chars().all(|c| c.is_alphanumeric() || c == '_');
+            let is_ident = file
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '/');
             if !file.is_empty() && is_ident && !func.is_empty() {
-                routed.insert((file.to_string(), func));
+                routed.insert((file, func));
             }
         }
         let mut out = BTreeMap::new();
@@ -1549,6 +1613,7 @@ mod tests {
             } else {
                 dir.join("routes").join(&file).join("mod.rs")
             };
+            let file = file.replace('/', "::");
             let Ok(src) = std::fs::read_to_string(&path) else {
                 continue;
             };

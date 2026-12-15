@@ -1,0 +1,119 @@
+---
+title: Local runs security
+description: What could go wrong when CoderHelm runs a ticket on a person's machine, and what the runner and CoderHelm do about each.
+order: 2
+---
+
+A local run is an agent working unattended on a person's machine, steered by text other people can write: tickets, pull request comments, repository files. This page says what that could be used for, what CoderHelm and the runner do about it, and what is left.
+
+## The install and updates
+
+**The risk.** The runner is installed on many machines and updates itself. Whoever can replace it can run code on all of them.
+
+**What CoderHelm does.**
+
+- The runner comes only from GitHub releases of `CoderHelm/coderhelm-platform` (tags `runner-vX.Y.Z`), over HTTPS. The install script, the Homebrew formula and the runner's updater never take a binary from a CoderHelm install, hosted or your own, so neither a compromised install nor an install's admin can push a program to your machine.
+- A release tag must be an annotated tag on a commit on `main`, signed by a maintainer key pinned in `selfhost/maintainers.json`; the release workflow refuses anything else.
+- Each release's `SHA256SUMS` carries a keyless Sigstore signature. Before installing, the script checks with cosign that the signing certificate names exactly `https://github.com/CoderHelm/coderhelm-platform/.github/workflows/runner-release.yml@refs/tags/runner-vX.Y.Z`, was issued by `https://token.actions.githubusercontent.com`, names the commit the tag points to, and is in the Rekor transparency log. These are the rules the self host installer applies to its own releases ([How updates are kept safe](../self-host/updates-security.md)), for the runner's workflow.
+- The archive must match its line in that signed `SHA256SUMS`, and the binary must report the version it was released as.
+- There is no switch that skips these checks. Without cosign, the script stops and installs nothing.
+- The runner is never replaced by an older version. Updates apply only between runs, and the previous binary is kept for one rollback.
+- On macOS, the runner is signed with CoderHelm's Developer ID and notarized by Apple.
+
+**What is left.** A compromise of the release workflow itself, the same risk the self host product carries, with the same protections.
+
+### Check a release yourself
+
+```sh
+T=runner-v1.4.0
+R=CoderHelm/coderhelm-platform
+gh release download "$T" -R "$R" -p SHA256SUMS -p SHA256SUMS.sigstore.json -p 'coderhelm-macos-arm64.tar.gz'
+C=$(gh api "repos/$R/git/ref/tags/$T" --jq .object.sha)
+C=$(gh api "repos/$R/git/tags/$C" --jq .object.sha)
+cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity "https://github.com/$R/.github/workflows/runner-release.yml@refs/tags/$T" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-github-workflow-repository "$R" \
+  --certificate-github-workflow-ref "refs/tags/$T" \
+  --certificate-github-workflow-sha "$C" \
+  SHA256SUMS
+shasum -a 256 -c SHA256SUMS --ignore-missing
+```
+
+## Text that tries to steer the agent
+
+**The risk.** A ticket, a review comment, a CI log or a file in the repository tells the agent to read secrets and send them somewhere, or to change something it shouldn't.
+
+**What CoderHelm does.**
+
+- The runner starts Claude Code in its own settings folder, with only the user settings source and only CoderHelm's MCP server (`--setting-sources user`, `--strict-mcp-config`). Project hooks, project settings, `.mcp.json`, and the person's own plugins and MCP servers never load.
+- The safety profile ships inside the signed runner: Claude Code's `dontAsk` mode with an allowlist of the repository's own commands, a hard deny list (`git push`, `gh`, `curl`, `wget`, publishing packages and more), no reads of credential paths or `.env` files, writes only inside the repository copy, and Claude Code's sandbox with a network allowlist and no unsandboxed commands. The server can narrow the profile, never widen it, and it never widens for a fix round.
+- The plan comes from CoderHelm's planner. Ticket text, review comments and CI logs reach the agent fenced as content, after a plain statement of what they are, and CI logs are scrubbed and capped.
+- Fix rounds steered by comments go to a person's machine only when the commenter has write access or is a linked team member.
+- Nobody can approve a denied action remotely: not from the dashboard, email, Slack or Teams. A team changes what runs are allowed through its policy, which is versioned and audited.
+
+**What is left.** Data can still leave through hosts the profile allows, such as a package registry, and a teammate can still write a harmful comment, the same power they have over CoderHelm's cloud runs. The upload checks and human review apply either way.
+
+## The change a run uploads
+
+**The risk.** On a laptop, the agent writes with Claude Code's tools, not CoderHelm's, so CoderHelm's write guards haven't run. A patch could add a workflow that leaks secrets, edit CODEOWNERS, swap a lockfile entry, add a git hook or Claude settings that run on the next developer's machine, empty the test command, or forge authors.
+
+**What CoderHelm does,** on the server, before anything is pushed:
+
+- It reads the upload as a change against the base it offered and writes its own commits. The machine's commit objects, authors, signatures and dates are thrown away.
+- It refuses changes to `.github/workflows`, `.github/actions`, CODEOWNERS, `.gitmodules`, git hook folders, `.claude`, `.mcp.json`, `.envrc`, `.npmrc` and other CI providers' configs, naming the path. A team can unlock a path per repository; a pull request that uses it is never merged by CoderHelm on its own.
+- It refuses lockfiles as written and regenerates them itself when a manifest changed.
+- It refuses symlinks, files over 1 MB, binaries and new executables the plan didn't name.
+- It scans the change for secrets, and names the file and line of a hit, never the value.
+- It flags changes to the test command, skipped or removed tests, and lowered coverage thresholds; a flagged pull request is never merged on its own.
+- The change must match the hash of the run's last progress post and the base it was offered.
+- Then CoderHelm's usual push checks and its own test run, in a sandbox that can't reach GitHub or CoderHelm's data.
+
+**What is left.** A harmful change inside ordinary source files. That is what the reviewer, CI and human review are for, as with any pull request.
+
+## Reaching further than the person can
+
+**The risk.** CoderHelm's bot can push where the person can't. A local run could turn a person with read access into the author of a merged change.
+
+**What CoderHelm does.**
+
+- A machine can only be connected by a person with a linked GitHub login.
+- A run is offered only on a repository the person can read on GitHub, checked when the run is claimed and again at upload.
+- A pull request from a local run follows the person's own rights for merging: CoderHelm merges it on its own only if the person has write access at merge time and someone else approved it, and branch protection and CODEOWNERS apply as they would to the person's own pull request.
+- The repository copy is cloned with a token that can read that one repository and nothing else, given to the runner's own git, never to Claude, and revoked when the round ends. CoderHelm's GitHub App key and write tokens never reach a machine.
+
+## Tokens and what a run can read
+
+- The runner connects with a device consent in the browser: the page shows the machine's name, the OS user and a 4 digit code that must match the terminal. The runner never listens on a network port.
+- Its refresh token lives in the OS keychain and lasts 7 days from its last use. It is replaced on every use, and a replaced token used again removes the machine.
+- Each run gets its own token, bound to the run, round, repository and machine, ending with the run's lease (at most 3 minutes after the last heartbeat). It reads only that run's ticket, repository, team rules and the knowledge bases the team allows, always intersected with the person's live access, so a person who loses access mid run loses it mid run.
+- The run token never enters Claude's environment or any file Claude can read. Claude reaches CoderHelm through a small MCP process that talks to the runner over a private socket the sandbox can't open; the runner makes the calls itself.
+- Never sent to a machine: the team's model keys, connection credentials, live databases and logs, AWS roles, other repositories' code, other teams' data.
+
+## The machine itself
+
+- **Shared machines.** The runner refuses to run as root, keeps everything under `~/.coderhelm` with mode 0700, and runs one runner per OS user. Other admins of the machine can still read what is there: the OS user is the boundary.
+- **Disk encryption.** By default a team requires FileVault on macOS or an encrypted root on Linux, and the runner isn't ready without it.
+- **Sessions.** Claude sessions are not kept by default (`--no-session-persistence`), and the runner deletes Claude's file history and shell snapshots after each run. A team can keep sessions for 1 to 7 days.
+- **Logs.** The runner logs codes, ids, counts and durations, never code, commands or tokens. Claude's output is read in memory and never written to disk. Offline progress is encrypted with a key in the OS keychain and deleted once CoderHelm has it. Logs rotate after 7 days or 10 MB.
+- **Git.** Every git command the runner runs ignores the person's git configuration and the repository's hooks, filters, fsmonitor and submodules.
+- **Notifications** show only the ticket key and a fixed phrase, and follow the OS's setting for hiding previews.
+- **Your Claude data.** With a personal Claude plan, turn off Help improve Claude; with it on, Anthropic may keep what runs send for five years. Teams can limit local runs to Team or Enterprise seats, API keys or cloud provider accounts per repository.
+
+## A lost laptop, or someone who leaves
+
+- **Remove this machine,** on the person's page or the admin's list of runners, ends its grant and every run token at once. Any run in progress moves to CoderHelm's cloud.
+- When a person is removed from the team, or loses access through single sign on, their machines' grants end, the runner stops Claude within 30 seconds, uploads from them are refused, and their runs move to the cloud.
+- On its next contact, a removed machine deletes its repository copies, worktrees, buffers and CoderHelm's Claude folder.
+- A machine that never connects again keeps what it had, encrypted at rest, like any developer's own clones. Admins see machines that haven't checked in since their person was removed.
+
+## A compromised CoderHelm server
+
+The runner only does fixed kinds of work, in a CoderHelm copy of a repository the person allowed. It never runs commands the server sends. The safety profile and the hard deny list ship in the signed runner, and the server can narrow them but not widen them. The server can't push a runner binary and can't approve a denied action. It can still send a harmful plan as text, which the protections above treat like any ticket.
+
+## Not in version 1
+
+- Approving a denied action from anywhere but the machine itself.
+- Keeping App map or code map data on disk.
+- Product telemetry from the runner; CoderHelm gets only what it needs to run tickets.
+- Running Claude Code inside a container.

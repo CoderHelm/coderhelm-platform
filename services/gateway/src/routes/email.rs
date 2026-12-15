@@ -49,6 +49,10 @@ pub struct UnsubscribeQuery {
 /// without DynamoDB.
 trait Prefs {
     async fn turn_off_weekly_summary(&self, who: &Subscriber) -> Result<(), String>;
+    /// Local runs: the person's daily digest off (`LOCAL_NOTIFY#<person>`).
+    async fn turn_off_local_digest(&self, _who: &Subscriber) -> Result<(), String> {
+        Err("not kept here".into())
+    }
     /// The team's name for the question page; empty when unknown.
     async fn team_name(&self, team_id: &str) -> String;
 }
@@ -77,6 +81,10 @@ impl Prefs for DynamoPrefs<'_> {
             .await
             .map(|_| ())
             .map_err(|e| format!("{e}"))
+    }
+
+    async fn turn_off_local_digest(&self, who: &Subscriber) -> Result<(), String> {
+        super::local_runs::dash::digest_off(self.0, &who.team_id, &who.user_id).await
     }
 
     async fn team_name(&self, team_id: &str) -> String {
@@ -185,7 +193,6 @@ footer{margin:24px 4px 0;font-size:13px;line-height:20px;color:var(--t3);text-al
 
 fn page(outcome: &Outcome) -> Response {
     let notifications = notifications_url();
-    let footer = footer();
     let settings = format!(
         r#"<a class="button" href="{}">Email settings</a>"#,
         notifications_url()
@@ -244,6 +251,12 @@ fn page(outcome: &Outcome) -> Response {
             ),
         ),
     };
+    render(status, &title, &body)
+}
+
+/// The page around a title and its body.
+fn render(status: StatusCode, title: &str, body: &str) -> Response {
+    let footer = footer();
     let html = format!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
@@ -272,12 +285,68 @@ fn page(outcome: &Outcome) -> Response {
     resp
 }
 
+/// The purpose local runs' daily digest signs its links with.
+pub const LOCAL_DIGEST: &str = "local_digest";
+
+/// A link from the local runs digest, if it is one.
+fn digest_link(secret: &str, token: &str, now: i64) -> Option<Subscriber> {
+    unsubscribe::verify(secret, token.trim(), LOCAL_DIGEST, now).ok()
+}
+
+/// The local runs digest: ask, or turn it off.
+async fn digest(prefs: &impl Prefs, who: &Subscriber, confirm: bool) -> Response {
+    let notifications = format!(
+        "{}/local-runs/notifications/",
+        common::public_urls::app_url_from_env()
+    );
+    if !confirm {
+        return render(
+            StatusCode::OK,
+            "Stop the daily digest of your local runs?",
+            &format!(
+                "<p>You'll stop getting the daily email about tickets that ran on your machine. \
+                 Other CoderHelm emails stay as they are.</p>\
+                 <form method=\"post\"><button class=\"button\" type=\"submit\">Unsubscribe</button></form>\
+                 <p class=\"more\">Changed your mind? Just close this page. \
+                 <a href=\"{notifications}\">Notification settings</a></p>"
+            ),
+        );
+    }
+    match prefs.turn_off_local_digest(who).await {
+        Ok(()) => {
+            info!(team_id = %who.team_id, "Local runs digest turned off from an email link");
+            render(
+                StatusCode::OK,
+                "You're unsubscribed",
+                &format!(
+                    "<p>You won't get the daily digest of your local runs any more.</p>\
+                     <a class=\"button\" href=\"{notifications}\">Turn it back on</a>"
+                ),
+            )
+        }
+        Err(e) => {
+            error!(error = %e, "Could not turn off the local runs digest");
+            render(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Something went wrong on our side",
+                &format!(
+                    "<p>Nothing was changed. Try again in a minute, or turn the digest off in \
+                     your notification settings.</p><a class=\"button\" href=\"{notifications}\">Notification settings</a>"
+                ),
+            )
+        }
+    }
+}
+
 /// GET /email/unsubscribe?t= — the link in the email. Asks; changes nothing.
 pub async fn unsubscribe_link(
     State(state): State<Arc<AppState>>,
     Query(q): Query<UnsubscribeQuery>,
 ) -> Response {
     let now = chrono::Utc::now().timestamp();
+    if let Some(who) = digest_link(&state.secrets.jwt_secret, &q.t, now) {
+        return digest(&DynamoPrefs(&state), &who, false).await;
+    }
     page(&ask(&DynamoPrefs(&state), &state.secrets.jwt_secret, &q.t, now).await)
 }
 
@@ -289,6 +358,9 @@ pub async fn unsubscribe_one_click(
     Query(q): Query<UnsubscribeQuery>,
 ) -> Response {
     let now = chrono::Utc::now().timestamp();
+    if let Some(who) = digest_link(&state.secrets.jwt_secret, &q.t, now) {
+        return digest(&DynamoPrefs(&state), &who, true).await;
+    }
     page(&handle(&DynamoPrefs(&state), &state.secrets.jwt_secret, &q.t, now).await)
 }
 
@@ -500,5 +572,42 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[derive(Default)]
+    struct DigestPrefs {
+        off: Mutex<Vec<Subscriber>>,
+    }
+
+    impl Prefs for DigestPrefs {
+        async fn turn_off_weekly_summary(&self, _who: &Subscriber) -> Result<(), String> {
+            panic!("a digest link never touches the weekly summary");
+        }
+        async fn turn_off_local_digest(&self, who: &Subscriber) -> Result<(), String> {
+            self.off.lock().unwrap().push(who.clone());
+            Ok(())
+        }
+        async fn team_name(&self, _team_id: &str) -> String {
+            String::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_digest_link_asks_then_turns_only_the_digest_off() {
+        let t = unsubscribe::sign(SECRET, "team-1", "USER#a", LOCAL_DIGEST, NOW + 3600);
+        let who = digest_link(SECRET, &t, NOW).expect("a digest link");
+        // A weekly summary link is not a digest link, and the other way round.
+        assert!(digest_link(SECRET, &token(NOW + 3600), NOW).is_none());
+        assert_eq!(verify(SECRET, &t, NOW), Err(Outcome::Invalid));
+        let prefs = DigestPrefs::default();
+        let asked = digest(&prefs, &who, false).await;
+        assert_eq!(asked.status(), StatusCode::OK);
+        assert!(
+            prefs.off.lock().unwrap().is_empty(),
+            "opening the link changes nothing"
+        );
+        let done = digest(&prefs, &who, true).await;
+        assert_eq!(done.status(), StatusCode::OK);
+        assert_eq!(prefs.off.lock().unwrap().as_slice(), &[who]);
     }
 }

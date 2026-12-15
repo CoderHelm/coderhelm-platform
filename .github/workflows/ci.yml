@@ -248,9 +248,10 @@ jobs:
         uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-nextest@0.9.151
-      # gateway and worker are binaries and common holds the only library
-      # and tests/ files, so --lib, --test * and one --bin per binary are
-      # every test target. A new binary or test target kind needs a leg.
+      # gateway and worker are binaries with tests; the libraries and tests/
+      # files run on --lib and --test *, so one --bin per binary and those
+      # are every test target. A new binary or test target kind needs a leg.
+      # (The runner's `coderhelm` binary has no tests of its own: test = false.)
       - name: Every test target has a leg
         if: steps.changes.outputs.run == 'true' && matrix.leg == 'common-integration'
         env:
@@ -306,6 +307,14 @@ jobs:
       # Includes the reviewer evals (worker passes::review_eval): recorded
       # review histories replayed through the real decision code, no model.
       # The incident and replay suites already ran above, on the same build.
+      # The local runs end-to-end test (gateway leg) drives the real runner
+      # binary, which no other step of this leg builds.
+      - name: Runner binary for the end-to-end test
+        if: steps.changes.outputs.run == 'true' && matrix.leg == 'gateway'
+        timeout-minutes: 15
+        run: |
+          cargo build -p coderhelm-runner --bin coderhelm
+          echo "CODERHELM_E2E_RUNNER=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)/debug/coderhelm" >> "$GITHUB_ENV"
       - name: Leg tests
         if: steps.changes.outputs.run == 'true'
         timeout-minutes: 15
@@ -388,6 +397,12 @@ jobs:
         run: |
           pip install --quiet pyyaml==6.0.2
           python3 -m unittest discover -s .github/scripts
+      # The local runner's install script, with no network (fake GitHub, stub curl and cosign).
+      - name: Runner install script tests
+        working-directory: .
+        run: |
+          shellcheck -s sh scripts/runner/*.sh
+          sh scripts/runner/test_install.sh
 
   infra:
     name: Infra (config, synth)

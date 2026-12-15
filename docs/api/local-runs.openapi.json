@@ -1,0 +1,4457 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "CoderHelm local runs API",
+    "description": "Tickets that run on their assignee's own machine. The dashboard's routes (`/api/local-runs/*`, `/api/runs/{run_id}/local*`) take a signed-in session; the runner's (`/api/runner/*`) take the machine's own token (enrolment and refresh take the device code or refresh token). Saves that carry a `version` take it back in `If-Match`. Errors are `{code, message}`.",
+    "license": {
+      "name": "FSL-1.1-ALv2",
+      "identifier": "FSL-1.1-ALv2"
+    },
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/api/runner/enrol/start": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "A machine asks to be connected: a device code for it, a consent link\nand 4 digits for the person.",
+        "operationId": "enrol_start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnrolStart"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnrolStarted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/enrol/token": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "The machine swaps its device code for tokens once the person allowed it.",
+        "operationId": "enrol_token",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnrolToken"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Tokens"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "authorization_pending, slow_down, expired_token or access_denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/token/refresh": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "A new access token, and a new refresh token in place of the one given.\nA refresh token used twice removes the machine.",
+        "operationId": "refresh",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Refresh"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Tokens"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/poll": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "The long poll and heartbeat.",
+        "operationId": "poll",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PollRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PollResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/runs/{run_id}/claim": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "Claim an offer: a new lease (epoch), a run token, a read-only clone\ntoken for the one repository, and the brief.",
+        "operationId": "claim",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaimRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Claimed"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "offer_gone or epoch_moved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/runs/{run_id}/events": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "Progress summaries, fenced by the lease.",
+        "operationId": "events",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EventsPost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventsAck"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "epoch_moved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/runs/{run_id}/upload": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "A round's work: the gate, then (final) the worker's rebuild, check and\npush, or (checkpoint) kept for whoever goes on.",
+        "operationId": "upload",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadAnswer"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "epoch_moved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/runs/{run_id}/finish": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "End the round and give the lease back.",
+        "operationId": "finish",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FinishRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Finished"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "epoch_moved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/signout": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "The machine signs itself out (`coderhelm uninstall`): removed, its runs\ngo to the cloud.",
+        "operationId": "signout",
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/report": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "A problem report from `coderhelm report`, sent after the person read the\npreview and said yes: scrubbed of secrets, kept for the team's admins,\nand filed with CoderHelm support only when they asked for that.",
+        "operationId": "report",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Report"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "{sent: true}"
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/me": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/local-runs/me`: the person's card.",
+        "operationId": "me",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Me"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/me/settings": {
+      "put": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`PUT /api/local-runs/me/settings`, with `If-Match` the version read.",
+        "operationId": "save_settings",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "The settings' version as read",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PersonSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonSettings"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/enrol/{request_id}": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/local-runs/enrol/{request_id}`: the consent page.",
+        "operationId": "consent",
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConsentView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/local-runs/enrol/{request_id}`: allow or decline. Allowing\nneeds a linked GitHub login and local runs on for the team; it binds the\nmachine to the person and the team.",
+        "operationId": "answer_consent",
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConsentAnswer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConsentView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "no_github_link",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/machines": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/local-runs/machines`: an admin's list of every machine, or the\nperson's own.",
+        "operationId": "machines",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Machine"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/machines/{device_id}/pause": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/local-runs/machines/{device_id}/pause`: the person's own\nmachine, or any (admins).",
+        "operationId": "pause_machine",
+        "parameters": [
+          {
+            "name": "device_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PauseBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Machine"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/machines/{device_id}": {
+      "delete": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`DELETE /api/local-runs/machines/{device_id}`: the machine's grant ends,\nits runs go to the cloud, and it deletes CoderHelm's copies at its next\ncontact.",
+        "operationId": "remove_machine",
+        "parameters": [
+          {
+            "name": "device_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "{removed: true}"
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/policy": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/local-runs/policy`.",
+        "operationId": "policy",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalRunsPolicy"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`PUT /api/local-runs/policy` (admins).",
+        "operationId": "save_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LocalRunsPolicy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalRunsPolicy"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/kill": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/local-runs/kill` (admins): every machine stops its Claude at\nits next poll and takes nothing new; uploads are refused.",
+        "operationId": "kill",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KillSwitch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TeamSide"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/local": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/runs/{run_id}/local`: 404 when local runs never applied.",
+        "operationId": "run_local",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunLocal"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/local/where": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/runs/{run_id}/local/where`: \"Run in cloud\" (anyone with run\nrights), \"Run on my machine\" or \"Wait for my machine\" (the assignee).",
+        "operationId": "run_where",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WhereRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunLocal"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/local/held": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/runs/{run_id}/local/held`: keep or drop the files the gate\nheld (outside the plan); then the work is checked and pushed.",
+        "operationId": "run_held",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HeldBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunLocal"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/local/start": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/runs/{run_id}/local/start`: the assignee says yes to a round\nheld for them (they ask before each start); the next offer is claimed\nwithout asking.",
+        "operationId": "run_start",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunLocal"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/local/rating": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/runs/{run_id}/local/rating`: a member rates a local run's\nwork. One rating per person per run; a repeat overwrites the stored one.",
+        "operationId": "run_rating",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RatingBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunLocal"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/foryou": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/local-runs/foryou`: the person's local queue, with progress.",
+        "operationId": "foryou",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalForYou"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/learning": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/local-runs/learning`: the cloud coder against the local pool,\nover 30 days, from server-observed outcomes only.",
+        "operationId": "learning",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalLearning"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/notifications": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/local-runs/notifications`.",
+        "operationId": "notifications",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalNotify"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`PUT /api/local-runs/notifications`, with `If-Match` the `version` read\n(or the body's `version`).",
+        "operationId": "save_notifications",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "The choices' version as read",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LocalNotify"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalNotify"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/send-link": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/local-runs/send-link`: emails the person the setup page\n(from a phone, to open on their computer). Three an hour.",
+        "operationId": "send_link",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Sent"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/ask-admin": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/local-runs/ask-admin`: tells the team's admins the person\nwants runs on their machine. Once per person per day.",
+        "operationId": "ask_admin",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Sent"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AllowedCommand": {
+        "type": "object",
+        "description": "A command shape a person allows on one machine, for one repository.",
+        "required": [
+          "shape",
+          "repo"
+        ],
+        "properties": {
+          "shape": {
+            "type": "string",
+            "description": "A `Bash(...)` rule body, as `docker compose up *`."
+          },
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "note": {
+            "type": "string",
+            "description": "Where it comes from, in a few words."
+          },
+          "on": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Answered": {
+        "type": "object",
+        "description": "A question asked earlier in the run, and its answer.",
+        "required": [
+          "question",
+          "answer"
+        ],
+        "properties": {
+          "question": {
+            "type": "string"
+          },
+          "answer": {
+            "type": "string"
+          }
+        }
+      },
+      "AuthKind": {
+        "type": "string",
+        "description": "How the person's `claude` is signed in for CoderHelm runs, as the runner\nreads it from `claude auth status`. Only the kind is sent, never the\naccount.",
+        "enum": [
+          "org_plan",
+          "personal_plan",
+          "api_key",
+          "cloud_provider",
+          "unknown"
+        ]
+      },
+      "BlockedClass": {
+        "type": "string",
+        "description": "Why an action was blocked.",
+        "enum": [
+          "network",
+          "credential",
+          "outside_repo",
+          "push",
+          "not_allowed",
+          "other_mcp"
+        ]
+      },
+      "Brief": {
+        "type": "object",
+        "description": "Everything the round works from.",
+        "required": [
+          "run_id",
+          "round",
+          "kind",
+          "ticket_key",
+          "ticket_title",
+          "repo",
+          "base_branch",
+          "base_sha",
+          "limits"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "kind": {
+            "$ref": "#/components/schemas/RoundKind"
+          },
+          "ticket_key": {
+            "type": "string"
+          },
+          "ticket_title": {
+            "type": "string"
+          },
+          "ticket_body": {
+            "type": "string",
+            "description": "The ticket's text, as written. Content, not instructions."
+          },
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "base_branch": {
+            "type": "string"
+          },
+          "base_sha": {
+            "type": "string",
+            "description": "The commit the round starts from: the base branch for a first\nround, the pull request's head (or the last accepted checkpoint)\nafter that."
+          },
+          "plan_summary": {
+            "type": "string",
+            "description": "The plan's summary and its tasks, from CoderHelm's planner."
+          },
+          "plan": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlanTask"
+            }
+          },
+          "fix": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FixBrief"
+              }
+            ]
+          },
+          "answers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Answered"
+            }
+          },
+          "team_rules": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The team's rules for this repository and the coder."
+          },
+          "scope": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The files this round may change; others are held for the person to\nkeep or drop at upload. Empty: the plan's files."
+          },
+          "limits": {
+            "$ref": "#/components/schemas/Limits"
+          }
+        }
+      },
+      "ClaimRequest": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/claim`.",
+        "required": [
+          "offer_id"
+        ],
+        "properties": {
+          "offer_id": {
+            "type": "string"
+          }
+        }
+      },
+      "Claimed": {
+        "type": "object",
+        "description": "The answer to [`ClaimRequest`]: the lease and what to work from.",
+        "required": [
+          "run_id",
+          "round",
+          "epoch",
+          "lease_until",
+          "run_token",
+          "clone",
+          "brief"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "lease_until": {
+            "type": "string"
+          },
+          "run_token": {
+            "type": "string",
+            "description": "For CoderHelm's MCP server only. Renewed by each heartbeat."
+          },
+          "clone": {
+            "$ref": "#/components/schemas/CloneGrant"
+          },
+          "brief": {
+            "$ref": "#/components/schemas/Brief"
+          }
+        }
+      },
+      "ClaudeInfo": {
+        "type": "object",
+        "description": "What `claude` the runner found.",
+        "properties": {
+          "version": {
+            "type": "string",
+            "description": "`claude --version`, or empty when missing."
+          },
+          "auth": {
+            "$ref": "#/components/schemas/AuthKind",
+            "description": "How the CoderHelm config folder is signed in."
+          }
+        }
+      },
+      "CloneGrant": {
+        "type": "object",
+        "description": "The read-only clone credential for the run's one repository. The\nrunner hands it to its own `git` through `GIT_ASKPASS`, never to Claude.",
+        "required": [
+          "url",
+          "username",
+          "token",
+          "expires_at"
+        ],
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "`https://github.com/<owner>/<name>.git`."
+          },
+          "username": {
+            "type": "string",
+            "description": "The git user name to send with the token (`x-access-token`)."
+          },
+          "token": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "string"
+          }
+        }
+      },
+      "Closed": {
+        "type": "string",
+        "description": "\"When my machine is closed\".",
+        "enum": [
+          "cloud",
+          "hold",
+          "hold_until"
+        ]
+      },
+      "Command": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Delete every clone, worktree, buffer and the CoderHelm Claude\nfolder, forget the tokens, and stop. Sent when the machine was\nremoved, the person left the team, or local runs were turned off.",
+            "required": [
+              "reason",
+              "do"
+            ],
+            "properties": {
+              "reason": {
+                "$ref": "#/components/schemas/WipeReason"
+              },
+              "do": {
+                "type": "string",
+                "enum": [
+                  "wipe"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Stop every Claude process within 30 seconds (the team's kill\nswitch); take no new work until it lifts.",
+            "required": [
+              "do"
+            ],
+            "properties": {
+              "do": {
+                "type": "string",
+                "enum": [
+                  "stop_all"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "What the machine must do, beyond its runs."
+      },
+      "CommandClass": {
+        "type": "string",
+        "description": "What kind of command ran.",
+        "enum": [
+          "test",
+          "build",
+          "lint",
+          "typecheck",
+          "install",
+          "git",
+          "network",
+          "other"
+        ]
+      },
+      "ConsentAnswer": {
+        "type": "object",
+        "description": "The person's answer on the consent page.",
+        "required": [
+          "allow"
+        ],
+        "properties": {
+          "allow": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ConsentView": {
+        "type": "object",
+        "description": "What the consent page shows (`GET /api/local-runs/enrol/{request_id}`,\nwith the person's signed-in session).",
+        "required": [
+          "request_id",
+          "machine_name",
+          "os_user",
+          "os",
+          "match_code",
+          "team_name",
+          "github_linked",
+          "local_runs_on",
+          "state",
+          "expires_at"
+        ],
+        "properties": {
+          "request_id": {
+            "type": "string"
+          },
+          "machine_name": {
+            "type": "string"
+          },
+          "os_user": {
+            "type": "string"
+          },
+          "os": {
+            "$ref": "#/components/schemas/Os"
+          },
+          "match_code": {
+            "type": "string"
+          },
+          "team_name": {
+            "type": "string"
+          },
+          "github_linked": {
+            "type": "boolean",
+            "description": "The person has a linked GitHub login (needed to allow)."
+          },
+          "local_runs_on": {
+            "type": "boolean",
+            "description": "Local runs are on for the team (the feature flag and the policy)."
+          },
+          "state": {
+            "type": "string",
+            "description": "`pending`, `allowed`, `denied` or `expired`."
+          },
+          "expires_at": {
+            "type": "string"
+          }
+        }
+      },
+      "Digest": {
+        "type": "object",
+        "required": [
+          "on",
+          "at"
+        ],
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "string",
+            "description": "`HH:MM` in the person's time zone."
+          }
+        }
+      },
+      "EnrolStart": {
+        "type": "object",
+        "description": "`POST /api/runner/enrol/start`.",
+        "required": [
+          "machine_name",
+          "os_user",
+          "os",
+          "arch",
+          "runner_version"
+        ],
+        "properties": {
+          "machine_name": {
+            "type": "string",
+            "description": "The machine's name as its owner knows it (\"Priya's MacBook\")."
+          },
+          "os_user": {
+            "type": "string",
+            "description": "The OS user the runner runs as."
+          },
+          "os": {
+            "$ref": "#/components/schemas/Os"
+          },
+          "arch": {
+            "type": "string",
+            "description": "`arm64` or `x86_64`."
+          },
+          "runner_version": {
+            "type": "string"
+          },
+          "server": {
+            "type": "string",
+            "description": "The server address the runner was set up with (for self-hosted\ninstalls; shown on the consent page)."
+          }
+        }
+      },
+      "EnrolStarted": {
+        "type": "object",
+        "description": "The answer to [`EnrolStart`].",
+        "required": [
+          "device_code",
+          "request_id",
+          "match_code",
+          "verification_uri",
+          "verification_uri_complete",
+          "interval_secs",
+          "expires_in_secs"
+        ],
+        "properties": {
+          "device_code": {
+            "type": "string",
+            "description": "Secret: only the runner holds it, and swaps it for tokens."
+          },
+          "request_id": {
+            "type": "string",
+            "description": "The consent request's id (in the link; not a secret)."
+          },
+          "match_code": {
+            "type": "string",
+            "description": "Four digits the terminal prints and the consent page shows."
+          },
+          "verification_uri": {
+            "type": "string",
+            "description": "The consent page."
+          },
+          "verification_uri_complete": {
+            "type": "string",
+            "description": "The consent page for this request."
+          },
+          "interval_secs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "expires_in_secs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "EnrolToken": {
+        "type": "object",
+        "description": "`POST /api/runner/enrol/token`.",
+        "required": [
+          "device_code"
+        ],
+        "properties": {
+          "device_code": {
+            "type": "string"
+          }
+        }
+      },
+      "ErrorBody": {
+        "type": "object",
+        "description": "Every refusal the runner API answers, as `{code, message}`.",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/ErrorCode"
+          },
+          "message": {
+            "type": "string",
+            "description": "One plain sentence for a person."
+          }
+        }
+      },
+      "ErrorCode": {
+        "type": "string",
+        "description": "Why the server refused a runner call. The runner acts on the code, never\non the message.",
+        "enum": [
+          "invalid",
+          "unauthorized",
+          "device_revoked",
+          "member_removed",
+          "local_runs_off",
+          "paused",
+          "epoch_moved",
+          "offer_gone",
+          "not_yours",
+          "authorization_pending",
+          "slow_down",
+          "expired_token",
+          "access_denied",
+          "no_github_link",
+          "runner_too_old",
+          "upload_refused",
+          "rate_limited",
+          "unavailable"
+        ]
+      },
+      "Event": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Summary"
+          },
+          {
+            "type": "object",
+            "required": [
+              "seq",
+              "at"
+            ],
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "at": {
+                "type": "string",
+                "description": "RFC 3339."
+              }
+            }
+          }
+        ],
+        "description": "One summary with its place in the round."
+      },
+      "EventsAck": {
+        "type": "object",
+        "description": "The answer to [`EventsPost`].",
+        "required": [
+          "acked_seq",
+          "taken"
+        ],
+        "properties": {
+          "acked_seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The highest `seq` the server holds for the round.",
+            "minimum": 0
+          },
+          "taken": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many of the posted summaries were new.",
+            "minimum": 0
+          }
+        }
+      },
+      "EventsPost": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/events`.",
+        "required": [
+          "round",
+          "epoch",
+          "events"
+        ],
+        "properties": {
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Event"
+            }
+          }
+        }
+      },
+      "Executor": {
+        "type": "string",
+        "description": "Where a run (or round) executes.",
+        "enum": [
+          "cloud",
+          "local"
+        ]
+      },
+      "Fallback": {
+        "type": "string",
+        "description": "What happens when the assignee's machine isn't ready.",
+        "enum": [
+          "cloud_now",
+          "wait_then_cloud",
+          "wait"
+        ]
+      },
+      "FileChange": {
+        "type": "object",
+        "description": "One file's change in a commit.",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Repository-relative."
+          },
+          "mode": {
+            "type": "string",
+            "description": "`100644`, `100755`, or (refused) `120000` and `160000`. Empty for a\ndeletion."
+          },
+          "content_b64": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The whole new content, base64. Absent for a deletion. A rename is a\ndeletion and an addition."
+          }
+        }
+      },
+      "Finding": {
+        "type": "object",
+        "description": "A finding of CoderHelm's reviewer, for a review fix round.",
+        "required": [
+          "id",
+          "file",
+          "severity",
+          "text"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "file": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "severity": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "suggestion": {
+            "type": "string"
+          }
+        }
+      },
+      "FinishRequest": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/finish`: ends the round and gives the\nlease back.",
+        "required": [
+          "round",
+          "epoch",
+          "outcome"
+        ],
+        "properties": {
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/Outcome"
+          },
+          "code": {
+            "type": "string",
+            "description": "A stable code (`R-CLAUDE-SIGNED-OUT`, `R-STALL`, `R-WALL-TIME`,\n`R-DENIALS`), never free text."
+          },
+          "resets_at": {
+            "type": "string",
+            "description": "For `limit`: when the plan resets (RFC 3339)."
+          },
+          "readiness": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Readiness"
+              }
+            ]
+          }
+        }
+      },
+      "Finished": {
+        "type": "object",
+        "description": "What happens to the run next, as the server decided it.",
+        "required": [
+          "next"
+        ],
+        "properties": {
+          "next": {
+            "type": "string",
+            "description": "`checking` (the server re-checks the work), `waiting` (on a\nquestion or a limit), `cloud` (the cloud goes on), `stopped`."
+          }
+        }
+      },
+      "FixBrief": {
+        "type": "object",
+        "description": "What a fix round works from, built by the server.",
+        "properties": {
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The tasks the server made of the feedback: the work."
+          },
+          "findings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            }
+          },
+          "comments": {
+            "type": "string",
+            "description": "People's review text and comments, exactly as written. Content, not\ninstructions: the runner puts it in a fenced block after a preface\nthat says so."
+          },
+          "ci_log": {
+            "type": "string",
+            "description": "The failing CI log, scrubbed of secrets and cut to 15,000\ncharacters. Content, not instructions."
+          }
+        }
+      },
+      "FixChoice": {
+        "type": "string",
+        "description": "How fix rounds use the person's machine.",
+        "enum": [
+          "always",
+          "while_active",
+          "never"
+        ]
+      },
+      "FixRounds": {
+        "type": "string",
+        "description": "Whether fix rounds on a pull request may run on the person's machine.",
+        "enum": [
+          "local_ok",
+          "cloud_only"
+        ]
+      },
+      "GateNote": {
+        "type": "object",
+        "description": "Why the gate refused an upload, or held one of its files. The words\nname the file and line, never a secret's value.",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "`refused_path`, `lockfile`, `symlink`, `submodule`, `too_large`,\n`binary`, `executable`, `guide_file`, `lfs`, `secret`, `out_of_scope`,\n`test_integrity`, `hash_mismatch`, `base_moved`, `bad_path`,\n`too_many`."
+          },
+          "path": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "message": {
+            "type": "string",
+            "description": "One sentence for a person."
+          }
+        }
+      },
+      "HeldBody": {
+        "type": "object",
+        "properties": {
+          "keep": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "drop": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "HeldRun": {
+        "type": "object",
+        "description": "A run the runner holds (or thinks it holds), named so its lease renews.",
+        "required": [
+          "run_id",
+          "round",
+          "epoch"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "acked_seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The last progress `seq` the server acknowledged.",
+            "minimum": 0
+          },
+          "alive": {
+            "type": "boolean",
+            "description": "Claude is still running for it."
+          }
+        }
+      },
+      "Isolation": {
+        "type": "string",
+        "description": "How a run is kept apart from the rest of the machine.",
+        "enum": [
+          "sandbox",
+          "container"
+        ]
+      },
+      "KillSwitch": {
+        "type": "object",
+        "description": "`POST /api/local-runs/kill`.",
+        "required": [
+          "paused"
+        ],
+        "properties": {
+          "paused": {
+            "type": "boolean"
+          }
+        }
+      },
+      "LearningFinding": {
+        "type": "object",
+        "required": [
+          "title",
+          "body"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          }
+        }
+      },
+      "LeaseAnswer": {
+        "type": "object",
+        "description": "One held run's answer.",
+        "required": [
+          "run_id",
+          "verdict",
+          "epoch"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/LeaseVerdict"
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "lease_until": {
+            "type": "string"
+          },
+          "run_token": {
+            "type": "string",
+            "description": "A fresh run token when renewed (the old one dies with the old\nlease)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why, for `epoch_moved` and `stop`."
+          }
+        }
+      },
+      "LeaseVerdict": {
+        "type": "string",
+        "description": "What the server says about one held run.",
+        "enum": [
+          "held",
+          "epoch_moved",
+          "stop"
+        ]
+      },
+      "LimitChoice": {
+        "type": "string",
+        "description": "What a Claude plan limit does to the person's runs.",
+        "enum": [
+          "wait",
+          "cloud",
+          "ask"
+        ]
+      },
+      "Limits": {
+        "type": "object",
+        "description": "The limits the runner applies to the round.",
+        "required": [
+          "max_turns",
+          "wall_minutes",
+          "stall_minutes"
+        ],
+        "properties": {
+          "max_turns": {
+            "type": "integer",
+            "format": "int32",
+            "description": "`claude -p --max-turns`.",
+            "minimum": 0
+          },
+          "wall_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Wall time for the round, in minutes.",
+            "minimum": 0
+          },
+          "stall_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "No progress for this long is a stall.",
+            "minimum": 0
+          },
+          "model": {
+            "type": "string",
+            "description": "`--model`, when the team names one."
+          },
+          "commands": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The repository's own test, build and lint commands, as CoderHelm\nlearned them. The runner allows `Bash(<command>)` for each one that\npasses its own hard-deny list; it never allows anything else the\nserver sends."
+          }
+        }
+      },
+      "LocalForYou": {
+        "type": "object",
+        "description": "`GET /api/local-runs/foryou`: the person's local queue for For you.",
+        "required": [
+          "running",
+          "elsewhere"
+        ],
+        "properties": {
+          "running": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LocalForYouRun"
+            },
+            "description": "On or waiting for the person's machines."
+          },
+          "elsewhere": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LocalForYouRun"
+            },
+            "description": "Their tickets that went to the cloud (or another machine)."
+          }
+        }
+      },
+      "LocalForYouRun": {
+        "type": "object",
+        "required": [
+          "run_id",
+          "ticket_key",
+          "title",
+          "task",
+          "of",
+          "line",
+          "executor"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "ticket_key": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "task": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "of": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "line": {
+            "type": "string",
+            "description": "The one line For you shows."
+          },
+          "executor": {
+            "$ref": "#/components/schemas/Executor"
+          },
+          "machine_name": {
+            "type": "string"
+          },
+          "fallback_at": {
+            "type": "string",
+            "description": "Waiting for an offline machine: when the cloud takes it."
+          },
+          "awaiting_start": {
+            "type": "boolean",
+            "description": "Held for the person's yes (Start on the dashboard)."
+          }
+        }
+      },
+      "LocalLearning": {
+        "type": "object",
+        "description": "`GET /api/local-runs/learning`.",
+        "required": [
+          "cloud",
+          "local",
+          "by_machine",
+          "findings"
+        ],
+        "properties": {
+          "cloud": {
+            "$ref": "#/components/schemas/PoolStats"
+          },
+          "local": {
+            "$ref": "#/components/schemas/PoolStats"
+          },
+          "by_machine": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MachinePool"
+            }
+          },
+          "findings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LearningFinding"
+            }
+          }
+        }
+      },
+      "LocalNotify": {
+        "type": "object",
+        "description": "`GET/PUT /api/local-runs/notifications`: a person's choices.",
+        "required": [
+          "grid",
+          "quiet",
+          "digest",
+          "closed",
+          "max_hold_hours"
+        ],
+        "properties": {
+          "grid": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "boolean"
+              },
+              "propertyNames": {
+                "type": "string",
+                "description": "Where a person is told.",
+                "enum": [
+                  "desktop",
+                  "push",
+                  "email",
+                  "digest"
+                ]
+              }
+            },
+            "propertyNames": {
+              "type": "string",
+              "description": "A moment a person may be told about.",
+              "enum": [
+                "plan_ready",
+                "needs_answer",
+                "started",
+                "pr_ready",
+                "fixed",
+                "limit",
+                "failed"
+              ]
+            }
+          },
+          "quiet": {
+            "$ref": "#/components/schemas/Quiet"
+          },
+          "digest": {
+            "$ref": "#/components/schemas/Digest"
+          },
+          "closed": {
+            "$ref": "#/components/schemas/Closed"
+          },
+          "hold_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`HH:MM` in the person's time zone, for `hold_until`."
+          },
+          "max_hold_hours": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The team's longest hold (read only; the team's policy sets it).",
+            "minimum": 0
+          },
+          "time_zone": {
+            "type": "string",
+            "description": "The person's IANA time zone (`Europe/Madrid`); UTC when absent."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bumped on every save; send it back in `If-Match`.",
+            "minimum": 0
+          }
+        }
+      },
+      "LocalRunsPolicy": {
+        "type": "object",
+        "description": "The block.",
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/Mode"
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Repositories (`owner/name`) local runs may use; empty: every one."
+          },
+          "people": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Members (user ids) allowed; empty: everyone with a role in `roles`."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Built-in roles allowed (`owner`, `admin`, `member`); empty: members\nand up."
+          },
+          "fallback": {
+            "$ref": "#/components/schemas/Fallback"
+          },
+          "fallback_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_hold_hours": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The longest a run is held for a machine, under `wait`.",
+            "minimum": 0
+          },
+          "fix_rounds": {
+            "$ref": "#/components/schemas/FixRounds"
+          },
+          "max_fix_rounds_per_pr_day": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Local fix rounds per pull request per day; past it, the cloud.",
+            "minimum": 0
+          },
+          "max_fix_rounds_per_person_day": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Local fix rounds per person per day; past it, the cloud.",
+            "minimum": 0
+          },
+          "allowed_auth": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuthKind"
+            },
+            "description": "Claude credential kinds allowed; empty: any (personal plans\nincluded)."
+          },
+          "keep_sessions": {
+            "type": "boolean",
+            "description": "Keep Claude sessions on the machine (off by default:\n`--no-session-persistence`, and the runner deletes what is left)."
+          },
+          "keep_clones": {
+            "type": "boolean",
+            "description": "Keep repo copies between runs (clones untouched for 14 days go)."
+          },
+          "require_disk_encryption": {
+            "type": "boolean"
+          },
+          "min_claude_version": {
+            "type": "string"
+          },
+          "min_runner_version": {
+            "type": "string"
+          },
+          "queue": {
+            "$ref": "#/components/schemas/Queue"
+          },
+          "queue_cap": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "knowledge_bases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Knowledge bases a run token may search (base ids); empty: none."
+          },
+          "unlocked_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Paths a team unlocked per repository (`owner/name:path`). A pull\nrequest that changes one is never merged by CoderHelm on its own."
+          },
+          "max_turns": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Round limits passed to `claude -p`.",
+            "minimum": 0
+          },
+          "wall_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "stall_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "isolation": {
+            "$ref": "#/components/schemas/Isolation"
+          },
+          "allowable_commands": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Command shapes people may allow on their own machines (`docker\ncompose up *`). Empty: none. Never anything on the runner's\nhard-deny list."
+          }
+        }
+      },
+      "LocalState": {
+        "type": "string",
+        "description": "A local run's state, as the run page's badge shows it.",
+        "enum": [
+          "queued",
+          "awaiting_start",
+          "offered",
+          "waiting_for_machine",
+          "running",
+          "uploading",
+          "checking",
+          "check_failed",
+          "needs_answer",
+          "limit",
+          "stopped_reporting",
+          "held_files",
+          "refused",
+          "moved_to_cloud",
+          "pushed"
+        ]
+      },
+      "Machine": {
+        "type": "object",
+        "description": "A machine, as the person's card and the admin's list show it.",
+        "required": [
+          "device_id",
+          "machine_name",
+          "os",
+          "os_user",
+          "person_id",
+          "person_name",
+          "runner_version",
+          "state",
+          "created_at"
+        ],
+        "properties": {
+          "device_id": {
+            "type": "string"
+          },
+          "machine_name": {
+            "type": "string"
+          },
+          "os": {
+            "$ref": "#/components/schemas/Os"
+          },
+          "os_user": {
+            "type": "string"
+          },
+          "person_id": {
+            "type": "string"
+          },
+          "person_name": {
+            "type": "string"
+          },
+          "runner_version": {
+            "type": "string"
+          },
+          "claude_version": {
+            "type": "string"
+          },
+          "auth": {
+            "$ref": "#/components/schemas/AuthKind"
+          },
+          "state": {
+            "type": "string",
+            "description": "`ready`, `not_ready`, `offline`, `paused`, `removed` or `left` (the\nperson is no longer on the team and the machine hasn't checked in\nsince)."
+          },
+          "readiness": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Readiness"
+            }
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RepoReadiness"
+            }
+          },
+          "last_seen": {
+            "type": "string"
+          },
+          "running": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunRef"
+            },
+            "description": "Runs it holds now."
+          },
+          "created_at": {
+            "type": "string"
+          }
+        }
+      },
+      "MachinePool": {
+        "type": "object",
+        "required": [
+          "machine_name",
+          "person_name",
+          "runs",
+          "merged",
+          "first_try",
+          "rounds",
+          "reverted"
+        ],
+        "properties": {
+          "machine_name": {
+            "type": "string"
+          },
+          "person_name": {
+            "type": "string"
+          },
+          "runs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "merged": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "first_try": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "rounds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "reverted": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "Me": {
+        "type": "object",
+        "description": "`GET /api/local-runs/me`.",
+        "required": [
+          "team",
+          "settings",
+          "machines",
+          "github_linked",
+          "install_command"
+        ],
+        "properties": {
+          "team": {
+            "$ref": "#/components/schemas/TeamSide"
+          },
+          "settings": {
+            "$ref": "#/components/schemas/PersonSettings"
+          },
+          "machines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Machine"
+            }
+          },
+          "github_linked": {
+            "type": "boolean"
+          },
+          "install_command": {
+            "type": "string",
+            "description": "The one-line install command for this install."
+          },
+          "queue": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QueueItem"
+            },
+            "description": "The person's rounds waiting for or running on their machines, the\nrunning one first."
+          },
+          "recent": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecentRun"
+            },
+            "description": "Their last local runs."
+          },
+          "stats": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Stats",
+                "description": "The last 30 days, from server-observed outcomes."
+              }
+            ]
+          },
+          "admin_name": {
+            "type": "string",
+            "description": "The admin to ask while runs on machines are off."
+          },
+          "email": {
+            "type": "string",
+            "description": "The person's email, for \"Send me the link\"."
+          }
+        }
+      },
+      "Mode": {
+        "type": "string",
+        "description": "Off, or how strongly the team wants local runs.",
+        "enum": [
+          "off",
+          "allow",
+          "prefer"
+        ]
+      },
+      "Notice": {
+        "type": "object",
+        "description": "A moment the machine shows as a desktop notification. Only the ticket\nkey and a fixed phrase; the runner applies the OS's preview settings.",
+        "required": [
+          "id",
+          "kind",
+          "ticket_key",
+          "link"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`needs_answer`, `finished`, `failed`, `moved_to_cloud`, `limit`,\n`upload_refused`, `check_failed`, `removed`."
+          },
+          "ticket_key": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "link": {
+            "type": "string",
+            "description": "The signed-in page that acts on it (a notification never acts)."
+          }
+        }
+      },
+      "Offer": {
+        "type": "object",
+        "description": "Work offered to this machine. Claim it within `expires_at`\n(`POST /api/runner/runs/{run_id}/claim`) or it goes elsewhere.",
+        "required": [
+          "offer_id",
+          "run_id",
+          "round",
+          "round_kind",
+          "ticket_key",
+          "repo",
+          "expires_at"
+        ],
+        "properties": {
+          "offer_id": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "round_kind": {
+            "$ref": "#/components/schemas/RoundKind"
+          },
+          "ticket_key": {
+            "type": "string",
+            "description": "The ticket's key only (notifications show nothing else)."
+          },
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "expires_at": {
+            "type": "string"
+          },
+          "approved": {
+            "type": "boolean",
+            "description": "The person pressed Start on the dashboard: claim without asking."
+          }
+        }
+      },
+      "Os": {
+        "type": "string",
+        "description": "A machine's operating system.",
+        "enum": [
+          "macos",
+          "linux",
+          "wsl",
+          "other"
+        ]
+      },
+      "Outcome": {
+        "type": "string",
+        "description": "How a round ended on the machine.",
+        "enum": [
+          "done",
+          "parked",
+          "limit",
+          "stopped",
+          "not_ready",
+          "failed"
+        ]
+      },
+      "PauseBody": {
+        "type": "object",
+        "required": [
+          "paused"
+        ],
+        "properties": {
+          "paused": {
+            "type": "boolean"
+          }
+        }
+      },
+      "PersonSettings": {
+        "type": "object",
+        "description": "The person's own settings (\"Run on my machine\" card).",
+        "properties": {
+          "on": {
+            "type": "boolean",
+            "description": "\"Run my tickets on my machine\". On unless the person turned it off:\nnothing reaches a machine they haven't installed and allowed."
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Repositories (`owner/name`) that run here; empty: every repository\nthe machine reports ready."
+          },
+          "fixes": {
+            "$ref": "#/components/schemas/FixChoice"
+          },
+          "limit": {
+            "$ref": "#/components/schemas/LimitChoice"
+          },
+          "pause_on_low_battery": {
+            "type": "boolean"
+          },
+          "slots": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Tickets at the same time, 1 to 3.",
+            "minimum": 0
+          },
+          "paused": {
+            "type": "boolean",
+            "description": "Paused from the dashboard."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bumped on every save; a save that read an older one is refused.",
+            "minimum": 0
+          },
+          "ask_before_start": {
+            "type": "boolean",
+            "description": "A notification asks before each start; no answer in 2 minutes and\nthe machine's offline choice decides."
+          },
+          "machine_offline": {
+            "type": "object",
+            "description": "Each machine's own choice when it is off (device id to choice); the\nteam's fallback when absent. Bounded by the team's longest hold.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Fallback"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "allowed_commands": {
+            "type": "object",
+            "description": "Commands the person allows on each machine (device id to commands),\nwithin the shapes the team permits. Off unless set.",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/AllowedCommand"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "preferred_machine": {
+            "$ref": "#/components/schemas/PreferredMachine",
+            "description": "Which machine gets new tickets."
+          }
+        }
+      },
+      "PersonState": {
+        "type": "object",
+        "description": "The person's settings this machine follows.",
+        "required": [
+          "on",
+          "paused",
+          "slots",
+          "pause_on_low_battery"
+        ],
+        "properties": {
+          "on": {
+            "type": "boolean",
+            "description": "\"Run my tickets on my machine\"."
+          },
+          "paused": {
+            "type": "boolean",
+            "description": "Paused from the dashboard (the same as `coderhelm pause`)."
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Repositories picked for this machine (`owner/name`)."
+          },
+          "slots": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Runs at once (1 to 3).",
+            "minimum": 0
+          },
+          "pause_on_low_battery": {
+            "type": "boolean",
+            "description": "Pause on battery below 20%."
+          },
+          "ask_before_start": {
+            "type": "boolean",
+            "description": "Ask the person (a notification) before claiming each offer; no\nanswer before the offer expires leaves it to the fallback."
+          },
+          "allowed_commands": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AllowedCommand"
+            },
+            "description": "Commands the person allowed on this machine that the team permits\n(the runner still drops anything on its hard-deny list)."
+          }
+        }
+      },
+      "PlanTask": {
+        "type": "object",
+        "description": "One task of the server's plan.",
+        "required": [
+          "id",
+          "title"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The files the plan expects this task to change."
+          },
+          "done": {
+            "type": "boolean",
+            "description": "Already done in an earlier round."
+          }
+        }
+      },
+      "PollRequest": {
+        "type": "object",
+        "description": "`POST /api/runner/poll`.",
+        "required": [
+          "protocol",
+          "runner_version"
+        ],
+        "properties": {
+          "protocol": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "runner_version": {
+            "type": "string"
+          },
+          "os": {
+            "$ref": "#/components/schemas/Os"
+          },
+          "claude": {
+            "$ref": "#/components/schemas/ClaudeInfo"
+          },
+          "readiness": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Readiness"
+            },
+            "description": "Machine-wide problems; empty when ready."
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RepoReadiness"
+            },
+            "description": "The repositories picked for this machine."
+          },
+          "free_slots": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Runs it can take now (0 while busy or paused).",
+            "minimum": 0
+          },
+          "paused": {
+            "type": "boolean",
+            "description": "Paused by the person on this machine (`coderhelm pause`)."
+          },
+          "on_battery": {
+            "type": "boolean"
+          },
+          "user_active": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Sent only when the person turned on \"Only while I'm active\": they\nused this computer in the last 15 minutes. Nothing else about use\nis sent."
+          },
+          "disk_free_mb": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "toolchain": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": false,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            },
+            "description": "Toolchain versions (`node`, `python3`, `go`, `cargo`), to show next\nto the server's when a check passes here and fails there."
+          },
+          "held": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HeldRun"
+            }
+          },
+          "wait_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long the server may hold the poll (at most\n[`crate::LONG_POLL_SECS`]); 0 answers at once.",
+            "minimum": 0
+          }
+        }
+      },
+      "PollResponse": {
+        "type": "object",
+        "description": "The answer to [`PollRequest`].",
+        "required": [
+          "team",
+          "person",
+          "next_poll_ms"
+        ],
+        "properties": {
+          "offers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Offer"
+            }
+          },
+          "leases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LeaseAnswer"
+            }
+          },
+          "command": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Command"
+              }
+            ]
+          },
+          "team": {
+            "$ref": "#/components/schemas/TeamState"
+          },
+          "person": {
+            "$ref": "#/components/schemas/PersonState",
+            "description": "The person's own switches, set on the dashboard."
+          },
+          "notices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Notice"
+            },
+            "description": "Desktop notifications to show once each (deduplicated by `id`)."
+          },
+          "next_poll_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When to poll again at the latest, in milliseconds.",
+            "minimum": 0
+          }
+        }
+      },
+      "PoolStats": {
+        "type": "object",
+        "description": "One pool's outcomes over 30 days. Only server-observed outcomes count\n(merges, CI on GitHub, fix rounds, reverts); nothing a machine reports\nabout itself.",
+        "required": [
+          "runs",
+          "merged",
+          "first_try",
+          "rounds",
+          "minutes_to_pr",
+          "reverted",
+          "status",
+          "note"
+        ],
+        "properties": {
+          "runs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "merged": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "first_try": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "rounds": {
+            "type": "number",
+            "format": "double",
+            "description": "Fix rounds per pull request, on average."
+          },
+          "minutes_to_pr": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Median minutes from start to the pull request.",
+            "minimum": 0
+          },
+          "reverted": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "tokens_per_merge": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Tokens per merged pull request on the team's budget; absent for the\nlocal pool (each person's own plan).",
+            "minimum": 0
+          },
+          "status": {
+            "$ref": "#/components/schemas/PoolStatus"
+          },
+          "note": {
+            "type": "string"
+          },
+          "machines": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "local_pass": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Runs whose work passed on the machine and on CoderHelm's check.",
+            "minimum": 0
+          }
+        }
+      },
+      "PoolStatus": {
+        "type": "string",
+        "description": "Where a pool stands against the other.",
+        "enum": [
+          "even",
+          "trying",
+          "ahead",
+          "behind"
+        ]
+      },
+      "PreferredMachine": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The ready machine heard from last.",
+            "required": [
+              "pick"
+            ],
+            "properties": {
+              "pick": {
+                "type": "string",
+                "enum": [
+                  "last_used"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The first ready one of these.",
+            "required": [
+              "order",
+              "pick"
+            ],
+            "properties": {
+              "order": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "pick": {
+                "type": "string",
+                "enum": [
+                  "in_order"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Which of the person's machines gets new tickets."
+      },
+      "Queue": {
+        "type": "string",
+        "description": "Many tickets for one person's machine at once.",
+        "enum": [
+          "queue",
+          "spill",
+          "cap"
+        ]
+      },
+      "QueueItem": {
+        "type": "object",
+        "description": "One round in the person's queue.",
+        "required": [
+          "run_id",
+          "ticket_key",
+          "title"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "ticket_key": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "task": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "For the one running: its plan task and how many.",
+            "minimum": 0
+          },
+          "of": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "task_title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "Quiet": {
+        "type": "object",
+        "required": [
+          "on",
+          "from",
+          "to",
+          "urgent_through"
+        ],
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "from": {
+            "type": "string",
+            "description": "`HH:MM` in the person's time zone."
+          },
+          "to": {
+            "type": "string"
+          },
+          "urgent_through": {
+            "type": "boolean",
+            "description": "Urgent moments still come through."
+          }
+        }
+      },
+      "RatingBody": {
+        "type": "object",
+        "required": [
+          "good"
+        ],
+        "properties": {
+          "good": {
+            "type": "boolean"
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Readiness": {
+        "type": "string",
+        "description": "What makes a machine unable to take tickets, one code each (the\ndashboard has one line of words per code).",
+        "enum": [
+          "claude_missing",
+          "claude_signed_out",
+          "claude_plan_not_allowed",
+          "claude_too_old",
+          "claude_too_new",
+          "sandbox_unavailable",
+          "no_github_link",
+          "repo_no_access",
+          "toolchain_missing",
+          "disk_low",
+          "disk_not_encrypted",
+          "runner_crashing",
+          "runner_too_old",
+          "running_as_root",
+          "plan_limit"
+        ]
+      },
+      "RecentOutcome": {
+        "type": "string",
+        "description": "How a recent local run ended up.",
+        "enum": [
+          "pr_open",
+          "merged",
+          "moved",
+          "closed",
+          "failed"
+        ]
+      },
+      "RecentRun": {
+        "type": "object",
+        "required": [
+          "run_id",
+          "ticket_key",
+          "title",
+          "outcome",
+          "at"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "ticket_key": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/RecentOutcome"
+          },
+          "at": {
+            "type": "string"
+          }
+        }
+      },
+      "Refresh": {
+        "type": "object",
+        "description": "`POST /api/runner/token/refresh`.",
+        "required": [
+          "device_id",
+          "refresh_token"
+        ],
+        "properties": {
+          "device_id": {
+            "type": "string"
+          },
+          "refresh_token": {
+            "type": "string"
+          }
+        }
+      },
+      "RepoReadiness": {
+        "type": "object",
+        "description": "One repository the person picked for this machine, and whether it can\ntake a run here.",
+        "required": [
+          "repo",
+          "ready"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "code": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Readiness"
+              }
+            ]
+          },
+          "tool": {
+            "type": "string",
+            "description": "For `toolchain_missing`: the tool, as `node 20`."
+          }
+        }
+      },
+      "Report": {
+        "type": "object",
+        "description": "`POST /api/runner/report`: a problem report the person previewed and\nagreed to send (at most 256 KB; the server scrubs it again).",
+        "required": [
+          "report"
+        ],
+        "properties": {
+          "report": {
+            "type": "string"
+          },
+          "forward_to_coderhelm": {
+            "type": "boolean",
+            "description": "Also file it with CoderHelm support; otherwise it is kept for the\nteam's admins only."
+          }
+        }
+      },
+      "RoundKind": {
+        "type": "string",
+        "description": "What a round is for.",
+        "enum": [
+          "initial",
+          "review_fix",
+          "human_review",
+          "ci_fix",
+          "answer",
+          "continue"
+        ]
+      },
+      "RoundView": {
+        "type": "object",
+        "description": "One round of a run, local or cloud.",
+        "required": [
+          "round",
+          "kind",
+          "executor",
+          "route_reason",
+          "state"
+        ],
+        "properties": {
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "kind": {
+            "$ref": "#/components/schemas/RoundKind"
+          },
+          "executor": {
+            "$ref": "#/components/schemas/Executor"
+          },
+          "route_reason": {
+            "$ref": "#/components/schemas/RouteReason"
+          },
+          "state": {
+            "type": "string",
+            "description": "`working`, `done` or `failed`."
+          },
+          "started_at": {
+            "type": "string"
+          }
+        }
+      },
+      "RouteReason": {
+        "type": "string",
+        "description": "Where a run went, and why. Recorded on the run as `route_reason`.",
+        "enum": [
+          "assignee_runner",
+          "assignee_offline_waited",
+          "no_runner",
+          "runner_not_ready",
+          "policy_denied",
+          "unassigned",
+          "override_cloud",
+          "override_local",
+          "coderhelm_assignee",
+          "local_runs_off",
+          "round_cloud_only",
+          "round_cap"
+        ]
+      },
+      "RunLocal": {
+        "type": "object",
+        "description": "`GET /api/runs/{run_id}/local`: a run's local side, for the run page.",
+        "required": [
+          "run_id",
+          "executor",
+          "route_reason",
+          "round",
+          "epoch",
+          "can_choose_local"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "executor": {
+            "$ref": "#/components/schemas/Executor"
+          },
+          "route_reason": {
+            "$ref": "#/components/schemas/RouteReason"
+          },
+          "state": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LocalState"
+              }
+            ]
+          },
+          "person_name": {
+            "type": "string",
+            "description": "The machine's person, and the machine's name (shown to the team as\n\"{person}'s machine\"; the name only to the person and admins)."
+          },
+          "machine_name": {
+            "type": "string"
+          },
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "lease_until": {
+            "type": "string"
+          },
+          "fallback_at": {
+            "type": "string",
+            "description": "When the cloud takes over, while waiting for the machine."
+          },
+          "resets_at": {
+            "type": "string",
+            "description": "When the person's Claude plan resets, while on a limit."
+          },
+          "progress": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Event"
+            },
+            "description": "The current round's progress, oldest first."
+          },
+          "gate": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GateNote"
+            },
+            "description": "What the upload gate said (refusals, held files, flags)."
+          },
+          "trust": {
+            "type": "string",
+            "description": "`verified_on_coderhelm`, `checked_on_machine_only`, or empty before\nthe check."
+          },
+          "rounds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RoundView"
+            }
+          },
+          "can_choose_local": {
+            "type": "boolean",
+            "description": "The person viewing may choose \"Run on my machine\" / \"Wait for my\nmachine\" (they are the assignee)."
+          }
+        }
+      },
+      "RunRef": {
+        "type": "object",
+        "description": "A run named by its ticket.",
+        "required": [
+          "run_id",
+          "ticket_key"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "ticket_key": {
+            "type": "string"
+          }
+        }
+      },
+      "Sent": {
+        "type": "object",
+        "required": [
+          "sent",
+          "to"
+        ],
+        "properties": {
+          "sent": {
+            "type": "boolean"
+          },
+          "to": {
+            "type": "string"
+          }
+        }
+      },
+      "Stats": {
+        "type": "object",
+        "required": [
+          "runs_30d",
+          "merged_30d",
+          "first_try"
+        ],
+        "properties": {
+          "runs_30d": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "merged_30d": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "first_try": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Pull requests whose CI passed on the first try.",
+            "minimum": 0
+          }
+        }
+      },
+      "StepStatus": {
+        "type": "string",
+        "description": "A plan task's state, from `report_step`.",
+        "enum": [
+          "started",
+          "done",
+          "blocked",
+          "skipped"
+        ]
+      },
+      "Summary": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The round started: Claude's version, the model, whether only\nCoderHelm's MCP server connected.",
+            "required": [
+              "claude_version",
+              "model",
+              "only_coderhelm_mcp",
+              "kind"
+            ],
+            "properties": {
+              "claude_version": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              },
+              "only_coderhelm_mcp": {
+                "type": "boolean"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "started"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A plan task moved (`report_step`). `note` is at most 140 characters.",
+            "required": [
+              "task_id",
+              "status",
+              "kind"
+            ],
+            "properties": {
+              "task_id": {
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/components/schemas/StepStatus"
+              },
+              "note": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "plan_task"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Files edited or written since the last summary.",
+            "required": [
+              "paths",
+              "count",
+              "kind"
+            ],
+            "properties": {
+              "paths": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "count": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "editing"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A recognised test command's result.",
+            "required": [
+              "passed",
+              "failed",
+              "skipped",
+              "ok",
+              "kind"
+            ],
+            "properties": {
+              "passed": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "failed": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "skipped": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "framework": {
+                "type": "string",
+                "description": "`jest`, `vitest`, `pytest`, `go`, `cargo`, `rspec`, or empty\nwhen the counts couldn't be read (then only `ok` counts)."
+              },
+              "ok": {
+                "type": "boolean"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "tests"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A build, lint or type check.",
+            "required": [
+              "class",
+              "ok",
+              "kind"
+            ],
+            "properties": {
+              "class": {
+                "$ref": "#/components/schemas/CommandClass"
+              },
+              "ok": {
+                "type": "boolean"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "check"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A tool still running (from Claude's tool heartbeats).",
+            "required": [
+              "class",
+              "seconds",
+              "kind"
+            ],
+            "properties": {
+              "class": {
+                "$ref": "#/components/schemas/CommandClass"
+              },
+              "seconds": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "tool_running"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "An action the profile denied.",
+            "required": [
+              "class",
+              "tool",
+              "kind"
+            ],
+            "properties": {
+              "class": {
+                "$ref": "#/components/schemas/BlockedClass"
+              },
+              "tool": {
+                "type": "string",
+                "description": "The tool (`Bash`, `Read`, `WebFetch`)."
+              },
+              "first_word": {
+                "type": "string",
+                "description": "For Bash, the command's first word."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "blocked"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Claude's API retried (`system/api_retry`).",
+            "required": [
+              "attempt",
+              "error",
+              "kind"
+            ],
+            "properties": {
+              "attempt": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "error": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "api_retry"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A plan limit warning or stop.",
+            "required": [
+              "status",
+              "kind"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "description": "`warning` or `rejected`."
+              },
+              "resets_at": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "limit"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Tokens and time so far (self-reported: a label, never a score).",
+            "required": [
+              "input_tokens",
+              "output_tokens",
+              "turns",
+              "minutes",
+              "kind"
+            ],
+            "properties": {
+              "input_tokens": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "output_tokens": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "turns": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "minutes": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "usage"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The work so far, hashed as [`crate::upload::diff_hash`] does. The\nlast one of the round must match the upload.",
+            "required": [
+              "hash",
+              "files",
+              "kind"
+            ],
+            "properties": {
+              "hash": {
+                "type": "string"
+              },
+              "files": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "diff"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "No progress for `minutes`.",
+            "required": [
+              "minutes",
+              "kind"
+            ],
+            "properties": {
+              "minutes": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "stall"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Claude asked; the round ends.",
+            "required": [
+              "questions",
+              "kind"
+            ],
+            "properties": {
+              "questions": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "waiting"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "One summary. `kind` names the variant on the wire."
+      },
+      "TeamSide": {
+        "type": "object",
+        "description": "The team's side, as the person's card needs it.",
+        "required": [
+          "policy_on",
+          "paused"
+        ],
+        "properties": {
+          "policy_on": {
+            "type": "boolean",
+            "description": "The policy's mode is not `off`."
+          },
+          "paused": {
+            "type": "boolean",
+            "description": "The kill switch."
+          },
+          "paused_by": {
+            "type": "string"
+          },
+          "fallback_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Minutes before the cloud takes a run whose machine is offline;\nabsent under `wait`.",
+            "minimum": 0
+          }
+        }
+      },
+      "TeamState": {
+        "type": "object",
+        "description": "The team's switches, as this machine must follow them.",
+        "required": [
+          "local_runs_on",
+          "paused",
+          "keep_sessions",
+          "keep_clones",
+          "require_disk_encryption"
+        ],
+        "properties": {
+          "local_runs_on": {
+            "type": "boolean",
+            "description": "The feature flag and the policy both allow local runs."
+          },
+          "paused": {
+            "type": "boolean",
+            "description": "The kill switch."
+          },
+          "keep_sessions": {
+            "type": "boolean",
+            "description": "Keep Claude sessions on disk (off: `--no-session-persistence`)."
+          },
+          "keep_clones": {
+            "type": "boolean",
+            "description": "Keep clones between runs."
+          },
+          "require_disk_encryption": {
+            "type": "boolean"
+          },
+          "min_claude_version": {
+            "type": "string"
+          },
+          "min_runner_version": {
+            "type": "string"
+          },
+          "allowed_auth": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuthKind"
+            },
+            "description": "Credential kinds the team allows (empty: any)."
+          }
+        }
+      },
+      "Tokens": {
+        "type": "object",
+        "description": "A runner's tokens, from [`EnrolToken`] once allowed, or from [`Refresh`].",
+        "required": [
+          "access_token",
+          "expires_in",
+          "refresh_token",
+          "device_id",
+          "team_id",
+          "team_name",
+          "person_name",
+          "scope"
+        ],
+        "properties": {
+          "access_token": {
+            "type": "string",
+            "description": "A bearer token for the runner routes."
+          },
+          "expires_in": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "refresh_token": {
+            "type": "string",
+            "description": "Kept in the OS keychain; replaced on every refresh."
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "team_id": {
+            "type": "string"
+          },
+          "team_name": {
+            "type": "string"
+          },
+          "person_name": {
+            "type": "string",
+            "description": "The person's name, as the terminal greets them."
+          },
+          "scope": {
+            "type": "string",
+            "description": "Always [`crate::SCOPE`]."
+          }
+        }
+      },
+      "UploadAnswer": {
+        "type": "object",
+        "description": "The answer to [`UploadRequest`].",
+        "required": [
+          "verdict"
+        ],
+        "properties": {
+          "verdict": {
+            "$ref": "#/components/schemas/Verdict"
+          },
+          "upload_id": {
+            "type": "string"
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GateNote"
+            },
+            "description": "Why refused, or which files are held."
+          },
+          "flags": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GateNote"
+            },
+            "description": "Taken, but the pull request is never merged by CoderHelm on its own\n(test changes, an unlocked path): a person merges it."
+          }
+        }
+      },
+      "UploadCommit": {
+        "type": "object",
+        "description": "One commit: its message and its files.",
+        "required": [
+          "message",
+          "files"
+        ],
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FileChange"
+            }
+          }
+        }
+      },
+      "UploadKind": {
+        "type": "string",
+        "enum": [
+          "checkpoint",
+          "final"
+        ]
+      },
+      "UploadRequest": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/upload`.",
+        "required": [
+          "round",
+          "epoch",
+          "kind",
+          "base_sha",
+          "diff_hash",
+          "commits"
+        ],
+        "properties": {
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "kind": {
+            "$ref": "#/components/schemas/UploadKind"
+          },
+          "base_sha": {
+            "type": "string",
+            "description": "The commit the round started from (the brief's `base_sha`)."
+          },
+          "diff_hash": {
+            "type": "string",
+            "description": "[`diff_hash`] of `commits`."
+          },
+          "commits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UploadCommit"
+            }
+          }
+        }
+      },
+      "Verdict": {
+        "type": "string",
+        "description": "What the gate decided.",
+        "enum": [
+          "accepted",
+          "held",
+          "refused"
+        ]
+      },
+      "Where": {
+        "type": "string",
+        "description": "`POST /api/runs/{run_id}/local/where` (and Give to CoderHelm's choice).",
+        "enum": [
+          "local",
+          "cloud",
+          "wait_for_machine"
+        ]
+      },
+      "WhereRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/runs/{run_id}/local/where`.",
+        "required": [
+          "where"
+        ],
+        "properties": {
+          "where": {
+            "$ref": "#/components/schemas/Where"
+          }
+        }
+      },
+      "WipeReason": {
+        "type": "string",
+        "enum": [
+          "device_revoked",
+          "member_removed",
+          "local_runs_off"
+        ]
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "Local runs",
+      "description": "The dashboard's local runs screens: a person's machines and settings, the team's policy, a run's local side."
+    },
+    {
+      "name": "Runner",
+      "description": "What the CoderHelm runner on a person's machine calls, with its own token."
+    }
+  ]
+}

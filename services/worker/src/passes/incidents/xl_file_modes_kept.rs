@@ -596,6 +596,13 @@ fn a_new_file_a_build_left_executable_is_committed_executable() {
             }
         }
     }
+    // The landing of a round written on a person's machine writes the
+    // lockfiles a build wrote through the Git Data API (to a hidden ref,
+    // before any branch), with the archive's modes.
+    let land = include_str!("../local_run/land.rs");
+    assert!(land.contains(".run_codegen("));
+    assert_eq!(land.matches("git_mode::archive_sources(").count(), 1);
+    running.retain(|n| n != "land.rs");
     running.sort();
     let mut named: Vec<String> = callers.iter().map(|(n, _, _)| n.to_string()).collect();
     named.sort();

@@ -97,6 +97,7 @@ pub mod knowledge_sources;
 pub mod knowledge_tokens;
 pub mod learning;
 pub mod link_intent;
+pub mod local_runs;
 pub mod log_analyzer;
 pub mod log_findings;
 pub mod mcp_oauth;

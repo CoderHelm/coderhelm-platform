@@ -631,6 +631,13 @@ Return ONLY the markdown body text."#,
     // use, which neither changes them nor says how it stays compatible,
     // says so in its description (`xrepo`).
     let full_body = super::xrepo::with_compat(state, msg, plan, &diff, &full_body, run_id).await;
+    // Work written on a person's machine says so first, and keeps their
+    // commits (they are its author; CoderHelm checked them before push).
+    let local_by = super::local_run::land::written_by(state, &msg.team_id, run_id).await;
+    let full_body = match &local_by {
+        Some((person, trust)) => super::local_run::land::with_lead(&full_body, person, trust),
+        None => full_body,
+    };
 
     // The PR title and squash commit follow the team's templates.
     let conventions = super::load_git_conventions(state, &msg.team_id, &msg.ticket_id).await;
@@ -744,7 +751,7 @@ Return ONLY the markdown body text."#,
         } else {
             squash_msg
         };
-        if proof.keep_commits {
+        if proof.keep_commits || local_by.is_some() {
             info!(
                 branch,
                 "Keeping the branch's commits: it carries a labelled follow-up commit"

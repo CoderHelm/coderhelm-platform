@@ -23,6 +23,8 @@ use serde::Serialize;
 /// enum differ, so the gateway's "can it be read?" answer is the worker's.
 pub const WORKER_MESSAGE_TYPES: &[&str] = &[
     "ticket",
+    "LocalLand",
+    "LocalTick",
     "relay_retry",
     "relay_replay",
     "billing_event",

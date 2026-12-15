@@ -200,7 +200,7 @@ impl Tool {
         }
     }
 
-    fn listing(&self) -> Value {
+    pub fn listing(&self) -> Value {
         json!({
             "name": self.name,
             "title": self.title,
@@ -1825,7 +1825,7 @@ async fn for_you_nudge(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult 
     .map_err(from_call)
 }
 
-async fn run_tool(api: &McpApi, c: &McpCaller, name: &str, args: &Value) -> ToolResult {
+pub(crate) async fn run_tool(api: &McpApi, c: &McpCaller, name: &str, args: &Value) -> ToolResult {
     match name {
         "list_runs" => list_runs(api, c, args).await,
         "get_run" => get_run(api, c, args).await,
@@ -1931,11 +1931,11 @@ pub fn insufficient_scope(needed: &'static str) -> Response {
     res
 }
 
-fn rpc_result(id: &Value, result: Value) -> Response {
+pub(crate) fn rpc_result(id: &Value, result: Value) -> Response {
     Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
 }
 
-fn rpc_error(status: StatusCode, id: &Value, code: i64, message: &str) -> Response {
+pub(crate) fn rpc_error(status: StatusCode, id: &Value, code: i64, message: &str) -> Response {
     (
         status,
         Json(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })),
@@ -1977,7 +1977,7 @@ pub fn tools_list() -> Value {
 /// The person behind a connection (or a knowledge key's maker), from their
 /// member record now. `None` when they are no longer an active member of
 /// its team.
-async fn member_claims(
+pub(crate) async fn member_claims(
     state: &AppState,
     team_id: &str,
     user_id: &str,
@@ -2268,7 +2268,7 @@ async fn lookup_call(
 }
 
 /// Runs a knowledge tool for `reader`, after its call is in the team's log.
-async fn knowledge_call(
+pub(crate) async fn knowledge_call(
     state: &AppState,
     id: &Value,
     claims: &Claims,
@@ -2376,6 +2376,14 @@ pub async fn post(
     let Some(token) = credential(&headers) else {
         return unauthorized(None);
     };
+    // A local run's token: its own checks and its own tools.
+    if let Some(run) = crate::routes::local_runs::token::read_run(
+        token,
+        &state.secrets.jwt_secret,
+        chrono::Utc::now().timestamp().max(0) as u64,
+    ) {
+        return crate::routes::local_runs::mcp::post(&state, &api, run, &body).await;
+    }
     let caller = match authenticate(&state, token).await {
         Ok(c) => c,
         Err(r) => return r,

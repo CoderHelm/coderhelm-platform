@@ -1486,6 +1486,7 @@ mod link_checks;
 /// only the lines the change needs.
 pub mod live_guard;
 pub mod live_sources;
+pub(crate) mod local_run;
 pub mod log_autofix;
 pub mod log_evidence;
 mod log_fix_checks;
@@ -4976,6 +4977,22 @@ async fn run_passes(
             _ => own_branch,
         }
     };
+
+    // --- Where the run goes: the assignee's machine or the cloud ---
+    // Decided once, after the plan and before any code (`local_run`). A
+    // machine takes the run from here: this step ends, and the cloud goes
+    // on only if the machine doesn't.
+    if !can_skip_implement
+        && plan_result.repo_tasks.is_empty()
+        && dep_run.is_none()
+        && !common::security_fixes::is_ticket(&msg.ticket_id)
+        && local_run::hand_off::at_plan(state, msg, run_id, &github, &plan_result, &branch_name)
+            .await
+            == local_run::hand_off::HandOff::Local
+    {
+        close_memory(state, agent_memory.take()).await;
+        return Ok(());
+    }
 
     // --- Steps: a run continues while its steps make progress ---
     // A step resumes where the last one handed off (a gate after implement,

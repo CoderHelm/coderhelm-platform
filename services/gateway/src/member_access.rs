@@ -80,6 +80,14 @@ pub async fn end_for_member(
     ended
 }
 
+/// A removed member's machines (local runs): every one of their devices
+/// is removed with reason `member_removed`, which moves their runs to the
+/// cloud, ends their run tokens with the lease, and wipes each machine at
+/// its next contact.
+pub async fn end_runners(state: &crate::AppState, team_id: &str, user_id: &str, by: &str) {
+    crate::routes::local_runs::runner::remove_person_devices(state, team_id, user_id, by).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

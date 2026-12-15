@@ -1,0 +1,484 @@
+//! Where a started run goes: the assignee decides.
+//!
+//! What starts a run is unchanged: the CoderHelm label, or Give to
+//! CoderHelm. Assigning a ticket never starts anything. Once a run is
+//! started, its assignee's machine takes it when all of these hold:
+//!
+//! 1. the team's `local_runs` flag is on and its policy is not `off`, and
+//!    the kill switch is not on;
+//! 2. the assignee is a linked member the policy allows, for a repository
+//!    the policy allows, with a linked GitHub login that can read it;
+//! 3. the assignee turned "Run my tickets on my machine" on and picked the
+//!    repository;
+//! 4. one of their machines is ready: heard from in the last 60 seconds, no
+//!    readiness problem, the repository ready there, a free slot, an
+//!    allowed Claude Code and runner version and credential kind.
+//!
+//! When 1 to 3 hold but no machine is ready right now because it is
+//! offline (asleep, closed), the run waits for it by the team's fallback
+//! (10 minutes, then the cloud, by default). A machine that reported a
+//! problem is skipped at once: the cloud, `runner_not_ready`. Everything
+//! else is a cloud run, as today, with the reason recorded.
+
+use runner_api::machines::{Executor, PersonSettings, PreferredMachine, RouteReason};
+use runner_api::policy::LocalRunsPolicy;
+use runner_api::{AuthKind, Readiness};
+
+/// A machine is online when heard from within this many seconds.
+pub const ONLINE_SECS: i64 = 60;
+
+/// A machine as the router sees it (from its last heartbeat).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Machine {
+    pub device_id: String,
+    /// Epoch seconds of the last heartbeat.
+    pub last_seen: i64,
+    pub readiness: Vec<Readiness>,
+    /// Repositories ready on it (`owner/name`, lowercase).
+    pub ready_repos: Vec<String>,
+    /// Repositories picked but not ready on it.
+    pub unready_repos: Vec<String>,
+    pub free_slots: u32,
+    /// Paused on the machine or from the dashboard.
+    pub paused: bool,
+    pub removed: bool,
+    pub claude_version: String,
+    pub runner_version: String,
+    pub auth: AuthKind,
+    /// Runs it holds or has been offered now.
+    pub busy: u32,
+}
+
+/// The assignee, as a member.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Assignee {
+    pub user_id: String,
+    pub role: String,
+    pub github_linked: bool,
+    /// Their GitHub access lets them read the repository.
+    pub can_read: bool,
+}
+
+/// A person's one-off choice on Give to CoderHelm, or on the run page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Override {
+    Local,
+    Cloud,
+}
+
+/// Everything the decision reads.
+#[derive(Debug, Clone, Default)]
+pub struct Input<'a> {
+    pub kill_switch: bool,
+    pub policy: Option<&'a LocalRunsPolicy>,
+    /// `owner/name`.
+    pub repo: &'a str,
+    /// The ticket's assignee's display name, as the tracker says it.
+    pub assignee_name: &'a str,
+    /// The assignee as a linked member; `None` when unassigned or unlinked.
+    pub assignee: Option<Assignee>,
+    pub settings: Option<&'a PersonSettings>,
+    pub machines: &'a [Machine],
+    pub over: Option<Override>,
+    /// Who made the override: an override to local counts only from the
+    /// assignee.
+    pub override_by_assignee: bool,
+    pub now: i64,
+}
+
+/// Where the run goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    pub executor: Executor,
+    pub reason: RouteReason,
+    /// The machine to offer to now (local and ready).
+    pub device: Option<String>,
+    /// Local, but no machine is ready now: wait this many minutes for one
+    /// (`None` under `wait`: until the team's longest hold), then the cloud.
+    pub wait_minutes: Option<Option<u32>>,
+}
+
+impl Decision {
+    fn cloud(reason: RouteReason) -> Self {
+        Decision {
+            executor: Executor::Cloud,
+            reason,
+            device: None,
+            wait_minutes: None,
+        }
+    }
+}
+
+/// A machine that could take this repository now.
+pub fn ready_for(m: &Machine, repo: &str, policy: &LocalRunsPolicy, now: i64) -> bool {
+    let repo = repo.to_ascii_lowercase();
+    !m.removed
+        && !m.paused
+        && now - m.last_seen <= ONLINE_SECS
+        && m.readiness.is_empty()
+        && m.ready_repos.contains(&repo)
+        && m.free_slots > m.busy
+        && runner_api::at_least(&m.claude_version, &policy.min_claude_version)
+        && runner_api::at_least(&m.runner_version, &policy.min_runner_version)
+        && policy.auth_allowed(m.auth)
+}
+
+/// A machine that is online but reports a problem for this repository.
+fn reports_problem(m: &Machine, repo: &str, policy: &LocalRunsPolicy, now: i64) -> bool {
+    let repo = repo.to_ascii_lowercase();
+    now - m.last_seen <= ONLINE_SECS
+        && !m.paused
+        && (!m.readiness.is_empty()
+            || m.unready_repos.contains(&repo)
+            || !runner_api::at_least(&m.claude_version, &policy.min_claude_version)
+            || !runner_api::at_least(&m.runner_version, &policy.min_runner_version)
+            || !policy.auth_allowed(m.auth))
+}
+
+/// True when the tracker's assignee is CoderHelm itself.
+pub fn coderhelm_assignee(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("coderhelm")
+}
+
+/// The decision.
+pub fn decide(i: &Input<'_>) -> Decision {
+    if coderhelm_assignee(i.assignee_name) {
+        return Decision::cloud(RouteReason::CoderhelmAssignee);
+    }
+    if i.over == Some(Override::Cloud) {
+        return Decision::cloud(RouteReason::OverrideCloud);
+    }
+    let policy = match i.policy {
+        Some(p) if p.on() && !i.kill_switch => p,
+        _ => return Decision::cloud(RouteReason::LocalRunsOff),
+    };
+    if !policy.isolation.available() {
+        return Decision::cloud(RouteReason::PolicyDenied);
+    }
+    let Some(who) = &i.assignee else {
+        return Decision::cloud(RouteReason::Unassigned);
+    };
+    if !policy.repo_allowed(i.repo)
+        || !policy.person_allowed(&who.user_id, &who.role)
+        || !who.github_linked
+        || !who.can_read
+    {
+        return Decision::cloud(RouteReason::PolicyDenied);
+    }
+    let local_asked = i.over == Some(Override::Local) && i.override_by_assignee;
+    let settings_on = i.settings.is_some_and(|s| {
+        s.on && !s.paused
+            && (s.repos.is_empty() || s.repos.iter().any(|r| r.eq_ignore_ascii_case(i.repo)))
+    });
+    if !settings_on && !local_asked {
+        return Decision::cloud(RouteReason::NoRunner);
+    }
+    let live: Vec<&Machine> = i.machines.iter().filter(|m| !m.removed).collect();
+    if live.is_empty() {
+        return Decision::cloud(RouteReason::NoRunner);
+    }
+    let reason = if local_asked {
+        RouteReason::OverrideLocal
+    } else {
+        RouteReason::AssigneeRunner
+    };
+    // The person's preferred ready machine: the first ready one in their
+    // order, or the one heard from last.
+    let ready: Vec<&&Machine> = live
+        .iter()
+        .filter(|m| ready_for(m, i.repo, policy, i.now))
+        .collect();
+    let picked = match i.settings.map(|s| &s.preferred_machine) {
+        Some(PreferredMachine::InOrder { order }) => order
+            .iter()
+            .find_map(|id| ready.iter().find(|m| &m.device_id == id).copied())
+            .or_else(|| ready.iter().max_by_key(|m| m.last_seen).copied()),
+        _ => ready.iter().max_by_key(|m| m.last_seen).copied(),
+    };
+    if let Some(m) = picked {
+        return Decision {
+            executor: Executor::Local,
+            reason,
+            device: Some(m.device_id.clone()),
+            wait_minutes: None,
+        };
+    }
+    // Every online machine says it can't: no waiting.
+    let online: Vec<&&Machine> = live
+        .iter()
+        .filter(|m| i.now - m.last_seen <= ONLINE_SECS && !m.paused)
+        .collect();
+    if !online.is_empty()
+        && online
+            .iter()
+            .all(|m| reports_problem(m, i.repo, policy, i.now))
+    {
+        return Decision::cloud(RouteReason::RunnerNotReady);
+    }
+    // Offline or busy: wait for it by the person's choice for that machine
+    // (the preferred one), else the team's fallback.
+    let own = i.settings.and_then(|s| {
+        let first = match &s.preferred_machine {
+            PreferredMachine::InOrder { order } => order.first().cloned(),
+            PreferredMachine::LastUsed => live
+                .iter()
+                .max_by_key(|m| m.last_seen)
+                .map(|m| m.device_id.clone()),
+        }?;
+        s.machine_offline.get(&first).copied()
+    });
+    let wait = match own {
+        Some(f) => LocalRunsPolicy {
+            fallback: f,
+            ..policy.clone()
+        }
+        .wait_minutes(),
+        None => policy.wait_minutes(),
+    };
+    match wait {
+        Some(0) => Decision::cloud(RouteReason::AssigneeOfflineWaited),
+        w => Decision {
+            executor: Executor::Local,
+            reason,
+            device: None,
+            wait_minutes: Some(w),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use runner_api::policy::{Fallback, Mode};
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn policy() -> LocalRunsPolicy {
+        LocalRunsPolicy {
+            mode: Mode::Allow,
+            ..Default::default()
+        }
+    }
+
+    fn settings() -> PersonSettings {
+        PersonSettings {
+            on: true,
+            repos: vec!["larkspur/checkout".into()],
+            ..Default::default()
+        }
+    }
+
+    fn machine(id: &str, seen_ago: i64) -> Machine {
+        Machine {
+            device_id: id.into(),
+            last_seen: NOW - seen_ago,
+            ready_repos: vec!["larkspur/checkout".into()],
+            free_slots: 1,
+            claude_version: "2.1.352".into(),
+            runner_version: "0.1.0".into(),
+            auth: AuthKind::PersonalPlan,
+            ..Default::default()
+        }
+    }
+
+    fn priya() -> Assignee {
+        Assignee {
+            user_id: "USER#priya".into(),
+            role: "member".into(),
+            github_linked: true,
+            can_read: true,
+        }
+    }
+
+    fn input<'a>(
+        p: &'a LocalRunsPolicy,
+        s: &'a PersonSettings,
+        machines: &'a [Machine],
+    ) -> Input<'a> {
+        Input {
+            policy: Some(p),
+            repo: "Larkspur/Checkout",
+            assignee_name: "Priya Raman",
+            assignee: Some(priya()),
+            settings: Some(s),
+            machines,
+            now: NOW,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_assignees_ready_machine_takes_it() {
+        let (p, s) = (policy(), settings());
+        let ms = [machine("old", 50), machine("new", 5)];
+        let d = decide(&input(&p, &s, &ms));
+        assert_eq!(d.executor, Executor::Local);
+        assert_eq!(d.reason, RouteReason::AssigneeRunner);
+        assert_eq!(d.device.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn everything_else_is_the_cloud_with_its_reason() {
+        let (p, s) = (policy(), settings());
+        let ms = [machine("d", 5)];
+        let mut i = input(&p, &s, &ms);
+        i.policy = None;
+        assert_eq!(decide(&i).reason, RouteReason::LocalRunsOff);
+        let mut i = input(&p, &s, &ms);
+        i.kill_switch = true;
+        assert_eq!(decide(&i).reason, RouteReason::LocalRunsOff);
+        let mut i = input(&p, &s, &ms);
+        i.assignee = None;
+        assert_eq!(decide(&i).reason, RouteReason::Unassigned);
+        let mut i = input(&p, &s, &ms);
+        i.assignee_name = "CoderHelm";
+        assert_eq!(decide(&i).reason, RouteReason::CoderhelmAssignee);
+        let mut i = input(&p, &s, &ms);
+        i.over = Some(Override::Cloud);
+        assert_eq!(decide(&i).reason, RouteReason::OverrideCloud);
+        // No GitHub link, or can't read: the policy's refusal.
+        let mut i = input(&p, &s, &ms);
+        i.assignee = Some(Assignee {
+            github_linked: false,
+            ..priya()
+        });
+        assert_eq!(decide(&i).reason, RouteReason::PolicyDenied);
+        let mut i = input(&p, &s, &ms);
+        i.assignee = Some(Assignee {
+            can_read: false,
+            ..priya()
+        });
+        assert_eq!(decide(&i).reason, RouteReason::PolicyDenied);
+        let off = PersonSettings {
+            on: false,
+            ..settings()
+        };
+        assert_eq!(decide(&input(&p, &off, &ms)).reason, RouteReason::NoRunner);
+        assert_eq!(decide(&input(&p, &s, &[])).reason, RouteReason::NoRunner);
+        let only_web = LocalRunsPolicy {
+            repos: vec!["larkspur/web".into()],
+            ..policy()
+        };
+        assert_eq!(
+            decide(&input(&only_web, &s, &ms)).reason,
+            RouteReason::PolicyDenied
+        );
+    }
+
+    #[test]
+    fn a_machine_with_a_problem_is_skipped_at_once() {
+        let (p, s) = (policy(), settings());
+        let mut m = machine("d", 5);
+        m.readiness = vec![Readiness::ClaudeSignedOut];
+        let d = decide(&input(&p, &s, std::slice::from_ref(&m)));
+        assert_eq!(d.executor, Executor::Cloud);
+        assert_eq!(d.reason, RouteReason::RunnerNotReady);
+        let mut old = machine("d", 5);
+        old.claude_version = "2.1.200".into();
+        let p2 = LocalRunsPolicy {
+            min_claude_version: "2.1.330".into(),
+            ..policy()
+        };
+        assert_eq!(
+            decide(&input(&p2, &s, &[old])).reason,
+            RouteReason::RunnerNotReady
+        );
+        let p3 = LocalRunsPolicy {
+            allowed_auth: vec![AuthKind::OrgPlan],
+            ..policy()
+        };
+        assert_eq!(
+            decide(&input(&p3, &s, &[machine("d", 5)])).reason,
+            RouteReason::RunnerNotReady
+        );
+    }
+
+    #[test]
+    fn an_offline_machine_is_waited_for_by_the_fallback() {
+        let (p, s) = (policy(), settings());
+        let ms = [machine("d", 600)];
+        let d = decide(&input(&p, &s, &ms));
+        assert_eq!(d.executor, Executor::Local);
+        assert_eq!(d.device, None);
+        assert_eq!(d.wait_minutes, Some(Some(10)));
+        let now_cloud = LocalRunsPolicy {
+            fallback: Fallback::CloudNow,
+            ..policy()
+        };
+        let d = decide(&input(&now_cloud, &s, &ms));
+        assert_eq!(d.executor, Executor::Cloud);
+        assert_eq!(d.reason, RouteReason::AssigneeOfflineWaited);
+        let wait = LocalRunsPolicy {
+            fallback: Fallback::Wait,
+            ..policy()
+        };
+        assert_eq!(decide(&input(&wait, &s, &ms)).wait_minutes, Some(None));
+        // A busy machine is waited for too (queued, one at a time).
+        let mut busy = machine("d", 5);
+        busy.busy = 1;
+        let d = decide(&input(&p, &s, &[busy]));
+        assert_eq!((d.executor, d.device), (Executor::Local, None));
+    }
+
+    #[test]
+    fn a_fresh_person_is_on_for_every_repo_their_machine_has_ready() {
+        // Nothing saved yet: on, every repository the machine reports ready.
+        let fresh = PersonSettings::default();
+        assert!(fresh.on);
+        assert!(fresh.repos.is_empty());
+        let p = policy();
+        let ms = [machine("d", 5)];
+        let d = decide(&input(&p, &fresh, &ms));
+        assert_eq!(
+            (d.executor, d.device.as_deref()),
+            (Executor::Local, Some("d"))
+        );
+        // A repository the machine doesn't have ready waits, as any other.
+        let mut i = input(&p, &fresh, &ms);
+        i.repo = "larkspur/web";
+        assert_eq!(decide(&i).device, None);
+    }
+
+    #[test]
+    fn the_preferred_machine_and_its_offline_choice() {
+        let p = policy();
+        let mut s = settings();
+        s.preferred_machine = PreferredMachine::InOrder {
+            order: vec!["desk".into(), "laptop".into()],
+        };
+        let ms = [machine("laptop", 1), machine("desk", 30)];
+        assert_eq!(decide(&input(&p, &s, &ms)).device.as_deref(), Some("desk"));
+        // The desk machine is off: its own choice is the cloud at once.
+        s.machine_offline
+            .insert("desk".into(), runner_api::policy::Fallback::CloudNow);
+        let off = [machine("desk", 900)];
+        assert_eq!(decide(&input(&p, &s, &off)).executor, Executor::Cloud);
+        // Container isolation can't run on machines yet: the cloud.
+        let c = LocalRunsPolicy {
+            isolation: runner_api::policy::Isolation::Container,
+            ..policy()
+        };
+        assert_eq!(
+            decide(&input(&c, &settings(), &ms)).reason,
+            RouteReason::PolicyDenied
+        );
+    }
+
+    #[test]
+    fn only_the_assignee_can_send_it_to_their_machine() {
+        let p = policy();
+        let off = PersonSettings {
+            on: false,
+            ..settings()
+        };
+        let ms = [machine("d", 5)];
+        let mut i = input(&p, &off, &ms);
+        i.over = Some(Override::Local);
+        i.override_by_assignee = false;
+        assert_eq!(decide(&i).executor, Executor::Cloud);
+        i.override_by_assignee = true;
+        let d = decide(&i);
+        assert_eq!(d.executor, Executor::Local);
+        assert_eq!(d.reason, RouteReason::OverrideLocal);
+    }
+}

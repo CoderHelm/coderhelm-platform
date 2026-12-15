@@ -404,6 +404,8 @@ pub mod host_steps;
 pub mod jira_text;
 /// A lockfile out of sync with its manifest: read from a log, repaired by
 /// code with the package manager's own command, never written by a model.
+/// Local runs: tickets that run on their assignee's own machine.
+pub mod local_runs;
 pub mod lockfile_sync;
 /// Anthropic API or Amazon Bedrock, and Bedrock's model ids.
 pub mod model_provider;

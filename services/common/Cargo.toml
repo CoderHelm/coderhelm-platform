@@ -5,6 +5,8 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
+# local_runs: the wire contract shared with the runner
+runner-api = { path = "../runner-api" }
 sha2 = "0.10"
 # unsubscribe: signed links in emails
 hmac = "0.12"

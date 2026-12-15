@@ -76,6 +76,9 @@ pub fn shape(kind: RewardKind, value: f64) -> f64 {
         RewardKind::CiFixRounds => (v / CI_ROUNDS_FULL).clamp(0.0, 1.0),
         // Fast merges earn a little; slow ones earn nothing, never a penalty.
         RewardKind::TimeToMerge => (1.0 - v / MERGE_BONUS_HOURS).clamp(0.0, 1.0),
+        // A rating counts in full unless it says less: the person whose own
+        // machine did the work rates at half (`local_runs` ratings).
+        RewardKind::RatingUp | RewardKind::RatingDown if v > 0.0 && v < 1.0 => v,
         _ => 1.0,
     }
 }

@@ -1,0 +1,792 @@
+//! One claimed round, from the clone to `finish`.
+//!
+//! Clone (the runner's own git, with the clone token through GIT_ASKPASS),
+//! a worktree at `base_sha`, the profile and MCP config written fresh,
+//! the MCP bridge on its socket, then `claude -p` in the worktree with the
+//! prompt on stdin. Its stream is parsed in memory into progress; local
+//! limits stop it. At the end: commit, a `diff` summary, the upload
+//! (checkpoint or final), `finish`, and cleanup of the worktree and the
+//! session files Claude Code left.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use runner_api::machines::AllowedCommand;
+use runner_api::poll::TeamState;
+use runner_api::progress::Summary;
+use runner_api::run::{Claimed, FinishRequest, Outcome};
+use runner_api::upload::{UploadKind, Verdict};
+use runner_api::Readiness;
+use serde::{Deserialize, Serialize};
+
+use crate::api::{Api, ApiError};
+use crate::outbox::{Buffer, Outbox};
+use crate::{claude, git, home, keystore, log, mcp, profile, prompt, stream, upload};
+
+/// What the daemon tells a running round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signal {
+    /// The team or the person stopped it: checkpoint, finish `stopped`.
+    Stop,
+    /// The kill switch: stop now, checkpoint, finish `stopped`.
+    Paused,
+    /// The lease moved: kill, delete, send nothing more.
+    EpochMoved,
+    /// The machine wipes: kill, send nothing.
+    Wipe,
+}
+
+/// A round as the daemon sees it while it runs.
+pub struct Shared {
+    pub run_id: String,
+    pub ticket_key: String,
+    pub repo: String,
+    pub round: u32,
+    pub epoch: AtomicU64,
+    pub token: Arc<Mutex<String>>,
+    pub signal: Mutex<Option<Signal>>,
+    pub alive: AtomicBool,
+    pub done: AtomicBool,
+    pub acked_seq: AtomicU64,
+    pub started: Instant,
+    /// The plan task last reported, for `coderhelm status`.
+    pub task: Mutex<String>,
+}
+
+impl Shared {
+    pub fn signal(&self, s: Signal) {
+        let mut g = self.signal.lock().unwrap_or_else(|e| e.into_inner());
+        // EpochMoved and Wipe outrank the others.
+        if !matches!(*g, Some(Signal::EpochMoved | Signal::Wipe)) {
+            *g = Some(s);
+        }
+    }
+    fn current(&self) -> Option<Signal> {
+        *self.signal.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The run's journal, for recovery after a crash or reboot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Journal {
+    pub run_id: String,
+    pub round: u32,
+    pub epoch: u64,
+    pub repo: String,
+    pub worktree: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub pgid: i32,
+}
+
+pub fn journal_path(run_id: &str) -> PathBuf {
+    home::runs_state_dir().join(run_id).join("journal.json")
+}
+
+pub fn write_journal(j: &Journal) {
+    if let Ok(b) = serde_json::to_vec(j) {
+        let _ = home::write_private(&journal_path(&j.run_id), &b);
+    }
+}
+
+/// How the round ended on the machine, before upload and finish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct End {
+    pub outcome: Outcome,
+    pub code: &'static str,
+    pub resets_at: String,
+    pub readiness: Option<Readiness>,
+    /// Upload what's there: `None` none, `Some(kind)`.
+    pub upload: Option<UploadKind>,
+}
+
+impl End {
+    fn new(outcome: Outcome, code: &'static str, upload: Option<UploadKind>) -> End {
+        End {
+            outcome,
+            code,
+            resets_at: String::new(),
+            readiness: None,
+            upload,
+        }
+    }
+}
+
+/// The local limits, decided from the parser's state.
+pub fn local_limit(p: &stream::Parser) -> Option<End> {
+    if let Some(resets_at) = &p.limit_rejected {
+        let mut e = End::new(Outcome::Limit, "R-PLAN-LIMIT", Some(UploadKind::Checkpoint));
+        e.resets_at = resets_at.clone();
+        e.readiness = Some(Readiness::PlanLimit);
+        return Some(e);
+    }
+    if p.auth_failed {
+        let mut e = End::new(
+            Outcome::NotReady,
+            "R-CLAUDE-SIGNED-OUT",
+            Some(UploadKind::Checkpoint),
+        );
+        e.readiness = Some(Readiness::ClaudeSignedOut);
+        return Some(e);
+    }
+    if let Some((_, n)) = p.worst_denials() {
+        if n >= 5 {
+            return Some(End::new(
+                Outcome::Stopped,
+                "R-DENIALS",
+                Some(UploadKind::Checkpoint),
+            ));
+        }
+    }
+    if p.repeated_failure() >= 3 {
+        return Some(End::new(
+            Outcome::Stopped,
+            "R-SAME-FAILURE",
+            Some(UploadKind::Checkpoint),
+        ));
+    }
+    None
+}
+
+/// The end of a round whose Claude exited by itself.
+pub fn natural_end(p: &stream::Parser, asked: bool, stderr: &str) -> End {
+    if asked {
+        return End::new(Outcome::Parked, "", Some(UploadKind::Checkpoint));
+    }
+    if let Some(e) = local_limit(p) {
+        return e;
+    }
+    match &p.result {
+        None => {
+            let low = stderr.to_ascii_lowercase();
+            if low.contains("sandbox") {
+                let mut e = End::new(Outcome::NotReady, "R-SANDBOX-UNAVAILABLE", None);
+                e.readiness = Some(Readiness::SandboxUnavailable);
+                e
+            } else if low.contains("log in") || low.contains("login") || low.contains("not logged")
+            {
+                let mut e = End::new(Outcome::NotReady, "R-CLAUDE-SIGNED-OUT", None);
+                e.readiness = Some(Readiness::ClaudeSignedOut);
+                e
+            } else {
+                End::new(
+                    Outcome::Failed,
+                    "R-CLAUDE-EXITED",
+                    Some(UploadKind::Checkpoint),
+                )
+            }
+        }
+        Some(r) if r.subtype == "success" && !r.is_error => {
+            End::new(Outcome::Done, "", Some(UploadKind::Final))
+        }
+        Some(r) if r.subtype == "error_max_turns" => End::new(
+            Outcome::Stopped,
+            "R-MAX-TURNS",
+            Some(UploadKind::Checkpoint),
+        ),
+        Some(_) => End::new(
+            Outcome::Failed,
+            "R-CLAUDE-ERROR",
+            Some(UploadKind::Checkpoint),
+        ),
+    }
+}
+
+/// Kills Claude's whole process group.
+fn kill_group(child: &mut Child) {
+    let pid = child.id() as i32;
+    // SAFETY: signalling our own child's process group.
+    unsafe {
+        libc::kill(-pid, libc::SIGTERM);
+    }
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // SAFETY: as above.
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
+    let _ = child.wait();
+}
+
+/// Deletes what Claude Code keeps for a session in the CoderHelm folder.
+pub fn clean_session(session_id: &str) {
+    let dir = home::claude_dir();
+    if !session_id.is_empty() && !session_id.contains('/') && !session_id.contains("..") {
+        home::remove(&dir.join("file-history").join(session_id));
+    }
+    home::remove(&dir.join("shell-snapshots"));
+}
+
+/// Everything a round needs from the daemon.
+pub struct Ctx {
+    pub api: Arc<Api>,
+    pub device_id: String,
+    pub team: TeamState,
+    pub allowed: Vec<AllowedCommand>,
+    pub runner_bin: PathBuf,
+    pub cfg: home::Config,
+}
+
+/// Runs one claimed round to its finish. Never panics the daemon.
+pub fn run(ctx: Ctx, claimed: Claimed, shared: Arc<Shared>) {
+    let run_id = claimed.run_id.clone();
+    log::event(
+        "run_start",
+        &[("run", &run_id), ("round", &claimed.round.to_string())],
+    );
+    let end = work(&ctx, &claimed, &shared);
+    log::event("run_end", &[("run", &run_id), ("code", end.code)]);
+    shared.alive.store(false, Ordering::SeqCst);
+    shared.done.store(true, Ordering::SeqCst);
+}
+
+fn finish(ctx: &Ctx, c: &Claimed, shared: &Shared, e: &End) {
+    let req = FinishRequest {
+        round: c.round,
+        epoch: shared.epoch.load(Ordering::SeqCst),
+        outcome: e.outcome,
+        code: e.code.to_string(),
+        resets_at: e.resets_at.clone(),
+        readiness: e.readiness,
+    };
+    for i in 0..5 {
+        match ctx.api.finish(&ctx.device_id, &c.run_id, &req) {
+            Ok(f) => {
+                log::event("finished", &[("run", &c.run_id), ("next", &f.next)]);
+                return;
+            }
+            Err(err) if err.transient() => std::thread::sleep(Duration::from_secs(5 * (i + 1))),
+            Err(err) => {
+                log::event(
+                    "finish_failed",
+                    &[("run", &c.run_id), ("error", &err.code())],
+                );
+                return;
+            }
+        }
+    }
+}
+
+/// Commits, posts the diff summary, uploads. Returns the gate's verdict.
+fn upload_work(
+    ctx: &Ctx,
+    c: &Claimed,
+    shared: &Shared,
+    worktree: &Path,
+    ob: &mut Outbox,
+    kind: UploadKind,
+) -> Result<Option<Verdict>, ApiError> {
+    let msg = match kind {
+        UploadKind::Final => format!("{}: finish the round", c.brief.ticket_key),
+        UploadKind::Checkpoint => format!("{}: checkpoint", c.brief.ticket_key),
+    };
+    let _ = git::commit_all(worktree, &msg);
+    let commits = upload::commits(worktree, &c.brief.base_sha).unwrap_or_default();
+    if commits.is_empty() {
+        return Ok(None);
+    }
+    let req = upload::request(
+        c.round,
+        shared.epoch.load(Ordering::SeqCst),
+        kind,
+        &c.brief.base_sha,
+        commits,
+    );
+    ob.push(
+        Summary::Diff {
+            hash: req.diff_hash.clone(),
+            files: upload::file_count(&req.commits),
+        },
+        true,
+    );
+    post_all(ctx, c, ob)?;
+    let mut last = ApiError::Net("not tried".into());
+    for i in 0..4 {
+        match ctx.api.upload(&ctx.device_id, &c.run_id, &req) {
+            Ok(a) => {
+                log::event(
+                    "uploaded",
+                    &[
+                        ("run", &c.run_id),
+                        ("verdict", &format!("{:?}", a.verdict).to_lowercase()),
+                        ("notes", &a.notes.len().to_string()),
+                    ],
+                );
+                return Ok(Some(a.verdict));
+            }
+            Err(e) if e.transient() => {
+                last = e;
+                std::thread::sleep(Duration::from_secs(5 * (i + 1)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
+fn post_all(ctx: &Ctx, c: &Claimed, ob: &mut Outbox) -> Result<(), ApiError> {
+    let mut last = Ok(());
+    for i in 0..4 {
+        last = ob.flush(|p| ctx.api.events(&ctx.device_id, &c.run_id, p));
+        match &last {
+            Ok(()) => return Ok(()),
+            Err(e) if e.transient() => std::thread::sleep(Duration::from_secs(3 * (i + 1))),
+            Err(_) => return last,
+        }
+    }
+    last
+}
+
+fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
+    let b = &c.brief;
+    let worktree = home::work_dir().join(&c.run_id);
+    let run_dir = home::run_dir().join(&c.run_id);
+    let key = match keystore::buffer_key() {
+        Ok(k) => k,
+        Err(_) => {
+            let e = End::new(Outcome::NotReady, "R-KEYSTORE", None);
+            finish(ctx, c, shared, &e);
+            return e;
+        }
+    };
+    let mut ob = Outbox::new(
+        Buffer::open(&c.run_id, c.round, c.epoch, key),
+        c.round,
+        c.epoch,
+    );
+
+    // The clone and the worktree.
+    let cleanup = |worktree: &Path| {
+        let _ = git::remove_worktree(&home::clone_dir(&b.repo), worktree);
+        home::remove(&home::run_dir().join(&c.run_id));
+        home::remove(&home::runs_state_dir().join(&c.run_id));
+        if !ctx.team.keep_clones {
+            home::remove(&home::clone_dir(&b.repo));
+        }
+    };
+    if !git::url_ok(&c.clone.url, &b.repo)
+        || b.repo.split('/').count() != 2
+        || b.repo.contains("..")
+    {
+        let e = End::new(Outcome::Failed, "R-CLONE-URL", None);
+        finish(ctx, c, shared, &e);
+        return e;
+    }
+    let pass = match git::Askpass::new(&c.clone.username, &c.clone.token) {
+        Ok(p) => p,
+        Err(_) => {
+            let e = End::new(Outcome::NotReady, "R-DISK", None);
+            finish(ctx, c, shared, &e);
+            return e;
+        }
+    };
+    let mut clone = Err(git::GitError { class: "failed" });
+    for i in 0..3 {
+        clone = git::ensure_clone(&b.repo, &c.clone.url, &pass, &b.base_sha);
+        match &clone {
+            Err(e) if e.class == "network" => std::thread::sleep(Duration::from_secs(5 * (i + 1))),
+            _ => break,
+        }
+    }
+    home::remove(&pass.script);
+    let clone = match clone {
+        Ok(d) => d,
+        Err(err) => {
+            let mut e = End::new(Outcome::NotReady, "R-CLONE-FAILED", None);
+            if err.class == "clone_403" || err.class == "clone_404" {
+                e.code = "R-CLONE-403";
+                e.readiness = Some(Readiness::RepoNoAccess);
+            }
+            log::event("clone_failed", &[("run", &c.run_id), ("class", err.class)]);
+            finish(ctx, c, shared, &e);
+            return e;
+        }
+    };
+    let branch = format!("coderhelm/{}", c.run_id);
+    if git::add_worktree(&clone, &worktree, &branch, &b.base_sha).is_err() {
+        let e = End::new(Outcome::Failed, "R-WORKTREE", None);
+        finish(ctx, c, shared, &e);
+        return e;
+    }
+
+    // The profile, written fresh.
+    let mut limits = b.limits.clone();
+    for a in &ctx.allowed {
+        if a.on
+            && a.repo == b.repo
+            && profile::hard_denied(a.shape.trim_end_matches(" *")).is_none()
+        {
+            limits
+                .commands
+                .push(a.shape.trim_end_matches(" *").to_string());
+        }
+    }
+    let prof = profile::RunProfile {
+        worktree: worktree.clone(),
+        root: home::root(),
+        user_home: home::user_home(),
+        limits,
+        keep_sessions: ctx.team.keep_sessions,
+    };
+    let nonce = hex::encode(rand::random::<[u8; 16]>());
+    let settings_file = run_dir.join("settings.json");
+    let mcp_file = run_dir.join("mcp.json");
+    let wrote = home::private_dir(&run_dir).is_ok()
+        && home::write_private(&settings_file, prof.settings().to_string().as_bytes()).is_ok()
+        && home::write_private(
+            &mcp_file,
+            prof.mcp_config(
+                &ctx.runner_bin,
+                &c.run_id,
+                &nonce,
+                &mcp::socket_path(&c.run_id),
+            )
+            .to_string()
+            .as_bytes(),
+        )
+        .is_ok()
+        && home::write_private(
+            &home::claude_dir().join("settings.json"),
+            profile::base_user_settings(&home::root(), &home::user_home())
+                .to_string()
+                .as_bytes(),
+        )
+        .is_ok();
+    if !wrote {
+        cleanup(&worktree);
+        let e = End::new(Outcome::NotReady, "R-DISK", None);
+        finish(ctx, c, shared, &e);
+        return e;
+    }
+
+    // The MCP bridge.
+    let (seen_tx, seen_rx) = mpsc::channel();
+    let bridge = mcp::serve(
+        &mcp::socket_path(&c.run_id),
+        mcp::Bridge {
+            nonce,
+            token: shared.token.clone(),
+            api: ctx.api.clone(),
+            seen: seen_tx,
+        },
+    );
+    if bridge.is_err() {
+        cleanup(&worktree);
+        let e = End::new(Outcome::Failed, "R-MCP-SOCKET", None);
+        finish(ctx, c, shared, &e);
+        return e;
+    }
+
+    // Claude.
+    let Some(bin) = claude::bin() else {
+        cleanup(&worktree);
+        let mut e = End::new(Outcome::NotReady, "R-CLAUDE-MISSING", None);
+        e.readiness = Some(Readiness::ClaudeMissing);
+        finish(ctx, c, shared, &e);
+        return e;
+    };
+    let mut cmd = Command::new(&bin);
+    cmd.args(prof.args(&settings_file, &mcp_file, prompt::PROMPT_LINE))
+        .current_dir(&worktree)
+        .env_clear()
+        .envs(profile::claude_env(&ctx.cfg))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = match cmd.spawn() {
+        Ok(ch) => ch,
+        Err(_) => {
+            cleanup(&worktree);
+            let mut e = End::new(Outcome::NotReady, "R-CLAUDE-MISSING", None);
+            e.readiness = Some(Readiness::ClaudeMissing);
+            finish(ctx, c, shared, &e);
+            return e;
+        }
+    };
+    shared.alive.store(true, Ordering::SeqCst);
+    let mut journal = Journal {
+        run_id: c.run_id.clone(),
+        round: c.round,
+        epoch: c.epoch,
+        repo: b.repo.clone(),
+        worktree: worktree.to_string_lossy().into(),
+        session_id: String::new(),
+        pgid: child.id() as i32,
+    };
+    write_journal(&journal);
+    if let Some(mut stdin) = child.stdin.take() {
+        let text = prompt::build(b);
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(text.as_bytes());
+        });
+    }
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    if let Some(out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines() {
+                let Ok(l) = line else { break };
+                if line_tx.send(l).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    // Only the first 4 KB of stderr, in memory, to tell a sandbox or
+    // sign-in failure apart.
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    if let Some(mut err) = child.stderr.take() {
+        let buf = stderr_buf.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 1024];
+            while let Ok(n) = err.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let mut b = buf.lock().unwrap_or_else(|e| e.into_inner());
+                if b.len() < 4096 {
+                    b.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                }
+            }
+        });
+    }
+
+    let mut parser = stream::Parser::new(&worktree, &home::user_home());
+    let started = Instant::now();
+    let mut last_progress = Instant::now();
+    let wall = Duration::from_secs(u64::from(b.limits.wall_minutes.max(1)) * 60);
+    let stall = Duration::from_secs(u64::from(b.limits.stall_minutes.max(1)) * 60);
+    let mut asked = false;
+    let mut asked_at: Option<Instant> = None;
+    let mut stopped: Option<End> = None;
+    let mut eof = false;
+
+    loop {
+        let minutes = (started.elapsed().as_secs() / 60) as u32;
+        match line_rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(line) => {
+                for item in parser.feed(&line, minutes) {
+                    if item.progress {
+                        last_progress = Instant::now();
+                    }
+                    ob.push(item.summary, item.urgent);
+                }
+                if journal.session_id.is_empty() && !parser.session_id.is_empty() {
+                    journal.session_id = parser.session_id.clone();
+                    write_journal(&journal);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => eof = true,
+        }
+        while let Ok(s) = seen_rx.try_recv() {
+            match s {
+                mcp::Seen::Step(sum) => {
+                    if let Summary::PlanTask { task_id, .. } = &sum {
+                        *shared.task.lock().unwrap_or_else(|e| e.into_inner()) = task_id.clone();
+                    }
+                    last_progress = Instant::now();
+                    ob.push(sum, true);
+                }
+                mcp::Seen::Asked(n) => {
+                    asked = true;
+                    asked_at.get_or_insert_with(Instant::now);
+                    ob.push(Summary::Waiting { questions: n }, true);
+                }
+            }
+        }
+        // Signals from the daemon.
+        if let Some(sig) = shared.current() {
+            kill_group(&mut child);
+            stopped = Some(match sig {
+                Signal::EpochMoved => End::new(Outcome::Stopped, "R-EPOCH-MOVED", None),
+                Signal::Wipe => End::new(Outcome::Stopped, "R-WIPE", None),
+                Signal::Stop => {
+                    End::new(Outcome::Stopped, "R-STOPPED", Some(UploadKind::Checkpoint))
+                }
+                Signal::Paused => {
+                    End::new(Outcome::Stopped, "R-PAUSED", Some(UploadKind::Checkpoint))
+                }
+            });
+            break;
+        }
+        // Local limits.
+        let lim = if started.elapsed() > wall {
+            Some(End::new(
+                Outcome::Stopped,
+                "R-WALL-TIME",
+                Some(UploadKind::Checkpoint),
+            ))
+        } else if last_progress.elapsed() > stall {
+            ob.push(
+                Summary::Stall {
+                    minutes: (last_progress.elapsed().as_secs() / 60) as u32,
+                },
+                true,
+            );
+            Some(End::new(
+                Outcome::Stopped,
+                "R-STALL",
+                Some(UploadKind::Checkpoint),
+            ))
+        } else if parser.result.is_none() {
+            local_limit(&parser)
+        } else {
+            None
+        };
+        if let Some(e) = lim {
+            kill_group(&mut child);
+            stopped = Some(e);
+            break;
+        }
+        if ob.due(Instant::now()) {
+            match ob.flush(|p| ctx.api.events(&ctx.device_id, &c.run_id, p)) {
+                Err(ApiError::EpochMoved) => {
+                    shared.signal(Signal::EpochMoved);
+                }
+                Err(ApiError::Wipe(_)) => shared.signal(Signal::Wipe),
+                _ => {}
+            }
+            shared.acked_seq.store(ob.acked_seq, Ordering::SeqCst);
+        }
+        if asked_at.is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
+            // Claude should stop after `ask`; make sure it does.
+            kill_group(&mut child);
+            break;
+        }
+        if eof {
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+            if asked {
+                // Claude should stop after `ask`; make sure it does.
+                kill_group(&mut child);
+                break;
+            }
+        }
+    }
+    let _ = child.wait();
+    shared.alive.store(false, Ordering::SeqCst);
+    // Anything still in the stream.
+    while let Ok(line) = line_rx.try_recv() {
+        for item in parser.feed(&line, (started.elapsed().as_secs() / 60) as u32) {
+            ob.push(item.summary, item.urgent);
+        }
+    }
+    home::remove(&mcp::socket_path(&c.run_id));
+    clean_session(&parser.session_id);
+
+    let stderr = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut end = stopped.unwrap_or_else(|| natural_end(&parser, asked, &stderr));
+    if matches!(end.code, "R-EPOCH-MOVED" | "R-WIPE") {
+        ob.buffer.delete();
+        cleanup(&worktree);
+        return end;
+    }
+    if let Some(kind) = end.upload {
+        match upload_work(ctx, c, shared, &worktree, &mut ob, kind) {
+            Ok(Some(Verdict::Refused)) => {
+                end = End::new(Outcome::Failed, "R-UPLOAD-REFUSED", None);
+            }
+            Ok(None) if kind == UploadKind::Final => {
+                end = End::new(Outcome::Failed, "R-NO-CHANGES", None);
+            }
+            Ok(_) => {}
+            Err(ApiError::EpochMoved) | Err(ApiError::Wipe(_)) => {
+                ob.buffer.delete();
+                cleanup(&worktree);
+                return End::new(Outcome::Stopped, "R-EPOCH-MOVED", None);
+            }
+            Err(e) => {
+                log::event("upload_failed", &[("run", &c.run_id), ("error", &e.code())]);
+                if end.outcome == Outcome::Done {
+                    end = End::new(Outcome::Failed, "R-UPLOAD-FAILED", None);
+                }
+            }
+        }
+    }
+    if let Err(ApiError::EpochMoved) = post_all(ctx, c, &mut ob) {
+        cleanup(&worktree);
+        return End::new(Outcome::Stopped, "R-EPOCH-MOVED", None);
+    }
+    finish(ctx, c, shared, &end);
+    ob.buffer.delete();
+    cleanup(&worktree);
+    end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed(lines: &[&str]) -> stream::Parser {
+        let mut p = stream::Parser::new(Path::new("/w"), Path::new("/h"));
+        for l in lines {
+            p.feed(l, 1);
+        }
+        p
+    }
+
+    #[test]
+    fn ends_from_the_stream() {
+        let ok = feed(&[
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":3,"usage":{}}"#,
+        ]);
+        assert_eq!(natural_end(&ok, false, "").outcome, Outcome::Done);
+        assert_eq!(natural_end(&ok, true, "").outcome, Outcome::Parked);
+        let lim = feed(&[
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1765724700}}"#,
+        ]);
+        let e = natural_end(&lim, false, "");
+        assert_eq!(e.outcome, Outcome::Limit);
+        assert!(e.resets_at.starts_with("2025-12-14T"));
+        let hit = feed(&[
+            r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"result":"You've hit your session limit · resets 3:45pm","usage":{}}"#,
+        ]);
+        assert_eq!(natural_end(&hit, false, "").outcome, Outcome::Limit);
+        let auth = feed(&[
+            r#"{"type":"system","subtype":"api_retry","attempt":1,"error":"authentication_failed"}"#,
+        ]);
+        assert_eq!(natural_end(&auth, false, "").code, "R-CLAUDE-SIGNED-OUT");
+        let out = feed(&[
+            r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"api_error":"no_credential","result":"Not logged in · Please run /login","usage":{}}"#,
+        ]);
+        assert_eq!(
+            natural_end(&out, false, "").readiness,
+            Some(Readiness::ClaudeSignedOut)
+        );
+        let none = feed(&[]);
+        assert_eq!(
+            natural_end(&none, false, "Error: sandbox required but unavailable").code,
+            "R-SANDBOX-UNAVAILABLE"
+        );
+        let turns = feed(&[
+            r#"{"type":"result","subtype":"error_max_turns","is_error":true,"num_turns":40,"usage":{}}"#,
+        ]);
+        assert_eq!(natural_end(&turns, false, "").code, "R-MAX-TURNS");
+    }
+
+    #[test]
+    fn five_denials_of_one_class_stop_the_round() {
+        let lines: Vec<String> = (0..5)
+            .map(|i| format!(r#"{{"type":"system","subtype":"permission_denied","tool_name":"WebFetch","tool_use_id":"t{i}"}}"#))
+            .collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let p = feed(&refs[..4]);
+        assert!(local_limit(&p).is_none());
+        let p = feed(&refs);
+        assert_eq!(local_limit(&p).unwrap().code, "R-DENIALS");
+    }
+}

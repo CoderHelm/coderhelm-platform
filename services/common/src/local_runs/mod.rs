@@ -1,0 +1,66 @@
+//! Local runs: tickets that run on their assignee's own machine.
+//!
+//! The pieces, server side:
+//! - [`route`]: where a started run goes (the assignee decides).
+//! - [`fix_router`]: where each round after the pull request goes.
+//! - [`lease`]: the fenced lease every write under a run carries.
+//! - [`gate`]: the upload gate.
+//! - [`store`]: where it is all kept.
+//!
+//! The wire types and the rules shared with the runner are in the
+//! `runner-api` crate, re-exported here as [`api`].
+
+pub mod fix_router;
+pub mod gate;
+pub mod learning;
+pub mod lease;
+pub mod notify;
+pub mod route;
+pub mod store;
+
+pub use runner_api as api;
+
+use serde::{Deserialize, Serialize};
+
+/// The gate took a round's final upload: the worker rebuilds its commits as
+/// the bot with the person as author, checks them in its sandbox, and
+/// pushes them (`worker::passes::local_land`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandMessage {
+    pub team_id: String,
+    pub run_id: String,
+    pub round: u32,
+    /// The machine's epoch the upload was made under.
+    pub epoch: u64,
+    /// Where the gate's accepted commits are (`store::Tables::blob_key`).
+    pub upload_key: String,
+    /// Folders whose lockfile the server writes again.
+    #[serde(default)]
+    pub regenerate: Vec<String>,
+    /// The gate's flags: the pull request is never merged by CoderHelm on
+    /// its own when any is set.
+    #[serde(default)]
+    pub flags: Vec<runner_api::upload::GateNote>,
+}
+
+/// Something about a local run that the worker acts on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "what", rename_all = "snake_case")]
+pub enum Tick {
+    /// Move the run to the cloud now (from its last checkpoint), for
+    /// `reason` (a route reason's string).
+    ToCloud { reason: String },
+    /// The round's wait for a machine may be over: if it is still not
+    /// claimed (or its lease lapsed), move it to the cloud; otherwise check
+    /// again later. Self-scheduled.
+    Check { epoch: u64 },
+}
+
+/// `WorkerMessage::LocalTick`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TickMessage {
+    pub team_id: String,
+    pub run_id: String,
+    pub round: u32,
+    pub tick: Tick,
+}
