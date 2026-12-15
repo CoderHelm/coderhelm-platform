@@ -713,12 +713,19 @@ async fn land(
                         run_id,
                     )
                     .await;
+                    let head = github
+                        .get_ref(&owner, &repo, &pr_branch)
+                        .await
+                        .unwrap_or_default();
+                    super::fix_route::landed(state, team, run_id, m.round, &label, &head, &message)
+                        .await;
                     Ok(())
                 }
                 crate::passes::round::Landed::Nothing => {
                     sets.push(("local_fix_pending", s("")));
                     t.set_run(team, run_id, &sets).await?;
                     crate::passes::round::clear(state, team, run_id).await;
+                    super::fix_route::landed(state, team, run_id, m.round, &label, "", "").await;
                     Ok(())
                 }
                 crate::passes::round::Landed::Refused(why) => Err(why),

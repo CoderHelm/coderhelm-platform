@@ -1879,6 +1879,22 @@ async fn evaluate(
             decision.lines.push((Mark::Waiting, line));
         }
     }
+    // A follow-up working on (or waiting for) the person's machine: the
+    // status says so, and nothing merges before its round lands.
+    if let Some(line) = super::local_run::fix_route::merge_status_line(
+        state,
+        &msg.team_id,
+        owner,
+        repo,
+        msg.pr_number,
+    )
+    .await
+    {
+        if decision.action == Action::Merge {
+            decision.action = Action::WaitForPeople;
+        }
+        decision.lines.push((Mark::Waiting, line));
+    }
     // What the gate waits on, for the run page: the first item not done.
     let detail = decision
         .lines

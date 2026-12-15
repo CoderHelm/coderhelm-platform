@@ -79,6 +79,51 @@ pub fn required(findings: &[Finding], held_late: &[Finding]) -> Vec<String> {
         .collect()
 }
 
+/// The open findings as a fix round on a person's machine gets them
+/// (`local_run::fix_brief`): each open line with the finding, late finding
+/// or earlier thread (path, line, body) it was written from, structured.
+/// A line nothing matches is left to the reviewer's quoted text.
+pub fn brief_findings(
+    open: &[String],
+    findings: &[Finding],
+    held_late: &[Finding],
+    threads: &[(String, u64, String)],
+) -> Vec<common::local_runs::api::run::Finding> {
+    use common::local_runs::api::run::Finding as Brief;
+    let mut out = Vec::new();
+    for o in open {
+        let hit = findings
+            .iter()
+            .chain(held_late.iter())
+            .find(|f| o.starts_with(&line(f)));
+        let b = match hit {
+            Some(f) => Brief {
+                id: String::new(),
+                file: f.file.clone(),
+                line: f.line.min(u64::from(u32::MAX)) as u32,
+                severity: f.severity.clone(),
+                text: format!("{}\n\n{}", f.title.trim(), f.body.trim())
+                    .trim()
+                    .to_string(),
+                suggestion: f.suggestion.clone().unwrap_or_default(),
+            },
+            None => match threads.iter().find(|(p, l, b)| thread_line(p, *l, b) == *o) {
+                Some((p, l, b)) => Brief {
+                    id: String::new(),
+                    file: p.clone(),
+                    line: (*l).min(u64::from(u32::MAX)) as u32,
+                    severity: "blocking".into(),
+                    text: b.trim().to_string(),
+                    suggestion: String::new(),
+                },
+                None => continue,
+            },
+        };
+        out.push(b);
+    }
+    out
+}
+
 /// Whether a ticket run whose pull request's CI is green takes a fix round
 /// on its own review. The PR reviewer is the one authority (its verdict
 /// follows the review standards): when it gave one (`reviewer_blocks`) and

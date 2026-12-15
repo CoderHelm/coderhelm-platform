@@ -295,6 +295,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "local_runs::dash::send_link",
             "local_runs::dash::ask_admin",
             "local_runs::dash::run_where",
+            "local_runs::follow::run_follow_up",
             "local_runs::dash::run_held",
             "local_runs::dash::run_start",
             "local_runs::dash::run_rating",
