@@ -17,6 +17,8 @@ pub mod runner;
 #[cfg(test)]
 mod tests;
 pub mod token;
+#[cfg(test)]
+mod voyage_context_tests;
 
 use std::sync::Arc;
 
