@@ -534,6 +534,25 @@ async fn process_jira_payload(
         return handle_jira_comment(state, started, team_id, installation_id, payload, issue).await;
     }
 
+    // A voyage's ticket: edits, deletions and an early trigger label are the
+    // voyage's (two-way sync); a released item's trigger goes on below.
+    if crate::voyage_api::tickets::on_jira_event(state, team_id, payload).await
+        == crate::voyage_api::tickets::Hook::Stop
+    {
+        log_jira_event(
+            state,
+            started,
+            team_id,
+            event_type,
+            issue.get("key").and_then(|v| v.as_str()).unwrap_or("?"),
+            "",
+            "voyage",
+            None,
+        )
+        .await;
+        return Ok(StatusCode::OK);
+    }
+
     // Repo mapping — now optional. When absent, triage will auto-pick the repo.
     let repo_owner = payload
         .get("repo_owner")

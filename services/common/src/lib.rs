@@ -918,3 +918,6 @@ pub mod voyage;
 pub mod voyage_forecast;
 pub mod voyage_pm;
 pub mod voyage_store;
+
+/// Voyages' tickets in Jira and GitHub: Create, two-way sync, release.
+pub mod voyage_sync;

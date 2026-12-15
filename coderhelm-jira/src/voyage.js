@@ -1,0 +1,319 @@
+/**
+ * CoderHelm's plan tickets: the operations the create-ticket trigger answers
+ * when its body carries a `voyage` object (with the shared secret).
+ *
+ * CoderHelm plans work too big for one run as a list of items, each one a
+ * story here. Before it makes anything it asks `check`; then `create` for
+ * the epic and each story (with `parent`, never the old Epic Link field),
+ * `link` for each "Blocks" link once both stories exist, and later
+ * `transitions` and `transition` as each item's run starts, opens its pull
+ * request and merges. `search` finds a story it already made (by its marker
+ * label) or stories with the same titles; `get` reads stories a person
+ * linked instead.
+ *
+ * Every answer carries `voyage: 1`, so CoderHelm tells this version from an
+ * older app (which reads the body as a plain ticket and refuses it for
+ * lacking a project and summary). A refusal is `{ ok: false, status, reason }`
+ * with Jira's own words, and `retry_after` on a rate limit.
+ *
+ * Only the write scope the app already has (`write:jira-work`) is used: no
+ * sprint is ever set, so no Jira Software scope is needed.
+ *
+ * `deps` is `{ requestJira, route }` (the app's `api.asApp().requestJira`
+ * and Forge's `route` tag), so this file is tested without Forge.
+ */
+
+const followups = require("./followups");
+const { linkRequest, existingBlockLink } = require("./issues");
+
+const PROJECT = /^[A-Z][A-Z0-9_]{0,19}$/;
+const KEY = /^[A-Z][A-Z0-9_]{0,19}-[1-9][0-9]{0,9}$/;
+const MARKER = /^ch-item-[0-9a-f]{12}$/;
+const ID = /^[0-9]{1,12}$/;
+/** Fields CoderHelm sets itself; `fields` can't set them again. */
+const OWN = new Set(["project", "issuetype", "summary", "description", "parent", "labels", "reporter"]);
+/** The most stories one title search reads. */
+const MAX_SEARCH = 100;
+
+const done = (obj) => ({ voyage: 1, ok: true, ...obj });
+const refused = (status, reason, extra) => ({ voyage: 1, ok: false, status, reason: String(reason || "").slice(0, 300), ...(extra || {}) });
+
+/** Jira's error text from a failed call, one line, at most 300 characters. */
+async function jiraError(res) {
+  const text = await res.text().catch(() => "");
+  try {
+    const v = JSON.parse(text);
+    const parts = [...(v.errorMessages || []), ...Object.values(v.errors || {})];
+    if (parts.length > 0) return parts.join("; ").slice(0, 300);
+  } catch (_) {
+    // not JSON: the text itself
+  }
+  return text.replace(/\s+/g, " ").trim().slice(0, 300) || `Jira answered ${res.status}`;
+}
+
+/** A refusal from a failed Jira answer, with Retry-After on a rate limit. */
+async function fromJira(res) {
+  const extra = {};
+  if (res.status === 429 && res.headers && typeof res.headers.get === "function") {
+    const s = parseInt(res.headers.get("retry-after") || "", 10);
+    if (Number.isFinite(s)) extra.retry_after = s;
+  }
+  return refused(res.status, await jiraError(res), extra);
+}
+
+/** The story type to use: the one asked for, else Story, else Task. */
+function pickStoryType(types, requested) {
+  const list = (Array.isArray(types) ? types : []).filter((t) => t && !t.subtask && t.id);
+  const name = (t) => String(t.name || "").toLowerCase();
+  const want = String(requested || "").trim().toLowerCase();
+  return (
+    (want && list.find((t) => name(t) === want)) ||
+    list.find((t) => name(t) === "story") ||
+    list.find((t) => name(t) === "task") ||
+    list.find((t) => name(t) !== "epic" && (t.hierarchyLevel === undefined || t.hierarchyLevel === 0)) ||
+    null
+  );
+}
+
+/** The epic type: named Epic, else the type one level above stories. */
+function pickEpicType(types) {
+  const list = (Array.isArray(types) ? types : []).filter((t) => t && t.id);
+  return list.find((t) => String(t.name || "").toLowerCase() === "epic") || list.find((t) => t.hierarchyLevel === 1) || null;
+}
+
+/** The fields a create may carry from CoderHelm: custom and plain system ids only. */
+function extraFields(fields) {
+  const out = {};
+  for (const [k, v] of Object.entries(fields || {})) {
+    if (OWN.has(k)) continue;
+    if (!/^(customfield_[0-9]{1,8}|[a-z][a-zA-Z]{1,30})$/.test(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+/** The labels a story carries: plain labels without spaces, never the trigger. */
+function storyLabels(labels) {
+  return (Array.isArray(labels) ? labels : [])
+    .map((l) => String(l || "").trim())
+    .filter((l) => l && !/\s/.test(l) && l.length <= 100)
+    .filter((l) => l.toLowerCase() !== "coderhelm" && !l.toLowerCase().startsWith("coderhelm:"));
+}
+
+/** A search answer's issues as CoderHelm reads them. */
+function foundIssues(issues) {
+  return (Array.isArray(issues) ? issues : []).map((i) => {
+    const f = i.fields || {};
+    return {
+      key: i.key,
+      id: String(i.id || ""),
+      summary: f.summary || "",
+      status: (f.status && f.status.name) || "",
+      category: (f.status && f.status.statusCategory && f.status.statusCategory.key) || "",
+      description: followups.adfText(f.description, 4000),
+    };
+  });
+}
+
+/** The JQL of one search, or null when the request isn't safe to put in one. */
+function searchJql(v) {
+  const project = String(v.project || "");
+  if (!PROJECT.test(project)) return null;
+  if (v.label !== undefined) {
+    return MARKER.test(String(v.label)) ? `project = "${project}" AND labels = "${v.label}" ORDER BY created DESC` : null;
+  }
+  return `project = "${project}" AND statusCategory != Done ORDER BY created DESC`;
+}
+
+async function search(v, { requestJira, route }) {
+  const jql = searchJql(v);
+  if (!jql) return refused(400, "the search needs a project key and a CoderHelm marker");
+  const res = await requestJira(route`/rest/api/3/search/jql`, {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({ jql, maxResults: v.label ? 5 : MAX_SEARCH, fields: ["summary", "status", "description", "labels"] }),
+  });
+  if (!res.ok) return fromJira(res);
+  return done({ issues: foundIssues((await res.json()).issues) });
+}
+
+async function get(v, { requestJira, route }) {
+  const keys = (Array.isArray(v.keys) ? v.keys : []).filter((k) => KEY.test(String(k))).slice(0, 100);
+  if (keys.length === 0) return done({ issues: [] });
+  const res = await requestJira(route`/rest/api/3/search/jql`, {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({ jql: `key in (${keys.join(",")})`, maxResults: keys.length, fields: ["summary", "status", "description"] }),
+  });
+  if (!res.ok) return fromJira(res);
+  return done({ issues: foundIssues((await res.json()).issues) });
+}
+
+/** The create screen's fields for one type (paged createmeta, every page). */
+async function screenFields(project, typeId, { requestJira, route }) {
+  const out = [];
+  for (let start = 0; start < 1000; start += 50) {
+    const res = await requestJira(route`/rest/api/3/issue/createmeta/${project}/issuetypes/${typeId}?startAt=${start}&maxResults=50`);
+    if (!res.ok) return { error: await fromJira(res) };
+    const page = await res.json();
+    const list = page.fields || page.values || [];
+    out.push(...list);
+    if (list.length < 50 || out.length >= (page.total || 0)) break;
+  }
+  return { fields: out };
+}
+
+/** The permissions in `needed` that `answer` (mypermissions) doesn't grant. */
+function missingOf(answer, needed) {
+  return followups.missingPermissions(answer, needed);
+}
+
+/** The person's missing permissions, by their account; null when Jira won't say. */
+async function personMissing(project, accountId, needed, { requestJira, route }) {
+  if (!/^[A-Za-z0-9:_-]{6,128}$/.test(String(accountId || ""))) {
+    return { checked: false, why: "No Jira account is linked to you in CoderHelm." };
+  }
+  const missing = [];
+  for (const p of needed) {
+    const res = await requestJira(
+      route`/rest/api/3/user/permission/search?accountId=${accountId}&projectKey=${project}&permissions=${p}&maxResults=1`
+    );
+    if (!res.ok) {
+      return { checked: false, why: `Jira didn't let the app read your permissions (${await jiraError(res)}).` };
+    }
+    const users = await res.json();
+    if (!(Array.isArray(users) && users.some((u) => u && u.accountId === accountId))) missing.push(p);
+  }
+  return { checked: true, missing };
+}
+
+async function check(v, deps) {
+  const { requestJira, route } = deps;
+  const project = String(v.project || "");
+  if (!PROJECT.test(project)) return refused(400, "the project key isn't a Jira project key");
+  const pr = await requestJira(route`/rest/api/3/project/${project}`);
+  if (!pr.ok) return fromJira(pr);
+  const p = await pr.json();
+  const types = await requestJira(route`/rest/api/3/issue/createmeta/${project}/issuetypes`);
+  if (!types.ok) return fromJira(types);
+  const typesBody = await types.json();
+  const list = typesBody.issueTypes || typesBody.values || [];
+  const story = pickStoryType(list, v.issue_type);
+  const epic = pickEpicType(list);
+  if (!story) return refused(400, `${project} has no issue type CoderHelm can make stories as`);
+  const sf = await screenFields(project, story.id, deps);
+  if (sf.error) return sf.error;
+  const ef = epic ? await screenFields(project, epic.id, deps) : { fields: [] };
+  const appNeeds = Array.isArray(v.app_permissions) ? v.app_permissions.filter((x) => /^[A-Z_]{3,40}$/.test(x)) : [];
+  const perms = await requestJira(route`/rest/api/3/mypermissions?projectKey=${project}&permissions=${appNeeds.join(",")}`);
+  if (!perms.ok) return fromJira(perms);
+  const appMissing = missingOf(await perms.json(), appNeeds);
+  const personNeeds = Array.isArray(v.person_permissions) ? v.person_permissions.filter((x) => /^[A-Z_]{3,40}$/.test(x)) : [];
+  const person = v.account_id ? await personMissing(project, v.account_id, personNeeds, deps) : { checked: false, why: "No Jira account is linked to you in CoderHelm." };
+  return done({
+    project: { key: p.key, id: String(p.id || ""), name: p.name || "" },
+    issue_type: { id: String(story.id), name: story.name || "" },
+    epic_type: epic ? { id: String(epic.id), name: epic.name || "" } : null,
+    fields: sf.fields,
+    epic_fields: ef.fields || [],
+    app_missing: appMissing,
+    person,
+  });
+}
+
+async function create(v, { requestJira, route }) {
+  const project = String(v.project || "");
+  if (!PROJECT.test(project)) return refused(400, "the project key isn't a Jira project key");
+  if (!ID.test(String(v.issue_type_id || ""))) return refused(400, "no issue type was given");
+  const summary = String(v.summary || "").trim().slice(0, 254);
+  if (!summary) return refused(400, "a story needs a summary");
+  if (v.parent !== undefined && v.parent !== null && !KEY.test(String(v.parent))) return refused(400, "the parent isn't an issue key");
+  const fields = {
+    ...extraFields(v.fields),
+    project: { key: project },
+    issuetype: { id: String(v.issue_type_id) },
+    summary,
+    labels: storyLabels(v.labels),
+  };
+  if (v.description) fields.description = followups.descriptionAdf(v.description);
+  if (v.parent) fields.parent = { key: String(v.parent) };
+  const res = await requestJira(route`/rest/api/3/issue`, {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({ fields }),
+  });
+  if (!res.ok) return fromJira(res);
+  const made = await res.json();
+  return done({ key: made.key, id: String(made.id || "") });
+}
+
+async function link(v, { requestJira, route }) {
+  const req = linkRequest(v);
+  if (!req) return refused(400, "the link needs two different issue keys");
+  const have = await requestJira(route`/rest/api/3/issue/${req.blocked}?fields=issuelinks`);
+  if (!have.ok) return fromJira(have);
+  if (existingBlockLink(await have.json(), req.blocker)) return done({ existed: true });
+  const res = await requestJira(route`/rest/api/3/issueLink`, {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    // The inward side "is blocked by" the outward side's issue.
+    body: JSON.stringify({ type: { name: "Blocks" }, inwardIssue: { key: req.blocked }, outwardIssue: { key: req.blocker } }),
+  });
+  if (!res.ok) return fromJira(res);
+  return done({ existed: false });
+}
+
+async function transitions(v, { requestJira, route }) {
+  const key = String(v.key || "");
+  if (!KEY.test(key)) return refused(400, "not an issue key");
+  const st = await requestJira(route`/rest/api/3/issue/${key}?fields=status`);
+  if (!st.ok) return fromJira(st);
+  const status = ((await st.json()).fields || {}).status || {};
+  const res = await requestJira(route`/rest/api/3/issue/${key}/transitions`);
+  if (!res.ok) return fromJira(res);
+  const body = await res.json();
+  return done({
+    status: status.name || "",
+    category: (status.statusCategory && status.statusCategory.key) || "",
+    transitions: (body.transitions || []).map((t) => ({
+      id: String(t.id),
+      name: t.name || "",
+      to: { name: (t.to && t.to.name) || "", statusCategory: { key: (t.to && t.to.statusCategory && t.to.statusCategory.key) || "" } },
+    })),
+  });
+}
+
+async function transition(v, { requestJira, route }) {
+  const key = String(v.key || "");
+  if (!KEY.test(key) || !ID.test(String(v.id || ""))) return refused(400, "not an issue key and a transition");
+  const res = await requestJira(route`/rest/api/3/issue/${key}/transitions`, {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({ transition: { id: String(v.id) } }),
+  });
+  if (!res.ok) return fromJira(res);
+  return done({});
+}
+
+const OPS = { check, search, get, create, link, transitions, transition };
+
+/** Answers one `voyage` operation. */
+async function voyageOp(v, deps) {
+  const op = OPS[(v && v.op) || ""];
+  if (!op) return refused(400, "unknown operation");
+  try {
+    return await op(v, deps);
+  } catch (e) {
+    return refused(500, (e && e.message) || "the app failed");
+  }
+}
+
+module.exports = {
+  voyageOp,
+  pickStoryType,
+  pickEpicType,
+  extraFields,
+  storyLabels,
+  searchJql,
+  foundIssues,
+};
