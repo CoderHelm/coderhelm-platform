@@ -143,11 +143,11 @@ fn links_are_read_as_a_coderhelm_plan_or_kept_as_a_document() {
     );
     assert_eq!(coderhelm_plan_id("PLAN#abc-1").as_deref(), Some("abc-1"));
     assert_eq!(
-        coderhelm_plan_id("https://app.coderhelm.com/plans/detail?id=abc_2&x=1").as_deref(),
+        coderhelm_plan_id("https://app.example.com/plans/detail?id=abc_2&x=1").as_deref(),
         Some("abc_2")
     );
     assert_eq!(
-        coderhelm_plan_id("https://app.coderhelm.com/plans/abc3").as_deref(),
+        coderhelm_plan_id("https://app.example.com/plans/abc3").as_deref(),
         Some("abc3")
     );
     assert_eq!(
