@@ -221,6 +221,7 @@ pub fn machine_view(d: &Device, member_live: bool, works: &[Work], t_now: i64) -
         created_at: d.created_at.clone(),
         docker: beat.docker.clone(),
         setup: beat.setup.clone(),
+        notes: beat.notes.iter().cloned().map(|n| n.said()).collect(),
     }
 }
 
@@ -254,6 +255,7 @@ async fn machines_of(
         .map(|mut m| {
             if only.is_none() {
                 m.setup = None;
+                m.notes.clear();
             }
             m
         })

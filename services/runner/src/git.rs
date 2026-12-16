@@ -228,12 +228,67 @@ pub fn commit_all(worktree: &Path, message: &str) -> Result<bool, GitError> {
 
 /// The commits from `base` to HEAD, oldest first.
 pub fn commits_since(worktree: &Path, base: &str) -> Result<Vec<String>, GitError> {
-    let range = format!("{base}..HEAD");
+    commits_between(worktree, base, "HEAD")
+}
+
+/// The commits from `base` to `tip`, oldest first.
+pub fn commits_between(worktree: &Path, base: &str, tip: &str) -> Result<Vec<String>, GitError> {
+    let range = format!("{base}..{tip}");
     let text = out(
         worktree,
         &["rev-list", "--reverse", "--first-parent", &range],
     )?;
     Ok(text.lines().map(str::to_string).collect())
+}
+
+/// A commit of everything in the worktree now (tracked changes and new
+/// files that aren't ignored) on top of HEAD, made through a temporary
+/// index: HEAD, the branch, the real index and the files stay exactly as
+/// they were, so Claude, working in the same worktree, never notices.
+/// Answers HEAD itself when nothing changed since it.
+pub fn snapshot(worktree: &Path, index_dir: &Path, message: &str) -> Result<String, GitError> {
+    let fail = || GitError { class: "failed" };
+    home::private_dir(index_dir).map_err(|_| fail())?;
+    let index = index_dir.join(format!("snapshot-{}.index", std::process::id()));
+    home::remove(&index);
+    let with_index = |args: &[&str]| -> Result<String, GitError> {
+        let mut c = cmd(Some(worktree));
+        c.env("GIT_INDEX_FILE", &index).args(args);
+        run(c).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    let made = (|| {
+        let head = out(worktree, &["rev-parse", "HEAD"])?.trim().to_string();
+        // A copy of the real index keeps git's file stat cache (a large
+        // repository isn't hashed again); without one, HEAD's tree.
+        let real = out(
+            worktree,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        )
+        .map(|s| PathBuf::from(s.trim()))
+        .ok()
+        .filter(|p| p.is_file());
+        match real.map(|r| std::fs::copy(r, &index)) {
+            Some(Ok(_)) => {}
+            _ => {
+                with_index(&["read-tree", "HEAD"])?;
+            }
+        }
+        with_index(&["add", "-A"])?;
+        let tree = with_index(&["write-tree"])?;
+        let head_tree = out(worktree, &["rev-parse", "HEAD^{tree}"])?
+            .trim()
+            .to_string();
+        if tree == head_tree {
+            return Ok(head);
+        }
+        out(
+            worktree,
+            &["commit-tree", &tree, "-p", &head, "-m", message],
+        )
+        .map(|s| s.trim().to_string())
+    })();
+    home::remove(&index);
+    made
 }
 
 /// One changed file of a commit against its parent: status letter, mode,

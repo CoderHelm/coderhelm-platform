@@ -13,7 +13,16 @@ use crate::git::{self, GitError};
 /// The commits since `base_sha`, folded to at most
 /// [`upload::MAX_COMMITS`] (later ones merge into the last kept commit).
 pub fn commits(worktree: &Path, base_sha: &str) -> Result<Vec<UploadCommit>, GitError> {
-    let shas = git::commits_since(worktree, base_sha)?;
+    commits_to(worktree, base_sha, "HEAD")
+}
+
+/// [`commits`] up to `tip` (a checkpoint's snapshot) instead of HEAD.
+pub fn commits_to(
+    worktree: &Path,
+    base_sha: &str,
+    tip: &str,
+) -> Result<Vec<UploadCommit>, GitError> {
+    let shas = git::commits_between(worktree, base_sha, tip)?;
     let mut out: Vec<UploadCommit> = Vec::new();
     for sha in &shas {
         let mut files = Vec::new();
