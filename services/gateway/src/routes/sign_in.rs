@@ -2834,6 +2834,165 @@ async fn factor_of(state: &AppState, item: &Item) -> Option<String> {
     on.then(|| "cognito".to_string())
 }
 
+// ── The install's own owner ─────────────────────────────────────────
+
+/// Whether an owner record has been used on this install: seen here since
+/// the organization was made here. A record copied from another CoderHelm
+/// carries its old activity, dated before that. Unknown dates count as used,
+/// so nobody is made an owner on a guess.
+fn owner_seen_here(owner: &Item, org_since: Option<&str>) -> bool {
+    let parse = |t: &str| chrono::DateTime::parse_from_rfc3339(t).ok();
+    let Some(since) = org_since.and_then(parse) else {
+        return true;
+    };
+    match s(owner, "last_seen_at") {
+        "" => false,
+        seen => parse(seen).is_none_or(|t| t >= since),
+    }
+}
+
+/// Self-hosted: whether the person the install's settings name as its admin
+/// (`admin_listed`) becomes an owner at this sign-in. The first admin's
+/// sign-in makes them the owner ([`create_org`]). An organization made from
+/// a team that came with its people (moved here from another CoderHelm, or
+/// an install from before organizations, [`ensure_org`]) keeps the roles it
+/// came with, and its owner can be someone who never signs in here: then
+/// nobody on the install can make an admin. So the install's named admin
+/// becomes an owner when no other owner has used this install. An owner who
+/// signs in here keeps the say: the named admin's role is then theirs to set.
+pub fn install_owner_due(
+    admin_listed: bool,
+    record: &Item,
+    team: &[Item],
+    org_since: Option<&str>,
+) -> bool {
+    if !admin_listed || !is_user(record) || is_invite(record) || s(record, "role") == "owner" {
+        return false;
+    }
+    !team.iter().any(|i| {
+        is_user(i)
+            && !is_invite(i)
+            && s(i, "role") == "owner"
+            && s(i, "sk") != s(record, "sk")
+            && owner_seen_here(i, org_since)
+    })
+}
+
+/// Makes the install's named admin an owner when [`install_owner_due`], with
+/// an entry in the role log, and returns their record as it is now. Any
+/// failure leaves the record as it was.
+pub async fn recognise_install_owner(state: &AppState, facts: &JoinFacts, record: Item) -> Item {
+    if !facts.admin_listed || s(&record, "role") == "owner" || is_invite(&record) {
+        return record;
+    }
+    let team_id = s(&record, "pk").to_string();
+    let team = match team_members(state, &team_id).await {
+        Ok(t) => t,
+        Err(e) => {
+            warn!(error = %e, "Team not read; the install's admin keeps their role");
+            return record;
+        }
+    };
+    let since = facts.org.as_ref().and_then(|o| o.created_at.clone());
+    if !install_owner_due(true, &record, &team, since.as_deref()) {
+        return record;
+    }
+    let was = s(&record, "role").to_string();
+    let now = chrono::Utc::now();
+    let at = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let who = [s(&record, "email"), s(&record, "name")]
+        .into_iter()
+        .find(|v| !v.is_empty())
+        .unwrap_or("The install's admin")
+        .to_string();
+    let label = |key: &str| {
+        crate::permissions::ROLES
+            .iter()
+            .find(|r| r.key == key)
+            .map_or_else(
+                || {
+                    if key.is_empty() {
+                        "Member".to_string()
+                    } else {
+                        key.to_string()
+                    }
+                },
+                |r| r.label.to_string(),
+            )
+    };
+    let detail = format!(
+        "{who}: {} to Owner. The install's settings name them as its admin, and no other owner has signed in on this install.",
+        label(&was)
+    );
+    let audit = HashMap::from([
+        ("pk".to_string(), attr_s(&team_id)),
+        (
+            "sk".to_string(),
+            attr_s(&format!(
+                "{}{at}#{}",
+                super::roles::AUDIT_PREFIX,
+                ulid::Ulid::new()
+            )),
+        ),
+        ("record_type".to_string(), attr_s("role_audit")),
+        ("at".to_string(), attr_s(&at)),
+        ("actor".to_string(), attr_s("CoderHelm")),
+        ("actor_id".to_string(), attr_s("SYSTEM")),
+        ("action".to_string(), attr_s("assigned")),
+        ("role_id".to_string(), attr_s("owner")),
+        ("role_name".to_string(), attr_s("Owner")),
+        ("detail".to_string(), attr_s(&detail)),
+        (
+            "ttl".to_string(),
+            AttributeValue::N(
+                (now + chrono::Duration::days(super::roles::AUDIT_DAYS))
+                    .timestamp()
+                    .to_string(),
+            ),
+        ),
+    ]);
+    // The log entry first: no role changes without a record of it.
+    if let Err(e) = state
+        .dynamo
+        .put_item()
+        .table_name(&state.config.settings_table_name)
+        .set_item(Some(audit))
+        .send()
+        .await
+    {
+        error!(error = %e, "Role log not written; the install's admin keeps their role");
+        return record;
+    }
+    let (condition, prior) = if was.is_empty() {
+        ("attribute_exists(pk) AND attribute_not_exists(#r)", None)
+    } else {
+        ("attribute_exists(pk) AND #r = :was", Some(was.clone()))
+    };
+    let mut update = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.users_table_name)
+        .key("pk", attr_s(&team_id))
+        .key("sk", attr_s(s(&record, "sk")))
+        .update_expression("SET #r = :owner, updated_at = :now")
+        .expression_attribute_names("#r", "role")
+        .expression_attribute_values(":owner", attr_s("owner"))
+        .expression_attribute_values(":now", attr_s(&now.to_rfc3339()))
+        .condition_expression(condition);
+    if let Some(prior) = prior {
+        update = update.expression_attribute_values(":was", attr_s(&prior));
+    }
+    if let Err(e) = update.send().await {
+        warn!(error = %e, "The install's admin not made an owner");
+        return record;
+    }
+    info!(%team_id, from = %was, "The install's admin is now an owner");
+    super::email_settings::sync_relay_admins_quietly(state).await;
+    let mut record = record;
+    record.insert("role".to_string(), attr_s("owner"));
+    record
+}
+
 pub(crate) async fn team_members(state: &AppState, team_id: &str) -> Result<Vec<Item>, String> {
     let mut items = Vec::new();
     let mut start: Option<Item> = None;
@@ -3687,7 +3846,7 @@ pub async fn reset_two_factor(
         "" => "member",
         r => r,
     };
-    if !crate::permissions::can_manage(&claims.role, target_role) {
+    if !crate::permissions::outranks(&claims.role, target_role) {
         return Err(fail(
             StatusCode::FORBIDDEN,
             "Only an owner can reset an admin's or owner's two-factor sign-in.",
@@ -3781,9 +3940,8 @@ pub fn may_reset_on(admin: Option<&Item>, target: &Item, others: usize) -> bool 
     if others == 0 {
         return true;
     }
-    admin.is_some_and(|a| {
-        !is_invite(a) && crate::permissions::can_manage(role_of(a), role_of(target))
-    })
+    admin
+        .is_some_and(|a| !is_invite(a) && crate::permissions::outranks(role_of(a), role_of(target)))
 }
 
 /// Hosted: how many other teams of the person (beyond the acting one) the
@@ -4365,7 +4523,7 @@ mod tests {
         assert!(before(f, "reset_reason", "roles::record"));
         assert!(before(f, "roles::record", "admin_set_user_mfa_preference"));
         assert!(before(f, "roles::record", "clear_app_factor"));
-        assert!(f.contains("can_manage"));
+        assert!(f.contains("outranks"));
         let u = body(include_str!("sign_in.rs"), "update_settings");
         assert!(before(u, "set_up_yours_first", "roles::record"));
         assert!(before(u, "roles::record", ".update_item()"));
@@ -4920,5 +5078,84 @@ mod tests {
         assert_eq!(email_domain("a@b"), None);
         assert_eq!(email_domain("@b.io"), None);
         assert_eq!(email_domain("nope"), None);
+    }
+
+    fn person(sk: &str, role: &str, status: &str, seen: &str) -> Item {
+        let mut m: Item = HashMap::from([
+            ("pk".to_string(), attr_s("TEAM#org")),
+            ("sk".to_string(), attr_s(sk)),
+            (
+                "email".to_string(),
+                attr_s(&format!("{}@example.com", sk.to_lowercase())),
+            ),
+            ("role".to_string(), attr_s(role)),
+            ("status".to_string(), attr_s(status)),
+        ]);
+        if !seen.is_empty() {
+            m.insert("last_seen_at".to_string(), attr_s(seen));
+        }
+        m
+    }
+
+    #[test]
+    fn the_install_admin_owns_an_organization_whose_owner_never_signs_in_here() {
+        let since = Some("2026-11-01T00:00:00Z");
+        let me = person("USER#me", "admin", "active", "2026-11-02T09:00:00Z");
+        // The owner record came with the team and was last used elsewhere.
+        let copied_owner = person("USER#old", "owner", "active", "2026-10-20T09:00:00Z");
+        let team = vec![me.clone(), copied_owner.clone()];
+        assert!(install_owner_due(true, &me, &team, since));
+        // Not named in the install's settings: no change.
+        assert!(!install_owner_due(false, &me, &team, since));
+        // Already an owner, or only invited: no change.
+        let owner = person("USER#me", "owner", "active", "");
+        assert!(!install_owner_due(true, &owner, &team, since));
+        let invited = person("USER#me", "admin", "invited", "");
+        assert!(!install_owner_due(true, &invited, &team, since));
+        // An owner who has signed in here keeps the say, so an owner's
+        // choice of the named admin's role stands.
+        let here = person("USER#old", "owner", "active", "2026-11-05T09:00:00Z");
+        assert!(!install_owner_due(true, &me, &[me.clone(), here], since));
+        // Unknown dates are never a reason to make an owner.
+        assert!(!install_owner_due(true, &me, &team, None));
+        let odd = person("USER#old", "owner", "active", "not a date");
+        assert!(!install_owner_due(true, &me, &[me.clone(), odd], since));
+        // An owner record that never signed in anywhere is not used here.
+        let never = person("USER#old", "owner", "active", "");
+        assert!(install_owner_due(true, &me, &[me.clone(), never], since));
+        // A pending owner invite isn't an owner yet; no owner at all, the same.
+        let pending = person("USER#inv", "owner", "invited", "2026-11-05T09:00:00Z");
+        assert!(install_owner_due(true, &me, &[me.clone(), pending], since));
+        assert!(install_owner_due(
+            true,
+            &me,
+            std::slice::from_ref(&me),
+            since
+        ));
+        // Their own record never counts as the other owner.
+        let member = person("USER#me", "member", "active", "2026-11-05T09:00:00Z");
+        assert!(install_owner_due(
+            true,
+            &member,
+            std::slice::from_ref(&member),
+            since
+        ));
+    }
+
+    #[test]
+    fn the_install_admin_becomes_an_owner_only_with_a_log_entry_first() {
+        let src = include_str!("sign_in.rs");
+        let start = src.find("pub async fn recognise_install_owner(").unwrap();
+        let end = start + src[start..].find("\n}\n").unwrap();
+        let b = &src[start..end];
+        let log = b.find("set_item(Some(audit))").unwrap();
+        let write = b.find("SET #r = :owner").unwrap();
+        assert!(log < write, "the role log is written before the role");
+        assert!(
+            b.contains("#r = :was"),
+            "only from the role it was read with"
+        );
+        let auth = include_str!("auth.rs");
+        assert!(auth.contains("sign_in::recognise_install_owner(state, &facts, r)"));
     }
 }
