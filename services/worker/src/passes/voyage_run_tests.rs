@@ -142,7 +142,7 @@ impl Ports for Fake {
     async fn effect(&self, _: &str, _: &Voyage, _: &Effect) -> Result<(), String> {
         Ok(())
     }
-    async fn run_status(&self, _: &str, r: &str) -> (String, String) {
+    async fn read_run_state(&self, _: &str, r: &str) -> (String, String) {
         self.runs
             .lock()
             .unwrap()

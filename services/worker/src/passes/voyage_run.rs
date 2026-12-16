@@ -106,7 +106,7 @@ pub(crate) trait Ports: Send + Sync {
     async fn effect(&self, team: &str, v: &Voyage, e: &Effect) -> Result<(), String>;
     /// Abandon: stop a run at its next checkpoint.
     /// A run's status and why it ended, from its record: `(status, error)`.
-    async fn run_status(&self, team: &str, run_id: &str) -> (String, String);
+    async fn read_run_state(&self, team: &str, run_id: &str) -> (String, String);
     async fn stop_run(&self, team: &str, run_id: &str);
     /// Abandon: close a pull request with a comment and delete its branch;
     /// whether the branch went.
@@ -439,7 +439,7 @@ pub(crate) async fn advance(p: &dyn Ports, team: &str, trigger: &Trigger, now: i
         })
         .collect();
     for (vid, iid, run) in ended {
-        let (status, error) = p.run_status(team, &run).await;
+        let (status, error) = p.read_run_state(team, &run).await;
         if status == "failed" {
             let what = if error.trim().is_empty() {
                 "The run failed.".to_string()

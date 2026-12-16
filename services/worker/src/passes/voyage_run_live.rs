@@ -646,7 +646,7 @@ impl Ports for Live<'_> {
         }
     }
 
-    async fn run_status(&self, team: &str, run_id: &str) -> (String, String) {
+    async fn read_run_state(&self, team: &str, run_id: &str) -> (String, String) {
         let item = self
             .state
             .dynamo
