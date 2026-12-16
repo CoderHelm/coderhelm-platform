@@ -100,15 +100,12 @@ pub enum Empty {
 }
 
 /// The files the branch changes that are the run's work: everything but the
-/// plan files CoderHelm commits beside it (`openspec/specs/<ticket>/`).
+/// plan files CoderHelm commits beside it (`openspec/changes/<ticket>/`, or
+/// `openspec/specs/<ticket>/` on branches from before).
 pub fn work_files(changed: &[String], ticket_id: &str) -> Vec<String> {
-    let spec_dir = format!("openspec/specs/{}/", ticket_id.to_lowercase());
     changed
         .iter()
-        .filter(|p| {
-            let p = p.trim_start_matches("./");
-            ticket_id.is_empty() || !p.to_lowercase().starts_with(&spec_dir)
-        })
+        .filter(|p| ticket_id.is_empty() || !common::openspec_change::is_plan_file(p, ticket_id))
         .cloned()
         .collect()
 }
@@ -314,6 +311,11 @@ mod tests {
     fn only_the_plan_files_on_the_branch_is_no_work() {
         let work = work_files(&files(&["openspec/specs/abc-12/proposal.md"]), "ABC-12");
         assert!(work.is_empty());
+        let now = files(&[
+            "openspec/changes/abc-12/.openspec.yaml",
+            "openspec/changes/abc-12/tasks.md",
+        ]);
+        assert!(work_files(&now, "ABC-12").is_empty());
         // The ticket and plan name the files: never the generic questions.
         match judge(Some(&work), &plan_tasks(PLAN), &[], true, &none(), None) {
             Empty::Unbuilt(r) => {
