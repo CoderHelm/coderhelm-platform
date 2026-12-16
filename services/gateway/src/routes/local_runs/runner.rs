@@ -264,7 +264,7 @@ pub async fn enrol_start(
     let app = common::public_urls::app_url_from_env()
         .trim_end_matches('/')
         .to_string();
-    let uri = format!("{app}/local-runs/connect");
+    let uri = format!("{app}/machine/connect");
     ok(EnrolStarted {
         device_code: format!("{secret}.{request_id}"),
         request_id: request_id.clone(),

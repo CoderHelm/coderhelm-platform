@@ -861,7 +861,22 @@ fn run_review_checks(c: &Case, _: &Model) -> Result<(), String> {
         strings(&i["replies"]).join("\n")
     );
     crate::passes::review_directives::enforce(&mut findings, &said);
-    review_discipline::judge(&mut findings, &review_discipline::Facts::default());
+    // The code a finding quotes, read against each file's patch and its
+    // text at the head (`head`) as the case records them (`review_quote`).
+    let mut quotes = crate::passes::review_quote::Sources::default();
+    for f in i["files"].as_array().into_iter().flatten() {
+        quotes.add_patch(s(f, "path"), s(f, "patch"));
+        if !s(f, "head").is_empty() {
+            quotes.add_head(s(f, "path"), s(f, "head"));
+        }
+    }
+    review_discipline::judge(
+        &mut findings,
+        &review_discipline::Facts {
+            quotes: Some(&quotes),
+            ..Default::default()
+        },
+    );
     // Rule 3: what the change didn't cause is a note.
     crate::passes::review_policy::apply_blocking_policy(&mut findings, &[]);
     let shown = || {

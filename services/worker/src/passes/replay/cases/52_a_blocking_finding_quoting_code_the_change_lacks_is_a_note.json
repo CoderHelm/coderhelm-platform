@@ -1,0 +1,59 @@
+{
+  "name": "a blocking finding whose quoted code is not in the change is a note; one quoting a removed guard still blocks",
+  "about": "A review of a change to how an invoice total is split raised three blocking findings. One quoted the guard the change removed, one quoted no code, and one described rounding in a line the file never had (`share = int(total / parts)`). The invented line is in neither the file at the head nor the patch, so that finding shows no code it rests on and becomes a note that names the line. The removed guard is in the patch, so its finding still holds the merge, and a finding with no quote is left as it was.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "billing/invoice.py",
+      "billing/tests/test_invoice.py"
+    ],
+    "ticket": "Split an invoice total into equal parts, with the cents left over on the last part.",
+    "description": "The last part takes the rounding remainder.",
+    "files": [
+      {
+        "path": "billing/invoice.py",
+        "status": "modified",
+        "patch": "@@ -20,6 +20,6 @@ def split(total, parts):\n     if parts <= 0:\n-        raise ValueError(\"parts must be positive\")\n+        return []\n     share = round(total / parts, 2)\n-    return [share] * parts\n+    return [share] * (parts - 1) + [round(total - share * (parts - 1), 2)]\n",
+        "head": "def split(total, parts):\n    if parts <= 0:\n        return []\n    share = round(total / parts, 2)\n    return [share] * (parts - 1) + [round(total - share * (parts - 1), 2)]\n"
+      }
+    ],
+    "findings": [
+      {
+        "file": "billing/invoice.py", "line": 22, "severity": "blocking",
+        "category": "bug", "evidence": "verified-defect", "basis": "code",
+        "caused_by_diff": true,
+        "title": "A split into zero parts now bills nothing",
+        "body": "The guard that raised on zero parts now returns an empty list, so the caller's loop over the parts charges nothing.",
+        "failing_input": "split(120.00, 0) returns [] and the order is never charged",
+        "code": "-        raise ValueError(\"parts must be positive\")"
+      },
+      {
+        "file": "billing/invoice.py", "line": 23, "severity": "blocking",
+        "category": "bug", "evidence": "verified-defect", "basis": "code",
+        "caused_by_diff": true,
+        "title": "The share is truncated to whole units",
+        "body": "Each share drops its cents, so the parts never add up to the total.",
+        "failing_input": "split(10.00, 3) gives 3, 3, 4",
+        "code": "share = int(total / parts)"
+      },
+      {
+        "file": "billing/invoice.py", "line": 24, "severity": "blocking",
+        "category": "bug", "evidence": "verified-defect", "basis": "code",
+        "caused_by_diff": true,
+        "title": "The remainder is computed in floating point",
+        "body": "The last part subtracts float shares from a float total, so an error below half a cent can round the last part down a cent.",
+        "failing_input": "a total whose float form sits just under the half cent leaves the parts one cent short of the total"
+      }
+    ]
+  },
+  "expect": {
+    "blocking": [
+      "A split into zero parts now bills nothing",
+      "The remainder is computed in floating point"
+    ],
+    "notes": [
+      "The share is truncated to whole units"
+    ],
+    "holding": 2
+  }
+}
