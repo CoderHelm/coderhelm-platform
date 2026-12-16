@@ -180,6 +180,143 @@ pub struct Machine {
     /// on Your machine (shown to the person only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suggestions: Vec<crate::asks::Suggestion>,
+    /// What the runner noticed about this machine that can stop an
+    /// unattended run (a proxy, a custom CA, MDM, a dialog macOS may show),
+    /// each with what to do. Shown to the machine's person only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<MachineNote>,
+}
+
+/// One thing the runner noticed about its machine, as a kind and a short
+/// detail (a host, a folder name, never a secret or a full path).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct MachineNote {
+    pub kind: MachineNoteKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    /// What it means, in one sentence (filled in by the server).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub line: String,
+    /// What to do about it (filled in by the server; empty when nothing).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fix: String,
+    /// It can stop a run (otherwise it is only worth knowing).
+    #[serde(default)]
+    pub warn: bool,
+}
+
+/// What a [`MachineNote`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MachineNoteKind {
+    /// An HTTPS proxy in the environment that `coderhelm setup` wasn't
+    /// given.
+    ProxyNotSetUp,
+    /// The proxy runs use.
+    ProxySetUp,
+    /// A custom certificate authority runs trust.
+    CustomCa,
+    /// The Mac is managed by an organization (MDM).
+    Managed,
+    /// The runner's login item isn't loaded (often a management profile
+    /// blocking background items).
+    LoginItemOff,
+    /// Claude's sign-in lives in the login keychain, which macOS may ask
+    /// about.
+    KeychainDialog,
+    /// Runs touch a folder macOS guards with a privacy dialog (Documents,
+    /// Desktop, Downloads).
+    PrivacyFolder,
+    /// Git over SSH may ask for a key's passphrase.
+    SshPassphrase,
+    /// The person signs their own commits; run commits aren't signed.
+    CommitsUnsigned,
+    /// The Mac stays awake while a run goes (on power).
+    KeptAwake,
+}
+
+impl MachineNote {
+    pub fn new(kind: MachineNoteKind, detail: &str) -> MachineNote {
+        MachineNote {
+            kind,
+            detail: detail.chars().take(80).collect(),
+            line: String::new(),
+            fix: String::new(),
+            warn: false,
+        }
+    }
+
+    /// The note with its words, for the dashboard.
+    pub fn said(mut self) -> MachineNote {
+        use MachineNoteKind as K;
+        let d = self.detail.clone();
+        let (line, fix, warn): (String, &str, bool) = match self.kind {
+            K::ProxyNotSetUp => (
+                format!("Your shell uses an HTTPS proxy{} that CoderHelm wasn't given.", at(&d)),
+                "Runs pass it on to Claude. To make it the runner's own too, run: coderhelm setup --proxy <url>",
+                true,
+            ),
+            K::ProxySetUp => (
+                format!("Runs go through your HTTPS proxy{}.", at(&d)),
+                "",
+                false,
+            ),
+            K::CustomCa => (
+                "Runs trust your organization's own certificate authority.".into(),
+                "If a run can't reach a registry, check the CA file still exists: coderhelm setup --ca <file>",
+                false,
+            ),
+            K::Managed => (
+                "This Mac is managed by your organization.".into(),
+                "If CoderHelm stops after a restart, ask IT to allow its background item (com.coderhelm.runner).",
+                false,
+            ),
+            K::LoginItemOff => (
+                "CoderHelm's background item isn't running, so it won't start after a restart.".into(),
+                "Turn it on in System Settings, General, Login Items, or run: coderhelm setup",
+                true,
+            ),
+            K::KeychainDialog => (
+                "Claude's sign-in for runs is in your login keychain.".into(),
+                "If macOS asks whether claude may use it, choose Always Allow. A run that meets that dialog waits, then stops at the stall limit.",
+                false,
+            ),
+            K::PrivacyFolder => (
+                format!("Runs read files from your {} folder, which macOS guards.", if d.is_empty() { "Documents" } else { d.as_str() }),
+                "If macOS asks whether coderhelm may open it, choose Allow, or keep the repository outside Documents, Desktop and Downloads.",
+                true,
+            ),
+            K::SshPassphrase => (
+                "Your SSH keys need a passphrase and none is loaded in the agent.".into(),
+                "Runs clone over HTTPS, so they aren't affected. If your setup pulls over SSH, add the key once: ssh-add --apple-use-keychain",
+                false,
+            ),
+            K::CommitsUnsigned => (
+                "You sign your own commits; commits a run makes aren't signed.".into(),
+                "Nothing to do: a run never waits for Touch ID or a signing app. CoderHelm signs what it pushes as itself.",
+                false,
+            ),
+            K::KeptAwake => (
+                "This Mac stays awake while a run goes, when it's plugged in.".into(),
+                "A closed lid still sleeps most Macs; the run picks up when it wakes.",
+                false,
+            ),
+        };
+        self.line = line;
+        self.fix = fix.into();
+        self.warn = warn;
+        self
+    }
+}
+
+fn at(detail: &str) -> String {
+    if detail.is_empty() {
+        String::new()
+    } else {
+        format!(" ({detail})")
+    }
 }
 
 /// A run named by its ticket.
@@ -297,6 +434,13 @@ pub struct PersonSettings {
     /// until they turn each item on.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub setup: BTreeMap<String, BTreeMap<String, crate::setup::RepoSetup>>,
+    /// "Keep this Mac awake while a run is going" (plugged in only).
+    #[serde(default = "yes")]
+    pub keep_awake: bool,
+    /// "Run Claude at lower priority", so the person's own work stays
+    /// quick.
+    #[serde(default = "yes")]
+    pub low_priority: bool,
 }
 
 /// A command shape a person allows on one machine, for one repository.

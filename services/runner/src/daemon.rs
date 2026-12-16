@@ -18,7 +18,6 @@ use runner_api::notify::{Moment, NoticeAck};
 use runner_api::poll::{
     Command, HeldRun, LeaseVerdict, Offer, PersonState, PollRequest, PollResponse, TeamState,
 };
-use runner_api::run::{FinishRequest, Outcome};
 use runner_api::{Readiness, HEARTBEAT_SECS, LEASE_SECS, LONG_POLL_SECS, PROTOCOL};
 use serde::{Deserialize, Serialize};
 
@@ -89,55 +88,6 @@ fn note_start() -> bool {
             .as_bytes(),
     );
     v.len() >= 3
-}
-
-/// Runs a crash or reboot left behind: stop their Claude, clean up, and
-/// hand the round back (`not_ready`, so it goes on from its last
-/// checkpoint).
-fn recover(api: &Api, dev: &str) {
-    let Ok(rd) = std::fs::read_dir(home::runs_state_dir()) else {
-        return;
-    };
-    for e in rd.flatten() {
-        let Ok(b) = std::fs::read(e.path().join("journal.json")) else {
-            continue;
-        };
-        let Ok(j) = serde_json::from_slice::<run::Journal>(&b) else {
-            continue;
-        };
-        if j.pgid > 1 {
-            // SAFETY: signalling a process group the journal recorded as ours.
-            unsafe {
-                libc::kill(-j.pgid, libc::SIGTERM);
-            }
-        }
-        let _ = crate::git::remove_worktree(
-            &home::clone_dir(&j.repo),
-            std::path::Path::new(&j.worktree),
-        );
-        run::clean_session(&j.session_id);
-        let r = api.finish(
-            dev,
-            &j.run_id,
-            &FinishRequest {
-                round: j.round,
-                epoch: j.epoch,
-                outcome: Outcome::NotReady,
-                code: "R-RUNNER-RESTARTED".into(),
-                resets_at: String::new(),
-                readiness: None,
-            },
-        );
-        log::event(
-            "recovered",
-            &[
-                ("run", &j.run_id),
-                ("finished", if r.is_ok() { "yes" } else { "no" }),
-            ],
-        );
-        home::remove(&e.path());
-        home::remove(&home::run_dir().join(&j.run_id));
-    }
 }
 
 fn battery_low() -> bool {
@@ -222,7 +172,14 @@ pub fn daemon(once: bool) -> i32 {
         Err(_) => return 1,
     };
     let runner_bin = std::env::current_exe().unwrap_or_else(|_| "coderhelm".into());
-    recover(&api, &cfg.device_id);
+    // Rounds a crash or reboot left: their work goes up first, then they
+    // finish (`checkpoint::salvage_all`).
+    crate::checkpoint::salvage_all(&api, &cfg.device_id, &[], true);
+    let salvaging = Arc::new(AtomicBool::new(false));
+    let mut last_salvage = Instant::now();
+    let mut awake = crate::awake::Awake::default();
+    let mut notes: Vec<runner_api::machines::MachineNote> = Vec::new();
+    let mut notes_at: Option<Instant> = None;
     // What rounds left before this start (a crash, a reboot): no round is
     // held yet, so everything the runner labelled goes.
     std::thread::spawn(|| crate::services::sweep_now(&[]));
@@ -262,6 +219,12 @@ pub fn daemon(once: bool) -> i32 {
         }
         // The services sweep: every hour, and first thing after a sleep.
         if sweep_clock.due() {
+            if sweep_clock.woke {
+                // Just woke: each round checkpoints at once.
+                for h in held.values() {
+                    h.shared.checkpoint_now.store(true, Ordering::SeqCst);
+                }
+            }
             let live: Vec<(String, u32)> = held
                 .iter()
                 .map(|(k, h)| (k.clone(), h.shared.round))
@@ -288,6 +251,15 @@ pub fn daemon(once: bool) -> i32 {
             suggestions = crate::suggest::all(&repos_for(&cfg, &person));
             last_check = Instant::now();
             log::rotate();
+        }
+        awake.hold(person.keep_awake && !held.is_empty());
+        if notes_at.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
+            notes = crate::facts::notes(&crate::facts::gather(
+                &cfg,
+                picture.claude.auth,
+                person.keep_awake,
+            ));
+            notes_at = Some(Instant::now());
         }
         let mut readiness = picture.readiness.clone();
         if crashing {
@@ -356,6 +328,7 @@ pub fn daemon(once: bool) -> i32 {
             docker: docker_found.get(!person.services.is_empty()),
             setup: own_setup.clone(),
             suggestions: suggestions.clone(),
+            notes: notes.clone(),
         };
         let sent = Instant::now();
         let resp = api.poll(&cfg.device_id, &req);
@@ -368,6 +341,19 @@ pub fn daemon(once: bool) -> i32 {
                 if let Ok(k) = crate::keystore::buffer_key() {
                     crate::evidence::flush(&api, &cfg.device_id, k);
                 }
+                // Rounds kept while offline, now that the network is back
+                // (at most every two minutes, never two at once).
+                if last_salvage.elapsed() > Duration::from_secs(120)
+                    && !salvaging.swap(true, Ordering::SeqCst)
+                {
+                    last_salvage = Instant::now();
+                    let skip: Vec<String> = held.keys().cloned().collect();
+                    let (a, dev, flag) = (api.clone(), cfg.device_id.clone(), salvaging.clone());
+                    std::thread::spawn(move || {
+                        crate::checkpoint::salvage_all(&a, &dev, &skip, false);
+                        flag.store(false, Ordering::SeqCst);
+                    });
+                }
                 r
             }
             Err(ApiError::Wipe(reason)) => {
@@ -379,11 +365,16 @@ pub fn daemon(once: bool) -> i32 {
                 acks = req.acks.clone();
                 log::event("poll_failed", &[("error", &e.code())]);
                 if !held.is_empty() && last_ok.elapsed() > Duration::from_secs(LEASE_SECS as u64) {
-                    // Three missed renewals: the lease lapsed on the
-                    // server, so stop Claude and send nothing more.
-                    for h in held.values() {
-                        h.shared.signal(Signal::EpochMoved);
-                    }
+                    // Past three missed renewals the lease may lapse on the
+                    // server, but the team's wait keeps it for this machine
+                    // a while: Claude goes on, the work stays here, and the
+                    // first poll that goes through says whether the round
+                    // is still ours (renewed) or moved on (`epoch_moved`,
+                    // the cloud goes on from the last checkpoint).
+                    log::event(
+                        "offline",
+                        &[("seconds", &last_ok.elapsed().as_secs().to_string())],
+                    );
                 }
                 write_status(&cfg, &team, &readiness, &picture, paused, &held, false);
                 std::thread::sleep(Duration::from_secs(backoff.min(if held.is_empty() {
@@ -520,6 +511,7 @@ pub fn daemon(once: bool) -> i32 {
                         acked_seq: AtomicU64::new(0),
                         started: Instant::now(),
                         task: Mutex::new(String::new()),
+                        checkpoint_now: AtomicBool::new(false),
                     });
                     let total_tasks = claimed.brief.plan.len();
                     let ctx = run::Ctx {
@@ -612,6 +604,8 @@ pub fn daemon(once: bool) -> i32 {
 /// When the services sweep is due: hourly, or when the wall clock jumped
 /// past the monotonic one (the machine slept).
 pub struct SweepClock {
+    /// The last `due` was a wake.
+    pub woke: bool,
     last: Instant,
     wall: std::time::SystemTime,
     mono: Instant,
@@ -620,6 +614,7 @@ pub struct SweepClock {
 impl SweepClock {
     pub fn new() -> SweepClock {
         SweepClock {
+            woke: false,
             last: Instant::now(),
             wall: std::time::SystemTime::now(),
             mono: Instant::now(),
@@ -637,6 +632,7 @@ impl SweepClock {
             .duration_since(self.wall)
             .unwrap_or_default();
         let woke = Self::slept(wall_gap, self.mono.elapsed());
+        self.woke = woke;
         self.wall = std::time::SystemTime::now();
         self.mono = Instant::now();
         if woke || self.last.elapsed() > Duration::from_secs(3600) {

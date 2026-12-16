@@ -2268,6 +2268,11 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/local-runs/notifications/test",
             post(routes::local_runs::dash::notify_test),
         )
+        .route("/local-runs/inbox", get(routes::local_runs::dash::inbox))
+        .route(
+            "/local-runs/inbox/read",
+            post(routes::local_runs::dash::inbox_read),
+        )
         .route(
             "/local-runs/push/key",
             get(routes::local_runs::dash::push_key),

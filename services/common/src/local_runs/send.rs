@@ -20,6 +20,9 @@
 //! - **Quiet hours.** What they hold goes to the digest, or, with the digest
 //!   off, waits for their end (a pending record and a check queued for
 //!   then, [`release`]).
+//! - **Inbox.** Every moment told is kept in the person's inbox
+//!   ([`super::inbox`]) before the channels are looked at, quiet hours or
+//!   not, for the bell in the dashboard's top bar.
 //! - **Health.** Each channel's last delivery and last failure
 //!   (`LOCAL_HEALTH#<person>`) for the settings page.
 
@@ -106,6 +109,8 @@ pub struct Told {
     pub digest: bool,
     /// Held for the end of quiet hours.
     pub later: bool,
+    /// Kept in the person's inbox (the dashboard's bell).
+    pub inbox: bool,
 }
 
 fn s(v: &str) -> AttributeValue {
@@ -154,9 +159,24 @@ pub async fn tell(ctx: &Ctx<'_>, t: &Tell<'_>) -> Told {
         told.duplicate = true;
         return told;
     }
+    let link_path = links::for_moment(t.moment, t.run_id).path();
+    // The inbox first, whatever the channels: the one place every moment
+    // is kept, so it never depends on a machine or a permission.
+    let line = super::inbox::Line {
+        key: key.clone(),
+        kind: t.kind.to_string(),
+        moment: Some(t.moment),
+        ticket_key: t.ticket_key.to_string(),
+        run_id: t.run_id.to_string(),
+        link: link_path.clone(),
+        at: now(),
+    };
+    match super::inbox::keep(ctx.dynamo, ctx.table, t.team, t.person, &line).await {
+        Ok(()) => told.inbox = true,
+        Err(e) => warn!(run_id = t.run_id, error = %e, "Local runs: an inbox line wasn't kept"),
+    }
     let choices = nt::choices(ctx.dynamo, ctx.table, t.team, t.person).await;
     let r = nt::route(&choices, t.moment, Utc::now());
-    let link_path = links::for_moment(t.moment, t.run_id).path();
     for c in &r.now {
         match c {
             Channel::Desktop => match put_notice(ctx, t, &key).await {

@@ -115,6 +115,10 @@ pub struct PollRequest {
     /// confirms. Sent when it changed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suggestions: Vec<crate::asks::Suggestion>,
+    /// What the runner noticed about the machine (proxy, CA, MDM, dialogs
+    /// macOS may show), kinds and short details only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<crate::machines::MachineNote>,
 }
 
 /// Work offered to this machine. Claim it within `expires_at`
@@ -292,4 +296,10 @@ pub struct PersonState {
     /// team's bounds.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub setup: std::collections::BTreeMap<String, crate::setup::RepoSetup>,
+    /// Keep the machine awake while a run goes (on power).
+    #[serde(default)]
+    pub keep_awake: bool,
+    /// Claude runs at a lower CPU priority.
+    #[serde(default)]
+    pub low_priority: bool,
 }

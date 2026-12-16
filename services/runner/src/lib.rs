@@ -5,13 +5,16 @@
 
 pub mod api;
 pub mod asks;
+pub mod awake;
 pub mod brain_prompt;
+pub mod checkpoint;
 pub mod claude;
 pub mod cli;
 pub mod crypto;
 pub mod daemon;
 pub mod diagnose;
 pub mod evidence;
+pub mod facts;
 pub mod follow;
 pub mod git;
 pub mod home;
