@@ -676,3 +676,92 @@ async fn quiet_hours_settings_and_an_unshown_notice_follow_the_persons_choices()
         .clone();
     assert_eq!(mail["state"], "delivered", "{mail}");
 }
+
+async fn inbox_of(state: &Arc<AppState>, who: &str) -> runner_api::notify::Inbox {
+    let (s, v) = read(
+        dash::inbox(
+            State(state.clone()),
+            Extension(claims(who, "member", Some("priya-raman"))),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    serde_json::from_value(v).unwrap()
+}
+
+async fn mark_read(state: &Arc<AppState>, ids: Vec<String>) -> runner_api::notify::Inbox {
+    let (s, v) = read(
+        dash::inbox_read(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+            Json(runner_api::notify::InboxRead { ids }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    serde_json::from_value(v).unwrap()
+}
+
+/// Every moment told lands in the person's inbox once, from the same
+/// record the channels are sent from: quiet hours, no machine and a moment
+/// with every channel off included. Lines open real dashboard pages and
+/// read as the desktop notification does; marking read is the person's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_moment_told_is_kept_in_the_inbox_whatever_the_channels() {
+    let (_f, state) = setup().await;
+    let state = with_mail(state);
+    assert_eq!(inbox_of(&state, PRIYA).await.unread, 0);
+
+    // Quiet hours on all day, and every channel off for CI failures.
+    let mut n = choices(&state).await;
+    n.time_zone = "UTC".into();
+    n.quiet.on = true;
+    n.quiet.from = "00:00".into();
+    n.quiet.to = "23:59".into();
+    n.quiet.urgent_through = false;
+    for on in n.grid.get_mut(&Moment::CiFailed).unwrap().values_mut() {
+        *on = false;
+    }
+    save(&state, &n).await;
+
+    let told = tell(&state, Moment::NeedsAnswer, "needs_answer", "RUN1", 1).await;
+    assert!(told.inbox && !told.desktop, "{told:?}");
+    let told = tell(&state, Moment::CiFailed, "ci_failed_cloud", "RUN2", 1).await;
+    assert!(told.inbox && !told.desktop && !told.email, "{told:?}");
+    tell(&state, Moment::PrReady, "finished", "RUN3", 1).await;
+    // The same change told twice is one line.
+    let again = tell(&state, Moment::PrReady, "finished", "RUN3", 1).await;
+    assert!(again.duplicate && !again.inbox);
+
+    let i = inbox_of(&state, PRIYA).await;
+    assert_eq!(i.unread, 3, "{i:?}");
+    let titles: Vec<&str> = i.items.iter().map(|x| x.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "SHOP-412: pull request open",
+            "CI failed on SHOP-412",
+            "SHOP-412 needs your answer"
+        ],
+        "newest first, with the desktop words"
+    );
+    for x in &i.items {
+        assert!(page_of(&x.link).is_some(), "{} opens a real page", x.link);
+        assert!(!x.read);
+    }
+    assert_eq!(i.items[2].link, "/foryou/answer?run=RUN1");
+
+    // Someone else's inbox is their own.
+    assert!(inbox_of(&state, super::tests::SAM).await.items.is_empty());
+
+    // One read, then all.
+    let one = mark_read(&state, vec![i.items[2].id.clone()]).await;
+    assert_eq!(one.unread, 2);
+    assert!(one.items[2].read && !one.items[0].read);
+    let all = mark_read(&state, vec![]).await;
+    assert_eq!(all.unread, 0);
+    assert!(all.items.iter().all(|x| x.read));
+    assert_eq!(inbox_of(&state, PRIYA).await.unread, 0, "kept read");
+}

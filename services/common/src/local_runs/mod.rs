@@ -7,7 +7,8 @@
 //! - [`lease`]: the fenced lease every write under a run carries.
 //! - [`gate`]: the upload gate.
 //! - [`store`]: where it is all kept.
-//! - [`notify`], [`send`], [`links`]: telling the person, once per change.
+//! - [`notify`], [`send`], [`links`]: telling the person, once per change;
+//!   [`inbox`]: every moment told, for the dashboard's bell.
 //! - [`repro`]: the repro brief a CI fix round reproduces the check from.
 //! - [`evidence`]: typed evidence a machine sent back: where it is kept and
 //!   the words it becomes (never a pass).
@@ -19,6 +20,7 @@ pub mod evidence;
 pub mod fix_router;
 pub mod follow;
 pub mod gate;
+pub mod inbox;
 pub mod learning;
 pub mod lease;
 pub mod links;
