@@ -329,6 +329,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "local_runs::session::send_evidence",
             "local_runs::session::review_note",
             "local_runs::session::takeover",
+            "local_runs::handed::give_back",
         ],
     },
     Capability {
