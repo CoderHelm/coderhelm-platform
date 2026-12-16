@@ -1102,6 +1102,18 @@ exit 0
     /// progress rows, the blobs, the queue, and every file the runner
     /// kept on the machine.
     async fn everything_stored(&self) -> String {
+        let mut all = self.stored_on_the_server().await;
+        for f in files_under(&self.home().join(".coderhelm")) {
+            all.push_str(&String::from_utf8_lossy(
+                &std::fs::read(&f).unwrap_or_default(),
+            ));
+        }
+        all
+    }
+
+    /// What CoderHelm keeps: the run record, the tables, the progress,
+    /// the queued messages and the kept uploads.
+    async fn stored_on_the_server(&self) -> String {
         let mut all = String::new();
         let rec = self
             .state
@@ -1131,11 +1143,6 @@ exit 0
                     all.push_str(&String::from_utf8_lossy(&o.body));
                 }
             }
-        }
-        for f in files_under(&self.home().join(".coderhelm")) {
-            all.push_str(&String::from_utf8_lossy(
-                &std::fs::read(&f).unwrap_or_default(),
-            ));
         }
         all
     }
@@ -1584,8 +1591,18 @@ async fn a_planted_secret_never_reaches_the_server() {
     for b in &bodies {
         assert!(!b.contains(PLANTED), "a request carried the token: {b}");
     }
-    let all = w.everything_stored().await;
-    assert!(!all.contains(PLANTED), "the token was stored");
+    let all = w.stored_on_the_server().await;
+    assert!(!all.contains(PLANTED), "CoderHelm stored the token");
+    // On the machine, only the run's own copy holds it (the brought file
+    // and the change that was refused): never the logs or the state.
+    let copy = w.home().join(".coderhelm/work").join(&w.run_id);
+    for f in files_under(&w.home().join(".coderhelm")) {
+        if f.starts_with(&copy) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap_or_default()).into_owned();
+        assert!(!text.contains(PLANTED), "{} holds the token", f.display());
+    }
     // The note still arrived, with the token hidden.
     assert!(
         bodies.iter().any(|b| b.contains("payments use [hidden]")),
@@ -1620,7 +1637,6 @@ async fn a_planted_secret_never_reaches_the_server() {
         "the machine's log says why and where: {log}"
     );
     assert!(!log.contains(PLANTED), "the machine's log holds the token");
-    let copy = w.home().join(".coderhelm/work").join(&w.run_id);
     assert!(
         copy.join("src/address/payments.ts").is_file(),
         "the copy stays on the machine"
