@@ -869,25 +869,6 @@ pub fn data(args: &[String]) -> i32 {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn uninstall_takes_out_only_the_installers_line() {
-        let zshenv = format!("export EDITOR=vim\n\n{PATH_LINE}\nalias ll='ls -l'\n");
-        assert_eq!(
-            without_path_line(&zshenv).as_deref(),
-            Some("export EDITOR=vim\nalias ll='ls -l'\n")
-        );
-        assert_eq!(without_path_line("export EDITOR=vim\n"), None);
-        assert!(
-            include_str!("../../../scripts/runner/install.sh").contains(PATH_LINE),
-            "the installer writes the same line"
-        );
-    }
-}
-
 /// `coderhelm safe`: lists, adds or removes a setting marked safe for runs
 /// of one repository on this machine (`crate::prodguard`).
 pub fn safe(args: &[String]) -> i32 {
@@ -936,5 +917,24 @@ pub fn safe(args: &[String]) -> i32 {
             eprintln!("Couldn't save: {e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uninstall_takes_out_only_the_installers_line() {
+        let zshenv = format!("export EDITOR=vim\n\n{PATH_LINE}\nalias ll='ls -l'\n");
+        assert_eq!(
+            without_path_line(&zshenv).as_deref(),
+            Some("export EDITOR=vim\nalias ll='ls -l'\n")
+        );
+        assert_eq!(without_path_line("export EDITOR=vim\n"), None);
+        assert!(
+            include_str!("../../../scripts/runner/install.sh").contains(PATH_LINE),
+            "the installer writes the same line"
+        );
     }
 }
