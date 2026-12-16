@@ -758,6 +758,10 @@ pub struct SetupUsed {
     /// sign in").
     #[serde(default)]
     pub dropped: Vec<Dropped>,
+    /// How the round used the person's own project: which copy, the local
+    /// files brought along (names only), setup, shell, port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<crate::project::ProjectUsed>,
 }
 
 impl SetupUsed {
@@ -770,6 +774,7 @@ impl SetupUsed {
             && !self.claude_md
             && !self.auto_memory
             && !self.toolchain_install
+            && self.project.is_none()
     }
 
     /// The things used, in plain words ("the acme-migrations skill").
@@ -913,6 +918,9 @@ fn and_list(items: &[String]) -> String {
 /// The checks both sides apply to a [`SetupUsed`]: sizes, names, and no
 /// secret in any text.
 pub fn check(s: &SetupUsed) -> Result<(), crate::review::Refused> {
+    if let Some(p) = &s.project {
+        crate::project::check_used(p)?;
+    }
     if s.skills.len() > PICKS_MAX
         || s.agents.len() > PICKS_MAX
         || s.mcp.len() > PICKS_MAX

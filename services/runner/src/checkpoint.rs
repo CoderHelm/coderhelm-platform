@@ -88,7 +88,14 @@ pub fn send(
         }
         UploadKind::Final => "HEAD".to_string(),
     };
-    let commits = upload::commits_to(worktree, base_sha, &tip).unwrap_or_default();
+    // The person's brought files never upload (`crate::project`).
+    let commits = upload::commits_to_without(
+        worktree,
+        base_sha,
+        &tip,
+        &crate::project::brought_of(run_id),
+    )
+    .unwrap_or_default();
     if commits.is_empty()
         || ob.last_diff.as_deref() == Some(&runner_api::upload::diff_hash(&commits))
             && kind == UploadKind::Checkpoint
@@ -315,7 +322,12 @@ pub fn forget(j: &Journal) {
 
 /// Deletes a kept round's copy, buffer and journal.
 pub fn delete(j: &Journal) {
-    let _ = git::remove_worktree(&home::clone_dir(&j.repo), Path::new(&j.worktree));
+    // From the clone the copy belongs to (the person's or CoderHelm's).
+    let wt = Path::new(&j.worktree);
+    crate::project::remove_worktree_of(
+        &crate::project::owner_clone(wt).unwrap_or_else(|| home::clone_dir(&j.repo)),
+        wt,
+    );
     crate::run::clean_session(&j.session_id);
     home::remove(&home::runs_state_dir().join(&j.run_id));
     home::remove(&home::run_dir().join(&j.run_id));

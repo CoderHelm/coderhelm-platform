@@ -22,6 +22,12 @@ pub const HELP: &str =
   coderhelm update [--rollback] check and apply a verified update now
   coderhelm notify test          show one notification of each kind here
   coderhelm data add | show | test | remove   your own dev database, if your team allows it
+  coderhelm project [show <repo>]   how each repo runs here: your clone, local files, setup, checks
+  coderhelm project scan        look for your clones (Documents, Desktop and Downloads too)
+  coderhelm project link <repo> <folder>   use this clone of the repo
+  coderhelm project use <repo> [--clone DIR | --own-copy] [--bring FILE]... [--setup CMD | --no-setup]
+                       [--check CMD]... [--workdir DIR] [--shell login|runner] [--port-var NAME | --no-port]
+  coderhelm project clean       remove run copies no run holds
   coderhelm safe [owner/name VARIABLE] [--remove]   mark a production-looking setting safe for runs here
   coderhelm runs [--json]       what runs here, what waits for your yes, what ran
   coderhelm logs <ticket> [-f] [--full]   one run's log (followed while it runs)
