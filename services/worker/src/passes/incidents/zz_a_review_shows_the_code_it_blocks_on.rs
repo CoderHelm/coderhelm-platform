@@ -54,7 +54,10 @@ fn a_blocking_finding_on_code_the_change_lacks_is_a_note_that_names_it() {
             "A split into zero parts bills nothing",
             Some("-        raise ValueError(\"parts must be positive\")"),
         ),
-        finding("The remainder is a float", Some("share = round(total / parts, 2)")),
+        finding(
+            "The remainder is a float",
+            Some("share = round(total / parts, 2)"),
+        ),
         finding("No quote", None),
     ];
     assert!(fs.iter().all(|f| f.holds_merge()));
