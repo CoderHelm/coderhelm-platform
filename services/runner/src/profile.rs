@@ -74,6 +74,35 @@ pub const DENY_BASH: &[&str] = &[
     "Bash(crontab *)",
 ];
 
+/// Shell readers that would show a brought-along `.env` file's values to
+/// Claude: the file is the app's (its commands load it inside the sandbox),
+/// never Claude's to read, the same as `Read(**/.env*)`.
+pub const ENV_READERS: &[&str] = &[
+    "cat", "head", "tail", "less", "more", "grep", "rg", "sed", "awk", "strings", "xxd", "od",
+    "base64", "cut", "sort", "diff", "cp", "mv",
+];
+
+/// The deny rules for [`ENV_READERS`], and for printing the whole
+/// environment.
+pub fn env_read_denials() -> Vec<String> {
+    let mut out = Vec::new();
+    for t in ENV_READERS {
+        out.push(format!("Bash({t} .env*)"));
+        out.push(format!("Bash({t} *.env*)"));
+        out.push(format!("Bash({t} * .env*)"));
+    }
+    for r in [
+        "Bash(env)",
+        "Bash(printenv)",
+        "Bash(printenv *)",
+        "Bash(export -p)",
+        "Bash(set)",
+    ] {
+        out.push(r.into());
+    }
+    out
+}
+
 /// Credential places Claude's file tools may never read (home-relative).
 pub const DENY_READ_HOME: &[&str] = &[
     "~/.ssh/**",
@@ -203,6 +232,81 @@ pub const GIT_ALLOW: &[&str] = &[
     "Bash(git restore *)",
 ];
 
+/// The standard build, test, lint and format commands of the common
+/// languages, allowed in every run without a rule of the team's. They run
+/// in the sandbox (writes stay in the worktree, the network on [`EGRESS`]),
+/// and [`DENY_BASH`] and the read denials still win. Every entry passes
+/// [`hard_denied`] except the `./gradlew` wrapper. No shell readers (`cat`,
+/// `head`, `grep`, `ls`...) and no runner of arbitrary code (`npx`, `npm
+/// exec`, `uv run`): those could read the person's home folder, which the
+/// sandbox doesn't hide. Claude reads files with its own tools, which stay
+/// inside the copy. The repository's own scripts are added per repository;
+/// anything else is asked.
+pub const COMMON_DEV: &[&str] = &[
+    "npm run",
+    "npm test",
+    "npm ci",
+    "npm install",
+    "pnpm run",
+    "pnpm test",
+    "pnpm install",
+    "yarn run",
+    "yarn test",
+    "yarn install",
+    "bun run",
+    "bun test",
+    "bun install",
+    "pytest",
+    "python -m pytest",
+    "python3 -m pytest",
+    "uv sync",
+    "pip install -r",
+    "go test",
+    "go build",
+    "go vet",
+    "cargo build",
+    "cargo test",
+    "cargo check",
+    "cargo clippy",
+    "cargo fmt",
+    "bundle exec rspec",
+    "bundle exec rake",
+    "bundle install",
+    "rspec",
+    "rake",
+    "make",
+    "mvn test",
+    "mvn verify",
+    "gradle test",
+    "./gradlew test",
+    "eslint",
+    "prettier",
+    "ruff",
+    "black",
+    "mypy",
+    "tsc",
+    "rubocop",
+    "node --version",
+    "python3 --version",
+    "go version",
+    "cargo --version",
+    "git rev-parse",
+    "pwd",
+    "which",
+];
+
+/// The `Bash(...)` rules for [`COMMON_DEV`]: each exactly and with
+/// arguments. `./gradlew` is the one path allowed, as the wrapper's own
+/// name.
+pub fn common_dev_rules() -> Vec<String> {
+    let mut out = Vec::new();
+    for c in COMMON_DEV {
+        out.push(format!("Bash({c})"));
+        out.push(format!("Bash({c} *)"));
+    }
+    out
+}
+
 /// Everything one run's profile depends on.
 #[derive(Debug, Clone)]
 pub struct RunProfile {
@@ -235,9 +339,11 @@ impl RunProfile {
             "mcp__coderhelm__*".into(),
         ];
         allow.extend(GIT_ALLOW.iter().map(|s| s.to_string()));
+        allow.extend(common_dev_rules());
         allow.extend(cmd_rules);
 
         let mut deny: Vec<String> = DENY_BASH.iter().map(|s| s.to_string()).collect();
+        deny.extend(env_read_denials());
         deny.push("WebFetch".into());
         deny.push("WebSearch".into());
         for p in DENY_READ_HOME {
@@ -290,6 +396,11 @@ impl RunProfile {
                 "enabled": true,
                 "failIfUnavailable": true,
                 "allowUnsandboxedCommands": false,
+                // Off: the sandbox hides only CoderHelm's own folders from
+                // reads, so a blanket auto-allow would let `cat` or `grep`
+                // read the person's home folder (shell history, dotfiles).
+                // Commands are allowed by rule (COMMON_DEV, the repo's own,
+                // the person's) and anything else is denied or asked.
                 "autoAllowBashIfSandboxed": false,
                 "network": {
                     "allowedDomains": EGRESS,
@@ -392,15 +503,68 @@ pub fn base_user_settings(root: &Path, user_home: &Path) -> Value {
     s
 }
 
+/// Settings that keep every command non-interactive: an unattended run has
+/// nobody to answer a prompt, a pager or a watch mode. `CI=1` also stops
+/// test runners' watch modes and makes most CLIs skip their questions.
+pub const NON_INTERACTIVE: &[(&str, &str)] = &[
+    ("CI", "1"),
+    ("npm_config_yes", "true"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_ASKPASS", "/usr/bin/false"),
+    ("SSH_ASKPASS", "/usr/bin/false"),
+    ("GCM_INTERACTIVE", "never"),
+    ("PAGER", "cat"),
+    ("GIT_PAGER", "cat"),
+    ("DEBIAN_FRONTEND", "noninteractive"),
+    ("HOMEBREW_NO_AUTO_UPDATE", "1"),
+    ("PYTHONUNBUFFERED", "1"),
+    ("PIP_NO_INPUT", "1"),
+    // The person's `claude` must not update itself mid-run: a new version
+    // under a running round is a different program than the one checked.
+    ("DISABLE_AUTOUPDATER", "1"),
+    // A command that never ends (a dev server, a watch mode) is stopped by
+    // Claude Code after this long instead of eating the run's stall time.
+    ("BASH_DEFAULT_TIMEOUT_MS", "300000"),
+    ("BASH_MAX_TIMEOUT_MS", "900000"),
+];
+
+/// Proxy and certificate settings the person's own shell carries, passed on
+/// when `coderhelm setup` was given none: a corporate network's proxy and
+/// root certificate reach Claude and its commands either way.
+pub const NETWORK_PASSTHROUGH: &[&str] = &[
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "ALL_PROXY",
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
+];
+
 /// The environment Claude starts with: the person's PATH and locale, the
-/// CoderHelm config folder, the proxy, and nothing secret. The run token is
-/// never here.
+/// CoderHelm config folder, the proxy and CA (the configured ones, else the
+/// shell's), the non-interactive defaults, and nothing secret. The run
+/// token is never here.
 pub fn claude_env(cfg: &crate::home::Config) -> Vec<(String, String)> {
+    claude_env_from(cfg, |k| std::env::var(k).ok())
+}
+
+/// [`claude_env`] over any environment (tests pass their own).
+pub fn claude_env_from(
+    cfg: &crate::home::Config,
+    get: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
     let mut env = Vec::new();
     for k in [
         "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "TMPDIR", "SHELL",
     ] {
-        if let Ok(v) = std::env::var(k) {
+        if let Some(v) = get(k) {
             env.push((k.to_string(), v));
         }
     }
@@ -408,12 +572,25 @@ pub fn claude_env(cfg: &crate::home::Config) -> Vec<(String, String)> {
         "CLAUDE_CONFIG_DIR".into(),
         crate::home::claude_dir().to_string_lossy().into(),
     ));
+    for (k, v) in NON_INTERACTIVE {
+        env.push((k.to_string(), v.to_string()));
+    }
+    let set = |env: &mut Vec<(String, String)>, k: &str, v: String| {
+        env.retain(|(x, _)| x != k);
+        env.push((k.to_string(), v));
+    };
+    for k in NETWORK_PASSTHROUGH {
+        if let Some(v) = get(k).filter(|v| !v.trim().is_empty()) {
+            set(&mut env, k, v);
+        }
+    }
     if !cfg.proxy.is_empty() {
-        env.push(("HTTPS_PROXY".into(), cfg.proxy.clone()));
-        env.push(("HTTP_PROXY".into(), cfg.proxy.clone()));
+        for k in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
+            set(&mut env, k, cfg.proxy.clone());
+        }
     }
     if !cfg.ca.is_empty() {
-        env.push(("NODE_EXTRA_CA_CERTS".into(), cfg.ca.clone()));
+        set(&mut env, "NODE_EXTRA_CA_CERTS", cfg.ca.clone());
     }
     env
 }
@@ -600,6 +777,213 @@ mod tests {
             ]
         );
         assert!(!m.to_string().to_lowercase().contains("token"));
+    }
+
+    /// Claude Code's rule match for a plain command: `Bash(x)` matches `x`
+    /// exactly, `Bash(x *)` matches `x` followed by arguments.
+    fn rule_matches(rule: &str, cmd: &str) -> bool {
+        let Some(body) = rule.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')) else {
+            return false;
+        };
+        let parts: Vec<&str> = body.split('*').collect();
+        if parts.len() == 1 {
+            return cmd == body;
+        }
+        // Each `*` matches any run of characters, in order.
+        let mut rest = cmd;
+        for (i, p) in parts.iter().enumerate() {
+            if i == 0 {
+                let Some(r) = rest.strip_prefix(p) else {
+                    return false;
+                };
+                rest = r;
+            } else if i == parts.len() - 1 {
+                return p.is_empty() || rest.ends_with(p);
+            } else {
+                match rest.find(p) {
+                    Some(at) => rest = &rest[at + p.len()..],
+                    None => return false,
+                }
+            }
+        }
+        true
+    }
+
+    /// What a run does with `cmd` under its settings (deny first, as
+    /// Claude Code does).
+    fn verdict(s: &Value, cmd: &str) -> &'static str {
+        let deny = strings(&s["permissions"]["deny"]);
+        let allow = strings(&s["permissions"]["allow"]);
+        if deny.iter().any(|r| rule_matches(r, cmd)) {
+            "deny"
+        } else if allow.iter().any(|r| rule_matches(r, cmd)) {
+            "allow"
+        } else {
+            // dontAsk, no auto-allow: not allowed is denied.
+            "not allowed"
+        }
+    }
+
+    #[test]
+    fn reading_home_or_env_files_never_runs_and_common_work_does() {
+        let s = profile(&["npm run e2e"], false).settings();
+        assert_eq!(s["sandbox"]["autoAllowBashIfSandboxed"], false);
+        assert_eq!(s["sandbox"]["allowUnsandboxedCommands"], false);
+        assert_eq!(s["permissions"]["defaultMode"], "dontAsk");
+        for cmd in [
+            "cat ~/.zsh_history",
+            "cat /Users/priya/.zsh_history",
+            "head -50 ~/.bash_history",
+            "grep -r token /Users/priya",
+            "ls ~",
+            "cat .env",
+            "cat .env.local",
+            "cat config/.env",
+            "grep SECRET .env",
+            "tail .env.production",
+            "printenv",
+            "env",
+            "curl https://example.org",
+            "git push origin HEAD",
+            "npx some-tool",
+            "find / -name id_ed25519",
+        ] {
+            assert_ne!(verdict(&s, cmd), "allow", "{cmd} would run");
+        }
+        for cmd in [
+            "cat .env",
+            "cat .env.local",
+            "grep SECRET .env",
+            "printenv",
+            "git push",
+        ] {
+            assert_eq!(verdict(&s, cmd), "deny", "{cmd} is not denied outright");
+        }
+        for cmd in [
+            "pnpm run lint",
+            "npm test",
+            "npm ci",
+            "pytest tests/unit",
+            "go test ./...",
+            "cargo clippy --all-targets",
+            "make test",
+            "bundle exec rspec spec/models",
+            "eslint src",
+            "npm run e2e",
+            "git status",
+        ] {
+            assert_eq!(verdict(&s, cmd), "allow", "{cmd} is not allowed");
+        }
+    }
+
+    #[test]
+    fn every_denial_still_holds() {
+        let s = profile(&[], false).settings();
+        assert_eq!(
+            s["permissions"]["blockWritesOutsideWorkingDirectories"],
+            true
+        );
+        assert_eq!(
+            s["permissions"]["blockReadsOutsideWorkingDirectories"],
+            true
+        );
+        let deny = strings(&s["permissions"]["deny"]);
+        for r in DENY_BASH {
+            assert!(deny.contains(&r.to_string()), "missing {r}");
+        }
+        for r in [
+            "Read(**/.env*)",
+            "Read(~/.ssh/**)",
+            "Read(~/.aws/**)",
+            "Bash(cat .env*)",
+            "Bash(cat *.env*)",
+            "Bash(grep * .env*)",
+            "Bash(printenv)",
+            "Bash(env)",
+        ] {
+            assert!(deny.contains(&r.to_string()), "missing deny {r}");
+        }
+    }
+
+    #[test]
+    fn common_dev_work_is_allowed_and_never_a_denied_program() {
+        let s = profile(&[], false).settings();
+        let allow = strings(&s["permissions"]["allow"]);
+        for r in [
+            "Bash(pnpm run *)",
+            "Bash(npm ci)",
+            "Bash(pytest *)",
+            "Bash(go test *)",
+            "Bash(cargo clippy *)",
+            "Bash(make *)",
+            "Bash(eslint *)",
+            "Bash(bundle exec rspec *)",
+        ] {
+            assert!(allow.contains(&r.to_string()), "missing allow {r}");
+        }
+        let denied_prefixes: Vec<String> = DENY_BASH
+            .iter()
+            .map(|r| {
+                r.trim_start_matches("Bash(")
+                    .trim_end_matches(')')
+                    .trim_end_matches(" *")
+                    .to_string()
+            })
+            .collect();
+        for c in COMMON_DEV {
+            if *c != "./gradlew test" {
+                assert_eq!(hard_denied(c), None, "{c} is hard-denied");
+            }
+            assert!(
+                !denied_prefixes.iter().any(|d| c.starts_with(d.as_str())),
+                "{c} overlaps a denial"
+            );
+        }
+        // Printing the environment is not common work: never allowed.
+        assert!(!allow
+            .iter()
+            .any(|a| a == "Bash(env)" || a.starts_with("Bash(printenv")));
+    }
+
+    #[test]
+    fn commands_never_wait_for_input_and_the_network_settings_pass_through() {
+        let _h = crate::home::testenv::home("profile_env");
+        let shell = |k: &str| -> Option<String> {
+            match k {
+                "PATH" => Some("/usr/bin:/bin".into()),
+                "HTTPS_PROXY" => Some("http://proxy.corp.example:3128".into()),
+                "NO_PROXY" => Some("localhost,.corp.example".into()),
+                "NODE_EXTRA_CA_CERTS" => Some("/etc/corp/root.pem".into()),
+                "AWS_SECRET_ACCESS_KEY" => Some("q8Xr2LmZ7vNw4KpT9sYb3HcJ".into()),
+                "DATABASE_URL" => Some("postgres://app:pw@db.example.org/app".into()),
+                _ => None,
+            }
+        };
+        let cfg = crate::home::Config::default();
+        let env: std::collections::HashMap<String, String> =
+            claude_env_from(&cfg, shell).into_iter().collect();
+        for (k, v) in NON_INTERACTIVE {
+            assert_eq!(env.get(*k).map(String::as_str), Some(*v), "{k}");
+        }
+        assert_eq!(env["CI"], "1");
+        assert_eq!(env["GIT_TERMINAL_PROMPT"], "0");
+        assert_eq!(env["DISABLE_AUTOUPDATER"], "1");
+        assert_eq!(env["HTTPS_PROXY"], "http://proxy.corp.example:3128");
+        assert_eq!(env["NO_PROXY"], "localhost,.corp.example");
+        assert_eq!(env["NODE_EXTRA_CA_CERTS"], "/etc/corp/root.pem");
+        assert!(!env.contains_key("AWS_SECRET_ACCESS_KEY"));
+        assert!(!env.contains_key("DATABASE_URL"));
+        // What `coderhelm setup` was given wins over the shell.
+        let cfg = crate::home::Config {
+            proxy: "http://gw.corp.example:8080".into(),
+            ca: "/opt/corp/ca.pem".into(),
+            ..Default::default()
+        };
+        let env: std::collections::HashMap<String, String> =
+            claude_env_from(&cfg, shell).into_iter().collect();
+        assert_eq!(env["HTTPS_PROXY"], "http://gw.corp.example:8080");
+        assert_eq!(env["https_proxy"], "http://gw.corp.example:8080");
+        assert_eq!(env["NODE_EXTRA_CA_CERTS"], "/opt/corp/ca.pem");
     }
 
     #[test]

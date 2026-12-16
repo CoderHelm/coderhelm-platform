@@ -249,7 +249,27 @@ pub fn post_for(h: &Handed, kind: HandedKind, message: &str) -> Result<HandedPos
     })
 }
 
-pub fn send(api: &Api, dev: &str, run_id: &str, p: &HandedPost) -> Result<HandedAnswer, ApiError> {
+/// Where the post would carry a value from the copy's own local files
+/// (the `.env` and config files the person's setup brought, read again
+/// here), if it would: the file and line, never the value. Such a post is
+/// never sent (`crate::secrets`).
+pub fn local_value_in(copy: &Path, run_id: &str, p: &HandedPost) -> Option<String> {
+    let _held = crate::secrets::Held::new(run_id, crate::secrets::collect(copy, &[]));
+    crate::secrets::upload_hit(&p.commits).map(|h| h.said())
+}
+
+/// Sends the copy's work, unless it holds a value from the copy's local
+/// files (`local_value_in`): then nothing leaves the machine.
+pub fn send(
+    api: &Api,
+    dev: &str,
+    run_id: &str,
+    copy: &Path,
+    p: &HandedPost,
+) -> Result<HandedAnswer, ApiError> {
+    if let Some(where_) = local_value_in(copy, run_id, p) {
+        return Err(ApiError::SecretInChange(where_));
+    }
     let id: String = run_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -263,7 +283,7 @@ pub fn send_copy(api: &Api, dev: &str, h: &Handed) {
     let Ok(p) = post_for(h, HandedKind::Copy, &format!("{}: work so far", h.ticket)) else {
         return;
     };
-    let r = send(api, dev, &h.run_id, &p);
+    let r = send(api, dev, &h.run_id, Path::new(&h.worktree), &p);
     log::event(
         "handed_copy_sent",
         &[
@@ -294,7 +314,11 @@ pub fn give_back(api: &Api, dev: &str, h: &Handed) -> Result<String, String> {
         HandedKind::GiveBack,
         &format!("{}: my changes", h.ticket),
     )?;
-    match send(api, dev, &h.run_id, &p) {
+    match send(api, dev, &h.run_id, Path::new(&h.worktree), &p) {
+        Err(ApiError::SecretInChange(where_)) => Err(format!(
+            "Not sent: {where_}. Take the value out of the change and give it back again; the copy is still at {}.",
+            h.worktree
+        )),
         Ok(a) if a.verdict == Verdict::Refused => {
             let why: Vec<String> = a.notes.iter().map(|n| n.message.clone()).collect();
             Err(format!(
@@ -629,6 +653,42 @@ pub fn cmd_from_here(ticket: &str, here: &Path, ask: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_give_back_holding_a_local_value_is_never_sent() {
+        let _h = home::testenv::home("handsec");
+        home::ensure().unwrap();
+        let wt = home::root().join("copy");
+        let base = repo(&wt);
+        std::fs::write(wt.join(".gitignore"), ".env.local\n").unwrap();
+        // Brought along by the person's setup.
+        std::fs::write(wt.join(".env.local"), "PAYMENTS_TOKEN=harbor-violet-4271\n").unwrap();
+        let h = Handed {
+            run_id: "run_79".into(),
+            ticket: "SHOP-414".into(),
+            repo: "larkspur/checkout".into(),
+            round: 1,
+            base_sha: base,
+            worktree: wt.to_string_lossy().into(),
+            branch: "coderhelm/run_79".into(),
+            session_id: String::new(),
+            session_kept: false,
+            resume: String::new(),
+            at: String::new(),
+        };
+        std::fs::write(wt.join("total.ts"), "export const total = 3;\n").unwrap();
+        let clean = post_for(&h, HandedKind::GiveBack, "SHOP-414: my changes").unwrap();
+        assert_eq!(local_value_in(&wt, &h.run_id, &clean), None);
+        std::fs::write(
+            wt.join("total.ts"),
+            "export const total = 3;\nexport const t = 'harbor-violet-4271';\n",
+        )
+        .unwrap();
+        let p = post_for(&h, HandedKind::GiveBack, "SHOP-414: my changes").unwrap();
+        let w = local_value_in(&wt, &h.run_id, &p).expect("the value is found");
+        assert!(w.contains("total.ts") && w.contains("line 2"), "{w}");
+        assert!(!w.contains("harbor"));
+    }
 
     fn repo(at: &Path) -> String {
         std::fs::create_dir_all(at).unwrap();

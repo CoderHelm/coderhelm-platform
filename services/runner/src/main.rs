@@ -34,6 +34,7 @@ fn main() {
         "claude-login" => cli::claude_login(),
         "update" => cli::update_cmd(rest),
         "data" => cli::data(rest),
+        "safe" => cli::safe(rest),
         "daemon" => daemon::daemon(rest.iter().any(|a| a == "--once")),
         "mcp" => {
             let get = |n: &str| {

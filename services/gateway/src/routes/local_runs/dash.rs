@@ -1159,6 +1159,7 @@ pub(crate) async fn run_view(
         lease_until,
         fallback_at: fallback,
         resets_at: rec.resets_at.clone(),
+        end_code: rec.end_code.clone(),
         progress,
         gate: rec.gate.clone(),
         trust: rec.trust.clone(),
