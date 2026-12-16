@@ -831,6 +831,22 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/navigator/items/:key/give-back",
             post(routes::give_start::give_back),
         )
+        // Give the sprint to CoderHelm: one queue per sprint, its tickets
+        // one after the other in Navigator's order.
+        .route(
+            "/navigator/give-all",
+            get(routes::give_queue::status).post(routes::give_queue::start),
+        )
+        .route(
+            "/navigator/give-all/preview",
+            get(routes::give_queue::preview),
+        )
+        .route("/navigator/give-all/pause", post(routes::give_queue::pause))
+        .route(
+            "/navigator/give-all/resume",
+            post(routes::give_queue::resume),
+        )
+        .route("/navigator/give-all/stop", post(routes::give_queue::stop))
         .route("/navigator/rules", post(routes::course::add_rule))
         .route("/navigator/rules/:id", delete(routes::course::remove_rule))
         .route(

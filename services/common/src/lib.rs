@@ -291,6 +291,7 @@ pub mod diff_shape;
 pub mod e2e_proof;
 pub mod foryou;
 pub mod foryou_signals;
+pub mod give_queue;
 #[cfg(test)]
 mod model_call_sites;
 /// Which pull requests CoderHelm may push to, edit or close: its own.
