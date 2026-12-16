@@ -22,6 +22,7 @@ pub const HELP: &str =
   coderhelm update [--rollback] check and apply a verified update now
   coderhelm notify test          show one notification of each kind here
   coderhelm data add | show | test | remove   your own dev database, if your team allows it
+  coderhelm safe [owner/name VARIABLE] [--remove]   mark a production-looking setting safe for runs here
   coderhelm runs [--json]       what runs here, what waits for your yes, what ran
   coderhelm logs <ticket> [-f] [--full]   one run's log (followed while it runs)
   coderhelm watch               every run here, live
@@ -260,6 +261,9 @@ fn claude_setup(interactive: bool) -> Result<claude::Auth, String> {
 pub fn setup(args: &[String]) -> i32 {
     let interactive = interactive(args);
     home::ensure().ok();
+    for l in heal_path("setup") {
+        println!("{l}");
+    }
     let mut cfg = home::Config::load();
     if let Some(s) = flag(args, "--server") {
         cfg.server = s.trim_end_matches('/').to_string();
@@ -431,9 +435,14 @@ fn first_report(since: &str, limit: Duration) -> Option<daemon::Status> {
 }
 
 pub fn status() -> i32 {
+    // Fixed first, said last: the first line stays the machine's state.
+    let fixed = heal_path("status");
     let cfg = home::Config::load();
     if !cfg.enrolled() {
         println!("Not set up. Run: coderhelm setup");
+        for l in &fixed {
+            println!("{l}");
+        }
         return 1;
     }
     let s = daemon::read_status();
@@ -477,6 +486,9 @@ pub fn status() -> i32 {
         }
     }
     println!("Runs: coderhelm runs · a run's log: coderhelm logs <ticket> · live: coderhelm watch");
+    for l in &fixed {
+        println!("{l}");
+    }
     0
 }
 
@@ -609,8 +621,16 @@ pub fn fix() -> i32 {
 
 /// The line the installer adds to shell startup files (scripts/runner/
 /// install.sh, modify_path).
-pub const PATH_LINE: &str =
-    r#"if [ -f "$HOME/.coderhelm/env" ]; then . "$HOME/.coderhelm/env"; fi # coderhelm"#;
+pub use crate::onpath::PATH_LINE;
+
+/// Makes sure `coderhelm` runs by name in this terminal and new ones
+/// (crate::onpath); the lines that say what it changed or what is still
+/// missing.
+fn heal_path(when: &str) -> Vec<String> {
+    crate::onpath::heal(when)
+        .map(|(place, r)| r.lines(&place))
+        .unwrap_or_default()
+}
 
 /// `text` without the installer's PATH line (and the blank line it added
 /// before it); None when it has none.
@@ -664,6 +684,11 @@ fn remove_path_lines() {
 
 pub fn uninstall() -> i32 {
     unit::uninstall();
+    if let Some(place) = crate::onpath::Place::here() {
+        for l in crate::onpath::remove_links(&place) {
+            println!("Removed the link {}.", l.display());
+        }
+    }
     remove_path_lines();
     let cfg = home::Config::load();
     if cfg.enrolled() {
@@ -869,6 +894,57 @@ pub fn data(args: &[String]) -> i32 {
         _ => {
             println!("coderhelm data add | show | test | remove");
             2
+        }
+    }
+}
+
+/// `coderhelm safe`: lists, adds or removes a setting marked safe for runs
+/// of one repository on this machine (`crate::prodguard`).
+pub fn safe(args: &[String]) -> i32 {
+    let mut cfg = home::Config::load();
+    let words: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    if words.is_empty() {
+        if cfg.safe_env.is_empty() {
+            println!("Nothing is marked safe on this machine.");
+        } else {
+            println!("Marked safe for runs on this machine:");
+            for s in &cfg.safe_env {
+                println!("  {s}");
+            }
+        }
+        return 0;
+    }
+    let (Some(repo), Some(name)) = (words.first(), words.get(1)) else {
+        eprintln!("Usage: coderhelm safe owner/name VARIABLE [--remove]");
+        return 2;
+    };
+    let repo_ok = repo.split('/').count() == 2 && !repo.contains("..");
+    let name_ok = !name.is_empty()
+        && name.len() <= 100
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if !repo_ok || !name_ok {
+        eprintln!("Usage: coderhelm safe owner/name VARIABLE [--remove]");
+        return 2;
+    }
+    let entry = format!("{} {}", repo.to_ascii_lowercase(), name);
+    if args.iter().any(|a| a == "--remove") {
+        cfg.safe_env.retain(|s| !s.eq_ignore_ascii_case(&entry));
+        println!("{name} is no longer marked safe for {repo}.");
+    } else {
+        if !cfg.safe_env.iter().any(|s| s.eq_ignore_ascii_case(&entry)) {
+            cfg.safe_env.push(entry);
+        }
+        println!(
+            "{name} is marked safe for runs of {repo} on this machine. Runs will start with it as it is."
+        );
+    }
+    match cfg.save() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("Couldn't save: {e}");
+            1
         }
     }
 }

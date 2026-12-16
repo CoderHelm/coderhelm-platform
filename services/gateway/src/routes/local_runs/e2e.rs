@@ -439,6 +439,8 @@ struct Wire {
     lines: Vec<String>,
     runner_tokens: BTreeSet<String>,
     run_tokens: BTreeSet<String>,
+    /// Every request body, as sent.
+    bodies: Vec<String>,
 }
 
 async fn record(State(w): State<Arc<Mutex<Wire>>>, req: Request, next: Next) -> Response {
@@ -450,6 +452,15 @@ async fn record(State(w): State<Arc<Mutex<Wire>>>, req: Request, next: Next) -> 
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::to_string);
     let method = req.method().clone();
+    let (parts, body) = req.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .unwrap_or_default();
+    w.lock()
+        .unwrap()
+        .bodies
+        .push(String::from_utf8_lossy(&bytes).into_owned());
+    let req = Request::from_parts(parts, axum::body::Body::from(bytes));
     let r = next.run(req).await;
     let mut g = w.lock().unwrap();
     g.lines
@@ -490,7 +501,14 @@ enum Edit {
     Plan,
     /// The plan's files and a CI workflow, a path the gate refuses.
     Workflow,
+    /// A gitignored `.env.local` in the run's copy (as the person's setup
+    /// brings it), whose token Claude copies into the code and a note.
+    PlantedSecret,
 }
+
+/// The token in the planted `.env.local`: no known shape, so only the
+/// runner's hiding by value can keep it in.
+const PLANTED: &str = "harbor-violet-4271";
 
 impl World {
     async fn new(name: &str, run_id: &str, edit: Edit) -> World {
@@ -691,17 +709,23 @@ impl World {
             std::fs::create_dir_all(d).unwrap();
         }
         let real_git = on_path("git").expect("git is installed");
-        write_exec(
-            &self.bin_dir().join("git"),
-            &format!(
-                "#!/bin/sh\n# GitHub is the local stand-in for this test.\nexec {} -c {} \"$@\"\n",
-                sh_quote(&real_git.to_string_lossy()),
-                sh_quote(&format!(
-                    "url.{}/git/.insteadOf=https://github.com/",
-                    self.gh.url
-                )),
-            ),
+        let real = format!(
+            "{} -c {}",
+            sh_quote(&real_git.to_string_lossy()),
+            sh_quote(&format!(
+                "url.{}/git/.insteadOf=https://github.com/",
+                self.gh.url
+            )),
         );
+        let wrapper = match edit {
+            // After the run's worktree is made, a gitignored `.env.local`
+            // lands in it, as the person's setup would bring it.
+            Edit::PlantedSecret => format!(
+                "#!/bin/sh\n# GitHub is the local stand-in for this test.\n{real} \"$@\" || exit $?\ncase \" $* \" in *\" worktree add \"*)\n  wt=''; p1=''\n  for a in \"$@\"; do wt=$p1; p1=$a; done\n  common=$({real} -C \"$wt\" rev-parse --git-common-dir)\n  mkdir -p \"$common/info\" && echo '.env.local' >> \"$common/info/exclude\"\n  printf '%s\\n' 'PAYMENTS_TOKEN={PLANTED}' 'PORT=3000' > \"$wt/.env.local\" ;;\nesac\n"
+            ),
+            _ => format!("#!/bin/sh\n# GitHub is the local stand-in for this test.\nexec {real} \"$@\"\n"),
+        };
+        write_exec(&self.bin_dir().join("git"), &wrapper);
         // The toolchains the runner's readiness check asks for: answered
         // here, so the test never runs (or installs) the machine's own.
         for (tool, says) in [
@@ -733,6 +757,9 @@ impl World {
         }
         let workflow = match edit {
             Edit::Plan => "",
+            Edit::PlantedSecret => {
+                "tok=$(sed -n 's/^PAYMENTS_TOKEN=//p' .env.local)\nprintf '%s\\n' \"export const paymentsToken = '$tok';\" > src/address/payments.ts\n"
+            }
             Edit::Workflow => {
                 "mkdir -p .github/workflows\nprintf '%s\\n' 'name: deploy' 'on: push' 'jobs: {}' > .github/workflows/x.yml\n"
             }
@@ -746,8 +773,11 @@ impl World {
                 "name": "report_step", "arguments": {"task_id": "t1", "status": "started",
                 "note": format!("Reading the form; the old key was {}", FIXTURE_SECRETS[2])}}}),
             json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
-                "name": "report_step", "arguments": {"task_id": "t1", "status": "done",
-                "note": "The postcode is kept"}}}),
+            "name": "report_step", "arguments": {"task_id": "t1", "status": "done",
+            "note": match edit {
+                Edit::PlantedSecret => format!("The postcode is kept; payments use {PLANTED}"),
+                _ => "The postcode is kept".to_string(),
+            }}}}),
         ]
         .iter()
         .map(|m| sh_quote(&m.to_string()))
@@ -840,12 +870,20 @@ exit 0
         self.runner_at(&runner_bin(), args)
     }
 
-    /// The runner at `bin` (an installed copy), as `runner`.
+    /// The runner at `bin` (an installed copy), as `runner`. Its PATH
+    /// starts with this home's ~/.local/bin, as a person's often does, so
+    /// the runner's PATH check (runner/src/onpath.rs) links an installed
+    /// copy there and never into a shared folder of the machine running
+    /// the tests (/opt/homebrew/bin).
     fn runner_at(&self, bin: &Path, args: &[&str]) -> Command {
         let mut c = Command::new(bin);
-        let path = std::env::join_paths(std::iter::once(self.bin_dir()).chain(
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-        ))
+        let path = std::env::join_paths(
+            [self.home().join(".local/bin"), self.bin_dir()]
+                .into_iter()
+                .chain(std::env::split_paths(
+                    &std::env::var_os("PATH").unwrap_or_default(),
+                )),
+        )
         .unwrap();
         c.args(args)
             .env_clear()
@@ -1072,6 +1110,18 @@ exit 0
     /// progress rows, the blobs, the queue, and every file the runner
     /// kept on the machine.
     async fn everything_stored(&self) -> String {
+        let mut all = self.stored_on_the_server().await;
+        for f in files_under(&self.home().join(".coderhelm")) {
+            all.push_str(&String::from_utf8_lossy(
+                &std::fs::read(&f).unwrap_or_default(),
+            ));
+        }
+        all
+    }
+
+    /// What CoderHelm keeps: the run record, the tables, the progress,
+    /// the queued messages and the kept uploads.
+    async fn stored_on_the_server(&self) -> String {
         let mut all = String::new();
         let rec = self
             .state
@@ -1101,11 +1151,6 @@ exit 0
                     all.push_str(&String::from_utf8_lossy(&o.body));
                 }
             }
-        }
-        for f in files_under(&self.home().join(".coderhelm")) {
-            all.push_str(&String::from_utf8_lossy(
-                &std::fs::read(&f).unwrap_or_default(),
-            ));
         }
         all
     }
@@ -1527,6 +1572,85 @@ async fn a_refused_path_refuses_the_upload_and_queues_nothing() {
     w.check_no_secret_stored().await;
 }
 
+/// A secret in the run's local files never reaches CoderHelm: the token in
+/// a gitignored `.env.local` has no known shape, Claude copies it into a
+/// note and into the code, and no request body, stored record or kept
+/// object holds it. The upload is refused on the machine, the run goes to
+/// the cloud, and the copy stays on the machine with a line in its log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_planted_secret_never_reaches_the_server() {
+    require_runner();
+    let w = World::new("planted", "run_414", Edit::PlantedSecret).await;
+    w.setup().await;
+    let states = w.daemon_once().await;
+    assert!(
+        position(&states, "running").is_some(),
+        "the run ran: {states:?}\n{}",
+        w.dump()
+    );
+
+    let bodies = w.wire.lock().unwrap().bodies.clone();
+    assert!(
+        bodies
+            .iter()
+            .any(|b| b.contains("/api/runner/") || b.contains("\"round\"")),
+        "the requests were recorded"
+    );
+    for b in &bodies {
+        assert!(!b.contains(PLANTED), "a request carried the token: {b}");
+    }
+    let all = w.stored_on_the_server().await;
+    assert!(!all.contains(PLANTED), "CoderHelm stored the token");
+    // On the machine, only the run's own copy holds it (the brought file
+    // and the change that was refused): never the logs or the state.
+    let copy = w.home().join(".coderhelm/work").join(&w.run_id);
+    for f in files_under(&w.home().join(".coderhelm")) {
+        if f.starts_with(&copy) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap_or_default()).into_owned();
+        assert!(!text.contains(PLANTED), "{} holds the token", f.display());
+    }
+    // The note still arrived, with the token hidden.
+    assert!(
+        bodies.iter().any(|b| b.contains("payments use [hidden]")),
+        "the note went out with the token hidden\n{}",
+        w.dump()
+    );
+
+    let rec = w.record().await;
+    assert_eq!(
+        rec.state,
+        Some(LocalState::MovedToCloud),
+        "the refused change ends the round: {states:?}"
+    );
+    assert_eq!(
+        rec.end_code, "R-SECRET-IN-CHANGE",
+        "the run page can say why"
+    );
+    assert!(
+        !w.sent()
+            .iter()
+            .any(|m| matches!(m, WorkerMessage::LocalLand(_))),
+        "nothing was queued to land"
+    );
+    let log = std::fs::read_to_string(
+        w.home()
+            .join(".coderhelm/state/runlogs")
+            .join(format!("{}.log", w.run_id)),
+    )
+    .unwrap_or_default();
+    assert!(
+        log.contains("Not uploaded") && log.contains("src/address/payments.ts"),
+        "the machine's log says why and where: {log}"
+    );
+    assert!(!log.contains(PLANTED), "the machine's log holds the token");
+    assert!(
+        copy.join("src/address/payments.ts").is_file(),
+        "the copy stays on the machine"
+    );
+}
+
 // ── The install command, as a person runs it ─────────────────────────────
 
 /// The release archive name for this machine, as the install script picks
@@ -1644,11 +1768,14 @@ impl World {
     /// The install command a person pastes, `curl ... | sh -s -- --server
     /// ...`, in a new terminal window (a pseudo-terminal from `script`):
     /// Priya allows the machine when the consent link shows, and presses
-    /// Enter at each question. The terminal's whole output comes back.
+    /// Enter at each question. Then, in that same shell, with nothing
+    /// sourced, she types `coderhelm --version`. The shell's PATH is an
+    /// ordinary one, with ~/.local/bin (not made yet) first and no
+    /// ~/.coderhelm/bin. The terminal's whole output comes back.
     async fn install(&self) -> Installed {
         let real_curl = on_path("curl").expect("curl is installed");
         let line = format!(
-            "curl -fsSL {}{} | sh -s -- --server https://coderhelm.larkspur.example",
+            "curl -fsSL {}{} | sh -s -- --server https://coderhelm.larkspur.example && coderhelm --version",
             self.server,
             super::runner::INSTALL_PATH
         );
@@ -1659,7 +1786,8 @@ impl World {
             c.args(["-qec", &line, "/dev/null"]);
         }
         let path = format!(
-            "{}:{}:/usr/bin:/bin:/usr/sbin:/sbin",
+            "{}/.local/bin:{}:{}:/usr/bin:/bin:/usr/sbin:/sbin",
+            self.home().display(),
             self.tools_dir().display(),
             self.bin_dir().display()
         );
@@ -1809,7 +1937,9 @@ impl World {
 /// - print a consent link that is a dashboard page;
 /// - sign Claude in on the terminal's own device (the stand-in fails on a
 ///   pipe or the /dev/tty alias, as Claude Code does on macOS);
-/// - leave `coderhelm` on PATH for new shells, with nothing to paste;
+/// - leave `coderhelm` running by name in the same shell that ran the
+///   command, with nothing sourced (`&& coderhelm --version`), and on PATH
+///   for new shells, with nothing to paste;
 /// - ask for no second sign-in when run again;
 /// - end with `coderhelm status` saying Ready.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1860,6 +1990,35 @@ async fn the_install_command_works_in_a_new_terminal() {
         "{said}"
     );
     assert!(!said.contains("Add the runner to your PATH"), "{said}");
+    assert!(!said.contains("paste"), "{said}");
+
+    // The same terminal runs it: the shell that ran `curl ... | sh` typed
+    // `coderhelm --version` with nothing sourced.
+    let version = String::from_utf8_lossy(
+        &Command::new(runner_bin())
+            .arg("--version")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    assert!(
+        said.lines().any(|l| l.trim() == version),
+        "the same shell ran {version:?}:\n{said}"
+    );
+    let linked = w.home().join(".local/bin");
+    assert!(
+        said.contains(&format!(
+            "Linked coderhelm into {}, so it runs in this terminal now.",
+            linked.display()
+        )),
+        "{said}"
+    );
+    assert_eq!(
+        std::fs::read_link(linked.join("coderhelm")).ok(),
+        Some(w.home().join(".coderhelm/bin/coderhelm"))
+    );
 
     // New terminals find it.
     let installed = w.home().join(".coderhelm/bin/coderhelm");
@@ -1888,6 +2047,12 @@ async fn the_install_command_works_in_a_new_terminal() {
     assert_eq!(w.logins().len(), 1, "no second sign-in:\n{}", again.out);
     assert!(
         !again.out.contains("Added coderhelm to PATH"),
+        "{}",
+        again.out
+    );
+    assert!(!again.out.contains("Linked"), "{}", again.out);
+    assert!(
+        again.out.lines().any(|l| l.trim() == version),
         "{}",
         again.out
     );

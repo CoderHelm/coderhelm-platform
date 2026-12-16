@@ -1,0 +1,165 @@
+//! `coderhelm` stays runnable by name (src/onpath.rs), with the real
+//! binary installed where the install script puts it
+//! (`~/.coderhelm/bin/coderhelm`), in a fresh HOME:
+//!
+//! - an install with no link (made by an older script, or a link deleted)
+//!   heals when the agent starts, which is also what follows a self-update
+//!   (the unit restarts the agent on the new binary), and then a shell
+//!   with the same PATH runs `coderhelm` with nothing sourced;
+//! - `coderhelm status`, run from a terminal, makes the link and says so;
+//! - `coderhelm uninstall` takes out its own link and nobody else's.
+//!
+//! The unit (launchd, systemd) is never touched: `CODERHELM_NO_UNIT`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+struct Home {
+    dir: PathBuf,
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Home {
+    fn new(name: &str) -> Home {
+        let dir =
+            std::env::temp_dir().join(format!("coderhelm-onpath-it-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join(".coderhelm/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_coderhelm"), bin.join("coderhelm")).unwrap();
+        Home { dir }
+    }
+
+    fn installed(&self) -> PathBuf {
+        self.dir.join(".coderhelm/bin/coderhelm")
+    }
+
+    /// A terminal's PATH: the system folders and ~/.local/bin, which
+    /// doesn't exist yet. No ~/.coderhelm/bin.
+    fn path(&self) -> String {
+        format!("/usr/bin:/bin:{}/.local/bin", self.dir.display())
+    }
+
+    fn cmd(&self, program: &Path) -> Command {
+        let mut c = Command::new(program);
+        c.env_clear()
+            .env("HOME", &self.dir)
+            .env("PATH", self.path())
+            .env("SHELL", "/bin/sh")
+            .env("TERM", "dumb")
+            .env("CODERHELM_KEYSTORE", "file")
+            .env("CODERHELM_KEYSTORE_KEY", "onpath-test-key")
+            .env("CODERHELM_NO_UNIT", "1")
+            .env("CODERHELM_NOTIFY", "off")
+            .stdin(Stdio::null());
+        c
+    }
+
+    fn runner(&self, args: &[&str]) -> Output {
+        self.cmd(&self.installed()).args(args).output().unwrap()
+    }
+
+    /// `coderhelm --version` typed in a shell with the terminal's PATH,
+    /// sourcing nothing.
+    fn by_name(&self) -> Output {
+        self.cmd(Path::new("/bin/sh"))
+            .args(["-c", "coderhelm --version"])
+            .output()
+            .unwrap()
+    }
+
+    fn link(&self) -> PathBuf {
+        self.dir.join(".local/bin/coderhelm")
+    }
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+#[test]
+fn an_install_with_no_link_heals_when_the_agent_starts() {
+    let h = Home::new("start");
+    assert!(!h.by_name().status.success(), "not on PATH before");
+    // Not connected, so the agent stops after its start checks.
+    let o = h.runner(&["daemon", "--once"]);
+    assert_eq!(
+        std::fs::read_link(h.link()).ok(),
+        Some(h.installed()),
+        "{}",
+        text(&o)
+    );
+    let v = h.by_name();
+    assert!(v.status.success(), "{}", text(&v));
+    assert!(
+        String::from_utf8_lossy(&v.stdout).starts_with("coderhelm "),
+        "{}",
+        text(&v)
+    );
+    let logs: String = std::fs::read_dir(h.dir.join(".coderhelm/logs"))
+        .unwrap()
+        .filter_map(|e| std::fs::read_to_string(e.ok()?.path()).ok())
+        .collect();
+    assert!(logs.contains("\"path_fixed\""), "{logs}");
+    // New terminals too: the startup line and the env file.
+    assert!(std::fs::read_to_string(h.dir.join(".profile"))
+        .unwrap()
+        .contains(".coderhelm/env"));
+    assert!(h.dir.join(".coderhelm/env").is_file());
+
+    // A second start changes nothing.
+    let before = logs.matches("\"path_fixed\"").count();
+    h.runner(&["daemon", "--once"]);
+    let logs: String = std::fs::read_dir(h.dir.join(".coderhelm/logs"))
+        .unwrap()
+        .filter_map(|e| std::fs::read_to_string(e.ok()?.path()).ok())
+        .collect();
+    assert_eq!(logs.matches("\"path_fixed\"").count(), before, "{logs}");
+}
+
+#[test]
+fn status_fixes_a_missing_link_and_says_so() {
+    let h = Home::new("status");
+    let o = h.runner(&["status"]);
+    let said = text(&o);
+    assert!(
+        said.contains(&format!(
+            "Linked coderhelm into {}/.local/bin, so it runs in this terminal now.",
+            h.dir.display()
+        )),
+        "{said}"
+    );
+    assert!(h.by_name().status.success());
+    let again = text(&h.runner(&["status"]));
+    assert!(!again.contains("Linked"), "{again}");
+}
+
+#[test]
+fn uninstall_removes_its_link_and_leaves_anyone_elses() {
+    let h = Home::new("uninstall");
+    h.runner(&["status"]);
+    assert!(h.link().exists());
+    let theirs = h.dir.join("bin/coderhelm");
+    std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/true", &theirs).unwrap();
+    let o = h.runner(&["uninstall"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(std::fs::symlink_metadata(h.link()).is_err(), "{}", text(&o));
+    assert_eq!(
+        std::fs::read_link(&theirs).ok(),
+        Some(PathBuf::from("/usr/bin/true"))
+    );
+    assert!(!std::fs::read_to_string(h.dir.join(".profile"))
+        .unwrap_or_default()
+        .contains(".coderhelm/env"));
+    assert!(!h.dir.join(".coderhelm").exists());
+}

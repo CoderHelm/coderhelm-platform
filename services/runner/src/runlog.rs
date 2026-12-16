@@ -61,7 +61,7 @@ pub struct Line {
 /// Text fit for the log: secrets removed, one line, at most [`LINE_CHARS`].
 pub fn clean(text: &str) -> String {
     let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let scrubbed = runner_api::scan::scrub(&one);
+    let scrubbed = crate::secrets::scrub_text(&runner_api::scan::scrub(&one));
     scrubbed.chars().take(LINE_CHARS).collect()
 }
 
@@ -109,7 +109,7 @@ pub fn write(run_id: &str, kind: &str, text: &str) {
 
 /// Keeps one line of Claude's raw stream, scrubbed, for `--full`.
 pub fn raw(run_id: &str, line: &str) {
-    let s = runner_api::scan::scrub(line);
+    let s = crate::secrets::scrub_text(&runner_api::scan::scrub(line));
     append(
         &stream_path(run_id),
         format!("{s}\n").as_bytes(),
