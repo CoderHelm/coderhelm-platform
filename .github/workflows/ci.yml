@@ -116,9 +116,13 @@ jobs:
   # "The dashboard is pinned by commit" step of Workflow security above,
   # which always runs. The build and test jobs below then report skipped
   # (a skipped job counts as passed for a required check) instead of
-  # waiting for runners, the macOS one included. Pushes to main, the merge
-  # queue and every other change run them all; so does a failure here
-  # (the jobs run on anything but an explicit "true").
+  # waiting for runners, the macOS one included. A push to main skips them
+  # the same way when the pushed commit changes only that file and CI's
+  # push run on its parent, the same code, succeeded (the verdict the
+  # deploy reads, main_ci.py): the run still concludes success, so the
+  # deploy and the releases ship it as before. The merge queue and every
+  # other change run them all; so does a failure here (the jobs run on
+  # anything but an explicit "true").
   # The rule: .github/scripts/pin_only.py.
   #
   # The same file list says which machines the runner install end-to-end
@@ -132,6 +136,10 @@ jobs:
     name: Changed files
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # actions: read for the parent's CI verdict on a push to main.
+    permissions:
+      actions: read
+      contents: read
     outputs:
       pin_only: ${{ steps.diff.outputs.pin_only }}
       install_e2e: ${{ steps.diff.outputs.install_e2e }}
@@ -147,7 +155,10 @@ jobs:
       # the top of this file): the branch against main, from GitHub's API.
       # The merge queue: the group against the main it is tested on, for the
       # install test only (pin_only stays false there: everything runs).
-      # A push to main: no list, so everything runs.
+      # A push to main: the commit against its first parent, and only when
+      # the push is that one commit and CI passed on the parent
+      # (pin_only.py --push). The install test still gets no list there, so
+      # on main it starts on both machines whenever it runs.
       - name: Only the dashboard pin changed?
         id: diff
         env:
@@ -157,6 +168,7 @@ jobs:
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
           QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+          BEFORE: ${{ github.event.before }}
         run: |
           files=""
           if [ "$EVENT" = pull_request ] && git rev-parse --verify -q HEAD^2 >/dev/null; then
@@ -164,7 +176,17 @@ jobs:
           elif [ "$EVENT" = workflow_dispatch ] && [ "$REF" != refs/heads/main ]; then
             files=$(gh api "repos/$REPO/compare/main...$SHA" --jq '.files[].filename') || files=""
           fi
-          pin_only=$(printf '%s\n' "$files" | python3 .github/scripts/pin_only.py)
+          pin_only=$(printf '%s\n' "$files" | python3 .github/scripts/pin_only.py) || pin_only=false
+          if [ "$EVENT" = push ] && [ "$REF" = refs/heads/main ]; then
+            pin_only=false
+            if parent=$(git rev-parse --verify -q HEAD^1) \
+              && pushed=$(git diff --name-only HEAD^1 HEAD); then
+              echo "Changed against $parent:"
+              printf '%s\n' "$pushed"
+              pin_only=$(printf '%s\n' "$pushed" | python3 .github/scripts/pin_only.py --push "$parent" "$BEFORE") || pin_only=false
+            fi
+          fi
+          [ "$pin_only" = true ] || pin_only=false
           if [ "$EVENT" = merge_group ] && [ -n "$QUEUE_BASE" ] \
             && git fetch --quiet --no-tags --depth=1 origin "$QUEUE_BASE"; then
             files=$(git diff --name-only "$QUEUE_BASE" HEAD) || files=""
@@ -579,8 +601,9 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
-      # Both skipped passes only when "Changed files" said the pull request
-      # changes nothing but the dashboard pin.
+      # Both skipped passes only when "Changed files" said the change is
+      # nothing but the dashboard pin (a pull request, or a push to main
+      # onto a commit CI passed).
       - name: Clippy and tests passed
         env:
           LINT: ${{ needs.rust-lint.result }}
