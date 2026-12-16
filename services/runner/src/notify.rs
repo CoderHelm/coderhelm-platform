@@ -41,17 +41,34 @@ fn applescript_quote(s: &str) -> String {
 pub const HELPER_APP: &str = "CoderHelm Notifier.app";
 
 /// The helper's bundle, when installed: next to the binary (the release
-/// archive), or in the CoderHelm folder.
+/// archive), in `libexec` beside its `bin` (Homebrew), or in the CoderHelm
+/// folder (the install script and updates).
 pub fn helper() -> Option<PathBuf> {
     if !cfg!(target_os = "macos") {
         return None;
     }
-    let beside = std::env::current_exe()
+    let exe = std::env::current_exe()
         .ok()
-        .and_then(|e| e.parent().map(|d| d.join(HELPER_APP)));
-    [beside, Some(crate::home::root().join(HELPER_APP))]
+        .map(|e| std::fs::canonicalize(&e).unwrap_or(e));
+    helper_in(exe.as_deref(), &crate::home::root())
+}
+
+/// Pure but for the file checks: where [`helper`] looks, first found first.
+pub fn helper_places(exe: Option<&std::path::Path>, home: &std::path::Path) -> Vec<PathBuf> {
+    let dir = exe.and_then(|e| e.parent());
+    let beside = dir.map(|d| d.join(HELPER_APP));
+    let libexec = dir
+        .and_then(|d| d.parent())
+        .map(|p| p.join("libexec").join(HELPER_APP));
+    [beside, libexec, Some(home.join(HELPER_APP))]
         .into_iter()
         .flatten()
+        .collect()
+}
+
+fn helper_in(exe: Option<&std::path::Path>, home: &std::path::Path) -> Option<PathBuf> {
+    helper_places(exe, home)
+        .into_iter()
         .find(|p| p.join("Contents/MacOS/coderhelm-notifier").is_file())
 }
 
@@ -287,6 +304,30 @@ fn wait_for_click(mut c: Command, link: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The first notification, shown at the end of `coderhelm setup` while the
+/// person is at the machine: macOS asks to allow CoderHelm's notifications
+/// then, not later when a run needs them and nobody is looking. Says in one
+/// line where they will show and what a click does, or why they can't.
+pub fn first_run() -> String {
+    let (title, body) = runner_api::notify::words("ready", "");
+    let t = tool();
+    match show(&title, &body, "") {
+        Ok(()) => first_run_line(&t, cfg!(target_os = "macos")).to_string(),
+        Err(why) => format!(
+            "Desktop notifications can't show here ({why}). They still reach you in CoderHelm's bell and by email."
+        ),
+    }
+}
+
+/// Pure: the setup line for a notification that showed with `t`.
+pub fn first_run_line(t: &Tool, mac: bool) -> &'static str {
+    match (t.clickable(), mac && matches!(t, Tool::Helper(_))) {
+        (true, true) => "Notifications: on. A click opens the run in CoderHelm. If macOS asks, choose Allow.",
+        (true, false) => "Notifications: on. A click opens the run in CoderHelm.",
+        (false, _) => "Notifications: on, but a click opens nothing here. Everything is also in CoderHelm's bell.",
+    }
+}
+
 /// Opens a page in the person's browser (signed-in pages only: the
 /// server's links).
 pub fn open(link: &str) {
@@ -361,6 +402,32 @@ mod tests {
         let a = args(&h);
         assert!(a.windows(2).any(|w| w == ["--link", link]));
         assert!(Tool::Helper("/x".into()).clickable() && !Tool::Osascript.clickable());
+    }
+
+    #[test]
+    fn the_setup_line_says_what_a_click_does() {
+        let h = Tool::Helper("/x".into());
+        assert!(first_run_line(&h, true).contains("choose Allow"));
+        assert!(!first_run_line(&Tool::NotifySend { actions: true }, false).contains("Allow"));
+        assert!(first_run_line(&Tool::Osascript, true).contains("bell"));
+    }
+
+    #[test]
+    fn the_helper_is_found_beside_the_binary_in_libexec_or_home() {
+        let p = helper_places(
+            Some(std::path::Path::new(
+                "/opt/homebrew/Cellar/coderhelm/0.2.0/bin/coderhelm",
+            )),
+            std::path::Path::new("/Users/dana/.coderhelm"),
+        );
+        assert_eq!(
+            p,
+            [
+                PathBuf::from("/opt/homebrew/Cellar/coderhelm/0.2.0/bin").join(HELPER_APP),
+                PathBuf::from("/opt/homebrew/Cellar/coderhelm/0.2.0/libexec").join(HELPER_APP),
+                PathBuf::from("/Users/dana/.coderhelm").join(HELPER_APP),
+            ]
+        );
     }
 
     #[test]

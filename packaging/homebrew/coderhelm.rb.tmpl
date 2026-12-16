@@ -36,6 +36,9 @@ class Coderhelm < Formula # brand-spelling: allow (Homebrew names the class from
 
   def install
     bin.install "coderhelm"
+    # macOS: the notification helper, so a click on a notification opens
+    # the run (the runner looks for it in libexec beside its bin).
+    libexec.install "CoderHelm Notifier.app" if File.directory?("CoderHelm Notifier.app")
   end
 
   def caveats
