@@ -723,11 +723,15 @@ fn sentence(s: &str) -> String {
     }
 }
 
+/// Where a ticket that can be given stands in the order: its wave, its
+/// priority, its place in Navigator's answer.
+type Rank = (usize, u8, usize);
+
 /// The preview's rows: what can be given first, in Navigator's order (its
 /// waves from the order rules, then priority, then its place), then what is
 /// skipped.
 pub fn preview(cands: &[Candidate]) -> Vec<Row> {
-    let mut rows: Vec<(Option<(usize, u8, usize)>, Row)> = cands
+    let mut rows: Vec<(Option<Rank>, Row)> = cands
         .iter()
         .map(|c| {
             let skip = skip_reason(c);
