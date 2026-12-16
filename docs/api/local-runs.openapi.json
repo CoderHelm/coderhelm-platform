@@ -510,128 +510,6 @@
         }
       }
     },
-    "/api/runner/runs/{run_id}/takeover": {
-      "post": {
-        "tags": [
-          "Runner"
-        ],
-        "summary": "`POST /api/runner/runs/{run_id}/takeover`.",
-        "operationId": "runner_takeover",
-        "parameters": [
-          {
-            "name": "run_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TakeoverAnswer"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/runner/runs/{run_id}/handed": {
-      "post": {
-        "tags": [
-          "Runner"
-        ],
-        "summary": "`POST /api/runner/runs/{run_id}/handed`.",
-        "operationId": "handed",
-        "parameters": [
-          {
-            "name": "run_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/HandedPost"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HandedAnswer"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/runner/signout": {
       "post": {
         "tags": [
@@ -2153,57 +2031,6 @@
             }
           },
           "404": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/runs/{run_id}/local/giveback": {
-      "post": {
-        "tags": [
-          "Local runs"
-        ],
-        "summary": "`POST /api/runs/{run_id}/local/giveback`.",
-        "operationId": "give_back",
-        "parameters": [
-          {
-            "name": "run_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "`waiting_for` names the machine that sends the copy; empty when the run already went on",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          },
-          "403": {
             "description": "",
             "content": {
               "application/json": {
@@ -3798,74 +3625,6 @@
           }
         }
       },
-      "HandedAnswer": {
-        "type": "object",
-        "description": "The answer to [`HandedPost`].",
-        "required": [
-          "verdict",
-          "message"
-        ],
-        "properties": {
-          "verdict": {
-            "$ref": "#/components/schemas/Verdict"
-          },
-          "notes": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/GateNote"
-            },
-            "description": "Why refused (a secret, a refused path), never a value."
-          },
-          "message": {
-            "type": "string",
-            "description": "One sentence for the person."
-          }
-        }
-      },
-      "HandedKind": {
-        "type": "string",
-        "description": "What a handed post carries.",
-        "enum": [
-          "copy",
-          "give_back"
-        ]
-      },
-      "HandedPost": {
-        "type": "object",
-        "description": "`POST /api/runner/runs/{run_id}/handed`.",
-        "required": [
-          "kind",
-          "round",
-          "base_sha",
-          "diff_hash"
-        ],
-        "properties": {
-          "kind": {
-            "$ref": "#/components/schemas/HandedKind"
-          },
-          "round": {
-            "type": "integer",
-            "format": "int32",
-            "description": "The round the copy was made for.",
-            "minimum": 0
-          },
-          "base_sha": {
-            "type": "string",
-            "description": "The commit the copy started from (the round's brief `base_sha`)."
-          },
-          "diff_hash": {
-            "type": "string",
-            "description": "[`crate::upload::diff_hash`] of `commits`."
-          },
-          "commits": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/UploadCommit"
-            },
-            "description": "Empty for a give-back with nothing changed: the run goes on from\nits branch as it is."
-          }
-        }
-      },
       "HeldBody": {
         "type": "object",
         "properties": {
@@ -4363,8 +4122,7 @@
         "enum": [
           "held",
           "epoch_moved",
-          "stop",
-          "handed_over"
+          "stop"
         ]
       },
       "LimitChoice": {
@@ -4911,8 +4669,58 @@
                 "description": "What of the person's own Claude setup the machine has, for \"Use my\nsetup\" (names and descriptions only; shown to the person only)."
               }
             ]
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MachineNote"
+            },
+            "description": "What the runner noticed about this machine that can stop an\nunattended run (a proxy, a custom CA, MDM, a dialog macOS may show),\neach with what to do. Shown to the machine's person only."
           }
         }
+      },
+      "MachineNote": {
+        "type": "object",
+        "description": "One thing the runner noticed about its machine, as a kind and a short\ndetail (a host, a folder name, never a secret or a full path).",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/MachineNoteKind"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "line": {
+            "type": "string",
+            "description": "What it means, in one sentence (filled in by the server)."
+          },
+          "fix": {
+            "type": "string",
+            "description": "What to do about it (filled in by the server; empty when nothing)."
+          },
+          "warn": {
+            "type": "boolean",
+            "description": "It can stop a run (otherwise it is only worth knowing)."
+          }
+        }
+      },
+      "MachineNoteKind": {
+        "type": "string",
+        "description": "What a [`MachineNote`] is about.",
+        "enum": [
+          "proxy_not_set_up",
+          "proxy_set_up",
+          "custom_ca",
+          "managed",
+          "login_item_off",
+          "keychain_dialog",
+          "privacy_folder",
+          "ssh_passphrase",
+          "commits_unsigned",
+          "kept_awake"
+        ]
       },
       "MachinePool": {
         "type": "object",
@@ -5511,6 +5319,14 @@
               "type": "string"
             }
           },
+          "keep_awake": {
+            "type": "boolean",
+            "description": "\"Keep this Mac awake while a run is going\" (plugged in only)."
+          },
+          "low_priority": {
+            "type": "boolean",
+            "description": "\"Run Claude at lower priority\", so the person's own work stays\nquick."
+          },
           "accept_voyage_items": {
             "type": "boolean",
             "description": "\"Accept voyage items others give me\": a standing yes to items a\nteammate assigns them, so they don't answer each one. Their machine\nsettings still decide where and when. Off unless they turn it on."
@@ -5587,6 +5403,14 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "keep_awake": {
+            "type": "boolean",
+            "description": "Keep the machine awake while a run goes (on power)."
+          },
+          "low_priority": {
+            "type": "boolean",
+            "description": "Claude runs at a lower CPU priority."
           }
         }
       },
@@ -5749,19 +5573,12 @@
               }
             ]
           },
-          "can": {
+          "notes": {
             "type": "array",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/MachineNote"
             },
-            "description": "What this runner can do beyond the protocol's base\n([`crate::handed::CAN_HAND_OVER`]). The server sends a verdict or\nfield only to a runner that named it."
-          },
-          "handed": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Runs whose copy this machine keeps for the person after a takeover\n(`crate::handed`), so the server can say which were given back."
+            "description": "What the runner noticed about the machine (proxy, CA, MDM, dialogs\nmacOS may show), kinds and short details only."
           }
         }
       },
@@ -5815,13 +5632,6 @@
             "format": "int64",
             "description": "When to poll again at the latest, in milliseconds.",
             "minimum": 0
-          },
-          "give_back": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Runs the person gave back on the dashboard whose copy this machine\nkeeps (`crate::handed`): send each copy as a give-back."
           }
         }
       },
@@ -6679,8 +6489,7 @@
           "origin_machine_waited",
           "origin_machine_busy_cloud",
           "reassigned",
-          "assigned_by_other",
-          "handed_back"
+          "assigned_by_other"
         ]
       },
       "RunLocal": {
@@ -7832,48 +7641,6 @@
           }
         ],
         "description": "One summary. `kind` names the variant on the wire."
-      },
-      "TakeoverAnswer": {
-        "type": "object",
-        "description": "`POST /api/runner/runs/{run_id}/takeover` (and the person's own route):\nwhat the person now holds.",
-        "required": [
-          "run_id",
-          "ticket",
-          "repo",
-          "was_writing",
-          "message"
-        ],
-        "properties": {
-          "run_id": {
-            "type": "string"
-          },
-          "ticket": {
-            "type": "string"
-          },
-          "repo": {
-            "type": "string"
-          },
-          "branch": {
-            "type": "string"
-          },
-          "pull_request": {
-            "type": "string"
-          },
-          "base_sha": {
-            "type": "string"
-          },
-          "was_writing": {
-            "type": "boolean",
-            "description": "A round was writing: its machine stops at its next heartbeat."
-          },
-          "copy_on": {
-            "type": "string",
-            "description": "The machine that was writing keeps the run's copy for the person."
-          },
-          "message": {
-            "type": "string"
-          }
-        }
       },
       "TeamSide": {
         "type": "object",

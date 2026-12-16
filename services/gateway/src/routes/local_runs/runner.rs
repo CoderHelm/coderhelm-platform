@@ -522,6 +522,8 @@ pub fn person_state(
         services: services_grants(set, device, team),
         local_review: set.local_review && team.policy.local_runs.local_review,
         setup: own_setup_for(set, device, team),
+        keep_awake: set.keep_awake,
+        low_priority: set.low_priority,
     }
 }
 
@@ -878,6 +880,13 @@ pub async fn poll(
     beat.toolchain.truncate(20);
     beat.repos.truncate(100);
     beat.held.truncate(10);
+    beat.notes.truncate(16);
+    for n in beat.notes.iter_mut() {
+        // Words are the server's; a machine sends kinds and short details.
+        n.detail = n.detail.chars().take(80).collect();
+        n.line.clear();
+        n.fix.clear();
+    }
     beat.docker = beat
         .docker
         .take()

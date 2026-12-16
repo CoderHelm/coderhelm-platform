@@ -827,6 +827,26 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/tickets/:key/approach",
             get(routes::ticket_details::approach).post(routes::ticket_details::make_approach),
         )
+        // Whether each ticket is ready for work (never a model), the team's
+        // ready rules, and the plan a person attached to a ticket.
+        .route("/navigator/readiness", get(routes::readiness::sprint))
+        .route(
+            "/navigator/ready-rules",
+            get(routes::readiness::rules).put(routes::readiness::put_rules),
+        )
+        .route("/tickets/:key/readiness", get(routes::readiness::ticket))
+        .route(
+            "/tickets/:key/plan",
+            get(routes::readiness::plan)
+                .post(routes::readiness::attach_plan)
+                .delete(routes::readiness::detach_plan)
+                // A plan file is read up to 5 MB, sent as base64.
+                .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route(
+            "/tickets/:key/plan/keep",
+            post(routes::readiness::keep_plan),
+        )
         .route(
             "/navigator/items/:key/give-back",
             post(routes::give_start::give_back),

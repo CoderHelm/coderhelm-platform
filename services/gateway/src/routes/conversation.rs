@@ -139,6 +139,54 @@ pub async fn jira_at(
     Box::pin(conversation::speak(&ch, None, &say, now_ms())).await
 }
 
+/// A short note on a Jira ticket through the team's Jira app at `url`,
+/// posted as written: no composer rewrites it.
+pub async fn note_jira_at(
+    state: &AppState,
+    team_id: &str,
+    url: &str,
+    ticket: &str,
+    say: Say,
+) -> Result<Spoke, String> {
+    let ch = JiraChannel {
+        http: &state.http,
+        dynamo: &state.dynamo,
+        settings_table: &state.config.settings_table_name,
+        team_id,
+        url: url.to_string(),
+        ticket: ticket.to_string(),
+        comment_type: "note".to_string(),
+        title: String::new(),
+    };
+    Box::pin(conversation::speak_with(&ch, None, None, &say, now_ms())).await
+}
+
+/// The team's Jira app address for comments, when it has one.
+pub async fn jira_comment_url(state: &AppState, team_id: &str) -> Option<String> {
+    state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.jira_config_table_name)
+        .key(
+            "pk",
+            aws_sdk_dynamodb::types::AttributeValue::S(team_id.into()),
+        )
+        .key(
+            "sk",
+            aws_sdk_dynamodb::types::AttributeValue::S("JIRA#config".into()),
+        )
+        .send()
+        .await
+        .ok()
+        .and_then(|o| o.item)
+        .and_then(|i| {
+            i.get("add_comment_url")
+                .and_then(|v| v.as_s().ok())
+                .cloned()
+        })
+        .filter(|u| !u.is_empty())
+}
+
 /// A reply to people on a Jira ticket through the team's Jira app at
 /// `url`: `say` is the draft; the composer writes it from the ticket's
 /// thread and `facts`.
