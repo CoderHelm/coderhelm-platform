@@ -135,6 +135,9 @@ pub enum Next {
     Delete,
     /// No network: keep it for the next try.
     Keep,
+    /// Finished, but the copy stays on this machine: the change held a
+    /// value from its local files and was never sent (`crate::secrets`).
+    Leave,
 }
 
 /// After the upload: go on to finish with this outcome and code, or stop
@@ -157,6 +160,9 @@ pub fn after_upload(
     match r {
         Err(ApiError::EpochMoved) | Err(ApiError::Wipe(_)) => AfterUpload::Stop(Next::Delete),
         Err(e) if e.transient() => AfterUpload::Stop(Next::Keep),
+        Err(ApiError::SecretInChange(_)) => {
+            AfterUpload::Finish(Outcome::Failed, SECRET_CODE.into())
+        }
         Ok(Some(Verdict::Refused)) if pending.is_some_and(|p| p.kind == UploadKind::Final) => {
             AfterUpload::Finish(Outcome::Failed, "R-UPLOAD-REFUSED".into())
         }
@@ -182,6 +188,19 @@ pub fn too_old(j: &Journal, now: i64) -> bool {
     j.written > 0 && now - j.written > KEEP_DAYS * 86_400
 }
 
+/// The finish code of a round whose change held a local value.
+pub const SECRET_CODE: &str = "R-SECRET-IN-CHANGE";
+
+/// Holds back the values of a kept copy's local files while its work is
+/// sent: after a restart the round's own hold is gone, so the copy's
+/// gitignored config files are read again (`crate::secrets`).
+pub fn hold_copy(j: &Journal) -> crate::secrets::Held {
+    crate::secrets::Held::new(
+        &j.run_id,
+        crate::secrets::collect(Path::new(&j.worktree), &[]),
+    )
+}
+
 /// Salvages one kept round; answers what became of it.
 pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next {
     let now = chrono::Utc::now().timestamp();
@@ -191,6 +210,7 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
     }
     let worktree = Path::new(&j.worktree);
     let pending = j.pending.as_ref();
+    let _held = hold_copy(j);
     let uploaded: Result<Option<Verdict>, ApiError> =
         match (key, worktree.is_dir() && !j.base_sha.is_empty()) {
             (Some(k), true) => {
@@ -252,7 +272,22 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
             readiness: None,
         },
     );
-    let n = after_finish(&r);
+    let mut n = after_finish(&r);
+    if code == SECRET_CODE && n == Next::Delete {
+        crate::runlog::write(
+            &j.run_id,
+            "upload",
+            &format!(
+                "Not uploaded: {}. The run's copy is kept at {}.",
+                match &uploaded {
+                    Err(ApiError::SecretInChange(w)) => w.as_str(),
+                    _ => "the change holds a value from this machine's local files",
+                },
+                j.worktree
+            ),
+        );
+        n = Next::Leave;
+    }
     log::event(
         "salvage",
         &[
@@ -269,6 +304,13 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
         ],
     );
     n
+}
+
+/// Forgets a kept round (its buffer and journal) and leaves its copy.
+pub fn forget(j: &Journal) {
+    crate::run::clean_session(&j.session_id);
+    home::remove(&home::runs_state_dir().join(&j.run_id));
+    home::remove(&home::run_dir().join(&j.run_id));
 }
 
 /// Deletes a kept round's copy, buffer and journal.
@@ -308,8 +350,10 @@ pub fn salvage_all(api: &Api, dev: &str, skip: &[String], restart: bool) {
                 libc::kill(-j.pgid, libc::SIGTERM);
             }
         }
-        if salvage(api, dev, &j, key) == Next::Delete {
-            delete(&j);
+        match salvage(api, dev, &j, key) {
+            Next::Delete => delete(&j),
+            Next::Leave => forget(&j),
+            Next::Keep => {}
         }
     }
 }
@@ -325,6 +369,76 @@ mod tests {
             outcome: Outcome::Done,
             code: String::new(),
         }
+    }
+
+    #[test]
+    fn a_change_holding_a_local_value_finishes_and_leaves_the_copy() {
+        let r: Result<Option<Verdict>, ApiError> =
+            Err(ApiError::SecretInChange("`src/a.ts` line 2".into()));
+        assert_eq!(
+            after_upload(&r, Some(&pending(UploadKind::Final))),
+            AfterUpload::Finish(Outcome::Failed, SECRET_CODE.into())
+        );
+        assert_eq!(
+            after_upload(&r, None),
+            AfterUpload::Finish(Outcome::Failed, SECRET_CODE.into())
+        );
+    }
+
+    #[test]
+    fn a_kept_copy_s_local_values_are_held_while_it_is_sent() {
+        let _h = home::testenv::home("salvsec");
+        home::ensure().unwrap();
+        let repo = home::root().join("copy");
+        std::fs::create_dir_all(&repo).unwrap();
+        git::out(&repo, &["init", "-q", "-b", "main"]).unwrap();
+        git::out(&repo, &["config", "user.email", "priya@larkspur.example"]).unwrap();
+        git::out(&repo, &["config", "user.name", "Priya Raman"]).unwrap();
+        std::fs::write(repo.join(".gitignore"), ".env.local\n").unwrap();
+        git::commit_all(&repo, "base").unwrap();
+        let base = git::out(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        // Brought along by the person's setup, then copied into code.
+        std::fs::write(
+            repo.join(".env.local"),
+            "PAYMENTS_TOKEN=harbor-violet-4271\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("pay.ts"),
+            "export const t = 'harbor-violet-4271';\n",
+        )
+        .unwrap();
+        git::commit_all(&repo, "work").unwrap();
+        let j = Journal {
+            run_id: "run_salvage_secret".into(),
+            round: 1,
+            epoch: 1,
+            repo: "larkspur/web".into(),
+            worktree: repo.to_string_lossy().into(),
+            session_id: String::new(),
+            pgid: 0,
+            base_sha: base.clone(),
+            ticket_key: "SHOP-412".into(),
+            written: 0,
+            pending: None,
+        };
+        let commits = upload::commits(&repo, &base).unwrap();
+        assert!(
+            crate::secrets::upload_hit(&commits).is_none(),
+            "nothing held yet"
+        );
+        {
+            let _held = hold_copy(&j);
+            let hit = crate::secrets::upload_hit(&commits).expect("the copy's value is held");
+            assert_eq!(hit.path, "pay.ts");
+        }
+        assert!(
+            crate::secrets::upload_hit(&commits).is_none(),
+            "released after"
+        );
     }
 
     #[test]

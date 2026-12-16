@@ -1161,6 +1161,7 @@ pub(crate) async fn run_view(
         lease_until,
         fallback_at: fallback,
         resets_at: rec.resets_at.clone(),
+        end_code: rec.end_code.clone(),
         progress,
         gate: rec.gate.clone(),
         trust: rec.trust.clone(),
@@ -2405,6 +2406,65 @@ pub async fn notify(
         },
     )
     .await
+}
+
+// ── The inbox (the bell) ───────────────────────────────────────────────
+
+/// The team runs tickets on people's machines.
+async fn local_on(state: &AppState, team: &str) -> bool {
+    super::team_policy(state, team)
+        .await
+        .map(|p| p.local_runs.on())
+        .unwrap_or(false)
+}
+
+/// `GET /api/local-runs/inbox`: every moment CoderHelm told the signed-in
+/// person about, newest first, and how many are unread.
+#[utoipa::path(get, path = "/api/local-runs/inbox", tag = "Local runs",
+    responses((status = 200, body = runner_api::notify::Inbox)))]
+pub async fn inbox(State(state): State<Shared>, Extension(claims): Extension<Claims>) -> Response {
+    let on = local_on(&state, &claims.team_id).await;
+    match common::local_runs::inbox::read(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &claims.team_id,
+        &claims.sub,
+        on,
+    )
+    .await
+    {
+        Ok(i) => ok(i),
+        Err(e) => unavailable("Inbox not read", e),
+    }
+}
+
+/// `POST /api/local-runs/inbox/read`: marks the person's own lines read
+/// (none named: all of them). Answers the inbox after.
+#[utoipa::path(post, path = "/api/local-runs/inbox/read", tag = "Local runs",
+    request_body = runner_api::notify::InboxRead,
+    responses((status = 200, body = runner_api::notify::Inbox), (status = 400, body = ErrorBody)))]
+pub async fn inbox_read(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<runner_api::notify::InboxRead>,
+) -> Response {
+    if body.ids.len() > runner_api::notify::INBOX_SHOWN {
+        return invalid("Mark at most 50 lines at a time, or none for all.");
+    }
+    let on = local_on(&state, &claims.team_id).await;
+    match common::local_runs::inbox::mark_read(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &claims.team_id,
+        &claims.sub,
+        &body.ids,
+        on,
+    )
+    .await
+    {
+        Ok(i) => ok(i),
+        Err(e) => unavailable("Inbox not marked read", e),
+    }
 }
 
 // ── Web Push ───────────────────────────────────────────────────────────

@@ -22,6 +22,7 @@ pub const HELP: &str =
   coderhelm update [--rollback] check and apply a verified update now
   coderhelm notify test          show one notification of each kind here
   coderhelm data add | show | test | remove   your own dev database, if your team allows it
+  coderhelm safe [owner/name VARIABLE] [--remove]   mark a production-looking setting safe for runs here
   coderhelm runs [--json]       what runs here, what waits for your yes, what ran
   coderhelm logs <ticket> [-f] [--full]   one run's log (followed while it runs)
   coderhelm watch               every run here, live
@@ -393,6 +394,11 @@ pub fn setup(args: &[String]) -> i32 {
                 "\nThe CoderHelm agent hasn't reported yet; check in a minute: coderhelm status"
             ),
         }
+    }
+    // The first notification while the person is here, so the OS asks to
+    // allow them now rather than when a run needs them.
+    if std::env::var("CODERHELM_NOTIFY").as_deref() != Ok("off") {
+        println!("{}", crate::notify::first_run());
     }
     println!("\nReady. Tickets assigned to you with the CoderHelm label now run here.");
     println!("Turn it off any time: coderhelm pause");
@@ -864,6 +870,57 @@ pub fn data(args: &[String]) -> i32 {
         _ => {
             println!("coderhelm data add | show | test | remove");
             2
+        }
+    }
+}
+
+/// `coderhelm safe`: lists, adds or removes a setting marked safe for runs
+/// of one repository on this machine (`crate::prodguard`).
+pub fn safe(args: &[String]) -> i32 {
+    let mut cfg = home::Config::load();
+    let words: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    if words.is_empty() {
+        if cfg.safe_env.is_empty() {
+            println!("Nothing is marked safe on this machine.");
+        } else {
+            println!("Marked safe for runs on this machine:");
+            for s in &cfg.safe_env {
+                println!("  {s}");
+            }
+        }
+        return 0;
+    }
+    let (Some(repo), Some(name)) = (words.first(), words.get(1)) else {
+        eprintln!("Usage: coderhelm safe owner/name VARIABLE [--remove]");
+        return 2;
+    };
+    let repo_ok = repo.split('/').count() == 2 && !repo.contains("..");
+    let name_ok = !name.is_empty()
+        && name.len() <= 100
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if !repo_ok || !name_ok {
+        eprintln!("Usage: coderhelm safe owner/name VARIABLE [--remove]");
+        return 2;
+    }
+    let entry = format!("{} {}", repo.to_ascii_lowercase(), name);
+    if args.iter().any(|a| a == "--remove") {
+        cfg.safe_env.retain(|s| !s.eq_ignore_ascii_case(&entry));
+        println!("{name} is no longer marked safe for {repo}.");
+    } else {
+        if !cfg.safe_env.iter().any(|s| s.eq_ignore_ascii_case(&entry)) {
+            cfg.safe_env.push(entry);
+        }
+        println!(
+            "{name} is marked safe for runs of {repo} on this machine. Runs will start with it as it is."
+        );
+    }
+    match cfg.save() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("Couldn't save: {e}");
+            1
         }
     }
 }
