@@ -512,6 +512,8 @@ pub mod ticket_comments;
 /// description never lists an answered item as pending.
 pub mod ticket_decisions;
 pub mod ticket_lock;
+pub mod ticket_plan;
+pub mod ticket_readiness;
 /// Where one ticket stands, worked out one way for every page.
 pub mod ticket_stage;
 /// A ticket's comments as CoderHelm read them, and whether its work is done.
