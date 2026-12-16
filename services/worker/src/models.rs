@@ -350,6 +350,7 @@ mod tests {
             after_merge: false,
             merged_note: None,
             attempt: None,
+            voyage_item: None,
         });
         let json = serde_json::to_string(&msg).unwrap();
         let parsed: WorkerMessage = serde_json::from_str(&json).unwrap();

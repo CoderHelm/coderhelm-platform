@@ -928,6 +928,7 @@ pub fn resend_for(item: &HashMap<String, AttributeValue>) -> Option<Resend> {
         base_branch: item_s(item, "base_branch").to_string(),
         continuation: step.max(1).saturating_add(1),
         continuation_run_id: Some(run_id.to_string()),
+        voyage_item: common::voyage_run::voyage_item_of(item),
         ..Default::default()
     })))
 }
@@ -1003,6 +1004,8 @@ pub async fn self_heal_sweep(state: &WorkerState) -> SweepReport {
     }
     // Runs waiting for another change: their dependency read again.
     super::change_wait::check_all(state, None).await;
+    // Voyages: a start, a default or an end check that no event brought.
+    super::voyage_run::sweep(state).await;
     // Runs waiting on CI with no check left to look at them again.
     report.redriven = super::resume::redrive_parked_waits(state).await;
     // Runs waiting on the usage limit: started again once it allows runs

@@ -112,6 +112,7 @@ fn is_system_sender(sender: &str) -> bool {
     matches!(
         s.as_str(),
         "" | "e2e"
+            | "voyage"
             | "alert"
             | "scheduled"
             | "schedule"
@@ -183,6 +184,18 @@ pub fn kind(item: &Item) -> TriggerKind {
         return TriggerKind::Jira;
     }
     TriggerKind::Github
+}
+
+/// "HELM-7 · Preselect the default address from Saved addresses".
+fn voyage_ref(key: &str, title: &str, voyage: &str) -> String {
+    let mut out = key.trim().to_string();
+    if !title.trim().is_empty() {
+        out.push_str(&format!(" · {}", title.trim()));
+    }
+    if !voyage.trim().is_empty() {
+        out.push_str(&format!(" from {}", voyage.trim()));
+    }
+    out
 }
 
 /// Records looked up for one page of runs.
@@ -395,6 +408,17 @@ pub fn trigger(item: &Item, lookups: &Lookups) -> RunTrigger {
         by,
     };
     match kind {
+        // A voyage item with no ticket: "HELM-7 · <title> from <voyage>",
+        // linked to its voyage, never an alert.
+        TriggerKind::Plan if !s(item, "voyage_item").is_empty() => {
+            let voyage = s(item, "voyage_item").split('/').next().unwrap_or("");
+            t(
+                "Voyage",
+                Some(voyage_ref(ticket, s(item, "title"), s(item, "plan_title"))),
+                Some(format!("/voyages/detail?id={}", q(voyage))),
+                some(s(item, "plan_by")).or(by),
+            )
+        }
         TriggerKind::Plan => t(
             "Plan",
             some(s(item, "plan_title")),
@@ -828,5 +852,26 @@ mod tests {
             let word = serde_json::to_value(k).unwrap();
             assert_eq!(TriggerKind::parse(word.as_str().unwrap()), Some(k));
         }
+    }
+
+    #[test]
+    fn a_voyage_items_run_reads_as_the_item_never_as_an_alert() {
+        let item = run(&[
+            ("ticket_source", "alert"),
+            ("ticket_id", "HELM-7"),
+            ("title", "Preselect the default address"),
+            ("plan_id", "v1"),
+            ("plan_title", "Saved addresses at checkout"),
+            ("voyage_item", "v1/i7"),
+            ("sender", "voyage"),
+        ]);
+        let t = trigger(&item, &Lookups::default());
+        assert_eq!(t.kind, TriggerKind::Plan);
+        assert_eq!(t.label, "Voyage");
+        assert_eq!(
+            t.r#ref.as_deref(),
+            Some("HELM-7 · Preselect the default address from Saved addresses at checkout")
+        );
+        assert_eq!(t.ref_url.as_deref(), Some("/voyages/detail?id=v1"));
     }
 }

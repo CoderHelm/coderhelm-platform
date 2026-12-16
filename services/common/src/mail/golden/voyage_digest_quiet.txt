@@ -1,0 +1,23 @@
+From: "Acme CoderHelm" <notifications@notify.coderhelm.com>
+Subject: Acme CoderHelm: your voyage today: 2 of 9 merged
+
+Likely done Friday 8 January
+Refund status emails · your daily voyage digest · Monday 14 December
+
+8 in 10 by Wednesday 13 January. 2 of 9 merged.
+
+NEEDS YOU
+Nothing waits on you.
+
+SINCE YESTERDAY
+Nothing changed since yesterday.
+
+Tokens so far: 640k
+On laptops: 120k, on people's own Claude plans
+
+Open the voyage: https://helm.example.org/voyages/detail?id=v3
+
+--
+You get this because the voyage's owner added you to its daily digest. They can change it in the voyage's Settings, Notifications.
+Unsubscribe: https://helm.example.org/email/unsubscribe?t=test
+Sent for the self-hosted CoderHelm install at helm.example.org; its links go only there. Questions go to its admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.

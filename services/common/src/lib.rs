@@ -291,6 +291,7 @@ pub mod diff_shape;
 pub mod e2e_proof;
 pub mod foryou;
 pub mod foryou_signals;
+pub mod give_queue;
 #[cfg(test)]
 mod model_call_sites;
 /// Which pull requests CoderHelm may push to, edit or close: its own.
@@ -914,3 +915,20 @@ mod tests {
         assert_eq!(stateless_s2s_token_mode_from(Some("bogus")), None);
     }
 }
+
+/// Voyages: one outcome too big for one run, from an idea or a spec to merged
+/// code; a plan grown up (milestones, sources, settings, forecast, decisions).
+pub mod voyage;
+/// Voyages: source text is data, never instructions (the fence and the
+/// instruction detector).
+pub mod voyage_fence;
+pub mod voyage_forecast;
+pub mod voyage_from_plan;
+/// Voyages: from an idea, files, links or tickets to a breakdown.
+pub mod voyage_intake;
+pub mod voyage_pm;
+pub mod voyage_run;
+pub mod voyage_store;
+
+/// Voyages' tickets in Jira and GitHub: Create, two-way sync, release.
+pub mod voyage_sync;

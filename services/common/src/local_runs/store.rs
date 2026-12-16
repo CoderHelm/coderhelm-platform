@@ -1259,6 +1259,9 @@ pub struct RunRecord {
     pub status: String,
     pub executor: Executor,
     pub route_reason: Option<RouteReason>,
+    /// Who gave the work to CoderHelm for the assignee, when someone else
+    /// did (`assigned_by_other`).
+    pub assigned_by: String,
     pub state: Option<LocalState>,
     pub lease: Lease,
     pub round: u32,
@@ -1309,6 +1312,7 @@ impl RunRecord {
                 Executor::Cloud
             },
             route_reason: RouteReason::parse(&gs(i, "route_reason")),
+            assigned_by: gs(i, "assigned_by"),
             state: parse_state(&gs(i, "local_state")),
             lease: Lease {
                 epoch: gn(i, "lease_epoch").max(0) as u64,

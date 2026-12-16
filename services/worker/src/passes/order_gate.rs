@@ -22,7 +22,7 @@ use crate::models::{TicketMessage, TokenUsage};
 use crate::WorkerState;
 
 /// GitHub's compare, for "does this deploy contain that merge".
-struct GithubCompare<'a>(Option<&'a GitHubClient>);
+pub(crate) struct GithubCompare<'a>(pub(crate) Option<&'a GitHubClient>);
 
 #[async_trait::async_trait]
 impl Compare for GithubCompare<'_> {
@@ -77,6 +77,19 @@ pub async fn start_blockers(
             return Vec::new();
         }
     };
+    // A ticket given with the sprint (`give_queue`) also hears its queue.
+    let held = rule_blockers(state, team_id, installation_id, &subject, &all).await;
+    super::give_queue::gate(state, team_id, &subject, &all, held).await
+}
+
+/// What the binding rules alone hold `subject` on now.
+async fn rule_blockers(
+    state: &WorkerState,
+    team_id: &str,
+    installation_id: u64,
+    subject: &str,
+    all: &[order_rules::Rule],
+) -> Vec<Blocker> {
     if !all
         .iter()
         .any(|r| r.subject_key == subject && order_rules::holds_start(r))
@@ -95,8 +108,8 @@ pub async fn start_blockers(
         &facts(state),
         &GithubCompare(github.as_ref()),
         team_id,
-        &all,
-        &subject,
+        all,
+        subject,
         now,
     )
     .await

@@ -38,9 +38,10 @@ pub const FINDINGS: &str = "work_findings";
 pub const RECORDS: &str = "work_records";
 pub const NEEDS_ME: &str = "work_needs_me";
 pub const COURSE: &str = "work_navigator";
+pub const VOYAGES: &str = "work_voyages";
 
 /// Every tool of this source, in the order they are offered.
-pub const TOOLS: [&str; 10] = [
+pub const TOOLS: [&str; 11] = [
     NEEDS_ME,
     TICKETS,
     PULL_REQUESTS,
@@ -51,6 +52,7 @@ pub const TOOLS: [&str; 10] = [
     FINDINGS,
     RECORDS,
     COURSE,
+    VOYAGES,
 ];
 
 /// The tools a status question's answer lives in.
@@ -186,6 +188,12 @@ pub const KINDS: &[Kind] = &[
         handler: "plans::list_plans",
         tool: RECORDS,
     },
+    Kind {
+        key: "voyages",
+        label: "voyages",
+        handler: "voyages::list_voyages",
+        tool: VOYAGES,
+    },
 ];
 
 pub fn kind(key: &str) -> Option<&'static Kind> {
@@ -292,6 +300,9 @@ pub fn defs(readable: &[&str], repos: &[String], can_github: bool) -> Vec<Value>
             }, "required": ["what"]}
         }));
     }
+    if may(readable, "voyages") {
+        out.push(super::chat_work_voyages::def(VOYAGES));
+    }
     let finding_kinds: Vec<&str> = ["security", "infra", "tests"]
         .into_iter()
         .filter(|k| may(readable, k))
@@ -342,6 +353,15 @@ pub fn label(name: &str, input: &Value) -> String {
     match name {
         NEEDS_ME => "Checked what's waiting on you".into(),
         COURSE => "Looked at the sprint in Navigator".into(),
+        VOYAGES => match input["voyage"]
+            .as_str()
+            .map(|v| clip(v, 60))
+            .filter(|v| !v.is_empty())
+        {
+            Some(v) => format!("Looked at the voyage \u{201c}{v}\u{201d}"),
+            None if input["what"] == "decisions" => about("voyage decisions"),
+            None => "Looked at the team's voyages".into(),
+        },
         TICKETS => about("tickets"),
         PULL_REQUESTS => about("pull requests"),
         n if super::chat_work_pr_read::TOOLS.contains(&n) => {
@@ -455,6 +475,7 @@ pub fn put_first(tools: &mut [Value], h: &super::chat_hints::Hints) {
             RECORDS => 5,
             NEEDS_ME => 6,
             COURSE => 7,
+            VOYAGES => 7,
             _ => 9,
         }
     };
@@ -623,7 +644,7 @@ async fn course(ctx: &Ctx, input: &Value) -> (String, String, bool) {
     }
 }
 
-fn fail(text: &str) -> (String, String, bool) {
+pub(crate) fn fail(text: &str) -> (String, String, bool) {
     (format!("Error: {text}"), "Couldn't read".into(), true)
 }
 
@@ -669,6 +690,12 @@ pub async fn call(
                 return refused();
             }
             course(ctx, input).await
+        }
+        VOYAGES => {
+            if !may(&ctx.readable, "voyages") {
+                return refused();
+            }
+            Box::pin(super::chat_work_voyages::read(ctx, reg, input)).await
         }
         PULL_REQUESTS => {
             if !may(&ctx.readable, "pull_requests") {

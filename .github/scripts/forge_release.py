@@ -23,6 +23,11 @@ Commands:
             pointer CoderHelm reads to know the newest production version
             (launch/jira-app.json): {"version", "appId", "commit", "publishedAt"}.
 
+  gate      Decide whether the release goes on: stop, before any deploy, a
+            version a site admin would have to accept (the manifest diff says
+            needs_admin, or Forge lint reports MAJOR_VERSION_RULE), unless the
+            owner re-ran the workflow by hand with allow_major. Exit 1 stops.
+
   behind    Read the installations still behind after the upgrade step (one
             "major<TAB>product" line each, no site addresses) and print the run
             summary's list and the warning, each with what that version lacks
@@ -333,6 +338,40 @@ def behind_report(lines, latest, features):
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# The release gate
+# ---------------------------------------------------------------------------
+
+MAJOR_RULE = "MAJOR_VERSION_RULE"
+
+
+def gate(perms, lint_text, allow_major):
+    """Whether a release may deploy: (go_on, message).
+
+    A version a site admin must accept (the manifest diff's `needs_admin`, or
+    Forge lint's MAJOR_VERSION_RULE) stops before anything is deployed, unless
+    `allow_major` (a manual run where the owner ticked allow_major).
+    """
+    reasons = list((perms or {}).get("reasons") or [])
+    if (perms or {}).get("needs_admin") and not reasons:
+        reasons.append("the manifest check says a site admin must accept it")
+    if MAJOR_RULE in (lint_text or ""):
+        reasons.append("Forge lint reports a major version (" + MAJOR_RULE + ")")
+    if not reasons:
+        return True, "Minor version: Forge rolls it out to every site by itself."
+    why = "; ".join(reasons)
+    if allow_major:
+        return True, (
+            "Major version approved by the owner: this run was started by hand with allow_major. "
+            "Each site's admin must accept it. Why it is major: " + why
+        )
+    return False, (
+        "Stopped: this Jira app release is a major version, which every site's admin must accept, "
+        "so it needs the owner's OK. Nothing was deployed. Why: " + why + ". "
+        "To release it, the owner runs Jira app release from the Actions tab with allow_major ticked."
+    )
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -363,7 +402,28 @@ def main(argv=None):
     be.add_argument("--features", required=True, help="the feature table (JSON)")
     be.add_argument("--summary", help="append the markdown here")
 
+    ga = sub.add_parser("gate", help="stop a major release unless allow_major")
+    ga.add_argument("--perms", required=True, help="result written by `diff --json`")
+    ga.add_argument("--lint", required=True, help="output of `forge lint`")
+    ga.add_argument("--allow-major", default="false", help="true only on a manual run with allow_major")
+    ga.add_argument("--summary", help="append the decision here")
+
     args = p.parse_args(argv)
+
+    if args.cmd == "gate":
+        with open(args.perms, encoding="utf-8") as f:
+            perms = json.load(f)
+        with open(args.lint, encoding="utf-8") as f:
+            lint_text = f.read()
+        go_on, message = gate(perms, lint_text, args.allow_major.strip().lower() == "true")
+        if args.summary:
+            with open(args.summary, "a", encoding="utf-8") as f:
+                f.write("\n" + message + "\n")
+        if go_on:
+            print(message)
+            return 0
+        print("::error::" + message)
+        return 1
 
     if args.cmd == "diff":
         result = diff(load_manifest(args.old), load_manifest(args.new))

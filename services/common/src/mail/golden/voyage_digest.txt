@@ -1,0 +1,40 @@
+From: "Acme CoderHelm" <notifications@notify.coderhelm.com>
+Subject: Acme CoderHelm: your voyage today: 7 of 12 merged
+
+Likely done Tuesday 22 December
+Saved addresses at checkout · your daily voyage digest · Monday 14 December
+
+1 day later: ACME-518 is on the longest chain.
+
+8 in 10 by Wednesday 30 December. 7 of 12 merged.
+
+NEEDS YOU · 2
+- ACME-521: how far back should addresses be copied?
+  If nobody answers by Wed 16 Dec 10:00, CoderHelm takes the last 12 months.
+  https://helm.example.org/voyages/detail?id=v1&item=i21
+- 1 new item proposed
+  From the spec update: international postcodes. It waits for your OK; nothing changes until then.
+  https://helm.example.org/voyages/detail?id=v1
+
+STUCK · 1
+- ACME-518 Quote shipping and tax again
+  26 h: checks fail on a test it doesn't touch. 2 items wait on it.
+  https://helm.example.org/voyages/detail?id=v1&item=i18
+
+SINCE YESTERDAY · 2
+- Merged: ACME-520 Edit and remove an address, with undo
+  https://helm.example.org/voyages/detail?id=v1&item=i20
+- Started: ACME-517 Preselect the default address, on Dana's MacBook
+  https://helm.example.org/voyages/detail?id=v1&item=i17
+
+Tokens yesterday: 310k
+Tokens so far: 2.1M
+Budget: 4M tokens
+
+Open the voyage: https://helm.example.org/voyages/detail?id=v1
+
+--
+You get this because you own this voyage. Change it in the voyage's Settings, Notifications.
+Notification settings: https://helm.example.org/voyages/detail?id=v1&tab=settings
+Unsubscribe: https://helm.example.org/email/unsubscribe?t=test
+Sent for the self-hosted CoderHelm install at helm.example.org; its links go only there. Questions go to its admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.

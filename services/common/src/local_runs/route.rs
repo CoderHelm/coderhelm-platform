@@ -140,6 +140,31 @@ pub fn coderhelm_assignee(name: &str) -> bool {
     name.to_ascii_lowercase().contains("coderhelm")
 }
 
+/// The one-off route of work someone gave to CoderHelm for another person
+/// (a manager assigning a voyage item): CoderHelm's cloud, never the
+/// assignee's machine unasked. It carries who gave it, for the run page.
+pub const ASSIGNED_ROUTE: &str = "cloud_assigned";
+
+/// The route for work `by` gave to CoderHelm for someone else.
+pub fn assigned_route(by: &str) -> String {
+    let by = by.trim().replace(['\n', '\r'], " ");
+    if by.is_empty() {
+        ASSIGNED_ROUTE.to_string()
+    } else {
+        format!("{ASSIGNED_ROUTE}:{by}")
+    }
+}
+
+/// Who gave the work (`Some("")` when not known), when `route` is an
+/// assigned route.
+pub fn assigned_by(route: &str) -> Option<&str> {
+    let rest = route.strip_prefix(ASSIGNED_ROUTE)?;
+    if rest.is_empty() {
+        return Some("");
+    }
+    rest.strip_prefix(':').map(str::trim)
+}
+
 /// The decision.
 pub fn decide(i: &Input<'_>) -> Decision {
     if coderhelm_assignee(i.assignee_name) {
@@ -480,5 +505,16 @@ mod tests {
         let d = decide(&i);
         assert_eq!(d.executor, Executor::Local);
         assert_eq!(d.reason, RouteReason::OverrideLocal);
+    }
+
+    #[test]
+    fn an_assigned_route_carries_who_gave_it() {
+        assert_eq!(
+            super::assigned_by(&super::assigned_route("Alex Kim")),
+            Some("Alex Kim")
+        );
+        assert_eq!(super::assigned_by(&super::assigned_route("")), Some(""));
+        assert_eq!(super::assigned_by("cloud"), None);
+        assert_eq!(super::assigned_by("cloud_assignedX"), None);
     }
 }

@@ -2161,6 +2161,7 @@ fn ticket_on(
         after_merge: false,
         merged_note: None,
         attempt: None,
+        voyage_item: None,
     }
 }
 
@@ -2521,6 +2522,7 @@ pub async fn act(state: &WorkerState, a: TestAction) -> Result<(), Err> {
                 after_merge: false,
                 merged_note: None,
                 attempt: None,
+                voyage_item: None,
             };
             enqueue(state, crate::models::WorkerMessage::Ticket(ticket)).await?;
             rec.status = "generating".into();

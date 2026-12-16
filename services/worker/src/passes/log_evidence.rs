@@ -1072,7 +1072,9 @@ pub async fn gather_for_run(
     msg: &crate::models::TicketMessage,
 ) -> Option<LogEvidence> {
     use common::log_findings as lf;
-    if !matches!(msg.source, crate::models::TicketSource::Alert) {
+    if !matches!(msg.source, crate::models::TicketSource::Alert)
+        || common::voyage_run::is_voyage_run(msg)
+    {
         return None;
     }
     let ticket = lf::load_ticket(

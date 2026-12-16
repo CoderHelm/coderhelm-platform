@@ -80,6 +80,8 @@ pub fn agent_for_ticket(msg: &crate::models::TicketMessage) -> &'static str {
             .as_ref()
             .is_some_and(|r| r.key == format!("coderhelm:{}", common::requester::SECURITY));
     match msg.source {
+        // A voyage item with no ticket is the coder's work, not an alert fix.
+        _ if common::voyage_run::is_voyage_run(msg) => rev::AGENT_CODER,
         common::messages::TicketSource::Alert if security => rev::AGENT_SECURITY_FIX,
         common::messages::TicketSource::Alert => rev::AGENT_ALERT_FIX,
         _ => rev::AGENT_CODER,
