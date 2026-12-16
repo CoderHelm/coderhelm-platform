@@ -4669,58 +4669,8 @@
                 "description": "What of the person's own Claude setup the machine has, for \"Use my\nsetup\" (names and descriptions only; shown to the person only)."
               }
             ]
-          },
-          "notes": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/MachineNote"
-            },
-            "description": "What the runner noticed about this machine that can stop an\nunattended run (a proxy, a custom CA, MDM, a dialog macOS may show),\neach with what to do. Shown to the machine's person only."
           }
         }
-      },
-      "MachineNote": {
-        "type": "object",
-        "description": "One thing the runner noticed about its machine, as a kind and a short\ndetail (a host, a folder name, never a secret or a full path).",
-        "required": [
-          "kind"
-        ],
-        "properties": {
-          "kind": {
-            "$ref": "#/components/schemas/MachineNoteKind"
-          },
-          "detail": {
-            "type": "string"
-          },
-          "line": {
-            "type": "string",
-            "description": "What it means, in one sentence (filled in by the server)."
-          },
-          "fix": {
-            "type": "string",
-            "description": "What to do about it (filled in by the server; empty when nothing)."
-          },
-          "warn": {
-            "type": "boolean",
-            "description": "It can stop a run (otherwise it is only worth knowing)."
-          }
-        }
-      },
-      "MachineNoteKind": {
-        "type": "string",
-        "description": "What a [`MachineNote`] is about.",
-        "enum": [
-          "proxy_not_set_up",
-          "proxy_set_up",
-          "custom_ca",
-          "managed",
-          "login_item_off",
-          "keychain_dialog",
-          "privacy_folder",
-          "ssh_passphrase",
-          "commits_unsigned",
-          "kept_awake"
-        ]
       },
       "MachinePool": {
         "type": "object",
@@ -5319,13 +5269,9 @@
               "type": "string"
             }
           },
-          "keep_awake": {
+          "accept_voyage_items": {
             "type": "boolean",
-            "description": "\"Keep this Mac awake while a run is going\" (plugged in only)."
-          },
-          "low_priority": {
-            "type": "boolean",
-            "description": "\"Run Claude at lower priority\", so the person's own work stays\nquick."
+            "description": "\"Accept voyage items others give me\": a standing yes to items a\nteammate assigns them, so they don't answer each one. Their machine\nsettings still decide where and when. Off unless they turn it on."
           }
         }
       },
@@ -5399,14 +5345,6 @@
             "propertyNames": {
               "type": "string"
             }
-          },
-          "keep_awake": {
-            "type": "boolean",
-            "description": "Keep the machine awake while a run goes (on power)."
-          },
-          "low_priority": {
-            "type": "boolean",
-            "description": "Claude runs at a lower CPU priority."
           }
         }
       },
@@ -5568,13 +5506,6 @@
                 "description": "What of the person's own Claude setup this machine has, for \"Use my\nsetup\": names and descriptions only. Sent when it changed."
               }
             ]
-          },
-          "notes": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/MachineNote"
-            },
-            "description": "What the runner noticed about the machine (proxy, CA, MDM, dialogs\nmacOS may show), kinds and short details only."
           }
         }
       },

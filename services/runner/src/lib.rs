@@ -22,6 +22,7 @@ pub mod log;
 pub mod mcp;
 pub mod mydb;
 pub mod notify;
+pub mod onpath;
 pub mod outbox;
 pub mod own_evidence;
 pub mod preflight;

@@ -138,6 +138,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "plans::get_plan",
             "voyages::list_voyages",
             "voyages::list_templates",
+            "voyages::list_people",
             "voyages::get_voyage",
             "voyages::list_sources",
             "voyages::get_approval",
@@ -394,6 +395,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "voyages::set_health",
             "voyages::replan",
             "voyages::act",
+            "voyages::answer_assignment",
         ],
     },
     Capability {

@@ -138,3 +138,16 @@ test("an app from before plan tickets is told apart: its answer has no `voyage`"
   const a = await v.voyageOp({ op: "check", project: "acme" }, jira({}).deps);
   assert.equal(a.voyage, 1, "every answer of this version carries voyage: 1, refusals too");
 });
+
+test("assign sets the issue's assignee by account id, or clears it", async () => {
+  const { deps, calls } = jira({ "PUT /rest/api/3/issue/ACME-12/assignee": [204, {}] });
+  const a = await v.voyageOp({ op: "assign", key: "ACME-12", account_id: "5b10ac8d82e05b22cc7d4ef5" }, deps);
+  assert.equal(a.ok, true);
+  assert.deepEqual(calls[0].body, { accountId: "5b10ac8d82e05b22cc7d4ef5" });
+  await v.voyageOp({ op: "assign", key: "ACME-12", account_id: null }, deps);
+  assert.deepEqual(calls[1].body, { accountId: null });
+  const bad = await v.voyageOp({ op: "assign", key: "ACME-12", account_id: "x y" }, deps);
+  assert.equal(bad.ok, false);
+  assert.equal(bad.status, 400);
+  assert.equal(calls.length, 2);
+});

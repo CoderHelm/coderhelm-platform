@@ -543,6 +543,17 @@ impl ForgeJira {
             .map(|_| ())
     }
 
+    /// Sets `key`'s assignee to a Jira account, or clears it.
+    pub async fn set_assignee(
+        &self,
+        key: &str,
+        account_id: Option<&str>,
+    ) -> Result<(), TrackerError> {
+        self.op(json!({ "op": "assign", "key": key, "account_id": account_id }))
+            .await
+            .map(|_| ())
+    }
+
     /// Moves `key` for a run milestone; `Ok(None)` when it stays.
     pub async fn move_for(&self, key: &str, m: Moment) -> Result<Option<String>, TrackerError> {
         let v = self.op(json!({ "op": "transitions", "key": key })).await?;

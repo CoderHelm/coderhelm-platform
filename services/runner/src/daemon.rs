@@ -147,6 +147,9 @@ pub fn daemon(once: bool) -> i32 {
         return 1;
     }
     log::rotate();
+    // An install made by an older script, or a link deleted since, heals
+    // here: `coderhelm` runs by name again (crate::onpath).
+    crate::onpath::heal("start");
     let crashing = note_start();
     if crashing && home::state_dir().join("updated").exists() {
         // A new version keeps stopping: go back once.

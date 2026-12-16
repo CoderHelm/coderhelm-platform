@@ -204,8 +204,9 @@ pub enum Hold {
     TeamTokens(String),
     /// Work for a person by hand: never run.
     Person,
-    /// Someone else assigned it and the team's laptops wait rather than
-    /// fall back to the cloud: it starts when the assignee takes it.
+    /// Someone else assigned it, the assignee hasn't said yes, and the
+    /// team's laptops wait rather than fall back to the cloud: it starts
+    /// when the assignee accepts it.
     AssigneeTakes { by: String, assignee: String },
 }
 
@@ -225,7 +226,7 @@ impl Hold {
             Hold::Budget => "The token budget is reached".into(),
             Hold::Person => "By hand".into(),
             Hold::AssigneeTakes { by, assignee } => format!(
-                "Assigned by {}: starts when {assignee} takes it",
+                "Assigned by {}: starts when {assignee} accepts it",
                 if by.is_empty() { "someone else" } else { by }
             ),
         }
@@ -427,22 +428,33 @@ pub fn open_questions(v: &Voyage, it: &Item) -> Vec<String> {
         .collect()
 }
 
-/// The person who works the item now: its assignee, read now.
+/// The person who works the item now: its assignee, read now (by user id,
+/// else by name for items from before ids were kept).
 pub fn assignee<'p>(people: &'p [Person], it: &Item) -> Option<&'p Person> {
+    if !it.assignee_id.is_empty() {
+        return people.iter().find(|p| p.user_id == it.assignee_id);
+    }
     people.iter().find(|p| p.is(&it.assignee))
 }
 
-/// Whether the item's assignee gave it to CoderHelm themselves: they own
-/// the voyage, set themselves as its assignee, or picked their own machine
-/// for it. `None` when no member is assigned. Only then may it run on their
-/// machine: someone else's assignment never reaches a person's laptop
-/// unasked.
+/// Whether the item's assignee gave it to CoderHelm themselves, or said
+/// yes to it: they own the voyage, set themselves as its assignee, picked
+/// their own machine for it, accepted it as it stands now, or accept what
+/// others give them (`accept_voyage_items`) and didn't decline it. `None`
+/// when no member is assigned. Only then may it run on their machine:
+/// someone else's assignment never reaches a person's laptop unasked
+/// (`voyage_assign::machine_allowed`).
 pub fn given_by_assignee(v: &Voyage, it: &Item, team: &Team<'_>) -> Option<bool> {
     let p = assignee(team.people, it)?;
     Some(
         p.is(&v.owner)
-            || p.is(&it.assigned_by)
-            || (it.runs_where(&v.settings) == RunWhere::Machine && p.is(&it.run_where_by)),
+            || (it.assigned_by_id.is_empty() && p.is(&it.assigned_by))
+            || crate::voyage_assign::machine_allowed(
+                v,
+                it,
+                &p.user_id,
+                p.settings.accept_voyage_items,
+            ),
     )
 }
 

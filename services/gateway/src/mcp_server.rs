@@ -83,6 +83,7 @@ pub const WRITE_HANDLERS: &[&str] = &[
     "voyages::pause",
     "voyages::resume",
     "voyages::replan",
+    "voyages::answer_assignment",
     "run_start::start_run",
     "api::retry_run",
     "plans::create_plan",
@@ -745,7 +746,7 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "voyage_breakdown",
         title: "Voyages: the breakdown",
-        description: "A voyage's outline: its milestones, and in each its items (id, key, title, repository, size, whether it is ready, what it waits on, where it runs), its open questions and its size in working days and tokens. With ops, edits it first and answers the new outline with what was refused and why: split {op, item, titles}, merge {op, items}, move {op, items, milestone, position?}, run_on {op, items, run_where: assignee|cloud|machine|person, assignee?}, add_rule {op, item, after, condition?: merged|on_staging|in_production}, remove_rule {op, item, after}, ask {op, text, items?}. Items and milestones by id. Every edit is checked for loops and overlaps, and logged as a decision.",
+        description: "A voyage's outline: its milestones, and in each its items (id, key, title, repository, size, whether it is ready, what it waits on, where it runs), its open questions and its size in working days and tokens. With ops, edits it first and answers the new outline with what was refused and why: split {op, item, titles}, merge {op, items}, move {op, items, milestone, position?}, run_on {op, items, run_where: assignee|cloud|machine|person, assignee?}, assign {op, items, to: a member's user id or null for nobody, how?: cloud|machine|person|assignee} (giving someone else an item is a request they accept or decline; nothing runs on their machine before their yes), add_rule {op, item, after, condition?: merged|on_staging|in_production}, remove_rule {op, item, after}, ask {op, text, items?}. Items and milestones by id. Every edit is checked for loops and overlaps, and logged as a decision.",
         write: true,
         handlers: &["voyages::get_voyage", "voyages::edit_breakdown"],
         schema: || {
@@ -758,7 +759,7 @@ pub const TOOLS: &[Tool] = &[
                         "description": "Edits, applied in order. Leave out to read the outline.",
                         "items": {
                             "type": "object",
-                            "properties": { "op": { "type": "string", "enum": ["split", "merge", "move", "run_on", "add_rule", "remove_rule", "ask"] } },
+                            "properties": { "op": { "type": "string", "enum": ["split", "merge", "move", "run_on", "assign", "add_rule", "remove_rule", "ask"] } },
                             "required": ["op"]
                         }
                     }
@@ -856,6 +857,35 @@ pub const TOOLS: &[Tool] = &[
                     "note": { "type": "string", "description": "A note for the voyage's log." }
                 }),
                 &["voyage", "item", "choice"],
+            )
+        },
+    },
+    Tool {
+        name: "voyage_accept",
+        title: "Voyages: accept or decline items given to you",
+        description: "The signed-in person's answer on voyage items a teammate gave them: yes to accept, or no with a reason (which goes back to whoever gave it). Only the assignee answers. A yes is to the item as it stands; an edit after it asks again. Nothing a teammate assigned runs on your machine before your yes, and your machine settings still decide where and when. always: accept items others give you from now on.",
+        write: true,
+        handlers: &["voyages::answer_assignment"],
+        schema: || {
+            obj(
+                json!({
+                    "voyage": { "type": "string", "description": "The voyage's id." },
+                    "answers": {
+                        "type": "array",
+                        "maxItems": 50,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "item": { "type": "string", "description": "The item's id, position (2.1) or key." },
+                                "yes": { "type": "boolean", "description": "true to accept, false to decline." },
+                                "reason": { "type": "string", "description": "Why, when declining." }
+                            },
+                            "required": ["item", "yes"]
+                        }
+                    },
+                    "always": { "type": "boolean", "description": "Also accept voyage items others give you from now on." }
+                }),
+                &["voyage", "answers"],
             )
         },
     },
@@ -3433,8 +3463,8 @@ mod tests {
         // propose_memory).
         // And the plugin's five session tools (get_pr_review_brief,
         // ci_repro_brief, send_evidence, person_review_note, takeover).
-        // And the twelve voyage tools.
-        assert_eq!(tools.len(), 33 + 4 + 6 + 5 + 12);
+        // And the thirteen voyage tools.
+        assert_eq!(tools.len(), 33 + 4 + 6 + 5 + 13);
         // A knowledge key sees the knowledge tools only.
         let keys = tools_for(true, &BTreeSet::new(), false);
         let names: Vec<&str> = keys["tools"]
@@ -3938,7 +3968,7 @@ mod tests {
         let all = tools_for(false, &scopes, false);
         assert_eq!(
             all["tools"].as_array().unwrap().len(),
-            26 + 3 + 4 + 7 + 4 + 4 + 4 + 6 + 5 + 12
+            26 + 3 + 4 + 7 + 4 + 4 + 4 + 6 + 5 + 13
         );
         assert!(all["tools"]
             .as_array()

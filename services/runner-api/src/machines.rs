@@ -432,6 +432,11 @@ pub struct PersonSettings {
     /// quick.
     #[serde(default = "yes")]
     pub low_priority: bool,
+    /// "Accept voyage items others give me": a standing yes to items a
+    /// teammate assigns them, so they don't answer each one. Their machine
+    /// settings still decide where and when. Off unless they turn it on.
+    #[serde(default)]
+    pub accept_voyage_items: bool,
 }
 
 /// A command shape a person allows on one machine, for one repository.
