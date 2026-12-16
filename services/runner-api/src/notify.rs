@@ -447,6 +447,59 @@ pub struct NotifyHealth {
     pub channels: Vec<ChannelHealth>,
 }
 
+/// How long a line stays in the person's notifications inbox.
+pub const INBOX_DAYS: i64 = 30;
+
+/// The most lines `GET /api/local-runs/inbox` answers, newest first.
+pub const INBOX_SHOWN: usize = 50;
+
+/// One line of the person's notifications inbox (the bell in the
+/// dashboard's top bar): every moment CoderHelm told them about, whichever
+/// channels it went to, so nothing depends on a machine or a permission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct InboxItem {
+    pub id: String,
+    /// The fixed words' code ([`KINDS`]).
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moment: Option<Moment>,
+    pub ticket_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub run_id: String,
+    /// The same words a desktop notification shows ([`words`]).
+    pub title: String,
+    pub body: String,
+    /// The dashboard page it opens (a path).
+    pub link: String,
+    /// When it was told (RFC 3339).
+    pub at: String,
+    pub read: bool,
+}
+
+/// `GET /api/local-runs/inbox`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Inbox {
+    /// Newest first, at most [`INBOX_SHOWN`].
+    pub items: Vec<InboxItem>,
+    /// Unread lines, all of them (not only those shown).
+    pub unread: u32,
+    /// The team runs tickets on people's machines (local runs are on), so
+    /// the moments can happen; with it off and nothing kept, the dashboard
+    /// shows no bell.
+    pub on: bool,
+}
+
+/// `POST /api/local-runs/inbox/read`: marks lines read.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct InboxRead {
+    /// The lines to mark read; empty marks every line read.
+    #[serde(default)]
+    pub ids: Vec<String>,
+}
+
 /// `GET /api/local-runs/push/key`: whether this install sends Web Push,
 /// and the team's public key (VAPID, base64url) a browser subscribes with.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -521,6 +574,7 @@ pub fn phrase(kind: &str) -> &'static str {
         "upload_refused" => "the upload was refused",
         "check_failed" => "didn't pass CoderHelm's checks",
         "removed" => "this machine was removed",
+        "ready" => "set up on this machine",
         "test" => "a test",
         _ => "an update",
     }
@@ -546,6 +600,7 @@ pub const KINDS: &[&str] = &[
     "upload_refused",
     "check_failed",
     "removed",
+    "ready",
     "test",
 ];
 
@@ -632,6 +687,10 @@ pub fn words(kind: &str, ticket_key: &str) -> (String, String) {
             "This machine was removed".into(),
             "CoderHelm deleted its repo copies.",
         ),
+        "ready" => (
+            "CoderHelm is set up on this machine".into(),
+            "Notifications about your runs show here.",
+        ),
         "test" => (
             "CoderHelm test notification".into(),
             "Its notifications reach this machine.",
@@ -678,7 +737,7 @@ mod tests {
             let (t, b) = words(k, "ACME-412");
             assert!(!t.contains("an update") && b != "Open CoderHelm.", "{k}");
             assert_ne!(phrase(k), "an update", "{k}");
-            if !matches!(*k, "removed" | "test") {
+            if !matches!(*k, "removed" | "ready" | "test") {
                 assert!(moment_of(k).is_some(), "{k}");
             }
         }
