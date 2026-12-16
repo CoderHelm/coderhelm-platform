@@ -120,12 +120,22 @@ jobs:
   # queue and every other change run them all; so does a failure here
   # (the jobs run on anything but an explicit "true").
   # The rule: .github/scripts/pin_only.py.
+  #
+  # The same file list says which machines the runner install end-to-end
+  # test starts on (install_os): Linux always, macOS only when the change
+  # touches what the test covers (.github/scripts/install_affected.py), and
+  # always on main. The organization gets few macOS runners: a macOS job
+  # that only skipped its steps still waited 15 to 30 minutes for one, and
+  # a newer push cancelled it before it started (no log: "BlobNotFound").
+  # A failure here leaves install_os empty, and the job then starts on both.
   changes:
     name: Changed files
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       pin_only: ${{ steps.diff.outputs.pin_only }}
+      install_e2e: ${{ steps.diff.outputs.install_e2e }}
+      install_os: ${{ steps.diff.outputs.install_os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -135,6 +145,9 @@ jobs:
       # A pull request: the merge commit against the base it merged onto.
       # The pin workflow's own CI run on its branch (workflow_dispatch, see
       # the top of this file): the branch against main, from GitHub's API.
+      # The merge queue: the group against the main it is tested on, for the
+      # install test only (pin_only stays false there: everything runs).
+      # A push to main: no list, so everything runs.
       - name: Only the dashboard pin changed?
         id: diff
         env:
@@ -143,6 +156,7 @@ jobs:
           SHA: ${{ github.sha }}
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
           files=""
           if [ "$EVENT" = pull_request ] && git rev-parse --verify -q HEAD^2 >/dev/null; then
@@ -151,10 +165,25 @@ jobs:
             files=$(gh api "repos/$REPO/compare/main...$SHA" --jq '.files[].filename') || files=""
           fi
           pin_only=$(printf '%s\n' "$files" | python3 .github/scripts/pin_only.py)
-          echo "pin_only=$pin_only" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT" = merge_group ] && [ -n "$QUEUE_BASE" ] \
+            && git fetch --quiet --no-tags --depth=1 origin "$QUEUE_BASE"; then
+            files=$(git diff --name-only "$QUEUE_BASE" HEAD) || files=""
+          fi
+          install_e2e=$(printf '%s\n' "$files" | python3 .github/scripts/install_affected.py)
+          if [ "$install_e2e" = true ]; then
+            install_os='["macos-latest","ubuntu-latest"]'
+          else
+            install_os='["ubuntu-latest"]'
+          fi
+          {
+            echo "pin_only=$pin_only"
+            echo "install_e2e=$install_e2e"
+            echo "install_os=$install_os"
+          } >> "$GITHUB_OUTPUT"
           echo "Changed files:"
           printf '%s\n' "$files"
           echo "Only the dashboard pin changed: $pin_only"
+          echo "The runner install test is affected: $install_e2e (machines: $install_os)"
 
   # Lint and tests run side by side; "Rust (workspace)", the required check,
   # passes only when both did.
@@ -163,6 +192,22 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.pin_only != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # On 16 December this job was killed again and again ("exit code 143",
+    # "the runner has received a shutdown signal"), three to seven minutes
+    # into clippy, always while it was "Checking gateway": the same death
+    # the test legs below hit on 14 December, when the build step's
+    # memory log showed the runner's 16 GB and its swap full. `cargo clippy
+    # --workspace --all-targets` type-checks the gateway's and the worker's
+    # binaries and their test builds side by side with the common library's
+    # tests, at four jobs; on a good run the gateway alone took five and a
+    # half minutes. Two at a time never holds more than two of those large
+    # crates in memory. Disk is not short (87 GB free), and the organization
+    # has no larger runners. The clippy step logs memory, swap and the
+    # largest rustc processes each minute, as Build tests does, so a runner
+    # that runs short says so and names the crates.
+    env:
+      CARGO_BUILD_JOBS: "2"
     defaults:
       run:
         working-directory: services
@@ -204,8 +249,18 @@ jobs:
         run: rustfmt --check --edition 2021 worker/src/passes/incidents/*.rs
       # --all-targets: tests are linted too (a test-only lint once failed
       # only on a local --all-targets run).
-      - if: steps.changes.outputs.run == 'true'
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy
+        if: steps.changes.outputs.run == 'true'
+        timeout-minutes: 35
+        run: |
+          usage() {
+            echo "$(date -u +%T) disk free $(df -h --output=avail / | tail -1 | tr -d ' '), memory used $(free -m | awk '/^Mem/{print $3 " of " $2 " MB"}'), swap used $(free -m | awk '/^Swap/{print $3 " of " $2 " MB"}')"
+            ps -C clippy-driver,rustc -o rss=,args= --sort=-rss | head -5 | awk '{n="?"; t=""; for (i = 2; i <= NF; i++) { if ($i == "--crate-name") n = $(i+1); if ($i == "--test") t = " (tests)" } printf "  rustc %s%s %d MB\n", n, t, $1/1024 }'
+          }
+          usage
+          (while sleep 60; do usage; done) &
+          cargo clippy --workspace --all-targets -- -D warnings
+          usage
 
   rust-test:
     name: Rust (tests, ${{ matrix.leg }})
@@ -389,7 +444,10 @@ jobs:
   # new shells, no second sign-in on a second run, and status ends Ready.
   # Also the runner's own terminal tests (tests/setup_terminal.rs) and the
   # install script's tests on this OS. Runs when a pull request touches the
-  # runner, the install script, or the local runs routes.
+  # runner, the install script, or the local runs routes
+  # (.github/scripts/install_affected.py), and on every push to main. The
+  # Linux leg starts on every pull request and skips its steps otherwise;
+  # the macOS leg starts only then (install_os, job "Changed files").
   install-e2e:
     name: Runner install end to end (${{ matrix.os }})
     needs: changes
@@ -397,7 +455,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        os: ${{ fromJSON(needs.changes.outputs.install_os || '["macos-latest","ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     env:
@@ -410,19 +468,15 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
+      # "Changed files" decided (.github/scripts/install_affected.py); any
+      # answer but an explicit "false" runs the steps.
       - name: Install-affecting changes
         id: changes
         working-directory: .
+        env:
+          AFFECTED: ${{ needs.changes.outputs.install_e2e }}
         run: |
-          if git rev-parse --verify -q HEAD^2 >/dev/null; then
-            if git diff --name-only HEAD^1 HEAD | grep -qE '^(services/runner/|services/runner-api/|scripts/runner/|services/gateway/src/routes/local_runs/|services/common/src/local_runs/|services/Cargo\.lock$|\.github/workflows/ci\.yml$)'; then
-              run=true
-            else
-              run=false
-            fi
-          else
-            run=true
-          fi
+          if [ "$AFFECTED" = false ]; then run=false; else run=true; fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "Install steps run: $run"
       - if: steps.changes.outputs.run == 'true'
