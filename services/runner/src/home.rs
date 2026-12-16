@@ -174,6 +174,10 @@ pub struct Config {
     /// Notice ids already shown.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shown_notices: Vec<String>,
+    /// Production-looking settings the person marked safe, as
+    /// `owner/name VARIABLE` (`coderhelm safe`). Kept on this machine only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub safe_env: Vec<String>,
 }
 
 impl Config {

@@ -6314,6 +6314,10 @@
             "type": "string",
             "description": "When the person's Claude plan resets, while on a limit."
           },
+          "end_code": {
+            "type": "string",
+            "description": "How the last round ended on the machine: the runner's stable code\n(`R-CLAUDE-SIGNED-OUT`, `R-PRODUCTION-ENV`, `R-SECRET-IN-CHANGE`,\n`R-CLAUDE-CHANGED`...), empty while a round runs or when it ended\nwithout one."
+          },
           "progress": {
             "type": "array",
             "items": {

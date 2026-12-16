@@ -187,10 +187,14 @@ pub struct Suggestion {
     pub repo: String,
     /// A command shape, as `pnpm run test:e2e *`.
     pub shape: String,
-    /// Where it comes from: `package.json`, `Makefile`, `pyproject.toml`,
-    /// `Cargo.toml`, `your Claude settings`, `the repository's Claude
-    /// settings`.
+    /// Where it comes from: `package.json`, `Makefile`, `your Claude
+    /// settings`, `the repository's Claude settings`.
     pub from: String,
+    /// The repository's own script or target: allowed in every run by
+    /// default (the person can remove it). Otherwise a suggestion to
+    /// confirm.
+    #[serde(default)]
+    pub default: bool,
 }
 
 /// Hosts runs may never be allowed to reach: CoderHelm's own, cloud

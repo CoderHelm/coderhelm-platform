@@ -56,6 +56,29 @@ fn host_of(input: &Value) -> Option<String> {
     (!h.is_empty()).then_some(h)
 }
 
+/// A command that names the home folder or an absolute path outside the
+/// system's own folders: never asked about (shell history, dotfiles and
+/// other repositories stay out of runs).
+pub fn reaches_outside(cmd: &str) -> bool {
+    if cmd.contains('~') || cmd.contains("$HOME") || cmd.contains("${HOME}") {
+        return true;
+    }
+    cmd.split(|c: char| c.is_whitespace() || matches!(c, '=' | '"' | '\'' | '(' | ')'))
+        .filter(|w| w.starts_with('/'))
+        .any(|w| {
+            ![
+                "/dev/null",
+                "/tmp/",
+                "/usr/",
+                "/bin/",
+                "/opt/homebrew/",
+                "/private/tmp/",
+            ]
+            .iter()
+            .any(|ok| w == ok.trim_end_matches('/') || w.starts_with(ok))
+        })
+}
+
 /// Decides one permission prompt from Claude Code: `{tool_name, input}`.
 pub fn decide(args: &Value) -> Prompt {
     let tool = args["tool_name"].as_str().unwrap_or("");
@@ -69,6 +92,11 @@ pub fn decide(args: &Value) -> Prompt {
             return Prompt::Deny(format!(
                 "Runs never run `{w}` on this machine; do the work another way."
             ));
+        }
+        if reaches_outside(&cmd) {
+            return Prompt::Deny(
+                "Runs work inside their own copy: that command names your home folder or a path outside it.".into(),
+            );
         }
         if runner_api::scan::text_hit(&cmd).is_some() {
             return Prompt::Deny(
@@ -443,6 +471,21 @@ mod tests {
             let p = decide(&json!({"tool_name": "Bash", "input": {"command": c}}));
             assert!(matches!(p, Prompt::Deny(_)), "{c} was asked about");
         }
+    }
+
+    #[test]
+    fn home_and_outside_paths_are_never_asked_about() {
+        for c in [
+            "tac ~/.zsh_history",
+            "less $HOME/.bash_history",
+            "sh -c 'tail /Users/priya/.npmrc'",
+            "vim /etc/hosts",
+        ] {
+            let p = decide(&json!({"tool_name": "Bash", "input": {"command": c}}));
+            assert!(matches!(p, Prompt::Deny(_)), "{c} was asked about");
+        }
+        assert!(!reaches_outside("node scripts/check.mjs > /dev/null"));
+        assert!(!reaches_outside("FOO=1 pnpm test:e2e"));
     }
 
     #[test]

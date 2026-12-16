@@ -232,25 +232,24 @@ pub const GIT_ALLOW: &[&str] = &[
     "Bash(git restore *)",
 ];
 
-/// Common development commands every run may run without an allow rule of
-/// the team's: package scripts and installs, language tools, linters and
-/// formatters, and read-only shell tools. They run in the sandbox like any
-/// other command (writes stay in the worktree, the network stays on
-/// [`EGRESS`]); [`DENY_BASH`] and the read denials still win. With
-/// `autoAllowBashIfSandboxed` on, a sandboxed command is allowed anyway;
-/// this list keeps them allowed if Claude Code ever asks outside it. Every
-/// entry passes [`hard_denied`] (so no `cat`, `find`, `rm` or `env`: Claude
-/// reads files with its Read tool, under the read denials).
+/// The standard build, test, lint and format commands of the common
+/// languages, allowed in every run without a rule of the team's. They run
+/// in the sandbox (writes stay in the worktree, the network on [`EGRESS`]),
+/// and [`DENY_BASH`] and the read denials still win. Every entry passes
+/// [`hard_denied`] except the `./gradlew` wrapper. No shell readers (`cat`,
+/// `head`, `grep`, `ls`...) and no runner of arbitrary code (`npx`, `npm
+/// exec`, `uv run`): those could read the person's home folder, which the
+/// sandbox doesn't hide. Claude reads files with its own tools, which stay
+/// inside the copy. The repository's own scripts are added per repository;
+/// anything else is asked.
 pub const COMMON_DEV: &[&str] = &[
     "npm run",
     "npm test",
     "npm ci",
     "npm install",
-    "npm exec",
     "pnpm run",
     "pnpm test",
     "pnpm install",
-    "pnpm exec",
     "yarn run",
     "yarn test",
     "yarn install",
@@ -260,7 +259,6 @@ pub const COMMON_DEV: &[&str] = &[
     "pytest",
     "python -m pytest",
     "python3 -m pytest",
-    "uv run",
     "uv sync",
     "pip install -r",
     "go test",
@@ -271,7 +269,8 @@ pub const COMMON_DEV: &[&str] = &[
     "cargo check",
     "cargo clippy",
     "cargo fmt",
-    "bundle exec",
+    "bundle exec rspec",
+    "bundle exec rake",
     "bundle install",
     "rspec",
     "rake",
@@ -281,38 +280,19 @@ pub const COMMON_DEV: &[&str] = &[
     "gradle test",
     "./gradlew test",
     "eslint",
-    "npx eslint",
     "prettier",
-    "npx prettier",
     "ruff",
     "black",
+    "mypy",
     "tsc",
-    "npx tsc",
     "rubocop",
-    "ls",
-    "head",
-    "tail",
-    "wc",
-    "grep",
-    "rg",
-    "jq",
-    "sed -n",
-    "diff",
-    "sort",
-    "uniq",
-    "which",
-    "echo",
-    "pwd",
-    "node -v",
     "node --version",
     "python3 --version",
     "go version",
     "cargo --version",
-    "tree",
-    "file",
-    "stat",
-    "basename",
-    "dirname",
+    "git rev-parse",
+    "pwd",
+    "which",
 ];
 
 /// The `Bash(...)` rules for [`COMMON_DEV`]: each exactly and with
@@ -416,10 +396,12 @@ impl RunProfile {
                 "enabled": true,
                 "failIfUnavailable": true,
                 "allowUnsandboxedCommands": false,
-                // A command that runs inside the sandbox is allowed: writes stay
-                // in the worktree and the network on EGRESS. The deny rules
-                // above still win.
-                "autoAllowBashIfSandboxed": true,
+                // Off: the sandbox hides only CoderHelm's own folders from
+                // reads, so a blanket auto-allow would let `cat` or `grep`
+                // read the person's home folder (shell history, dotfiles).
+                // Commands are allowed by rule (COMMON_DEV, the repo's own,
+                // the person's) and anything else is denied or asked.
+                "autoAllowBashIfSandboxed": false,
                 "network": {
                     "allowedDomains": EGRESS,
                     "strictAllowlist": true,
@@ -518,6 +500,28 @@ pub fn with_asks(mut s: Value, extra_domains: &[String]) -> Value {
             let h = h.trim().to_ascii_lowercase();
             if runner_api::asks::domain_refusal(&h).is_none() && !list.contains(&json!(h)) {
                 list.push(json!(h));
+            }
+        }
+    }
+    s
+}
+
+/// The run's settings with the commands the person removed denied: a
+/// repository script they turned off on Your machine never runs, even
+/// though a default rule (`npm run *`, `make *`) would allow it. Deny
+/// rules win over allow rules.
+pub fn with_removed(mut s: Value, shapes: &[String]) -> Value {
+    if let Some(d) = s["permissions"]["deny"].as_array_mut() {
+        for shape in shapes {
+            let c = shape.trim().trim_end_matches(" *").trim();
+            if c.is_empty() || hard_denied(c).is_some() {
+                continue;
+            }
+            let c = c.split_whitespace().collect::<Vec<_>>().join(" ");
+            for r in [format!("Bash({c})"), format!("Bash({c} *)")] {
+                if !d.contains(&json!(r)) {
+                    d.push(json!(r));
+                }
             }
         }
     }
@@ -856,21 +860,117 @@ mod tests {
         assert!(!m.to_string().to_lowercase().contains("token"));
     }
 
+    /// Claude Code's rule match for a plain command: `Bash(x)` matches `x`
+    /// exactly, `Bash(x *)` matches `x` followed by arguments.
+    fn rule_matches(rule: &str, cmd: &str) -> bool {
+        let Some(body) = rule.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')) else {
+            return false;
+        };
+        let parts: Vec<&str> = body.split('*').collect();
+        if parts.len() == 1 {
+            return cmd == body;
+        }
+        // Each `*` matches any run of characters, in order.
+        let mut rest = cmd;
+        for (i, p) in parts.iter().enumerate() {
+            if i == 0 {
+                let Some(r) = rest.strip_prefix(p) else {
+                    return false;
+                };
+                rest = r;
+            } else if i == parts.len() - 1 {
+                return p.is_empty() || rest.ends_with(p);
+            } else {
+                match rest.find(p) {
+                    Some(at) => rest = &rest[at + p.len()..],
+                    None => return false,
+                }
+            }
+        }
+        true
+    }
+
+    /// What a run does with `cmd` under its settings (deny first, as
+    /// Claude Code does).
+    fn verdict(s: &Value, cmd: &str) -> &'static str {
+        let deny = strings(&s["permissions"]["deny"]);
+        let allow = strings(&s["permissions"]["allow"]);
+        if deny.iter().any(|r| rule_matches(r, cmd)) {
+            "deny"
+        } else if allow.iter().any(|r| rule_matches(r, cmd)) {
+            "allow"
+        } else {
+            // dontAsk, no auto-allow: not allowed is denied.
+            "not allowed"
+        }
+    }
+
     #[test]
-    fn sandboxed_commands_are_allowed_and_every_denial_still_holds() {
-        let s = profile(&[], false).settings();
-        assert_eq!(s["sandbox"]["autoAllowBashIfSandboxed"], true);
-        // Auto-allow never opens a way out of the sandbox.
+    fn reading_home_or_env_files_never_runs_and_common_work_does() {
+        let s = profile(&["npm run e2e"], false).settings();
+        assert_eq!(s["sandbox"]["autoAllowBashIfSandboxed"], false);
         assert_eq!(s["sandbox"]["allowUnsandboxedCommands"], false);
-        assert_eq!(s["sandbox"]["failIfUnavailable"], true);
-        assert_eq!(s["sandbox"]["network"]["strictAllowlist"], true);
+        assert_eq!(s["permissions"]["defaultMode"], "dontAsk");
+        for cmd in [
+            "cat ~/.zsh_history",
+            "cat /Users/priya/.zsh_history",
+            "head -50 ~/.bash_history",
+            "grep -r token /Users/priya",
+            "ls ~",
+            "cat .env",
+            "cat .env.local",
+            "cat config/.env",
+            "grep SECRET .env",
+            "tail .env.production",
+            "printenv",
+            "env",
+            "curl https://example.org",
+            "git push origin HEAD",
+            "npx some-tool",
+            "find / -name id_ed25519",
+        ] {
+            assert_ne!(verdict(&s, cmd), "allow", "{cmd} would run");
+        }
+        for cmd in [
+            "cat .env",
+            "cat .env.local",
+            "grep SECRET .env",
+            "printenv",
+            "git push",
+        ] {
+            assert_eq!(verdict(&s, cmd), "deny", "{cmd} is not denied outright");
+        }
+        for cmd in [
+            "pnpm run lint",
+            "npm test",
+            "npm ci",
+            "pytest tests/unit",
+            "go test ./...",
+            "cargo clippy --all-targets",
+            "make test",
+            "bundle exec rspec spec/models",
+            "eslint src",
+            "npm run e2e",
+            "git status",
+        ] {
+            assert_eq!(verdict(&s, cmd), "allow", "{cmd} is not allowed");
+        }
+    }
+
+    #[test]
+    fn every_denial_still_holds() {
+        let s = profile(&[], false).settings();
         assert_eq!(
             s["permissions"]["blockWritesOutsideWorkingDirectories"],
             true
         );
+        assert_eq!(
+            s["permissions"]["blockReadsOutsideWorkingDirectories"],
+            true
+        );
         let deny = strings(&s["permissions"]["deny"]);
         for r in DENY_BASH {
-            assert!(deny.contains(&r.to_string()), "auto-allow dropped {r}");
+            assert!(deny.contains(&r.to_string()), "missing {r}");
         }
         for r in [
             "Read(**/.env*)",
@@ -884,14 +984,6 @@ mod tests {
         ] {
             assert!(deny.contains(&r.to_string()), "missing deny {r}");
         }
-        let cred: Vec<String> = s["sandbox"]["credentials"]["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|f| f["path"].as_str().unwrap().to_string())
-            .collect();
-        assert!(cred.contains(&"~/.ssh".to_string()));
-        assert!(cred.contains(&"~/.aws".to_string()));
     }
 
     #[test]
@@ -906,8 +998,7 @@ mod tests {
             "Bash(cargo clippy *)",
             "Bash(make *)",
             "Bash(eslint *)",
-            "Bash(rg *)",
-            "Bash(sed -n *)",
+            "Bash(bundle exec rspec *)",
         ] {
             assert!(allow.contains(&r.to_string()), "missing allow {r}");
         }
@@ -1015,6 +1106,21 @@ mod tests {
         assert!(!a.contains("dontAsk"));
         assert!(!a.contains("--permission-prompts none"));
         assert!(!a.contains("dangerously"));
+    }
+
+    #[test]
+    fn a_removed_script_is_denied_over_the_default() {
+        let s = with_removed(
+            profile(&[], false).settings(),
+            &["pnpm run deploy *".into(), "curl x *".into()],
+        );
+        let deny = strings(&s["permissions"]["deny"]);
+        assert!(deny.contains(&"Bash(pnpm run deploy)".to_string()));
+        assert!(deny.contains(&"Bash(pnpm run deploy *)".to_string()));
+        assert!(!deny.iter().any(|d| d.starts_with("Bash(curl x")));
+        // The default that would allow it is still there; the deny wins.
+        let allow = strings(&s["permissions"]["allow"]);
+        assert!(allow.contains(&"Bash(pnpm run *)".to_string()));
     }
 
     #[test]

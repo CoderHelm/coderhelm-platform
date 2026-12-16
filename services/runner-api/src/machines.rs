@@ -646,6 +646,12 @@ pub struct RunLocal {
     /// When the person's Claude plan resets, while on a limit.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub resets_at: String,
+    /// How the last round ended on the machine: the runner's stable code
+    /// (`R-CLAUDE-SIGNED-OUT`, `R-PRODUCTION-ENV`, `R-SECRET-IN-CHANGE`,
+    /// `R-CLAUDE-CHANGED`...), empty while a round runs or when it ended
+    /// without one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub end_code: String,
     /// The current round's progress, oldest first.
     #[serde(default)]
     pub progress: Vec<Event>,

@@ -1,12 +1,13 @@
-//! Rules to suggest before the first run in a repository: the
-//! repository's own scripts (`package.json` scripts, `Makefile` targets)
-//! and the person's own Claude allow rules (`~/.claude/settings.json` and
+//! What runs may do in each repository, listed on Your machine: the
+//! repository's own scripts (`package.json` scripts, `Makefile` targets),
+//! which runs have by default and the person may remove, and suggestions
+//! to confirm from the person's own Claude allow rules (`~/.claude/settings.json` and
 //! the repository's `.claude/settings.json`). Only `Bash(...)` allow
 //! rules are read, never denials, modes, hooks or extra directories, and
 //! every suggestion passes the hard denials (`profile::hard_denied`).
-//! Commands every run already has (`profile::COMMON_DEV`) aren't
-//! suggested. Nothing is used until the person confirms it on Your
-//! machine, where it becomes an allowed command like any other.
+//! A suggestion is used only once the person confirms it, when it becomes
+//! an allowed command like any other; one runs already have
+//! (`profile::COMMON_DEV`) isn't suggested.
 
 use std::path::Path;
 
@@ -18,9 +19,11 @@ use crate::profile;
 /// The most suggestions per repository.
 pub const PER_REPO: usize = 30;
 
-/// A shape when it may be suggested: one plain command the hard denials
-/// pass and the common list doesn't already cover.
-fn shape(cmd: &str) -> Option<String> {
+/// A shape when it may be listed: one plain command the hard denials pass
+/// and, for a suggestion to confirm, the common list doesn't already cover
+/// (`covered_ok` keeps the repository's own scripts, which runs have by
+/// default and the person may remove).
+fn shape(cmd: &str, covered_ok: bool) -> Option<String> {
     let c = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
     let c = c
         .trim_end_matches(":*")
@@ -33,7 +36,7 @@ fn shape(cmd: &str) -> Option<String> {
     let covered = profile::COMMON_DEV
         .iter()
         .any(|d| c == *d || c.starts_with(&format!("{d} ")));
-    if covered {
+    if covered && !covered_ok {
         return None;
     }
     Some(format!("{c} *"))
@@ -131,13 +134,15 @@ pub fn for_repo(repo: &str, clone: &Path, user_home: &Path) -> Vec<Suggestion> {
     ] {
         if let Ok(text) = std::fs::read_to_string(&file) {
             for r in claude_allow_rules(&text) {
-                found.push((r, from.into()));
+                found.push((r, from.into(), false));
             }
         }
     }
     let mut out: Vec<Suggestion> = Vec::new();
-    for (c, from) in found {
-        let Some(shape) = shape(&c) else { continue };
+    for (c, from, default) in found {
+        let Some(shape) = shape(&c, default) else {
+            continue;
+        };
         if out.iter().any(|s| s.shape == shape) {
             continue;
         }
@@ -145,6 +150,7 @@ pub fn for_repo(repo: &str, clone: &Path, user_home: &Path) -> Vec<Suggestion> {
             repo: repo.to_string(),
             shape,
             from,
+            default,
         });
         if out.len() >= PER_REPO {
             break;
@@ -196,12 +202,27 @@ mod tests {
         .unwrap();
         let s = for_repo("larkspur/checkout", &clone, &home);
         let shapes: Vec<&str> = s.iter().map(|x| x.shape.as_str()).collect();
-        // The repository's scripts and targets are allowed in every run
-        // already (`pnpm run *`, `make *`): only what isn't is suggested.
-        // Paths, curl and docker never are, nor anything but allow rules.
-        assert_eq!(shapes, vec!["just check *", "terraform plan *"]);
-        assert_eq!(s[0].from, "the repository's Claude settings");
-        assert_eq!(s[1].from, "your Claude settings");
+        // The repository's own scripts and targets are listed as allowed
+        // by default (removable); from Claude settings only what runs
+        // don't already have is suggested. Paths, curl and docker never
+        // are, nor anything but allow rules.
+        assert_eq!(
+            shapes,
+            vec![
+                "pnpm run build *",
+                "pnpm run test:e2e *",
+                "make test-integration *",
+                "make lint *",
+                "just check *",
+                "terraform plan *",
+            ]
+        );
+        assert!(s[..4].iter().all(|x| x.default));
+        assert_eq!(s[0].from, "package.json");
+        assert_eq!(s[2].from, "Makefile");
+        assert!(!s[4].default && !s[5].default);
+        assert_eq!(s[4].from, "the repository's Claude settings");
+        assert_eq!(s[5].from, "your Claude settings");
         assert_eq!(package_scripts(&clone).len(), 3);
         assert_eq!(make_targets(&clone).len(), 2);
         // A repository on a package manager outside the common list.

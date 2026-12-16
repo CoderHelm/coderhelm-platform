@@ -271,6 +271,11 @@ pub struct PersonState {
     /// (the runner still drops any [`crate::asks::domain_refusal`] names).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_domains: Vec<crate::asks::AllowedDomain>,
+    /// Commands the person turned off on this machine, per repository:
+    /// denied in runs even when a default allows them (a repository
+    /// script they removed on Your machine).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_commands: Vec<crate::machines::AllowedCommand>,
     /// The person's notification choices this machine's own notifications
     /// follow (the grid's desktop column, quiet hours).
     #[serde(default)]

@@ -33,6 +33,10 @@ pub enum ApiError {
     EpochMoved,
     /// Not set up on this machine.
     NotEnrolled,
+    /// Refused on the machine: the upload would carry a value from the
+    /// run's local files or environment (`crate::secrets`). Where, never
+    /// the value.
+    SecretInChange(String),
 }
 
 impl ApiError {
@@ -47,6 +51,7 @@ impl ApiError {
             ApiError::Wipe(_) => "wipe".into(),
             ApiError::EpochMoved => "epoch_moved".into(),
             ApiError::NotEnrolled => "not_enrolled".into(),
+            ApiError::SecretInChange(_) => "secret_in_change".into(),
         }
     }
 
@@ -208,8 +213,24 @@ impl Api {
         self.refresh(device_id)
     }
 
-    /// A runner route with the access token; refreshes once on 401.
+    /// A runner route with the access token; refreshes once on 401. Every
+    /// value a running round holds back is hidden from the body first
+    /// (`crate::secrets`).
     pub fn call<B: Serialize, T: DeserializeOwned>(
+        &self,
+        device_id: &str,
+        path: &str,
+        body: &B,
+    ) -> Result<T, ApiError> {
+        let body = crate::secrets::scrub_outgoing(
+            serde_json::to_value(body).map_err(|_| ApiError::Bad(0))?,
+        );
+        self.call_as_is(device_id, path, &body)
+    }
+
+    /// [`Api::call`] without hiding values: only for a body checked
+    /// whole, an upload, whose file contents can't be edited.
+    fn call_as_is<B: Serialize, T: DeserializeOwned>(
         &self,
         device_id: &str,
         path: &str,
@@ -261,7 +282,13 @@ impl Api {
         run_id: &str,
         b: &UploadRequest,
     ) -> Result<UploadAnswer, ApiError> {
-        self.call(dev, &format!("/api/runner/runs/{}/upload", seg(run_id)), b)
+        // A change that holds a value from the run's local files never
+        // leaves the machine: hiding it would change the code, so the
+        // upload is refused here and the person told where.
+        if let Some(hit) = crate::secrets::upload_hit(&b.commits) {
+            return Err(ApiError::SecretInChange(hit.said()));
+        }
+        self.call_as_is(dev, &format!("/api/runner/runs/{}/upload", seg(run_id)), b)
     }
 
     /// Typed evidence for the round, as multipart: one `meta` JSON part
@@ -273,6 +300,10 @@ impl Api {
         b: &runner_api::evidence::EvidencePost,
     ) -> Result<runner_api::evidence::EvidenceAnswer, ApiError> {
         let (content_type, body) = evidence_body(b);
+        let body = match String::from_utf8(body) {
+            Ok(text) => crate::secrets::scrub_text(&text).into_bytes(),
+            Err(e) => e.into_bytes(),
+        };
         let path = format!("/api/runner/runs/{}/evidence", seg(run_id));
         let mut fresh = false;
         loop {
@@ -312,6 +343,7 @@ impl Api {
         run_token: &str,
         msg: &serde_json::Value,
     ) -> Result<serde_json::Value, ApiError> {
+        let msg = &crate::secrets::scrub_outgoing(msg.clone());
         let r = self
             .http
             .post(self.url("/mcp"))
