@@ -17,6 +17,9 @@ pub const HELP: &str =
   coderhelm status [--json] [--follow] [--repo owner/name]
   coderhelm pause | resume
   coderhelm start <ticket>      say yes to a ticket waiting to start here
+  coderhelm start <ticket> --from-here   start it from your branch and uncommitted changes here
+  coderhelm takeover <ticket>   take your run over: its copy opens here, Claude resumes there
+  coderhelm giveback <ticket>   give it back: your changes go back and CoderHelm goes on
   coderhelm fix                 each problem with its fix
   coderhelm claude-login        sign in Claude for CoderHelm runs again
   coderhelm update [--rollback] check and apply a verified update now
@@ -44,7 +47,7 @@ fn stdin_is_tty() -> bool {
 
 /// A line from the person: from stdin when it is the terminal, else from
 /// the terminal itself.
-fn ask(prompt: &str) -> String {
+pub(crate) fn ask(prompt: &str) -> String {
     print!("{prompt}");
     let _ = std::io::stdout().flush();
     let mut s = String::new();
@@ -488,10 +491,17 @@ pub fn pause(on: bool) -> i32 {
 }
 
 pub fn start(args: &[String]) -> i32 {
-    let Some(t) = args.first() else {
+    let Some(t) = args.first().filter(|a| !a.starts_with('-')) else {
         eprintln!("Which ticket? coderhelm start SHOP-412");
         return 1;
     };
+    if args.iter().any(|a| a == "--from-here") {
+        let here = std::env::current_dir().unwrap_or_default();
+        let ok = crate::handover::cmd_from_here(t, &here, interactive(args));
+        if ok != 0 {
+            return ok;
+        }
+    }
     let dir = home::state_dir().join("start");
     let _ = home::private_dir(&dir);
     let _ = home::write_private(&dir.join(crate::notify::key(t)), b"yes");

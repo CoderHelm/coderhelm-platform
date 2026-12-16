@@ -75,7 +75,7 @@ fn conflict(msg: &str) -> Response {
 // ── GitHub, as the App, after the person's own access is checked ──────
 
 /// The team's GitHub App installation.
-async fn team_installation(state: &AppState, team: &str) -> Option<u64> {
+pub(super) async fn team_installation(state: &AppState, team: &str) -> Option<u64> {
     let out = state
         .dynamo
         .get_item()
@@ -942,11 +942,19 @@ pub async fn takeover(
     Extension(claims): Extension<Claims>,
     Path(run_id): Path<String>,
 ) -> Response {
+    takeover_as(&state, &claims, &run_id).await
+}
+
+/// The takeover for `claims`: the person's own click or session, or their
+/// machine's `coderhelm takeover` (the runner route answers for the
+/// machine's person).
+pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str) -> Response {
+    let run_id = run_id.to_string();
     if claims.require_role(1).is_err() {
         return forbidden("Your role can't do that.");
     }
     let team = claims.team_id.clone();
-    let t = tables(&state);
+    let t = tables(state);
     let item = match state
         .dynamo
         .get_item()
@@ -993,7 +1001,16 @@ pub async fn takeover(
     }
     let at = now();
     let was_writing = writing_now(&rec, &claims.sub, at);
-    let who = name_of(&rec, &claims);
+    let who = name_of(&rec, claims);
+    // The machine that was writing keeps the run's copy for the person
+    // (a runner that can hand over; `runner_api::handed`).
+    let copy_device = rec
+        .lease
+        .holder
+        .strip_prefix("local:")
+        .filter(|_| was_writing)
+        .unwrap_or("")
+        .to_string();
     let holder = person_holder(&claims.sub);
     // The epoch moves on: the machine's next checkpoint (heartbeat,
     // progress, upload or finish) is refused with `epoch_moved`, and it
@@ -1003,6 +1020,8 @@ pub async fn takeover(
         ("local_state", s(state_str(LocalState::TakenOver))),
         ("local_taken_over_by", s(&claims.sub)),
         ("local_taken_over_at", s(&rfc(at))),
+        ("local_handed_device", s(&copy_device)),
+        ("local_give_back_at", s("")),
     ];
     match t
         .take_over(&team, &run_id, rec.lease.epoch, &holder, at, &sets)
@@ -1069,6 +1088,7 @@ pub async fn takeover(
         "pull_request": pr_url,
         "base_sha": rec.base_sha,
         "was_writing": was_writing,
+        "copy_on": if copy_device.is_empty() { String::new() } else if rec.machine_name.is_empty() { "your machine".to_string() } else { rec.machine_name.clone() },
         "message": if was_writing {
             format!("{who} took over. The round on {} stops at its next checkpoint; nothing it already pushed is lost.", if rec.machine_name.is_empty() { "the machine" } else { &rec.machine_name })
         } else {

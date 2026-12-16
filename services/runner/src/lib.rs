@@ -13,6 +13,7 @@ pub mod diagnose;
 pub mod evidence;
 pub mod follow;
 pub mod git;
+pub mod handover;
 pub mod home;
 pub mod keystore;
 pub mod log;

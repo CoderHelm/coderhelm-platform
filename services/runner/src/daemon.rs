@@ -351,6 +351,12 @@ pub fn daemon(once: bool) -> i32 {
             desktop: Some(notify::health()),
             docker: docker_found.get(!person.services.is_empty()),
             setup: own_setup.clone(),
+            can: vec![runner_api::handed::CAN_HAND_OVER.to_string()],
+            handed: crate::handover::all()
+                .into_iter()
+                .take(10)
+                .map(|h| h.run_id)
+                .collect(),
         };
         let sent = Instant::now();
         let resp = api.poll(&cfg.device_id, &req);
@@ -439,7 +445,15 @@ pub fn daemon(once: bool) -> i32 {
                     }
                 }
                 LeaseVerdict::Stop => h.shared.signal(Signal::Stop),
+                LeaseVerdict::HandedOver => h.shared.signal(Signal::HandedOver),
             }
+        }
+        // Copies the person gave back on the run page.
+        for run_id in resp.give_back.iter().take(5) {
+            let (api, dev, run_id) = (api.clone(), cfg.device_id.clone(), run_id.clone());
+            std::thread::spawn(move || {
+                crate::handover::give_back_from_dashboard(&api, &dev, &run_id)
+            });
         }
         let mut cfg_changed = false;
         for n in &resp.notices {

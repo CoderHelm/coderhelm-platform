@@ -109,6 +109,15 @@ pub struct PollRequest {
     /// setup": names and descriptions only. Sent when it changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<crate::setup::SetupInventory>,
+    /// What this runner can do beyond the protocol's base
+    /// ([`crate::handed::CAN_HAND_OVER`]). The server sends a verdict or
+    /// field only to a runner that named it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub can: Vec<String>,
+    /// Runs whose copy this machine keeps for the person after a takeover
+    /// (`crate::handed`), so the server can say which were given back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handed: Vec<String>,
 }
 
 /// Work offered to this machine. Claim it within `expires_at`
@@ -147,6 +156,12 @@ pub enum LeaseVerdict {
     /// The team or the person stopped it: stop Claude, upload a checkpoint
     /// if the lease still allows, then finish as `stopped`.
     Stop,
+    /// The person took the run over (`crate::handed`): stop Claude, commit
+    /// the work so far in the run's copy, keep the copy and Claude's
+    /// session for them, send the copy, and finish nothing (the round
+    /// already ended). Sent only to a runner whose poll named
+    /// [`crate::handed::CAN_HAND_OVER`].
+    HandedOver,
 }
 
 /// One held run's answer.
@@ -236,6 +251,10 @@ pub struct PollResponse {
     pub notices: Vec<crate::machines::Notice>,
     /// When to poll again at the latest, in milliseconds.
     pub next_poll_ms: u64,
+    /// Runs the person gave back on the dashboard whose copy this machine
+    /// keeps (`crate::handed`): send each copy as a give-back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub give_back: Vec<String>,
 }
 
 /// The person's settings this machine follows.
