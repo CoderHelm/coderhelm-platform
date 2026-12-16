@@ -504,7 +504,7 @@ pub struct Candidate {
     /// Acceptance criteria lines.
     pub criteria: usize,
     pub description_len: usize,
-    /// Why a person should do it (Navigator's "needs a person").
+    /// Why a person should do it (Navigator's for-a-person hand-off).
     pub for_person: Option<String>,
     /// What it touches on the app map.
     pub touches: Vec<String>,
@@ -517,6 +517,10 @@ pub struct Candidate {
     pub plan_written: bool,
     /// Words that name the area (title, labels, components).
     pub words: String,
+    /// Navigator's own readiness verdict for the ticket, when it has one:
+    /// whether it is ready for CoderHelm, and its reason. It decides the
+    /// recommendation; the signals above are read only without it.
+    pub readiness: Option<(bool, String)>,
 }
 
 /// One row of the preview.
@@ -595,10 +599,17 @@ fn plural(n: u32, one: &str, many: &str) -> String {
 
 /// Whether CoderHelm recommends giving it, and the one line why. The same
 /// inputs always give the same answer.
+///
+/// The one place the preview asks "should CoderHelm take this?": a
+/// readiness verdict Navigator already made wins, so there is never a
+/// second opinion on the same ticket.
 pub fn recommend(c: &Candidate) -> (bool, String) {
+    if let Some((ready, why)) = &c.readiness {
+        return (*ready, sentence(why));
+    }
     // What makes it a person's work.
     if let Some(why) = &c.for_person {
-        return (false, format!("Needs a person: {}", sentence(why)));
+        return (false, format!("Better for a person: {}", sentence(why)));
     }
     if let Some(f) = c.fit.as_ref().filter(|f| f.band == Band::Not) {
         let why = f

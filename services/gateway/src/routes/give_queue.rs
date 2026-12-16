@@ -274,6 +274,9 @@ async fn rows_of(
                         )
                     })
                     .unwrap_or_default(),
+                // Navigator's readiness verdict, once its answer carries one
+                // per ticket, is read here and decides the recommendation.
+                readiness: None,
             }
         })
         .collect();

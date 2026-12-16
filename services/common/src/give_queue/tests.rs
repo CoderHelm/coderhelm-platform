@@ -163,7 +163,7 @@ fn the_recommendation_gives_one_line_either_way_and_ticks_what_it_recommends() {
             (
                 "ACME-432",
                 false,
-                "Needs a person: It asks which plan tier gets the feature, a product call"
+                "Better for a person: It asks which plan tier gets the feature, a product call"
             ),
             (
                 "ACME-433",
@@ -191,6 +191,19 @@ fn the_recommendation_gives_one_line_either_way_and_ticks_what_it_recommends() {
     let mut tested = cand("ACME-437", 0, "", 0);
     tested.words = "Refund a partial payment".into();
     assert!(recommend(&tested).0);
+    // Navigator's readiness verdict, when it has one, is the answer.
+    let mut verdict = cand("ACME-438", 0, "", 0);
+    verdict.readiness = Some((
+        false,
+        "too big: split it into the two screens it names".into(),
+    ));
+    assert_eq!(
+        recommend(&verdict),
+        (
+            false,
+            "Too big: split it into the two screens it names".to_string()
+        )
+    );
     // The same inputs, the same answer.
     assert_eq!(recommend(&tested), recommend(&tested));
     // The pre-ticked set is exactly the recommended set.
