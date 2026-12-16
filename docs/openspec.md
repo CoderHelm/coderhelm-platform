@@ -16,7 +16,7 @@ openspec/changes/<change-id>/
   acceptance.md     the plan's Given/When/Then scenarios
 ```
 
-`<change-id>` is the ticket in OpenSpec's kebab grammar (`ABC-12` is `abc-12`).
+`<change-id>` is the ticket id lowercased in OpenSpec's kebab grammar (lowercase letters and digits, single hyphens).
 Empty parts are left out; a plan with no parts writes nothing.
 
 ## Why this shape
