@@ -332,6 +332,15 @@ impl Api {
         self.call(dev, &format!("/api/runner/runs/{}/finish", seg(run_id)), b)
     }
 
+    /// `coderhelm project use`: saves one repo's choices for this machine.
+    pub fn save_project(
+        &self,
+        dev: &str,
+        b: &runner_api::project::ProjectSave,
+    ) -> Result<runner_api::project::RepoProject, ApiError> {
+        self.call(dev, "/api/runner/project", b)
+    }
+
     pub fn signout(&self, dev: &str) -> Result<serde_json::Value, ApiError> {
         self.call(dev, "/api/runner/signout", &serde_json::json!({}))
     }

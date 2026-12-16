@@ -198,6 +198,13 @@ pub fn daemon(once: bool) -> i32 {
     // and again every 10 minutes (names and descriptions only).
     let mut own_setup: Option<runner_api::setup::SetupInventory> = None;
     let mut own_setup_at: Option<Instant> = None;
+    // "How this repo runs on your machine": what the runner finds of each
+    // repo's own project, every 10 minutes, off the poll's thread (a slow
+    // login shell never holds the heartbeat). Old run copies go too.
+    let projects: std::sync::Arc<std::sync::Mutex<Option<runner_api::project::ProjectInventory>>> =
+        Default::default();
+    let mut projects_at: Option<Instant> = None;
+    let projects_busy = std::sync::Arc::new(AtomicBool::new(false));
     let mut last_ok = Instant::now();
     let mut last_update_check: Option<Instant> = None;
     let mut claimed_once = false;
@@ -298,6 +305,33 @@ pub fn daemon(once: bool) -> i32 {
             own_setup = Some(crate::setup::inventory(&team.own_setup));
             own_setup_at = Some(Instant::now());
         }
+        if projects_at.is_none_or(|t| t.elapsed() > Duration::from_secs(600))
+            && !projects_busy.swap(true, Ordering::SeqCst)
+        {
+            projects_at = Some(Instant::now());
+            let mut repos: Vec<String> = picture.repos.iter().map(|r| r.repo.clone()).collect();
+            for r in repos_for(&cfg, &person) {
+                if !repos.contains(&r) {
+                    repos.push(r);
+                }
+            }
+            let chosen = person.projects.clone();
+            let held_ids: Vec<String> = held.keys().cloned().collect();
+            let slot = projects.clone();
+            let busy = projects_busy.clone();
+            std::thread::spawn(move || {
+                crate::project::sweep_copies(&held_ids);
+                let found = crate::project::inventory(&repos, &chosen, false);
+                crate::project::LocalState {
+                    found: found.clone(),
+                    chosen,
+                    at: chrono::Utc::now().to_rfc3339(),
+                }
+                .save();
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
+                busy.store(false, Ordering::SeqCst);
+            });
+        }
         let req = PollRequest {
             protocol: PROTOCOL,
             runner_version: home::VERSION.into(),
@@ -332,6 +366,7 @@ pub fn daemon(once: bool) -> i32 {
                 .take(10)
                 .map(|h| h.run_id)
                 .collect(),
+            projects: projects.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             notes: notes.clone(),
         };
         let sent = Instant::now();
@@ -391,6 +426,10 @@ pub fn daemon(once: bool) -> i32 {
             }
         };
         team = resp.team.clone();
+        if resp.person.projects != person.projects {
+            // New choices: look again now (the chosen clone, its files).
+            projects_at = None;
+        }
         person = resp.person.clone();
 
         match &resp.command {

@@ -118,6 +118,10 @@ pub struct PollRequest {
     /// (`crate::handed`), so the server can say which were given back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handed: Vec<String>,
+    /// What the runner found of each repo's own project here (names only:
+    /// no file contents, no variable values). Sent when it changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<crate::project::ProjectInventory>,
     /// What the runner noticed about the machine (proxy, CA, MDM, dialogs
     /// macOS may show), kinds and short details only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -300,6 +304,10 @@ pub struct PersonState {
     /// team's bounds.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub setup: std::collections::BTreeMap<String, crate::setup::RepoSetup>,
+    /// "How this repo runs on your machine", per repository, as the person
+    /// confirmed it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub projects: std::collections::BTreeMap<String, crate::project::RepoProject>,
     /// Keep the machine awake while a run goes (on power).
     #[serde(default)]
     pub keep_awake: bool,

@@ -180,6 +180,11 @@ pub struct Machine {
     /// setup" (names and descriptions only; shown to the person only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<crate::setup::SetupInventory>,
+    /// What the runner found of each repo's own project on this machine
+    /// (clones, local file names, commands, shell, ports; shown to the
+    /// person only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<crate::project::ProjectInventory>,
     /// What the runner noticed about this machine that can stop an
     /// unattended run (a proxy, a custom CA, MDM, a dialog macOS may show),
     /// each with what to do. Shown to the machine's person only.
@@ -429,6 +434,11 @@ pub struct PersonSettings {
     /// until they turn each item on.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub setup: BTreeMap<String, BTreeMap<String, crate::setup::RepoSetup>>,
+    /// "How this repo runs on your machine": per machine (device id), per
+    /// repository, the person's clone, the local files brought along, the
+    /// setup command, the shell, the working folder and the port variable.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, BTreeMap<String, crate::project::RepoProject>>,
     /// "Keep this Mac awake while a run is going" (plugged in only).
     #[serde(default = "yes")]
     pub keep_awake: bool,
