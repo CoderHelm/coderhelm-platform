@@ -10,8 +10,13 @@
 #                    (default https://api.coderhelm.com)
 #   --version X.Y.Z  a runner release (default: the newest one)
 #   --no-setup       install only; run `coderhelm setup` yourself later
-#   --no-modify-path leave your shell's startup files alone (then add
-#                    ~/.coderhelm/bin to PATH yourself)
+#   --no-modify-path leave your shell's startup files and PATH folders
+#                    alone (then add ~/.coderhelm/bin to PATH yourself)
+#
+# `coderhelm` runs straight away in the terminal that ran this, with
+# nothing to paste: a piped script can't change its parent shell's PATH,
+# so it links `coderhelm` into an ordinary bin folder already on that PATH
+# (see link_on_path), and adds ~/.coderhelm/bin to PATH for new terminals.
 #
 # What it checks before anything is installed (docs/local-runs/security.md):
 #
@@ -231,7 +236,116 @@ modify_path() {
   fi
 }
 
+# The ordinary bin folders that hold a person's own commands, which
+# `coderhelm` may be linked into. Never a folder of the system's, of another
+# tool's (~/.cargo/bin, a virtualenv) or ~/.coderhelm/bin itself. The
+# runner keeps the same list (services/runner/src/onpath.rs).
+normal_bin_dir() {
+  case "$1" in
+    /opt/homebrew/bin | /usr/local/bin | /home/linuxbrew/.linuxbrew/bin | "$HOME/.local/bin" | "$HOME/bin") return 0 ;;
+  esac
+  return 1
+}
+
+# Links $1 (~/.coderhelm/bin/coderhelm) into the first ordinary bin folder
+# on the PATH $2 that this user owns and can write (~/.local/bin and ~/bin
+# are made when PATH names them), so the shell that started this script
+# finds `coderhelm` the next time it looks: it searches its PATH folders
+# for a command it hasn't run before. Never sudo, never a folder of
+# root's. A link of ours anywhere on that PATH is kept as it is; an old
+# link into ~/.coderhelm (or one left dangling) is replaced; anyone else's
+# coderhelm is left alone and the next folder tried. Sets link_dir to the
+# folder (empty when there is none) and link_new to 1 when it made the link.
+link_on_path() {
+  link_dir=""
+  link_new=0
+  target=$1
+  search=$2
+  old_ifs=$IFS
+  IFS=:
+  set -f
+  # shellcheck disable=SC2086 # split PATH on colons on purpose
+  set -- $search
+  set +f
+  IFS=$old_ifs
+  # A link of ours already on PATH (an earlier install, or made by hand) is kept.
+  for d in "$@"; do
+    if [ -n "$d" ] && [ -L "$d/coderhelm" ] && [ "$(readlink "$d/coderhelm" 2>/dev/null || true)" = "$target" ]; then
+      link_dir=$d
+      return 0
+    fi
+  done
+  for d in "$@"; do
+    [ -n "$d" ] || continue
+    normal_bin_dir "$d" || continue
+    if [ ! -d "$d" ]; then
+      case "$d" in
+        "$HOME"/*) mkdir -p "$d" 2>/dev/null || continue ;;
+        *) continue ;;
+      esac
+    fi
+    # -O (owned by this user) is in every sh the script meets (dash, bash,
+    # busybox, zsh, ksh), though POSIX leaves it out.
+    # shellcheck disable=SC3067
+    { [ -O "$d" ] && [ -w "$d" ]; } 2>/dev/null || continue
+    l="$d/coderhelm"
+    if [ -L "$l" ]; then
+      to=$(readlink "$l" 2>/dev/null || true)
+      case "$to" in
+        "$HOME/.coderhelm/"*) : ;;
+        *) if [ -e "$l" ]; then continue; fi ;;
+      esac
+    elif [ -e "$l" ]; then
+      continue
+    fi
+    ln -sf "$target" "$l" 2>/dev/null || continue
+    link_dir=$d
+    link_new=1
+    return 0
+  done
+  return 0
+}
+
+# True when the shell that started this is an interactive zsh with
+# spelling correction on (setopt correct, or oh-my-zsh's
+# ENABLE_CORRECTION). zsh remembers the commands of each PATH folder it has
+# already read and, with correction on, checks that memory before it looks
+# again, so for a command new to that terminal it first offers to correct
+# coderhelm to the ~/.coderhelm folder. Answering n runs coderhelm, and it
+# asks no more after that.
+zsh_corrects() {
+  case "$(ps -o comm= -p "$PPID" 2>/dev/null || true)" in
+    *zsh*) : ;;
+    *) return 1 ;;
+  esac
+  for f in "${ZDOTDIR:-$HOME}/.zshrc" "${ZDOTDIR:-$HOME}/.zshenv" "${ZDOTDIR:-$HOME}/.zprofile" /etc/zshrc /etc/zsh/zshrc; do
+    if [ -f "$f" ] && grep -Eqs '^[[:space:]]*(setopt[[:space:]].*correct|ENABLE_CORRECTION=.?true)' "$f"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The coderhelm a shell with PATH $1 runs, or nothing.
+found_in() {
+  old_ifs=$IFS
+  IFS=:
+  set -f
+  # shellcheck disable=SC2086 # split PATH on colons on purpose
+  set -- $1
+  set +f
+  IFS=$old_ifs
+  for d in "$@"; do
+    if [ -n "$d" ] && [ -f "$d/coderhelm" ] && [ -x "$d/coderhelm" ]; then
+      echo "$d/coderhelm"
+      return 0
+    fi
+  done
+}
+
 main() {
+  # The PATH of the shell that started this, before anything is added.
+  start_path=${PATH:-}
   server=""
   version=""
   setup=1
@@ -352,11 +466,34 @@ main() {
   fi
 
   on_path=0
-  case ":${PATH:-}:" in *":$bin_dir:"*) on_path=1 ;; esac
+  case ":$start_path:" in *":$bin_dir:"*) on_path=1 ;; esac
+  mkdir -p "$home/state"
+  chmod 0700 "$home" "$home/state"
   if [ "$modify" = 1 ]; then
+    rm -f "$home/state/no-modify-path"
     modify_path "$home"
-  elif [ "$on_path" = 0 ]; then
-    say "To run coderhelm by name, add $bin_dir to your PATH."
+    link_on_path "$dest" "$start_path"
+    if [ -n "$link_dir" ]; then
+      if [ "$link_new" = 1 ]; then
+        say "Linked coderhelm into $link_dir, so it runs in this terminal now."
+        if zsh_corrects; then
+          say "zsh may offer once to correct coderhelm to .coderhelm here: answer n."
+        fi
+      fi
+      first=$(found_in "$start_path")
+      if [ -n "$first" ] && [ "$first" != "$link_dir/coderhelm" ]; then
+        say "This terminal finds another coderhelm first, at $first."
+      fi
+    elif [ "$on_path" = 0 ]; then
+      # shellcheck disable=SC2016 # shown as typed
+      say 'New terminals find coderhelm. This one has no PATH folder to link it into; here, paste: export PATH="$HOME/.coderhelm/bin:$PATH"'
+    fi
+  else
+    # The runner leaves startup files and PATH folders alone too.
+    : > "$home/state/no-modify-path"
+    if [ "$on_path" = 0 ]; then
+      say "To run coderhelm by name, add $bin_dir to your PATH."
+    fi
   fi
   # The rest of this run (setup, and the commands it names) finds it too.
   PATH="$bin_dir:$PATH"
@@ -366,15 +503,8 @@ main() {
   if [ -n "$server" ] && [ "$server" != "$DEFAULT_SERVER" ]; then
     set -- setup --server "$server"
   fi
-  # This terminal started before PATH changed: name the one line it needs.
-  here=""
-  if [ "$on_path" = 0 ] && [ "$modify" = 1 ]; then
-    # shellcheck disable=SC2016 # shown as typed
-    here='In this terminal, first run: . "$HOME/.coderhelm/env"'
-  fi
   if [ "$setup" = 0 ]; then
     say "Next, connect this machine: coderhelm $*"
-    [ -z "$here" ] || say "$here"
     return 0
   fi
   # Piped into sh, this script's input is the download, so setup gets the
@@ -388,11 +518,7 @@ main() {
     "$dest" "$@" </dev/tty || rc=$?
   else
     say "No terminal to ask questions on. Connect this machine with: coderhelm $*"
-    [ -z "$here" ] || say "$here"
     return 0
-  fi
-  if [ -n "$here" ]; then
-    say "New terminals find coderhelm. $here"
   fi
   return "$rc"
 }
