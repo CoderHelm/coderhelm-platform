@@ -115,12 +115,12 @@ pub fn claude_allow_rules(text: &str) -> Vec<String> {
 /// The suggestions for one repository from its clone and the person's own
 /// Claude settings.
 pub fn for_repo(repo: &str, clone: &Path, user_home: &Path) -> Vec<Suggestion> {
-    let mut found: Vec<(String, String)> = Vec::new();
+    let mut found: Vec<(String, String, bool)> = Vec::new();
     for (c, from) in package_scripts(clone)
         .into_iter()
         .chain(make_targets(clone))
     {
-        found.push((c, from.into()));
+        found.push((c, from.into(), true));
     }
     for (file, from) in [
         (
