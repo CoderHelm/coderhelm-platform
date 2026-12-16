@@ -1807,7 +1807,7 @@ pub async fn report(
             ),
             body,
             priority: None,
-            page: Some("/settings/local-runs".into()),
+            page: Some(common::local_runs::links::Page::TeamSettings.path()),
             item: None,
             items: Vec::new(),
             people: Vec::new(),

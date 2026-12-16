@@ -92,6 +92,8 @@ flate2 = "1"
 tar = "0.4"
 
 [dev-dependencies]
+# setsid for the runner the local runs end-to-end tests start (e2e.rs)
+libc = "0.2"
 # the operating system's RNG in the RNG traits rsa 0.10 takes (test keys)
 crypto-common = { version = "0.2", features = ["getrandom"] }
 # signs test messages the way CoderHelm's KMS key does (hosted_sig)
