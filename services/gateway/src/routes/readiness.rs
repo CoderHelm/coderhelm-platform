@@ -300,6 +300,71 @@ pub fn sprint_facts(
     }
 }
 
+/// A Jira issue's comments, oldest first, as readiness reads them.
+pub fn comments_of(j: &Value) -> Vec<tr::Comment> {
+    let mut c: Vec<tr::Comment> = j["comments"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|c| tr::Comment {
+            author: c["author"].as_str().unwrap_or("").into(),
+            created: c["created"].as_str().unwrap_or("").into(),
+            text: c["text"].as_str().unwrap_or("").into(),
+        })
+        .collect();
+    c.sort_by(|a, b| a.created.cmp(&b.created));
+    c
+}
+
+/// Links on a ticket: its Jira links' addresses and any address in its
+/// description.
+pub fn links_in(j: Option<&Value>, description: &str) -> Vec<String> {
+    let mut out: Vec<String> = j
+        .and_then(|j| j["links"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|l| l["url"].as_str().map(str::to_string))
+        .collect();
+    out.extend(
+        description
+            .split_whitespace()
+            .filter(|w| w.starts_with("https://"))
+            .map(str::to_string),
+    );
+    out
+}
+
+/// The ticket's own Jira read over the board's: its description (the newest
+/// word, with acceptance criteria counted by the same parser the ticket's
+/// details use, `jira_text::acceptance`), its comments and its links. The
+/// sprint and the ticket's panel read the same facts this way, so they
+/// always agree.
+pub fn with_jira(f: &mut Facts, j: Option<&Value>) {
+    let Some(j) = j else {
+        return;
+    };
+    if let Some(d) = j["description"].as_str() {
+        f.description = d.trim().to_string();
+        f.description_read = true;
+    }
+    f.criteria = common::jira_text::acceptance(&f.description).len();
+    f.comments = Some(comments_of(j));
+    f.links = links_in(Some(j), &f.description);
+}
+
+/// What a plan's "changed since" compares, from the same words.
+fn basis_of(f: &Facts) -> String {
+    let lines: Vec<String> = f
+        .comments
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|c| format!("{}: {}", c.author, c.text))
+        .collect();
+    ta::basis_of(&f.title, &f.description, &lines)
+}
+
 /// The JSON one ticket's readiness is answered with.
 pub fn readiness_json(r: &tr::Readiness) -> Value {
     json!({
@@ -446,18 +511,43 @@ pub async fn sprint_value(
         })
         .collect();
     let dups: HashMap<String, (String, String)> = tr::duplicates(&titles).into_iter().collect();
+    // The board has no comments: the tickets that haven't started are read
+    // from Jira too (a few keys a call, all at once), so their verdict counts
+    // their comments, exactly as the ticket's own panel does.
+    let open: Vec<String> = items
+        .iter()
+        .filter(|i| tr::not_started(i["stage"].as_str().unwrap_or("")))
+        .filter_map(|i| i["key"].as_str().map(str::to_string))
+        .collect();
+    let read: HashMap<String, Value> = match jira.app.as_ref() {
+        Some(app) => {
+            let http = common::mcp_remote::http::GuardedHttps;
+            let asks = open
+                .chunks(super::chat_work_tickets::MAX_RESULTS)
+                .map(|keys| super::chat_work_tickets::ask_jira(&http, app, keys, None));
+            futures::future::join_all(asks)
+                .await
+                .into_iter()
+                .flat_map(|r| r.unwrap_or_default())
+                .filter_map(|i| i["key"].as_str().map(|k| (k.to_string(), i.clone())))
+                .collect()
+        }
+        None => HashMap::new(),
+    };
     let mut out: Vec<tr::Readiness> = Vec::new();
     for it in &items {
         let k = it["key"].as_str().unwrap_or("");
         let issue = issues.iter().find(|i| i["key"].as_str() == Some(k));
         let ticket = issue.map(super::foryou::sprint_ticket).unwrap_or_default();
         let (repos, _) = super::foryou::repo_hints(&ticket, &team_repos, &runs);
-        // The board has no comments: the basis here is the title and the
-        // description only, so a stale flag is said only by the ticket's own
-        // read (which has the comments) unless the words themselves changed.
-        let basis = String::new();
-        let plan = plan_facts(heads.get(k), saved.get(k), &basis);
-        let mut f = sprint_facts(it, issue, repos, &history, plan);
+        let mut f = sprint_facts(it, issue, repos, &history, None);
+        with_jira(&mut f, read.get(k));
+        let basis = if f.comments.is_some() {
+            basis_of(&f)
+        } else {
+            String::new()
+        };
+        f.plan = plan_facts(heads.get(k), saved.get(k), &basis);
         f.duplicate_of = dups.get(k).cloned();
         out.push(tr::assess(&f, &rules));
     }
@@ -468,7 +558,7 @@ pub async fn sprint_value(
         "counts": tr::counts(&out),
         "tickets": judged.iter().map(|r| readiness_json(r)).collect::<Vec<_>>(),
         "rules": rules,
-        "note": "Comments are read when a ticket is opened.",
+        "note": if read.is_empty() && !open.is_empty() { "Jira's comments couldn't be read just now, so they aren't counted." } else { "" },
         "read_at": common::pr_view::rfc3339(t),
     });
     if let Ok(mut k) = kept().lock() {
@@ -488,26 +578,6 @@ pub async fn sprint(
 }
 
 // ── One ticket ──────────────────────────────────────────────────────────────
-
-/// Links on a ticket: its Jira links' addresses and any address in its
-/// description.
-fn links_of(read: &super::ticket_details::Read, description: &str) -> Vec<String> {
-    let mut out: Vec<String> = read
-        .jira
-        .as_ref()
-        .and_then(|j| j["links"].as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|l| l["url"].as_str().map(str::to_string))
-        .collect();
-    out.extend(
-        description
-            .split_whitespace()
-            .filter(|w| w.starts_with("https://"))
-            .map(str::to_string),
-    );
-    out
-}
 
 pub async fn ticket_value(
     state: &Arc<AppState>,
@@ -545,24 +615,7 @@ pub async fn ticket_value(
         .and_then(|r| history.get(r))
         .copied()
         .unwrap_or((0, 0));
-    let comments = read.jira.as_ref().map(|j| {
-        j["comments"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .map(|c| tr::Comment {
-                author: c["author"].as_str().unwrap_or("").into(),
-                created: c["created"].as_str().unwrap_or("").into(),
-                text: c["text"].as_str().unwrap_or("").into(),
-            })
-            .collect::<Vec<_>>()
-    });
-    // Jira sends the newest first: readiness reads them oldest first.
-    let comments = comments.map(|mut c| {
-        c.sort_by(|a, b| a.created.cmp(&b.created));
-        c
-    });
+    let comments = read.jira.as_ref().map(comments_of);
     let stage = item["stage"]
         .as_str()
         .map(str::to_string)
@@ -580,7 +633,7 @@ pub async fn ticket_value(
         title: t.title.clone(),
         description_read: read.jira.is_some() || read.board.is_some(),
         criteria: common::jira_text::acceptance(&t.description).len(),
-        links: links_of(&read, &t.description),
+        links: links_in(read.jira.as_ref(), &t.description),
         description: t.description.clone(),
         stage,
         assignee: read
@@ -601,6 +654,16 @@ pub async fn ticket_value(
     };
     let r = tr::assess(&f, &rules);
     let mut v = readiness_json(&r);
+    // One source: a ticket on the sprint's board answers with the sprint's
+    // own verdict for it, the one its card shows.
+    if let Ok(sprint) = sprint_value(state, claims, &SprintQuery::default()).await {
+        if let Some(entry) = sprint["tickets"]
+            .as_array()
+            .and_then(|l| l.iter().find(|x| x["key"].as_str() == Some(key)))
+        {
+            v = entry.clone();
+        }
+    }
     v["plan_head"] = tp::view(head.as_ref(), &basis);
     v["approach"] = ta::view(saved.as_ref(), &basis, now());
     v["rules"] = json!(rules);

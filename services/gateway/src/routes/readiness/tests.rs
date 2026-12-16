@@ -236,3 +236,82 @@ fn give_all_reads_the_verdict_and_never_pre_ticks_a_ticket_that_needs_planning()
         "Needs a plan first: No acceptance criteria in the ticket"
     );
 }
+
+/// The panel's details list acceptance criteria with `jira_text::acceptance`;
+/// readiness counts them with the same parser, from the same description, so
+/// a ticket whose criteria the panel shows never reads "No acceptance
+/// criteria".
+#[test]
+fn a_ticket_with_parsed_criteria_never_reads_as_having_none() {
+    let desc = "The receipt shows the shipping address. It should show the saved one.\n\nAcceptance criteria:\n- The receipt shows the saved address\n- With no saved address it shows the shipping address";
+    let item = json!({"key": "ACME-251", "title": "Email receipt shows saved address", "stage": "to_plan", "assignee": {"name": "Dana Ortiz"}});
+    // On the board.
+    let board = json!({"key": "ACME-251", "description": desc});
+    let f = sprint_facts(
+        &item,
+        Some(&board),
+        vec!["acme/web".into()],
+        &BTreeMap::new(),
+        None,
+    );
+    let shown = common::jira_text::acceptance(desc).len();
+    assert_eq!(shown, 2);
+    assert_eq!(f.criteria, shown);
+    let r = tr::assess(&f, &Rules::default());
+    assert!(
+        r.reasons.iter().all(|x| x.code != "no_criteria"),
+        "{:?}",
+        r.reasons
+    );
+    // The board's copy is old and has none; Jira's own read has them: Jira's
+    // words win, counted the same way.
+    let old = json!({"key": "ACME-251", "description": "Show the saved address."});
+    let mut f = sprint_facts(
+        &item,
+        Some(&old),
+        vec!["acme/web".into()],
+        &BTreeMap::new(),
+        None,
+    );
+    with_jira(
+        &mut f,
+        Some(&json!({"key": "ACME-251", "description": desc, "comments": []})),
+    );
+    assert_eq!(f.criteria, 2);
+    assert!(tr::assess(&f, &Rules::default())
+        .reasons
+        .iter()
+        .all(|x| x.code != "no_criteria"));
+}
+
+/// The card and the panel read one verdict: the sprint's facts carry the
+/// ticket's comments, so an unanswered question decides it on the board too.
+#[test]
+fn the_sprint_verdict_counts_comments_like_the_panel() {
+    let item = json!({"key": "ACME-251", "title": "Email receipt shows saved address", "stage": "to_plan"});
+    let desc = "Show the saved address on the receipt email instead of the shipping copy.\n\nAcceptance criteria:\n- The receipt shows the saved address";
+    let board = json!({"key": "ACME-251", "description": desc});
+    let jira = json!({"key": "ACME-251", "description": desc, "comments": [
+        {"author": "Dana Ortiz", "created": "2026-12-09T15:00:00Z", "text": "Should a guest checkout's receipt show the shipping address?"},
+        {"author": "Marco Diaz", "created": "2026-12-08T12:00:00Z", "text": "The saved address comes from the address book API."}
+    ]});
+    let mut f = sprint_facts(
+        &item,
+        Some(&board),
+        vec!["acme/web".into()],
+        &BTreeMap::new(),
+        None,
+    );
+    with_jira(&mut f, Some(&jira));
+    let r = tr::assess(&f, &Rules::default());
+    assert!(r.comments_read);
+    assert_eq!(r.verdict, Some(tr::Verdict::NeedsDecision));
+    assert_eq!(r.reasons[0].code, "open_question");
+    assert!(
+        r.reasons[0].text.starts_with("Dana asked on Dec 9"),
+        "{}",
+        r.reasons[0].text
+    );
+    // Oldest first, whatever order Jira sent them in.
+    assert_eq!(f.comments.as_ref().unwrap()[0].author, "Marco Diaz");
+}
