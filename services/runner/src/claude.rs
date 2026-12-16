@@ -119,16 +119,41 @@ pub fn auth_status(bin: &Path, config_dir: Option<&Path>) -> Auth {
     }
 }
 
-/// `CLAUDE_CONFIG_DIR=~/.coderhelm/claude claude auth login`, in the
-/// terminal (Anthropic's own browser flow; the runner never sees the
-/// credential).
-pub fn login(bin: &Path) -> bool {
-    Command::new(bin)
+/// How a sign-in attempt ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Login {
+    /// Claude signed in.
+    Done,
+    /// Claude ran and didn't sign in (closed, refused, or failed).
+    Failed,
+    /// No terminal to run it on (CI, a service): nothing was started.
+    NoTerminal,
+}
+
+/// `CLAUDE_CONFIG_DIR=~/.coderhelm/claude claude auth login`, on the
+/// person's terminal (Anthropic's own browser flow; the runner never sees
+/// the credential). Claude gets the terminal's own device for input,
+/// output and errors (`term`), whatever this process's input is: under
+/// `curl | sh` it is a pipe or the `/dev/tty` alias, and Claude Code stops
+/// on either.
+pub fn login(bin: &Path) -> Login {
+    let Some((i, o, e)) = crate::term::stdio() else {
+        return Login::NoTerminal;
+    };
+    let ran = Command::new(bin)
         .args(["auth", "login"])
         .env("CLAUDE_CONFIG_DIR", home::claude_dir())
         .current_dir(home::user_home())
+        .stdin(i)
+        .stdout(o)
+        .stderr(e)
         .status()
-        .is_ok_and(|s| s.success())
+        .is_ok_and(|s| s.success());
+    if ran && auth_status(bin, Some(&home::claude_dir())).signed_in {
+        Login::Done
+    } else {
+        Login::Failed
+    }
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@ use axum::{Extension, Json};
 use chrono::Utc;
 use common::agent_policy::model::Pause;
 use common::agent_policy::store::{PolicyStore, StoreError};
+use common::local_runs::links::Page;
 use common::local_runs::notify as nt;
 use common::local_runs::store::{action, Accepted, Device, RunRecord, Work};
 use runner_api::enrol::{ConsentAnswer, ConsentView};
@@ -68,13 +69,6 @@ fn role_refused(_: StatusCode) -> Response {
 
 fn is_admin(c: &Claims) -> bool {
     c.role_level() >= 3
-}
-
-fn app_page(path: &str) -> String {
-    format!(
-        "{}{path}",
-        common::public_urls::app_url_from_env().trim_end_matches('/')
-    )
 }
 
 /// `curl ... | sh` for this install: CoderHelm's own on hosted, this
@@ -2269,7 +2263,9 @@ pub async fn send_link(
     if member.email.is_empty() {
         return invalid("Your account has no email address.");
     }
-    let link = app_page("/settings/local-runs");
+    // The person's own page, with the install command (the team's settings
+    // page is for admins).
+    let link = Page::Machine.url();
     let sent = send_mail(
         &state,
         &claims.team_id,
@@ -2333,7 +2329,7 @@ pub async fn ask_admin(
         .find(|p| p.id == claims.sub)
         .map(|p| p.name.clone())
         .unwrap_or_else(|| claims.display_name());
-    let link = app_page("/settings/local-runs/team");
+    let link = Page::TeamSettings.url();
     let mut any = false;
     for a in to.iter().filter(|a| !a.email.is_empty()).take(10) {
         any |= send_mail(
