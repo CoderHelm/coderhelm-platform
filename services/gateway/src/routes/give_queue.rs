@@ -128,8 +128,23 @@ async fn rows_of(
     state: &Arc<AppState>,
     claims: &Claims,
     nav: &Value,
+    w: &Where,
 ) -> Result<(Vec<Row>, bool), Refusal> {
     let team = claims.team_id.as_str();
+    // Navigator's readiness verdict per ticket: a ticket that isn't ready
+    // isn't recommended, and its row says why. An older answer, or one that
+    // couldn't be read, leaves the recommendation to its own signals.
+    let ready = super::readiness::sprint_value(
+        state,
+        claims,
+        &super::readiness::SprintQuery {
+            board: w.board.clone(),
+            sprint: w.sprint.clone(),
+        },
+    )
+    .await
+    .map(|v| super::readiness::give_verdicts(&v))
+    .unwrap_or_default();
     let account = super::foryou_link::proven_jira(state, team, &user_of(claims)).await;
     let r = foryou::reads(state, claims, account.as_deref(), false).await;
     let mine: Vec<SprintTicket> = match (&account, &r.sprint) {
@@ -274,9 +289,9 @@ async fn rows_of(
                         )
                     })
                     .unwrap_or_default(),
-                // Navigator's readiness verdict, once its answer carries one
-                // per ticket, is read here and decides the recommendation.
-                readiness: None,
+                // Navigator's readiness verdict decides the recommendation
+                // when the ticket isn't ready for work.
+                readiness: ready.get(key).cloned(),
             }
         })
         .collect();
@@ -355,7 +370,7 @@ pub async fn preview(
     Query(w): Query<Where>,
 ) -> Result<Json<Value>, Refusal> {
     let (nav, sprint, name) = sprint_of(&state, &claims, &w).await?;
-    let (rows, linked) = rows_of(&state, &claims, &nav).await?;
+    let (rows, linked) = rows_of(&state, &claims, &nav, &w).await?;
     Ok(Json(json!({
         "sprint": {"id": sprint, "name": name},
         "rows": rows,
@@ -455,7 +470,7 @@ pub async fn status(
     // tickets CoderHelm recommends that nobody holds yet.
     let unplanned = nav["unplanned"].as_array().map_or(0, Vec::len);
     let offer = if can_give && !running && unplanned == 0 {
-        let (rows, _) = rows_of(&state, &claims, &nav).await?;
+        let (rows, _) = rows_of(&state, &claims, &nav, &w).await?;
         let keys: Vec<&str> = rows
             .iter()
             .filter(|r| r.recommended)
@@ -522,7 +537,7 @@ pub async fn start(
             ));
         }
     }
-    let (rows, linked) = rows_of(&state, &claims, &nav).await?;
+    let (rows, linked) = rows_of(&state, &claims, &nav, &w).await?;
     if !linked {
         return Err(refuse(
             StatusCode::CONFLICT,

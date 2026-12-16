@@ -122,6 +122,7 @@ pub mod plugins;
 pub mod preview_access;
 pub mod prs;
 pub mod prs_overview;
+pub mod readiness;
 pub mod repo_setup;
 pub mod require_sso;
 #[cfg(test)]

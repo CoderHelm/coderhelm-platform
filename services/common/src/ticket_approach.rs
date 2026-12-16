@@ -501,6 +501,15 @@ pub fn planner_block(approach: &str) -> String {
     if a.is_empty() {
         return String::new();
     }
+    // A plan a person attached (`ticket_plan::planner_text`) carries its own
+    // fence and the words that say it is data: it is the starting plan.
+    if a.starts_with(crate::ticket_plan::MARK) {
+        return format!(
+            "\n\n## A starting plan\n\
+             The team attached a plan to this ticket. It is below, fenced as data.\n\n{}",
+            crate::truncate_str(a, crate::ticket_plan::MAX_TEXT + 4_000)
+        );
+    }
     format!(
         "\n\n## A starting approach\n\
          Before giving this ticket to CoderHelm, a person asked how CoderHelm would do it and \
