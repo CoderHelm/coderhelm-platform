@@ -3,7 +3,8 @@ name: Runner release
 # A tag runner-vX.Y.Z publishes the local runner (`coderhelm`, the
 # coderhelm-runner package in services/) as a GitHub release of this
 # repository: coderhelm-<os>-<arch>.tar.gz for macOS (arm64, x86_64) and
-# Linux (x86_64, aarch64, static musl builds), SHA256SUMS, its keyless
+# Linux (x86_64, aarch64, static musl builds), the install script
+# (install.sh, from the tagged commit), SHA256SUMS, its keyless
 # signature SHA256SUMS.sigstore.json, and build provenance. Nothing else
 # (the self-host release, the hosted deployment) is touched.
 #
@@ -272,10 +273,16 @@ jobs:
     name: Archives and checksums
     needs: [check, build, macos]
     runs-on: ubuntu-latest
-    permissions: {}
+    permissions:
+      contents: read # the install script, from the tagged commit
     env:
       VERSION: ${{ needs.check.outputs.version }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/runner/install.sh
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: bins
@@ -294,7 +301,10 @@ jobs:
             fi
             tar --owner=0 --group=0 --numeric-owner --mtime='1970-01-01 00:00:00Z' --sort=name -czf "dist/coderhelm-$a.tar.gz" -C "$src" "$@"
           done
-          (cd dist && sha256sum coderhelm-*.tar.gz > SHA256SUMS)
+          # The install script rides along, listed and signed with the
+          # archives, so each release carries the script that installs it.
+          cp scripts/runner/install.sh dist/install.sh
+          (cd dist && sha256sum coderhelm-*.tar.gz install.sh > SHA256SUMS)
           cat dist/SHA256SUMS | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

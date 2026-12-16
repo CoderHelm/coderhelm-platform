@@ -612,6 +612,9 @@ pub fn apply(new_bin: &Path, tag: &str) -> Result<(), String> {
     let _ = home::write_private(&home::state_dir().join("updated"), tag.as_bytes());
     home::remove(&home::state_dir().join("update"));
     log::event("update_applied", &[("tag", tag)]);
+    // The update keeps `coderhelm` on PATH (the new binary also checks
+    // when it starts).
+    crate::onpath::heal("update");
     Ok(())
 }
 

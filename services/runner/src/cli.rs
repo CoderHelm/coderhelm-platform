@@ -260,6 +260,7 @@ fn claude_setup(interactive: bool) -> Result<claude::Auth, String> {
 pub fn setup(args: &[String]) -> i32 {
     let interactive = interactive(args);
     home::ensure().ok();
+    heal_path("setup");
     let mut cfg = home::Config::load();
     if let Some(s) = flag(args, "--server") {
         cfg.server = s.trim_end_matches('/').to_string();
@@ -426,6 +427,7 @@ fn first_report(since: &str, limit: Duration) -> Option<daemon::Status> {
 }
 
 pub fn status() -> i32 {
+    heal_path("status");
     let cfg = home::Config::load();
     if !cfg.enrolled() {
         println!("Not set up. Run: coderhelm setup");
@@ -604,8 +606,17 @@ pub fn fix() -> i32 {
 
 /// The line the installer adds to shell startup files (scripts/runner/
 /// install.sh, modify_path).
-pub const PATH_LINE: &str =
-    r#"if [ -f "$HOME/.coderhelm/env" ]; then . "$HOME/.coderhelm/env"; fi # coderhelm"#;
+pub use crate::onpath::PATH_LINE;
+
+/// Makes sure `coderhelm` runs by name in this terminal and new ones
+/// (crate::onpath), and says what it changed or what is still missing.
+fn heal_path(when: &str) {
+    if let Some((place, r)) = crate::onpath::heal(when) {
+        for l in r.lines(&place) {
+            println!("{l}");
+        }
+    }
+}
 
 /// `text` without the installer's PATH line (and the blank line it added
 /// before it); None when it has none.
@@ -659,6 +670,11 @@ fn remove_path_lines() {
 
 pub fn uninstall() -> i32 {
     unit::uninstall();
+    if let Some(place) = crate::onpath::Place::here() {
+        for l in crate::onpath::remove_links(&place) {
+            println!("Removed the link {}.", l.display());
+        }
+    }
     remove_path_lines();
     let cfg = home::Config::load();
     if cfg.enrolled() {

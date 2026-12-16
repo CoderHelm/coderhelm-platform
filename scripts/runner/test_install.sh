@@ -30,7 +30,7 @@ bad() {
 # A PATH with the real tools the script uses and nothing else (no cosign).
 TOOLS="$WORK/tools"
 mkdir -p "$TOOLS"
-for t in sh sed grep awk tar gzip mktemp rm mkdir chmod cp mv cat head tail sort tr cut sha256sum shasum perl env dirname ls; do
+for t in sh sed grep awk tar gzip mktemp rm mkdir chmod cp mv cat head tail sort tr cut sha256sum shasum perl env dirname ls ln readlink; do
   p=$(command -v "$t" 2>/dev/null || true)
   case "$p" in /*) ln -s "$p" "$TOOLS/$t" ;; esac
 done
@@ -145,10 +145,11 @@ new_case() {
   : > "$FAKE/curl.log"
 }
 
-# Runs install.sh in the current case; leaves its exit code in $RC.
+# Runs install.sh in the current case; leaves its exit code in $RC. The
+# PATH it starts with is $RUN_PATH when set.
 run() {
   set +e
-  env -i HOME="$CASE/home" TMPDIR="$CASE/tmp" PATH="$STUBS:$TOOLS" SHELL=/bin/zsh FAKE="$FAKE" \
+  env -i HOME="$CASE/home" TMPDIR="$CASE/tmp" PATH="${RUN_PATH:-$STUBS:$TOOLS}" SHELL=/bin/zsh FAKE="$FAKE" \
     FAKE_OS="${OS:-Darwin}" FAKE_ARCH="${ARCH:-arm64}" FAKE_UID="${UID_:-501}" COSIGN_RC="${COSIGN_RC:-0}" \
     sh "$SCRIPT" "$@" > "$CASE/out" 2>&1 < /dev/null
   RC=$?
@@ -340,8 +341,8 @@ if [ "$RC" != 0 ] && grep -q "must be X.Y.Z" "$CASE/out"; then ok "a version tha
 # ── PATH, set up by the installer (as rustup does) ───────────────────
 # shellcheck disable=SC2016 # the line as it is written
 LINE='if [ -f "$HOME/.coderhelm/env" ]; then . "$HOME/.coderhelm/env"; fi # coderhelm'
-# shellcheck disable=SC2016 # the hint as it is shown
-HERE_LINE='In this terminal, first run: . "$HOME/.coderhelm/env"'
+# shellcheck disable=SC2016 # the line as it is shown
+PASTE_LINE='here, paste: export PATH="$HOME/.coderhelm/bin:$PATH"'
 count_line() {
   grep -cF "$LINE" "$1" 2>/dev/null || true
 }
@@ -354,8 +355,7 @@ new_case path
 run --version 1.2.0 --no-setup
 h="$CASE/home"
 if [ "$RC" = 0 ] && [ "$(count_line "$h/.profile")" = 1 ] && [ "$(count_line "$h/.zshenv")" = 1 ] \
-  && grep -q "Added coderhelm to PATH for new terminals, in ~/.profile ~/.zshenv." "$CASE/out" \
-  && grep -qF "$HERE_LINE" "$CASE/out"; then
+  && grep -q "Added coderhelm to PATH for new terminals, in ~/.profile ~/.zshenv." "$CASE/out"; then
   ok "PATH is added for zsh and login shells, said in one line"
 else
   bad "PATH is added for zsh and login shells, said in one line"
@@ -422,6 +422,100 @@ fi
 if command -v fish >/dev/null 2>&1; then
   got=$(env -i HOME="$CASE/home" PATH=/usr/bin:/bin fish -c 'command -v coderhelm' 2>/dev/null)
   if [ "$got" = "$CASE/home/.coderhelm/bin/coderhelm" ]; then ok "a new fish finds coderhelm"; else bad "a new fish finds coderhelm (got '$got')"; fi
+fi
+
+# ── This terminal: the shell that ran `curl ... | sh` runs coderhelm ──
+# The parent shell starts with an ordinary PATH, pipes the script into sh
+# as the install command does, then runs `coderhelm --version` itself,
+# sourcing nothing.
+# shellcheck disable=SC2016 # the parent shell's own command line
+same_terminal() {
+  set +e
+  env -i HOME="$CASE/home" TMPDIR="$CASE/tmp" PATH="$1" SHELL=/bin/zsh FAKE="$FAKE" \
+    FAKE_OS=Darwin FAKE_ARCH=arm64 FAKE_UID=501 COSIGN_RC=0 SCRIPT="$SCRIPT" \
+    sh -c 'cat "$SCRIPT" | sh -s -- --version 1.2.0 --no-setup && coderhelm --version' > "$CASE/out" 2>&1 < /dev/null
+  RC=$?
+  set -e
+}
+link_of() {
+  [ -L "$1" ] && readlink "$1"
+}
+
+new_case same
+h="$CASE/home"
+same_terminal "$STUBS:$TOOLS:$h/.local/bin"
+if [ "$RC" = 0 ] && grep -qx "coderhelm 1.2.0" "$CASE/out" && [ "$(link_of "$h/.local/bin/coderhelm")" = "$h/.coderhelm/bin/coderhelm" ] \
+  && grep -q "Linked coderhelm into $h/.local/bin, so it runs in this terminal now." "$CASE/out" && ! grep -qF "$PASTE_LINE" "$CASE/out"; then
+  ok "curl | sh, then coderhelm in the same shell: it runs (linked into ~/.local/bin, made as PATH names it)"
+else
+  bad "curl | sh, then coderhelm in the same shell: it runs (linked into ~/.local/bin, made as PATH names it)"
+fi
+same_terminal "$STUBS:$TOOLS:$h/.local/bin"
+if [ "$RC" = 0 ] && grep -qx "coderhelm 1.2.0" "$CASE/out" && ! grep -q "Linked" "$CASE/out" \
+  && [ "$(link_of "$h/.local/bin/coderhelm")" = "$h/.coderhelm/bin/coderhelm" ] && [ "$(count_line "$h/.zshenv")" = 1 ]; then
+  ok "running it again changes nothing and coderhelm still runs"
+else
+  bad "running it again changes nothing and coderhelm still runs"
+fi
+
+new_case firstfolder
+h="$CASE/home"
+mkdir -p "$h/bin" "$h/.local/bin" "$CASE/tools-of-mine"
+same_terminal "$CASE/tools-of-mine:$h/bin:$STUBS:$TOOLS:$h/.local/bin"
+if [ "$RC" = 0 ] && grep -qx "coderhelm 1.2.0" "$CASE/out" && [ "$(link_of "$h/bin/coderhelm")" = "$h/.coderhelm/bin/coderhelm" ] \
+  && [ ! -e "$h/.local/bin/coderhelm" ] && [ ! -e "$CASE/tools-of-mine/coderhelm" ]; then
+  ok "the first ordinary bin folder on PATH gets the link, and no other folder"
+else
+  bad "the first ordinary bin folder on PATH gets the link, and no other folder"
+fi
+
+new_case notmine
+h="$CASE/home"
+mkdir -p "$h/bin" "$h/.local/bin"
+printf '#!/bin/sh\necho "another coderhelm"\n' > "$h/.local/bin/coderhelm"
+chmod 0755 "$h/.local/bin/coderhelm"
+same_terminal "$h/.local/bin:$h/bin:$STUBS:$TOOLS"
+if grep -q "another coderhelm" "$h/.local/bin/coderhelm" && [ "$(link_of "$h/bin/coderhelm")" = "$h/.coderhelm/bin/coderhelm" ] \
+  && grep -q "This terminal finds another coderhelm first, at $h/.local/bin/coderhelm." "$CASE/out"; then
+  ok "someone else's coderhelm is left alone, the next folder is linked, and it says so"
+else
+  bad "someone else's coderhelm is left alone, the next folder is linked, and it says so"
+fi
+
+new_case oldlink
+h="$CASE/home"
+mkdir -p "$h/.local/bin"
+ln -s "$h/.coderhelm/bin/coderhelm-gone" "$h/.local/bin/coderhelm"
+same_terminal "$STUBS:$TOOLS:$h/.local/bin"
+if [ "$RC" = 0 ] && grep -qx "coderhelm 1.2.0" "$CASE/out" && [ "$(link_of "$h/.local/bin/coderhelm")" = "$h/.coderhelm/bin/coderhelm" ]; then
+  ok "a dangling old link is replaced"
+else
+  bad "a dangling old link is replaced"
+fi
+
+new_case nowritable
+h="$CASE/home"
+mkdir -p "$h/.local/bin" "$CASE/writable-but-not-a-bin-folder"
+chmod 0555 "$h/.local/bin"
+same_terminal "$CASE/writable-but-not-a-bin-folder:$STUBS:$TOOLS:$h/.local/bin"
+chmod 0755 "$h/.local/bin"
+if [ "$RC" != 0 ] && grep -qF "$PASTE_LINE" "$CASE/out" && [ "$(grep -c 'paste' "$CASE/out")" = 1 ] \
+  && [ ! -e "$h/.local/bin/coderhelm" ] && [ ! -e "$CASE/writable-but-not-a-bin-folder/coderhelm" ] \
+  && [ "$(count_line "$h/.zshenv")" = 1 ]; then
+  ok "no writable ordinary folder on PATH: no link anywhere, one line to paste, new terminals still set"
+else
+  bad "no writable ordinary folder on PATH: no link anywhere, one line to paste, new terminals still set"
+fi
+
+new_case nomodifylink
+h="$CASE/home"
+RUN_PATH="$STUBS:$TOOLS:$h/.local/bin"
+run --version 1.2.0 --no-setup --no-modify-path
+RUN_PATH=""
+if [ "$RC" = 0 ] && [ ! -e "$h/.local/bin/coderhelm" ] && [ -f "$h/.coderhelm/state/no-modify-path" ]; then
+  ok "--no-modify-path makes no link either, and the runner is told to leave PATH alone"
+else
+  bad "--no-modify-path makes no link either, and the runner is told to leave PATH alone"
 fi
 
 # With a terminal, setup runs on it; with none (CI), it is named instead.
