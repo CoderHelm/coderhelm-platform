@@ -133,6 +133,49 @@ async fn an_idea_gets_what_coderhelm_found_then_four_questions() {
 }
 
 #[tokio::test]
+async fn a_template_shapes_the_voyage_and_an_unknown_one_is_refused() {
+    let (_f, st) = setup().await;
+    let c = claims("TEAM#tpl");
+    let v = create(
+        &st,
+        &c,
+        NewVoyage {
+            title: Some("Upgrade the date library".into()),
+            template: Some("upgrade-dependency-across-repos".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(v.template, "upgrade-dependency-across-repos");
+    // Its gates are the voyage's settings.
+    assert_eq!(
+        v.settings.plan_approval,
+        common::voyage::PlanApproval::Every
+    );
+    assert!(v.settings.stop_between_milestones);
+    // Kept: read back from the store.
+    let again = load(&st, &c, &v.id).await.unwrap();
+    assert_eq!(again.template, "upgrade-dependency-across-repos");
+    // A plan template's id is not a voyage template: refused, not dropped.
+    assert_eq!(
+        create(
+            &st,
+            &c,
+            NewVoyage {
+                title: Some("Something".into()),
+                template: Some("T1".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
 async fn nothing_to_start_from_is_refused_and_links_need_a_connection() {
     let (_f, st) = setup().await;
     let c = claims("TEAM#links");
