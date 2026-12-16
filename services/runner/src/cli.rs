@@ -260,7 +260,9 @@ fn claude_setup(interactive: bool) -> Result<claude::Auth, String> {
 pub fn setup(args: &[String]) -> i32 {
     let interactive = interactive(args);
     home::ensure().ok();
-    heal_path("setup");
+    for l in heal_path("setup") {
+        println!("{l}");
+    }
     let mut cfg = home::Config::load();
     if let Some(s) = flag(args, "--server") {
         cfg.server = s.trim_end_matches('/').to_string();
@@ -427,10 +429,14 @@ fn first_report(since: &str, limit: Duration) -> Option<daemon::Status> {
 }
 
 pub fn status() -> i32 {
-    heal_path("status");
+    // Fixed first, said last: the first line stays the machine's state.
+    let fixed = heal_path("status");
     let cfg = home::Config::load();
     if !cfg.enrolled() {
         println!("Not set up. Run: coderhelm setup");
+        for l in &fixed {
+            println!("{l}");
+        }
         return 1;
     }
     let s = daemon::read_status();
@@ -474,6 +480,9 @@ pub fn status() -> i32 {
         }
     }
     println!("Runs: coderhelm runs · a run's log: coderhelm logs <ticket> · live: coderhelm watch");
+    for l in &fixed {
+        println!("{l}");
+    }
     0
 }
 
@@ -609,13 +618,12 @@ pub fn fix() -> i32 {
 pub use crate::onpath::PATH_LINE;
 
 /// Makes sure `coderhelm` runs by name in this terminal and new ones
-/// (crate::onpath), and says what it changed or what is still missing.
-fn heal_path(when: &str) {
-    if let Some((place, r)) = crate::onpath::heal(when) {
-        for l in r.lines(&place) {
-            println!("{l}");
-        }
-    }
+/// (crate::onpath); the lines that say what it changed or what is still
+/// missing.
+fn heal_path(when: &str) -> Vec<String> {
+    crate::onpath::heal(when)
+        .map(|(place, r)| r.lines(&place))
+        .unwrap_or_default()
 }
 
 /// `text` without the installer's PATH line (and the blank line it added

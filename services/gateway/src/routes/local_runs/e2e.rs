@@ -840,12 +840,20 @@ exit 0
         self.runner_at(&runner_bin(), args)
     }
 
-    /// The runner at `bin` (an installed copy), as `runner`.
+    /// The runner at `bin` (an installed copy), as `runner`. Its PATH
+    /// starts with this home's ~/.local/bin, as a person's often does, so
+    /// the runner's PATH check (runner/src/onpath.rs) links an installed
+    /// copy there and never into a shared folder of the machine running
+    /// the tests (/opt/homebrew/bin).
     fn runner_at(&self, bin: &Path, args: &[&str]) -> Command {
         let mut c = Command::new(bin);
-        let path = std::env::join_paths(std::iter::once(self.bin_dir()).chain(
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-        ))
+        let path = std::env::join_paths(
+            [self.home().join(".local/bin"), self.bin_dir()]
+                .into_iter()
+                .chain(std::env::split_paths(
+                    &std::env::var_os("PATH").unwrap_or_default(),
+                )),
+        )
         .unwrap();
         c.args(args)
             .env_clear()
