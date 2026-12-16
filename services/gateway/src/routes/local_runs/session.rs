@@ -942,6 +942,11 @@ pub async fn takeover(
     Extension(claims): Extension<Claims>,
     Path(run_id): Path<String>,
 ) -> Response {
+    // The route's own check, as the permissions table lists it; the shared
+    // path checks again for the runner's `coderhelm takeover`.
+    if claims.require_role(1).is_err() {
+        return forbidden("Your role can't do that.");
+    }
     takeover_as(&state, &claims, &run_id).await
 }
 
