@@ -82,6 +82,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "asks::machine_answer",
     ),
     ("POST", "/runner/asks", "asks::machine_asks"),
+    ("POST", "/runner/project", "runner::save_project"),
     ("GET", "/local-runs/me", "dash::me"),
     ("PUT", "/local-runs/me/settings", "dash::save_settings"),
     ("GET", "/local-runs/enrol/:request_id", "dash::consent"),

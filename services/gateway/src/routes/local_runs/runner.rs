@@ -544,9 +544,32 @@ pub fn person_state(
         services: services_grants(set, device, team),
         local_review: set.local_review && team.policy.local_runs.local_review,
         setup: own_setup_for(set, device, team),
+        projects: projects_for(set, device, team),
         keep_awake: set.keep_awake,
         low_priority: set.low_priority,
     }
+}
+
+/// This machine's "How this repo runs on your machine" choices, per
+/// repository: only those the person saved, and only for repositories the
+/// team allows on local runs.
+pub fn projects_for(
+    set: &runner_api::machines::PersonSettings,
+    device: &Device,
+    team: &super::Team,
+) -> std::collections::BTreeMap<String, runner_api::project::RepoProject> {
+    set.projects
+        .get(&device.device_id)
+        .map(|by_repo| {
+            by_repo
+                .iter()
+                .filter(|(r, p)| {
+                    p.confirmed && p.invalid().is_none() && team.policy.local_runs.repo_allowed(r)
+                })
+                .map(|(r, p)| (r.clone(), p.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// This machine's "Use my setup" picks, per repository, within the team's
@@ -900,6 +923,7 @@ pub async fn poll(
     if let Some(inv) = beat.setup.as_mut() {
         trim_inventory(inv);
     }
+    beat.projects = beat.projects.take().map(|p| p.fit());
     if let Ok(Write::Refused) = t
         .beat(&c.device.team_id, &c.device.device_id, &beat, now())
         .await
@@ -1784,6 +1808,87 @@ pub const REPORT_MAX: usize = 256 * 1024;
 /// the team's files).
 const REPORT_IN_TICKET: usize = 7_000;
 
+/// `coderhelm project use`: one repo's "How this repo runs on your
+/// machine" for the calling machine, saved as the person's choice (the
+/// same settings the dashboard saves), with its check commands added to
+/// the machine's allowed commands. Only for the caller's own machine.
+#[utoipa::path(post, path = "/api/runner/project", tag = "Runner", request_body = runner_api::project::ProjectSave,
+    responses((status = 200, body = runner_api::project::RepoProject), (status = 400, body = ErrorBody), (status = 409, body = ErrorBody)))]
+pub async fn save_project(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<runner_api::project::ProjectSave>,
+) -> Response {
+    let c = match caller(&state, &headers).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let bad = |why: &str| fail(StatusCode::BAD_REQUEST, ErrorCode::Invalid, why);
+    if req.repo.split('/').count() != 2 || req.repo.len() > 200 || req.repo.contains("..") {
+        return bad("Repositories are written as owner/name.");
+    }
+    if req.checks.len() > 10 {
+        return bad("At most 10 check commands.");
+    }
+    let mut project = req.project.clone();
+    project.confirmed = true;
+    if let Some(why) = project.invalid() {
+        return bad(why);
+    }
+    for cmd in &req.checks {
+        if cmd.len() > 200 || runner_api::commands::denied_first_word(cmd).is_some() {
+            return bad("A check starts with a word runs never get, or is too long.");
+        }
+    }
+    let t = tables(&state);
+    let team_id = c.device.team_id.clone();
+    let person = c.device.person_id.clone();
+    for _ in 0..3 {
+        let mut set = match t.settings_of(&team_id, &person).await {
+            Ok(s) => s,
+            Err(e) => return unavailable("Settings not read", e),
+        };
+        let expect = set.version;
+        let dev = c.device.device_id.clone();
+        set.projects
+            .entry(dev.clone())
+            .or_default()
+            .insert(req.repo.clone(), project.clone());
+        let mut shapes: Vec<String> = req.checks.clone();
+        if !project.setup.is_empty() {
+            shapes.push(project.setup.clone());
+        }
+        let allowed = set.allowed_commands.entry(dev).or_default();
+        for shape in shapes {
+            let shape = shape.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !allowed
+                .iter()
+                .any(|a| a.repo == req.repo && a.shape == shape)
+            {
+                allowed.push(runner_api::machines::AllowedCommand {
+                    shape,
+                    repo: req.repo.clone(),
+                    note: "Added with coderhelm project use".into(),
+                    on: true,
+                });
+            }
+        }
+        if let Some(why) = super::dash::settings_invalid(&set) {
+            return bad(why);
+        }
+        match t.save_settings(&team_id, &person, &set, expect).await {
+            Ok(common::local_runs::store::Write::Done) => return ok(project),
+            Ok(_) => continue,
+            Err(e) => return unavailable("Settings not saved", e),
+        }
+    }
+    fail(
+        StatusCode::CONFLICT,
+        ErrorCode::Invalid,
+        "Your settings kept changing somewhere else. Try again.",
+    )
+}
+
 /// A problem report from `coderhelm report`, sent after the person read the
 /// preview and said yes: scrubbed of secrets, kept for the team's admins,
 /// and filed with CoderHelm support only when they asked for that.
@@ -1946,6 +2051,102 @@ mod services_tests {
         set.services
             .insert("dev_mac".into(), vec![mine("acme/web", true, 2)]);
         assert_eq!(super::super::dash::settings_invalid(&set), None);
+    }
+}
+
+#[cfg(test)]
+mod projects_tests {
+    use super::*;
+    use runner_api::machines::PersonSettings;
+    use runner_api::project::RepoProject;
+
+    fn web() -> RepoProject {
+        RepoProject {
+            confirmed: true,
+            clone: "~/code/web".into(),
+            files: vec![".env.local".into()],
+            setup: "pnpm install".into(),
+            port_var: "PORT".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_machine_gets_only_its_own_confirmed_projects_in_allowed_repos() {
+        let device = Device {
+            device_id: "dev_mac".into(),
+            ..Default::default()
+        };
+        let mut set = PersonSettings::default();
+        let mut mine = std::collections::BTreeMap::new();
+        mine.insert("acme/web".to_string(), web());
+        mine.insert(
+            "acme/api".to_string(),
+            RepoProject {
+                confirmed: false,
+                ..web()
+            },
+        );
+        mine.insert("acme/other".to_string(), web());
+        set.projects.insert("dev_mac".into(), mine);
+        let mut theirs = std::collections::BTreeMap::new();
+        theirs.insert("acme/web".to_string(), RepoProject::default());
+        set.projects.insert("dev_other".into(), theirs);
+        let mut team = super::super::Team {
+            policy: Default::default(),
+        };
+        team.policy.local_runs.repos = vec!["acme/web".into(), "acme/api".into()];
+        let got = person_state(&set, &device, &team).projects;
+        assert_eq!(got.len(), 1);
+        assert_eq!(got["acme/web"], web());
+    }
+
+    #[test]
+    fn a_project_is_checked_on_save() {
+        let mut set = PersonSettings::default();
+        let mut bad = web();
+        bad.files = vec!["../../.ssh/id_ed25519".into()];
+        set.projects.insert(
+            "dev_mac".into(),
+            [("acme/web".to_string(), bad)].into_iter().collect(),
+        );
+        assert!(super::super::dash::settings_invalid(&set).is_some());
+        set.projects.insert(
+            "dev_mac".into(),
+            [("acme/web".to_string(), web())].into_iter().collect(),
+        );
+        assert_eq!(super::super::dash::settings_invalid(&set), None);
+    }
+
+    #[test]
+    fn a_heartbeat_keeps_names_only_and_cut() {
+        let inv = runner_api::project::ProjectInventory {
+            repos: vec![runner_api::project::ProjectFound {
+                repo: "acme/web".into(),
+                files: vec![
+                    runner_api::project::LocalFile {
+                        path: ".env.local".into(),
+                        kind: runner_api::project::FileKind::Env,
+                        bytes: 120,
+                        dir: false,
+                        too_big: false,
+                    },
+                    runner_api::project::LocalFile {
+                        path: "../outside".into(),
+                        kind: runner_api::project::FileKind::Env,
+                        bytes: 1,
+                        dir: false,
+                        too_big: false,
+                    },
+                ],
+                port_var: "SECRET_TOKEN".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .fit();
+        assert_eq!(inv.repos[0].files.len(), 1);
+        assert!(inv.repos[0].port_var.is_empty());
     }
 }
 

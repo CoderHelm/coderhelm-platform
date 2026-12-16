@@ -158,7 +158,13 @@ fn sbpl_str(p: &Path) -> String {
 /// The macOS sandbox profile for one run: writes in the worktree and the
 /// scratch folder (and the system's temporary and cache folders), no
 /// network but this machine's own ports, credentials unreadable.
-pub fn macos_profile(worktree: &Path, scratch: &Path, home: &Path, root: &Path) -> String {
+pub fn macos_profile(
+    worktree: &Path,
+    scratch: &Path,
+    home: &Path,
+    root: &Path,
+    extra_write: &[PathBuf],
+) -> String {
     let mut p = String::from(
         "(version 1)\n(allow default)\n(deny network*)\n(allow network* (local ip \"localhost:*\"))\n(allow network* (remote ip \"localhost:*\"))\n(deny file-write*)\n(allow file-write*\n",
     );
@@ -168,8 +174,11 @@ pub fn macos_profile(worktree: &Path, scratch: &Path, home: &Path, root: &Path) 
         PathBuf::from("/private/var/folders"),
         home.join("Library/Caches"),
         home.join(".cache"),
-    ] {
-        p.push_str(&format!("  (subpath \"{}\")\n", sbpl_str(&w)));
+    ]
+    .iter()
+    .chain(extra_write.iter())
+    {
+        p.push_str(&format!("  (subpath \"{}\")\n", sbpl_str(w)));
     }
     p.push_str("  (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (subpath \"/dev/fd\"))\n(deny file-read*\n");
     for h in HIDDEN {
@@ -190,6 +199,7 @@ pub fn wrap(
     scratch: &Path,
     home: &Path,
     root: &Path,
+    extra_write: &[PathBuf],
 ) -> Option<Vec<String>> {
     match sb {
         Sandbox::None => None,
@@ -197,7 +207,7 @@ pub fn wrap(
             let mut a = vec![
                 "/usr/bin/sandbox-exec".to_string(),
                 "-p".into(),
-                macos_profile(worktree, scratch, home, root),
+                macos_profile(worktree, scratch, home, root, extra_write),
             ];
             a.extend(inner.iter().cloned());
             Some(a)
@@ -218,7 +228,10 @@ pub fn wrap(
                 "--tmpfs".into(),
                 "/tmp".into(),
             ];
-            for w in [worktree, scratch] {
+            for w in [worktree, scratch]
+                .into_iter()
+                .chain(extra_write.iter().map(PathBuf::as_path))
+            {
                 let s = w.to_string_lossy().to_string();
                 a.extend(["--bind".into(), s.clone(), s]);
             }
@@ -638,6 +651,16 @@ pub struct Session {
     /// job steps in the job's own container" on the step runs in the
     /// job's image on their network.
     pub services: Option<Arc<Mutex<crate::services::Round>>>,
+    /// The person's project for this repo (`crate::project`): their
+    /// shell's PATH and toolchain variables, the run's port, git's
+    /// no-signing switches. Override the fixed environment's PATH.
+    pub extra_env: Vec<(String, String)>,
+    /// More folders the sandbox may write: the person's clone's object
+    /// store and this worktree's own git folder, when the run works in a
+    /// worktree of their clone.
+    pub extra_write: Vec<PathBuf>,
+    /// Where `run_check` runs: the monorepo's working folder, or the root.
+    pub check_dir: Option<PathBuf>,
 }
 
 fn worktree_changed(worktree: &Path, base: &str) -> bool {
@@ -683,6 +706,9 @@ impl Session {
             calls_before: 0,
             calls_after: 0,
             services: None,
+            extra_env: Vec::new(),
+            extra_write: Vec::new(),
+            check_dir: None,
         }
     }
 
@@ -718,6 +744,10 @@ impl Session {
         // Suites branch on these, as on GitHub's runners.
         env.push(("CI".into(), "true".into()));
         env.push(("GITHUB_ACTIONS".into(), "true".into()));
+        for (k, v) in &self.extra_env {
+            env.retain(|(n, _)| n != k);
+            env.push((k.clone(), v.clone()));
+        }
         env
     }
 
@@ -742,6 +772,7 @@ impl Session {
             &self.scratch,
             &self.home,
             &self.root,
+            &self.extra_write,
         )
         .ok_or_else(|| {
             Refuse::Couldnt(
@@ -1182,7 +1213,12 @@ impl Session {
             );
         }
         let words: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
-        let plan = match self.sandboxed(words, cmd.clone(), self.worktree.clone()) {
+        let cwd = self
+            .check_dir
+            .clone()
+            .filter(|d| d.is_dir())
+            .unwrap_or_else(|| self.worktree.clone());
+        let plan = match self.sandboxed(words, cmd.clone(), cwd) {
             Ok(p) => p,
             Err(Refuse::Couldnt(why) | Refuse::Tool(why)) => return (why, true),
         };
@@ -1685,9 +1721,14 @@ mod tests {
             Path::new("/s"),
             &home,
             Path::new("/r"),
+            &[PathBuf::from("/code/checkout/.git/objects")],
         )
         .unwrap();
         assert!(a.contains(&"--unshare-net".to_string()));
+        // A worktree of the person's clone writes its commits there.
+        assert!(a
+            .windows(3)
+            .any(|w| w[0] == "--bind" && w[1] == "/code/checkout/.git/objects"));
         let ssh = home.join(".ssh").to_string_lossy().to_string();
         assert!(a.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == ssh));
         assert_eq!(&a[a.len() - 3..], &["--", "pnpm", "test"]);

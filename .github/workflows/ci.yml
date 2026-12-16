@@ -132,15 +132,28 @@ jobs:
   # that only skipped its steps still waited 15 to 30 minutes for one, and
   # a newer push cancelled it before it started (no log: "BlobNotFound").
   # A failure here leaves install_os empty, and the job then starts on both.
+  #
+  # A push to main that its pull request's CI run already tested, byte for
+  # byte, skips the same jobs: the pull request merged onto the very main
+  # its green run tested (refs/pull/N/merge), so the pushed commit has that
+  # run's tree, and CI passed on the parent. The run still concludes
+  # success, so the deploy and the releases ship it as before (main_ci.py).
+  # Never the merge queue, a tag or workflow_dispatch; anything uncertain
+  # runs everything. The rule: .github/scripts/tested_tree.py.
   changes:
     name: Changed files
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # actions: read for the parent's CI verdict on a push to main.
+    # Read-only: the parent's CI verdict on a push to main (pin_only.py
+    # --push), and the pull request for a pushed commit, its CI run, jobs and
+    # checkout log (tested_tree.py).
     permissions:
       actions: read
       contents: read
+      pull-requests: read
     outputs:
+      # The build and test jobs skip on an explicit "true" only.
+      skip: ${{ steps.diff.outputs.pin_only == 'true' || steps.tested.outputs.skip == 'true' }}
       pin_only: ${{ steps.diff.outputs.pin_only }}
       install_e2e: ${{ steps.diff.outputs.install_e2e }}
       install_os: ${{ steps.diff.outputs.install_os }}
@@ -206,13 +219,30 @@ jobs:
           printf '%s\n' "$files"
           echo "Only the dashboard pin changed: $pin_only"
           echo "The runner install test is affected: $install_e2e (machines: $install_os)"
+      # A push to main only, and only the one commit its pull request's
+      # green run tested (tested_tree.py); any error answers false.
+      - name: Already tested by its pull request?
+        id: tested
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          SHA: ${{ github.sha }}
+          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          skip=false
+          if parent=$(git rev-parse --verify -q HEAD^1); then
+            skip=$(python3 .github/scripts/tested_tree.py "$SHA" "$parent" "$BEFORE") || skip=false
+          fi
+          [ "$skip" = true ] || skip=false
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+          echo "Already tested by its pull request: $skip"
 
   # Lint and tests run side by side; "Rust (workspace)", the required check,
   # passes only when both did.
   rust-lint:
     name: Rust (clippy)
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.pin_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # On 16 December this job was killed again and again ("exit code 143",
@@ -287,7 +317,7 @@ jobs:
   rust-test:
     name: Rust (tests, ${{ matrix.leg }})
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.pin_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     # Five times since 13 November the runner stopped answering during the
     # first cargo step and GitHub failed the job after 55 minutes as "lost
@@ -473,7 +503,7 @@ jobs:
   install-e2e:
     name: Runner install end to end (${{ matrix.os }})
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.pin_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -535,7 +565,7 @@ jobs:
   dashboard-links:
     name: Dashboard pages the server links to
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.pin_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -601,17 +631,18 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
-      # Both skipped passes only when "Changed files" said the change is
-      # nothing but the dashboard pin (a pull request, or a push to main
-      # onto a commit CI passed).
+      # Both skipped passes only when "Changed files" said to skip: the change
+      # is nothing but the dashboard pin (a pull request, or a push to main onto
+      # a commit CI passed), or the push to main is the tree its pull
+      # request's green run tested.
       - name: Clippy and tests passed
         env:
           LINT: ${{ needs.rust-lint.result }}
           TEST: ${{ needs.rust-test.result }}
-          PIN_ONLY: ${{ needs.changes.outputs.pin_only }}
+          SKIP: ${{ needs.changes.outputs.skip }}
         run: |
-          echo "clippy: $LINT, tests: $TEST, only the dashboard pin changed: ${PIN_ONLY:-unknown}"
-          if [ "$PIN_ONLY" = true ] && [ "$LINT" = skipped ] && [ "$TEST" = skipped ]; then
+          echo "clippy: $LINT, tests: $TEST, skipped as already passed: ${SKIP:-unknown}"
+          if [ "$SKIP" = true ] && [ "$LINT" = skipped ] && [ "$TEST" = skipped ]; then
             exit 0
           fi
           [ "$LINT" = success ] && [ "$TEST" = success ]
@@ -619,7 +650,7 @@ jobs:
   lambda-tests:
     name: Lambda (Python)
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.pin_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -638,7 +669,7 @@ jobs:
   mcp-proxy:
     name: MCP Proxy (Node)
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.pin_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -654,7 +685,7 @@ jobs:
   jira-app:
     name: Jira app (Forge)
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.pin_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -703,7 +734,7 @@ jobs:
   infra:
     name: Infra (config, synth)
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.pin_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -735,7 +766,7 @@ jobs:
   installer:
     name: Self-host installer
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.pin_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -751,7 +782,7 @@ jobs:
   native:
     name: Native release (templates, checker, lint)
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.pin_only != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -578,28 +578,18 @@
         }
       }
     },
-    "/api/runner/runs/{run_id}/asks": {
+    "/api/runner/project": {
       "post": {
         "tags": [
           "Runner"
         ],
-        "summary": "A round asks the person (fenced by its lease).",
-        "operationId": "ask",
-        "parameters": [
-          {
-            "name": "run_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
+        "summary": "`coderhelm project use`: one repo's \"How this repo runs on your\nmachine\" for the calling machine, saved as the person's choice (the\nsame settings the dashboard saves), with its check commands added to\nthe machine's allowed commands. Only for the caller's own machine.",
+        "operationId": "save_project",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/AskPost"
+                "$ref": "#/components/schemas/ProjectSave"
               }
             }
           },
@@ -611,292 +601,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Ask"
+                  "$ref": "#/components/schemas/RepoProject"
                 }
               }
             }
           },
           "400": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "epoch_moved",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/runner/runs/{run_id}/asks/{ask_id}": {
-      "post": {
-        "tags": [
-          "Runner"
-        ],
-        "summary": "One ask's answer, for the round waiting on it.",
-        "operationId": "ask_status",
-        "parameters": [
-          {
-            "name": "run_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "ask_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Ask"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/runner/asks": {
-      "post": {
-        "tags": [
-          "Runner"
-        ],
-        "summary": "The asks waiting on the person, for `coderhelm asks`.",
-        "operationId": "machine_asks",
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AskList"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/runner/runs/{run_id}/asks/{ask_id}/answer": {
-      "post": {
-        "tags": [
-          "Runner"
-        ],
-        "summary": "The person answers from their machine (`coderhelm allow`).",
-        "operationId": "machine_answer",
-        "parameters": [
-          {
-            "name": "run_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "ask_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AskAnswerBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Ask"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/runs/{run_id}/local/asks": {
-      "get": {
-        "tags": [
-          "Local runs"
-        ],
-        "summary": "`GET /api/runs/{run_id}/local/asks`: the run's asks, newest first.",
-        "operationId": "run_asks",
-        "parameters": [
-          {
-            "name": "run_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AskList"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/local-runs/asks": {
-      "get": {
-        "tags": [
-          "Local runs"
-        ],
-        "summary": "`GET /api/local-runs/asks`: the person's recent asks across their runs,\nnewest first (Your machine).",
-        "operationId": "my_asks",
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AskList"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/runs/{run_id}/local/asks/{ask_id}": {
-      "post": {
-        "tags": [
-          "Local runs"
-        ],
-        "summary": "`POST /api/runs/{run_id}/local/asks/{ask_id}`: the person answers.",
-        "operationId": "run_answer",
-        "parameters": [
-          {
-            "name": "run_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "ask_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AskAnswerBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Ask"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "403": {
             "description": "",
             "content": {
               "application/json": {
@@ -2422,30 +2132,6 @@
           }
         }
       },
-      "AllowedDomain": {
-        "type": "object",
-        "description": "A host the person allows runs on one machine to reach, for one\nrepository.",
-        "required": [
-          "host",
-          "repo"
-        ],
-        "properties": {
-          "host": {
-            "type": "string",
-            "description": "`registry.example.com` or `*.example.com`."
-          },
-          "repo": {
-            "type": "string",
-            "description": "`owner/name`."
-          },
-          "note": {
-            "type": "string"
-          },
-          "on": {
-            "type": "boolean"
-          }
-        }
-      },
       "Answered": {
         "type": "object",
         "description": "A question asked earlier in the run, and its answer.",
@@ -2459,163 +2145,6 @@
           },
           "answer": {
             "type": "string"
-          }
-        }
-      },
-      "Ask": {
-        "type": "object",
-        "description": "One ask, as stored and shown.",
-        "required": [
-          "ask_id",
-          "run_id",
-          "repo",
-          "device_id",
-          "round",
-          "kind",
-          "subject",
-          "can_always",
-          "asked_at",
-          "deadline"
-        ],
-        "properties": {
-          "ask_id": {
-            "type": "string"
-          },
-          "run_id": {
-            "type": "string"
-          },
-          "ticket_key": {
-            "type": "string"
-          },
-          "repo": {
-            "type": "string",
-            "description": "`owner/name`."
-          },
-          "device_id": {
-            "type": "string"
-          },
-          "machine_name": {
-            "type": "string"
-          },
-          "round": {
-            "type": "integer",
-            "format": "int32",
-            "minimum": 0
-          },
-          "kind": {
-            "$ref": "#/components/schemas/AskKind"
-          },
-          "subject": {
-            "type": "string"
-          },
-          "learned": {
-            "type": "boolean",
-            "description": "Learned from a denial the round already went past: no \"Allow once\",\nnothing waits on the answer."
-          },
-          "can_always": {
-            "type": "boolean",
-            "description": "Whether \"Always in this repo\" is offered: a command that could be a\nrule, a host that may be added."
-          },
-          "asked_at": {
-            "type": "string",
-            "description": "RFC 3339."
-          },
-          "deadline": {
-            "type": "string",
-            "description": "RFC 3339: no answer by then denies."
-          },
-          "answer": {
-            "$ref": "#/components/schemas/AskAnswer"
-          },
-          "answered_at": {
-            "type": "string",
-            "description": "RFC 3339, when answered."
-          },
-          "answered_in": {
-            "type": "string",
-            "description": "Where it was answered: `dashboard`, `cli`, or empty."
-          },
-          "note": {
-            "type": "string",
-            "description": "One plain sentence when \"Always\" could only allow it once."
-          }
-        }
-      },
-      "AskAnswer": {
-        "type": "string",
-        "enum": [
-          "pending",
-          "once",
-          "always",
-          "deny",
-          "expired"
-        ]
-      },
-      "AskAnswerBody": {
-        "type": "object",
-        "description": "The person's answer (`POST /api/runs/{run_id}/local/asks/{ask_id}` and\n`POST /api/runner/asks/{run_id}/{ask_id}/answer`).",
-        "required": [
-          "answer"
-        ],
-        "properties": {
-          "answer": {
-            "$ref": "#/components/schemas/AskAnswer",
-            "description": "`once`, `always` or `deny`."
-          }
-        }
-      },
-      "AskKind": {
-        "type": "string",
-        "enum": [
-          "command",
-          "domain"
-        ]
-      },
-      "AskList": {
-        "type": "object",
-        "description": "The asks a machine or a page lists.",
-        "required": [
-          "asks"
-        ],
-        "properties": {
-          "asks": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/Ask"
-            }
-          }
-        }
-      },
-      "AskPost": {
-        "type": "object",
-        "description": "`POST /api/runner/runs/{run_id}/asks`, fenced by the round's lease.",
-        "required": [
-          "round",
-          "epoch",
-          "kind",
-          "subject"
-        ],
-        "properties": {
-          "round": {
-            "type": "integer",
-            "format": "int32",
-            "minimum": 0
-          },
-          "epoch": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "kind": {
-            "$ref": "#/components/schemas/AskKind"
-          },
-          "subject": {
-            "type": "string",
-            "description": "The command as Claude wants to run it, or the host."
-          },
-          "learned": {
-            "type": "boolean",
-            "description": "Learned from a denial the round already went past (a host the\nsandbox refused): nothing waits on it; the answer is for later runs."
           }
         }
       },
@@ -2962,6 +2491,45 @@
           }
         }
       },
+      "CloneFound": {
+        "type": "object",
+        "description": "A clone of the repo found on the machine.",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "`~/code/web`."
+          },
+          "branch": {
+            "type": "string",
+            "description": "The branch checked out there now."
+          },
+          "uncommitted": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Files changed and not committed there (never touched by a run).",
+            "minimum": 0
+          },
+          "lfs": {
+            "type": "boolean",
+            "description": "Git LFS in use."
+          },
+          "submodules": {
+            "type": "boolean",
+            "description": "Has submodules."
+          },
+          "protected": {
+            "type": "boolean",
+            "description": "In a folder macOS guards (Documents, Desktop, Downloads): the\nbackground runner needs the person's leave to read it."
+          },
+          "gone": {
+            "type": "boolean",
+            "description": "Not there any more, or its remote is another repo now."
+          }
+        }
+      },
       "CloneGrant": {
         "type": "object",
         "description": "The read-only clone credential for the run's one repository. The\nrunner hands it to its own `git` through `GIT_ASKPASS`, never to Claude.",
@@ -3119,6 +2687,14 @@
             "type": "string"
           }
         }
+      },
+      "CopyFrom": {
+        "type": "string",
+        "description": "Where a run's copy comes from.",
+        "enum": [
+          "your_clone",
+          "own_copy"
+        ]
       },
       "DataPolicy": {
         "type": "object",
@@ -3773,6 +3349,18 @@
             "description": "The whole new content, base64. Absent for a deletion. A rename is a\ndeletion and an addition."
           }
         }
+      },
+      "FileKind": {
+        "type": "string",
+        "description": "The kind of a local file, for its label.",
+        "enum": [
+          "env",
+          "config",
+          "cert",
+          "registry",
+          "claude",
+          "listed"
+        ]
       },
       "Finding": {
         "type": "object",
@@ -4696,6 +4284,35 @@
           }
         }
       },
+      "LocalFile": {
+        "type": "object",
+        "description": "A gitignored file of the clone a run may want (the name only).",
+        "required": [
+          "path",
+          "kind"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/FileKind"
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "dir": {
+            "type": "boolean",
+            "description": "Whether it is a folder."
+          },
+          "too_big": {
+            "type": "boolean",
+            "description": "Too big to bring along."
+          }
+        }
+      },
       "LocalFinding": {
         "type": "object",
         "description": "One finding of the local review, and what the fix pass did with it.",
@@ -5192,12 +4809,16 @@
               }
             ]
           },
-          "suggestions": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/Suggestion"
-            },
-            "description": "Rules the runner suggests for the picked repositories, to confirm\non Your machine (shown to the person only)."
+          "projects": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProjectInventory",
+                "description": "What the runner found of each repo's own project on this machine\n(clones, local file names, commands, shell, ports; shown to the\nperson only)."
+              }
+            ]
           },
           "notes": {
             "type": "array",
@@ -5797,19 +5418,6 @@
               "type": "string"
             }
           },
-          "allowed_domains": {
-            "type": "object",
-            "description": "Network hosts the person lets runs reach on each machine (device id\nto hosts), per repository, beyond the package registries every run\nreaches. Off unless set; \"Always\" on an ask adds one.",
-            "additionalProperties": {
-              "type": "array",
-              "items": {
-                "$ref": "#/components/schemas/AllowedDomain"
-              }
-            },
-            "propertyNames": {
-              "type": "string"
-            }
-          },
           "preferred_machine": {
             "$ref": "#/components/schemas/PreferredMachine",
             "description": "Which machine gets new tickets."
@@ -5852,6 +5460,22 @@
               "type": "object",
               "additionalProperties": {
                 "$ref": "#/components/schemas/RepoSetup"
+              },
+              "propertyNames": {
+                "type": "string"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "projects": {
+            "type": "object",
+            "description": "\"How this repo runs on your machine\": per machine (device id), per\nrepository, the person's clone, the local files brought along, the\nsetup command, the shell, the working folder and the port variable.",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/components/schemas/RepoProject"
               },
               "propertyNames": {
                 "type": "string"
@@ -5921,20 +5545,6 @@
             },
             "description": "Commands the person allowed on this machine that the team permits\n(the runner still drops anything on its hard-deny list)."
           },
-          "allowed_domains": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/AllowedDomain"
-            },
-            "description": "Hosts the person lets runs reach on this machine, per repository\n(the runner still drops any [`crate::asks::domain_refusal`] names)."
-          },
-          "removed_commands": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/AllowedCommand"
-            },
-            "description": "Commands the person turned off on this machine, per repository:\ndenied in runs even when a default allows them (a repository\nscript they removed on Your machine)."
-          },
           "notify": {
             "$ref": "#/components/schemas/RunnerNotify",
             "description": "The person's notification choices this machine's own notifications\nfollow (the grid's desktop column, quiet hours)."
@@ -5955,6 +5565,16 @@
             "description": "This machine's \"Use my setup\" picks, per repository, within the\nteam's bounds.",
             "additionalProperties": {
               "$ref": "#/components/schemas/RepoSetup"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "projects": {
+            "type": "object",
+            "description": "\"How this repo runs on your machine\", per repository, as the person\nconfirmed it.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/RepoProject"
             },
             "propertyNames": {
               "type": "string"
@@ -6129,12 +5749,16 @@
               }
             ]
           },
-          "suggestions": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/Suggestion"
-            },
-            "description": "Rules the runner suggests for the picked repositories, from their own\nscripts and the person's own Claude allow rules, filtered through the\nhard denials. Shown on Your machine; nothing is used until the person\nconfirms. Sent when it changed."
+          "projects": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProjectInventory",
+                "description": "What the runner found of each repo's own project here (names only:\nno file contents, no variable values). Sent when it changed."
+              }
+            ]
           },
           "notes": {
             "type": "array",
@@ -6287,6 +5911,29 @@
           "behind"
         ]
       },
+      "PortFound": {
+        "type": "object",
+        "description": "A port the repo uses.",
+        "required": [
+          "port",
+          "from"
+        ],
+        "properties": {
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "from": {
+            "type": "string",
+            "description": "Where it was seen (`docker-compose.yml`, `package.json`, `Next.js`)."
+          },
+          "in_use": {
+            "type": "boolean",
+            "description": "Something on this machine listens on it now."
+          }
+        }
+      },
       "PreferredMachine": {
         "oneOf": [
           {
@@ -6336,6 +5983,217 @@
           "runner",
           "claude"
         ]
+      },
+      "ProjectFound": {
+        "type": "object",
+        "description": "What the runner found for one repo on this machine.",
+        "required": [
+          "repo"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "clones": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloneFound"
+            }
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LocalFile"
+            },
+            "description": "Gitignored local files of the first clone (or the chosen one)."
+          },
+          "setup": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Setup commands that fit the repo, the best first."
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Test, lint and type check commands that fit the repo."
+          },
+          "workdirs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "A monorepo's package folders."
+          },
+          "shell": {
+            "$ref": "#/components/schemas/ShellFound"
+          },
+          "hooks": {
+            "type": "string",
+            "description": "`husky`, `lefthook` or `pre-commit`, when the repo uses one."
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PortFound"
+            }
+          },
+          "port_var": {
+            "type": "string",
+            "description": "A port variable that fits (`PORT`), when the repo runs a server."
+          },
+          "encrypted": {
+            "type": "string",
+            "description": "Encrypted files in the repo: `git-crypt`, `transcrypt` or `sops`."
+          },
+          "case_clashes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "File names in the base that differ only by case (a Mac's disk keeps\none of each pair).",
+            "minimum": 0
+          },
+          "from": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Where the suggestions came from (`.worktreeinclude`,\n`.devcontainer/devcontainer.json`, `conductor.json`, `package.json`)."
+          }
+        }
+      },
+      "ProjectInventory": {
+        "type": "object",
+        "description": "What the runner found for every repo of this machine, and the disk its\nrun copies use.",
+        "properties": {
+          "repos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectFound"
+            }
+          },
+          "copies": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Run copies on disk now.",
+            "minimum": 0
+          },
+          "disk_mb": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Megabytes the runner's copies and clones use.",
+            "minimum": 0
+          }
+        }
+      },
+      "ProjectSave": {
+        "type": "object",
+        "description": "`POST /api/runner/project`: `coderhelm project use` saves one repo's\nchoices for the machine that calls, and adds its check commands to the\nperson's allowed commands for that machine (the one list every command\npasses; the team's allowed shapes still decide).",
+        "required": [
+          "repo",
+          "project"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "project": {
+            "$ref": "#/components/schemas/RepoProject"
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ProjectUsed": {
+        "type": "object",
+        "description": "What a round used of the person's project (in `setup_used`).",
+        "required": [
+          "copy",
+          "shell"
+        ],
+        "properties": {
+          "copy": {
+            "$ref": "#/components/schemas/CopyFrom"
+          },
+          "clone": {
+            "type": "string",
+            "description": "The person's clone the worktree came from (`~/code/web`)."
+          },
+          "base": {
+            "type": "string",
+            "description": "The commit the copy started at (origin's base), short."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Files brought along (names only)."
+          },
+          "files_missing": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Files chosen but not there or too big."
+          },
+          "setup": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SetupRun"
+              }
+            ]
+          },
+          "shell": {
+            "$ref": "#/components/schemas/ShellChoice"
+          },
+          "shell_note": {
+            "type": "string",
+            "description": "The shell didn't answer and the run used the runner's PATH."
+          },
+          "managers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "workdir": {
+            "type": "string"
+          },
+          "port_var": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "fetched": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Submodules, LFS files or encrypted files the runner fetched or\nopened before Claude started (`submodules`, `lfs`, `git-crypt`)."
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Plain notes for the person (`Your clone at ~/code/web wasn't\nthere; this run used CoderHelm's own copy.`)."
+          }
+        }
       },
       "PullChoice": {
         "type": "string",
@@ -6638,6 +6496,45 @@
           },
           "message": {
             "type": "string"
+          }
+        }
+      },
+      "RepoProject": {
+        "type": "object",
+        "description": "What a person chose for one repo on one machine.",
+        "properties": {
+          "confirmed": {
+            "type": "boolean",
+            "description": "The person looked and saved. Until then the runner works as before\n(its own copy, nothing brought, its own PATH)."
+          },
+          "clone": {
+            "type": "string",
+            "description": "The person's clone, as `~/code/web` (home relative) or an absolute\npath. Empty: none."
+          },
+          "copy": {
+            "$ref": "#/components/schemas/CopyFrom"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Gitignored files and folders to bring along, relative to the repo."
+          },
+          "setup": {
+            "type": "string",
+            "description": "Run by the runner before Claude starts. Empty: none. It must also\nbe one of the person's allowed commands for the repo on the machine."
+          },
+          "workdir": {
+            "type": "string",
+            "description": "A monorepo's working folder, relative to the repo. Empty: the root."
+          },
+          "shell": {
+            "$ref": "#/components/schemas/ShellChoice"
+          },
+          "port_var": {
+            "type": "string",
+            "description": "A variable the runner sets to a free port for each run (`PORT`), so\nthe run's server never meets the person's. Empty: none."
           }
         }
       },
@@ -7651,6 +7548,31 @@
           }
         }
       },
+      "SetupRun": {
+        "type": "object",
+        "description": "The setup command's run.",
+        "required": [
+          "command",
+          "ok"
+        ],
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "seconds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "note": {
+            "type": "string",
+            "description": "Why it didn't run or failed, in plain words."
+          }
+        }
+      },
       "SetupUsed": {
         "type": "object",
         "description": "The `setup_used` evidence item's body: what of the person's setup the\nround used. No content, only names, hashes and counts.",
@@ -7696,6 +7618,17 @@
               "$ref": "#/components/schemas/Dropped"
             },
             "description": "Picked items the round went on without, and why (\"linear needed a\nsign in\")."
+          },
+          "project": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProjectUsed",
+                "description": "How the round used the person's own project: which copy, the local\nfiles brought along (names only), setup, shell, port."
+              }
+            ]
           }
         },
         "additionalProperties": false
@@ -7708,6 +7641,56 @@
           "medium",
           "low"
         ]
+      },
+      "ShellChoice": {
+        "type": "string",
+        "description": "Which environment the run's commands see.",
+        "enum": [
+          "login",
+          "runner"
+        ]
+      },
+      "ShellFound": {
+        "type": "object",
+        "description": "The person's shell, as the runner found it for the repo's folder.",
+        "properties": {
+          "shell": {
+            "type": "string",
+            "description": "`zsh`, `bash`, `fish`."
+          },
+          "ok": {
+            "type": "boolean",
+            "description": "It answered in time."
+          },
+          "note": {
+            "type": "string",
+            "description": "Why not, in plain words."
+          },
+          "managers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`mise`, `nvm`, `volta`, `asdf`, `pyenv`, `rbenv`, `Homebrew`."
+          },
+          "direnv": {
+            "type": "boolean",
+            "description": "The folder has an `.envrc` and direnv loaded it."
+          },
+          "path_dirs": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Folders on its PATH.",
+            "minimum": 0
+          },
+          "versions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Tool versions as that shell sees them (`node 22.11.0`)."
+          }
+        }
       },
       "Skill": {
         "type": "object",
@@ -7826,33 +7809,6 @@
           "earlier_version": {
             "type": "boolean",
             "description": "The item's `diff_hash` isn't the round's final upload's: it is for\nan earlier version of the change."
-          }
-        }
-      },
-      "Suggestion": {
-        "type": "object",
-        "description": "A rule the runner suggests before the first run in a repository, from\nthe repository's own scripts or the person's own Claude allow rules.\nNothing is used until the person confirms it on Your machine.",
-        "required": [
-          "repo",
-          "shape",
-          "from"
-        ],
-        "properties": {
-          "repo": {
-            "type": "string",
-            "description": "`owner/name`."
-          },
-          "shape": {
-            "type": "string",
-            "description": "A command shape, as `pnpm run test:e2e *`."
-          },
-          "from": {
-            "type": "string",
-            "description": "Where it comes from: `package.json`, `Makefile`, `your Claude\nsettings`, `the repository's Claude settings`."
-          },
-          "default": {
-            "type": "boolean",
-            "description": "The repository's own script or target: allowed in every run by\ndefault (the person can remove it). Otherwise a suggestion to\nconfirm."
           }
         }
       },
@@ -8225,6 +8181,25 @@
                 "type": "string",
                 "enum": [
                   "services"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "How the round uses the person's own project (the run page's \"Works\nin\" and \"Your files\"): which copy, the local files brought along\n(names only), setup, shell, port. Runner-made, sent before Claude\nstarts.",
+            "required": [
+              "used",
+              "kind"
+            ],
+            "properties": {
+              "used": {
+                "$ref": "#/components/schemas/ProjectUsed"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "project"
                 ]
               }
             }

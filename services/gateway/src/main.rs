@@ -2563,6 +2563,7 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/install.sh",
             get(routes::local_runs::runner::install_script),
         )
+        .route("/project", post(routes::local_runs::runner::save_project))
         .route(
             "/report",
             post(routes::local_runs::runner::report)
