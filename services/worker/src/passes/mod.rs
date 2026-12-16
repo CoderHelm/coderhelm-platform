@@ -1471,6 +1471,7 @@ pub(crate) mod foryou_revert;
 pub(crate) mod generators;
 pub mod github_admission;
 pub mod github_history;
+pub mod give_queue;
 pub mod guide_pr;
 pub mod habits;
 pub mod habits_check;

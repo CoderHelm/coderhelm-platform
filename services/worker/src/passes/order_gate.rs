@@ -77,6 +77,19 @@ pub async fn start_blockers(
             return Vec::new();
         }
     };
+    // A ticket given with the sprint (`give_queue`) also hears its queue.
+    let held = rule_blockers(state, team_id, installation_id, &subject, &all).await;
+    super::give_queue::gate(state, team_id, &subject, &all, held).await
+}
+
+/// What the binding rules alone hold `subject` on now.
+async fn rule_blockers(
+    state: &WorkerState,
+    team_id: &str,
+    installation_id: u64,
+    subject: &str,
+    all: &[order_rules::Rule],
+) -> Vec<Blocker> {
     if !all
         .iter()
         .any(|r| r.subject_key == subject && order_rules::holds_start(r))
@@ -95,8 +108,8 @@ pub async fn start_blockers(
         &facts(state),
         &GithubCompare(github.as_ref()),
         team_id,
-        &all,
-        &subject,
+        all,
+        subject,
         now,
     )
     .await
