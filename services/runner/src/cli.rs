@@ -184,7 +184,7 @@ fn kind_words(a: &claude::Auth) -> String {
 
 /// Which account runs use, for a sentence ("Runs here use a Claude Team
 /// seat."). The plan's words only, never the account.
-pub fn account_words(a: &claude::Auth) -> String {
+pub fn plan_words(a: &claude::Auth) -> String {
     match a.kind {
         AuthKind::OrgPlan if a.plan.is_empty() => "a Claude Team or Enterprise seat".into(),
         AuthKind::OrgPlan => format!("a Claude {} seat", a.plan),
@@ -227,7 +227,7 @@ fn claude_setup(interactive: bool) -> Result<claude::Auth, String> {
     );
     let mut a = claude::auth_status(&bin, Some(&home::claude_dir()));
     if a.signed_in {
-        println!("Runs here use {}.", account_words(&a));
+        println!("Runs here use {}.", plan_words(&a));
     } else {
         if !interactive {
             return Err(again);
@@ -249,7 +249,7 @@ fn claude_setup(interactive: bool) -> Result<claude::Auth, String> {
             claude::Login::Failed | claude::Login::NoTerminal => return Err(again),
         }
         a = claude::auth_status(&bin, Some(&home::claude_dir()));
-        println!("Signed in. Runs here use {}.", account_words(&a));
+        println!("Signed in. Runs here use {}.", plan_words(&a));
     }
     if preflight::personal(a.kind) {
         println!("You're on a personal Claude plan: turn off \"Help improve Claude\" in claude.ai, Settings, Privacy, so CoderHelm code isn't used for training.");
@@ -441,7 +441,7 @@ pub fn status() -> i32 {
     if let Some(bin) = claude::bin() {
         let a = claude::auth_status(&bin, Some(&home::claude_dir()));
         if a.signed_in {
-            println!("Claude: runs use {}", account_words(&a));
+            println!("Claude: runs use {}", plan_words(&a));
         } else {
             println!("Claude: signed out for runs. Run: coderhelm claude-login");
         }
@@ -518,7 +518,7 @@ pub fn claude_login() -> i32 {
     match claude::login(&bin) {
         claude::Login::Done => {
             let a = claude::auth_status(&bin, Some(&home::claude_dir()));
-            println!("Signed in. Runs here use {}.", account_words(&a));
+            println!("Signed in. Runs here use {}.", plan_words(&a));
             0
         }
         claude::Login::Failed => {

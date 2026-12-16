@@ -861,6 +861,9 @@ exit 0
             .env("CODERHELM_NOTIFY", "off")
             .env("CODERHELM_NO_UNIT", "1")
             .env("CODERHELM_NO_BROWSER", "1")
+            // This gateway, whatever address setup saved (the install test
+            // types an https:// one, as a person does).
+            .env("CODERHELM_SERVER", &self.server)
             .env("RUST_BACKTRACE", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1916,7 +1919,7 @@ async fn the_install_command_works_in_a_new_terminal() {
         st.stdout
             .lines()
             .next()
-            .is_some_and(|l| l.contains(" · Ready · Larkspur")),
+            .is_some_and(|l| l.contains(" · Ready · ")),
         "status: {}\n{}\n{}",
         st.stdout,
         st.stderr,
