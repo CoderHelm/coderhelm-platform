@@ -1632,25 +1632,49 @@ impl LocalState {
 static BROUGHT: std::sync::Mutex<BTreeMap<String, Vec<String>>> =
     std::sync::Mutex::new(BTreeMap::new());
 
+fn brought_file(run_id: &str) -> Option<PathBuf> {
+    (!run_id.is_empty() && !run_id.contains('/') && !run_id.contains(".."))
+        .then(|| home::runs_state_dir().join(run_id).join("brought.json"))
+}
+
 /// Notes the files a round brought, so every upload of the run leaves
-/// them out.
+/// them out, after a restart too (the names are kept in the run's own
+/// state folder, which goes with the run).
 pub fn remember_brought(run_id: &str, files: &[String]) {
     let mut m = BROUGHT.lock().unwrap_or_else(|e| e.into_inner());
     if files.is_empty() {
         m.remove(run_id);
+        if let Some(f) = brought_file(run_id) {
+            home::remove(&f);
+        }
     } else {
         m.insert(run_id.to_string(), files.to_vec());
+        if let Some(f) = brought_file(run_id) {
+            if let Some(dir) = f.parent() {
+                let _ = home::private_dir(dir);
+            }
+            let _ = home::write_private(&f, &serde_json::to_vec(files).unwrap_or_default());
+        }
     }
 }
 
-/// The files a round brought (empty when none).
+/// The files a round brought (empty when none), from memory or, after a
+/// restart, from the run's state folder.
 pub fn brought_of(run_id: &str) -> Vec<String> {
-    BROUGHT
+    if let Some(v) = BROUGHT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(run_id)
-        .cloned()
+    {
+        return v.clone();
+    }
+    brought_file(run_id)
+        .and_then(|f| std::fs::read(f).ok())
+        .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
         .unwrap_or_default()
+        .into_iter()
+        .filter(|f| pj::file_path_ok(f))
+        .collect()
 }
 
 /// Run copies no live round holds that are older than a day, removed
@@ -1961,6 +1985,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(list.lines().count(), 1);
+    }
+
+    #[test]
+    fn brought_names_outlive_a_restart() {
+        let _h = home::testenv::home("proj-brought");
+        home::ensure().unwrap();
+        remember_brought("run_7", &[".env.local".into()]);
+        BROUGHT.lock().unwrap().clear();
+        assert_eq!(brought_of("run_7"), vec![".env.local"]);
+        remember_brought("run_7", &[]);
+        assert!(brought_of("run_7").is_empty());
+        assert!(brought_of("../x").is_empty());
     }
 
     #[test]
