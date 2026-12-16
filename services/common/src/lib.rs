@@ -921,6 +921,7 @@ mod tests {
 /// Voyages: one outcome too big for one run, from an idea or a spec to merged
 /// code; a plan grown up (milestones, sources, settings, forecast, decisions).
 pub mod voyage;
+pub mod voyage_assign;
 /// Voyages: source text is data, never instructions (the fence and the
 /// instruction detector).
 pub mod voyage_fence;
@@ -931,6 +932,7 @@ pub mod voyage_intake;
 pub mod voyage_pm;
 pub mod voyage_run;
 pub mod voyage_store;
+pub mod voyage_template;
 
 /// Voyages' tickets in Jira and GitHub: Create, two-way sync, release.
 pub mod voyage_sync;

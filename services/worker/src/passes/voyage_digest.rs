@@ -116,6 +116,8 @@ async fn one_voyage(
     let mut sent = 0;
     // Moments: one post each.
     sent += post_moments(state, team, &v, &needs, &top, &link).await;
+    // Items given to people, and their noes: one email per person.
+    sent += tell_assignments(state, st, team, &v, app, now).await;
     // The weekly summary, to everyone on the voyage, Monday at the digest hour.
     let wk_sk = format!("{WEEKLY_PREFIX}{}", v.id);
     let last_week = super::local_run::land::settings_text(state, team, &wk_sk).await;
@@ -277,13 +279,82 @@ pub(crate) async fn moments_now(state: &WorkerState, team: &str, voyage_id: &str
 }
 
 /// Sends the digest to one person, with a signed unsubscribe link.
+/// Tells each assignee, once, about the items someone gave them (one email
+/// per person per voyage, however many items), and whoever gave an item
+/// about a no. An item is marked told only when its email went out; a
+/// person who turned voyage emails off is marked told without one (For you
+/// still shows it).
+async fn tell_assignments(
+    state: &WorkerState,
+    st: &DynamoVoyages,
+    team: &str,
+    v: &Voyage,
+    app: &str,
+    now: DateTime<Utc>,
+) -> usize {
+    use common::voyage_assign as va;
+    let at = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut sent = 0;
+    let mut told: Vec<String> = Vec::new();
+    for (person, items) in va::untold(v) {
+        let ok = digest_off(state, team, &person).await
+            || send_template(state, team, &person, "voyage_assignment", |unsubscribe| {
+                let mut p = va::asked_params(v, &items, app);
+                p.insert("unsubscribe".into(), unsubscribe.into());
+                p
+            })
+            .await;
+        if ok {
+            sent += 1;
+            told.extend(items.iter().map(|i| i.id.clone()));
+        }
+    }
+    for it in va::untold_declines(v) {
+        let to = if it.assigned_by_id.is_empty() {
+            v.owner.clone()
+        } else {
+            it.assigned_by_id.clone()
+        };
+        let ok = digest_off(state, team, &to).await
+            || send_template(state, team, &to, "voyage_assignment", |unsubscribe| {
+                let mut p = va::declined_params(v, it, app);
+                p.insert("unsubscribe".into(), unsubscribe.into());
+                p
+            })
+            .await;
+        if ok {
+            sent += 1;
+            told.push(it.id.clone());
+        }
+    }
+    for id in told {
+        let r = voyage_store::patch_item(st, team, &v.id, &id, |it| {
+            it.told_at = at.clone();
+        })
+        .await;
+        if let Err(e) = r {
+            warn!(team, voyage = %v.id, error = %e, "Voyages: an item told about its assignment wasn't marked");
+        }
+    }
+    sent
+}
+
 async fn send(
     state: &WorkerState,
     team: &str,
     person: &str,
     params: impl FnOnce(&str) -> serde_json::Map<String, serde_json::Value>,
 ) -> bool {
-    let template = "voyage_digest";
+    send_template(state, team, person, "voyage_digest", params).await
+}
+
+async fn send_template(
+    state: &WorkerState,
+    team: &str,
+    person: &str,
+    template: &'static str,
+    params: impl FnOnce(&str) -> serde_json::Map<String, serde_json::Value>,
+) -> bool {
     let Some(m) = super::local_run::member(state, team, person).await else {
         return false;
     };

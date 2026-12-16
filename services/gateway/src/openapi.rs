@@ -98,6 +98,7 @@ pub const PUBLIC_ROUTES: &[PublicRoute] = &[
     key("GET", "/api/voyages", "voyages::list_voyages"),
     key("POST", "/api/voyages", "voyages::create_voyage"),
     key("GET", "/api/voyages/templates", "voyages::list_templates"),
+    key("GET", "/api/voyages/people", "voyages::list_people"),
     key("PUT", "/api/voyages/priority", "voyages::set_priority"),
     key("GET", "/api/voyages/:voyage_id", "voyages::get_voyage"),
     key("POST", "/api/voyages/:voyage_id/say", "voyages::say"),
@@ -137,6 +138,11 @@ pub const PUBLIC_ROUTES: &[PublicRoute] = &[
         "POST",
         "/api/voyages/:voyage_id/breakdown",
         "voyages::edit_breakdown",
+    ),
+    key(
+        "POST",
+        "/api/voyages/:voyage_id/assignment",
+        "voyages::answer_assignment",
     ),
     key(
         "POST",
@@ -421,6 +427,8 @@ are verified by their signatures.";
         crate::routes::voyages::read,
         crate::routes::voyages::resolve_problem,
         crate::routes::voyages::edit_breakdown,
+        crate::routes::voyages::list_people,
+        crate::routes::voyages::answer_assignment,
         crate::routes::voyages::create_tickets,
         crate::routes::voyages::update_settings,
         crate::routes::voyages::switch_tracker,

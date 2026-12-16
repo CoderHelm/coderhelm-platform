@@ -526,6 +526,17 @@ pub async fn create(state: &Arc<AppState>, claims: &Claims, body: NewVoyage) -> 
     if text.is_none() && links.is_empty() && !has_tickets && title_given.is_none() {
         return Err(StatusCode::BAD_REQUEST);
     }
+    // A template is a voyage template or nothing: an unknown id (a plan
+    // template's, say) is refused, never silently dropped.
+    let template = match body
+        .template
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        Some(t) => Some(common::voyage_template::find(t).ok_or(StatusCode::BAD_REQUEST)?),
+        None => None,
+    };
     let repos: Vec<String> = body.repos.iter().filter_map(|r| repo_name(r)).collect();
     // Untitled until CoderHelm names it from the idea.
     let title = title_given
@@ -538,6 +549,10 @@ pub async fn create(state: &Arc<AppState>, claims: &Claims, body: NewVoyage) -> 
         .await
         .0;
     v.so_far.repos = v.repos.clone();
+    if let Some(t) = &template {
+        v.template = t.id.to_string();
+        common::voyage_template::apply_settings(t, &mut v.settings);
+    }
     if let Some(t) = &text {
         v.turns.push(Turn {
             by: claims.sub.clone(),
@@ -557,7 +572,7 @@ pub async fn create(state: &Arc<AppState>, claims: &Claims, body: NewVoyage) -> 
     }
     let s = voyages(state);
     store::save_new(&s, &team, &v).await.map_err(store_err)?;
-    info!(voyage_id = %id, team_id = %team, sources = v.sources.len(), "Voyage started");
+    info!(voyage_id = %id, team_id = %team, sources = v.sources.len(), template = %v.template, "Voyage started");
     // An idea gets CoderHelm's first turn now.
     if let Some(t) = &text {
         coderhelm_turn(state, &team, &mut v, t).await;

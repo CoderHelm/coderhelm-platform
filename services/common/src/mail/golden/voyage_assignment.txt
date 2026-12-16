@@ -1,0 +1,26 @@
+From: "Acme CoderHelm" <notifications@notify.coderhelm.com>
+Subject: Acme CoderHelm: voyage items need your answer
+
+Priya Shah gave you 3 items
+Saved addresses at checkout
+
+Two run on your machine with your Claude plan when their turn comes, once you accept. One runs in CoderHelm's cloud and you review it.
+
+THE ITEMS · 3
+- 2.1 Address picker on the shipping step
+  CoderHelm on your machine
+  https://helm.example.org/voyages/detail?id=v1&item=i21
+- 2.2 Save a new address from checkout
+  CoderHelm in the cloud
+  https://helm.example.org/voyages/detail?id=v1&item=i22
+- 2.3 Preselect the default address
+  CoderHelm on your machine
+  https://helm.example.org/voyages/detail?id=v1&item=i23
+
+Answer in CoderHelm: https://helm.example.org/foryou/
+
+--
+You get this because a teammate gave you items in this voyage. Nothing of yours runs until you accept, and your machine settings still decide where and when.
+Notification settings: https://helm.example.org/settings/notifications/
+Unsubscribe: https://helm.example.org/email/unsubscribe?t=test
+Sent for the self-hosted CoderHelm install at helm.example.org; its links go only there. Questions go to its admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.
