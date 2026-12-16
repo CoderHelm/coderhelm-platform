@@ -315,6 +315,18 @@ pub fn new_secret_hits(path: &str, content: &str, before: Option<&str>) -> Vec<S
         .collect()
 }
 
+/// The kind of secret an identifier holds, if any: a provider token or a
+/// private key only. An id is random by design (an evidence id is `ev_` and
+/// a random uuid), so "a long random value" says nothing about it; an id is
+/// also shape-limited to letters, digits, `_` and `-`, so it can't carry a
+/// `name=value` either.
+pub fn id_hit(text: &str) -> Option<&'static str> {
+    if let Some(kind) = provider_kind(text) {
+        return Some(kind);
+    }
+    PRIVATE_KEY.is_match(text).then_some("a private key")
+}
+
 /// The kind of secret a short string (a note, a question, a path, a first
 /// word) holds, if any. Stricter than the file scan: any long random token
 /// counts, named or not.
