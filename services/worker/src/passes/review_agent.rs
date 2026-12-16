@@ -39,6 +39,11 @@ pub struct Finding {
     /// Exact replacement text for the anchored line(s), if a concrete fix exists.
     #[serde(default)]
     pub suggestion: Option<String>,
+    /// The line or lines the finding is about, copied from the file at the
+    /// head (or as the diff removed them). A blocking finding whose quote is
+    /// in neither is a note ([`super::review_quote`]).
+    #[serde(default)]
+    pub code: Option<String>,
     /// What the finding rests on: `verified-defect` | `unverified-concern` |
     /// `question` (see [`Evidence`]). Only a verified defect holds the merge.
     #[serde(default)]
@@ -1820,6 +1825,7 @@ pub fn review_system_prompt(
          {REPLIES_RULE}\
          {TEST_STATE_RULE}\
          {BLOCKING_RULE}\
+         {CHANGE_CLASSES_RULE}\
          {MANUAL_CHECK_RULE}\
          {SOURCE_DATA_RULE}\
          {DATA_AT_SOURCE_RULE}\
@@ -1855,7 +1861,7 @@ pub fn review_system_prompt(
          \"lookups\": [\"L1\"]  (ids of the live lookups the finding rests on, if any),\n    \
          \"blocks\": <bool, questions only: true when the change's correctness rests on the answer>,\n    \
          \"caused_by_diff\": <bool, false when the PR's change didn't cause it>, \"tracked\": <bool, true for a follow-up the PR tracks or work outside the repo>, \"prompted_by_reply\": <bool, true when a person's reply since your previous review made it relevant>,\n    \
-         \"body\": \"why it's a problem, be specific\", \"suggestion\": \"optional exact replacement code for the anchored line(s)\"\n  }}],\n  \
+         \"body\": \"why it's a problem, be specific\", \"code\": \"the line(s) it is about, copied exactly from the file at the head or as the diff removed them\", \"suggestion\": \"optional exact replacement code for the anchored line(s)\"\n  }}],\n  \
          \"unconfirmed_facts\": [{{\"fact\": \"...\", \"blocks\": <bool>, \"why\": \"one short sentence\"}}]  (each fact about a system the repository doesn't own that the PR's OWN description or evidence says is unconfirmed, unverified, not measured or never read from a real payload, in a few words, copying a listed fact's text as given; `blocks` and `why` per UNCONFIRMED FACTS; empty when it says none),\n  \
          \"prior\": [{{\"index\": <int>, \"status\": \"fixed\" | \"answered\" | \"gone\" | \"open\"}}]  (one per earlier unresolved comment listed, if any; \"gone\" when the code it was about is no longer in the change. A comment you call settled or no longer applying in the summary gets that status here: one verdict per comment),\n  \
          \"labels\": [{{\"name\": \"label\", \"reason\": \"changed file(s) that need it\"}}]  (only if a PR-labels section is given),\n  \
@@ -3096,6 +3102,30 @@ pub const DOCUMENTED_RULE: &str = "DOCUMENTED BEHAVIOUR: a finding is verified w
      data, production settings), and only then is it \"unverified-concern\". A defect you \
      traced through the code, naming the files and lines, is verified (`basis`: \"code\"): \
      never call a finding that cites the code path \"not verified\". ";
+
+/// Classes of change that a broad read skims past, each one line in a
+/// diff. The list points the reviewer at them; it adds no reason to block:
+/// a finding from it holds the merge only under WHAT BLOCKS.
+pub const CHANGE_CLASSES_RULE: &str = "CHANGE CLASSES: read the removed lines as closely as the \
+     added ones, and check these, which a quick read misses: (1) THE SIBLING: a renamed or \
+     changed symbol, a new case of an enum or union, a changed writer or serializer, a \
+     constant kept in two places: search for every other use, including uses by name in \
+     strings (registries, routes, job, event and metric names, config keys, test ids), and \
+     name any that wasn't updated. (2) REMOVED PROTECTION: a guard, bounds or null check, \
+     retry, lock, limit, permission check or cache invalidation a removed line held, and \
+     whether its replacement covers the same inputs. (3) CHANGED VALUES AND ERRORS: a \
+     default, timeout, limit, sort order or format with another reader; an error type, \
+     message, code or status a caller, test or alert matches on; a sync call made async (or \
+     the reverse) and every caller's await. (4) A REFACTOR THAT ISN'T ONE: compare old and \
+     new token by token for a flipped boundary, an inverted condition, swapped arguments or \
+     changed rounding, and name an input where they differ. (5) SILENCED CHECKERS AND SHARED \
+     DATA: an added type-check or lint suppression, a cast to any, and a list or object \
+     changed in place that a caller, cache or store also holds. (6) WEAKENED TESTS: a test \
+     skipped, focused or deleted, an assertion loosened or removed, a test that can't fail, a \
+     mock still shaped like the code before this change. When you find one of these, check \
+     the other changed files for the same class. For every finding, copy the line or lines it \
+     is about into `code` exactly as the file has them at the head, or as the diff removed \
+     them: a blocking finding whose `code` isn't in the change is a note. ";
 
 pub const MANUAL_CHECK_RULE: &str = "MANUAL CHECKS: a suggestion to test something by hand (on a \
      device, a simulator, a staging build, before a store release) is a note, never a defect: \

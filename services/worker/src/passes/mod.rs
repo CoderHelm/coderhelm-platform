@@ -1596,12 +1596,14 @@ pub(crate) mod review_fingerprint;
 pub mod review_fix;
 pub mod review_labels;
 pub mod review_lessons;
+pub mod review_marks;
 pub mod review_one_verdict;
 pub mod review_policy;
 #[cfg(test)]
 mod review_policy_eval;
 pub mod review_pr;
 pub mod review_probe;
+pub mod review_quote;
 pub mod review_reminder;
 pub mod review_risk;
 pub mod review_rules;
