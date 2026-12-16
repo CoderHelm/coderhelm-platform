@@ -292,6 +292,11 @@ pub struct PersonSettings {
     /// until they turn each item on.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub setup: BTreeMap<String, BTreeMap<String, crate::setup::RepoSetup>>,
+    /// "Accept voyage items others give me": a standing yes to items a
+    /// teammate assigns them, so they don't answer each one. Their machine
+    /// settings still decide where and when. Off unless they turn it on.
+    #[serde(default)]
+    pub accept_voyage_items: bool,
 }
 
 /// A command shape a person allows on one machine, for one repository.

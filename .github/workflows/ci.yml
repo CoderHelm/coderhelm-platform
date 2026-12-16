@@ -111,10 +111,57 @@ jobs:
       - name: The dashboard is pinned by commit
         run: node scripts/check-dashboard-ref.mjs
 
+  # A pull request that changes only selfhost/versions.json (the dashboard
+  # pin, scripts/bump-dashboard.sh) needs only what reads that file: the
+  # "The dashboard is pinned by commit" step of Workflow security above,
+  # which always runs. The build and test jobs below then report skipped
+  # (a skipped job counts as passed for a required check) instead of
+  # waiting for runners, the macOS one included. Pushes to main, the merge
+  # queue and every other change run them all; so does a failure here
+  # (the jobs run on anything but an explicit "true").
+  # The rule: .github/scripts/pin_only.py.
+  changes:
+    name: Changed files
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      pin_only: ${{ steps.diff.outputs.pin_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The merge commit and its first parent (the base it merged onto).
+          fetch-depth: 2
+      # A pull request: the merge commit against the base it merged onto.
+      # The pin workflow's own CI run on its branch (workflow_dispatch, see
+      # the top of this file): the branch against main, from GitHub's API.
+      - name: Only the dashboard pin changed?
+        id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=""
+          if [ "$EVENT" = pull_request ] && git rev-parse --verify -q HEAD^2 >/dev/null; then
+            files=$(git diff --name-only HEAD^1 HEAD)
+          elif [ "$EVENT" = workflow_dispatch ] && [ "$REF" != refs/heads/main ]; then
+            files=$(gh api "repos/$REPO/compare/main...$SHA" --jq '.files[].filename') || files=""
+          fi
+          pin_only=$(printf '%s\n' "$files" | python3 .github/scripts/pin_only.py)
+          echo "pin_only=$pin_only" >> "$GITHUB_OUTPUT"
+          echo "Changed files:"
+          printf '%s\n' "$files"
+          echo "Only the dashboard pin changed: $pin_only"
+
   # Lint and tests run side by side; "Rust (workspace)", the required check,
   # passes only when both did.
   rust-lint:
     name: Rust (clippy)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.pin_only != 'true' }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -162,6 +209,8 @@ jobs:
 
   rust-test:
     name: Rust (tests, ${{ matrix.leg }})
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.pin_only != 'true' }}
     runs-on: ubuntu-latest
     # Five times since 13 November the runner stopped answering during the
     # first cargo step and GitHub failed the job after 55 minutes as "lost
@@ -343,6 +392,8 @@ jobs:
   # runner, the install script, or the local runs routes.
   install-e2e:
     name: Runner install end to end (${{ matrix.os }})
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.pin_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -407,6 +458,8 @@ jobs:
   # CloudFront serves it).
   dashboard-links:
     name: Dashboard pages the server links to
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.pin_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -468,20 +521,28 @@ jobs:
 
   rust:
     name: Rust (workspace)
-    needs: [rust-lint, rust-test]
+    needs: [changes, rust-lint, rust-test]
     if: always()
     runs-on: ubuntu-latest
     steps:
+      # Both skipped passes only when "Changed files" said the pull request
+      # changes nothing but the dashboard pin.
       - name: Clippy and tests passed
         env:
           LINT: ${{ needs.rust-lint.result }}
           TEST: ${{ needs.rust-test.result }}
+          PIN_ONLY: ${{ needs.changes.outputs.pin_only }}
         run: |
-          echo "clippy: $LINT, tests: $TEST"
+          echo "clippy: $LINT, tests: $TEST, only the dashboard pin changed: ${PIN_ONLY:-unknown}"
+          if [ "$PIN_ONLY" = true ] && [ "$LINT" = skipped ] && [ "$TEST" = skipped ]; then
+            exit 0
+          fi
           [ "$LINT" = success ] && [ "$TEST" = success ]
 
   lambda-tests:
     name: Lambda (Python)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.pin_only != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -499,6 +560,8 @@ jobs:
 
   mcp-proxy:
     name: MCP Proxy (Node)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.pin_only != 'true' }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -513,6 +576,8 @@ jobs:
 
   jira-app:
     name: Jira app (Forge)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.pin_only != 'true' }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -560,6 +625,8 @@ jobs:
 
   infra:
     name: Infra (config, synth)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.pin_only != 'true' }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -590,6 +657,8 @@ jobs:
 
   installer:
     name: Self-host installer
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.pin_only != 'true' }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -604,6 +673,8 @@ jobs:
 
   native:
     name: Native release (templates, checker, lint)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.pin_only != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -612,6 +683,9 @@ jobs:
           node-version: lts/*
       # The read-only checker and the release's model list.
       - run: node --test selfhost/launch/*.test.mjs
+      # The Rust inputs digest the deploy and the release reuse a build by
+      # (scripts/rust-inputs.mjs): what moves it and what makes it unknown.
+      - run: node --test scripts/rust-inputs.test.mjs
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -638,7 +712,7 @@ jobs:
   # Prints only pass or fail (.github/scripts/customer_guard_gate.py).
   customer-guard:
     name: Customer details guard (CI)
-    needs: [workflows, rust-lint, rust-test, rust, lambda-tests, mcp-proxy, jira-app, infra, installer, native, install-e2e, dashboard-links]
+    needs: [workflows, changes, rust-lint, rust-test, rust, lambda-tests, mcp-proxy, jira-app, infra, installer, native, install-e2e, dashboard-links]
     if: ${{ github.event_name == 'pull_request' && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10

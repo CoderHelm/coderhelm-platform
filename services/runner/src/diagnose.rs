@@ -62,6 +62,12 @@ pub fn bundle() -> String {
         out.push_str(&format!("repo: {} ready={} {}\n", r.repo, r.ready, r.tool));
     }
     out.push_str(&format!("disk_free_mb: {}\n", p.disk_free_mb));
+    if let Some(place) = crate::onpath::Place::here() {
+        out.push_str(&format!(
+            "coderhelm_on_path: {}\n",
+            crate::onpath::ensure(&place).summary()
+        ));
+    }
     out.push_str(&format!("toolchain: {:?}\n", p.toolchain));
     out.push_str("\nlog (last 24 hours):\n");
     for l in log::recent(24) {
@@ -92,6 +98,13 @@ pub fn bundle() -> String {
 }
 
 pub fn run(save_only: bool) -> i32 {
+    // Fixed first, so the report shows how it stands now.
+    let fixed = crate::onpath::heal("diagnose");
+    if let Some((place, r)) = &fixed {
+        for l in r.lines(place) {
+            println!("{l}");
+        }
+    }
     let text = bundle();
     let id = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     let dir = home::reports_dir().join(&id);

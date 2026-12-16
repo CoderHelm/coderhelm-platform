@@ -1189,6 +1189,59 @@ fn with_laptops_that_wait_a_managers_assignment_waits_for_the_assignee() {
     );
     assert_eq!(
         h.words(),
-        "Assigned by Sam Lee: starts when Dana Ortiz takes it"
+        "Assigned by Sam Lee: starts when Dana Ortiz accepts it"
     );
+}
+
+/// Sam assigns Dana an item. Her yes lets her laptop take it; an edit
+/// after that yes sends it back to the cloud until she says yes again; her
+/// standing "accept what others give me" covers it, never after a no.
+#[test]
+fn the_assignees_yes_is_what_lets_her_laptop_take_it() {
+    use crate::voyage_assign::{self, Actor, Member};
+    let now = "2026-12-15T09:00:00Z";
+    let mut w = World::new();
+    w.people = vec![dana(vec![laptop("dana-mbp", 5)]), sam()];
+    let mut a1 = item("a", "ACME-1", "m1", 1);
+    a1.touches = vec!["src/checkout/ShippingStep.tsx".into()];
+    let sam_a = Actor {
+        id: "USER#sam".into(),
+        name: "Sam Lee".into(),
+    };
+    let dana_a = Actor {
+        id: "USER#dana".into(),
+        name: "Dana Ortiz".into(),
+    };
+    let dana_m = Member {
+        id: "USER#dana".into(),
+        name: "Dana Ortiz".into(),
+        role_level: 1,
+        github_linked: true,
+    };
+    voyage_assign::assign(&mut a1, Some(&dana_m), Some(RunWhere::Machine), &sam_a, now).unwrap();
+    let mut v = voyage(vec![a1]);
+    v.owner = "USER#sam".into();
+    v.owner_name = "Sam Lee".into();
+    assert!(w.auto(&[&v]).starts[0].placement.is_cloud());
+
+    voyage_assign::answer(&mut v.items[0], &dana_a, true, "", now).unwrap();
+    assert!(matches!(
+        w.auto(&[&v]).starts[0].placement,
+        Placement::Machine { .. }
+    ));
+
+    // Sam edits the brief after her yes: the cloud again.
+    v.items[0].brief = "Also preselect on the payment step.".into();
+    assert_eq!(
+        w.auto(&[&v]).starts[0].placement,
+        Placement::Cloud {
+            reason: RouteReason::AssignedByOther
+        }
+    );
+
+    // Her standing yes covers it; a no is never overridden by it.
+    w.people[0].settings.accept_voyage_items = true;
+    assert!(!w.auto(&[&v]).starts[0].placement.is_cloud());
+    voyage_assign::answer(&mut v.items[0], &dana_a, false, "Too much on now", now).unwrap();
+    assert!(w.auto(&[&v]).starts[0].placement.is_cloud());
 }
