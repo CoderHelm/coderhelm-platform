@@ -30,19 +30,29 @@ pub const HELP: &str =
   coderhelm uninstall
 ";
 
-/// Whether a person can answer: stdin is a terminal and `--yes` wasn't
-/// given. Otherwise every question takes its default.
+/// Whether a person can answer: there is a terminal (stdin, or the one
+/// this process runs in when stdin is a pipe, as under `curl | sh`) and
+/// `--yes` wasn't given. Otherwise every question takes its default.
 pub fn interactive(args: &[String]) -> bool {
-    // SAFETY: isatty on a standard descriptor has no preconditions.
-    let tty = unsafe { libc::isatty(0) == 1 };
-    tty && !args.iter().any(|a| a == "--yes" || a == "-y")
+    crate::term::available() && !args.iter().any(|a| a == "--yes" || a == "-y")
 }
 
+fn stdin_is_tty() -> bool {
+    // SAFETY: isatty on a standard descriptor has no preconditions.
+    unsafe { libc::isatty(0) == 1 }
+}
+
+/// A line from the person: from stdin when it is the terminal, else from
+/// the terminal itself.
 fn ask(prompt: &str) -> String {
     print!("{prompt}");
     let _ = std::io::stdout().flush();
     let mut s = String::new();
-    let _ = std::io::stdin().lock().read_line(&mut s);
+    if stdin_is_tty() {
+        let _ = std::io::stdin().lock().read_line(&mut s);
+    } else if let Some(t) = crate::term::open_terminal() {
+        let _ = std::io::BufReader::new(t).read_line(&mut s);
+    }
     s.trim().to_string()
 }
 
@@ -172,6 +182,20 @@ fn kind_words(a: &claude::Auth) -> String {
     }
 }
 
+/// Which account runs use, for a sentence ("Runs here use a Claude Team
+/// seat."). The plan's words only, never the account.
+pub fn plan_words(a: &claude::Auth) -> String {
+    match a.kind {
+        AuthKind::OrgPlan if a.plan.is_empty() => "a Claude Team or Enterprise seat".into(),
+        AuthKind::OrgPlan => format!("a Claude {} seat", a.plan),
+        AuthKind::PersonalPlan if a.plan.is_empty() => "a personal Claude plan".into(),
+        AuthKind::PersonalPlan => format!("a personal Claude {} plan", a.plan),
+        AuthKind::ApiKey => "an API key".into(),
+        AuthKind::CloudProvider => "a cloud provider".into(),
+        AuthKind::Unknown => "your Claude sign-in".into(),
+    }
+}
+
 fn claude_setup(interactive: bool) -> Result<claude::Auth, String> {
     let bin = claude::bin().ok_or_else(|| {
         format!(
@@ -197,26 +221,35 @@ fn claude_setup(interactive: bool) -> Result<claude::Auth, String> {
             preflight::MIN_CLAUDE
         );
     }
+    let again = format!(
+        "{} Run: coderhelm claude-login",
+        Readiness::ClaudeSignedOut.line()
+    );
     let mut a = claude::auth_status(&bin, Some(&home::claude_dir()));
-    if !a.signed_in && !interactive {
-        return Err(format!(
-            "{} Run: coderhelm claude-login",
-            Readiness::ClaudeSignedOut.line()
-        ));
-    }
-    if !a.signed_in {
-        println!("CoderHelm runs use their own Claude settings folder, so your hooks, plugins");
-        println!("and history stay yours. Sign in once for it. Press Enter.");
-        let _ = ask("");
-        claude::login(&bin);
-        a = claude::auth_status(&bin, Some(&home::claude_dir()));
-        if !a.signed_in {
-            return Err(format!(
-                "{} Run: coderhelm claude-login",
-                Readiness::ClaudeSignedOut.line()
-            ));
+    if a.signed_in {
+        println!("Runs here use {}.", plan_words(&a));
+    } else {
+        if !interactive {
+            return Err(again);
         }
-        println!("Signed in.");
+        // Runs keep their own Claude folder (CLAUDE_CONFIG_DIR), so the
+        // person's hooks, plugins and history never run in them. Claude
+        // Code keys its sign-in to that folder, and a sign-in can't be
+        // shared between two folders (each refresh replaces the other's),
+        // so the folder gets its own: one approval in the browser.
+        if own.signed_in {
+            println!("Runs get their own Claude sign-in, so yours is never touched.");
+            println!("Approve it in your browser: if you're signed in to claude.ai there, it's one click.");
+        } else {
+            println!("Runs keep their own Claude settings, so your hooks, plugins and history stay yours.");
+            println!("Sign in to Claude for them in your browser.");
+        }
+        match claude::login(&bin) {
+            claude::Login::Done => {}
+            claude::Login::Failed | claude::Login::NoTerminal => return Err(again),
+        }
+        a = claude::auth_status(&bin, Some(&home::claude_dir()));
+        println!("Signed in. Runs here use {}.", plan_words(&a));
     }
     if preflight::personal(a.kind) {
         println!("You're on a personal Claude plan: turn off \"Help improve Claude\" in claude.ai, Settings, Privacy, so CoderHelm code isn't used for training.");
@@ -338,15 +371,58 @@ pub fn setup(args: &[String]) -> i32 {
     let bin = std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
+    let since = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     if std::env::var("CODERHELM_NO_UNIT").is_err() {
         if let Err(e) = unit::install(&bin) {
             eprintln!("{e}");
             return 1;
         }
+        // What `coderhelm status` will say, once the agent has started and
+        // asked CoderHelm (it reports within seconds).
+        match first_report(&since, Duration::from_secs(20)) {
+            Some(s) if state_words(Some(&s)) != "Ready" => {
+                println!("\n{}", state_words(Some(&s)));
+                for code in &s.readiness {
+                    println!("{} Fix: {}", code.line(), preflight::fix_line(*code));
+                }
+                println!("Check again any time: coderhelm status");
+                return 0;
+            }
+            Some(_) => {}
+            None => println!(
+                "\nThe CoderHelm agent hasn't reported yet; check in a minute: coderhelm status"
+            ),
+        }
     }
     println!("\nReady. Tickets assigned to you with the CoderHelm label now run here.");
     println!("Turn it off any time: coderhelm pause");
     0
+}
+
+/// The machine's state in a few words, from the agent's last report.
+fn state_words(s: Option<&daemon::Status>) -> String {
+    match s {
+        None => "Not running (the CoderHelm agent hasn't reported yet)".to_string(),
+        Some(s) if !s.connected => "Can't reach CoderHelm".into(),
+        Some(s) if s.paused || s.team_paused => "Paused".into(),
+        Some(s) if !s.readiness.is_empty() => format!("Not ready: {}", s.readiness[0].line()),
+        Some(_) => "Ready".into(),
+    }
+}
+
+/// The agent's first report after `since` (RFC 3339, seconds), waiting at
+/// most `limit` for it.
+fn first_report(since: &str, limit: Duration) -> Option<daemon::Status> {
+    let until = Instant::now() + limit;
+    loop {
+        if let Some(s) = daemon::read_status().filter(|s| s.at.as_str() >= since) {
+            return Some(s);
+        }
+        if Instant::now() > until {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 pub fn status() -> i32 {
@@ -356,14 +432,20 @@ pub fn status() -> i32 {
         return 1;
     }
     let s = daemon::read_status();
-    let state = match &s {
-        None => "Not running (the CoderHelm agent hasn't reported yet)".to_string(),
-        Some(s) if !s.connected => "Can't reach CoderHelm".into(),
-        Some(s) if s.paused || s.team_paused => "Paused".into(),
-        Some(s) if !s.readiness.is_empty() => format!("Not ready: {}", s.readiness[0].line()),
-        Some(_) => "Ready".into(),
-    };
-    println!("On: {} · {} · {}", cfg.machine_name, state, cfg.team_name);
+    println!(
+        "On: {} · {} · {}",
+        cfg.machine_name,
+        state_words(s.as_ref()),
+        cfg.team_name
+    );
+    if let Some(bin) = claude::bin() {
+        let a = claude::auth_status(&bin, Some(&home::claude_dir()));
+        if a.signed_in {
+            println!("Claude: runs use {}", plan_words(&a));
+        } else {
+            println!("Claude: signed out for runs. Run: coderhelm claude-login");
+        }
+    }
     if let Some(s) = s {
         for r in &s.runs {
             let task = if r.task.is_empty() {
@@ -433,12 +515,20 @@ pub fn claude_login() -> i32 {
         return 1;
     };
     home::ensure().ok();
-    if claude::login(&bin) && claude::auth_status(&bin, Some(&home::claude_dir())).signed_in {
-        println!("Signed in.");
-        0
-    } else {
-        eprintln!("{}", Readiness::ClaudeSignedOut.line());
-        1
+    match claude::login(&bin) {
+        claude::Login::Done => {
+            let a = claude::auth_status(&bin, Some(&home::claude_dir()));
+            println!("Signed in. Runs here use {}.", plan_words(&a));
+            0
+        }
+        claude::Login::Failed => {
+            eprintln!("{}", Readiness::ClaudeSignedOut.line());
+            1
+        }
+        claude::Login::NoTerminal => {
+            eprintln!("Claude signs in on a terminal: run coderhelm claude-login in one.");
+            1
+        }
     }
 }
 
@@ -512,8 +602,64 @@ pub fn fix() -> i32 {
     0
 }
 
+/// The line the installer adds to shell startup files (scripts/runner/
+/// install.sh, modify_path).
+pub const PATH_LINE: &str =
+    r#"if [ -f "$HOME/.coderhelm/env" ]; then . "$HOME/.coderhelm/env"; fi # coderhelm"#;
+
+/// `text` without the installer's PATH line (and the blank line it added
+/// before it); None when it has none.
+fn without_path_line(text: &str) -> Option<String> {
+    if !text.lines().any(|l| l == PATH_LINE) {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::new();
+    for (i, l) in lines.iter().enumerate() {
+        if *l == PATH_LINE || (l.is_empty() && lines.get(i + 1) == Some(&PATH_LINE)) {
+            continue;
+        }
+        out.push_str(l);
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// Takes the installer's PATH lines out of the person's startup files, as
+/// `rustup self uninstall` does.
+fn remove_path_lines() {
+    let h = home::user_home();
+    if home::root() != h.join(".coderhelm") {
+        return;
+    }
+    let zdot = std::env::var_os("ZDOTDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| h.clone());
+    for f in [
+        h.join(".profile"),
+        h.join(".bash_profile"),
+        h.join(".bashrc"),
+        zdot.join(".zshenv"),
+    ] {
+        if let Some(kept) = std::fs::read_to_string(&f)
+            .ok()
+            .and_then(|t| without_path_line(&t))
+        {
+            let _ = std::fs::write(&f, kept);
+        }
+    }
+    let fish = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| h.join(".config"))
+        .join("fish/conf.d/coderhelm.fish");
+    if std::fs::read_to_string(&fish).is_ok_and(|t| t.ends_with("# coderhelm\n")) {
+        home::remove(&fish);
+    }
+}
+
 pub fn uninstall() -> i32 {
     unit::uninstall();
+    remove_path_lines();
     let cfg = home::Config::load();
     if cfg.enrolled() {
         if let Ok(api) = Api::new(&cfg) {
@@ -719,5 +865,24 @@ pub fn data(args: &[String]) -> i32 {
             println!("coderhelm data add | show | test | remove");
             2
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uninstall_takes_out_only_the_installers_line() {
+        let zshenv = format!("export EDITOR=vim\n\n{PATH_LINE}\nalias ll='ls -l'\n");
+        assert_eq!(
+            without_path_line(&zshenv).as_deref(),
+            Some("export EDITOR=vim\nalias ll='ls -l'\n")
+        );
+        assert_eq!(without_path_line("export EDITOR=vim\n"), None);
+        assert!(
+            include_str!("../../../scripts/runner/install.sh").contains(PATH_LINE),
+            "the installer writes the same line"
+        );
     }
 }

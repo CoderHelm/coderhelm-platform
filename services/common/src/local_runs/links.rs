@@ -17,8 +17,11 @@ pub enum Page<'a> {
     Notifications,
     /// The person's own page, with their local queue.
     ForYou,
-    /// Your machine.
+    /// Your machine: the install command and what runs there.
     Machine,
+    /// The team's local runs settings (admins: who may, which repos,
+    /// every machine).
+    TeamSettings,
 }
 
 impl Page<'_> {
@@ -30,6 +33,7 @@ impl Page<'_> {
             Page::Notifications => "/settings/notifications".into(),
             Page::ForYou => "/foryou".into(),
             Page::Machine => "/machine".into(),
+            Page::TeamSettings => "/settings/local-runs".into(),
         }
     }
 
@@ -102,6 +106,7 @@ mod tests {
             Page::Notifications,
             Page::ForYou,
             Page::Machine,
+            Page::TeamSettings,
         ]
     }
 
@@ -134,6 +139,77 @@ mod tests {
             Page::Answer("a b").path(),
             "/foryou/answer?run=a%20b",
             "ids are encoded"
+        );
+    }
+
+    /// Every dashboard link the gateway's local-runs routes, the worker's
+    /// local-run passes, the runner and the installer build by hand, read
+    /// from their source: each must be a page. (The consent link once
+    /// pointed at /local-runs/connect and the "ask an admin" email at
+    /// /settings/local-runs/team; neither page exists.)
+    #[test]
+    fn every_hand_built_link_is_a_real_dashboard_page() {
+        let services = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let dirs = [
+            "gateway/src/routes/local_runs",
+            "worker/src/passes/local_run",
+            "common/src/local_runs",
+            "runner/src",
+            "runner-api/src",
+        ];
+        let pats = [
+            // "{app}/machine", "{app_url}/...", "{origin}/..."
+            r#""\{(?:app|app_url|origin)\}(/[A-Za-z0-9_./-]*)"#,
+            // format!("{}/runs/detail?id={id}", app_origin(server))
+            r#"format!\(\s*"\{\}(/[A-Za-z0-9_./-]*)[^"]*",\s*app_origin"#,
+            // app_page("/settings/..."), page: Some("/settings/...")
+            r#"(?:app_page|page:\s*Some)\(\s*"(/[A-Za-z0-9_./-]*)"#,
+        ]
+        .map(|p| regex::Regex::new(p).unwrap());
+        let mut files = Vec::new();
+        let mut stack: Vec<std::path::PathBuf> = dirs.iter().map(|d| services.join(d)).collect();
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap_or_else(|e| panic!("{}: {e}", d.display())) {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    files.push(p);
+                }
+            }
+        }
+        files.push(services.join("../scripts/runner/install.sh"));
+        let mut found = Vec::new();
+        let mut dead = Vec::new();
+        for f in &files {
+            let text = std::fs::read_to_string(f).unwrap();
+            // Only what ships: a file's tests start at its test module.
+            let shipped = text.split("#[cfg(test)]").next().unwrap_or("");
+            let name = f.strip_prefix(&services).unwrap_or(f).display().to_string();
+            if name.ends_with("e2e.rs") || name.contains("/tests") {
+                continue;
+            }
+            for re in &pats {
+                for c in re.captures_iter(shipped) {
+                    let path = c[1].to_string();
+                    if path.starts_with("/api/") {
+                        continue;
+                    }
+                    found.push(format!("{name}: {path}"));
+                    if page_of(&path).is_none() {
+                        dead.push(format!("{name}: {path}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            found.iter().any(|f| f.contains("/runs/detail")),
+            "the scan read the runner's run link: {found:?}"
+        );
+        assert!(
+            dead.is_empty(),
+            "links to pages the dashboard doesn't have (add the page to \
+             the dashboard's routes.ts and dashboard_routes.txt, or link a real one): {dead:?}"
         );
     }
 }

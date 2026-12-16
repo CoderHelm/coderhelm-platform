@@ -577,6 +577,10 @@ impl World {
             .await
             .expect("Priya's settings are saved");
 
+        // A world with no run id has no waiting round (a new machine).
+        if self.run_id.is_empty() {
+            return;
+        }
         // The run record, routed to Priya's machine.
         let now = super::now();
         // Seeded as the stand-in's own item (a test fixture, not a run start).
@@ -759,9 +763,29 @@ out={out}
 case "$1" in
   --version) echo "2.1.400 (Claude Code)"; exit 0 ;;
   auth)
+    # Signed in when the config folder holds the mark. A sign-in needs the
+    # terminal's own device, as Claude Code's (Bun's kqueue) does on macOS:
+    # a pipe or the /dev/tty alias stops it.
+    dir="${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
     case "$2" in
-      status) echo '{{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"team"}}'; exit 0 ;;
-      login) exit 0 ;;
+      status)
+        if [ -f "$dir/.signed-in" ]; then
+          echo '{{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"team"}}'
+          exit 0
+        fi
+        echo '{{"loggedIn":false,"authMethod":"none"}}'
+        exit 1 ;;
+      login)
+        t=$(tty 2>/dev/null) || t="not a tty"
+        echo "login stdin=$t" >> "$out/logins.txt"
+        case "$t" in
+          /dev/tty | "not a tty") echo "error: EINVAL: invalid argument, kqueue" >&2; exit 1 ;;
+        esac
+        if [ ! -t 1 ] || [ ! -t 2 ]; then echo "error: EINVAL: invalid argument, kqueue" >&2; exit 1; fi
+        mkdir -p "$dir"
+        : > "$dir/.signed-in"
+        echo "Login successful"
+        exit 0 ;;
     esac
     exit 1 ;;
 esac
@@ -790,6 +814,11 @@ exit 0
             fixture = sh_quote(&fixture.to_string_lossy()),
         );
         write_exec(&self.stub(), &script);
+        // CoderHelm's Claude folder is signed in already (the install test
+        // starts from a new machine instead).
+        let signed = self.home().join(".coderhelm/claude");
+        std::fs::create_dir_all(&signed).unwrap();
+        std::fs::write(signed.join(".signed-in"), "").unwrap();
     }
 
     /// The real gateway router with a recorder in front, on a local port.
@@ -808,7 +837,12 @@ exit 0
 
     /// The runner with the machine's environment and nothing else.
     fn runner(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(runner_bin());
+        self.runner_at(&runner_bin(), args)
+    }
+
+    /// The runner at `bin` (an installed copy), as `runner`.
+    fn runner_at(&self, bin: &Path, args: &[&str]) -> Command {
+        let mut c = Command::new(bin);
         let path = std::env::join_paths(std::iter::once(self.bin_dir()).chain(
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
         ))
@@ -827,10 +861,23 @@ exit 0
             .env("CODERHELM_NOTIFY", "off")
             .env("CODERHELM_NO_UNIT", "1")
             .env("CODERHELM_NO_BROWSER", "1")
+            // This gateway, whatever address setup saved (the install test
+            // types an https:// one, as a person does).
+            .env("CODERHELM_SERVER", &self.server)
             .env("RUST_BACKTRACE", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // No terminal, as under a service or in CI: setup asks nothing and
+        // never reaches the terminal the tests were started from.
+        // SAFETY: setsid in the child before exec has no preconditions.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            c.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
         c
     }
 
@@ -1478,4 +1525,409 @@ async fn a_refused_path_refuses_the_upload_and_queues_nothing() {
     w.check_clone();
     w.check_claude_saw();
     w.check_no_secret_stored().await;
+}
+
+// ── The install command, as a person runs it ─────────────────────────────
+
+/// The release archive name for this machine, as the install script picks
+/// it (`platform()` in scripts/runner/install.sh).
+fn release_asset() -> String {
+    let os = if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
+    let arch = match (os, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "arm64",
+        (_, "aarch64") => "aarch64",
+        _ => "x86_64",
+    };
+    format!("coderhelm-{os}-{arch}.tar.gz")
+}
+
+/// A stand-in for curl: the gateway's own address goes to the real curl,
+/// GitHub's release API and downloads come from `$FAKE` (a release of the
+/// runner this test built), anything else fails as an unknown host would.
+const FAKE_CURL: &str = r#"#!/bin/sh
+out=""
+url=""
+for a in "$@"; do
+  case "$a" in
+    http://127.0.0.1:*) exec "$REAL_CURL" "$@" ;;
+  esac
+done
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out=$2; shift 2 ;;
+    -H | --proto | --proto-redir | --retry | --retry-delay) shift 2 ;;
+    -*) shift ;;
+    *) url=$1; shift ;;
+  esac
+done
+api=https://api.github.com/repos/CoderHelm/coderhelm-platform
+case "$url" in
+  "$api/git/matching-refs/tags/runner-v") f="$FAKE/matching.json" ;;
+  "$api/releases/tags/"*) f="$FAKE/release.json" ;;
+  "$api/git/ref/tags/"*) f="$FAKE/ref.json" ;;
+  https://github.com/CoderHelm/coderhelm-platform/releases/download/*) f="$FAKE/dl/${url##*/}" ;;
+  *) echo "curl: (6) Could not resolve host: $url" >&2; exit 6 ;;
+esac
+[ -f "$f" ] || { echo "curl: (22) The requested URL returned error: 404" >&2; exit 22; }
+if [ -n "$out" ]; then cat "$f" > "$out"; else cat "$f"; fi
+"#;
+
+struct Installed {
+    out: String,
+    code: Option<i32>,
+    consent_link: Option<String>,
+}
+
+impl World {
+    fn tools_dir(&self) -> PathBuf {
+        self.scratch.0.join("tools")
+    }
+
+    /// A runner release on the GitHub stand-in, holding the binary this
+    /// test runs, and curl and cosign stand-ins that serve it. (The
+    /// signature check itself is covered by scripts/runner/test_install.sh
+    /// and the release workflow; here cosign says yes.)
+    fn release(&self) {
+        let fake = self.scratch.0.join("releases");
+        std::fs::create_dir_all(fake.join("dl")).unwrap();
+        let said = Command::new(runner_bin())
+            .arg("--version")
+            .output()
+            .unwrap();
+        let version = String::from_utf8_lossy(&said.stdout)
+            .trim()
+            .trim_start_matches("coderhelm ")
+            .to_string();
+        let asset = release_asset();
+        let archive = fake.join("dl").join(&asset);
+        {
+            let gz = flate2::write::GzEncoder::new(
+                std::fs::File::create(&archive).unwrap(),
+                flate2::Compression::fast(),
+            );
+            let mut t = tar::Builder::new(gz);
+            t.append_path_with_name(runner_bin(), "coderhelm").unwrap();
+            t.into_inner().unwrap().finish().unwrap();
+        }
+        use sha2::Digest;
+        let sum = hex::encode(sha2::Sha256::digest(std::fs::read(&archive).unwrap()));
+        std::fs::write(fake.join("dl/SHA256SUMS"), format!("{sum}  {asset}\n")).unwrap();
+        std::fs::write(fake.join("dl/SHA256SUMS.sigstore.json"), "{}\n").unwrap();
+        let tag = format!("runner-v{version}");
+        let commit = "1".repeat(40);
+        std::fs::write(
+            fake.join("matching.json"),
+            format!(
+                "[\n  {{\n    \"ref\": \"refs/tags/{tag}\",\n    \"object\": {{\n      \"sha\": \"{commit}\",\n      \"type\": \"commit\"\n    }}\n  }}\n]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            fake.join("release.json"),
+            format!("{{\"tag_name\":\"{tag}\"}}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            fake.join("ref.json"),
+            format!("{{\"ref\":\"refs/tags/{tag}\",\"object\":{{\"sha\":\"{commit}\",\"type\":\"commit\"}}}}\n"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(self.tools_dir()).unwrap();
+        write_exec(&self.tools_dir().join("curl"), FAKE_CURL);
+        write_exec(&self.tools_dir().join("cosign"), "#!/bin/sh\nexit 0\n");
+    }
+
+    /// The install command a person pastes, `curl ... | sh -s -- --server
+    /// ...`, in a new terminal window (a pseudo-terminal from `script`):
+    /// Priya allows the machine when the consent link shows, and presses
+    /// Enter at each question. The terminal's whole output comes back.
+    async fn install(&self) -> Installed {
+        let real_curl = on_path("curl").expect("curl is installed");
+        let line = format!(
+            "curl -fsSL {}{} | sh -s -- --server https://coderhelm.larkspur.example",
+            self.server,
+            super::runner::INSTALL_PATH
+        );
+        let mut c = Command::new("script");
+        if cfg!(target_os = "macos") {
+            c.args(["-q", "/dev/null", "sh", "-c", &line]);
+        } else {
+            c.args(["-qec", &line, "/dev/null"]);
+        }
+        let path = format!(
+            "{}:{}:/usr/bin:/bin:/usr/sbin:/sbin",
+            self.tools_dir().display(),
+            self.bin_dir().display()
+        );
+        c.env_clear()
+            .env("PATH", path)
+            .env("HOME", self.home())
+            .env("USER", "priya")
+            .env("LOGNAME", "priya")
+            .env("LANG", "C.UTF-8")
+            .env("TERM", "xterm")
+            .env("SHELL", "/bin/bash")
+            .env("TMPDIR", self.scratch.0.join("tmp"))
+            .env("FAKE", self.scratch.0.join("releases"))
+            .env("REAL_CURL", real_curl)
+            // The runner talks to this gateway (the address a person types
+            // must be https://).
+            .env("CODERHELM_SERVER", &self.server)
+            .env("CODERHELM_KEYSTORE", "file")
+            .env("CODERHELM_KEYSTORE_KEY", keystore_key())
+            .env("CODERHELM_CLAUDE_BIN", self.stub())
+            .env("CODERHELM_NOTIFY", "off")
+            .env("CODERHELM_NO_UNIT", "1")
+            .env("CODERHELM_NO_BROWSER", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // SAFETY: setsid in the child before exec has no preconditions; it
+        // keeps the test's own terminal (if any) out of the window.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            c.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = c.spawn().expect("script(1) starts");
+        let mut keyboard = child.stdin.take().unwrap();
+        let mut screen = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            // The terminal's output, a chunk at a time (a question has no
+            // line end until it is answered).
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = screen.read(&mut buf) {
+                if n == 0
+                    || tx
+                        .send(String::from_utf8_lossy(&buf[..n]).into_owned())
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let mut out = String::new();
+        let mut answered = 0usize;
+        let mut consent_link = None;
+        let started = Instant::now();
+        let code = loop {
+            while let Ok(chunk) = rx.try_recv() {
+                out.push_str(&chunk.replace('\r', ""));
+            }
+            if consent_link.is_none() {
+                if let Some(l) = out
+                    .lines()
+                    .find(|l| l.contains("request="))
+                    .and_then(|l| l.split_whitespace().find(|w| w.contains("request=")))
+                {
+                    let link = l.to_string();
+                    let id: String = link
+                        .split("request=")
+                        .nth(1)
+                        .unwrap_or("")
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric())
+                        .collect();
+                    let r = reqwest::Client::new()
+                        .post(format!("{}/api/local-runs/enrol/{id}", self.server))
+                        .header(header::COOKIE, self.session_cookie())
+                        .header("x-forwarded-for", "203.0.113.9")
+                        .json(&json!({"allow": true}))
+                        .send()
+                        .await
+                        .expect("the consent answer was sent");
+                    assert!(r.status().is_success(), "Priya's allow: {}", r.status());
+                    consent_link = Some(link);
+                }
+            }
+            let asked = out.matches("Enter to confirm").count();
+            if asked > answered {
+                keyboard.write_all(b"\n").unwrap();
+                keyboard.flush().unwrap();
+                answered = asked;
+            }
+            if let Ok(Some(st)) = child.try_wait() {
+                break st.code();
+            }
+            if started.elapsed() > Duration::from_secs(90) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while let Ok(chunk) = rx.try_recv() {
+            out.push_str(&chunk.replace('\r', ""));
+        }
+        out.push_str(&stderr_of(&mut child));
+        drop(keyboard);
+        Installed {
+            out,
+            code,
+            consent_link,
+        }
+    }
+
+    fn logins(&self) -> Vec<String> {
+        std::fs::read_to_string(self.out().join("logins.txt"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// What a new shell of `shell` finds as `coderhelm`, with only the
+    /// startup files to go on (`-l`: a login shell, as a new macOS
+    /// Terminal window starts; `-i`: an interactive one, as on Linux).
+    fn finds(&self, shell: &str, flags: &str) -> String {
+        let o = Command::new(shell)
+            .args([flags, "command -v coderhelm"])
+            .env_clear()
+            .env("HOME", self.home())
+            .env("PATH", "/usr/bin:/bin")
+            .env("TERM", "dumb")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+}
+
+/// The install command a person pastes into a new terminal, end to end,
+/// against this gateway: `curl ... | sh` fetches the script this gateway
+/// serves, which installs the runner from a (stand-in) release and runs
+/// `coderhelm setup` with the download as its input. It must:
+/// - show no error;
+/// - print a consent link that is a dashboard page;
+/// - sign Claude in on the terminal's own device (the stand-in fails on a
+///   pipe or the /dev/tty alias, as Claude Code does on macOS);
+/// - leave `coderhelm` on PATH for new shells, with nothing to paste;
+/// - ask for no second sign-in when run again;
+/// - end with `coderhelm status` saying Ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_install_command_works_in_a_new_terminal() {
+    require_runner();
+    let w = World::new("install", "", Edit::Plan).await;
+    // A new machine: nothing of CoderHelm's, and Priya signed in to her own
+    // Claude Code.
+    let _ = std::fs::remove_dir_all(w.home().join(".coderhelm"));
+    std::fs::create_dir_all(w.home().join(".claude")).unwrap();
+    std::fs::write(w.home().join(".claude/.signed-in"), "").unwrap();
+    // bash reads .bashrc in a new window on Linux, .bash_profile on macOS.
+    std::fs::write(w.home().join(".bashrc"), "# Priya's own settings\n").unwrap();
+    w.release();
+
+    let first = w.install().await;
+    let said = &first.out;
+    for bad in ["error", "kqueue", "not found", "No such file", "Can't"] {
+        assert!(
+            !said.contains(bad),
+            "the install showed {bad:?}:\n{said}\n{}",
+            w.dump()
+        );
+    }
+    assert_eq!(first.code, Some(0), "{said}\n{}", w.dump());
+    let link = first.consent_link.clone().expect("a consent link");
+    assert!(
+        common::local_runs::links::page_of(&link).is_some(),
+        "the consent link {link} is no dashboard page (dashboard_routes.txt)"
+    );
+    assert!(said.contains("Connected as"), "{said}");
+    assert!(
+        said.contains("Runs get their own Claude sign-in, so yours is never touched."),
+        "{said}"
+    );
+    let logins = w.logins();
+    assert_eq!(logins.len(), 1, "one sign-in: {logins:?}\n{said}");
+    assert!(
+        logins[0].starts_with("login stdin=/dev/") && logins[0] != "login stdin=/dev/tty",
+        "Claude signed in on the terminal's own device: {logins:?}"
+    );
+    assert!(
+        said.contains("Signed in. Runs here use a Claude Team seat."),
+        "{said}"
+    );
+    assert!(
+        said.contains("Added coderhelm to PATH for new terminals"),
+        "{said}"
+    );
+    assert!(!said.contains("Add the runner to your PATH"), "{said}");
+
+    // New terminals find it.
+    let installed = w.home().join(".coderhelm/bin/coderhelm");
+    let want = installed.to_string_lossy().to_string();
+    for (shell, flags) in [
+        ("/bin/bash", "-lc"),
+        ("/bin/bash", "-ic"),
+        ("/bin/sh", "-lc"),
+        ("/bin/zsh", "-c"),
+        ("/bin/zsh", "-lic"),
+    ] {
+        if Path::new(shell).is_file() {
+            assert_eq!(w.finds(shell, flags), want, "{shell} {flags}");
+        }
+    }
+
+    // The same command again: already installed, already signed in.
+    let again = w.install().await;
+    assert_eq!(again.code, Some(0), "{}", again.out);
+    assert!(again.out.contains("is already installed"), "{}", again.out);
+    assert!(
+        again.out.contains("Runs here use a Claude Team seat."),
+        "{}",
+        again.out
+    );
+    assert_eq!(w.logins().len(), 1, "no second sign-in:\n{}", again.out);
+    assert!(
+        !again.out.contains("Added coderhelm to PATH"),
+        "{}",
+        again.out
+    );
+    for bad in ["error", "kqueue"] {
+        assert!(!again.out.contains(bad), "{}", again.out);
+    }
+
+    // The agent starts (the unit would start it), reports, and status says
+    // Ready.
+    let mut agent = w.runner_at(&installed, &["daemon"]).spawn().unwrap();
+    let status_file = w.home().join(".coderhelm/state/status.json");
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(30)
+        && !std::fs::read_to_string(&status_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .is_some_and(|v| v["connected"] == json!(true))
+    {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let _ = agent.kill();
+    let _ = agent.wait();
+    let st = wait(
+        w.runner_at(&installed, &["status"]).spawn().unwrap(),
+        Duration::from_secs(30),
+    )
+    .await;
+    assert!(
+        st.stdout
+            .lines()
+            .next()
+            .is_some_and(|l| l.contains(" · Ready · ")),
+        "status: {}\n{}\n{}",
+        st.stdout,
+        st.stderr,
+        w.dump()
+    );
+    assert!(
+        st.stdout.contains("Claude: runs use a Claude Team seat"),
+        "{}",
+        st.stdout
+    );
 }

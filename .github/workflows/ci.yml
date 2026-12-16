@@ -329,6 +329,143 @@ jobs:
         timeout-minutes: 15
         run: cargo test --workspace --doc
 
+  # The install command a person pastes, end to end, on both kinds of
+  # machine it runs on: `curl <the gateway's install.sh> | sh -s --
+  # --server ...` in a pseudo-terminal (script(1), as a terminal window
+  # runs it), against a local gateway (the local runs end-to-end harness,
+  # gateway/src/routes/local_runs/e2e.rs), with a stand-in `claude` that,
+  # like Claude Code on macOS, refuses to sign in on a pipe or the /dev/tty
+  # alias. It checks: no error shown, the consent link is a dashboard page,
+  # Claude signs in on the terminal's own device, `coderhelm` is on PATH in
+  # new shells, no second sign-in on a second run, and status ends Ready.
+  # Also the runner's own terminal tests (tests/setup_terminal.rs) and the
+  # install script's tests on this OS. Runs when a pull request touches the
+  # runner, the install script, or the local runs routes.
+  install-e2e:
+    name: Runner install end to end (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    defaults:
+      run:
+        working-directory: services
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Install-affecting changes
+        id: changes
+        working-directory: .
+        run: |
+          if git rev-parse --verify -q HEAD^2 >/dev/null; then
+            if git diff --name-only HEAD^1 HEAD | grep -qE '^(services/runner/|services/runner-api/|scripts/runner/|services/gateway/src/routes/local_runs/|services/common/src/local_runs/|services/Cargo\.lock$|\.github/workflows/ci\.yml$)'; then
+              run=true
+            else
+              run=false
+            fi
+          else
+            run=true
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "Install steps run: $run"
+      - if: steps.changes.outputs.run == 'true'
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - if: steps.changes.outputs.run == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: services
+          key: install-e2e
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: The runner's terminal tests and the install script's tests
+        if: steps.changes.outputs.run == 'true'
+        timeout-minutes: 20
+        run: |
+          cargo build -p coderhelm-runner --bin coderhelm
+          cargo test -p coderhelm-runner --test setup_terminal
+          sh ../scripts/runner/test_install.sh
+      - name: The install command in a new terminal, against a local gateway
+        if: steps.changes.outputs.run == 'true'
+        timeout-minutes: 50
+        env:
+          # The gateway's test build is large; two at a time fits the
+          # macOS runner's memory.
+          CARGO_BUILD_JOBS: "2"
+        run: cargo test -p gateway --bin gateway -- routes::local_runs::e2e::the_install_command_works_in_a_new_terminal --exact
+
+  # Every page the server, the runner and the installer link to is in
+  # services/common/src/local_runs/dashboard_routes.txt (the link tests in
+  # common::local_runs::links read their sources); this checks every page on
+  # that list answers 200 from the dashboard as it is built and served
+  # today (CoderHelm/coderhelm's main, its static export served the way
+  # CloudFront serves it).
+  dashboard-links:
+    name: Dashboard pages the server links to
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Link-affecting changes
+        id: changes
+        run: |
+          if git rev-parse --verify -q HEAD^2 >/dev/null; then
+            if git diff --name-only HEAD^1 HEAD | grep -qE '^(services/runner/|scripts/runner/|services/gateway/src/routes/local_runs/|services/common/src/local_runs/|services/worker/src/passes/local_run/|\.github/workflows/ci\.yml$)'; then
+              run=true
+            else
+              run=false
+            fi
+          else
+            run=true
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "Link steps run: $run"
+      - if: steps.changes.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: CoderHelm/coderhelm
+          path: coderhelm
+          persist-credentials: false
+      - if: steps.changes.outputs.run == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: coderhelm/dashboard/package-lock.json
+      - name: Build the dashboard
+        if: steps.changes.outputs.run == 'true'
+        working-directory: coderhelm/dashboard
+        env:
+          NEXT_PUBLIC_API_URL: http://localhost:3111
+          NEXT_PUBLIC_STREAM_URL: http://localhost:3111
+        run: |
+          npm ci
+          npm run build
+      - name: Every listed page answers 200
+        if: steps.changes.outputs.run == 'true'
+        run: |
+          (cd coderhelm/dashboard && node scripts/serve-out.mjs 3210 > "$RUNNER_TEMP/serve.log" 2>&1 &)
+          for _ in $(seq 1 30); do curl -fs -o /dev/null http://127.0.0.1:3210/ && break; sleep 1; done
+          dead=0
+          while read -r page; do
+            case "$page" in "" | "#"*) continue ;; esac
+            code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:3210${page%/}/")
+            if [ "$code" != 200 ]; then
+              echo "::error::$page answers $code from the built dashboard"
+              dead=1
+            fi
+          done < services/common/src/local_runs/dashboard_routes.txt
+          [ "$dead" = 0 ] && echo "Every page in dashboard_routes.txt answers 200."
+          exit "$dead"
+
   rust:
     name: Rust (workspace)
     needs: [rust-lint, rust-test]
@@ -484,7 +621,7 @@ jobs:
   # Prints only pass or fail (.github/scripts/customer_guard_gate.py).
   customer-guard:
     name: Customer details guard (CI)
-    needs: [workflows, rust-lint, rust-test, rust, lambda-tests, mcp-proxy, jira-app, infra, installer, native]
+    needs: [workflows, rust-lint, rust-test, rust, lambda-tests, mcp-proxy, jira-app, infra, installer, native, install-e2e, dashboard-links]
     if: ${{ github.event_name == 'pull_request' && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10

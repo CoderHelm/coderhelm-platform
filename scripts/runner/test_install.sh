@@ -337,10 +337,92 @@ new_case badversion
 run --version '1.2.0;rm -rf x' --no-setup
 if [ "$RC" != 0 ] && grep -q "must be X.Y.Z" "$CASE/out"; then ok "a version that isn't X.Y.Z is refused"; else bad "a version that isn't X.Y.Z is refused"; fi
 
-new_case pathhint
+# ── PATH, set up by the installer (as rustup does) ───────────────────
+# shellcheck disable=SC2016 # the line as it is written
+LINE='if [ -f "$HOME/.coderhelm/env" ]; then . "$HOME/.coderhelm/env"; fi # coderhelm'
+# shellcheck disable=SC2016 # the hint as it is shown
+HERE_LINE='In this terminal, first run: . "$HOME/.coderhelm/env"'
+count_line() {
+  grep -cF "$LINE" "$1" 2>/dev/null || true
+}
+# A fresh shell of each kind, with only the startup files to go on.
+finds() {
+  env -i HOME="$CASE/home" PATH=/usr/bin:/bin SHELL="$1" "$@" 2>/dev/null
+}
+
+new_case path
 run --version 1.2.0 --no-setup
-# shellcheck disable=SC2016 # the hint's literal text
-if grep -q 'export PATH="$HOME/.coderhelm/bin:$PATH"' "$CASE/out" && grep -q '\$HOME/.zshrc' "$CASE/out"; then ok "a PATH hint for the person's shell"; else bad "a PATH hint for the person's shell"; fi
+h="$CASE/home"
+if [ "$RC" = 0 ] && [ "$(count_line "$h/.profile")" = 1 ] && [ "$(count_line "$h/.zshenv")" = 1 ] \
+  && grep -q "Added coderhelm to PATH for new terminals, in ~/.profile ~/.zshenv." "$CASE/out" \
+  && grep -qF "$HERE_LINE" "$CASE/out"; then
+  ok "PATH is added for zsh and login shells, said in one line"
+else
+  bad "PATH is added for zsh and login shells, said in one line"
+fi
+if [ -f "$h/.coderhelm/env" ] && [ -f "$h/.coderhelm/env.fish" ] && ! grep -q "Add the runner to your PATH" "$CASE/out"; then
+  ok "nothing is left for the person to paste"
+else
+  bad "nothing is left for the person to paste"
+fi
+want="$h/.coderhelm/bin/coderhelm"
+for sh in /bin/zsh /bin/bash /bin/sh; do
+  [ -x "$sh" ] || continue
+  case "$sh" in
+    */zsh) got=$(finds "$sh" -c 'command -v coderhelm') ;;
+    *) got=$(finds "$sh" -lc 'command -v coderhelm') ;;
+  esac
+  if [ "$got" = "$want" ]; then ok "a new $sh finds coderhelm"; else bad "a new $sh finds coderhelm (got '$got')"; fi
+done
+
+new_case pathagain
+: > "$CASE/home/.bash_profile"
+run --version 1.2.0 --no-setup
+run --version 1.2.0 --no-setup
+h="$CASE/home"
+if [ "$RC" = 0 ] && [ "$(count_line "$h/.profile")" = 1 ] && [ "$(count_line "$h/.zshenv")" = 1 ] \
+  && [ "$(count_line "$h/.bash_profile")" = 1 ] && ! grep -q "Added coderhelm" "$CASE/out"; then
+  ok "running it again adds no line twice (and a .bash_profile gets one)"
+else
+  bad "running it again adds no line twice (and a .bash_profile gets one)"
+fi
+if [ -x /bin/bash ] && [ "$(finds /bin/bash -lc 'command -v coderhelm')" = "$h/.coderhelm/bin/coderhelm" ]; then
+  ok "a login bash with a .bash_profile finds coderhelm"
+elif [ ! -x /bin/bash ]; then
+  ok "a login bash with a .bash_profile finds coderhelm (no bash here)"
+else
+  bad "a login bash with a .bash_profile finds coderhelm"
+fi
+
+new_case pathgone
+run --version 1.2.0 --no-setup
+rm -rf "$CASE/home/.coderhelm"
+if [ ! -x /bin/zsh ] || ! env -i HOME="$CASE/home" PATH=/usr/bin:/bin /bin/zsh -c 'echo ok' 2>&1 | grep -qv '^ok$'; then
+  ok "the startup line is silent once the runner is removed"
+else
+  bad "the startup line is silent once the runner is removed"
+fi
+
+new_case nomodify
+run --version 1.2.0 --no-setup --no-modify-path
+if [ "$RC" = 0 ] && [ ! -e "$CASE/home/.profile" ] && [ ! -e "$CASE/home/.zshenv" ] && grep -q "add $CASE/home/.coderhelm/bin to your PATH" "$CASE/out"; then
+  ok "--no-modify-path touches no startup file and says what to add"
+else
+  bad "--no-modify-path touches no startup file and says what to add"
+fi
+
+new_case fish
+mkdir -p "$CASE/home/.config/fish"
+run --version 1.2.0 --no-setup
+if grep -qF '.coderhelm/env.fish' "$CASE/home/.config/fish/conf.d/coderhelm.fish" 2>/dev/null; then
+  ok "fish gets a conf.d file"
+else
+  bad "fish gets a conf.d file"
+fi
+if command -v fish >/dev/null 2>&1; then
+  got=$(env -i HOME="$CASE/home" PATH=/usr/bin:/bin fish -c 'command -v coderhelm' 2>/dev/null)
+  if [ "$got" = "$CASE/home/.coderhelm/bin/coderhelm" ]; then ok "a new fish finds coderhelm"; else bad "a new fish finds coderhelm (got '$got')"; fi
+fi
 
 # With a terminal, setup runs on it; with none (CI), it is named instead.
 new_case setup
