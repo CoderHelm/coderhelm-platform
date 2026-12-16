@@ -175,12 +175,14 @@ jobs:
           file "$GITHUB_WORKSPACE/out/coderhelm"
       # The macOS notification helper ("CoderHelm Notifier.app", from
       # services/runner/notifier): clickable notifications with CoderHelm's
-      # name. Off until the repository variable RUNNER_NOTIFIER_APP is "on"
-      # (the macos job signs and notarizes it with the same APPLE_* secrets
-      # as the binary); without it the runner uses terminal-notifier or
-      # osascript.
+      # name. Built for every macOS release, signed ad hoc here; the macos
+      # job signs it again with the Developer ID and notarizes it when the
+      # APPLE_* secrets exist. Without the helper a Mac shows notifications
+      # through osascript, which names them Script Editor and opens nothing
+      # on a click. The repository variable RUNNER_NOTIFIER_APP = "off"
+      # leaves it out.
       - name: Build the notification helper
-        if: runner.os == 'macOS' && vars.RUNNER_NOTIFIER_APP == 'on'
+        if: runner.os == 'macOS' && vars.RUNNER_NOTIFIER_APP != 'off'
         env:
           TARGET: ${{ matrix.target }}
         run: |

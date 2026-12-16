@@ -124,6 +124,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "/local-runs/notifications/test",
         "dash::notify_test",
     ),
+    ("GET", "/local-runs/inbox", "dash::inbox"),
+    ("POST", "/local-runs/inbox/read", "dash::inbox_read"),
     ("GET", "/local-runs/push/key", "dash::push_key"),
     (
         "POST",

@@ -394,6 +394,11 @@ pub fn setup(args: &[String]) -> i32 {
             ),
         }
     }
+    // The first notification while the person is here, so the OS asks to
+    // allow them now rather than when a run needs them.
+    if std::env::var("CODERHELM_NOTIFY").as_deref() != Ok("off") {
+        println!("{}", crate::notify::first_run());
+    }
     println!("\nReady. Tickets assigned to you with the CoderHelm label now run here.");
     println!("Turn it off any time: coderhelm pause");
     0
