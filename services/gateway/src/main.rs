@@ -1252,6 +1252,11 @@ fn build_app(state: Arc<AppState>) -> Router {
             get(routes::voyages::list_voyages).post(routes::voyages::create_voyage),
         )
         .route("/voyages/templates", get(routes::voyages::list_templates))
+        .route("/voyages/people", get(routes::voyages::list_people))
+        .route(
+            "/voyages/:voyage_id/assignment",
+            post(routes::voyages::answer_assignment),
+        )
         .route("/voyages/priority", put(routes::voyages::set_priority))
         .route("/voyages/:voyage_id", get(routes::voyages::get_voyage))
         .route("/voyages/:voyage_id/say", post(routes::voyages::say))

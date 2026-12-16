@@ -137,8 +137,12 @@ pub fn restart() {
     }
 }
 
-/// Stops and removes the unit.
+/// Stops and removes the unit (not with `CODERHELM_NO_UNIT`, as tests run
+/// it beside a real runner).
 pub fn uninstall() {
+    if std::env::var_os("CODERHELM_NO_UNIT").is_some() {
+        return;
+    }
     if cfg!(target_os = "macos") {
         // SAFETY: getuid has no preconditions.
         let uid = unsafe { libc::getuid() };

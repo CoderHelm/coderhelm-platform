@@ -870,12 +870,20 @@ exit 0
         self.runner_at(&runner_bin(), args)
     }
 
-    /// The runner at `bin` (an installed copy), as `runner`.
+    /// The runner at `bin` (an installed copy), as `runner`. Its PATH
+    /// starts with this home's ~/.local/bin, as a person's often does, so
+    /// the runner's PATH check (runner/src/onpath.rs) links an installed
+    /// copy there and never into a shared folder of the machine running
+    /// the tests (/opt/homebrew/bin).
     fn runner_at(&self, bin: &Path, args: &[&str]) -> Command {
         let mut c = Command::new(bin);
-        let path = std::env::join_paths(std::iter::once(self.bin_dir()).chain(
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-        ))
+        let path = std::env::join_paths(
+            [self.home().join(".local/bin"), self.bin_dir()]
+                .into_iter()
+                .chain(std::env::split_paths(
+                    &std::env::var_os("PATH").unwrap_or_default(),
+                )),
+        )
         .unwrap();
         c.args(args)
             .env_clear()
@@ -1760,11 +1768,14 @@ impl World {
     /// The install command a person pastes, `curl ... | sh -s -- --server
     /// ...`, in a new terminal window (a pseudo-terminal from `script`):
     /// Priya allows the machine when the consent link shows, and presses
-    /// Enter at each question. The terminal's whole output comes back.
+    /// Enter at each question. Then, in that same shell, with nothing
+    /// sourced, she types `coderhelm --version`. The shell's PATH is an
+    /// ordinary one, with ~/.local/bin (not made yet) first and no
+    /// ~/.coderhelm/bin. The terminal's whole output comes back.
     async fn install(&self) -> Installed {
         let real_curl = on_path("curl").expect("curl is installed");
         let line = format!(
-            "curl -fsSL {}{} | sh -s -- --server https://coderhelm.larkspur.example",
+            "curl -fsSL {}{} | sh -s -- --server https://coderhelm.larkspur.example && coderhelm --version",
             self.server,
             super::runner::INSTALL_PATH
         );
@@ -1775,7 +1786,8 @@ impl World {
             c.args(["-qec", &line, "/dev/null"]);
         }
         let path = format!(
-            "{}:{}:/usr/bin:/bin:/usr/sbin:/sbin",
+            "{}/.local/bin:{}:{}:/usr/bin:/bin:/usr/sbin:/sbin",
+            self.home().display(),
             self.tools_dir().display(),
             self.bin_dir().display()
         );
@@ -1925,7 +1937,9 @@ impl World {
 /// - print a consent link that is a dashboard page;
 /// - sign Claude in on the terminal's own device (the stand-in fails on a
 ///   pipe or the /dev/tty alias, as Claude Code does on macOS);
-/// - leave `coderhelm` on PATH for new shells, with nothing to paste;
+/// - leave `coderhelm` running by name in the same shell that ran the
+///   command, with nothing sourced (`&& coderhelm --version`), and on PATH
+///   for new shells, with nothing to paste;
 /// - ask for no second sign-in when run again;
 /// - end with `coderhelm status` saying Ready.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1976,6 +1990,35 @@ async fn the_install_command_works_in_a_new_terminal() {
         "{said}"
     );
     assert!(!said.contains("Add the runner to your PATH"), "{said}");
+    assert!(!said.contains("paste"), "{said}");
+
+    // The same terminal runs it: the shell that ran `curl ... | sh` typed
+    // `coderhelm --version` with nothing sourced.
+    let version = String::from_utf8_lossy(
+        &Command::new(runner_bin())
+            .arg("--version")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    assert!(
+        said.lines().any(|l| l.trim() == version),
+        "the same shell ran {version:?}:\n{said}"
+    );
+    let linked = w.home().join(".local/bin");
+    assert!(
+        said.contains(&format!(
+            "Linked coderhelm into {}, so it runs in this terminal now.",
+            linked.display()
+        )),
+        "{said}"
+    );
+    assert_eq!(
+        std::fs::read_link(linked.join("coderhelm")).ok(),
+        Some(w.home().join(".coderhelm/bin/coderhelm"))
+    );
 
     // New terminals find it.
     let installed = w.home().join(".coderhelm/bin/coderhelm");
@@ -2004,6 +2047,12 @@ async fn the_install_command_works_in_a_new_terminal() {
     assert_eq!(w.logins().len(), 1, "no second sign-in:\n{}", again.out);
     assert!(
         !again.out.contains("Added coderhelm to PATH"),
+        "{}",
+        again.out
+    );
+    assert!(!again.out.contains("Linked"), "{}", again.out);
+    assert!(
+        again.out.lines().any(|l| l.trim() == version),
         "{}",
         again.out
     );

@@ -1,0 +1,64 @@
+name: CodeQL
+
+# CodeQL code scanning, written out so a pull request that changes only the
+# dashboard pin (selfhost/versions.json: one commit SHA, no code) runs no
+# analysis; the Rust one takes most of an hour. Everything else matches the
+# default setup it replaces: the same languages, the default query suite
+# and threat model, no build (build-mode none), on pull requests to main,
+# every push to main and once a week.
+#
+# GitHub refuses an analysis from a workflow while the repository's default
+# setup is on, so every job here waits for the variable CODEQL_ADVANCED
+# (Settings, Secrets and variables, Actions, Variables) to be "true", set
+# after default setup is switched off (Settings, Code security, CodeQL
+# analysis: Switch to advanced). Until then the jobs report skipped and the
+# default setup keeps scanning.
+#
+# merge_group: the merge queue's commits report the same check names
+# (.github/scripts/check_workflows.py), skipped like the default setup,
+# which never analyzed them: the pull request and the push to main do.
+on:
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - selfhost/versions.json
+  push:
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
+  schedule:
+    - cron: "41 4 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    if: ${{ vars.CODEQL_ADVANCED == 'true' && github.event_name != 'merge_group' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, javascript-typescript, python, rust]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}

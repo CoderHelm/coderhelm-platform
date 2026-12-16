@@ -295,7 +295,27 @@ async function transition(v, { requestJira, route }) {
   return done({});
 }
 
-const OPS = { check, search, get, create, link, transitions, transition };
+/**
+ * Sets the issue's assignee to a person's Jira account (`account_id`), or
+ * clears it (`account_id` null). Jira notifies the person itself. The app
+ * needs "Assign work items" in the project and the person must be assignable;
+ * Jira's own refusal is passed back as it is.
+ */
+async function assign(v, { requestJira, route }) {
+  const key = String(v.key || "");
+  if (!KEY.test(key)) return refused(400, "not an issue key");
+  const id = v.account_id == null ? null : String(v.account_id);
+  if (id !== null && !/^[A-Za-z0-9:_-]{6,128}$/.test(id)) return refused(400, "not a Jira account id");
+  const res = await requestJira(route`/rest/api/3/issue/${key}/assignee`, {
+    method: "PUT",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({ accountId: id }),
+  });
+  if (!res.ok) return fromJira(res);
+  return done({});
+}
+
+const OPS = { check, search, get, create, link, transitions, transition, assign };
 
 /** Answers one `voyage` operation. */
 async function voyageOp(v, deps) {
