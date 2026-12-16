@@ -1782,9 +1782,19 @@ mod tests {
         home::ensure().unwrap();
         let root = home::user_home();
         let (clone, _) = persons_clone(&root);
-        let found = find_clones(&["larkspur/checkout".into()], &[root.clone()], 4, false);
+        let found = find_clones(
+            &["larkspur/checkout".into()],
+            std::slice::from_ref(&root),
+            4,
+            false,
+        );
         assert_eq!(found["larkspur/checkout"], vec![clone.clone()]);
-        let f = found_for("larkspur/checkout", &[clone.clone()], None, false);
+        let f = found_for(
+            "larkspur/checkout",
+            std::slice::from_ref(&clone),
+            None,
+            false,
+        );
         assert_eq!(f.clones[0].path, "~/code/checkout");
         assert_eq!(f.clones[0].branch, "main");
         assert_eq!(f.clones[0].uncommitted, 1);
