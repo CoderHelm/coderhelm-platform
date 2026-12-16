@@ -30,6 +30,45 @@ pub struct Ctx<'a> {
     pub team_rules: &'a [Rule],
     /// New ids (tests make them predictable).
     pub new_id: &'a (dyn Fn() -> String + Sync),
+    /// The caller's user id (`USER#...`).
+    pub me_id: String,
+    /// The team's members, for giving items to people.
+    pub members: &'a [common::voyage_assign::Member],
+}
+
+/// The member a word names: their user id, or their name.
+fn member<'m>(ctx: &'m Ctx, who: &str) -> Option<&'m common::voyage_assign::Member> {
+    let who = who.trim();
+    ctx.members.iter().find(|m| m.id == who).or_else(|| {
+        ctx.members
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(who))
+    })
+}
+
+/// Gives an item to `who` by name (the older ops), through the same rules
+/// as `assign` when `who` is a member; a name nobody on the team has is
+/// kept as words (a tracker's outside person).
+fn give_by_name(i: &mut Item, who: &str, ctx: &Ctx) {
+    let who = who.trim();
+    let by = common::voyage_assign::Actor {
+        id: ctx.me_id.clone(),
+        name: ctx.my_name.clone(),
+    };
+    match member(ctx, who) {
+        Some(m) if !who.is_empty() => {
+            let _ = common::voyage_assign::assign(i, Some(m), None, &by, &ctx.now);
+        }
+        _ => {
+            if i.assignee != who {
+                i.assigned_by = ctx.my_name.clone();
+                i.assigned_by_id = ctx.me_id.clone();
+                i.assignee_id.clear();
+                i.accept = Default::default();
+            }
+            i.assignee = who.to_string();
+        }
+    }
 }
 
 /// What one edit did.
@@ -252,6 +291,14 @@ fn new_item(v: &Voyage, ctx: &Ctx, milestone: &str, title: &str, origin: &str) -
         run_where: None,
         run_where_by: String::new(),
         assigned_by: String::new(),
+        assignee_id: String::new(),
+        assigned_by_id: String::new(),
+        assigned_at: String::new(),
+        accept: Default::default(),
+        accept_print: String::new(),
+        answered_at: String::new(),
+        decline_reason: String::new(),
+        told_at: String::new(),
         tracker: None,
         assignee: String::new(),
         state: if planning(v.state) {
@@ -598,11 +645,39 @@ fn apply_inner(v: &mut Voyage, op: &EditOp, ctx: &Ctx) -> Result<Applied, String
                 let i = &mut v.items[k];
                 i.run_where = Some(*run_where);
                 if let Some(who) = assignee {
-                    if i.assignee != who.trim() {
-                        i.assigned_by = ctx.my_name.clone();
-                    }
-                    i.assignee = who.trim().to_string();
+                    give_by_name(i, who, ctx);
                 }
+            }
+        }
+        EditOp::Assign { items, to, how } => {
+            let to = match to.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                None => None,
+                Some(t) => Some(member(ctx, t).ok_or_else(|| {
+                    "That person isn't on this team. Only members can be given items.".to_string()
+                })?),
+            };
+            let mut ks = Vec::new();
+            for r in items {
+                ks.push(item_ref(v, r)?);
+            }
+            let by = common::voyage_assign::Actor {
+                id: ctx.me_id.clone(),
+                name: ctx.my_name.clone(),
+            };
+            // All or nothing: check every item first.
+            for &k in &ks {
+                let mut probe = v.items[k].clone();
+                common::voyage_assign::assign(&mut probe, to, *how, &by, &ctx.now)?;
+            }
+            for &k in &ks {
+                let i = &mut v.items[k];
+                let done = common::voyage_assign::assign(i, to, *how, &by, &ctx.now)?;
+                let mut text = done.text;
+                if let Some(from) = done.moved_from {
+                    text.push_str(&format!(" (was {from})"));
+                }
+                a.decisions
+                    .push((DecisionKind::Assignment, text, vec![i.id.clone()]));
             }
         }
         EditOp::Update { item, patch } => {
@@ -664,10 +739,7 @@ fn apply_inner(v: &mut Voyage, op: &EditOp, ctx: &Ctx) -> Result<Applied, String
                 i.size = s;
             }
             if let Some(who) = &patch.assignee {
-                if i.assignee != who.trim() {
-                    i.assigned_by = ctx.my_name.clone();
-                }
-                i.assignee = who.trim().to_string();
+                give_by_name(i, who, ctx);
                 if i.run_where == Some(RunWhere::Machine)
                     && !ctx.me.iter().any(|m| m.eq_ignore_ascii_case(who.trim()))
                 {
@@ -931,7 +1003,86 @@ mod tests {
             now: "2026-12-14T09:00:00Z".into(),
             team_rules: rules,
             new_id: ids,
+            me_id: "USER#dana".into(),
+            members: team(),
         }
+    }
+
+    fn team() -> &'static [common::voyage_assign::Member] {
+        use common::voyage_assign::Member;
+        Box::leak(Box::new(vec![
+            Member {
+                id: "USER#dana".into(),
+                name: "Dana Ortiz".into(),
+                role_level: 1,
+                github_linked: true,
+            },
+            Member {
+                id: "USER#sam".into(),
+                name: "Sam Lee".into(),
+                role_level: 1,
+                github_linked: true,
+            },
+            Member {
+                id: "USER#vi".into(),
+                name: "Vi Reader".into(),
+                role_level: 0,
+                github_linked: false,
+            },
+        ]))
+    }
+
+    #[test]
+    fn assigning_someone_else_is_a_request_logged_as_a_decision() {
+        use common::voyage::Accept;
+        let mut v = sample();
+        let ids = counter();
+        let c = ctx(&[], &ids);
+        let op = EditOp::Assign {
+            items: vec!["1.1".into(), "1.2".into()],
+            to: Some("USER#sam".into()),
+            how: Some(RunWhere::Machine),
+        };
+        let a = apply(&mut v, &op, &c).unwrap();
+        assert_eq!(v.items[0].accept, Accept::Pending);
+        assert_eq!(v.items[0].assignee_id, "USER#sam");
+        assert_eq!(v.items[0].run_where_by, "USER#dana");
+        assert_eq!(a.decisions.len(), 2);
+        assert_eq!(a.decisions[0].0, DecisionKind::Assignment);
+        assert_eq!(
+            a.decisions[0].1,
+            "1.1 to Sam Lee, CoderHelm on Sam's machine (waits for their yes)"
+        );
+
+        // Herself: no request.
+        let op = EditOp::Assign {
+            items: vec!["2.1".into()],
+            to: Some("Dana Ortiz".into()),
+            how: Some(RunWhere::Cloud),
+        };
+        let a = apply(&mut v, &op, &c).unwrap();
+        assert_eq!(v.items[2].accept, Accept::None);
+        assert!(a.decisions[0].1.ends_with("(was Sam Lee)"));
+
+        // Not on the team, or a viewer: refused, nothing changed.
+        let before = v.clone();
+        let op = EditOp::Assign {
+            items: vec!["1.1".into(), "1.2".into()],
+            to: Some("USER#outsider".into()),
+            how: None,
+        };
+        assert!(apply(&mut v, &op, &c)
+            .unwrap_err()
+            .contains("isn't on this team"));
+        let op = EditOp::Assign {
+            items: vec!["1.1".into()],
+            to: Some("USER#vi".into()),
+            how: None,
+        };
+        assert!(apply(&mut v, &op, &c)
+            .unwrap_err()
+            .contains("can only read"));
+        assert_eq!(v, before);
     }
 
     fn counter() -> impl Fn() -> String + Sync {

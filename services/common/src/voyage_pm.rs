@@ -730,7 +730,108 @@ pub fn needs_you(v: &Voyage, f: &Facts, top: &[ItemStuck]) -> Vec<NeedsYou> {
         n.actions = vec![opt("review_proposal", "Review the proposal")];
         out.push(n);
     }
+    assignment_needs(v, f.now, &mut out, &blank);
     out
+}
+
+/// What assignments ask of people: the assignee's yes or no on each item
+/// someone gave them (`accept`); a no, to whoever gave it (`declined`); and
+/// a request unanswered for a working day or more, to the voyage's owner
+/// (`accept_waiting`).
+fn assignment_needs(
+    v: &Voyage,
+    now: i64,
+    out: &mut Vec<NeedsYou>,
+    blank: &dyn Fn(&str) -> NeedsYou,
+) {
+    use crate::voyage::Accept;
+    use crate::voyage_assign as va;
+    let now_s = chrono::DateTime::from_timestamp(now, 0)
+        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_default();
+    let fill = |n: &mut NeedsYou, i: &Item| {
+        n.item_id = i.id.clone();
+        n.item_key = i.key.clone();
+        n.item_title = i.title.clone();
+    };
+    for i in v
+        .items
+        .iter()
+        .filter(|i| !i.state.is_finished() && !i.assignee.is_empty())
+    {
+        let how = va::how_words(i.runs_where(&v.settings), &i.assignee);
+        let by = if i.assigned_by.is_empty() {
+            "Someone".to_string()
+        } else {
+            i.assigned_by.clone()
+        };
+        match va::answer_now(i) {
+            Accept::Pending => {
+                let mut n = blank("accept");
+                fill(&mut n, i);
+                n.title = if va::changed_since_yes(i) {
+                    format!("{} changed since you accepted it", i.title)
+                } else {
+                    format!("{by} gave you {}", i.title)
+                };
+                n.text = match i.runs_where(&v.settings) {
+                    RunWhere::Machine | RunWhere::Assignee => format!(
+                        "{how}. It runs on your machine, with your Claude plan, only after you accept; your machine settings still decide."
+                    ),
+                    RunWhere::Person => "By hand: CoderHelm wrote the brief, you do the work and open the pull request.".into(),
+                    _ => "CoderHelm in the cloud: nothing of yours is used. You own it and review it.".into(),
+                };
+                n.when = match ts(&i.assigned_at) {
+                    0 => String::new(),
+                    at => format!("given {}", ago(at, now)),
+                };
+                n.actions = vec![opt("answer", "Accept or decline")];
+                n.waits_on = i.assignee.clone();
+                out.push(n.clone());
+                if va::working_days_since(&i.assigned_at, &now_s) >= 1 {
+                    let mut w = blank("accept_waiting");
+                    fill(&mut w, i);
+                    w.title = format!("{} hasn't answered yet", i.assignee);
+                    w.text = format!(
+                        "{} waits for their yes. Nothing of theirs runs until then.",
+                        i.key
+                    );
+                    w.when = n.when.clone();
+                    w.actions = vec![
+                        opt("run_cloud", "Run it in the cloud"),
+                        opt("reassign", "Give it to someone else"),
+                    ];
+                    w.waits_on = v.owner_name.clone();
+                    out.push(w);
+                }
+            }
+            Accept::Declined => {
+                let mut n = blank("declined");
+                fill(&mut n, i);
+                n.title = format!("{} declined {}", i.assignee, i.title);
+                n.text = if i.decline_reason.is_empty() {
+                    "It needs someone else.".into()
+                } else {
+                    format!("\u{201c}{}\u{201d}", i.decline_reason)
+                };
+                n.when = match ts(&i.answered_at) {
+                    0 => String::new(),
+                    at => ago(at, now),
+                };
+                n.actions = vec![
+                    opt("reassign", "Give it to someone else"),
+                    opt("run_cloud", "Run it in the cloud"),
+                ];
+                n.waits_on = if i.assigned_by.is_empty() {
+                    v.owner_name.clone()
+                } else {
+                    i.assigned_by.clone()
+                };
+                out.push(n);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The needs-you entries the tracker sync raised (`conflict`,
@@ -1514,6 +1615,9 @@ pub fn foryou_items(
                 "budget" => "Voyage budget reached",
                 "conflict" => "Tracker conflict",
                 "scope_proposal" => "Scope proposal",
+                "accept" => "Given to you",
+                "declined" => "Declined in a voyage",
+                "accept_waiting" => "Waits for a yes",
                 _ => "Voyage",
             };
             let group = if n.kind == "stuck" { "fix" } else { "asks" };

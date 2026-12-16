@@ -146,6 +146,20 @@ pub enum RunWhere {
     Ask,
 }
 
+/// The assignee's answer to an assignment someone else made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Accept {
+    /// Nothing to answer: unassigned, self-assigned, or from before.
+    #[default]
+    None,
+    /// Waits for the assignee's yes.
+    Pending,
+    Accepted,
+    /// Declined: the item went back to whoever assigned it.
+    Declined,
+}
+
 /// Which plans wait for a yes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -834,6 +848,40 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schema(example = json!("Alex Kim"))]
     pub assigned_by: String,
+    /// The assignee as a member's user id (`USER#...`); empty for someone
+    /// who isn't on the team (a tracker's outside assignee) or not yet known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("USER#dana"))]
+    pub assignee_id: String,
+    /// Who set the assignee, as a user id.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("USER#priya"))]
+    pub assigned_by_id: String,
+    /// When the assignee was set (RFC 3339).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("2026-12-15T09:12:00Z"))]
+    pub assigned_at: String,
+    /// The assignee's answer to someone else's assignment.
+    #[serde(default)]
+    pub accept: Accept,
+    /// What the assignee said yes to: the fingerprint of the item's brief,
+    /// checks, files and repository when they accepted
+    /// (`voyage_assign::fingerprint`). An edit after that asks again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("5f1c2a9e0b7d3c44"))]
+    pub accept_print: String,
+    /// When they answered.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("2026-12-15T10:02:00Z"))]
+    pub answered_at: String,
+    /// Why they declined, in their words.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("Not my area: Ana wrote useDefaultAddress."))]
+    pub decline_reason: String,
+    /// When the assignee was told about the request (one message a batch).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("2026-12-15T09:20:00Z"))]
+    pub told_at: String,
     /// State.
     #[serde(default)]
     pub state: ItemState,
@@ -987,6 +1035,8 @@ pub enum DecisionKind {
     Replan,
     ForecastOverruled,
     Drop,
+    /// An item given to someone, or their yes or no.
+    Assignment,
 }
 
 /// One entry of the decisions log: who, when, what it affected.
@@ -1510,6 +1560,11 @@ pub struct Voyage {
     #[serde(default)]
     #[schema(example = json!(["edit", "autorun"]))]
     pub can: Vec<String>,
+    /// The caller's user id, so a page knows which items are theirs to
+    /// answer (`assignee_id`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("USER#dana"))]
+    pub viewer: String,
     /// Created at.
     #[schema(example = json!("2026-12-07T14:02:11Z"))]
     pub created_at: String,

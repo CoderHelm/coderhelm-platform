@@ -5108,6 +5108,10 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "accept_voyage_items": {
+            "type": "boolean",
+            "description": "\"Accept voyage items others give me\": a standing yes to items a\nteammate assigns them, so they don't answer each one. Their machine\nsettings still decide where and when. Off unless they turn it on."
           }
         }
       },
