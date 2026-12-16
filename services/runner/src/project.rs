@@ -317,7 +317,7 @@ pub fn clone_ok(path: &Path, repo: &str) -> bool {
 
 fn clone_found(path: &Path, repo: &str, deep: bool) -> CloneFound {
     let l = label(path);
-    let protected = pj::protected_path(&l);
+    let protected = privacy_folder_of(path).is_some();
     let gone = !clone_ok(path, repo);
     let mut c = CloneFound {
         path: l,
@@ -1341,6 +1341,14 @@ fn copy_into(src: &Path, dst: &Path, from: &str, to: &str) -> std::io::Result<()
     Ok(())
 }
 
+/// The macOS privacy folder (Documents, Desktop, Downloads) a clone sits
+/// in, if any (`crate::facts::privacy_folder`): a background process
+/// reading it can bring up a dialog nobody answers.
+pub fn privacy_folder_of(path: &Path) -> Option<&'static str> {
+    crate::facts::privacy_folder(path, &person_home())
+        .or_else(|| pj::protected_path(&label(path)).then_some("a guarded folder"))
+}
+
 /// The environment the production check reads before setup: Claude's,
 /// and the person's whole shell when the round uses it (setup and the
 /// runner's fetches see all of it).
@@ -2012,6 +2020,34 @@ mod tests {
         remember_brought("run_7", &[]);
         assert!(brought_of("run_7").is_empty());
         assert!(brought_of("../x").is_empty());
+    }
+
+    #[test]
+    fn a_clone_in_a_privacy_folder_is_flagged_and_left_to_the_terminal() {
+        let h = home::testenv::home("proj-priv");
+        let uh = user_home(&h);
+        let docs = uh.join("Documents").join("code").join("checkout");
+        std::fs::create_dir_all(&docs).unwrap();
+        git_in(&docs, &["init", "-q", "-b", "main"]);
+        git_in(
+            &docs,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/larkspur/checkout.git",
+            ],
+        );
+        assert_eq!(privacy_folder_of(&docs), Some("Documents"));
+        assert!(clone_found(&docs, "larkspur/checkout", false).protected);
+        assert_eq!(privacy_folder_of(&uh.join("code")), None);
+        // The background service never walks in; the terminal's scan does.
+        let repos = vec!["larkspur/checkout".to_string()];
+        assert!(find_clones(&repos, &scan_roots(false), 4, false).is_empty());
+        assert_eq!(
+            find_clones(&repos, &scan_roots(true), 4, true)["larkspur/checkout"],
+            vec![docs]
+        );
     }
 
     #[test]

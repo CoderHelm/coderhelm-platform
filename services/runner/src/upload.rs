@@ -13,7 +13,7 @@ use crate::git::{self, GitError};
 /// The commits since `base_sha`, folded to at most
 /// [`upload::MAX_COMMITS`] (later ones merge into the last kept commit).
 pub fn commits(worktree: &Path, base_sha: &str) -> Result<Vec<UploadCommit>, GitError> {
-    commits_without(worktree, base_sha, &[])
+    commits_to(worktree, base_sha, "HEAD")
 }
 
 /// [`commits`], leaving out every path that is, or is inside, one of the
@@ -24,7 +24,26 @@ pub fn commits_without(
     base_sha: &str,
     brought: &[String],
 ) -> Result<Vec<UploadCommit>, GitError> {
-    let shas = git::commits_since(worktree, base_sha)?;
+    commits_to_without(worktree, base_sha, "HEAD", brought)
+}
+
+/// [`commits`] up to `tip` (a checkpoint's snapshot) instead of HEAD.
+pub fn commits_to(
+    worktree: &Path,
+    base_sha: &str,
+    tip: &str,
+) -> Result<Vec<UploadCommit>, GitError> {
+    commits_to_without(worktree, base_sha, tip, &[])
+}
+
+/// [`commits_to`] without the brought files.
+pub fn commits_to_without(
+    worktree: &Path,
+    base_sha: &str,
+    tip: &str,
+    brought: &[String],
+) -> Result<Vec<UploadCommit>, GitError> {
+    let shas = git::commits_between(worktree, base_sha, tip)?;
     let mut out: Vec<UploadCommit> = Vec::new();
     for sha in &shas {
         let mut files = Vec::new();
