@@ -17,6 +17,8 @@ pub const HELP: &str =
   coderhelm status [--json] [--follow] [--repo owner/name]
   coderhelm pause | resume
   coderhelm start <ticket>      say yes to a ticket waiting to start here
+  coderhelm asks                what runs are asking you to allow
+  coderhelm allow <ask> once|always|deny   answer one
   coderhelm fix                 each problem with its fix
   coderhelm claude-login        sign in Claude for CoderHelm runs again
   coderhelm update [--rollback] check and apply a verified update now

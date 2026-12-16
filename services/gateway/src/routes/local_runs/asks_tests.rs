@@ -1,0 +1,217 @@
+//! Permission asks against the AWS stand-in: a held round asks, only its
+//! person answers, "always" writes the person's own lists (bounded by the
+//! team for commands), a learned host can't be allowed once, and the next
+//! poll carries the host. Invented data only.
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::{Extension, Json};
+use runner_api::asks::{AskAnswer, AskAnswerBody, AskKind, AskPost};
+use runner_api::run::ClaimRequest;
+
+use super::asks;
+use super::runner;
+use super::tests::{bearer, beat, claims, enrol, poll, read, seed_run, setup, PRIYA, SAM};
+
+#[tokio::test]
+async fn a_round_asks_its_person_and_always_writes_their_lists() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    seed_run(&f, &state, "RUN7", "SHOP-418").await;
+    let (_, v) = poll(&state, &tok, beat()).await;
+    let offer = v["offers"][0].clone();
+    let (s, claimed) = read(
+        runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN7".into()),
+            Json(ClaimRequest {
+                offer_id: offer["offer_id"].as_str().unwrap().into(),
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{claimed}");
+    let epoch = claimed["epoch"].as_u64().unwrap();
+    let post = |kind, subject: &str, learned| AskPost {
+        round: 1,
+        epoch,
+        kind,
+        subject: subject.into(),
+        learned,
+    };
+
+    // A stale epoch is refused.
+    let (s, _) = read(
+        asks::ask(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN7".into()),
+            Json(AskPost {
+                epoch: epoch + 5,
+                ..post(AskKind::Command, "pnpm test:e2e", false)
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+
+    let (s, cmd) = read(
+        asks::ask(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN7".into()),
+            Json(post(AskKind::Command, "pnpm  test:e2e", false)),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{cmd}");
+    assert_eq!(cmd["subject"], "pnpm test:e2e");
+    assert_eq!(cmd["answer"], "pending");
+    assert_eq!(cmd["can_always"], true);
+    let cmd_id = cmd["ask_id"].as_str().unwrap().to_string();
+
+    // A secret is never kept.
+    let (s, _) = read(
+        asks::ask(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN7".into()),
+            Json(post(
+                AskKind::Command,
+                "export TOKEN=q8Xr2LmZ7vNw4KpT9sYb3HcJ",
+                false,
+            )),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // Someone else can't answer.
+    let (s, _) = read(
+        asks::run_answer(
+            State(state.clone()),
+            Extension(claims(SAM, "member", None)),
+            Path(("RUN7".into(), cmd_id.clone())),
+            Json(AskAnswerBody {
+                answer: AskAnswer::Always,
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // "Always" on a command the team's list doesn't hold: allowed once,
+    // and said.
+    let (s, a) = read(
+        asks::run_answer(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+            Path(("RUN7".into(), cmd_id.clone())),
+            Json(AskAnswerBody {
+                answer: AskAnswer::Always,
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    assert_eq!(a["answer"], "once");
+    assert!(a["note"].as_str().unwrap().contains("team's list"));
+
+    // The round reads it.
+    let (_, a) = read(
+        asks::ask_status(
+            State(state.clone()),
+            bearer(&tok),
+            Path(("RUN7".into(), cmd_id.clone())),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(a["answer"], "once");
+
+    // A host the sandbox refused: learned, no "once", "always" writes it.
+    let (_, host) = read(
+        asks::ask(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN7".into()),
+            Json(post(AskKind::Domain, "npm.registry.larkspur.example", true)),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(host["learned"], true);
+    let host_id = host["ask_id"].as_str().unwrap().to_string();
+    // The same host again in the round is the same ask.
+    let (_, again) = read(
+        asks::ask(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN7".into()),
+            Json(post(AskKind::Domain, "npm.registry.larkspur.example", true)),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(again["ask_id"], host["ask_id"]);
+    let answer = |choice| {
+        let state = state.clone();
+        let id = host_id.clone();
+        async move {
+            read(
+                asks::run_answer(
+                    State(state),
+                    Extension(claims(PRIYA, "member", Some("priya-raman"))),
+                    Path(("RUN7".into(), id)),
+                    Json(AskAnswerBody { answer: choice }),
+                )
+                .await,
+            )
+            .await
+        }
+    };
+    let (s, _) = answer(AskAnswer::Once).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, a) = answer(AskAnswer::Always).await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    assert_eq!(a["answer"], "always");
+    let (s, _) = answer(AskAnswer::Deny).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "answered once only");
+
+    // The next poll carries the host for this machine and repository.
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(
+        v["person"]["allowed_domains"][0]["host"], "npm.registry.larkspur.example",
+        "{v}"
+    );
+
+    // The person's list on Your machine, newest first.
+    let (_, mine) = read(
+        asks::my_asks(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(mine["asks"].as_array().unwrap().len(), 2);
+    // A production-looking host can't be added for good.
+    let (_, prod) = read(
+        asks::ask(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN7".into()),
+            Json(post(AskKind::Domain, "db.prod.larkspur.example", true)),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(prod["can_always"], false);
+}

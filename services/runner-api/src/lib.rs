@@ -35,7 +35,10 @@
 //! - [`repro`]: the brief a CI fix round reproduces the failing check from.
 //! - [`commands`]: the first words no allowed command may start with.
 //! - [`summary`]: the words a fix round's tasks may carry.
+//! - [`asks`]: permission asks: what a run may do that its rules don't
+//!   already allow, put to the person.
 
+pub mod asks;
 pub mod brain;
 pub mod commands;
 pub mod data;

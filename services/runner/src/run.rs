@@ -609,7 +609,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         if !own_pick.is_empty() {
             own.apply(&mut s);
         }
-        s
+        // Permission asks: what the rules don't settle is put to the
+        // person, with their own hosts for this repository allowed.
+        profile::with_asks(s, &asks_domains(ctx, &b.repo))
     };
     let nonce = hex::encode(rand::random::<[u8; 16]>());
     let settings_file = run_dir.join("settings.json");
@@ -657,6 +659,16 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         l.lock().unwrap_or_else(|e| e.into_inner()).services = Some(svc.clone());
     }
 
+    // Who asks the person what the rules don't settle (`crate::asks`).
+    let asker = Arc::new(crate::asks::Asker::new(
+        ctx.api.clone(),
+        &ctx.device_id,
+        &c.run_id,
+        c.round,
+        shared.clone(),
+    ));
+    let refused_seen = Mutex::new(Vec::<String>::new());
+
     // The MCP bridge.
     let (seen_tx, seen_rx) = mpsc::channel();
     let bridge = mcp::serve(
@@ -669,6 +681,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             services: services.clone(),
             my_db: my_db.clone(),
             local: local.clone(),
+            asker: Some(asker.clone()),
         },
     );
     if bridge.is_err() {
@@ -690,15 +703,19 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     // starts (outside Claude's sandbox, run by the runner).
     let toolchains_installed = own.toolchain_install && setup::mise_install(&worktree, &ctx.cfg);
     let mut cmd = Command::new(&bin);
-    cmd.args(prof.args(&settings_file, &mcp_file, prompt::PROMPT_LINE))
-        .args(own.args())
-        .current_dir(&worktree)
-        .env_clear()
-        .envs(profile::claude_env(&ctx.cfg))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+    cmd.args(profile::ask_args(prof.args(
+        &settings_file,
+        &mcp_file,
+        prompt::PROMPT_LINE,
+    )))
+    .args(own.args())
+    .current_dir(&worktree)
+    .env_clear()
+    .envs(profile::claude_env(&ctx.cfg))
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .process_group(0);
     let mut child = match cmd.spawn() {
         Ok(ch) => ch,
         Err(_) => {
@@ -766,6 +783,8 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     let mut asked_at: Option<Instant> = None;
     let mut stopped: Option<End> = None;
     let mut eof = false;
+    // Permission asks waiting on the person: the stall timer waits too.
+    let mut asks_waiting = 0u32;
 
     loop {
         let minutes = (started.elapsed().as_secs() / 60) as u32;
@@ -773,6 +792,10 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             Ok(line) => {
                 own_usage.feed(&line);
                 crate::runlog::raw(&c.run_id, &line);
+                // A host the sandbox refused becomes an ask for later runs.
+                for host in crate::asks::refused_hosts(&line) {
+                    asker.learned_domain(&host, &refused_seen);
+                }
                 for item in parser.feed(&line, minutes) {
                     if item.progress {
                         last_progress = Instant::now();
@@ -817,6 +840,20 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                     last_progress = Instant::now();
                     ob.push(sum, true);
                 }
+                mcp::Seen::Waiting(w) => match w {
+                    crate::asks::Waiting::Asked(line) => {
+                        asks_waiting += 1;
+                        crate::runs::update(&c.run_id, |e| e.state = "asking".into());
+                        log::event("ask", &[("run", &c.run_id), ("line", &line)]);
+                    }
+                    crate::asks::Waiting::Settled(_) => {
+                        asks_waiting = asks_waiting.saturating_sub(1);
+                        if asks_waiting == 0 {
+                            crate::runs::update(&c.run_id, |e| e.state = "running".into());
+                        }
+                        last_progress = Instant::now();
+                    }
+                },
                 mcp::Seen::Asked(n) => {
                     asked = true;
                     asked_at.get_or_insert_with(Instant::now);
@@ -846,7 +883,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 "R-WALL-TIME",
                 Some(UploadKind::Checkpoint),
             ))
-        } else if last_progress.elapsed() > stall {
+        } else if asks_waiting == 0 && last_progress.elapsed() > stall {
             ob.push(
                 Summary::Stall {
                     minutes: (last_progress.elapsed().as_secs() / 60) as u32,
@@ -1049,6 +1086,16 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     ob.buffer.delete();
     cleanup(&worktree);
     end
+}
+
+/// The hosts the person lets runs reach for `repo` on this machine.
+fn asks_domains(ctx: &Ctx, repo: &str) -> Vec<String> {
+    ctx.person
+        .allowed_domains
+        .iter()
+        .filter(|d| d.on && d.repo.eq_ignore_ascii_case(repo))
+        .map(|d| d.host.clone())
+        .collect()
 }
 
 /// The round's services, when the grant covers its repository.

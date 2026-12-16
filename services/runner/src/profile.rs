@@ -493,6 +493,65 @@ impl RunProfile {
     }
 }
 
+/// The MCP tool Claude Code puts permission prompts to: the runner's own,
+/// answered by asking the person (`crate::asks`).
+pub const PROMPT_TOOL: &str = "mcp__coderhelm__permission_prompt";
+
+/// The run's settings with permission asks on: what the rules don't settle
+/// goes to [`PROMPT_TOOL`] instead of being denied without a word. The
+/// deny rules, the hard denials and the sandbox stay exactly as they are
+/// and are decided first, so nothing they block is ever asked about. The
+/// network list stays strict: Claude Code refuses a host outside it without
+/// consulting the prompt tool (checked with Claude Code 2.1.347), so a
+/// refused host becomes an ask for later runs instead (`crate::asks::
+/// refused_hosts`); the person's own hosts for this repository are added to
+/// the list. `AskUserQuestion` stays off: Claude asks through CoderHelm's
+/// `ask` tool.
+pub fn with_asks(mut s: Value, extra_domains: &[String]) -> Value {
+    s["permissions"]["defaultMode"] = json!("default");
+    s["permissions"]["denyInsteadOfPrompting"] = json!(false);
+    if let Some(d) = s["permissions"]["deny"].as_array_mut() {
+        d.push(json!("AskUserQuestion"));
+    }
+    if let Some(list) = s["sandbox"]["network"]["allowedDomains"].as_array_mut() {
+        for h in extra_domains {
+            let h = h.trim().to_ascii_lowercase();
+            if runner_api::asks::domain_refusal(&h).is_none() && !list.contains(&json!(h)) {
+                list.push(json!(h));
+            }
+        }
+    }
+    s
+}
+
+/// `claude`'s arguments with permission asks on: Manual mode, prompts to
+/// the host, and the host is [`PROMPT_TOOL`].
+pub fn ask_args(args: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len() + 2);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--permission-mode" => {
+                out.push(args[i].clone());
+                out.push("default".into());
+                i += 2;
+            }
+            "--permission-prompts" => {
+                out.push(args[i].clone());
+                out.push("host".into());
+                i += 2;
+            }
+            _ => {
+                out.push(args[i].clone());
+                i += 1;
+            }
+        }
+    }
+    out.push("--permission-prompt-tool".into());
+    out.push(PROMPT_TOOL.into());
+    out
+}
+
 /// The CoderHelm folder's own settings.json (`--setting-sources user` loads
 /// it): the template's fixed part, so a session started in that folder by
 /// hand gets the same denials.
@@ -915,6 +974,78 @@ mod tests {
         assert_eq!(env["HTTPS_PROXY"], "http://gw.corp.example:8080");
         assert_eq!(env["https_proxy"], "http://gw.corp.example:8080");
         assert_eq!(env["NODE_EXTRA_CA_CERTS"], "/opt/corp/ca.pem");
+    }
+
+    #[test]
+    fn asks_change_only_the_mode_and_the_network_list() {
+        let p = profile(&["npm test"], false);
+        let base = p.settings();
+        let s = with_asks(
+            base.clone(),
+            &[
+                "registry.larkspur.example".into(),
+                "169.254.169.254".into(),
+                "github.com".into(),
+            ],
+        );
+        assert_eq!(s["permissions"]["defaultMode"], "default");
+        assert_eq!(s["permissions"]["denyInsteadOfPrompting"], false);
+        assert_eq!(s["sandbox"]["network"]["strictAllowlist"], true);
+        // Every denial and every sandbox bound is still there.
+        let deny = strings(&s["permissions"]["deny"]);
+        for r in strings(&base["permissions"]["deny"]) {
+            assert!(deny.contains(&r), "asks dropped {r}");
+        }
+        assert!(deny.contains(&"AskUserQuestion".to_string()));
+        assert_eq!(s["permissions"]["allow"], base["permissions"]["allow"]);
+        assert_eq!(s["sandbox"]["filesystem"], base["sandbox"]["filesystem"]);
+        assert_eq!(s["sandbox"]["credentials"], base["sandbox"]["credentials"]);
+        assert_eq!(s["sandbox"]["allowUnsandboxedCommands"], false);
+        assert_eq!(s["disableAllHooks"], true);
+        assert_eq!(s["permissions"]["disableBypassPermissionsMode"], "disable");
+        let domains = strings(&s["sandbox"]["network"]["allowedDomains"]);
+        assert!(domains.contains(&"registry.larkspur.example".to_string()));
+        assert!(!domains.contains(&"169.254.169.254".to_string()));
+        assert_eq!(domains.iter().filter(|d| *d == "github.com").count(), 1);
+
+        let a = ask_args(p.args(Path::new("/s"), Path::new("/m"), "x")).join(" ");
+        assert!(a.contains("--permission-mode default"));
+        assert!(a.contains("--permission-prompts host"));
+        assert!(a.contains(&format!("--permission-prompt-tool {PROMPT_TOOL}")));
+        assert!(!a.contains("dontAsk"));
+        assert!(!a.contains("--permission-prompts none"));
+        assert!(!a.contains("dangerously"));
+    }
+
+    #[test]
+    fn a_brought_env_file_is_the_apps_never_claudes() {
+        // Claude's Read tool and its shell readers are denied the file.
+        let s = with_asks(profile(&[], false).settings(), &[]);
+        let deny = strings(&s["permissions"]["deny"]);
+        for r in [
+            "Read(**/.env*)",
+            "Read(//**/.env*)",
+            "Bash(cat .env*)",
+            "Bash(grep * .env*)",
+            "Bash(printenv)",
+        ] {
+            assert!(deny.contains(&r.to_string()), "missing deny {r}");
+        }
+        // A command the app runs, in the run's copy and with the run's
+        // environment, loads it as it does on the person's own machine.
+        let _h = crate::home::testenv::home("env_file");
+        let wt = crate::home::root().join("work").join("run_env");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".env"), "APP_DB_NAME=checkout_dev\n").unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", "set -a; . ./.env; printf %s \"$APP_DB_NAME\""])
+            .current_dir(&wt)
+            .env_clear()
+            .envs(claude_env(&crate::home::Config::default()))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "checkout_dev");
     }
 
     #[test]

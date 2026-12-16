@@ -34,6 +34,9 @@ pub enum Seen {
     /// `run_check`): its name, the first line of its answer, and whether
     /// it was an error. For the run's log on this machine only.
     Tool(String, String, bool),
+    /// A permission ask went to the person, or was settled
+    /// (`crate::asks`).
+    Waiting(crate::asks::Waiting),
 }
 
 /// Applies the run's rules to one JSON-RPC message from Claude: the answer
@@ -53,6 +56,9 @@ pub enum Decision {
     /// One of the runner's services tools: the daemon answers it itself,
     /// never the server, and never Claude's sandbox.
     Services(Value),
+    /// Claude Code's permission prompt (`profile::PROMPT_TOOL`): the
+    /// runner asks the person (`crate::asks`), never relayed as is.
+    Approve(Value),
 }
 
 fn rpc_error(id: &Value, code: i64, msg: &str) -> Value {
@@ -78,6 +84,9 @@ pub fn decide(msg: &Value) -> Decision {
             let name = msg["params"]["name"].as_str().unwrap_or("");
             if crate::services::is_tool(name) {
                 return Decision::Services(msg.clone());
+            }
+            if name == "permission_prompt" {
+                return Decision::Approve(msg.clone());
             }
             if name == runner_api::data::MY_DB_QUERY {
                 return Decision::MyDb(msg.clone());
@@ -203,6 +212,39 @@ pub struct Bridge {
     /// The round's local services, when the team and the person allow
     /// them for this repository on this machine.
     pub services: Option<Arc<Mutex<crate::services::Round>>>,
+    /// Who answers Claude Code's permission prompts: the round's asker,
+    /// when asks are on. Without one, every prompt is denied.
+    pub asker: Option<Arc<crate::asks::Asker>>,
+}
+
+/// The answer to a permission prompt: the person's, through the asker, or
+/// a denial when the round has none.
+pub fn approve_answer(msg: &Value, b: &Bridge) -> Value {
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let args = &msg["params"]["arguments"];
+    let (allow, words) = match &b.asker {
+        Some(a) => {
+            let seen = b.seen.clone();
+            a.answer(args, &move |w| {
+                let _ = seen.send(Seen::Waiting(w));
+            })
+        }
+        None => (false, "Nobody can answer on this run.".to_string()),
+    };
+    json!({"jsonrpc": "2.0", "id": id, "result": {"content": [
+        {"type": "text", "text": crate::asks::answer_text(allow, &words)}
+    ]}})
+}
+
+/// Adds the permission prompt tool to a `tools/list` answer when the round
+/// asks.
+pub fn with_prompt_tool(mut answer: Value, on: bool) -> Value {
+    if on {
+        if let Some(tools) = answer["result"]["tools"].as_array_mut() {
+            tools.push(crate::asks::tool_def());
+        }
+    }
+    answer
 }
 
 /// The answer to a services tool. Without services for the round, the
@@ -351,6 +393,7 @@ fn handle(reader: BufReader<UnixStream>, mut out: UnixStream, b: &Bridge) {
         let answer = match decide(&msg) {
             Decision::Answer(a) => a,
             Decision::Services(m) => Some(services_answer(&m, b.services.as_ref())),
+            Decision::Approve(m) => Some(approve_answer(&m, b)),
             Decision::MyDb(m) => {
                 let id = m.get("id").cloned().unwrap_or(Value::Null);
                 Some(match &b.my_db {
@@ -396,12 +439,15 @@ fn handle(reader: BufReader<UnixStream>, mut out: UnixStream, b: &Bridge) {
                             }
                         }
                         if m["method"] == "tools/list" {
-                            Some(with_my_db(
-                                with_services_tools(
-                                    with_local_tools(filter_tools(a), b.local.as_ref()),
-                                    b.services.is_some(),
+                            Some(with_prompt_tool(
+                                with_my_db(
+                                    with_services_tools(
+                                        with_local_tools(filter_tools(a), b.local.as_ref()),
+                                        b.services.is_some(),
+                                    ),
+                                    b.my_db.is_some(),
                                 ),
-                                b.my_db.is_some(),
+                                b.asker.is_some(),
                             ))
                         } else {
                             Some(a)
@@ -663,6 +709,7 @@ mod tests {
                 my_db: None,
                 local: None,
                 services: None,
+                asker: None,
             },
         )
         .unwrap();
