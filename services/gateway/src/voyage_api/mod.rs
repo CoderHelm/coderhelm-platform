@@ -435,73 +435,29 @@ pub async fn list(state: &Arc<AppState>, claims: &Claims, q: ListQuery) -> Res<V
     }))
 }
 
-/// The built-in templates.
+/// The voyage templates, as the API shows them.
 pub fn builtin_templates() -> Vec<VoyageTemplate> {
-    [
-        (
-            "new-endpoint-plus-ui",
-            "New endpoint plus UI",
-            "API, client, screen, e2e, docs: 5 to 8 items",
-        ),
-        (
-            "move-page-to-new-design",
-            "Move a page to the new design",
-            "Tokens, components, states, screenshots",
-        ),
-        (
-            "upgrade-dependency-across-repos",
-            "Upgrade a dependency across repos",
-            "One item per repo, in order",
-        ),
-    ]
-    .into_iter()
-    .map(|(id, title, text)| VoyageTemplate {
-        id: id.to_string(),
-        title: title.to_string(),
-        text: text.to_string(),
-        builtin: true,
-    })
-    .collect()
+    common::voyage_template::builtin()
+        .iter()
+        .map(|t| VoyageTemplate {
+            id: t.id.to_string(),
+            title: t.title.to_string(),
+            text: t.text.to_string(),
+            builtin: true,
+            milestones: t.milestones.clone(),
+            checks: t.checks.iter().map(|c| c.to_string()).collect(),
+            gates: common::voyage_template::gates(t),
+        })
+        .collect()
 }
 
-pub async fn templates(state: &Arc<AppState>, claims: &Claims) -> Res<TemplateList> {
-    let mut out = builtin_templates();
-    // The team's plan templates (Plans, Templates) work as voyage templates.
-    let rows = state
-        .dynamo
-        .query()
-        .table_name(&state.config.plans_table_name)
-        .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
-        .expression_attribute_values(
-            ":pk",
-            aws_sdk_dynamodb::types::AttributeValue::S(claims.team_id.clone()),
-        )
-        .expression_attribute_values(
-            ":p",
-            aws_sdk_dynamodb::types::AttributeValue::S("TEMPLATE#".into()),
-        )
-        .send()
-        .await
-        .map_err(internal)?;
-    for item in rows.items() {
-        let g = |k: &str| {
-            item.get(k)
-                .and_then(|v| v.as_s().ok())
-                .cloned()
-                .unwrap_or_default()
-        };
-        let id = g("template_id");
-        if id.is_empty() {
-            continue;
-        }
-        out.push(VoyageTemplate {
-            id,
-            title: g("title"),
-            text: g("description"),
-            builtin: false,
-        });
-    }
-    Ok(Json(TemplateList { templates: out }))
+/// The voyage templates. Only voyage templates: a plan template (Plans,
+/// Save as template) is one plan's tasks, not a voyage's shape, so the
+/// team's plan templates never list here.
+pub async fn templates(_state: &Arc<AppState>, _claims: &Claims) -> Res<TemplateList> {
+    Ok(Json(TemplateList {
+        templates: builtin_templates(),
+    }))
 }
 
 pub async fn set_priority(

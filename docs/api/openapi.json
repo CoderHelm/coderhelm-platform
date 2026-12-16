@@ -4284,7 +4284,7 @@
             "type": "array"
           },
           "template": {
-            "description": "A template id.",
+            "description": "A template id from `GET /api/voyages/templates`: its milestones,\nchecks and gates shape the voyage. An unknown id is refused.",
             "examples": [
               "new-endpoint-plus-ui"
             ],
@@ -11387,6 +11387,34 @@
         ],
         "type": "object"
       },
+      "TemplateMilestone": {
+        "description": "One milestone of a template.",
+        "properties": {
+          "end_check": {
+            "$ref": "#/components/schemas/EndCheckKind",
+            "description": "How the milestone is checked when its items are merged."
+          },
+          "end_check_detail": {
+            "description": "What the end check runs or who looks.",
+            "examples": [
+              "requests suite on staging"
+            ],
+            "type": "string"
+          },
+          "title": {
+            "description": "Title.",
+            "examples": [
+              "The endpoint, behind a flag"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "end_check"
+        ],
+        "type": "object"
+      },
       "TicketLink": {
         "description": "The ticket an item is mirrored to.",
         "properties": {
@@ -12467,6 +12495,13 @@
             "$ref": "#/components/schemas/SyncState",
             "description": "Sync."
           },
+          "template": {
+            "description": "The template it started from, when it did: its milestones, checks\nand gates shape the breakdown.",
+            "examples": [
+              "new-endpoint-plus-ui"
+            ],
+            "type": "string"
+          },
           "title": {
             "description": "Title.",
             "examples": [
@@ -12789,11 +12824,35 @@
         "description": "A voyage template: milestones, item shapes, checks and gates.",
         "properties": {
           "builtin": {
-            "description": "Built in, or made from a finished voyage.",
+            "description": "Built in. Every voyage template is built in; plan templates are not\nvoyage templates and never list here.",
             "examples": [
               true
             ],
             "type": "boolean"
+          },
+          "checks": {
+            "description": "Checks every item carries.",
+            "examples": [
+              [
+                "Tests cover the change"
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "gates": {
+            "description": "Gates the voyage starts with, as a person reads them.",
+            "examples": [
+              [
+                "Each milestone's first plan is approved before it runs"
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "id": {
             "description": "Id.",
@@ -12801,6 +12860,13 @@
               "01JB8V0K3M5P7R9T1W3Y5A7C9E"
             ],
             "type": "string"
+          },
+          "milestones": {
+            "description": "The milestones, in order, each with its end check.",
+            "items": {
+              "$ref": "#/components/schemas/TemplateMilestone"
+            },
+            "type": "array"
           },
           "text": {
             "description": "\"API, client, screen, e2e, docs: 5 to 8 items\".",
@@ -15768,7 +15834,7 @@
         ]
       },
       "post": {
-        "description": "Starts a voyage from an idea, pasted text, links or existing tickets. With an idea, CoderHelm reads the code first and answers with questions (`turns`, `questions`, `so_far`). Nothing is made in Jira or GitHub until `create` is called.",
+        "description": "Starts a voyage from an idea, pasted text, links or existing tickets. With an idea, CoderHelm reads the code first and answers with questions (`turns`, `questions`, `so_far`). With a `template`, its milestones, checks and gates shape the voyage. Nothing is made in Jira or GitHub until `create` is called.",
         "operationId": "createVoyage",
         "requestBody": {
           "content": {
@@ -15819,7 +15885,7 @@
                 }
               }
             },
-            "description": "Nothing to start from."
+            "description": "Nothing to start from, or a template that isn't a voyage template."
           },
           "401": {
             "content": {
@@ -16143,7 +16209,7 @@
     },
     "/api/voyages/templates": {
       "get": {
-        "description": "Templates a voyage can start from: milestones, item shapes, checks and gates with placeholders. Built-in ones and the team's own.",
+        "description": "Templates a voyage can start from: milestones in order with their end checks, the checks every item carries, and the gates the voyage starts with.",
         "operationId": "listVoyageTemplates",
         "responses": {
           "200": {
@@ -16154,7 +16220,7 @@
                 }
               }
             },
-            "description": "Built-in templates and the team's own.",
+            "description": "The voyage templates.",
             "headers": {
               "RateLimit-Limit": {
                 "description": "Requests this key may make in a minute.",

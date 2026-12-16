@@ -930,6 +930,7 @@ pub mod voyage_intake;
 pub mod voyage_pm;
 pub mod voyage_run;
 pub mod voyage_store;
+pub mod voyage_template;
 
 /// Voyages' tickets in Jira and GitHub: Create, two-way sync, release.
 pub mod voyage_sync;

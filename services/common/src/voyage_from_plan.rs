@@ -480,6 +480,7 @@ pub fn to_voyage(
             title: p.title.clone(),
             chat_id: p.chat_id.clone(),
         }),
+        template: String::new(),
     };
     (v, decisions(p, owner, owner_name, now))
 }

@@ -642,6 +642,11 @@ pub async fn read(env: &dyn ReadEnv, v: &mut Voyage) -> Outcome {
             user.push_str(&format!("- {a} before {b}\n"));
         }
     }
+    // A voyage made from a template keeps its shape.
+    let template = common::voyage_template::find(&v.template);
+    if let Some(t) = &template {
+        user.push_str(&common::voyage_template::prompt(t));
+    }
     user.push_str("Requirements (cover each by id):\n");
     let req_text: String = reqs
         .iter()
@@ -683,7 +688,10 @@ pub async fn read(env: &dyn ReadEnv, v: &mut Voyage) -> Outcome {
     };
     v.reading.tokens += used;
     v.tokens += v.reading.tokens;
-    let draft: breakdown::Draft = serde_json::from_value(answer).unwrap_or_default();
+    let mut draft: breakdown::Draft = serde_json::from_value(answer).unwrap_or_default();
+    if let Some(t) = &template {
+        common::voyage_template::shape_draft(t, &mut draft);
+    }
     let own: Vec<String> = jira_keys.iter().cloned().collect();
     let existing = env.existing(v, &own).await;
     let mut bd = breakdown::build(
@@ -1901,6 +1909,41 @@ pub(crate) mod tests {
         let picker = v.items.iter().find(|i| i.n == "2.1").unwrap();
         assert!(picker.open_questions.contains(&q.id));
         assert!(v.requirements.iter().any(|r| !r.covered_by.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn a_template_s_milestones_and_checks_reach_the_breakdown() {
+        let md = "# Saved addresses\n## Limits\nShoppers can save up to 5 addresses.\n";
+        let stub = Stub {
+            files: vec![("s1".into(), md.as_bytes().to_vec())],
+            open: vec!["acme/web".into(), "acme/api".into()],
+            answer: answer(),
+            ..Default::default()
+        };
+        let mut v = voyage(vec![source("s1", "spec.md", SourceKind::Markdown)]);
+        v.template = "new-endpoint-plus-ui".into();
+        let out = read(&stub, &mut v).await;
+        assert!(matches!(out, Outcome::Drafted { .. }), "{out:?}");
+        // The drafter was told the shape.
+        let prompt = stub.prompts.lock().unwrap()[0].clone();
+        assert!(prompt.contains("Template \"New endpoint plus UI\""));
+        assert!(prompt.contains("1. The endpoint, behind a flag"));
+        // Its milestones are the breakdown's, whatever the drafter named them.
+        let titles: Vec<&str> = v.milestones.iter().map(|m| m.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "The endpoint, behind a flag",
+                "The screen that uses it",
+                "Docs and the flag on"
+            ]
+        );
+        // Its checks are on every item.
+        assert!(v.items.iter().all(|i| i
+            .done_when
+            .iter()
+            .any(|c| c.text == "Tests cover the change"
+                && c.source == "Template: New endpoint plus UI")));
     }
 
     #[tokio::test]

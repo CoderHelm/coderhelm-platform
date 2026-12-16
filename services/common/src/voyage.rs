@@ -1580,6 +1580,11 @@ pub struct Voyage {
     /// keeps the plan's id, so links and runs to the plan still work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made_from_plan: Option<MadeFromPlan>,
+    /// The template it started from, when it did: its milestones, checks
+    /// and gates shape the breakdown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("new-endpoint-plus-ui"))]
+    pub template: String,
 }
 
 /// The plan a voyage was made from.
