@@ -183,7 +183,7 @@ async fn a_round_asks_its_person_and_always_writes_their_lists() {
     assert_eq!(s, StatusCode::OK, "{a}");
     assert_eq!(a["answer"], "always");
     let (s, _) = answer(AskAnswer::Deny).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "answered once only");
+    assert_eq!(s, StatusCode::CONFLICT, "answered once only");
 
     // The next poll carries the host for this machine and repository.
     let (_, v) = poll(&state, &tok, beat()).await;
