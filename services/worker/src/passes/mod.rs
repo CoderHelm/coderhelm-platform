@@ -5920,23 +5920,21 @@ false,
             }
         }
 
-        // Commit openspec to the repo branch if enabled (default: on)
+        // Commit the plan to the repo branch if enabled (default: off), as
+        // an OpenSpec change folder (`openspec/changes/<ticket>/`).
         let commit_openspec = load_workflow_setting(state, &msg.team_id, "commit_openspec").await;
         if commit_openspec {
-            let ticket_slug = msg.ticket_id.to_lowercase();
-            let spec_files: Vec<crate::clients::github::FileOp> = [
-                ("proposal.md", &plan_result.proposal),
-                ("design.md", &plan_result.design),
-                ("tasks.md", &plan_result.tasks),
-                ("spec.md", &plan_result.spec),
-            ]
-            .iter()
-            .filter(|(_, content)| !content.is_empty())
-            .map(|(name, content)| crate::clients::github::FileOp::Write {
-                path: format!("openspec/specs/{ticket_slug}/{name}"),
-                content: content.to_string(),
-            })
-            .collect();
+            let spec_files: Vec<crate::clients::github::FileOp> =
+                common::openspec_change::change_files(
+                    &msg.ticket_id,
+                    &plan_result.proposal,
+                    &plan_result.design,
+                    &plan_result.tasks,
+                    &plan_result.spec,
+                )
+                .into_iter()
+                .map(|(path, content)| crate::clients::github::FileOp::Write { path, content })
+                .collect();
 
             if !spec_files.is_empty() {
                 if let Err(e) = github
