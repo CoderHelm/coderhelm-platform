@@ -1996,6 +1996,10 @@ pub async fn on_change(ctx: &Ctx, c: &Change) -> Hook {
             }
             Action::Assignee(a) => {
                 snap.assignee = a.clone();
+                // Set in the tracker: not a give by the assignee.
+                if item.assignee != a {
+                    item.assigned_by = String::new();
+                }
                 item.assignee = a;
                 save = true;
             }

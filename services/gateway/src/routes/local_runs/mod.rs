@@ -506,11 +506,14 @@ pub async fn ticket_route(
 }
 
 /// A give's route as the run takes it: `cloud` from anyone who gave it,
-/// `local` only from its assignee.
+/// `local` only from its assignee, and an assigned route (someone else gave
+/// it for the assignee) as it is.
 pub fn route_override_for(owner: &str, route: &str, assignee: Option<&str>) -> Option<String> {
     match route {
         "cloud" => Some("cloud".into()),
         "local" if assignee == Some(owner) => Some("local".into()),
+        // Work given for someone else: the cloud, with who gave it.
+        r if common::local_runs::route::assigned_by(r).is_some() => Some(r.to_string()),
         _ => None,
     }
 }
@@ -526,6 +529,14 @@ mod give_route_tests {
 
     const NOW: i64 = 1_800_000_000;
     const PRIYA: &str = "USER#priya";
+
+    #[test]
+    fn work_given_for_someone_else_keeps_its_cloud_route() {
+        assert_eq!(
+            route_override_for("coderhelm", "cloud_assigned:Sam Lee", Some(PRIYA)).as_deref(),
+            Some("cloud_assigned:Sam Lee")
+        );
+    }
 
     fn machine() -> Machine {
         Machine {

@@ -826,6 +826,14 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schema(example = json!("USER#dana"))]
     pub run_where_by: String,
+    /// Who set the assignee, by name ("Alex Kim"); empty when it came from
+    /// the tracker or the breakdown. The item runs on the assignee's
+    /// machine only when they gave it to CoderHelm themselves (they set
+    /// it, picked their machine, or own the voyage): someone else's
+    /// assignment runs in CoderHelm's cloud until they take it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("Alex Kim"))]
+    pub assigned_by: String,
     /// State.
     #[serde(default)]
     pub state: ItemState,

@@ -572,7 +572,7 @@ fn only_the_assignee_can_pick_their_own_machine() {
             ..
         }
     ));
-    assert_eq!(p.route_override(), Some("local"));
+    assert_eq!(p.route_override(&v.items[0]).as_deref(), Some("local"));
 }
 
 #[test]
@@ -586,7 +586,7 @@ fn run_in_cloud_is_kept_and_a_full_machine_waits() {
             reason: RouteReason::OverrideCloud
         }
     );
-    assert_eq!(p.route_override(), Some("cloud"));
+    assert_eq!(p.route_override(&v.items[0]).as_deref(), Some("cloud"));
 
     // One slot: the second item of hers waits for it.
     let (w, mut v) = on_dana(vec![laptop("dana-mbp", 5)]);
@@ -1113,4 +1113,82 @@ fn a_persons_look_at_an_end_check() {
         item_id: "a".into(),
         keep: "tracker".into()
     }));
+}
+
+// ── Someone else's assignment ───────────────────────────────────────────────
+
+/// Sam owns the voyage and assigns an item to Dana: her ready laptop never
+/// takes it. It runs in CoderHelm's cloud, saying who assigned it, until she
+/// gives it to CoderHelm herself.
+#[test]
+fn an_item_a_manager_assigns_never_routes_to_the_assignees_machine() {
+    let mut w = World::new();
+    w.people = vec![dana(vec![laptop("dana-mbp", 5)]), sam()];
+    let mut a1 = item("a", "ACME-1", "m1", 1);
+    a1.assignee = "Dana Ortiz".into();
+    a1.assigned_by = "Sam Lee".into();
+    let mut v = voyage(vec![a1]);
+    v.owner = "USER#sam".into();
+    v.owner_name = "Sam Lee".into();
+    let a = w.auto(&[&v]);
+    let p = &a.starts[0].placement;
+    assert_eq!(
+        p,
+        &Placement::Cloud {
+            reason: RouteReason::AssignedByOther
+        }
+    );
+    assert_eq!(
+        p.route_override(&v.items[0]).as_deref(),
+        Some("cloud_assigned:Sam Lee")
+    );
+
+    // Sam picking "her machine" for her is still not her giving it.
+    v.items[0].run_where = Some(RunWhere::Machine);
+    v.items[0].run_where_by = "USER#sam".into();
+    assert!(w.auto(&[&v]).starts[0].placement.is_cloud());
+
+    // From the tracker, with nobody in CoderHelm naming her: the cloud too.
+    v.items[0].run_where = None;
+    v.items[0].assigned_by = String::new();
+    let p = &w.auto(&[&v]).starts[0].placement;
+    assert_eq!(
+        p.route_override(&v.items[0]).as_deref(),
+        Some("cloud_assigned")
+    );
+
+    // She takes it herself: her laptop runs it.
+    v.items[0].assigned_by = "Dana Ortiz".into();
+    assert!(matches!(
+        w.auto(&[&v]).starts[0].placement,
+        Placement::Machine { .. }
+    ));
+}
+
+/// A team whose laptops wait rather than fall back to the cloud: someone
+/// else's assignment waits for the assignee, and never reaches her machine.
+#[test]
+fn with_laptops_that_wait_a_managers_assignment_waits_for_the_assignee() {
+    let mut w = World::new();
+    w.people = vec![dana(vec![laptop("dana-mbp", 5)]), sam()];
+    w.policy.fallback = runner_api::policy::Fallback::Wait;
+    let mut a1 = item("a", "ACME-1", "m1", 1);
+    a1.assignee = "Dana Ortiz".into();
+    a1.assigned_by = "Sam Lee".into();
+    let mut v = voyage(vec![a1]);
+    v.owner = "USER#sam".into();
+    let a = w.auto(&[&v]);
+    assert!(a.starts.is_empty());
+    let h = hold_of(&a, "a").unwrap();
+    assert_eq!(
+        h,
+        &Hold::AssigneeTakes {
+            by: "Sam Lee".into(),
+            assignee: "Dana Ortiz".into()
+        }
+    );
+    assert_eq!(
+        h.words(),
+        "Assigned by Sam Lee: starts when Dana Ortiz takes it"
+    );
 }

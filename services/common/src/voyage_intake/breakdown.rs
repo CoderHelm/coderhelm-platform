@@ -590,6 +590,7 @@ pub fn build(mut draft: Draft, ctx: &Context) -> Breakdown {
             depends_on: deps,
             run_where,
             run_where_by: String::new(),
+            assigned_by: String::new(),
             tracker: None,
             assignee: String::new(),
             state: Default::default(),

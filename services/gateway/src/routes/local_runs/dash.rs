@@ -1181,6 +1181,11 @@ pub(crate) async fn run_view(
         },
         differs: rec.differs.clone().filter(|_| sees_repo),
         can_choose_local: mine && !assignee.is_empty(),
+        assigned_by: if rec.route_reason == Some(RouteReason::AssignedByOther) {
+            rec.assigned_by.clone()
+        } else {
+            String::new()
+        },
         follow: super::follow::for_run(state, claims, team, &rec, &item, is_admin(claims)).await,
     })
 }

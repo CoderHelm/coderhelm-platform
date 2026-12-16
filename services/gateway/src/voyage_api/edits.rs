@@ -251,6 +251,7 @@ fn new_item(v: &Voyage, ctx: &Ctx, milestone: &str, title: &str, origin: &str) -
         depends_on: Vec::new(),
         run_where: None,
         run_where_by: String::new(),
+        assigned_by: String::new(),
         tracker: None,
         assignee: String::new(),
         state: if planning(v.state) {
@@ -597,6 +598,9 @@ fn apply_inner(v: &mut Voyage, op: &EditOp, ctx: &Ctx) -> Result<Applied, String
                 let i = &mut v.items[k];
                 i.run_where = Some(*run_where);
                 if let Some(who) = assignee {
+                    if i.assignee != who.trim() {
+                        i.assigned_by = ctx.my_name.clone();
+                    }
                     i.assignee = who.trim().to_string();
                 }
             }
@@ -660,6 +664,9 @@ fn apply_inner(v: &mut Voyage, op: &EditOp, ctx: &Ctx) -> Result<Applied, String
                 i.size = s;
             }
             if let Some(who) = &patch.assignee {
+                if i.assignee != who.trim() {
+                    i.assigned_by = ctx.my_name.clone();
+                }
                 i.assignee = who.trim().to_string();
                 if i.run_where == Some(RunWhere::Machine)
                     && !ctx.me.iter().any(|m| m.eq_ignore_ascii_case(who.trim()))

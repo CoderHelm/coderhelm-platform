@@ -2538,6 +2538,13 @@
             },
             "type": "array"
           },
+          "assigned_by": {
+            "description": "Who set the assignee, by name (\"Alex Kim\"); empty when it came from\nthe tracker or the breakdown. The item runs on the assignee's\nmachine only when they gave it to CoderHelm themselves (they set\nit, picked their machine, or own the voyage): someone else's\nassignment runs in CoderHelm's cloud until they take it.",
+            "examples": [
+              "Alex Kim"
+            ],
+            "type": "string"
+          },
           "assignee": {
             "description": "Assignee.",
             "examples": [

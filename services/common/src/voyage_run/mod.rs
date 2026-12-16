@@ -128,14 +128,21 @@ impl Placement {
         matches!(self, Placement::Cloud { .. })
     }
     /// The plan task path's `route_override` for the run's ticket message.
-    pub fn route_override(&self) -> Option<&'static str> {
+    /// Work someone else assigned carries who did (`cloud_assigned:Alex`),
+    /// so the hand-off keeps it off the assignee's machine and says why.
+    pub fn route_override(&self, it: &Item) -> Option<String> {
         match self {
-            Placement::Cloud { reason } if *reason == RouteReason::OverrideCloud => Some("cloud"),
+            Placement::Cloud { reason } if *reason == RouteReason::OverrideCloud => {
+                Some("cloud".into())
+            }
+            Placement::Cloud { reason } if *reason == RouteReason::AssignedByOther => {
+                Some(crate::local_runs::route::assigned_route(&it.assigned_by))
+            }
             Placement::Cloud { .. } => None,
             Placement::Machine { reason, .. } | Placement::WaitForMachine { reason, .. }
                 if *reason == RouteReason::OverrideLocal =>
             {
-                Some("local")
+                Some("local".into())
             }
             _ => None,
         }
@@ -197,6 +204,9 @@ pub enum Hold {
     TeamTokens(String),
     /// Work for a person by hand: never run.
     Person,
+    /// Someone else assigned it and the team's laptops wait rather than
+    /// fall back to the cloud: it starts when the assignee takes it.
+    AssigneeTakes { by: String, assignee: String },
 }
 
 impl Hold {
@@ -214,6 +224,10 @@ impl Hold {
             Hold::SameFile { with, file } => format!("After {with}: both change {file}"),
             Hold::Budget => "The token budget is reached".into(),
             Hold::Person => "By hand".into(),
+            Hold::AssigneeTakes { by, assignee } => format!(
+                "Assigned by {}: starts when {assignee} takes it",
+                if by.is_empty() { "someone else" } else { by }
+            ),
         }
     }
 }
@@ -418,10 +432,53 @@ pub fn assignee<'p>(people: &'p [Person], it: &Item) -> Option<&'p Person> {
     people.iter().find(|p| p.is(&it.assignee))
 }
 
+/// Whether the item's assignee gave it to CoderHelm themselves: they own
+/// the voyage, set themselves as its assignee, or picked their own machine
+/// for it. `None` when no member is assigned. Only then may it run on their
+/// machine: someone else's assignment never reaches a person's laptop
+/// unasked.
+pub fn given_by_assignee(v: &Voyage, it: &Item, team: &Team<'_>) -> Option<bool> {
+    let p = assignee(team.people, it)?;
+    Some(
+        p.is(&v.owner)
+            || p.is(&it.assigned_by)
+            || (it.runs_where(&v.settings) == RunWhere::Machine && p.is(&it.run_where_by)),
+    )
+}
+
+/// Someone else assigned the item, and the team's laptops wait for their
+/// machine rather than fall back to the cloud: it waits for the assignee.
+fn waits_for_assignee(v: &Voyage, it: &Item, team: &Team<'_>) -> Option<Hold> {
+    if given_by_assignee(v, it, team) != Some(false)
+        || it.runs_where(&v.settings) == RunWhere::Cloud
+    {
+        return None;
+    }
+    let p = team.local?;
+    if !p.on() || team.kill_switch || p.fallback != runner_api::policy::Fallback::Wait {
+        return None;
+    }
+    Some(Hold::AssigneeTakes {
+        by: it.assigned_by.clone(),
+        assignee: assignee(team.people, it)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| it.assignee.clone()),
+    })
+}
+
 /// Where the item runs if it starts now, by the local-runs rule.
 /// `machines` is the assignee's machines with this pass's own offers
 /// counted in `busy`.
 pub fn place(v: &Voyage, it: &Item, team: &Team<'_>, machines: &[Machine]) -> Placement {
+    // Someone else's assignment runs in CoderHelm's cloud until the
+    // assignee takes it (a "Run in cloud" pick stays as it is).
+    if given_by_assignee(v, it, team) == Some(false)
+        && it.runs_where(&v.settings) != RunWhere::Cloud
+    {
+        return Placement::Cloud {
+            reason: RouteReason::AssignedByOther,
+        };
+    }
     let who = assignee(team.people, it);
     let (over, by_assignee) = match it.runs_where(&v.settings) {
         RunWhere::Cloud => (Some(Override::Cloud), false),
@@ -648,6 +705,10 @@ pub fn next_to_start(voyages: &[&Voyage], team: &Team<'_>, trigger: &Trigger) ->
                     })
                 });
             if let Some(h) = same {
+                out.held.push(hold(h));
+                continue;
+            }
+            if let Some(h) = waits_for_assignee(v, it, team) {
                 out.held.push(hold(h));
                 continue;
             }

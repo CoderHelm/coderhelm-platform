@@ -329,6 +329,7 @@ pub fn to_voyage(
             tracker: None,
             assignee: String::new(),
             run_where_by: String::new(),
+            assigned_by: String::new(),
             state,
             ticket: tk,
             runner: None,

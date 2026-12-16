@@ -437,13 +437,13 @@ impl Ports for Live<'_> {
         // A one-off route the voyage chose (run in the cloud, or the
         // assignee's own pick of their machine) reaches the run's hand-off
         // the way Give's does.
-        if let (Some(route), Some(t)) = (p.route_override(), &it.ticket) {
+        if let (Some(route), Some(t)) = (p.route_override(it), &it.ticket) {
             let owner = if route == "local" {
                 it.run_where_by.clone()
             } else {
                 "coderhelm".into()
             };
-            self.remember_route(team, &t.key, &owner, route).await;
+            self.remember_route(team, &t.key, &owner, &route).await;
         }
         match &it.ticket {
             Some(t) if t.tracker == "github" => release_github(self, team, it, &t.key).await,
@@ -911,7 +911,7 @@ async fn start_ticketless(
         &base,
         &run_id,
         assignee,
-        p.route_override(),
+        p.route_override(it).as_deref(),
     );
     l.send(crate::models::WorkerMessage::Ticket(msg)).await?;
     Ok("Planning".into())
