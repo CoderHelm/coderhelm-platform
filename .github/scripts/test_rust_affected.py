@@ -34,6 +34,7 @@ class AffectsRust(unittest.TestCase):
             "docs/api/openapi.json",
             "docs/incidents/a_whole_branch.md",
             "installer/lib/github-app.mjs",
+            "scripts/runner/install.sh",
             "coderhelm-jira/src/index.js",
             "selfhost/install.sh",
             "selfhost/launch/check.mjs",

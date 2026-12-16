@@ -18,13 +18,17 @@ Why run on your machine:
 curl -fsSL https://coderhelm.com/install | sh
 ```
 
-The script downloads the runner for your system, checks that CoderHelm's release workflow built and signed it, installs it as `~/.coderhelm/bin/coderhelm` and runs `coderhelm setup`. Setup:
+The script downloads the runner for your system, checks that CoderHelm's release workflow built and signed it, installs it as `~/.coderhelm/bin/coderhelm`, puts it on your PATH for new terminals, and runs `coderhelm setup`. Setup:
 
 1. opens your browser to connect this machine to your CoderHelm team (one click if you are signed in; the page and the terminal show the same 4 digit code);
-2. finds Claude Code and asks you to sign in to Claude once for CoderHelm runs;
+2. finds Claude Code and signs Claude in for CoderHelm runs, in your browser (see [Your Claude account](#your-claude-account));
 3. suggests the repositories you work in, and checks each one is ready on this machine.
 
-When it says **Ready**, tickets assigned to you with the CoderHelm label run on this machine.
+When it says **Ready**, tickets assigned to you with the CoderHelm label run on this machine. `coderhelm status` says the same at any time, with the Claude account runs use.
+
+**PATH.** Like rustup, the script adds one line to your shell's startup files (`~/.zshenv` for zsh, `~/.bashrc` and `~/.profile` for bash and other shells, and a file in `~/.config/fish/conf.d` for fish) that reads `~/.coderhelm/env`, so `coderhelm` works in every new terminal. It says which files it changed, never adds a line twice, and `coderhelm uninstall` takes the lines out again. The terminal you installed from started before the change: there, run `. "$HOME/.coderhelm/env"` first, or open a new one. With `--no-modify-path` the script leaves your startup files alone.
+
+**Running it again** is safe: the same version is not downloaded again, a machine that is connected stays connected, and a Claude sign-in that is there is kept, so setup asks for nothing it already has.
 
 You need:
 
@@ -35,7 +39,7 @@ You need:
 
 Run the script as yourself, not with `sudo`. The runner and everything it keeps belong to one person on one machine.
 
-Options: `--version X.Y.Z` installs a given release, `--no-setup` installs without connecting, and `--server URL` is for your own CoderHelm install (below). The script never replaces a newer runner with an older one.
+Options: `--version X.Y.Z` installs a given release, `--no-setup` installs without connecting, `--no-modify-path` leaves your shell's startup files alone, and `--server URL` is for your own CoderHelm install (below). The script never replaces a newer runner with an older one.
 
 ### With Homebrew
 
@@ -55,7 +59,11 @@ The runner still comes from CoderHelm's signed GitHub releases, never from your 
 
 ## Your Claude account
 
-CoderHelm runs use a Claude settings folder of their own (`~/.coderhelm/claude`), so your own hooks, plugins, MCP servers and history stay out of them, and CoderHelm sessions stay out of your history. That is why setup asks you to sign in to Claude once more. CoderHelm never sees your Claude credentials.
+CoderHelm runs use a Claude settings folder of their own (`~/.coderhelm/claude`), so your own hooks, plugins, MCP servers and history stay out of them, and CoderHelm sessions stay out of your history.
+
+That folder needs its own Claude sign-in. Claude Code keeps a sign-in per settings folder, and a sign-in can't be shared between two folders: each refresh replaces the sign-in's refresh token, so a copy in a second folder would sign one of them out, possibly your own Claude Code. So when you are already signed in to Claude Code, setup says so and asks for one approval in your browser; if you're signed in to claude.ai there, that is one click and no password. Your own Claude Code stays exactly as it was. Setup runs Claude's sign-in on your terminal even when the install command was piped into `sh`. CoderHelm never sees your Claude credentials.
+
+If the sign-in is closed or fails, setup ends with the one command to try again: `coderhelm claude-login`. The same command switches the account runs use. `coderhelm status` shows which account that is (its plan, never the account's name).
 
 Any Claude account your team allows works: a Team or Enterprise seat, an API key, a cloud provider account, or a personal Pro or Max plan. With a personal plan, turn off **Help improve Claude** in Claude's privacy settings; setup reminds you. With it on, Anthropic may keep what your runs send for up to five years and use it to train models; with it off, for 30 days.
 

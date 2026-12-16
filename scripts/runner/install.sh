@@ -10,6 +10,8 @@
 #                    (default https://api.coderhelm.com)
 #   --version X.Y.Z  a runner release (default: the newest one)
 #   --no-setup       install only; run `coderhelm setup` yourself later
+#   --no-modify-path leave your shell's startup files alone (then add
+#                    ~/.coderhelm/bin to PATH yourself)
 #
 # What it checks before anything is installed (docs/local-runs/security.md):
 #
@@ -50,7 +52,7 @@ fail() {
 }
 
 usage() {
-  say "Usage: sh install.sh [--server URL] [--version X.Y.Z] [--no-setup]"
+  say "Usage: sh install.sh [--server URL] [--version X.Y.Z] [--no-setup] [--no-modify-path]"
 }
 
 # HTTPS only, also after a redirect; a brief GitHub error is tried again.
@@ -175,24 +177,65 @@ installed_version() {
   version_in "$("$1" --version 2>/dev/null || true)"
 }
 
-path_hint() {
-  case ":${PATH:-}:" in
-    *":$1:"*) return 0 ;;
-  esac
-  case "${SHELL:-}" in
-    */zsh) rc=.zshrc ;;
-    */bash) rc=.bashrc ;;
-    */fish) say "Add the runner to your PATH: fish_add_path $1"; return 0 ;;
-    *) rc=.profile ;;
-  esac
-  say "Add the runner to your PATH (then open a new terminal):"
-  say "  echo 'export PATH=\"\$HOME/.coderhelm/bin:\$PATH\"' >> \$HOME/$rc"
+# Puts ~/.coderhelm/bin on PATH for every new terminal, the way rustup does
+# for ~/.cargo/bin: one small file that adds the folder once
+# (~/.coderhelm/env, and env.fish for fish), sourced from each shell's
+# startup file. Safe to run again: a line already there isn't added twice,
+# and the line does nothing once ~/.coderhelm is gone (`coderhelm
+# uninstall` also takes it out). Says what it changed, in one line.
+modify_path() {
+  home_dir=$1
+  # shellcheck disable=SC2016 # $HOME and $PATH are expanded by the shell that reads the file
+  printf '%s\n' \
+    '# Added by the CoderHelm installer: puts coderhelm on PATH.' \
+    'case ":${PATH}:" in' \
+    '  *:"$HOME/.coderhelm/bin":*) ;;' \
+    '  *) export PATH="$HOME/.coderhelm/bin:$PATH" ;;' \
+    'esac' > "$home_dir/env"
+  # shellcheck disable=SC2016 # as above, for fish
+  printf '%s\n' \
+    '# Added by the CoderHelm installer: puts coderhelm on PATH.' \
+    'if not contains -- "$HOME/.coderhelm/bin" $PATH' \
+    '    set -gx PATH "$HOME/.coderhelm/bin" $PATH' \
+    'end' > "$home_dir/env.fish"
+  chmod 0644 "$home_dir/env" "$home_dir/env.fish"
+  # shellcheck disable=SC2016 # written as it is, read by each shell
+  line='if [ -f "$HOME/.coderhelm/env" ]; then . "$HOME/.coderhelm/env"; fi # coderhelm'
+  changed=""
+  # ~/.profile: login shells (sh, dash, and bash without a .bash_profile).
+  # ~/.bash_profile when there is one (bash reads it instead of .profile).
+  # ~/.bashrc: interactive bash, each new terminal on Linux.
+  # .zshenv: every zsh, the default shell on macOS.
+  files="$HOME/.profile"
+  if [ -f "$HOME/.bash_profile" ]; then files="$files $HOME/.bash_profile"; fi
+  if [ -f "$HOME/.bashrc" ] || command -v bash >/dev/null 2>&1; then files="$files $HOME/.bashrc"; fi
+  case "${SHELL:-}" in */zsh) zsh_user=1 ;; *) zsh_user=0 ;; esac
+  if [ "$zsh_user" = 1 ] || command -v zsh >/dev/null 2>&1; then files="$files ${ZDOTDIR:-$HOME}/.zshenv"; fi
+  for f in $files; do
+    grep -qsF "$line" "$f" && continue
+    if [ -e "$f" ] && [ ! -w "$f" ]; then continue; fi
+    printf '\n%s\n' "$line" >> "$f" 2>/dev/null || continue
+    changed="$changed ~/${f#"$HOME"/}"
+  done
+  case "${SHELL:-}" in */fish) fish_user=1 ;; *) fish_user=0 ;; esac
+  if [ "$fish_user" = 1 ] || command -v fish >/dev/null 2>&1 || [ -d "$HOME/.config/fish" ]; then
+    conf="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d"
+    if [ ! -f "$conf/coderhelm.fish" ] && mkdir -p "$conf" 2>/dev/null; then
+      # shellcheck disable=SC2016 # as above, for fish
+      printf '%s\n' 'if test -f "$HOME/.coderhelm/env.fish"; source "$HOME/.coderhelm/env.fish"; end # coderhelm' > "$conf/coderhelm.fish"
+      changed="$changed ~/${conf#"$HOME"/}/coderhelm.fish"
+    fi
+  fi
+  if [ -n "$changed" ]; then
+    say "Added coderhelm to PATH for new terminals, in$changed."
+  fi
 }
 
 main() {
   server=""
   version=""
   setup=1
+  modify=1
   while [ $# -gt 0 ]; do
     case "$1" in
       --server) [ $# -ge 2 ] || fail "--server needs a URL."; server=$2; shift 2 ;;
@@ -200,6 +243,7 @@ main() {
       --version) [ $# -ge 2 ] || fail "--version needs X.Y.Z."; version=$2; shift 2 ;;
       --version=*) version=${1#--version=}; shift ;;
       --no-setup) setup=0; shift ;;
+      --no-modify-path) modify=0; shift ;;
       -h | --help) usage; exit 0 ;;
       *) usage >&2; fail "unknown option $1" ;;
     esac
@@ -307,23 +351,50 @@ main() {
     say "Installed the CoderHelm runner $version at $dest"
   fi
 
-  path_hint "$bin_dir"
+  on_path=0
+  case ":${PATH:-}:" in *":$bin_dir:"*) on_path=1 ;; esac
+  if [ "$modify" = 1 ]; then
+    modify_path "$home"
+  elif [ "$on_path" = 0 ]; then
+    say "To run coderhelm by name, add $bin_dir to your PATH."
+  fi
+  # The rest of this run (setup, and the commands it names) finds it too.
+  PATH="$bin_dir:$PATH"
+  export PATH
 
   set -- setup
   if [ -n "$server" ] && [ "$server" != "$DEFAULT_SERVER" ]; then
     set -- setup --server "$server"
   fi
+  # This terminal started before PATH changed: name the one line it needs.
+  here=""
+  if [ "$on_path" = 0 ] && [ "$modify" = 1 ]; then
+    # shellcheck disable=SC2016 # shown as typed
+    here='In this terminal, first run: . "$HOME/.coderhelm/env"'
+  fi
   if [ "$setup" = 0 ]; then
     say "Next, connect this machine: coderhelm $*"
+    [ -z "$here" ] || say "$here"
     return 0
   fi
-  # Piped into sh, this script's input is the download: setup asks its
-  # questions on the terminal.
-  if (: </dev/tty) 2>/dev/null; then
-    "$dest" "$@" </dev/tty
+  # Piped into sh, this script's input is the download, so setup gets the
+  # terminal instead, as rustup, Deno and Homebrew do. The runner then gives
+  # Claude's sign-in the terminal's own device: on macOS the /dev/tty alias
+  # alone stops Claude Code with a kqueue EINVAL.
+  rc=0
+  if [ -t 0 ]; then
+    "$dest" "$@" || rc=$?
+  elif (: </dev/tty) 2>/dev/null; then
+    "$dest" "$@" </dev/tty || rc=$?
   else
     say "No terminal to ask questions on. Connect this machine with: coderhelm $*"
+    [ -z "$here" ] || say "$here"
+    return 0
   fi
+  if [ -n "$here" ]; then
+    say "New terminals find coderhelm. $here"
+  fi
+  return "$rc"
 }
 
 main "$@"

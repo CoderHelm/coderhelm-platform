@@ -9,7 +9,7 @@ the answer is no, so a pull request that only moves a pin
 The list is wider than the crates because the workspace reads more than its
 own sources:
 - include_str!/include_bytes! embed files from lambda/, infra/cfn/,
-  infra/lib/, installer/lib/ and docs/api/;
+  infra/lib/, installer/lib/, docs/api/ and scripts/runner/;
 - worker/build.rs hashes services/worker/src and services/common/src;
 - tests read or scan files across the repository: model_call_sites.rs walks
   every .js/.mjs/.cjs/.ts/.tsx file, model_ids.rs and run_status.rs read
@@ -37,6 +37,9 @@ DIRS = (
     "infra/bin/",
     "installer/lib/",
     "installer/bin/",
+    # The runner's install script: the gateway serves it (include_str!) and
+    # the runner and gateway tests read it.
+    "scripts/runner/",
 )
 
 # The files that decide how this workflow runs them.

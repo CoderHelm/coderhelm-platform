@@ -33,6 +33,7 @@ pub mod services;
 pub mod setup;
 pub mod sqlcheck;
 pub mod stream;
+pub mod term;
 pub mod unit;
 pub mod update;
 pub mod upload;
