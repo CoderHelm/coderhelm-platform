@@ -37,6 +37,10 @@ pub const BILLING_MANAGE: &str = "billing.manage";
 /// scopes: billing is managed by people in the dashboard.
 pub const NEVER_FOR_KEYS_OR_APPS: &[&str] = &[BILLING_MANAGE];
 
+/// Turn on a voyage's auto-run and reorder the team's voyages (admins and
+/// owners, and custom roles that hold it).
+pub const VOYAGES_AUTORUN: &str = "voyages_autorun";
+
 pub const VALID_ROLES: &[&str] = &["owner", "admin", "billing", "member", "viewer", "reader"];
 
 #[derive(Serialize, Clone, Copy)]
@@ -132,6 +136,14 @@ pub const CAPABILITIES: &[Capability] = &[
             "decisions::get_decisions",
             "plans::list_plans",
             "plans::get_plan",
+            "voyages::list_voyages",
+            "voyages::list_templates",
+            "voyages::get_voyage",
+            "voyages::list_sources",
+            "voyages::get_approval",
+            "voyages::list_decisions",
+            "voyages::get_item",
+            "voyages::get_replan",
             "reviewer::list_reviews",
             "reviewer::get_review",
             "reviewer::get_session",
@@ -354,6 +366,30 @@ pub const CAPABILITIES: &[Capability] = &[
             "plans::create_template_from_plan",
             "plans::delete_template",
             "plans::use_template",
+            "voyages::set_priority",
+            "voyages::create_voyage",
+            "voyages::turn_plan_into_voyage",
+            "voyages::say",
+            "voyages::answer",
+            "voyages::add_source",
+            "voyages::upload_source",
+            "voyages::remove_source",
+            "voyages::source_uploaded",
+            "voyages::read",
+            "voyages::resolve_problem",
+            "voyages::edit_breakdown",
+            "voyages::create_tickets",
+            "voyages::update_settings",
+            "voyages::switch_tracker",
+            "voyages::approve",
+            "voyages::pause",
+            "voyages::resume",
+            "voyages::start_next",
+            "voyages::archive",
+            "voyages::abandon",
+            "voyages::set_health",
+            "voyages::replan",
+            "voyages::act",
         ],
     },
     Capability {
@@ -1170,6 +1206,16 @@ pub const CAPABILITIES: &[Capability] = &[
         handlers: &[
             "plugin_pkgs::audit_log",
         ],
+    },
+    Capability {
+        key: VOYAGES_AUTORUN,
+        label: "Turn on auto-run for a voyage, so items start on their own when their order is met, and set the order of the team's voyages",
+
+        short_label: "Auto-run voyages",
+        min_role: "admin",
+        // Enforced inside the voyage handlers (settings and priority), so a
+        // custom role (a maintainer) can hold it without being an admin.
+        handlers: &[],
     },
     Capability {
         key: "manage_admins",

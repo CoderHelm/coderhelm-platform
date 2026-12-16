@@ -10,6 +10,7 @@ const { versionFields } = require("./version");
 const { relatedTickets } = require("./related");
 const { registerIfVersionChanged, registerAgainReply } = require("./register");
 const followups = require("./followups");
+const { voyageOp } = require("./voyage");
 
 /** Jira's comment calls as the app, for a threaded reply (see thread-reply.js). */
 const jiraComments = {
@@ -60,6 +61,22 @@ exports.handler = async (event, context) => {
   const config = await storage.get("coderhelm-config");
   if (!config || !config.teamId) {
     console.log(`Skipping ${issue.key} — coderhelm not configured. Go to Apps > coderhelm Settings.`);
+    return;
+  }
+
+  // A deleted issue can't be read any more: CoderHelm gets its key, so a
+  // planned item whose story was deleted follows the team's choice.
+  if (eventType.includes("deleted")) {
+    const response = await fetch(`${GATEWAY_URL}/webhooks/jira`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        webhookEvent: "jira:issue_deleted",
+        issue: { key: issue.key, id: issue.id, fields: {} },
+        coderhelm: { team_id: config.teamId, forge_secret: config.forgeSecret, ...versionFields() },
+      }),
+    });
+    console.log(`Forwarded deletion of ${issue.key} to the gateway (${response.status})`);
     return;
   }
 
@@ -197,7 +214,7 @@ exports.handler = async (event, context) => {
   let fields = {};
   if (issue.id) {
     try {
-      const res = await api.asApp().requestJira(route`/rest/api/3/issue/${issue.id}?fields=summary,description,labels,assignee,reporter,creator,project,attachment,issuetype,comment,issuelinks`);
+      const res = await api.asApp().requestJira(route`/rest/api/3/issue/${issue.id}?fields=summary,description,labels,assignee,reporter,creator,project,attachment,issuetype,comment,issuelinks,status`);
       if (res.ok) {
         const full = await res.json();
         fields = full.fields || {};
@@ -238,8 +255,16 @@ exports.handler = async (event, context) => {
         creator: fields.creator,
         project: fields.project,
         issuetype: fields.issuetype ? { name: fields.issuetype.name } : undefined,
+        // The status and its category, for planned items that follow it.
+        status: fields.status
+          ? { name: fields.status.name, statusCategory: { key: fields.status.statusCategory && fields.status.statusCategory.key } }
+          : undefined,
       },
     },
+    // What this update changed (summary, description, status, sprint...),
+    // and whether this app made it (CoderHelm's own edit coming back).
+    changelog: event.changelog || undefined,
+    self_generated: event.selfGenerated === true || undefined,
     image_attachments: imageAttachments,
     // What people already wrote on the ticket: the run that starts reads it
     // before it plans (the gateway keeps each comment once, by its id).
@@ -477,6 +502,17 @@ exports.createTicketHandler = async (request) => {
   try {
     const body = JSON.parse(request.body || "{}");
     const { projectKey, summary, description, labels } = body;
+
+    // CoderHelm's plan tickets (voyage.js): check, create with a parent,
+    // "Blocks" links, transitions. Only with the shared secret. Nothing at
+    // the top level, so an app older than this refuses it unmade.
+    if (body.voyage) {
+      const config = await storage.get("coderhelm-config");
+      if (!config || !config.forgeSecret || body.forge_secret !== config.forgeSecret) {
+        return answer(401, { error: "unauthorized" });
+      }
+      return answer(200, await voyageOp(body.voyage, { requestJira: (...a) => api.asApp().requestJira(...a), route }));
+    }
 
     // A follow-up of a ticket a run worked on: checked, deduplicated, typed
     // and linked (fileFollowup). Only with the shared secret.

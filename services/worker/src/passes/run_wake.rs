@@ -98,6 +98,7 @@ pub fn retry_ticket(item: &Item) -> Option<TicketMessage> {
             &error,
         )
         .then(|| run_id.to_string()),
+        voyage_item: common::voyage_run::voyage_item_of(item),
         ..Default::default()
     })
 }

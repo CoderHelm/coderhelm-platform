@@ -1614,6 +1614,9 @@ pub mod review_standards;
 pub mod review_visible;
 pub mod second_reading;
 pub mod ticket_approach;
+pub mod voyage_digest;
+pub(crate) mod voyage_run;
+pub(crate) mod voyage_run_live;
 // Compiled by `build.rs` for the stamp; here only for its tests.
 pub mod map_use;
 pub mod plan_wake;
@@ -1678,6 +1681,7 @@ pub mod two_attempts;
 pub mod upgrade_notes;
 pub mod upgrade_quality;
 pub mod usage_reconcile;
+pub mod voyage_read;
 pub mod wait_deadline;
 pub mod wait_replay;
 pub mod wait_settle;
@@ -2483,6 +2487,8 @@ async fn alarm_evidence_for_run(state: &WorkerState, msg: &TicketMessage) -> Opt
 /// by an alert is the alert fixer's.
 fn run_origin_agent(msg: &TicketMessage) -> Option<common::agent_policy::Agent> {
     match msg.source {
+        // A voyage item with no ticket is ordinary planner and coder work.
+        crate::models::TicketSource::Alert if common::voyage_run::is_voyage_run(msg) => None,
         crate::models::TicketSource::Alert if msg.sender == "log finding" => {
             Some(common::agent_policy::Agent::LogAutofix)
         }
@@ -4765,26 +4771,42 @@ async fn run_passes(
     // Their own ask, so the judge settles it by rule: no default, no
     // deadline. An approval on the run page starts the next run, which
     // codes.
-    if let Some(mut given) = common::foryou::read_given(
+    //
+    // A voyage item's plan waits the same way when the voyage's plan
+    // approval asks for it (`voyage_run::plan_written`): no timer approves
+    // it, and the voyage's approve page answers this run's question.
+    let given = common::foryou::read_given(
         &state.dynamo,
         &state.config.settings_table_name,
         &msg.team_id,
         &msg.ticket_id,
     )
     .await
-    .filter(|g| g.plan_first && g.approved_at == 0)
-    {
+    .filter(|g| g.plan_first && g.approved_at == 0);
+    let voyage_owner = if given.is_none() && !common::foryou::plan_approved(&msg.answers) {
+        voyage_run_live::plan_hold(state, msg, run_id, &plan_result).await
+    } else {
+        None
+    };
+    let for_voyage = voyage_owner.is_some();
+    let hold_for = given
+        .as_ref()
+        .map(|g| g.owner_name.clone())
+        .or(voyage_owner);
+    if let Some(owner_name) = hold_for {
         if common::foryou::plan_approved(&msg.answers) {
-            given.approved_at = chrono::Utc::now().timestamp();
-            if let Err(e) = common::foryou::put_given(
-                &state.dynamo,
-                &state.config.settings_table_name,
-                &msg.team_id,
-                &given,
-            )
-            .await
-            {
-                warn!(run_id, error = %e, "Plan approval not recorded on the give");
+            if let Some(mut given) = given {
+                given.approved_at = chrono::Utc::now().timestamp();
+                if let Err(e) = common::foryou::put_given(
+                    &state.dynamo,
+                    &state.config.settings_table_name,
+                    &msg.team_id,
+                    &given,
+                )
+                .await
+                {
+                    warn!(run_id, error = %e, "Plan approval not recorded on the give");
+                }
             }
             add_progress_note(
                 state,
@@ -4804,10 +4826,12 @@ async fn run_passes(
                 "plan_first",
                 &format!("{steps} planned steps for {}", msg.ticket_id),
             );
-            picture.plan_first_for = if given.owner_name.trim().is_empty() {
-                "The person who gave the ticket".into()
+            picture.plan_first_for = if !owner_name.trim().is_empty() {
+                owner_name.clone()
+            } else if for_voyage {
+                "The voyage's owner".into()
             } else {
-                given.owner_name.clone()
+                "The person who gave the ticket".into()
             };
             picture.plan = plan_result.design.clone();
             let judged = stop_judge::decide(
@@ -4849,7 +4873,11 @@ async fn run_passes(
                 None,
                 WaitingOn::fixed(
                     "Approve the plan on the run page",
-                    "You asked to see the plan before any code.",
+                    if for_voyage {
+                        "The voyage asks for a yes on this plan before any code."
+                    } else {
+                        "You asked to see the plan before any code."
+                    },
                     &ticket_url(msg),
                 ),
             );
@@ -10247,8 +10275,14 @@ async fn create_run_record(
         TicketSource::Jira if !msg.ticket_id.is_empty() => {
             Some(plan_execute::PlanTicket::Jira(&msg.ticket_id))
         }
+        TicketSource::Alert if common::voyage_run::is_voyage_run(msg) => {
+            Some(plan_execute::PlanTicket::Helm(&msg.ticket_id))
+        }
         _ => None,
     };
+    if let Some(v) = msg.voyage_item.as_deref().filter(|v| !v.is_empty()) {
+        put = put.item(common::voyage_run::FIELD_VOYAGE_ITEM, attr_s(v));
+    }
     if let Some(ticket) = plan_ticket {
         if let Some((plan_id, title, by, task_id)) =
             plan_execute::plan_of_ticket(state, &msg.team_id, &ticket).await

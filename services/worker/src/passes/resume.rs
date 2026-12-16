@@ -5046,6 +5046,7 @@ async fn fix_context(
         after_merge: false,
         merged_note: common::merged_ticket::note_of(run_record),
         attempt: common::two_attempts::link_of_item(run_record),
+        voyage_item: None,
     };
 
     let provider = ModelProvider::load_for_team(

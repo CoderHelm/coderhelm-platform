@@ -347,6 +347,9 @@ pub fn cloud_why(reason: RouteReason, person: &str) -> Option<String> {
         RouteReason::RoundCloudOnly => "follow-ups run in the cloud for this run".to_string(),
         RouteReason::LocalRunsOff => "runs on machines are off for the team".to_string(),
         RouteReason::Reassigned => "the ticket was reassigned".to_string(),
+        RouteReason::AssignedByOther => {
+            format!("someone else assigned it, and {person} hasn't taken it yet")
+        }
         _ => return None,
     })
 }

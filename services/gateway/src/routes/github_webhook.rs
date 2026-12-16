@@ -613,6 +613,13 @@ async fn handle_issue_event(
     installation_id: u64,
     team_id: &str,
 ) -> Result<StatusCode, StatusCode> {
+    // A voyage's issue: edits, deletions and an early trigger label are the
+    // voyage's (two-way sync); a released item's label goes on below.
+    if crate::voyage_api::tickets::on_github_issue(state, team_id, payload).await
+        == crate::voyage_api::tickets::Hook::Stop
+    {
+        return Ok(StatusCode::OK);
+    }
     // Trigger on: issue assigned to coderhelm[bot], or labeled "coderhelm".
     // One rule for the trigger and for the failed-run cap, which never
     // blocks a person's retry gesture.
@@ -2193,6 +2200,25 @@ async fn handle_pull_request(
     if action != "closed" {
         return Ok(StatusCode::OK);
     }
+    // CoderHelm's revert of a merged pull request merged
+    // (`deploy_revert::branch`): a voyage item it undid reopens.
+    if merged {
+        if let Some(original) = reverted_pr(
+            payload["pull_request"]["head"]["ref"]
+                .as_str()
+                .unwrap_or(""),
+        ) {
+            let repo = payload["repository"]["full_name"].as_str().unwrap_or("");
+            crate::voyage_api::run::nudge(
+                state,
+                team_id,
+                "reverted",
+                "",
+                &format!("pr:{repo}#{original}"),
+            )
+            .await;
+        }
+    }
     // A merge: the open pull requests based on its branch move to its base
     // (the worker reads the pull request and the repository's setting).
     if let Some(m) = stack_merged_message(payload, installation_id, team_id, merged) {
@@ -2507,6 +2533,13 @@ async fn handle_pull_request(
                     error = %e,
                     "Failed to check plan task dependents"
                 );
+            }
+            // A voyage item merged: the voyage moves on.
+            if !common::plan_dependents::MergedRun::from_item(item)
+                .plan_id
+                .is_empty()
+            {
+                crate::voyage_api::run::nudge(state, team_id, "", "", "").await;
             }
         }
     }
@@ -5573,6 +5606,18 @@ async fn write_run_event(
     {
         error!("Failed to write run event: {e}");
     }
+}
+
+/// The pull request a CoderHelm revert branch undoes
+/// (`coderhelm/revert-<pr>-<sha>`).
+pub(crate) fn reverted_pr(branch: &str) -> Option<u64> {
+    branch
+        .strip_prefix("coderhelm/revert-")?
+        .split('-')
+        .next()?
+        .parse()
+        .ok()
+        .filter(|n| *n > 0)
 }
 
 /// After a PR merges, start the plan tasks waiting on the merged run's task,

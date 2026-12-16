@@ -50,6 +50,18 @@ pub enum WorkerMessage {
     PlanExecute(PlanExecuteMessage),
     #[serde(rename = "plan_task_continue")]
     PlanTaskContinue(PlanTaskContinueMessage),
+    /// A voyage's auto-advance (`worker::passes::voyage_run`): sent after a
+    /// merge, a deploy or an order rule change, a person's press, and from
+    /// the recovery sweep.
+    #[serde(rename = "voyage_advance")]
+    VoyageAdvance(VoyageAdvanceMessage),
+    /// A voyage was abandoned: stop its running items at their next
+    /// checkpoint, close their open pull requests with a comment and delete
+    /// their branches, tell local runners to drop their worktrees, comment on
+    /// tickets (closing them only when asked). The gateway has already done
+    /// the bookkeeping (states, order rules, the decision).
+    #[serde(rename = "voyage_abandon")]
+    VoyageAbandon(VoyageAbandonMessage),
     #[serde(rename = "infra_analyze")]
     InfraAnalyze(InfraAnalyzeMessage),
     #[serde(rename = "resume")]
@@ -133,6 +145,10 @@ pub enum WorkerMessage {
     /// (`common::billing::plan_effects`, `worker::passes::plan_wake`).
     #[serde(rename = "plan_wake")]
     PlanWake(PlanWakeMessage),
+    /// Read a voyage's sources with the code and App map and draft its
+    /// breakdown (`worker::passes::voyage_read`).
+    #[serde(rename = "voyage_read")]
+    VoyageRead(VoyageReadMessage),
     /// An event for the team's webhook endpoints (`crate::webhooks`), put on
     /// the webhooks queue by `emit_event` wherever the work happened.
     #[serde(rename = "webhook_emit")]
@@ -558,7 +574,12 @@ impl WorkerMessage {
             WorkerMessage::Ticket(t) if crate::security_fixes::is_ticket(&t.ticket_id) => {
                 f::SECURITY_FIX
             }
-            WorkerMessage::Ticket(t) if matches!(t.source, TicketSource::Alert) => f::ALERT,
+            WorkerMessage::Ticket(t)
+                if matches!(t.source, TicketSource::Alert)
+                    && !crate::voyage_run::is_voyage_run(t) =>
+            {
+                f::ALERT
+            }
             WorkerMessage::Feedback(m) if crate::security_fixes::is_ticket(&m.security_ticket) => {
                 f::SECURITY_FIX
             }
@@ -569,7 +590,11 @@ impl WorkerMessage {
             WorkerMessage::Feedback(_) | WorkerMessage::JiraComment(_) => f::FEEDBACK,
             WorkerMessage::Lesson(_) | WorkerMessage::RewardOutcome(_) => f::MEMORY,
             WorkerMessage::Onboard(_) | WorkerMessage::SetupAnalyze(_) => f::ONBOARD,
-            WorkerMessage::PlanExecute(_) | WorkerMessage::PlanTaskContinue(_) => f::PLAN,
+            WorkerMessage::PlanExecute(_)
+            | WorkerMessage::PlanTaskContinue(_)
+            | WorkerMessage::VoyageRead(_)
+            | WorkerMessage::VoyageAbandon(_)
+            | WorkerMessage::VoyageAdvance(_) => f::PLAN,
             WorkerMessage::InfraAnalyze(_) => f::INFRA,
             WorkerMessage::Review(_)
             | WorkerMessage::ReviewLesson(_)
@@ -681,6 +706,8 @@ impl WorkerMessage {
             | WorkerMessage::MarkReady(_)
             | WorkerMessage::PlanExecute(_)
             | WorkerMessage::PlanTaskContinue(_)
+            | WorkerMessage::VoyageAdvance(_)
+            | WorkerMessage::VoyageAbandon(_)
             | WorkerMessage::InfraAnalyze(_)
             | WorkerMessage::Review(_)
             | WorkerMessage::ReviewReminder
@@ -699,6 +726,7 @@ impl WorkerMessage {
             | WorkerMessage::BillingEvent(_)
             | WorkerMessage::BillingSweep
             | WorkerMessage::PlanWake(_)
+            | WorkerMessage::VoyageRead(_)
             | WorkerMessage::WebhookEmit(_)
             | WorkerMessage::WebhookSend(_)
             | WorkerMessage::TagSweep(_)
@@ -1237,6 +1265,16 @@ pub struct PlanWakeMessage {
     pub team_id: String,
 }
 
+/// A voyage to read ([`WorkerMessage::VoyageRead`]).
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, Eq)]
+pub struct VoyageReadMessage {
+    pub team_id: String,
+    pub voyage_id: String,
+    /// Who asked (a user id).
+    #[serde(default)]
+    pub by: String,
+}
+
 /// A label-triggered code-review job for an existing PR. Keyed by (pr_number,
 /// head_sha) so re-labels and new commits are idempotent per commit.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -1397,11 +1435,61 @@ pub struct PlanExecuteMessage {
     pub tasks: Vec<String>,
 }
 
+/// `WorkerMessage::VoyageAdvance`: one team's voyages move on.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, Eq)]
+pub struct VoyageAdvanceMessage {
+    pub team_id: String,
+    /// `auto` (default), `start_next` or `start`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub trigger: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub voyage_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub item_id: String,
+    /// What a person's press left for the worker (a move to the cloud, a
+    /// fix round), carried out before the advance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<crate::voyage_run::replan::Effect>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Default)]
 pub struct PlanTaskContinueMessage {
     pub team_id: String,
     pub plan_id: String,
     pub tasks: Vec<String>,
+}
+
+/// What abandoning a voyage leaves for the worker ([`WorkerMessage::VoyageAbandon`]).
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, Eq)]
+pub struct VoyageAbandonMessage {
+    pub team_id: String,
+    pub voyage_id: String,
+    /// Who abandoned it (a user id) and their words.
+    pub by: String,
+    #[serde(default)]
+    pub note: String,
+    /// Items that were started and not merged: their runs to stop, pull
+    /// requests to close and branches to delete.
+    #[serde(default)]
+    pub items: Vec<VoyageAbandonItem>,
+    /// Every ticket the voyage made or linked, to comment on.
+    #[serde(default)]
+    pub tickets: Vec<String>,
+    /// Close the tickets too (default: comment and leave them open).
+    #[serde(default)]
+    pub close_tickets: bool,
+}
+
+/// One started item of an abandoned voyage.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, Eq)]
+pub struct VoyageAbandonItem {
+    pub item_id: String,
+    pub key: String,
+    pub repo: String,
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub pr_number: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
@@ -1576,6 +1664,12 @@ pub struct TicketMessage {
     /// branch, budget and strategy are its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<crate::two_attempts::Link>,
+    /// The voyage item this run works (`<voyage>/<item>`), for an item with
+    /// no ticket: its run reads as the item, never as an alert fix
+    /// (`voyage_run::is_voyage_run`). Kept on the run record
+    /// (`voyage_item`) and carried by every rebuild of the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voyage_item: Option<String>,
 }
 
 fn is_blank(s: &Option<String>) -> bool {
@@ -1695,6 +1789,7 @@ impl Default for TicketMessage {
             after_merge: false,
             merged_note: None,
             attempt: None,
+            voyage_item: None,
         }
     }
 }

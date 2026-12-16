@@ -563,17 +563,18 @@ Return ONLY the markdown body text."#,
 
     // A fix from a log finding says where it came from, first, in its own
     // words (not the writer's): "Started automatically from log finding X".
-    let log_ticket = if matches!(msg.source, TicketSource::Alert) {
-        common::log_findings::load_ticket(
-            &state.dynamo,
-            &state.config.settings_table_name,
-            &msg.team_id,
-            &msg.ticket_id,
-        )
-        .await
-    } else {
-        None
-    };
+    let log_ticket =
+        if matches!(msg.source, TicketSource::Alert) && !common::voyage_run::is_voyage_run(msg) {
+            common::log_findings::load_ticket(
+                &state.dynamo,
+                &state.config.settings_table_name,
+                &msg.team_id,
+                &msg.ticket_id,
+            )
+            .await
+        } else {
+            None
+        };
     let clean_body = match &log_ticket {
         Some(t) => {
             let origin = common::log_findings::origin_line(t.auto, &t.title);
@@ -842,7 +843,9 @@ Return ONLY the markdown body text."#,
             super::log_autofix::notify_pr(state, &msg.team_id, t, &pr).await;
         } else if common::security_fixes::is_ticket(&msg.ticket_id) {
             super::security_fixes::on_pr_opened(state, github, msg, number, &url).await;
-        } else if matches!(msg.source, TicketSource::Alert) {
+        } else if matches!(msg.source, TicketSource::Alert)
+            && !common::voyage_run::is_voyage_run(msg)
+        {
             notify_alert_pr(state, msg, number, &title, &url).await;
         }
         (number, url, nid)

@@ -1141,6 +1141,8 @@ mod tests {
             "worker/src/clients/github.rs",
             "common/src/conversation_io.rs",
             "common/src/conversation.rs",
+            // The voyage's issue channel (`IssueThread`), driven by `speak`.
+            "common/src/voyage_sync/github.rs",
         ];
         let needles = [
             ".create_issue_comment(",

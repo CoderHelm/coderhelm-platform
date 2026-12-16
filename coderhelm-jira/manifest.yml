@@ -7,6 +7,7 @@ modules:
         - avi:jira:assigned:issue
         - avi:jira:updated:issue
         - avi:jira:commented:issue
+        - avi:jira:deleted:issue
     - key: coderhelm-lifecycle-trigger
       function: lifecycleHandler
       events:

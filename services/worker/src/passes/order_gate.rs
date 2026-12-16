@@ -22,7 +22,7 @@ use crate::models::{TicketMessage, TokenUsage};
 use crate::WorkerState;
 
 /// GitHub's compare, for "does this deploy contain that merge".
-struct GithubCompare<'a>(Option<&'a GitHubClient>);
+pub(crate) struct GithubCompare<'a>(pub(crate) Option<&'a GitHubClient>);
 
 #[async_trait::async_trait]
 impl Compare for GithubCompare<'_> {

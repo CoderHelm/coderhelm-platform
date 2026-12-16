@@ -6251,7 +6251,8 @@
           "origin_machine",
           "origin_machine_waited",
           "origin_machine_busy_cloud",
-          "reassigned"
+          "reassigned",
+          "assigned_by_other"
         ]
       },
       "RunLocal": {
@@ -6369,6 +6370,10 @@
           "can_choose_local": {
             "type": "boolean",
             "description": "The person viewing may choose \"Run on my machine\" / \"Wait for my\nmachine\" (they are the assignee)."
+          },
+          "assigned_by": {
+            "type": "string",
+            "description": "Who gave the work to CoderHelm for the assignee, when that was\nsomeone else (`route_reason` `assigned_by_other`): \"Assigned by Alex\"."
           },
           "follow": {
             "oneOf": [

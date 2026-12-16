@@ -30,6 +30,7 @@ mod models;
 mod openapi;
 mod permissions;
 mod routes;
+mod voyage_api;
 
 pub struct AppState {
     pub dynamo: aws_sdk_dynamodb::Client,
@@ -1229,6 +1230,95 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/sign-in",
             get(routes::sign_in::get_settings).put(routes::sign_in::update_settings),
         )
+        // Voyages: a plan grown up (routes::voyages)
+        .route(
+            "/voyages",
+            get(routes::voyages::list_voyages).post(routes::voyages::create_voyage),
+        )
+        .route("/voyages/templates", get(routes::voyages::list_templates))
+        .route("/voyages/priority", put(routes::voyages::set_priority))
+        .route("/voyages/:voyage_id", get(routes::voyages::get_voyage))
+        .route("/voyages/:voyage_id/say", post(routes::voyages::say))
+        .route("/voyages/:voyage_id/answer", post(routes::voyages::answer))
+        .route(
+            "/voyages/:voyage_id/sources",
+            get(routes::voyages::list_sources).post(routes::voyages::add_source),
+        )
+        .route(
+            "/voyages/:voyage_id/sources/upload",
+            post(routes::voyages::upload_source),
+        )
+        .route(
+            "/voyages/:voyage_id/sources/:source_id",
+            delete(routes::voyages::remove_source),
+        )
+        .route(
+            "/voyages/:voyage_id/sources/:source_id/uploaded",
+            post(routes::voyages::source_uploaded),
+        )
+        .route("/voyages/:voyage_id/read", post(routes::voyages::read))
+        .route(
+            "/voyages/:voyage_id/problems",
+            post(routes::voyages::resolve_problem),
+        )
+        .route(
+            "/voyages/:voyage_id/breakdown",
+            post(routes::voyages::edit_breakdown),
+        )
+        .route(
+            "/voyages/:voyage_id/create",
+            post(routes::voyages::create_tickets),
+        )
+        .route(
+            "/voyages/:voyage_id/settings",
+            put(routes::voyages::update_settings),
+        )
+        .route(
+            "/voyages/:voyage_id/tracker",
+            post(routes::voyages::switch_tracker),
+        )
+        .route(
+            "/voyages/:voyage_id/approval",
+            get(routes::voyages::get_approval),
+        )
+        .route(
+            "/voyages/:voyage_id/approve",
+            post(routes::voyages::approve),
+        )
+        .route("/voyages/:voyage_id/pause", post(routes::voyages::pause))
+        .route("/voyages/:voyage_id/resume", post(routes::voyages::resume))
+        .route(
+            "/voyages/:voyage_id/start-next",
+            post(routes::voyages::start_next),
+        )
+        .route(
+            "/voyages/:voyage_id/archive",
+            post(routes::voyages::archive),
+        )
+        .route(
+            "/voyages/:voyage_id/abandon",
+            post(routes::voyages::abandon),
+        )
+        .route(
+            "/voyages/:voyage_id/health",
+            post(routes::voyages::set_health),
+        )
+        .route(
+            "/voyages/:voyage_id/decisions",
+            get(routes::voyages::list_decisions),
+        )
+        .route(
+            "/voyages/:voyage_id/items/:item_id",
+            get(routes::voyages::get_item),
+        )
+        .route(
+            "/voyages/:voyage_id/items/:item_id/replan",
+            get(routes::voyages::get_replan).post(routes::voyages::replan),
+        )
+        .route(
+            "/voyages/:voyage_id/items/:item_id/act",
+            post(routes::voyages::act),
+        )
         // Plan endpoints
         .route(
             "/plans",
@@ -1437,6 +1527,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/plans/templates/:template_id/use",
             post(routes::plans::use_template),
+        )
+        .route(
+            "/plans/:plan_id/voyage",
+            post(routes::voyages::turn_plan_into_voyage),
         )
         .route(
             "/plans/:plan_id",

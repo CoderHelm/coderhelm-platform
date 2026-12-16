@@ -696,6 +696,12 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 error!("Plan task continue failed: {e}");
             }
         }
+        models::WorkerMessage::VoyageAdvance(msg) => {
+            passes::voyage_run::on_message(&state, msg).await;
+        }
+        models::WorkerMessage::VoyageAbandon(msg) => {
+            passes::voyage_run::on_abandon(&state, msg).await;
+        }
         models::WorkerMessage::InfraAnalyze(msg) => {
             info!(team_id = %msg.team_id, "Analyzing infrastructure");
             let team_id = msg.team_id.clone();
@@ -922,6 +928,8 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             }
             // Each person's daily digest of their local runs, when due.
             passes::local_run::digest::sweep(&state).await;
+            // Each running voyage's daily digest and its moments.
+            passes::voyage_digest::sweep(&state).await;
             // Closed pull requests with no score yet, by the learning
             // page's own rule: their scoring is sent again, a few a tick.
             as_sweep(who::SWEEP_LEARNING, passes::learning_wait::sweep(&state)).await;
@@ -1286,6 +1294,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 error!("Billing event failed: {e}");
             }
         }
+        models::WorkerMessage::VoyageRead(msg) => {
+            info!(team_id = %msg.team_id, voyage = %msg.voyage_id, "Voyage read");
+            passes::voyage_read::run(&state, msg).await;
+        }
         models::WorkerMessage::PlanWake(msg) => {
             let started = passes::plan_wake::wake_team(&state, &msg.team_id, None).await;
             info!(team_id = %msg.team_id, started, "Plan wake");
@@ -1302,6 +1314,9 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             None => info!("Billing sweep: billing doesn't apply here"),
         },
         models::WorkerMessage::DlqCleanup => {
+            // The daily tick also deletes ended voyages' sources past retention.
+            let deleted = passes::voyage_read::sweep(&state).await;
+            info!(deleted, "Voyage sources past retention deleted");
             info!("DLQ cleanup");
             match passes::dlq_cleanup::run(&state).await {
                 Ok(report) => info!(

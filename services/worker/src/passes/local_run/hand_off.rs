@@ -38,6 +38,7 @@ pub(crate) fn assignee_of(msg: &TicketMessage) -> (String, Option<Override>) {
     let over = match msg.route_override.as_deref() {
         Some("local") | Some("wait_for_machine") => Some(Override::Local),
         Some("cloud") => Some(Override::Cloud),
+        Some(r) if common::local_runs::route::assigned_by(r).is_some() => Some(Override::Cloud),
         _ => None,
     };
     (id, over)
@@ -144,6 +145,29 @@ pub(crate) async fn at_plan(
             warn!(run_id, error = %e, "Local runs: the run wasn't read; the cloud goes on");
             return HandOff::Cloud;
         }
+    }
+    // Work someone else gave to CoderHelm for the assignee runs in the
+    // cloud until the assignee takes it: never on their machine unasked.
+    if let Some(by) = msg
+        .route_override
+        .as_deref()
+        .and_then(common::local_runs::route::assigned_by)
+    {
+        super::record_route(
+            state,
+            &msg.team_id,
+            run_id,
+            Executor::Cloud,
+            RouteReason::AssignedByOther,
+            None,
+        )
+        .await;
+        if !by.is_empty() {
+            let _ = t
+                .set_run(&msg.team_id, run_id, &[("assigned_by", s(by))])
+                .await;
+        }
+        return HandOff::Cloud;
     }
     let (assignee_id, over) = assignee_of(msg);
     let a = super::assign(
