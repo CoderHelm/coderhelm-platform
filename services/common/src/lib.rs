@@ -170,6 +170,8 @@ pub mod log_incident;
 /// One ticket, one run: the canonical ticket key and the claim every run
 /// start takes on it.
 pub mod one_run;
+/// The plan CoderHelm commits to a branch, as an OpenSpec change folder.
+pub mod openspec_change;
 /// Reachability read from the code: imports, calls, lockfile parents.
 pub mod reachability;
 /// Counts of finished runs and Chat answers per release (release evidence).
