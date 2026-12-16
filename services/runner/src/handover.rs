@@ -315,8 +315,10 @@ pub fn give_back(api: &Api, dev: &str, h: &Handed) -> Result<String, String> {
         &format!("{}: my changes", h.ticket),
     )?;
     match send(api, dev, &h.run_id, Path::new(&h.worktree), &p) {
-        Err(ApiError::SecretInChange(where_)) => Err(format!(
-            "Not sent: {where_}. Take the value out of the change and give it back again; the copy is still at {}.",
+        // Never echo where the value sits into a terminal or log: the
+        // person finds it in the copy, which stays.
+        Err(ApiError::SecretInChange(_)) => Err(format!(
+            "Not sent: the change holds a value from this copy's local files (its .env or config). Take it out and give it back again; the copy is still at {}.",
             h.worktree
         )),
         Ok(a) if a.verdict == Verdict::Refused => {
