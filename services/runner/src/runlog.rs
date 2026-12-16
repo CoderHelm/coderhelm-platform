@@ -216,6 +216,18 @@ pub fn summary_line(s: &Summary) -> Option<String> {
             used.state,
             used.services.len()
         ),
+        Summary::Project { used } => format!(
+            "Works in {}{}",
+            match used.copy {
+                runner_api::project::CopyFrom::YourClone => format!("a worktree of {}", used.clone),
+                runner_api::project::CopyFrom::OwnCopy => "CoderHelm's own copy".to_string(),
+            },
+            if used.files.is_empty() {
+                String::new()
+            } else {
+                format!("; {} local file(s) brought along", used.files.len())
+            }
+        ),
         Summary::ToolRunning { .. } | Summary::Usage { .. } => return None,
     })
 }
