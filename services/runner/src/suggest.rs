@@ -223,7 +223,11 @@ mod tests {
         assert!(!s[4].default && !s[5].default);
         assert_eq!(s[4].from, "the repository's Claude settings");
         assert_eq!(s[5].from, "your Claude settings");
-        assert_eq!(package_scripts(&clone).len(), 3);
+        assert_eq!(
+            package_scripts(&clone).len(),
+            2,
+            "a name with shell syntax is skipped"
+        );
         assert_eq!(make_targets(&clone).len(), 2);
         // A repository on a package manager outside the common list.
         std::fs::remove_file(clone.join("pnpm-lock.yaml")).unwrap();
