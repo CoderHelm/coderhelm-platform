@@ -490,9 +490,8 @@ pub async fn start(
     Extension(claims): Extension<Claims>,
     Json(body): Json<StartBody>,
 ) -> Result<(StatusCode, Json<Value>), Refusal> {
-    claims
-        .require_role(1)
-        .map_err(|c| refuse(c, "Your role can't give tickets to CoderHelm."))?;
+    let denied = |c| refuse(c, "Your role can't give tickets to CoderHelm.");
+    claims.require_role(1).map_err(denied)?;
     let team = claims.team_id.as_str();
     let w = Where {
         board: body.board.clone(),
@@ -788,9 +787,8 @@ async fn change<F>(
 where
     F: FnOnce(&mut Queue) -> Result<(), String>,
 {
-    claims
-        .require_role(1)
-        .map_err(|c| refuse(c, "Your role can't change what CoderHelm runs."))?;
+    let denied = |c| refuse(c, "Your role can't change what CoderHelm runs.");
+    claims.require_role(1).map_err(denied)?;
     let team = claims.team_id.as_str();
     let w = Where {
         board: body.board.clone(),
@@ -815,6 +813,8 @@ pub async fn pause(
     Extension(claims): Extension<Claims>,
     Json(body): Json<QueueBody>,
 ) -> Result<Json<Value>, Refusal> {
+    let denied = |c| refuse(c, "Your role can't change what CoderHelm runs.");
+    claims.require_role(1).map_err(denied)?;
     let name = super::run_close::profile_name(&state, &claims)
         .await
         .unwrap_or_else(|| claims.email.clone());
@@ -840,6 +840,8 @@ pub async fn resume(
     Extension(claims): Extension<Claims>,
     Json(body): Json<QueueBody>,
 ) -> Result<Json<Value>, Refusal> {
+    let denied = |c| refuse(c, "Your role can't change what CoderHelm runs.");
+    claims.require_role(1).map_err(denied)?;
     let (q, nav) = change(&state, &claims, &body, |q| give_queue::resume(q, now())).await?;
     super::give_start::check_waiting(&state, &claims.team_id).await;
     audit(
@@ -862,9 +864,8 @@ pub async fn stop(
     Extension(claims): Extension<Claims>,
     Json(body): Json<QueueBody>,
 ) -> Result<Json<Value>, Refusal> {
-    claims
-        .require_role(1)
-        .map_err(|c| refuse(c, "Your role can't change what CoderHelm runs."))?;
+    let denied = |c| refuse(c, "Your role can't change what CoderHelm runs.");
+    claims.require_role(1).map_err(denied)?;
     let team = claims.team_id.as_str();
     let w = Where {
         board: body.board.clone(),

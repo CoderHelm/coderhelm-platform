@@ -19,8 +19,8 @@
 use common::course_state::{item_state, record_merge, Facts, FixedCompare, MemoryFacts};
 use common::give_queue::{self, Gate, Live, Queue};
 use common::order_rules::{
-    add, blockers, draft_to_rule, Ctx, Draft, Gate as RuleGate, ItemState, MemoryRules,
-    RuleStore, Source,
+    add, blockers, draft_to_rule, Ctx, Draft, Gate as RuleGate, ItemState, MemoryRules, RuleStore,
+    Source,
 };
 
 const A: &str = "TEAM#acme";
@@ -35,7 +35,16 @@ fn queue(keys: &[&str]) -> Queue {
         .iter()
         .map(|k| (k.to_string(), format!("Invented work for {k}")))
         .collect();
-    Queue::new("71", "Sprint 14", "ACME", 1, "USER#dana", "Dana Ortiz", &t, T0)
+    Queue::new(
+        "71",
+        "Sprint 14",
+        "ACME",
+        1,
+        "USER#dana",
+        "Dana Ortiz",
+        &t,
+        T0,
+    )
 }
 
 async fn held(store: &MemoryRules, facts: &MemoryFacts, subject: &str) -> Vec<String> {
@@ -93,9 +102,17 @@ async fn the_next_ticket_starts_when_the_one_before_merges_and_not_before() {
         vec!["Waits on ACME-415 to merge".to_string()]
     );
     // ACME-412 merges: only ACME-415 goes.
-    record_merge(&facts, A, &["ACME-412".into()], "acme/web", 51, "m51", T0 + 60)
-        .await
-        .unwrap();
+    record_merge(
+        &facts,
+        A,
+        &["ACME-412".into()],
+        "acme/web",
+        51,
+        "m51",
+        T0 + 60,
+    )
+    .await
+    .unwrap();
     assert!(held(&store, &facts, "ACME-415").await.is_empty());
     assert!(!held(&store, &facts, "ACME-418").await.is_empty());
     // The rules are the queue's, by name: a stop removes exactly them.
