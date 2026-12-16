@@ -595,6 +595,33 @@ const VOYAGE_WEEK_NEEDS: Items = voyage_list(
     "Nothing is waiting on anyone.",
     true,
 );
+/// Why a voyage assignment email is sent.
+pub const VOYAGE_ASSIGNMENT_KIND: &[&str] = &["asked", "declined"];
+
+macro_rules! voyage_assignment_params {
+    ($($n:literal),*) => {
+        &[
+            p("voyage", Kind::Line(120)),
+            p("headline", Kind::Line(160)),
+            p("line", Kind::Line(300)),
+            p("kind", Kind::OneOf(VOYAGE_ASSIGNMENT_KIND)),
+            p("count", Kind::Number),
+            p("link", Kind::Link),
+            secret("unsubscribe", Kind::Link),
+            optional("settings", Kind::Link),
+            $(
+                optional(concat!("item", $n, "_title"), Kind::Line(200)),
+                optional(concat!("item", $n, "_repo"), Kind::Line(100)),
+                optional(concat!("item", $n, "_link"), Kind::Link),
+                optional(concat!("item", $n, "_note"), Kind::Line(300)),
+                optional(concat!("item", $n, "_pull"), Kind::PullLink),
+            )*
+        ]
+    };
+}
+
+const VOYAGE_ASSIGN_ITEMS: Items = voyage_list("The items", "item", "count", "", true);
+
 const VOYAGE_WEEK_MERGED: Items =
     voyage_list("Merged this week", "merged", "merged_week", "", false);
 
@@ -1162,6 +1189,31 @@ pub const TEMPLATES: &[Template] = &[
             Part::Button("Open the voyage", "link"),
             Part::Why("You get this every Monday because you are on this voyage and weekly summaries are on for your account."),
             Part::FooterLink("Email settings", "settings"),
+            Part::FooterLink("Unsubscribe", "unsubscribe"),
+        ],
+        install_may_send: true,
+    },
+    Template {
+        id: "voyage_assignment",
+        subject: "voyage items need your answer",
+        subject_by: "",
+        subjects: &[],
+        own_subjects: &[("*", "{voyage}: {headline}")],
+        params: voyage_assignment_params!("1", "2", "3", "4", "5"),
+        body: &[
+            Part::Preview("{line}"),
+            Part::Title("{headline}", "{voyage}"),
+            Part::Para("{line}"),
+            Part::Items(&VOYAGE_ASSIGN_ITEMS),
+            Part::Button("Answer in CoderHelm", "link"),
+            Part::Case(
+                "kind",
+                &[
+                    ("asked", &[Part::Why("You get this because a teammate gave you items in this voyage. Nothing of yours runs until you accept, and your machine settings still decide where and when.")]),
+                    ("*", &[Part::Why("You get this because you gave this item to a teammate in this voyage.")]),
+                ],
+            ),
+            Part::FooterLink("Notification settings", "settings"),
             Part::FooterLink("Unsubscribe", "unsubscribe"),
         ],
         install_may_send: true,

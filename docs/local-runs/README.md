@@ -18,7 +18,7 @@ Why run on your machine:
 curl -fsSL https://coderhelm.com/install | sh
 ```
 
-The script downloads the runner for your system, checks that CoderHelm's release workflow built and signed it, installs it as `~/.coderhelm/bin/coderhelm`, puts it on your PATH for new terminals, and runs `coderhelm setup`. Setup:
+The script downloads the runner for your system, checks that CoderHelm's release workflow built and signed it, installs it as `~/.coderhelm/bin/coderhelm`, makes `coderhelm` run by name in the same terminal and every new one, and runs `coderhelm setup`. Setup:
 
 1. opens your browser to connect this machine to your CoderHelm team (one click if you are signed in; the page and the terminal show the same 4 digit code);
 2. finds Claude Code and signs Claude in for CoderHelm runs, in your browser (see [Your Claude account](#your-claude-account));
@@ -26,7 +26,9 @@ The script downloads the runner for your system, checks that CoderHelm's release
 
 When it says **Ready**, tickets assigned to you with the CoderHelm label run on this machine. `coderhelm status` says the same at any time, with the Claude account runs use.
 
-**PATH.** Like rustup, the script adds one line to your shell's startup files (`~/.zshenv` for zsh, `~/.bashrc` and `~/.profile` for bash and other shells, and a file in `~/.config/fish/conf.d` for fish) that reads `~/.coderhelm/env`, so `coderhelm` works in every new terminal. It says which files it changed, never adds a line twice, and `coderhelm uninstall` takes the lines out again. The terminal you installed from started before the change: there, run `. "$HOME/.coderhelm/env"` first, or open a new one. With `--no-modify-path` the script leaves your startup files alone.
+**PATH.** `coderhelm` works in the terminal you installed from as soon as the script ends, with nothing to paste or reload. A piped script can't change its terminal's PATH, so the script links `coderhelm` into the first ordinary bin folder already on that PATH that is yours to write (`/opt/homebrew/bin`, `/usr/local/bin` when it is yours, `~/.local/bin` or `~/bin`; the last two are made when PATH names them). It never uses `sudo` and never writes into a folder you don't own; someone else's `coderhelm` is left alone. For new terminals, like rustup, it adds one line to your shell's startup files (`~/.zshenv` for zsh, `~/.bashrc` and `~/.profile` for bash and other shells, and a file in `~/.config/fish/conf.d` for fish) that reads `~/.coderhelm/env`. It says what it changed and never adds anything twice. Only on a machine with no such folder on PATH does it print one line to paste in that terminal.
+
+The runner keeps it so: each time it starts (which includes after a self-update) it checks the link, the env file and the startup lines and puts back what is missing, and logs `path_fixed` when it changed something, so an install made by an older script heals by itself. `coderhelm status` and `coderhelm diagnose` do the same from your terminal and say what they fixed. `coderhelm uninstall` takes out the lines and the link, and only a link that points at `~/.coderhelm/bin/coderhelm`. With `--no-modify-path` the script, and the runner after it, leave your PATH folders and startup files alone.
 
 **Running it again** is safe: the same version is not downloaded again, a machine that is connected stays connected, and a Claude sign-in that is there is kept, so setup asks for nothing it already has.
 

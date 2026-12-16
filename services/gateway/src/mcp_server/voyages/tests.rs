@@ -291,6 +291,7 @@ fn api(state: &Arc<AppState>) -> McpApi {
             get(r::list_sources).post(r::add_source),
         )
         .route("/voyages/:voyage_id/breakdown", post(r::edit_breakdown))
+        .route("/voyages/:voyage_id/assignment", post(r::answer_assignment))
         .route("/voyages/:voyage_id/create", post(r::create_tickets))
         .route("/voyages/:voyage_id/tracker", post(r::switch_tracker))
         .route("/voyages/:voyage_id/approve", post(r::approve))
@@ -399,11 +400,14 @@ fn args_for(tool: &str) -> Value {
         "voyage_pause" => json!({ "voyage": "v1", "note": "Waiting on finance sign-off." }),
         "voyage_resume" => json!({ "voyage": "v1" }),
         "voyage_replan" => json!({ "voyage": "v1", "item": "t2", "choice": "split" }),
+        "voyage_accept" => {
+            json!({ "voyage": "v1", "answers": [{ "item": "t2", "yes": false, "reason": "Too much on now" }] })
+        }
         other => panic!("no arguments for {other}"),
     }
 }
 
-const VOYAGE_TOOLS: [&str; 12] = [
+const VOYAGE_TOOLS: [&str; 13] = [
     "voyage_list",
     "voyage_status",
     "voyage_new",
@@ -416,6 +420,7 @@ const VOYAGE_TOOLS: [&str; 12] = [
     "voyage_pause",
     "voyage_resume",
     "voyage_replan",
+    "voyage_accept",
 ];
 
 #[test]

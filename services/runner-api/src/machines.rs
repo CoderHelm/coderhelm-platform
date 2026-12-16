@@ -298,6 +298,11 @@ pub struct PersonSettings {
     /// setup command, the shell, the working folder and the port variable.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, BTreeMap<String, crate::project::RepoProject>>,
+    /// "Accept voyage items others give me": a standing yes to items a
+    /// teammate assigns them, so they don't answer each one. Their machine
+    /// settings still decide where and when. Off unless they turn it on.
+    #[serde(default)]
+    pub accept_voyage_items: bool,
 }
 
 /// A command shape a person allows on one machine, for one repository.

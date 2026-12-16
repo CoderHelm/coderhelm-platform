@@ -141,24 +141,29 @@ async fn list_shows_tabs_counts_and_who_may_reorder() {
 }
 
 #[tokio::test]
-async fn templates_are_the_builtins_and_the_teams() {
+async fn only_voyage_templates_list_never_a_plan_template() {
     let (f, st) = seeded(&[]).await;
+    // A plan template (Plans, Save as template) sits in the same table.
     f.store.put(
         &st.config.plans_table_name,
         &[
             ("pk", json!(TEAM)),
             ("sk", json!("TEMPLATE#T1")),
             ("template_id", json!("T1")),
-            ("title", json!("Add a report")),
-            ("description", json!("Query, endpoint, page")),
+            ("title", json!("Runs page spacing fixes template")),
+            ("description", json!("Two tasks from a finished plan")),
         ],
     );
     let t = templates(&st, &sam()).await.unwrap().0.templates;
-    assert_eq!(t.len(), 4);
+    assert_eq!(t.len(), 3);
+    assert!(t.iter().all(|x| x.builtin && x.id != "T1"));
+    assert!(t.iter().all(|x| !x.title.contains("template")));
+    // Each carries its shape: milestones, checks and gates.
     assert_eq!(t[0].id, "new-endpoint-plus-ui");
-    assert!(t[0].builtin);
-    assert_eq!(t[3].title, "Add a report");
-    assert!(!t[3].builtin);
+    assert_eq!(t[0].milestones.len(), 3);
+    assert_eq!(t[0].milestones[0].title, "The endpoint, behind a flag");
+    assert!(!t[0].checks.is_empty());
+    assert!(!t[0].gates.is_empty());
 }
 
 #[tokio::test]

@@ -1344,7 +1344,10 @@ fn copy_into(src: &Path, dst: &Path, from: &str, to: &str) -> std::io::Result<()
 /// The environment the production check reads before setup: Claude's,
 /// and the person's whole shell when the round uses it (setup and the
 /// runner's fetches see all of it).
-pub fn guarded_env(claude_env: &[(String, String)], full: &[(String, String)]) -> Vec<(String, String)> {
+pub fn guarded_env(
+    claude_env: &[(String, String)],
+    full: &[(String, String)],
+) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = claude_env.to_vec();
     for (k, v) in full {
         out.retain(|(n, _)| n != k);
@@ -2009,6 +2012,26 @@ mod tests {
         remember_brought("run_7", &[]);
         assert!(brought_of("run_7").is_empty());
         assert!(brought_of("../x").is_empty());
+    }
+
+    #[test]
+    fn the_production_check_sees_the_persons_whole_shell() {
+        let claude = vec![("PATH".to_string(), "/usr/bin".to_string())];
+        let full = vec![
+            ("PATH".to_string(), "/opt/homebrew/bin:/usr/bin".to_string()),
+            (
+                "DATABASE_URL".to_string(),
+                "postgres://db.prod.example/app".to_string(),
+            ),
+        ];
+        let env = guarded_env(&claude, &full);
+        assert_eq!(env.len(), 2);
+        assert!(env.iter().any(|(k, _)| k == "DATABASE_URL"));
+        assert_eq!(
+            env.iter().find(|(k, _)| k == "PATH").unwrap().1,
+            "/opt/homebrew/bin:/usr/bin"
+        );
+        assert_eq!(guarded_env(&claude, &[]), claude);
     }
 
     #[test]

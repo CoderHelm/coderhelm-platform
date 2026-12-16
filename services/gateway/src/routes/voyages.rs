@@ -165,9 +165,21 @@ pub struct VoyageTemplate {
     /// "API, client, screen, e2e, docs: 5 to 8 items".
     #[schema(example = json!("Keep the old one-off address form for guests."))]
     pub text: String,
-    /// Built in, or made from a finished voyage.
+    /// Built in. Every voyage template is built in; plan templates are not
+    /// voyage templates and never list here.
     #[schema(example = json!(true))]
     pub builtin: bool,
+    /// The milestones, in order, each with its end check.
+    #[serde(default)]
+    pub milestones: Vec<common::voyage_template::TemplateMilestone>,
+    /// Checks every item carries.
+    #[serde(default)]
+    #[schema(example = json!(["Tests cover the change"]))]
+    pub checks: Vec<String>,
+    /// Gates the voyage starts with, as a person reads them.
+    #[serde(default)]
+    #[schema(example = json!(["Each milestone's first plan is approved before it runs"]))]
+    pub gates: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -234,7 +246,8 @@ pub struct NewVoyage {
     /// From.
     #[serde(default)]
     pub from: Option<FromTickets>,
-    /// A template id.
+    /// A template id from `GET /api/voyages/templates`: its milestones,
+    /// checks and gates shape the voyage. An unknown id is refused.
     #[serde(default)]
     #[schema(example = json!("new-endpoint-plus-ui"))]
     pub template: Option<String>,
@@ -393,6 +406,17 @@ pub enum EditOp {
         run_where: RunWhere,
         #[serde(default)]
         assignee: Option<String>,
+    },
+    /// Give items to a member (`to`, a user id), or to nobody (`null`),
+    /// done by `how` (unchanged when missing). Someone else's assignment is
+    /// a request they accept or decline; nothing reaches their machine
+    /// before their yes.
+    Assign {
+        items: Vec<String>,
+        #[serde(default)]
+        to: Option<String>,
+        #[serde(default)]
+        how: Option<RunWhere>,
     },
     Update {
         item: String,
@@ -904,9 +928,9 @@ pub async fn list_voyages(
 
 /// GET /api/voyages/templates
 #[utoipa::path(get, path = "/api/voyages/templates", tag = "Voyages", operation_id = "listVoyageTemplates",
-    description = "Templates a voyage can start from: milestones, item shapes, checks and gates with placeholders. Built-in ones and the team's own.",
+    description = "Templates a voyage can start from: milestones in order with their end checks, the checks every item carries, and the gates the voyage starts with.",
     summary = "List voyage templates",
-    responses((status = 200, description = "Built-in templates and the team's own.", body = TemplateList),
+    responses((status = 200, description = "The voyage templates.", body = TemplateList),
         (status = 404, description = "No such voyage, or not on your team.", body = crate::openapi::ErrorBody)),
     security(("api_key" = ["view"])))]
 pub async fn list_templates(
@@ -937,10 +961,11 @@ pub async fn set_priority(
     summary = "Start a voyage",
     description = "Starts a voyage from an idea, pasted text, links or existing tickets. With an \
         idea, CoderHelm reads the code first and answers with questions (`turns`, `questions`, \
-        `so_far`). Nothing is made in Jira or GitHub until `create` is called.",
+        `so_far`). With a `template`, its milestones, checks and gates shape the voyage. \
+        Nothing is made in Jira or GitHub until `create` is called.",
     request_body = NewVoyage,
     responses((status = 200, description = "The new voyage.", body = Voyage),
-        (status = 400, description = "Nothing to start from.", body = crate::openapi::ErrorBody)),
+        (status = 400, description = "Nothing to start from, or a template that isn't a voyage template.", body = crate::openapi::ErrorBody)),
     security(("api_key" = ["plans"])))]
 pub async fn create_voyage(
     State(state): State<Arc<AppState>>,
@@ -1405,6 +1430,38 @@ pub async fn list_decisions(
     Query(q): Query<DecisionsQuery>,
 ) -> Res<DecisionList> {
     crate::voyage_api::decisions(&state, &claims, &voyage_id, q).await
+}
+
+/// GET /api/voyages/people
+#[utoipa::path(get, path = "/api/voyages/people", tag = "Voyages", operation_id = "listVoyagePeople",
+    summary = "Who items can be given to",
+    description = "The team's members as the assign picker shows them: whether GitHub is linked (needed for CoderHelm on their machine), their machine and whether it's online, the open voyage items each answers for, and whether they accept items others give them without being asked.",
+    responses((status = 200, description = "The members and the middle of the team's loads.", body = crate::voyage_api::assign::People)),
+    security(("api_key" = ["view"])))]
+pub async fn list_people(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+) -> Res<crate::voyage_api::assign::People> {
+    crate::voyage_api::assign::people(&state, &claims).await
+}
+
+/// POST /api/voyages/:voyage_id/assignment
+#[utoipa::path(post, path = "/api/voyages/{voyage_id}/assignment", tag = "Voyages", operation_id = "answerVoyageAssignment",
+    summary = "Accept or decline items given to you",
+    description = "The assignee's yes, or no with a reason, on items someone else gave them. Only the assignee answers. A yes is to the item as it stands: an edit after it asks again. Nothing someone else assigned runs on your machine before your yes; your machine settings still decide where and when. With `always`, items others give you are accepted without asking from now on.",
+    params(("voyage_id" = String, Path, description = "The voyage id.")),
+    request_body = crate::voyage_api::assign::Answers,
+    responses((status = 200, description = "The voyage, and answers refused with why.", body = crate::voyage_api::assign::Answered),
+        (status = 404, description = "No such voyage, or not on your team.", body = crate::openapi::ErrorBody)),
+    security(("api_key" = ["plans"])))]
+pub async fn answer_assignment(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Path(voyage_id): Path<String>,
+    Json(body): Json<crate::voyage_api::assign::Answers>,
+) -> Res<crate::voyage_api::assign::Answered> {
+    claims.require_role(1)?;
+    crate::voyage_api::assign::answer(&state, &claims, &voyage_id, body).await
 }
 
 /// GET /api/voyages/:voyage_id/items/:item_id

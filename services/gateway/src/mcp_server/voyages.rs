@@ -27,6 +27,7 @@ pub const BREAKDOWN_OPS: &[&str] = &[
     "merge",
     "move",
     "run_on",
+    "assign",
     "add_rule",
     "remove_rule",
     "ask",
@@ -50,6 +51,7 @@ pub(super) async fn run(api: &McpApi, c: &McpCaller, name: &str, args: &Value) -
         "voyage_pause" => steer(api, c, args, "pause").await,
         "voyage_resume" => steer(api, c, args, "resume").await,
         "voyage_replan" => replan(api, c, args).await,
+        "voyage_accept" => accept(api, c, args).await,
         _ => Err(format!("There is no tool called {name}.")),
     }
 }
@@ -802,6 +804,8 @@ pub fn outline(v: &Value) -> Value {
             })).collect::<Vec<_>>()).unwrap_or_default(),
             "runs_on": i["run_where"],
             "assignee": data(s(i, "assignee"), 80),
+            "assignee_id": i["assignee_id"],
+            "answer": i["accept"],
             "touches": strings(&i["touches"], 160, 8),
             "open_questions": i["open_questions"],
         })
@@ -1040,6 +1044,53 @@ async fn steer(api: &McpApi, c: &McpCaller, args: &Value, verb: &str) -> ToolRes
             "Resumed: items whose order is met start again."
         },
     ))
+}
+
+/// The assignee's yes or no on items given to them (only theirs: the route
+/// refuses anyone else's).
+async fn accept(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
+    let voyage = voyage_arg(args)?;
+    let answers = args["answers"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or("Give answers: a list of {item, yes, reason?}.")?;
+    let mut out = Vec::new();
+    for a in answers.iter().take(50) {
+        let item = a["item"].as_str().unwrap_or("").trim();
+        let yes = a["yes"]
+            .as_bool()
+            .ok_or("Each answer needs yes: true to accept, false to decline.")?;
+        let reason = a["reason"].as_str().unwrap_or("").trim();
+        if item.is_empty() {
+            return Err("Each answer needs item: the item's id, position or key.".into());
+        }
+        if !yes && reason.is_empty() {
+            return Err(format!(
+                "Say why you decline {item}, so whoever gave it can find someone else."
+            ));
+        }
+        out.push(json!({ "item": item, "yes": yes, "reason": reason }));
+    }
+    let body = json!({
+        "answers": out,
+        "always": args["always"].as_bool().unwrap_or(false),
+    });
+    let r = send(
+        api,
+        c,
+        Method::POST,
+        &path(voyage, "/assignment"),
+        Some(body),
+    )
+    .await?;
+    let v = &r["voyage"];
+    Ok(json!({
+        "voyage": { "id": v["id"], "title": data(s(v, "title"), 120), "state": v["state"] },
+        "refused": strings(&r["refused"], 300, 50),
+        "outline": outline(v),
+        "page": page(voyage),
+        "note": DATA_NOTE,
+    }))
 }
 
 async fn replan(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
