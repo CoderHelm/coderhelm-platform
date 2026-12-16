@@ -82,7 +82,7 @@ pub fn kind_of(template: &str) -> &'static str {
         // Runs on people's machines: their moments and daily digest.
         t if t.starts_with("local_") => "notices",
         // A voyage's daily digest.
-        "voyage_digest" => "notices",
+        "voyage_digest" | "voyage_assignment" => "notices",
         t if t.starts_with("run_") || t.starts_with("review_") => "notices",
         _ => "other",
     }

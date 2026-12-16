@@ -394,6 +394,17 @@ pub enum EditOp {
         #[serde(default)]
         assignee: Option<String>,
     },
+    /// Give items to a member (`to`, a user id), or to nobody (`null`),
+    /// done by `how` (unchanged when missing). Someone else's assignment is
+    /// a request they accept or decline; nothing reaches their machine
+    /// before their yes.
+    Assign {
+        items: Vec<String>,
+        #[serde(default)]
+        to: Option<String>,
+        #[serde(default)]
+        how: Option<RunWhere>,
+    },
     Update {
         item: String,
         patch: ItemPatch,
@@ -1405,6 +1416,38 @@ pub async fn list_decisions(
     Query(q): Query<DecisionsQuery>,
 ) -> Res<DecisionList> {
     crate::voyage_api::decisions(&state, &claims, &voyage_id, q).await
+}
+
+/// GET /api/voyages/people
+#[utoipa::path(get, path = "/api/voyages/people", tag = "Voyages", operation_id = "listVoyagePeople",
+    summary = "Who items can be given to",
+    description = "The team's members as the assign picker shows them: whether GitHub is linked (needed for CoderHelm on their machine), their machine and whether it's online, the open voyage items each answers for, and whether they accept items others give them without being asked.",
+    responses((status = 200, description = "The members and the middle of the team's loads.", body = crate::voyage_api::assign::People)),
+    security(("api_key" = ["view"])))]
+pub async fn list_people(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+) -> Res<crate::voyage_api::assign::People> {
+    crate::voyage_api::assign::people(&state, &claims).await
+}
+
+/// POST /api/voyages/:voyage_id/assignment
+#[utoipa::path(post, path = "/api/voyages/{voyage_id}/assignment", tag = "Voyages", operation_id = "answerVoyageAssignment",
+    summary = "Accept or decline items given to you",
+    description = "The assignee's yes, or no with a reason, on items someone else gave them. Only the assignee answers. A yes is to the item as it stands: an edit after it asks again. Nothing someone else assigned runs on your machine before your yes; your machine settings still decide where and when. With `always`, items others give you are accepted without asking from now on.",
+    params(("voyage_id" = String, Path, description = "The voyage id.")),
+    request_body = crate::voyage_api::assign::Answers,
+    responses((status = 200, description = "The voyage, and answers refused with why.", body = crate::voyage_api::assign::Answered),
+        (status = 404, description = "No such voyage, or not on your team.", body = crate::openapi::ErrorBody)),
+    security(("api_key" = ["plans"])))]
+pub async fn answer_assignment(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Path(voyage_id): Path<String>,
+    Json(body): Json<crate::voyage_api::assign::Answers>,
+) -> Res<crate::voyage_api::assign::Answered> {
+    claims.require_role(1)?;
+    crate::voyage_api::assign::answer(&state, &claims, &voyage_id, body).await
 }
 
 /// GET /api/voyages/:voyage_id/items/:item_id

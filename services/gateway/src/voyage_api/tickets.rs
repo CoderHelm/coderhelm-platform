@@ -514,6 +514,78 @@ pub async fn ctx_for(state: &Arc<AppState>, claims: &Claims) -> Ctx {
     }
 }
 
+// ── The assignee, out to the tracker ────────────────────────────────────────
+
+/// Writes items' assignees to their tickets: the member's proven Jira
+/// account, or their GitHub login (`logins`: user id to login). Trackers
+/// have no "waiting for a yes", so the person shows as assigned there while
+/// CoderHelm keeps the request; the tracker notifies them itself. Best
+/// effort: the notes say what couldn't be set and why.
+pub async fn push_assignees(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    items: &[&common::voyage::Item],
+    logins: &std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    let items: Vec<&&common::voyage::Item> = items.iter().filter(|i| i.ticket.is_some()).collect();
+    if items.is_empty() {
+        return notes;
+    }
+    let ctx = ctx_for(state, claims).await;
+    for it in items {
+        let Some(t) = &it.ticket else { continue };
+        let who = it.assignee.clone();
+        if t.tracker == "github" {
+            let Some(gh) = &ctx.github else { continue };
+            let Some((repo, n)) = common::voyage::parse_github_key(&t.key) else {
+                continue;
+            };
+            let login = logins.get(&it.assignee_id).map(String::as_str);
+            if !it.assignee.is_empty() && login.is_none() {
+                notes.push(format!(
+                    "{who} hasn't linked GitHub, so {} keeps its GitHub assignee.",
+                    t.key
+                ));
+                continue;
+            }
+            match gh.set_assignee(&repo, n, login).await {
+                Ok(true) => {}
+                Ok(false) => notes.push(format!(
+                    "GitHub didn't take {who} as the assignee of {}: they need access to {repo}.",
+                    t.key
+                )),
+                Err(e) => notes.push(format!(
+                    "{}'s GitHub assignee wasn't set: {}",
+                    t.key, e.reason
+                )),
+            }
+        } else {
+            let Some(j) = &ctx.jira else { continue };
+            let account = if it.assignee_id.is_empty() {
+                None
+            } else {
+                crate::routes::foryou_link::proven_jira(state, &claims.team_id, &it.assignee_id)
+                    .await
+            };
+            if !it.assignee.is_empty() && account.is_none() {
+                notes.push(format!(
+                    "{who}'s Jira account isn't linked, so {} keeps its Jira assignee.",
+                    t.key
+                ));
+                continue;
+            }
+            if let Err(e) = j.set_assignee(&t.key, account.as_deref()).await {
+                notes.push(format!(
+                    "{}'s Jira assignee wasn't set: {}",
+                    t.key, e.reason
+                ));
+            }
+        }
+    }
+    notes
+}
+
 // ── Create ──────────────────────────────────────────────────────────────────
 
 pub async fn create_tickets(
@@ -524,7 +596,25 @@ pub async fn create_tickets(
 ) -> Res<CreateResult> {
     let ctx = ctx_for(state, claims).await;
     let start = body.start && !body.dry_run;
-    let r = create_with(&ctx, voyage_id, body).await?;
+    let mut r = create_with(&ctx, voyage_id, body).await?;
+    // Items already given to someone: their new tickets name them too.
+    if !r.dry_run && !r.made.is_empty() {
+        if let Ok(v) = load(&ctx, voyage_id).await {
+            let given: Vec<&common::voyage::Item> = v
+                .items
+                .iter()
+                .filter(|i| !i.assignee_id.is_empty() && r.made.iter().any(|m| m.item_id == i.id))
+                .collect();
+            let logins: BTreeMap<String, String> = super::assign::members(state, &claims.team_id)
+                .await
+                .into_iter()
+                .filter(|(_, _, l)| !l.is_empty())
+                .map(|(m, _, l)| (m.id, l))
+                .collect();
+            r.warnings
+                .extend(push_assignees(state, claims, &given, &logins).await);
+        }
+    }
     if start && !r.made.is_empty() {
         let note = Note { note: None };
         if let Err(code) = super::run::start_next(state, claims, voyage_id, note).await {
@@ -1999,6 +2089,14 @@ pub async fn on_change(ctx: &Ctx, c: &Change) -> Hook {
                 // Set in the tracker: not a give by the assignee.
                 if item.assignee != a {
                     item.assigned_by = String::new();
+                    // Someone else in the tracker: whoever it is now
+                    // answers afresh, and a yes to the old person doesn't
+                    // carry over.
+                    item.assignee_id = String::new();
+                    item.assigned_by_id = String::new();
+                    item.accept = Default::default();
+                    item.accept_print = String::new();
+                    item.decline_reason = String::new();
                 }
                 item.assignee = a;
                 save = true;

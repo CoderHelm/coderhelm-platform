@@ -25,6 +25,16 @@
         ],
         "type": "object"
       },
+      "Accept": {
+        "description": "The assignee's answer to an assignment someone else made.",
+        "enum": [
+          "none",
+          "pending",
+          "accepted",
+          "declined"
+        ],
+        "type": "string"
+      },
       "ActivityGroup": {
         "description": "Consecutive steps of one kind while the reviewer read the pull request\n(\"Search 3 times\", \"View 4 files\"), or one note it wrote on what it was\nchecking. Only where it looked is kept, never what it read.",
         "properties": {
@@ -200,6 +210,37 @@
         ],
         "type": "object"
       },
+      "AnswerOne": {
+        "description": "One answer.",
+        "properties": {
+          "item": {
+            "description": "The item: its id, position (`2.1`) or key.",
+            "examples": [
+              "2.1"
+            ],
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why, for a no (\"Not my area\").",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          },
+          "yes": {
+            "description": "Yes: accept it. No: decline it, with a reason.",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "item",
+          "yes"
+        ],
+        "type": "object"
+      },
       "AnswerRun": {
         "description": "Answers to a run's questions.",
         "properties": {
@@ -255,6 +296,54 @@
           "status",
           "run_id",
           "posted"
+        ],
+        "type": "object"
+      },
+      "Answered": {
+        "description": "What the answers did.",
+        "properties": {
+          "refused": {
+            "description": "Answers refused, with why.",
+            "examples": [
+              [
+                "Say why, so whoever gave it to you can find someone else."
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "voyage": {
+            "$ref": "#/components/schemas/Voyage",
+            "description": "The voyage."
+          }
+        },
+        "required": [
+          "voyage"
+        ],
+        "type": "object"
+      },
+      "Answers": {
+        "description": "The assignee's answers on items given to them.",
+        "properties": {
+          "always": {
+            "description": "Also accept voyage items others give me from now on. Their machine\nsettings still decide where and when.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
+          "answers": {
+            "description": "Answers.",
+            "items": {
+              "$ref": "#/components/schemas/AnswerOne"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "answers"
         ],
         "type": "object"
       },
@@ -978,7 +1067,8 @@
           "approval",
           "replan",
           "forecast_overruled",
-          "drop"
+          "drop",
+          "assignment"
         ],
         "type": "string"
       },
@@ -1473,6 +1563,44 @@
             "required": [
               "items",
               "run_where",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Give items to a member (`to`, a user id), or to nobody (`null`),\ndone by `how` (unchanged when missing). Someone else's assignment is\na request they accept or decline; nothing reaches their machine\nbefore their yes.",
+            "properties": {
+              "how": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/RunWhere"
+                  }
+                ]
+              },
+              "items": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "op": {
+                "enum": [
+                  "assign"
+                ],
+                "type": "string"
+              },
+              "to": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "items",
               "op"
             ],
             "type": "object"
@@ -2507,6 +2635,17 @@
       "Item": {
         "description": "One item: about one pull request, or work for a person.",
         "properties": {
+          "accept": {
+            "$ref": "#/components/schemas/Accept",
+            "description": "The assignee's answer to someone else's assignment."
+          },
+          "accept_print": {
+            "description": "What the assignee said yes to: the fingerprint of the item's brief,\nchecks, files and repository when they accepted\n(`voyage_assign::fingerprint`). An edit after that asks again.",
+            "examples": [
+              "5f1c2a9e0b7d3c44"
+            ],
+            "type": "string"
+          },
           "added_at": {
             "description": "Added at.",
             "examples": [
@@ -2526,6 +2665,13 @@
             },
             "type": "array"
           },
+          "answered_at": {
+            "description": "When they answered.",
+            "examples": [
+              "2026-12-15T10:02:00Z"
+            ],
+            "type": "string"
+          },
           "areas": {
             "description": "App map areas it touches.",
             "examples": [
@@ -2538,6 +2684,13 @@
             },
             "type": "array"
           },
+          "assigned_at": {
+            "description": "When the assignee was set (RFC 3339).",
+            "examples": [
+              "2026-12-15T09:12:00Z"
+            ],
+            "type": "string"
+          },
           "assigned_by": {
             "description": "Who set the assignee, by name (\"Alex Kim\"); empty when it came from\nthe tracker or the breakdown. The item runs on the assignee's\nmachine only when they gave it to CoderHelm themselves (they set\nit, picked their machine, or own the voyage): someone else's\nassignment runs in CoderHelm's cloud until they take it.",
             "examples": [
@@ -2545,10 +2698,24 @@
             ],
             "type": "string"
           },
+          "assigned_by_id": {
+            "description": "Who set the assignee, as a user id.",
+            "examples": [
+              "USER#priya"
+            ],
+            "type": "string"
+          },
           "assignee": {
             "description": "Assignee.",
             "examples": [
               "Sam Lee"
+            ],
+            "type": "string"
+          },
+          "assignee_id": {
+            "description": "The assignee as a member's user id (`USER#...`); empty for someone\nwho isn't on the team (a tracker's outside assignee) or not yet known.",
+            "examples": [
+              "USER#dana"
             ],
             "type": "string"
           },
@@ -2570,6 +2737,13 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "decline_reason": {
+            "description": "Why they declined, in their words.",
+            "examples": [
+              "Not my area: Ana wrote useDefaultAddress."
+            ],
+            "type": "string"
           },
           "depends_on": {
             "description": "Depends on.",
@@ -2777,6 +2951,13 @@
             "format": "int64",
             "minimum": 0,
             "type": "integer"
+          },
+          "told_at": {
+            "description": "When the assignee was told about the request (one message a batch).",
+            "examples": [
+              "2026-12-15T09:20:00Z"
+            ],
+            "type": "string"
           },
           "touches": {
             "description": "Files it touches.",
@@ -4274,6 +4455,120 @@
         "required": [
           "pass",
           "status"
+        ],
+        "type": "object"
+      },
+      "People": {
+        "description": "What `GET /api/voyages/people` answers.",
+        "properties": {
+          "middle": {
+            "description": "The middle of the team's open items per person.",
+            "examples": [
+              2
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "people": {
+            "description": "People.",
+            "items": {
+              "$ref": "#/components/schemas/Person"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "people",
+          "middle"
+        ],
+        "type": "object"
+      },
+      "Person": {
+        "description": "One person in the picker.",
+        "properties": {
+          "accepts_without_asking": {
+            "description": "They accept voyage items others give them without being asked.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
+          "can_be_given": {
+            "description": "Can be given work (members and up; viewers only read).",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "github_linked": {
+            "description": "GitHub is linked: CoderHelm can run on their machine.",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "id": {
+            "description": "User id.",
+            "examples": [
+              "USER#dana"
+            ],
+            "type": "string"
+          },
+          "machine": {
+            "description": "Their machine in words (\"Dana's MacBook\"), empty without one.",
+            "examples": [
+              "Dana's MacBook"
+            ],
+            "type": "string"
+          },
+          "machine_online": {
+            "description": "The machine is online now.",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "name": {
+            "description": "Name.",
+            "examples": [
+              "Dana Ortiz"
+            ],
+            "type": "string"
+          },
+          "note": {
+            "description": "Why they can't, or why \"on their machine\" isn't offered.",
+            "examples": [
+              "Hasn't linked GitHub"
+            ],
+            "type": "string"
+          },
+          "open": {
+            "description": "Open voyage items they answer for, across running voyages.",
+            "examples": [
+              3
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "you": {
+            "description": "This is the caller.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "github_linked",
+          "machine_online",
+          "open",
+          "accepts_without_asking",
+          "can_be_given",
+          "you"
         ],
         "type": "object"
       },
@@ -12195,6 +12490,13 @@
             },
             "type": "array"
           },
+          "viewer": {
+            "description": "The caller's user id, so a page knows which items are theirs to\nanswer (`assignee_id`).",
+            "examples": [
+              "USER#dana"
+            ],
+            "type": "string"
+          },
           "waits_on": {
             "description": "Cross-voyage waits: \"Waits on Saved addresses: ABC-123\".",
             "examples": [
@@ -15599,6 +15901,121 @@
         ]
       }
     },
+    "/api/voyages/people": {
+      "get": {
+        "description": "The team's members as the assign picker shows them: whether GitHub is linked (needed for CoderHelm on their machine), their machine and whether it's online, the open voyage items each answers for, and whether they accept items others give them without being asked.",
+        "operationId": "listVoyagePeople",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/People"
+                }
+              }
+            },
+            "description": "The members and the middle of the team's loads.",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Over the key's rate limit (`rate_limited`), or, for endpoints that start work, over the team's monthly token limit (`token_limit_reached`).",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Retry-After": {
+                "description": "With `rate_limited`: seconds to wait before trying again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Something failed on CoderHelm's side. Safe to retry reads."
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "view"
+            ]
+          }
+        ],
+        "summary": "Who items can be given to",
+        "tags": [
+          "Voyages"
+        ]
+      }
+    },
     "/api/voyages/priority": {
       "put": {
         "description": "Sets the order of the team's active voyages. A higher voyage gets free slots first. Send every active voyage id.",
@@ -16700,6 +17117,152 @@
           }
         ],
         "summary": "Archive: hide it from the list and keep everything",
+        "tags": [
+          "Voyages"
+        ]
+      }
+    },
+    "/api/voyages/{voyage_id}/assignment": {
+      "post": {
+        "description": "The assignee's yes, or no with a reason, on items someone else gave them. Only the assignee answers. A yes is to the item as it stands: an edit after it asks again. Nothing someone else assigned runs on your machine before your yes; your machine settings still decide where and when. With `always`, items others give you are accepted without asking from now on.",
+        "operationId": "answerVoyageAssignment",
+        "parameters": [
+          {
+            "description": "The voyage id.",
+            "in": "path",
+            "name": "voyage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Answers"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Answered"
+                }
+              }
+            },
+            "description": "The voyage, and answers refused with why.",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No such voyage, or not on your team."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Over the key's rate limit (`rate_limited`), or, for endpoints that start work, over the team's monthly token limit (`token_limit_reached`).",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Retry-After": {
+                "description": "With `rate_limited`: seconds to wait before trying again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Something failed on CoderHelm's side. Safe to retry reads."
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "plans"
+            ]
+          }
+        ],
+        "summary": "Accept or decline items given to you",
         "tags": [
           "Voyages"
         ]

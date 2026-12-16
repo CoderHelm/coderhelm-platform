@@ -1,0 +1,18 @@
+From: "Acme CoderHelm" <notifications@notify.coderhelm.com>
+Subject: Acme CoderHelm: voyage items need your answer
+
+Sam Lee declined 3.1
+Saved addresses at checkout
+
+“Not my area. Ana wrote useDefaultAddress last month.” It needs someone else.
+
+THE ITEMS · 1
+- 3.1 Addresses page in account settings
+  https://helm.example.org/voyages/detail?id=v1&item=i31
+
+Answer in CoderHelm: https://helm.example.org/voyages/detail?id=v1&tab=people
+
+--
+You get this because you gave this item to a teammate in this voyage.
+Unsubscribe: https://helm.example.org/email/unsubscribe?t=test
+Sent for the self-hosted CoderHelm install at helm.example.org; its links go only there. Questions go to its admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.

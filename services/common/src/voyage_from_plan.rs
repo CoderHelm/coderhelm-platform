@@ -330,6 +330,14 @@ pub fn to_voyage(
             assignee: String::new(),
             run_where_by: String::new(),
             assigned_by: String::new(),
+            assignee_id: String::new(),
+            assigned_by_id: String::new(),
+            assigned_at: String::new(),
+            accept: Default::default(),
+            accept_print: String::new(),
+            answered_at: String::new(),
+            decline_reason: String::new(),
+            told_at: String::new(),
             state,
             ticket: tk,
             runner: None,
@@ -455,6 +463,7 @@ pub fn to_voyage(
         laptop_tokens: 0,
         waits_on: Vec::new(),
         can: Vec::new(),
+        viewer: String::new(),
         created_at: if p.created_at.is_empty() {
             now.to_string()
         } else {

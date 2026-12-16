@@ -405,6 +405,45 @@ impl Github {
         })
     }
 
+    /// Makes `login` the issue's only assignee (or clears them with `None`).
+    /// GitHub leaves out a person who can't be assigned without an error,
+    /// so the answer says whether they were.
+    pub async fn set_assignee(
+        &self,
+        repo: &str,
+        number: u64,
+        login: Option<&str>,
+    ) -> Result<bool, TrackerError> {
+        let (o, n) = ok_repo(repo)?;
+        let want: Vec<&str> = login
+            .into_iter()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if want
+            .iter()
+            .any(|l| !l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        {
+            return Err(TrackerError::new(400, "not a GitHub login"));
+        }
+        let v = self
+            .send(
+                "PATCH",
+                &format!("/repos/{o}/{n}/issues/{number}"),
+                Some(json!({ "assignees": want })),
+            )
+            .await?;
+        let set: Vec<&str> = v["assignees"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a["login"].as_str())
+            .collect();
+        Ok(want
+            .iter()
+            .all(|w| set.iter().any(|s| s.eq_ignore_ascii_case(w))))
+    }
+
     /// Closes the issue as done (`completed`).
     pub async fn close(&self, repo: &str, number: u64) -> Result<(), TrackerError> {
         let (o, n) = ok_repo(repo)?;

@@ -3,6 +3,7 @@
 //! in [`crate::routes::voyages`]; the MCP tools and Chat call these same
 //! functions. Every read and write goes through [`common::voyage_store`].
 
+pub mod assign;
 pub mod edits;
 pub mod from_plan;
 pub mod intake;
@@ -213,6 +214,12 @@ async fn finish(state: &Arc<AppState>, claims: &Claims, v: &mut Voyage) {
         v.scope.at_start = v.scope.now;
     }
     v.can = can_list(claims);
+    v.viewer = assign::user_id(&claims.sub);
+    // The answer as it stands: a yes to an item edited since is a request
+    // again (`voyage_assign::answer_now`).
+    for it in v.items.iter_mut() {
+        it.accept = common::voyage_assign::answer_now(it);
+    }
     run::enrich(state, claims, v).await;
 }
 
@@ -674,7 +681,17 @@ pub async fn edit(
     if let Some(l) = &claims.github_login {
         me.push(l.clone());
     }
+    let team_members = assign::members(state, &claims.team_id).await;
+    let logins: std::collections::BTreeMap<String, String> = team_members
+        .iter()
+        .filter(|(_, _, l)| !l.is_empty())
+        .map(|(m, _, l)| (m.id.clone(), l.clone()))
+        .collect();
+    let members: Vec<common::voyage_assign::Member> =
+        team_members.into_iter().map(|(m, _, _)| m).collect();
     let ctx = edits::Ctx {
+        me_id: assign::user_id(&claims.sub),
+        members: &members,
         me,
         my_name: name_of(claims),
         today: day_words(&at),
@@ -764,7 +781,23 @@ pub async fn edit(
             }
         }
     }
+    // Items given to someone: their tickets name the new assignee too.
+    let given: Vec<&Item> = v
+        .items
+        .iter()
+        .filter(|i| {
+            decisions
+                .iter()
+                .any(|(k, _, a)| *k == DecisionKind::Assignment && a.contains(&i.id))
+        })
+        .collect();
+    if !planning && !given.is_empty() {
+        notes.extend(tickets::push_assignees(state, claims, &given, &logins).await);
+    }
     for (kind, text, affects) in decisions {
+        if kind == DecisionKind::Assignment {
+            assign::audit(state, claims, format!("Voyage \"{}\": {text}", v.title)).await;
+        }
         log(state, claims, voyage_id, kind, text, affects).await;
     }
     let voyage = view(state, claims, voyage_id).await?;
