@@ -1177,12 +1177,21 @@ pub const CAPABILITIES: &[Capability] = &[
             "plugin_pkgs::audit_log",
         ],
     },
-    // ── Owners ──────────────────────────────────────────────────────
     Capability {
         key: "manage_admins",
-        label: "Make someone an admin or owner, and change or remove admins and owners",
+        label: "Make someone an admin, and change or remove other admins",
 
-        short_label: "Manage admins and owners",
+        short_label: "Manage admins",
+        min_role: "admin",
+        // Enforced inside the people handlers by `can_manage` / `can_grant`.
+        handlers: &[],
+    },
+    // ── Owners ──────────────────────────────────────────────────────
+    Capability {
+        key: "manage_owners",
+        label: "Make someone an owner, and change or remove owners",
+
+        short_label: "Manage owners",
         min_role: "owner",
         // Enforced inside the people handlers by `can_manage` / `can_grant`.
         handlers: &[],
@@ -1214,14 +1223,24 @@ pub const CAPABILITIES: &[Capability] = &[
 ];
 
 /// May `actor_role` change the role of, or remove, someone whose role is
-/// `target_role`? Admins manage viewers, members (and billing); only owners
-/// manage admins and owners.
+/// `target_role`? Admins manage everyone but owners, other admins included;
+/// only owners manage owners. Nobody manages their own record (checked by
+/// the people routes).
 pub fn can_manage(actor_role: &str, target_role: &str) -> bool {
+    let actor = role_level(actor_role);
+    actor >= 4 || (actor >= 3 && role_level(target_role) <= 3)
+}
+
+/// The stricter rule for acting on someone's sign-in (resetting their
+/// two-factor sign-in): admins act on viewers, members and billing; only
+/// owners on admins and owners.
+pub fn outranks(actor_role: &str, target_role: &str) -> bool {
     let actor = role_level(actor_role);
     actor >= 4 || (actor >= 3 && role_level(target_role) <= 2)
 }
 
-/// May `actor_role` give someone `new_role`? Same split as `can_manage`.
+/// May `actor_role` give someone `new_role`? Same split as `can_manage`:
+/// admins give Admin; only owners give Owner.
 pub fn can_grant(actor_role: &str, new_role: &str) -> bool {
     VALID_ROLES.contains(&new_role) && can_manage(actor_role, new_role)
 }
@@ -1233,6 +1252,30 @@ pub fn grantable_roles(actor_role: &str) -> Vec<&'static str> {
         .filter(|r| r.assignable && can_grant(actor_role, r.key))
         .map(|r| r.key)
         .collect()
+}
+
+/// Why `actor_role` may not give `new_role`, in the words the role menu
+/// shows beside a choice it can't take. `None` when they may.
+pub fn grant_refusal(actor_role: &str, new_role: &str) -> Option<&'static str> {
+    if can_grant(actor_role, new_role) {
+        return None;
+    }
+    if !VALID_ROLES.contains(&new_role) {
+        return Some("That isn't a role.");
+    }
+    if role_level(actor_role) < role_level("admin") {
+        return Some("Only admins and owners change roles.");
+    }
+    Some(match new_role {
+        "owner" => "Only an owner can make someone an owner.",
+        _ => "Your role can't give this one.",
+    })
+}
+
+/// Admins and owners: the people who manage the team. A team always keeps
+/// at least one.
+pub fn is_manager_role(role: &str) -> bool {
+    matches!(role, "owner" | "admin")
 }
 
 // ── Custom roles ────────────────────────────────────────────────────
@@ -1254,6 +1297,8 @@ pub const CUSTOM_PREFIX: &str = "custom:";
 /// support handlers), stay with built-in admins and owners.
 pub const NEVER_IN_CUSTOM_ROLES: &[&str] = &[
     "roles",
+    // Giving and taking admin is for built-in admins and owners only.
+    "manage_admins",
     "sign_in",
     "support",
     "system",
@@ -1926,7 +1971,13 @@ mod tests {
             }
         }
         // The owner-only ones the team page names.
-        for key in ["manage_admins", "team_name", "disconnect", "reset"] {
+        for key in [
+            "manage_admins",
+            "manage_owners",
+            "team_name",
+            "disconnect",
+            "reset",
+        ] {
             assert!(!customizable(capability(key).unwrap()), "{key}");
         }
         assert!(!everything.manages_roles());
@@ -1936,7 +1987,14 @@ mod tests {
         assert!(!Holder::builtin("viewer").manages_roles());
         // Asking for them is refused, by name.
         let owner = Holder::builtin("owner");
-        for key in ["reset", "team_name", "manage_admins", "disconnect", "roles"] {
+        for key in [
+            "reset",
+            "team_name",
+            "manage_admins",
+            "manage_owners",
+            "disconnect",
+            "roles",
+        ] {
             assert!(
                 matches!(
                     checked_role_capabilities(&owner, &[key.to_string()]),
@@ -2274,21 +2332,25 @@ mod tests {
         assert!(can_manage("admin", "member"));
         assert!(can_manage("admin", "viewer"));
         assert!(can_manage("admin", "billing"));
-        assert!(!can_manage("admin", "admin"));
+        assert!(can_manage("admin", "admin"));
         assert!(!can_manage("admin", "owner"));
+        // Two-factor resets keep the stricter rule.
+        assert!(!outranks("admin", "admin"));
+        assert!(outranks("admin", "member"));
+        assert!(outranks("owner", "admin"));
         assert!(can_manage("owner", "owner"));
         assert!(!can_manage("member", "viewer"));
         assert!(!can_manage("viewer", "viewer"));
 
         assert!(can_grant("admin", "member"));
-        assert!(!can_grant("admin", "admin"));
+        assert!(can_grant("admin", "admin"));
         assert!(!can_grant("admin", "owner"));
         assert!(can_grant("owner", "owner"));
         assert!(!can_grant("owner", "superuser"));
 
         assert_eq!(
             grantable_roles("admin"),
-            vec!["reader", "viewer", "member", "billing"]
+            vec!["reader", "viewer", "member", "billing", "admin"]
         );
         assert_eq!(
             grantable_roles("owner"),
@@ -2302,6 +2364,32 @@ mod tests {
         );
         assert!(can_manage("admin", "reader"));
         assert!(grantable_roles("member").is_empty());
+
+        // Every choice the role menu can't take says why.
+        assert_eq!(grant_refusal("owner", "admin"), None);
+        assert_eq!(grant_refusal("owner", "owner"), None);
+        assert_eq!(grant_refusal("admin", "member"), None);
+        assert_eq!(grant_refusal("admin", "admin"), None);
+        assert_eq!(
+            grant_refusal("admin", "owner"),
+            Some("Only an owner can make someone an owner.")
+        );
+        assert_eq!(
+            grant_refusal("member", "viewer"),
+            Some("Only admins and owners change roles.")
+        );
+        for r in ROLES.iter().filter(|r| r.assignable) {
+            for actor in VALID_ROLES {
+                assert_eq!(
+                    grant_refusal(actor, r.key).is_none(),
+                    grantable_roles(actor).contains(&r.key),
+                    "{actor} giving {}",
+                    r.key
+                );
+            }
+        }
+        assert!(is_manager_role("owner") && is_manager_role("admin"));
+        assert!(!is_manager_role("billing") && !is_manager_role("custom:x"));
 
         // Invites are not seats: an admin manages every pending invite,
         // including an admin invite an owner sent.

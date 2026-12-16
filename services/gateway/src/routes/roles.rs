@@ -40,7 +40,7 @@ type ApiError = (StatusCode, Json<Value>);
 pub const ROLE_PREFIX: &str = "CUSTOM_ROLE#";
 pub const AUDIT_PREFIX: &str = "ROLE_AUDIT#";
 /// How long an entry stays in the log of role changes.
-const AUDIT_DAYS: i64 = 365;
+pub const AUDIT_DAYS: i64 = 365;
 pub const MAX_ROLES: usize = 30;
 pub const MAX_NAME: usize = 40;
 pub const MAX_DESCRIPTION: usize = 300;
@@ -1029,9 +1029,9 @@ mod tests {
             check_replacement(&admin, "r1", "member", &roles).unwrap(),
             "member"
         );
-        // Never owner; admin only from an owner.
+        // Never owner; admins and owners may move people to admin.
         assert!(check_replacement(&claims("owner"), "r1", "owner", &roles).is_err());
-        assert!(check_replacement(&admin, "r1", "admin", &roles).is_err());
+        assert!(check_replacement(&admin, "r1", "admin", &roles).is_ok());
         assert!(check_replacement(&claims("owner"), "r1", "admin", &roles).is_ok());
         assert!(check_replacement(&admin, "r1", "superuser", &roles).is_err());
 
