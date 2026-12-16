@@ -55,9 +55,17 @@ use crate::{git, home, log};
 
 // ── Small helpers ──────────────────────────────────────────────────────
 
+/// The person's home folder. Tests point `CODERHELM_USER_HOME` at their
+/// own folder, so they never write in a real home folder.
+pub fn person_home() -> PathBuf {
+    std::env::var_os("CODERHELM_USER_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(home::user_home)
+}
+
 /// `~/code/web` for a path in the home folder, else the path.
 pub fn label(p: &Path) -> String {
-    let home = home::user_home();
+    let home = person_home();
     match p.strip_prefix(&home) {
         Ok(rest) if !rest.as_os_str().is_empty() => format!("~/{}", rest.to_string_lossy()),
         _ => p.to_string_lossy().to_string(),
@@ -67,7 +75,7 @@ pub fn label(p: &Path) -> String {
 /// The path a label names.
 pub fn unlabel(l: &str) -> PathBuf {
     match l.strip_prefix("~/") {
-        Some(rest) => home::user_home().join(rest),
+        Some(rest) => person_home().join(rest),
         None => PathBuf::from(l),
     }
 }
@@ -225,7 +233,7 @@ pub fn find_clones(
 ) -> BTreeMap<String, Vec<PathBuf>> {
     let want: Vec<String> = repos.iter().map(|r| r.to_ascii_lowercase()).collect();
     let mut found: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
-    let home = home::user_home();
+    let home = person_home();
     let runner_root = home::root();
     let mut budget = 20_000u32;
     let mut stack: Vec<(PathBuf, usize)> = roots.iter().map(|r| (r.clone(), 0)).collect();
@@ -982,7 +990,7 @@ fn shell_found(dir: &Path) -> ShellFound {
 
 /// The folders the background service looks in for clones.
 pub fn scan_roots(protected: bool) -> Vec<PathBuf> {
-    let home = home::user_home();
+    let home = person_home();
     let mut roots = vec![home.clone()];
     if protected {
         for d in pj::PROTECTED_DIRS {
@@ -1694,6 +1702,31 @@ pub fn owner_clone(worktree: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    /// A home folder of the test's own, beside its runner folder (the
+    /// runner never looks inside its own), removed when the test ends.
+    struct UserHome(PathBuf);
+
+    impl Drop for UserHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl std::ops::Deref for UserHome {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    fn user_home(h: &home::testenv::Home) -> UserHome {
+        let d = h.dir.with_extension("user");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::env::set_var("CODERHELM_USER_HOME", &d);
+        UserHome(d)
+    }
+
     fn git_in(dir: &Path, args: &[&str]) {
         let o = Command::new("git")
             .args([
@@ -1778,13 +1811,13 @@ mod tests {
 
     #[test]
     fn the_persons_clone_is_found_by_its_remote_and_described_by_name() {
-        let _h = home::testenv::home("proj-find");
+        let h = home::testenv::home("proj-find");
         home::ensure().unwrap();
-        let root = home::user_home();
+        let root = user_home(&h);
         let (clone, _) = persons_clone(&root);
         let found = find_clones(
             &["larkspur/checkout".into()],
-            std::slice::from_ref(&root),
+            std::slice::from_ref(&*root),
             4,
             false,
         );
@@ -1815,9 +1848,9 @@ mod tests {
 
     #[test]
     fn a_run_works_in_a_worktree_of_the_clone_and_brought_files_stay_on_the_machine() {
-        let _h = home::testenv::home("proj-wt");
+        let h = home::testenv::home("proj-wt");
         home::ensure().unwrap();
-        let root = home::user_home();
+        let root = user_home(&h);
         let (clone, base) = persons_clone(&root);
         let wt = home::work_dir().join("run_9");
         // The base is already in the clone: no fetch needed.
@@ -1954,9 +1987,9 @@ mod tests {
 
     #[test]
     fn the_shell_answers_or_says_why() {
-        let _h = home::testenv::home("proj-shell");
+        let h = home::testenv::home("proj-shell");
         home::ensure().unwrap();
-        let dir = home::user_home();
+        let dir = user_home(&h);
         // The machine's own shell, whatever it is, answers with a PATH.
         match capture(&dir) {
             Ok((env, _)) => assert!(env.iter().any(|(k, _)| k == "PATH")),
@@ -1973,9 +2006,10 @@ mod tests {
 
     #[test]
     fn repos_are_read_for_commands_folders_hooks_and_clashes() {
-        let _h = home::testenv::home("proj-cmds");
+        let h = home::testenv::home("proj-cmds");
         home::ensure().unwrap();
-        let d = home::user_home().join("mono");
+        let uh = user_home(&h);
+        let d = uh.join("mono");
         std::fs::create_dir_all(d.join("apps/web")).unwrap();
         std::fs::create_dir_all(d.join(".husky")).unwrap();
         std::fs::write(d.join("pnpm-workspace.yaml"), "packages: [apps/*]\n").unwrap();
