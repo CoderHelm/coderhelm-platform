@@ -293,7 +293,12 @@ fn send_evidence(
         };
         let _ = git::commit_all(worktree, &msg);
     }
-    let commits = upload::commits(worktree, &c.brief.base_sha).unwrap_or_default();
+    let commits = upload::commits_without(
+        worktree,
+        &c.brief.base_sha,
+        &crate::project::brought_of(&c.run_id),
+    )
+    .unwrap_or_default();
     let diff = if commits.is_empty() {
         String::new()
     } else {
@@ -426,7 +431,12 @@ fn upload_work(
         UploadKind::Checkpoint => format!("{}: checkpoint", c.brief.ticket_key),
     };
     let _ = git::commit_all(worktree, &msg);
-    let commits = upload::commits(worktree, &c.brief.base_sha).unwrap_or_default();
+    let commits = upload::commits_without(
+        worktree,
+        &c.brief.base_sha,
+        &crate::project::brought_of(&c.run_id),
+    )
+    .unwrap_or_default();
     if commits.is_empty() {
         return Ok(None);
     }
@@ -512,7 +522,12 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
 
     // The clone and the worktree.
     let cleanup = |worktree: &Path| {
-        let _ = git::remove_worktree(&home::clone_dir(&b.repo), worktree);
+        // The worktree goes from the clone it belongs to (the person's or
+        // CoderHelm's); the person's clone itself is never removed.
+        let owner =
+            crate::project::owner_clone(worktree).unwrap_or_else(|| home::clone_dir(&b.repo));
+        crate::project::remove_worktree_of(&owner, worktree);
+        crate::project::remember_brought(&c.run_id, &[]);
         home::remove(&home::run_dir().join(&c.run_id));
         home::remove(&home::runs_state_dir().join(&c.run_id));
         if !ctx.team.keep_clones {
@@ -535,8 +550,81 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             return e;
         }
     };
+    // "How this repo runs on your machine": the person's confirmed choices.
+    let choice = ctx
+        .person
+        .projects
+        .get(&b.repo)
+        .filter(|p| p.confirmed)
+        .cloned();
+    let mut ready = crate::project::Ready::default();
+    ready.used.shell = runner_api::project::ShellChoice::Runner;
+    ready.used.copy = runner_api::project::CopyFrom::OwnCopy;
+    let theirs: Option<PathBuf> = choice
+        .as_ref()
+        .filter(|p| !p.clone.is_empty())
+        .map(|p| crate::project::unlabel(&p.clone));
+    let theirs_ok = theirs
+        .as_ref()
+        .is_some_and(|t| crate::project::clone_ok(t, &b.repo));
+    if let (Some(p), Some(t)) = (&choice, &theirs) {
+        if !theirs_ok {
+            ready.used.notes.push(format!(
+                "Your clone at {} wasn't there or points at another repo now; this run used CoderHelm's own copy.",
+                p.clone
+            ));
+        }
+        // The person's shell, in their clone's folder (where direnv and
+        // mise trust it), before anything runs.
+        if p.shell == runner_api::project::ShellChoice::Login && theirs_ok {
+            let dir = Some(t.join(&p.workdir))
+                .filter(|d| !p.workdir.is_empty() && d.is_dir())
+                .unwrap_or_else(|| t.clone());
+            match crate::project::capture(&dir) {
+                Ok((env, _)) => {
+                    ready.used.shell = runner_api::project::ShellChoice::Login;
+                    ready.used.managers =
+                        runner_api::project::managers_in(&runner_api::project::toolchain_env(&env));
+                    ready.env = runner_api::project::toolchain_env(&env);
+                    ready.full_env = env;
+                }
+                Err(why) => {
+                    ready.used.shell_note = format!("{why} This run used the runner's PATH.");
+                }
+            }
+        }
+    }
+    let mut from_clone = false;
+    if let (Some(p), Some(t), true) = (&choice, &theirs, theirs_ok) {
+        if p.copy == runner_api::project::CopyFrom::YourClone {
+            match crate::project::worktree_from_clone(
+                t,
+                &worktree,
+                &c.clone.url,
+                &pass,
+                &b.base_sha,
+                &ready.full_env,
+            ) {
+                Ok(()) => {
+                    from_clone = true;
+                    ready.clone = t.clone();
+                    ready.used.copy = runner_api::project::CopyFrom::YourClone;
+                    ready.used.clone = p.clone.clone();
+                    ready.git_dirs = crate::project::worktree_git_dirs(&worktree);
+                }
+                Err(why) => ready
+                    .used
+                    .notes
+                    .push(format!("{why} This run used CoderHelm's own copy.")),
+            }
+        }
+    }
     let mut clone = Err(git::GitError { class: "failed" });
     for i in 0..3 {
+        if from_clone {
+            clone = Ok(ready.clone.clone());
+            break;
+        }
         clone = git::ensure_clone(&b.repo, &c.clone.url, &pass, &b.base_sha);
         match &clone {
             Err(e) if e.class == "network" => std::thread::sleep(Duration::from_secs(5 * (i + 1))),
@@ -558,7 +646,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
     };
     let branch = format!("coderhelm/{}", c.run_id);
-    if git::add_worktree(&clone, &worktree, &branch, &b.base_sha).is_err() {
+    if !from_clone && git::add_worktree(&clone, &worktree, &branch, &b.base_sha).is_err() {
         let e = End::new(Outcome::Failed, "R-WORKTREE", None);
         finish(ctx, c, shared, &e);
         return e;
@@ -577,6 +665,68 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             ),
         }
     }
+    if let Some(p) = &choice {
+        ready.used.base = b.base_sha.chars().take(12).collect();
+        // Submodules, LFS and encrypted files, with the person's git.
+        let env_for_git = if ready.full_env.is_empty() {
+            profile::claude_env(&ctx.cfg)
+        } else {
+            ready.full_env.clone()
+        };
+        let (fetched, notes) = crate::project::fetch_extras(&worktree, from_clone, &env_for_git);
+        ready.used.fetched = fetched;
+        ready.used.notes.extend(notes);
+        // The local files, from the person's clone.
+        if let (Some(t), true) = (&theirs, theirs_ok) {
+            if !p.files.is_empty() {
+                let (brought, missing) = crate::project::bring(t, &worktree, &p.files);
+                ready.brought = brought;
+                ready.used.files = ready.brought.clone();
+                ready.used.files_missing = missing;
+                crate::project::remember_brought(&c.run_id, &ready.brought);
+            }
+        }
+        if !p.workdir.is_empty() && worktree.join(&p.workdir).is_dir() {
+            ready.workdir = Some(worktree.join(&p.workdir));
+            ready.used.workdir = p.workdir.clone();
+        }
+        // A free port, so the run's server never meets the person's.
+        if !p.port_var.is_empty() {
+            if let Some(port) = crate::project::free_port() {
+                ready.used.port_var = p.port_var.clone();
+                ready.used.port = port;
+                ready.env.push((p.port_var.clone(), port.to_string()));
+            }
+        }
+        // Setup: the confirmed command, only when it is also allowed for
+        // this repo here; as the person, outside Claude's sandbox.
+        if !p.setup.is_empty() {
+            let allowed: Vec<String> = limits.commands.clone();
+            ready.used.setup = Some(
+                if crate::project::Ready::may_run_setup(&p.setup, &allowed) {
+                    crate::runs::update(&c.run_id, |e| e.state = "setting up".into());
+                    let mut env = env_for_git.clone();
+                    env.retain(|(k, _)| !ready.env.iter().any(|(n, _)| n == k));
+                    env.extend(ready.env.iter().cloned());
+                    crate::project::run_setup(&c.run_id, &worktree, &p.setup, &env)
+                } else {
+                    runner_api::project::SetupRun {
+                        command: p.setup.clone(),
+                        ok: false,
+                        seconds: 0,
+                        note: "it isn't one of the commands allowed for this repo here yet".into(),
+                    }
+                },
+            );
+        }
+    }
+    // The run page says where the round works from the start.
+    ob.push(
+        Summary::Project {
+            used: Box::new(ready.used.clone()),
+        },
+        true,
+    );
     let prof = profile::RunProfile {
         worktree: worktree.clone(),
         root: home::root(),
@@ -609,6 +759,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         if !own_pick.is_empty() {
             own.apply(&mut s);
         }
+        crate::project::apply_settings(&mut s, &worktree, &ready);
         s
     };
     let nonce = hex::encode(rand::random::<[u8; 16]>());
@@ -653,6 +804,13 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     // runner in its sandbox and recorded as evidence.
     let scratch = home::work_dir().join(".scratch").join(&c.run_id);
     let local = local_tools(b, &prof.limits.commands, &worktree, &scratch);
+    if let Some(l) = &local {
+        let mut l = l.lock().unwrap_or_else(|e| e.into_inner());
+        l.extra_env = ready.env.clone();
+        l.extra_env.extend(crate::project::git_env(false));
+        l.extra_write = ready.git_dirs.clone();
+        l.check_dir = ready.workdir.clone();
+    }
     if let (Some(l), Some(svc)) = (&local, &services) {
         l.lock().unwrap_or_else(|e| e.into_inner()).services = Some(svc.clone());
     }
@@ -695,6 +853,8 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         .current_dir(&worktree)
         .env_clear()
         .envs(profile::claude_env(&ctx.cfg))
+        .envs(ready.env.iter().cloned())
+        .envs(crate::project::git_env(true))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -721,7 +881,10 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     };
     write_journal(&journal);
     if let Some(mut stdin) = child.stdin.take() {
-        let text = prompt::build(b) + &own.prompt_tail(&b.team_rules);
+        let mut text = prompt::build(b) + &own.prompt_tail(&b.team_rules);
+        if choice.is_some() {
+            text.push_str(&ready.prompt_tail());
+        }
         std::thread::spawn(move || {
             let _ = stdin.write_all(text.as_bytes());
         });
@@ -985,6 +1148,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         },
         Some(&own_usage.settle(runner_api::setup::SetupUsed {
             toolchain_install: toolchains_installed,
+            project: Some(ready.used.clone()),
             ..own.used.clone()
         })),
     );

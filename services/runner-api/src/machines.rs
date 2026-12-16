@@ -176,6 +176,11 @@ pub struct Machine {
     /// setup" (names and descriptions only; shown to the person only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<crate::setup::SetupInventory>,
+    /// What the runner found of each repo's own project on this machine
+    /// (clones, local file names, commands, shell, ports; shown to the
+    /// person only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<crate::project::ProjectInventory>,
 }
 
 /// A run named by its ticket.
@@ -288,6 +293,11 @@ pub struct PersonSettings {
     /// until they turn each item on.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub setup: BTreeMap<String, BTreeMap<String, crate::setup::RepoSetup>>,
+    /// "How this repo runs on your machine": per machine (device id), per
+    /// repository, the person's clone, the local files brought along, the
+    /// setup command, the shell, the working folder and the port variable.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, BTreeMap<String, crate::project::RepoProject>>,
 }
 
 /// A command shape a person allows on one machine, for one repository.

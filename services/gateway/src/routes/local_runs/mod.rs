@@ -67,6 +67,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/runner/runs/:run_id/finish", "runner::finish"),
     ("POST", "/runner/signout", "runner::signout"),
     ("POST", "/runner/report", "runner::report"),
+    ("POST", "/runner/project", "runner::save_project"),
     ("GET", "/local-runs/me", "dash::me"),
     ("PUT", "/local-runs/me/settings", "dash::save_settings"),
     ("GET", "/local-runs/enrol/:request_id", "dash::consent"),

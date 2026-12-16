@@ -109,6 +109,10 @@ pub struct PollRequest {
     /// setup": names and descriptions only. Sent when it changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<crate::setup::SetupInventory>,
+    /// What the runner found of each repo's own project here (names only:
+    /// no file contents, no variable values). Sent when it changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<crate::project::ProjectInventory>,
 }
 
 /// Work offered to this machine. Claim it within `expires_at`
@@ -277,4 +281,8 @@ pub struct PersonState {
     /// team's bounds.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub setup: std::collections::BTreeMap<String, crate::setup::RepoSetup>,
+    /// "How this repo runs on your machine", per repository, as the person
+    /// confirmed it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub projects: std::collections::BTreeMap<String, crate::project::RepoProject>,
 }

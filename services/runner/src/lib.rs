@@ -23,6 +23,8 @@ pub mod outbox;
 pub mod own_evidence;
 pub mod preflight;
 pub mod profile;
+pub mod project;
+pub mod project_cli;
 pub mod prompt;
 pub mod repro;
 pub mod review;

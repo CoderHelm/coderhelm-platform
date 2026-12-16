@@ -13,11 +13,25 @@ use crate::git::{self, GitError};
 /// The commits since `base_sha`, folded to at most
 /// [`upload::MAX_COMMITS`] (later ones merge into the last kept commit).
 pub fn commits(worktree: &Path, base_sha: &str) -> Result<Vec<UploadCommit>, GitError> {
+    commits_without(worktree, base_sha, &[])
+}
+
+/// [`commits`], leaving out every path that is, or is inside, one of the
+/// person's local files brought along (`crate::project`): those never
+/// leave the machine, even when a commit added them.
+pub fn commits_without(
+    worktree: &Path,
+    base_sha: &str,
+    brought: &[String],
+) -> Result<Vec<UploadCommit>, GitError> {
     let shas = git::commits_since(worktree, base_sha)?;
     let mut out: Vec<UploadCommit> = Vec::new();
     for sha in &shas {
         let mut files = Vec::new();
         for ch in git::changes(worktree, sha)? {
+            if runner_api::project::is_brought(&ch.path, brought) {
+                continue;
+            }
             if ch.status == 'D' {
                 files.push(FileChange {
                     path: ch.path,

@@ -1,0 +1,1994 @@
+//! "How this repo runs on your machine" on the machine: finding the
+//! person's own clone of each repo and what it needs, and getting a run's
+//! copy ready the way their terminal would be.
+//!
+//! Finding ([`inventory`], every 10 minutes, names only):
+//!
+//! - clones whose GitHub remote is the repo, in the usual code folders of
+//!   the home folder (never the folders macOS guards, Documents, Desktop
+//!   and Downloads, from the background service: `coderhelm project scan`
+//!   in the person's own terminal looks there and remembers what it
+//!   found), plus the ones the person linked or chose;
+//! - the clone's gitignored files a run may want (`.env*`, local config,
+//!   certificates, a repo `.npmrc`, `.claude/settings.local.json`, and
+//!   anything the repo's `.worktreeinclude` names);
+//! - the setup and check commands that fit the repo, its monorepo
+//!   folders, git hooks, encrypted files, ports and the person's shell.
+//!
+//! Getting a round ready ([`prepare`]):
+//!
+//! 1. The copy: a new detached git worktree of the person's clone at
+//!    origin's base commit (fetched with the run's clone token, objects
+//!    only), never their working tree; their branch, index and changes are
+//!    never touched. Fetches into one clone take turns. A clone that moved,
+//!    went or now points elsewhere falls back to CoderHelm's own copy, and
+//!    the run page says so.
+//! 2. The person's shell for the folder (login and interactive, direnv
+//!    when they allowed the folder), with a time limit. Only PATH and the
+//!    toolchain variables reach Claude and the checks; the whole of it
+//!    reaches only the setup command and the runner's own fetches.
+//! 3. Submodules, Git LFS files and git-crypt files, fetched or opened by
+//!    the runner with the person's own git access, outside Claude.
+//! 4. Local files brought along: copied, never linked, from the person's
+//!    clone; only ones git still ignores there; never over a file of the
+//!    copy; the clone's own folder written inside them is changed to the
+//!    copy's. Claude's own tools can't read them (the profile denies their
+//!    exact paths); the app's commands the runner runs can. They are never
+//!    uploaded ([`crate::upload::commits_without`]).
+//! 5. The setup command, outside Claude's sandbox, as the person, only if
+//!    it is one of their allowed commands for the repo here; logged.
+//! 6. A free port in the variable the person named.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use runner_api::project::{
+    self as pj, CloneFound, FileKind, LocalFile, PortFound, ProjectFound, ProjectInventory,
+    ProjectUsed, RepoProject, SetupRun, ShellFound,
+};
+
+use crate::{git, home, log};
+
+// ── Small helpers ──────────────────────────────────────────────────────
+
+/// `~/code/web` for a path in the home folder, else the path.
+pub fn label(p: &Path) -> String {
+    let home = home::user_home();
+    match p.strip_prefix(&home) {
+        Ok(rest) if !rest.as_os_str().is_empty() => format!("~/{}", rest.to_string_lossy()),
+        _ => p.to_string_lossy().to_string(),
+    }
+}
+
+/// The path a label names.
+pub fn unlabel(l: &str) -> PathBuf {
+    match l.strip_prefix("~/") {
+        Some(rest) => home::user_home().join(rest),
+        None => PathBuf::from(l),
+    }
+}
+
+/// Runs `c` in its own process group, killed past `secs`.
+pub fn run_for(mut c: Command, secs: u64) -> Option<Output> {
+    c.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = c.spawn().ok()?;
+    let mut out_r = child.stdout.take()?;
+    let mut err_r = child.stderr.take()?;
+    let t_out = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = out_r.read_to_end(&mut b);
+        b
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = err_r.read_to_end(&mut b);
+        b
+    });
+    let until = Instant::now() + Duration::from_secs(secs);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if Instant::now() > until => {
+                // SAFETY: signalling our own child's process group.
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(_) => break None,
+        }
+    }?;
+    Some(Output {
+        status,
+        stdout: t_out.join().unwrap_or_default(),
+        stderr: t_err.join().unwrap_or_default(),
+    })
+}
+
+/// git as the person runs it in their clone: their own configuration (so
+/// LFS and git-crypt filters and their credential helper work), with
+/// hooks and fsmonitor off and file-protocol transports refused.
+pub fn person_git(dir: &Path, env: &[(String, String)]) -> Command {
+    let mut c = Command::new("git");
+    for kv in [
+        "core.hooksPath=/dev/null",
+        "core.fsmonitor=false",
+        "protocol.file.allow=never",
+    ] {
+        c.arg("-c").arg(kv);
+    }
+    c.arg("-C").arg(dir);
+    if !env.is_empty() {
+        c.env_clear().envs(env.iter().cloned());
+    }
+    c.env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT");
+    c
+}
+
+fn git_text(dir: &Path, args: &[&str], secs: u64) -> Option<String> {
+    let mut c = git::cmd(Some(dir));
+    c.args(args);
+    run_for(c, secs)
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+}
+
+/// The git settings every git process of a run's commands carries (Claude
+/// and the checks): never sign (CoderHelm writes the PR's commits again
+/// with the person as author), never start fsmonitor. Claude's own git
+/// also skips hooks; the repo's hooks run as a check, in the sandbox.
+pub fn git_env(hooks_off: bool) -> Vec<(String, String)> {
+    let mut kv = vec![
+        ("commit.gpgsign", "false"),
+        ("tag.gpgsign", "false"),
+        ("core.fsmonitor", "false"),
+    ];
+    if hooks_off {
+        kv.push(("core.hooksPath", "/dev/null"));
+    }
+    let mut env = vec![("GIT_CONFIG_COUNT".to_string(), kv.len().to_string())];
+    for (i, (k, v)) in kv.iter().enumerate() {
+        env.push((format!("GIT_CONFIG_KEY_{i}"), k.to_string()));
+        env.push((format!("GIT_CONFIG_VALUE_{i}"), v.to_string()));
+    }
+    env
+}
+
+// ── Finding clones ─────────────────────────────────────────────────────
+
+/// The GitHub repos (`owner/name`, lower case) a clone's `.git/config`
+/// points at, read as text (no git run, no hooks).
+pub fn remotes_of(clone: &Path) -> Vec<String> {
+    let cfg = clone.join(".git").join("config");
+    let Ok(m) = std::fs::symlink_metadata(&cfg) else {
+        return Vec::new();
+    };
+    if !m.is_file() || m.len() > 256 * 1024 {
+        return Vec::new();
+    }
+    let text = std::fs::read_to_string(&cfg).unwrap_or_default();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if let Some(v) = l.strip_prefix("url").map(str::trim_start) {
+            if let Some(v) = v.strip_prefix('=') {
+                if let Some(r) = pj::github_repo(v.trim()) {
+                    if !out.contains(&r) {
+                        out.push(r);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Folders the background service never walks into.
+const SKIP_NAMES: &[&str] = &[
+    "Library",
+    "Applications",
+    "Music",
+    "Movies",
+    "Pictures",
+    "Public",
+    "node_modules",
+    "target",
+    "vendor",
+    "dist",
+    "build",
+    "go",
+    "snap",
+];
+
+/// Clones under `roots` (each walked to `depth` levels) whose remote is
+/// one of `repos`. `protected` also walks the folders macOS guards (only
+/// from the person's own terminal).
+pub fn find_clones(
+    repos: &[String],
+    roots: &[PathBuf],
+    depth: usize,
+    protected: bool,
+) -> BTreeMap<String, Vec<PathBuf>> {
+    let want: Vec<String> = repos.iter().map(|r| r.to_ascii_lowercase()).collect();
+    let mut found: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    let home = home::user_home();
+    let runner_root = home::root();
+    let mut budget = 20_000u32;
+    let mut stack: Vec<(PathBuf, usize)> = roots.iter().map(|r| (r.clone(), 0)).collect();
+    while let Some((dir, d)) = stack.pop() {
+        if budget == 0 {
+            break;
+        }
+        budget -= 1;
+        if dir.starts_with(&runner_root) {
+            continue;
+        }
+        if dir.join(".git").is_dir() {
+            for r in remotes_of(&dir) {
+                if let Some(i) = want.iter().position(|w| *w == r) {
+                    let v = found.entry(repos[i].clone()).or_default();
+                    if !v.contains(&dir) {
+                        v.push(dir.clone());
+                    }
+                }
+            }
+            continue;
+        }
+        if d >= depth {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || SKIP_NAMES.contains(&name.as_str()) {
+                continue;
+            }
+            if !protected && dir == home && pj::PROTECTED_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push((e.path(), d + 1));
+            }
+        }
+    }
+    found
+}
+
+/// The person's links (`coderhelm project link`), repo to folder.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Links {
+    #[serde(default)]
+    pub links: BTreeMap<String, String>,
+    /// What `coderhelm project scan` found in the person's terminal (it
+    /// may look in Documents, Desktop and Downloads), repo to folders.
+    #[serde(default)]
+    pub scanned: BTreeMap<String, Vec<String>>,
+}
+
+pub fn links_path() -> PathBuf {
+    home::state_dir().join("projects.json")
+}
+
+impl Links {
+    pub fn load() -> Links {
+        std::fs::read(links_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+    pub fn save(&self) -> std::io::Result<()> {
+        home::write_private(
+            &links_path(),
+            serde_json::to_vec_pretty(self)
+                .unwrap_or_default()
+                .as_slice(),
+        )
+    }
+}
+
+/// The clone a person chose still is that repo's clone.
+pub fn clone_ok(path: &Path, repo: &str) -> bool {
+    path.join(".git").is_dir() && remotes_of(path).contains(&repo.to_ascii_lowercase())
+}
+
+fn clone_found(path: &Path, repo: &str, deep: bool) -> CloneFound {
+    let l = label(path);
+    let protected = pj::protected_path(&l);
+    let gone = !clone_ok(path, repo);
+    let mut c = CloneFound {
+        path: l,
+        branch: String::new(),
+        uncommitted: 0,
+        lfs: false,
+        submodules: false,
+        protected,
+        gone,
+    };
+    if gone || (protected && !deep) {
+        return c;
+    }
+    if let Ok(head) = std::fs::read_to_string(path.join(".git/HEAD")) {
+        c.branch = head
+            .trim()
+            .strip_prefix("ref: refs/heads/")
+            .unwrap_or("(detached)")
+            .chars()
+            .take(120)
+            .collect();
+    }
+    c.uncommitted = git_text(path, &["status", "--porcelain", "--untracked-files=no"], 10)
+        .map(|t| t.lines().count() as u32)
+        .unwrap_or(0);
+    let attrs = std::fs::read_to_string(path.join(".gitattributes")).unwrap_or_default();
+    c.lfs = attrs.contains("filter=lfs");
+    c.submodules = path.join(".gitmodules").is_file();
+    c
+}
+
+// ── Local files ────────────────────────────────────────────────────────
+
+fn size_of(p: &Path, cap: u64) -> (u64, bool) {
+    let Ok(m) = std::fs::symlink_metadata(p) else {
+        return (0, false);
+    };
+    if m.file_type().is_symlink() {
+        return (0, false);
+    }
+    if m.is_file() {
+        return (m.len(), false);
+    }
+    let mut total = 0u64;
+    let mut stack = vec![p.to_path_buf()];
+    let mut n = 0u32;
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            n += 1;
+            if n > 500 || total > cap {
+                return (total, true);
+            }
+            let Ok(m) = e.metadata() else { continue };
+            if m.is_dir() {
+                stack.push(e.path());
+            } else {
+                total += m.len();
+            }
+        }
+    }
+    (total, true)
+}
+
+/// The clone's gitignored files a run may want (names and sizes only).
+pub fn local_files(clone: &Path) -> Vec<LocalFile> {
+    let mut out: Vec<LocalFile> = Vec::new();
+    let ignored = git_text(
+        clone,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "--no-empty-directory",
+        ],
+        15,
+    )
+    .unwrap_or_default();
+    // What the repo's `.worktreeinclude` names, among the ignored.
+    let listed: Vec<String> = if clone.join(".worktreeinclude").is_file() {
+        git_text(
+            clone,
+            &[
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-from=.worktreeinclude",
+                "--directory",
+                "--no-empty-directory",
+            ],
+            15,
+        )
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim_end_matches('/').to_string())
+        .collect()
+    } else {
+        Vec::new()
+    };
+    // A folder git folds into one entry (`config/`) that isn't build
+    // output is opened, so the local file inside it is seen.
+    let mut lines: Vec<String> = Vec::new();
+    let mut opened = 0;
+    for line in ignored.lines().take(5000) {
+        let p = line.trim_end_matches('/');
+        let skip = pj::local_file_kind(&format!("{p}/x.local.json")).is_none();
+        if line.ends_with('/') && pj::local_file_kind(p).is_none() && !skip && opened < 20 {
+            opened += 1;
+            let inner = git_text(
+                clone,
+                &[
+                    "ls-files",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                    "--",
+                    p,
+                ],
+                15,
+            )
+            .unwrap_or_default();
+            lines.extend(inner.lines().take(200).map(str::to_string));
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    for line in &lines {
+        let path = line.trim_end_matches('/');
+        if !pj::file_path_ok(path) {
+            continue;
+        }
+        let is_listed = listed.iter().any(|l| l == path);
+        let kind = match (pj::local_file_kind(path), is_listed) {
+            (_, true) => FileKind::Listed,
+            (Some(k), false) => k,
+            (None, false) => continue,
+        };
+        let full = clone.join(path);
+        let (bytes, dir) = size_of(&full, pj::FILES_MAX_BYTES);
+        out.push(LocalFile {
+            path: if dir {
+                format!("{path}/")
+            } else {
+                path.to_string()
+            },
+            kind,
+            bytes,
+            dir,
+            too_big: if dir {
+                bytes > pj::FILES_MAX_BYTES
+            } else {
+                bytes > pj::FILE_MAX_BYTES
+            },
+        });
+        if out.len() >= 60 {
+            break;
+        }
+    }
+    out
+}
+
+/// The files a person would most likely bring: env files, local config,
+/// certificates, registry files and anything `.worktreeinclude` lists.
+pub fn suggested_files(files: &[LocalFile]) -> Vec<String> {
+    files
+        .iter()
+        .filter(|f| !f.too_big && f.kind != FileKind::Claude)
+        .map(|f| f.path.clone())
+        .collect()
+}
+
+// ── Commands, folders, hooks, ports ────────────────────────────────────
+
+fn read(p: &Path) -> String {
+    std::fs::symlink_metadata(p)
+        .ok()
+        .filter(|m| m.is_file() && m.len() < 512 * 1024)
+        .and_then(|_| std::fs::read_to_string(p).ok())
+        .unwrap_or_default()
+}
+
+/// The package manager a JavaScript repo uses, from its lockfile.
+pub fn js_manager(dir: &Path) -> Option<&'static str> {
+    if dir.join("pnpm-lock.yaml").is_file() {
+        Some("pnpm")
+    } else if dir.join("yarn.lock").is_file() {
+        Some("yarn")
+    } else if dir.join("bun.lockb").is_file() || dir.join("bun.lock").is_file() {
+        Some("bun")
+    } else if dir.join("package-lock.json").is_file() || dir.join("package.json").is_file() {
+        Some("npm")
+    } else {
+        None
+    }
+}
+
+fn make_targets(dir: &Path) -> Vec<String> {
+    read(&dir.join("Makefile"))
+        .lines()
+        .filter_map(|l| {
+            let (t, _) = l.split_once(':')?;
+            (!t.is_empty()
+                && !t.starts_with(['.', '\t', ' ', '#'])
+                && t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .then(|| t.to_string())
+        })
+        .collect()
+}
+
+/// A string command from JSON (`"pnpm install"`), when it is one plain
+/// line the runner would take.
+fn json_cmd(v: &serde_json::Value) -> Option<String> {
+    let s = v.as_str()?.trim();
+    (crate::profile::hard_denied(s).is_none()).then(|| s.to_string())
+}
+
+/// What the repo says or shows about setup and checks: commands that fit,
+/// the best first, and where they came from.
+pub fn commands(dir: &Path) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut setup: Vec<String> = Vec::new();
+    let mut checks: Vec<String> = Vec::new();
+    let mut from: Vec<String> = Vec::new();
+    let add = |v: &mut Vec<String>, c: String| {
+        if !v.contains(&c) && crate::profile::hard_denied(&c).is_none() {
+            v.push(c);
+        }
+    };
+    // What the repo already wrote down for other tools.
+    let dc: serde_json::Value = serde_json::from_str(&strip_json_comments(&read(
+        &dir.join(".devcontainer/devcontainer.json"),
+    )))
+    .unwrap_or_default();
+    for key in [
+        "postCreateCommand",
+        "updateContentCommand",
+        "onCreateCommand",
+    ] {
+        if let Some(c) = json_cmd(&dc[key]) {
+            add(&mut setup, c);
+            from.push(".devcontainer/devcontainer.json".into());
+            break;
+        }
+    }
+    let cj: serde_json::Value =
+        serde_json::from_str(&read(&dir.join("conductor.json"))).unwrap_or_default();
+    if let Some(c) = json_cmd(&cj["scripts"]["setup"]) {
+        add(&mut setup, c);
+        from.push("conductor.json".into());
+    }
+    // Lockfiles and manifests.
+    if let Some(pm) = js_manager(dir) {
+        add(
+            &mut setup,
+            match pm {
+                "pnpm" => "pnpm install --frozen-lockfile".into(),
+                "yarn" => "yarn install --immutable".into(),
+                "bun" => "bun install --frozen-lockfile".into(),
+                _ if dir.join("package-lock.json").is_file() => "npm ci".into(),
+                _ => "npm install".into(),
+            },
+        );
+        let pkg: serde_json::Value =
+            serde_json::from_str(&read(&dir.join("package.json"))).unwrap_or_default();
+        if let Some(scripts) = pkg["scripts"].as_object() {
+            for name in [
+                "test",
+                "lint",
+                "typecheck",
+                "type-check",
+                "check",
+                "test:unit",
+            ] {
+                if scripts.contains_key(name) {
+                    add(
+                        &mut checks,
+                        match (pm, name) {
+                            ("npm", "test") => "npm test".into(),
+                            _ => format!("{pm} run {name}"),
+                        },
+                    );
+                }
+            }
+            from.push("package.json".into());
+        }
+    }
+    if dir.join("uv.lock").is_file() {
+        add(&mut setup, "uv sync".into());
+        if read(&dir.join("pyproject.toml")).contains("pytest") {
+            add(&mut checks, "uv run pytest".into());
+        }
+    } else if dir.join("poetry.lock").is_file() {
+        add(&mut setup, "poetry install".into());
+        add(&mut checks, "poetry run pytest".into());
+    } else if dir.join("Pipfile.lock").is_file() {
+        add(&mut setup, "pipenv install --dev".into());
+    }
+    if dir.join("Gemfile.lock").is_file() {
+        add(&mut setup, "bundle install".into());
+        if dir.join("spec").is_dir() {
+            add(&mut checks, "bundle exec rspec".into());
+        }
+    }
+    if dir.join("go.mod").is_file() {
+        add(&mut setup, "go mod download".into());
+        add(&mut checks, "go test ./...".into());
+        add(&mut checks, "go vet ./...".into());
+    }
+    if dir.join("Cargo.toml").is_file() {
+        add(&mut setup, "cargo fetch".into());
+        add(&mut checks, "cargo test".into());
+        add(&mut checks, "cargo clippy".into());
+    }
+    if dir.join("composer.lock").is_file() {
+        add(&mut setup, "composer install".into());
+    }
+    let targets = make_targets(dir);
+    for t in ["setup", "bootstrap", "install", "deps"] {
+        if targets.iter().any(|x| x == t) {
+            // A repo's own setup target wins over a lockfile guess.
+            setup.insert(0, format!("make {t}"));
+            from.push("Makefile".into());
+            break;
+        }
+    }
+    for t in ["test", "lint", "check"] {
+        if targets.iter().any(|x| x == t) {
+            add(&mut checks, format!("make {t}"));
+        }
+    }
+    setup.dedup();
+    from.sort();
+    from.dedup();
+    (setup, checks, from)
+}
+
+fn strip_json_comments(s: &str) -> String {
+    s.lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A monorepo's package folders (at most 30).
+pub fn workdirs(dir: &Path) -> Vec<String> {
+    let mono = dir.join("pnpm-workspace.yaml").is_file()
+        || dir.join("turbo.json").is_file()
+        || dir.join("nx.json").is_file()
+        || dir.join("lerna.json").is_file()
+        || dir.join("go.work").is_file()
+        || read(&dir.join("package.json")).contains("\"workspaces\"")
+        || read(&dir.join("Cargo.toml")).contains("[workspace]");
+    if !mono {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for top in ["apps", "packages", "services", "libs", "crates", "cmd"] {
+        let Ok(rd) = std::fs::read_dir(dir.join(top)) else {
+            continue;
+        };
+        let mut names: Vec<String> = rd
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter(|e| {
+                ["package.json", "Cargo.toml", "go.mod", "pyproject.toml"]
+                    .iter()
+                    .any(|m| e.path().join(m).is_file())
+            })
+            .map(|e| format!("{top}/{}", e.file_name().to_string_lossy()))
+            .collect();
+        names.sort();
+        out.extend(names);
+    }
+    out.truncate(30);
+    out
+}
+
+/// The repo's git hook manager.
+pub fn hook_manager(dir: &Path) -> String {
+    if dir.join(".husky").is_dir() {
+        "husky".into()
+    } else if dir.join("lefthook.yml").is_file() || dir.join("lefthook.yaml").is_file() {
+        "lefthook".into()
+    } else if dir.join(".pre-commit-config.yaml").is_file() {
+        "pre-commit".into()
+    } else {
+        String::new()
+    }
+}
+
+/// The repo's hooks as a check the runner runs in its sandbox.
+pub const HOOK_CHECK: &str = "git hook run --ignore-missing pre-commit";
+
+/// Encrypted files the repo keeps.
+pub fn encrypted(dir: &Path) -> String {
+    let attrs = read(&dir.join(".gitattributes"));
+    if attrs.contains("filter=git-crypt") {
+        "git-crypt".into()
+    } else if attrs.contains("filter=crypt") || dir.join(".transcrypt").exists() {
+        "transcrypt".into()
+    } else if dir.join(".sops.yaml").is_file() {
+        "sops".into()
+    } else {
+        String::new()
+    }
+}
+
+/// File names that differ only by case.
+pub fn case_clashes(names: &str) -> u32 {
+    let mut seen = std::collections::HashSet::new();
+    let mut n = 0;
+    for l in names.lines() {
+        if !seen.insert(l.to_lowercase()) {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Whether something listens on `port` here now.
+pub fn port_in_use(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_err()
+}
+
+/// A free port for a run.
+pub fn free_port() -> Option<u16> {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port())
+}
+
+/// Ports the repo uses, and whether a server fits a port variable.
+pub fn ports(dir: &Path) -> (Vec<PortFound>, bool) {
+    let mut out: Vec<PortFound> = Vec::new();
+    let mut add = |port: u16, from: &str| {
+        if port >= 1024 && !out.iter().any(|p| p.port == port) {
+            out.push(PortFound {
+                port,
+                from: from.into(),
+                in_use: false,
+            });
+        }
+    };
+    for f in [
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "compose.yml",
+        "compose.yaml",
+    ] {
+        for l in read(&dir.join(f)).lines() {
+            let t = l
+                .trim()
+                .trim_start_matches('-')
+                .trim()
+                .trim_matches(['"', '\'']);
+            let parts: Vec<&str> = t.split(':').collect();
+            if parts.len() >= 2 && parts.len() <= 3 {
+                if let Ok(p) = parts[parts.len() - 2].parse::<u16>() {
+                    add(p, f);
+                }
+            }
+        }
+    }
+    let pkg = read(&dir.join("package.json"));
+    let mut server = false;
+    for (dep, port, name) in [
+        ("\"next\"", 3000, "Next.js"),
+        ("\"vite\"", 5173, "Vite"),
+        ("\"@remix-run/dev\"", 3000, "Remix"),
+        ("\"nuxt\"", 3000, "Nuxt"),
+        ("\"@angular/core\"", 4200, "Angular"),
+        ("\"astro\"", 4321, "Astro"),
+        ("\"express\"", 3000, "Express"),
+    ] {
+        if pkg.contains(dep) {
+            add(port, name);
+            server = true;
+        }
+    }
+    for w in pkg
+        .split(|c: char| c.is_whitespace() || c == '"')
+        .collect::<Vec<_>>()
+        .windows(2)
+    {
+        if matches!(w[0], "--port" | "-p" | "PORT") {
+            if let Ok(p) = w[1].trim_start_matches('=').parse::<u16>() {
+                add(p, "package.json");
+            }
+        }
+    }
+    if read(&dir.join("Gemfile")).contains("\"rails\"")
+        || read(&dir.join("Gemfile")).contains("'rails'")
+    {
+        add(3000, "Rails");
+        server = true;
+    }
+    if dir.join("manage.py").is_file() {
+        add(8000, "Django");
+        server = true;
+    }
+    for p in &mut out {
+        p.in_use = port_in_use(p.port);
+    }
+    out.truncate(10);
+    (out, server)
+}
+
+// ── The shell ──────────────────────────────────────────────────────────
+
+/// The person's login shell.
+pub fn login_shell() -> String {
+    let s = std::env::var("SHELL").unwrap_or_default();
+    if s.starts_with('/') && Path::new(&s).is_file() {
+        s
+    } else if Path::new("/bin/zsh").is_file() {
+        "/bin/zsh".into()
+    } else {
+        "/bin/bash".into()
+    }
+}
+
+/// The environment the person's terminal has in `dir`: their login,
+/// interactive shell started there (so `.nvmrc`, mise and asdf versions
+/// for the folder apply), then direnv when the folder has an `.envrc` they
+/// allowed. Within [`pj::SHELL_SECS`]; an error says why in plain words.
+pub fn capture(dir: &Path) -> Result<(Vec<(String, String)>, bool), String> {
+    let shell = login_shell();
+    let name = Path::new(&shell)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    const MARK: &str = "__CODERHELM_ENV__";
+    let script = format!("printf '\\n{MARK}\\n'; /usr/bin/env -0");
+    let mut c = Command::new(&shell);
+    c.args(["-l", "-i", "-c", &script])
+        .current_dir(dir)
+        .env_clear()
+        .env("TERM", "dumb")
+        .env("CODERHELM_CAPTURE", "1");
+    for k in [
+        "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TMPDIR", "PATH",
+    ] {
+        if let Ok(v) = std::env::var(k) {
+            c.env(k, v);
+        }
+    }
+    let out = run_for(c, pj::SHELL_SECS).ok_or_else(|| {
+        format!(
+            "Your {name} didn't answer within {} seconds. A prompt or a slow startup file can do that.",
+            pj::SHELL_SECS
+        )
+    })?;
+    let text = out.stdout;
+    let marker = format!("\n{MARK}\n");
+    let at = text
+        .windows(marker.len())
+        .rposition(|w| w == marker.as_bytes())
+        .ok_or_else(|| format!("Your {name} started but gave no environment back."))?;
+    let mut env = parse_env0(&text[at + marker.len()..]);
+    if env.iter().all(|(k, _)| k != "PATH") {
+        return Err(format!("Your {name} gave no PATH back."));
+    }
+    // direnv, when the folder has an `.envrc` the person allowed.
+    let mut direnv = false;
+    if dir.join(".envrc").is_file() {
+        let path = env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        if let Some(bin) = which("direnv", &path) {
+            let mut d = Command::new(bin);
+            d.args(["exec", &dir.to_string_lossy(), "/usr/bin/env", "-0"])
+                .current_dir(dir)
+                .env_clear()
+                .envs(env.iter().cloned());
+            if let Some(o) = run_for(d, pj::SHELL_SECS).filter(|o| o.status.success()) {
+                let more = parse_env0(&o.stdout);
+                if more.iter().any(|(k, _)| k == "PATH") {
+                    env = more;
+                    direnv = true;
+                }
+            }
+        }
+    }
+    Ok((env, direnv))
+}
+
+fn parse_env0(bytes: &[u8]) -> Vec<(String, String)> {
+    bytes
+        .split(|b| *b == 0)
+        .filter_map(|kv| {
+            let s = String::from_utf8_lossy(kv);
+            let (k, v) = s.split_once('=')?;
+            (!k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                .then(|| (k.to_string(), v.to_string()))
+        })
+        .collect()
+}
+
+/// A program's full path on `path`.
+pub fn which(prog: &str, path: &str) -> Option<PathBuf> {
+    path.split(':')
+        .filter(|d| d.starts_with('/'))
+        .map(|d| Path::new(d).join(prog))
+        .find(|p| p.is_file())
+}
+
+fn versions_on(path: &str, dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for (tool, flag) in [
+        ("node", "--version"),
+        ("python3", "--version"),
+        ("ruby", "--version"),
+        ("go", "version"),
+        ("cargo", "--version"),
+    ] {
+        let Some(bin) = which(tool, path) else {
+            continue;
+        };
+        let mut c = Command::new(bin);
+        c.arg(flag).current_dir(dir).env_clear().env("PATH", path);
+        if let Some(o) = run_for(c, 5).filter(|o| o.status.success()) {
+            let t = String::from_utf8_lossy(&o.stdout).to_string()
+                + &String::from_utf8_lossy(&o.stderr);
+            if let Some(v) = runner_api::repro::first_version(&t) {
+                out.push(format!("{tool} {v}"));
+            }
+        }
+    }
+    out
+}
+
+fn shell_found(dir: &Path) -> ShellFound {
+    let shell = login_shell();
+    let name = Path::new(&shell)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    match capture(dir) {
+        Ok((env, direnv)) => {
+            let kept = pj::toolchain_env(&env);
+            let path = kept
+                .iter()
+                .find(|(k, _)| k == "PATH")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            ShellFound {
+                shell: name,
+                ok: true,
+                note: String::new(),
+                managers: pj::managers_in(&kept),
+                direnv,
+                path_dirs: path.split(':').filter(|d| !d.is_empty()).count() as u32,
+                versions: versions_on(&path, dir),
+            }
+        }
+        Err(note) => ShellFound {
+            shell: name,
+            ok: false,
+            note,
+            ..Default::default()
+        },
+    }
+}
+
+// ── The inventory ──────────────────────────────────────────────────────
+
+/// The folders the background service looks in for clones.
+pub fn scan_roots(protected: bool) -> Vec<PathBuf> {
+    let home = home::user_home();
+    let mut roots = vec![home.clone()];
+    if protected {
+        for d in pj::PROTECTED_DIRS {
+            roots.push(home.join(d));
+        }
+    }
+    roots
+}
+
+/// What one repo's project looks like here. `deep` reads a clone in a
+/// folder macOS guards too (only from the person's terminal).
+pub fn found_for(
+    repo: &str,
+    clones: &[PathBuf],
+    chosen: Option<&RepoProject>,
+    deep: bool,
+) -> ProjectFound {
+    let mut f = ProjectFound {
+        repo: repo.to_string(),
+        clones: clones.iter().map(|c| clone_found(c, repo, deep)).collect(),
+        ..Default::default()
+    };
+    // The chosen clone first, then the first usable one.
+    let pick = chosen
+        .filter(|p| !p.clone.is_empty())
+        .map(|p| unlabel(&p.clone))
+        .filter(|p| clone_ok(p, repo))
+        .or_else(|| clones.iter().find(|c| clone_ok(c, repo)).cloned());
+    let Some(dir) = pick else {
+        return f;
+    };
+    if pj::protected_path(&label(&dir)) && !deep {
+        return f;
+    }
+    f.files = local_files(&dir);
+    let (setup, mut checks, from) = commands(&dir);
+    f.setup = setup;
+    f.hooks = hook_manager(&dir);
+    if !f.hooks.is_empty() {
+        checks.push(HOOK_CHECK.into());
+    }
+    f.checks = checks;
+    f.from = from;
+    if dir.join(".worktreeinclude").is_file() {
+        f.from.insert(0, ".worktreeinclude".into());
+    }
+    f.workdirs = workdirs(&dir);
+    f.encrypted = encrypted(&dir);
+    f.case_clashes = git_text(&dir, &["ls-files"], 15)
+        .map(|t| case_clashes(&t))
+        .unwrap_or(0);
+    let (ports, server) = ports(&dir);
+    f.ports = ports;
+    if server {
+        f.port_var = "PORT".into();
+    }
+    let shell_dir = chosen
+        .filter(|p| !p.workdir.is_empty())
+        .map(|p| dir.join(&p.workdir))
+        .filter(|d| d.is_dir())
+        .unwrap_or(dir);
+    f.shell = shell_found(&shell_dir);
+    f
+}
+
+/// Megabytes under `p` (`du`, within 20 seconds; 0 when it can't tell).
+pub fn disk_mb(p: &Path) -> u64 {
+    if !p.exists() {
+        return 0;
+    }
+    let mut c = Command::new("/usr/bin/du");
+    c.args(["-sk"]).arg(p);
+    run_for(c, 20)
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+        })
+        .map(|kb| kb / 1024)
+        .unwrap_or(0)
+}
+
+/// Everything for the machine's repos. `deep` is the person's own terminal.
+pub fn inventory(
+    repos: &[String],
+    chosen: &BTreeMap<String, RepoProject>,
+    deep: bool,
+) -> ProjectInventory {
+    let links = Links::load();
+    let found = find_clones(repos, &scan_roots(deep), 4, deep);
+    let mut out = ProjectInventory::default();
+    for repo in repos {
+        let mut clones: Vec<PathBuf> = Vec::new();
+        let mut push = |p: PathBuf| {
+            if !clones.contains(&p) {
+                clones.push(p);
+            }
+        };
+        if let Some(p) = chosen.get(repo).filter(|p| !p.clone.is_empty()) {
+            push(unlabel(&p.clone));
+        }
+        if let Some(l) = links.links.get(repo) {
+            push(unlabel(l));
+        }
+        for s in links.scanned.get(repo).into_iter().flatten() {
+            push(unlabel(s));
+        }
+        for p in found.get(repo).into_iter().flatten() {
+            push(p.clone());
+        }
+        out.repos
+            .push(found_for(repo, &clones, chosen.get(repo), deep));
+    }
+    let work = home::work_dir();
+    out.copies = std::fs::read_dir(&work)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                .count() as u32
+        })
+        .unwrap_or(0);
+    out.disk_mb = disk_mb(&work) + disk_mb(&home::repos_dir());
+    out.fit()
+}
+
+// ── Getting a round ready ──────────────────────────────────────────────
+
+/// A lock on one clone, so two rounds' fetches and worktree changes take
+/// turns. Released on drop.
+pub struct CloneLock(PathBuf);
+
+impl CloneLock {
+    pub fn take(clone: &Path, wait: Duration) -> Option<CloneLock> {
+        use sha2::{Digest, Sha256};
+        let id = hex::encode(&Sha256::digest(clone.to_string_lossy().as_bytes())[..8]);
+        let dir = home::state_dir().join("locks").join(id);
+        let _ = std::fs::create_dir_all(dir.parent()?);
+        let until = Instant::now() + wait;
+        loop {
+            if std::fs::create_dir(&dir).is_ok() {
+                return Some(CloneLock(dir));
+            }
+            // A lock older than 15 minutes was left by a crash.
+            if std::fs::metadata(&dir)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|e| e > Duration::from_secs(900))
+            {
+                let _ = std::fs::remove_dir(&dir);
+                continue;
+            }
+            if Instant::now() > until {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+impl Drop for CloneLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+/// A worktree of the person's clone at `base_sha`: the commit fetched
+/// into the clone's objects with the run's token (no branch, tag or
+/// FETCH_HEAD written), then a detached worktree outside the clone.
+pub fn worktree_from_clone(
+    clone: &Path,
+    worktree: &Path,
+    url: &str,
+    pass: &git::Askpass,
+    base_sha: &str,
+    env: &[(String, String)],
+) -> Result<(), String> {
+    let _lock = CloneLock::take(clone, Duration::from_secs(300))
+        .ok_or("Another run was using your clone for 5 minutes.")?;
+    let have = {
+        let mut c = git::cmd(Some(clone));
+        c.args(["cat-file", "-e", &format!("{base_sha}^{{commit}}")]);
+        run_for(c, 20).is_some_and(|o| o.status.success())
+    };
+    if !have {
+        let mut c = git::cmd(Some(clone));
+        c.args([
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            url,
+            base_sha,
+        ]);
+        c.env("GIT_ASKPASS", &pass.script)
+            .env("CODERHELM_GIT_USER", &pass.username)
+            .env("CODERHELM_GIT_TOKEN", &pass.token);
+        match run_for(c, 600) {
+            Some(o) if o.status.success() => {}
+            _ => return Err("The base commit couldn't be fetched into your clone.".into()),
+        }
+    }
+    if let Some(parent) = worktree.parent() {
+        home::private_dir(parent).map_err(|_| "No room for the run's copy.".to_string())?;
+    }
+    home::remove(worktree);
+    let mut c = person_git(clone, env);
+    c.args(["worktree", "add", "--detach", "--force"])
+        .arg(worktree)
+        .arg(base_sha);
+    match run_for(c, 600) {
+        Some(o) if o.status.success() => Ok(()),
+        Some(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).to_ascii_lowercase();
+            Err(if err.contains("operation not permitted") {
+                "macOS didn't let CoderHelm read your clone's folder.".into()
+            } else {
+                "git couldn't make a worktree of your clone.".into()
+            })
+        }
+        None => Err("Making a worktree of your clone took over 10 minutes.".into()),
+    }
+}
+
+/// Removes a worktree from the clone it belongs to (the person's or
+/// CoderHelm's), never the clone.
+pub fn remove_worktree_of(clone: &Path, worktree: &Path) {
+    if !clone.join(".git").is_dir() {
+        home::remove(worktree);
+        return;
+    }
+    let _lock = CloneLock::take(clone, Duration::from_secs(60));
+    let mut c = git::cmd(Some(clone));
+    c.args(["worktree", "remove", "--force"]).arg(worktree);
+    let _ = run_for(c, 60);
+    home::remove(worktree);
+    let mut c = git::cmd(Some(clone));
+    c.args(["worktree", "prune"]);
+    let _ = run_for(c, 60);
+}
+
+/// The git folders a worktree of the person's clone writes to when it
+/// commits: the clone's objects, and its own folder under `worktrees/`.
+pub fn worktree_git_dirs(worktree: &Path) -> Vec<PathBuf> {
+    let gitfile = read(&worktree.join(".git"));
+    let Some(own) = gitfile.trim().strip_prefix("gitdir: ").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let common = read(&own.join("commondir"));
+    let common = if common.trim().is_empty() {
+        return vec![own];
+    } else {
+        let c = PathBuf::from(common.trim());
+        if c.is_absolute() {
+            c
+        } else {
+            own.join(c)
+        }
+    };
+    let common = common.canonicalize().unwrap_or(common);
+    vec![own, common.join("objects")]
+}
+
+/// Copies the brought files from the clone into the copy. Answers what was
+/// brought and what wasn't (with why, as the path and a word).
+pub fn bring(clone: &Path, worktree: &Path, files: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut brought = Vec::new();
+    let mut missing = Vec::new();
+    let mut total = 0u64;
+    // Git says which of them it still ignores there (and so never tracks).
+    let ignored: Vec<String> = {
+        let mut c = git::cmd(Some(clone));
+        c.args(["check-ignore", "--no-index", "--"]);
+        for f in files {
+            c.arg(f.trim_end_matches('/'));
+        }
+        run_for(c, 20)
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(|l| l.trim_end_matches('/').to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let from_s = clone.to_string_lossy().to_string();
+    let to_s = worktree.to_string_lossy().to_string();
+    for f in files.iter().take(pj::FILES_MAX) {
+        let rel = f.trim_end_matches('/');
+        if !pj::file_path_ok(rel) || !ignored.iter().any(|i| i == rel) {
+            missing.push(rel.to_string());
+            continue;
+        }
+        let src = clone.join(rel);
+        let dst = worktree.join(rel);
+        if dst.exists() {
+            // Never over a file of the copy.
+            missing.push(rel.to_string());
+            continue;
+        }
+        let (bytes, dir) = size_of(&src, pj::FILES_MAX_BYTES);
+        let cap = if dir {
+            pj::FILES_MAX_BYTES
+        } else {
+            pj::FILE_MAX_BYTES
+        };
+        if bytes == 0 && !src.exists() || bytes > cap || total + bytes > pj::FILES_MAX_BYTES {
+            missing.push(rel.to_string());
+            continue;
+        }
+        if copy_into(&src, &dst, &from_s, &to_s).is_ok() {
+            total += bytes;
+            brought.push(rel.to_string());
+        } else {
+            home::remove(&dst);
+            missing.push(rel.to_string());
+        }
+    }
+    (brought, missing)
+}
+
+fn copy_into(src: &Path, dst: &Path, from: &str, to: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let m = std::fs::symlink_metadata(src)?;
+    if m.file_type().is_symlink() {
+        return Err(std::io::Error::other("a link"));
+    }
+    if let Some(p) = dst.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    if m.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for e in std::fs::read_dir(src)?.flatten() {
+            copy_into(&e.path(), &dst.join(e.file_name()), from, to)?;
+        }
+        return Ok(());
+    }
+    let bytes = std::fs::read(src)?;
+    // The clone's own folder written in a text file becomes the copy's.
+    let bytes = match String::from_utf8(bytes) {
+        Ok(t) if t.contains(from) => t.replace(from, to).into_bytes(),
+        Ok(t) => t.into_bytes(),
+        Err(e) => e.into_bytes(),
+    };
+    std::fs::write(dst, bytes)?;
+    std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+/// What a round got ready.
+#[derive(Debug, Clone, Default)]
+pub struct Ready {
+    /// The clone the worktree belongs to (the person's, or CoderHelm's).
+    pub clone: PathBuf,
+    pub used: ProjectUsed,
+    /// Brought files, relative.
+    pub brought: Vec<String>,
+    /// PATH and toolchain variables for Claude and the checks, the port.
+    pub env: Vec<(String, String)>,
+    /// The person's whole shell environment, for setup and fetches only.
+    pub full_env: Vec<(String, String)>,
+    /// More folders a commit writes (a worktree of the person's clone).
+    pub git_dirs: Vec<PathBuf>,
+    /// The working folder, absolute.
+    pub workdir: Option<PathBuf>,
+}
+
+impl Ready {
+    /// The prompt's lines about the project.
+    pub fn prompt_tail(&self) -> String {
+        let u = &self.used;
+        let mut s = String::from("\n\n## This repo on this machine\n");
+        if !u.workdir.is_empty() {
+            s.push_str(&format!(
+                "- Work mainly in `{}` (a monorepo package); run its commands from there.\n",
+                u.workdir
+            ));
+        }
+        if !self.brought.is_empty() {
+            s.push_str(&format!(
+                "- The person's local files are in place: {}. You can't read or change them, and they are never uploaded. Commands that need them work through `run_check`, which runs as the app runs.\n",
+                self.brought.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if let Some(r) = &u.setup {
+            if r.ok {
+                s.push_str(&format!(
+                    "- Setup ran before you started: `{}` passed.\n",
+                    r.command
+                ));
+            } else {
+                s.push_str(&format!(
+                    "- Setup `{}` didn't pass ({}). Dependencies may be missing.\n",
+                    r.command,
+                    if r.note.is_empty() {
+                        "it failed"
+                    } else {
+                        &r.note
+                    }
+                ));
+            }
+        }
+        if u.port > 0 {
+            s.push_str(&format!(
+                "- `{}` is set to {} for this run, a free port: use it for any server you start, never the usual one, which the person may be using.\n",
+                u.port_var, u.port
+            ));
+        }
+        s.push_str("- Your commits are never signed and skip git hooks; the repo's hooks, when it has any, run through `run_check`.\n");
+        s
+    }
+
+    /// The commands the setup step may run: the confirmed setup command,
+    /// only when it is also allowed for the repo here.
+    pub fn may_run_setup(setup: &str, allowed: &[String]) -> bool {
+        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let s = norm(setup);
+        !s.is_empty()
+            && crate::profile::hard_denied(&s).is_none()
+            && allowed.iter().any(|a| norm(a) == s)
+    }
+}
+
+/// The person's setup command, run by the runner as the person, outside
+/// Claude's sandbox, in the copy, before Claude starts. Logged.
+pub fn run_setup(
+    run_id: &str,
+    worktree: &Path,
+    command: &str,
+    env: &[(String, String)],
+) -> SetupRun {
+    let started = Instant::now();
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let path = env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    let Some(bin) = which(words[0], &path) else {
+        return SetupRun {
+            command: command.into(),
+            ok: false,
+            seconds: 0,
+            note: format!("{} isn't on your PATH", words[0]),
+        };
+    };
+    let mut c = Command::new(bin);
+    c.args(&words[1..])
+        .current_dir(worktree)
+        .env_clear()
+        .envs(env.iter().cloned())
+        .envs(git_env(false));
+    log::event("setup_start", &[("run", run_id), ("command", command)]);
+    let out = run_for(c, pj::SETUP_MINUTES * 60);
+    let seconds = started.elapsed().as_secs() as u32;
+    let (ok, note, tail) = match &out {
+        Some(o) if o.status.success() => (true, String::new(), String::new()),
+        Some(o) => {
+            let all = String::from_utf8_lossy(&o.stdout).to_string()
+                + &String::from_utf8_lossy(&o.stderr);
+            (
+                false,
+                format!("exit {}", o.status.code().unwrap_or(1)),
+                runner_api::evidence::tail_of(&all, &[]).0,
+            )
+        }
+        None => (
+            false,
+            format!("it ran past {} minutes", pj::SETUP_MINUTES),
+            String::new(),
+        ),
+    };
+    crate::runlog::write(
+        run_id,
+        "setup",
+        &format!(
+            "{command}: {} in {seconds}s{}",
+            if ok { "passed" } else { "failed" },
+            if tail.is_empty() {
+                String::new()
+            } else {
+                format!("\n{}", runner_api::scan::scrub(&tail))
+            }
+        ),
+    );
+    log::event(
+        "setup_end",
+        &[("run", run_id), ("ok", if ok { "yes" } else { "no" })],
+    );
+    SetupRun {
+        command: command.into(),
+        ok,
+        seconds,
+        note,
+    }
+}
+
+/// Submodules, LFS files and git-crypt files, as the person's git gets
+/// them (their credentials, outside Claude). Answers what was done and
+/// notes for what wasn't.
+pub fn fetch_extras(
+    worktree: &Path,
+    from_clone: bool,
+    env: &[(String, String)],
+) -> (Vec<String>, Vec<String>) {
+    let mut done = Vec::new();
+    let mut notes = Vec::new();
+    if worktree.join(".gitmodules").is_file() {
+        let mut c = person_git(worktree, env);
+        c.args([
+            "-c",
+            "protocol.file.allow=never",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+            "--depth",
+            "1",
+        ]);
+        match run_for(c, 900) {
+            Some(o) if o.status.success() => done.push("submodules".to_string()),
+            _ => notes.push("Submodules couldn't be fetched with your git access.".to_string()),
+        }
+    }
+    let attrs = read(&worktree.join(".gitattributes"));
+    if attrs.contains("filter=lfs") {
+        let path = env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        if which("git-lfs", path).is_some() {
+            let mut c = person_git(worktree, env);
+            c.args(["lfs", "pull"]);
+            match run_for(c, 900) {
+                Some(o) if o.status.success() => done.push("lfs".to_string()),
+                _ => notes.push("Git LFS files couldn't be fetched.".to_string()),
+            }
+        } else {
+            notes.push("The repo uses Git LFS and git-lfs isn't on your PATH.".to_string());
+        }
+    }
+    match encrypted(worktree).as_str() {
+        "git-crypt" | "transcrypt" if from_clone => done.push(encrypted(worktree)),
+        "git-crypt" | "transcrypt" => notes.push(
+            "Encrypted files stay encrypted in CoderHelm's own copy; work in your clone to open them."
+                .to_string(),
+        ),
+        "sops" => notes.push(
+            "sops files stay encrypted; Claude never gets your keys.".to_string(),
+        ),
+        _ => {}
+    }
+    (done, notes)
+}
+
+/// The settings a round's profile gets for the project: deny Claude's
+/// own tools the brought files, and let its sandbox write the git folders
+/// a commit in a worktree of the person's clone needs.
+pub fn apply_settings(s: &mut serde_json::Value, worktree: &Path, ready: &Ready) {
+    let abs = |rel: &str| {
+        let p = worktree.join(rel);
+        let s = p.to_string_lossy().to_string();
+        format!("/{}", s.trim_end_matches('/'))
+    };
+    if let Some(deny) = s["permissions"]["deny"].as_array_mut() {
+        for f in &ready.brought {
+            for tool in ["Read", "Edit"] {
+                deny.push(serde_json::json!(format!("{tool}({})", abs(f))));
+                deny.push(serde_json::json!(format!("{tool}({}/**)", abs(f))));
+            }
+        }
+    }
+    let fs = &mut s["sandbox"]["filesystem"];
+    if !fs.is_object() {
+        *fs = serde_json::json!({});
+    }
+    if !ready.brought.is_empty() {
+        let mut list: Vec<serde_json::Value> =
+            fs["denyRead"].as_array().cloned().unwrap_or_default();
+        for f in &ready.brought {
+            list.push(serde_json::json!(worktree
+                .join(f.trim_end_matches('/'))
+                .to_string_lossy()));
+        }
+        fs["denyRead"] = serde_json::Value::Array(list);
+        let mut w: Vec<serde_json::Value> = fs["denyWrite"].as_array().cloned().unwrap_or_default();
+        for f in &ready.brought {
+            w.push(serde_json::json!(worktree
+                .join(f.trim_end_matches('/'))
+                .to_string_lossy()));
+        }
+        fs["denyWrite"] = serde_json::Value::Array(w);
+    }
+    if !ready.git_dirs.is_empty() {
+        let mut list: Vec<serde_json::Value> =
+            fs["allowWrite"].as_array().cloned().unwrap_or_default();
+        for d in &ready.git_dirs {
+            list.push(serde_json::json!(d.to_string_lossy()));
+        }
+        fs["allowWrite"] = serde_json::Value::Array(list);
+    }
+}
+
+/// What the daemon last found and what the person chose, for the
+/// `coderhelm project` commands (this machine only, never sent).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct LocalState {
+    #[serde(default)]
+    pub found: ProjectInventory,
+    #[serde(default)]
+    pub chosen: BTreeMap<String, RepoProject>,
+    #[serde(default)]
+    pub at: String,
+}
+
+pub fn local_state_path() -> PathBuf {
+    home::state_dir().join("projects_state.json")
+}
+
+impl LocalState {
+    pub fn load() -> LocalState {
+        std::fs::read(local_state_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+    pub fn save(&self) {
+        let _ = home::write_private(
+            &local_state_path(),
+            serde_json::to_vec_pretty(self)
+                .unwrap_or_default()
+                .as_slice(),
+        );
+    }
+}
+
+static BROUGHT: std::sync::Mutex<BTreeMap<String, Vec<String>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Notes the files a round brought, so every upload of the run leaves
+/// them out.
+pub fn remember_brought(run_id: &str, files: &[String]) {
+    let mut m = BROUGHT.lock().unwrap_or_else(|e| e.into_inner());
+    if files.is_empty() {
+        m.remove(run_id);
+    } else {
+        m.insert(run_id.to_string(), files.to_vec());
+    }
+}
+
+/// The files a round brought (empty when none).
+pub fn brought_of(run_id: &str) -> Vec<String> {
+    BROUGHT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(run_id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Run copies no live round holds that are older than a day, removed
+/// with their worktree entries. Answers how many went.
+pub fn sweep_copies(held: &[String]) -> u32 {
+    let work = home::work_dir();
+    let mut n = 0;
+    for e in std::fs::read_dir(&work).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || held.contains(&name) {
+            continue;
+        }
+        if crate::run::journal_path(&name).exists() {
+            // A round the daemon recovers on its next start.
+            continue;
+        }
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(pj::STALE_COPY_HOURS * 3600));
+        if !old {
+            continue;
+        }
+        let clone = owner_clone(&e.path());
+        remove_worktree_of(&clone.unwrap_or_default(), &e.path());
+        n += 1;
+    }
+    let scratch = work.join(".scratch");
+    for e in std::fs::read_dir(&scratch).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !held.contains(&name) {
+            home::remove(&e.path());
+        }
+    }
+    n
+}
+
+/// The clone a worktree belongs to, from its `.git` file.
+pub fn owner_clone(worktree: &Path) -> Option<PathBuf> {
+    let own = worktree_git_dirs(worktree).into_iter().next()?;
+    // `<clone>/.git/worktrees/<name>`
+    let git_dir = own.parent()?.parent()?;
+    Some(git_dir.parent()?.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let o = Command::new("git")
+            .args([
+                "-c",
+                "user.email=priya@larkspur.example",
+                "-c",
+                "user.name=Priya Raman",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+
+    /// A person's clone of larkspur/checkout with an `.env.local` and a
+    /// local config git ignores, and a lockfile.
+    fn persons_clone(root: &Path) -> (PathBuf, String) {
+        let clone = root.join("code").join("checkout");
+        let _ = std::fs::remove_dir_all(&clone);
+        std::fs::create_dir_all(clone.join("config")).unwrap();
+        git_in(&clone, &["init", "-q", "-b", "main"]);
+        git_in(
+            &clone,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:larkspur/checkout.git",
+            ],
+        );
+        std::fs::write(
+            clone.join(".gitignore"),
+            ".env*\n!.env.example\nconfig/*.local.json\nnode_modules/\n",
+        )
+        .unwrap();
+        std::fs::write(clone.join(".env.example"), "API_URL=\n").unwrap();
+        std::fs::write(
+            clone.join("package.json"),
+            r#"{"scripts":{"test":"vitest","lint":"eslint ."},"dependencies":{"next":"15"}}"#,
+        )
+        .unwrap();
+        std::fs::write(clone.join("pnpm-lock.yaml"), "lockfileVersion: 9\n").unwrap();
+        git_in(&clone, &["add", "-A"]);
+        git_in(&clone, &["commit", "-q", "-m", "base"]);
+        let base = String::from_utf8(
+            Command::new("git")
+                .arg("-C")
+                .arg(&clone)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        std::fs::write(
+            clone.join(".env.local"),
+            format!(
+                "API_URL=http://localhost:4000\nCACHE_DIR={}/tmp/cache\nAPI_TOKEN=tok_local_only\n",
+                clone.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        std::fs::write(clone.join("config/app.local.json"), "{\"debug\":true}\n").unwrap();
+        std::fs::create_dir_all(clone.join("node_modules/x")).unwrap();
+        std::fs::write(clone.join("node_modules/x/.env"), "NOPE=1\n").unwrap();
+        // The person's own work in progress, which a run never touches.
+        std::fs::write(clone.join(".env.example"), "API_URL=\nWIP=1\n").unwrap();
+        (clone, base)
+    }
+
+    #[test]
+    fn the_persons_clone_is_found_by_its_remote_and_described_by_name() {
+        let _h = home::testenv::home("proj-find");
+        home::ensure().unwrap();
+        let root = home::user_home();
+        let (clone, _) = persons_clone(&root);
+        let found = find_clones(&["larkspur/checkout".into()], &[root.clone()], 4, false);
+        assert_eq!(found["larkspur/checkout"], vec![clone.clone()]);
+        let f = found_for("larkspur/checkout", &[clone.clone()], None, false);
+        assert_eq!(f.clones[0].path, "~/code/checkout");
+        assert_eq!(f.clones[0].branch, "main");
+        assert_eq!(f.clones[0].uncommitted, 1);
+        let names: Vec<&str> = f.files.iter().map(|x| x.path.as_str()).collect();
+        assert!(names.contains(&".env.local"), "{names:?}");
+        assert!(names.contains(&"config/app.local.json"), "{names:?}");
+        assert!(!names.iter().any(|n| n.contains("node_modules")));
+        assert!(!names.contains(&".env.example"));
+        assert_eq!(f.setup[0], "pnpm install --frozen-lockfile");
+        assert!(f.checks.contains(&"pnpm run test".to_string()));
+        assert_eq!(f.port_var, "PORT");
+        assert!(f.ports.iter().any(|p| p.port == 3000));
+        // Only names went into the inventory: no value of a file.
+        let wire = serde_json::to_string(&f).unwrap();
+        assert!(!wire.contains("tok_local_only"));
+        assert!(!wire.contains("localhost:4000"));
+    }
+
+    #[test]
+    fn a_run_works_in_a_worktree_of_the_clone_and_brought_files_stay_on_the_machine() {
+        let _h = home::testenv::home("proj-wt");
+        home::ensure().unwrap();
+        let root = home::user_home();
+        let (clone, base) = persons_clone(&root);
+        let wt = home::work_dir().join("run_9");
+        // The base is already in the clone: no fetch needed.
+        let pass = git::Askpass::new("x-access-token", "t").unwrap();
+        worktree_from_clone(
+            &clone,
+            &wt,
+            "https://github.com/larkspur/checkout.git",
+            &pass,
+            &base,
+            &[],
+        )
+        .unwrap();
+        // The copy is at the base, not the person's changed tree.
+        assert!(!std::fs::read_to_string(wt.join(".env.example"))
+            .unwrap()
+            .contains("WIP"));
+        // Their tree, branch and changes are untouched.
+        assert!(std::fs::read_to_string(clone.join(".env.example"))
+            .unwrap()
+            .contains("WIP"));
+        assert_eq!(
+            std::fs::read_to_string(clone.join(".git/HEAD"))
+                .unwrap()
+                .trim(),
+            "ref: refs/heads/main"
+        );
+        let (brought, missing) = bring(
+            &clone,
+            &wt,
+            &[
+                ".env.local".into(),
+                "config/app.local.json".into(),
+                "package.json".into(),
+                ".env.missing".into(),
+            ],
+        );
+        assert_eq!(brought, vec![".env.local", "config/app.local.json"]);
+        // A tracked file is never brought, nor one that isn't there.
+        assert_eq!(missing, vec!["package.json", ".env.missing"]);
+        let env = std::fs::read_to_string(wt.join(".env.local")).unwrap();
+        // The clone's folder inside the file is now the copy's.
+        assert!(env.contains(&format!("CACHE_DIR={}/tmp/cache", wt.to_string_lossy())));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(wt.join(".env.local"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Claude forces a brought file into a commit: it never uploads.
+        git_in(&wt, &["add", "-f", ".env.local"]);
+        std::fs::write(wt.join("src.ts"), "export const total = 1;\n").unwrap();
+        git_in(&wt, &["add", "src.ts"]);
+        git_in(&wt, &["commit", "-q", "-m", "work"]);
+        let commits = crate::upload::commits_without(&wt, &base, &brought).unwrap();
+        let paths: Vec<&str> = commits
+            .iter()
+            .flat_map(|c| c.files.iter().map(|f| f.path.as_str()))
+            .collect();
+        assert_eq!(paths, vec!["src.ts"]);
+        let wire = serde_json::to_string(&commits).unwrap();
+        assert!(!wire.contains(&runner_api::upload::encode(env.as_bytes())));
+
+        // The git folders a commit writes are the clone's objects and the
+        // worktree's own folder; the clone owns the worktree.
+        let dirs = worktree_git_dirs(&wt);
+        assert_eq!(dirs.len(), 2);
+        assert!(dirs[1].ends_with(".git/objects"));
+        assert_eq!(
+            owner_clone(&wt).unwrap().canonicalize().unwrap(),
+            clone.canonicalize().unwrap()
+        );
+
+        // Claude's tools are denied the brought files by exact path.
+        let ready = Ready {
+            brought: brought.clone(),
+            git_dirs: dirs,
+            ..Default::default()
+        };
+        let mut s = serde_json::json!({"permissions": {"deny": []}, "sandbox": {"filesystem": {"denyRead": []}}});
+        apply_settings(&mut s, &wt, &ready);
+        let deny = s["permissions"]["deny"].to_string();
+        assert!(deny.contains(&format!("Read(/{}/.env.local)", wt.to_string_lossy())));
+        assert!(deny.contains("Edit("));
+        assert!(s["sandbox"]["filesystem"]["denyRead"]
+            .to_string()
+            .contains(".env.local"));
+        assert!(s["sandbox"]["filesystem"]["allowWrite"]
+            .to_string()
+            .contains("objects"));
+
+        remove_worktree_of(&clone, &wt);
+        assert!(!wt.exists());
+        // The clone is still there with its own files.
+        assert!(clone.join(".env.local").exists());
+        let list = String::from_utf8(
+            Command::new("git")
+                .arg("-C")
+                .arg(&clone)
+                .args(["worktree", "list"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(list.lines().count(), 1);
+    }
+
+    #[test]
+    fn setup_runs_only_an_allowed_command() {
+        assert!(Ready::may_run_setup(
+            "pnpm install",
+            &["pnpm  install".into()]
+        ));
+        assert!(!Ready::may_run_setup("pnpm install", &["pnpm test".into()]));
+        assert!(!Ready::may_run_setup("curl x", &["curl x".into()]));
+        assert!(!Ready::may_run_setup("", &["".into()]));
+    }
+
+    #[test]
+    fn the_git_settings_never_sign_and_skip_hooks_for_claude() {
+        let e = git_env(true);
+        let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("GIT_CONFIG_COUNT"), Some("4"));
+        assert_eq!(get("GIT_CONFIG_KEY_0"), Some("commit.gpgsign"));
+        assert_eq!(get("GIT_CONFIG_VALUE_0"), Some("false"));
+        assert_eq!(get("GIT_CONFIG_KEY_3"), Some("core.hooksPath"));
+        assert_eq!(git_env(false).len(), 7);
+    }
+
+    #[test]
+    fn the_shell_answers_or_says_why() {
+        let _h = home::testenv::home("proj-shell");
+        home::ensure().unwrap();
+        let dir = home::user_home();
+        // The machine's own shell, whatever it is, answers with a PATH.
+        match capture(&dir) {
+            Ok((env, _)) => assert!(env.iter().any(|(k, _)| k == "PATH")),
+            Err(why) => assert!(!why.is_empty()),
+        }
+        assert_eq!(
+            parse_env0(b"PATH=/usr/bin\0A=b=c\0bad line\0"),
+            vec![
+                ("PATH".to_string(), "/usr/bin".to_string()),
+                ("A".to_string(), "b=c".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn repos_are_read_for_commands_folders_hooks_and_clashes() {
+        let _h = home::testenv::home("proj-cmds");
+        home::ensure().unwrap();
+        let d = home::user_home().join("mono");
+        std::fs::create_dir_all(d.join("apps/web")).unwrap();
+        std::fs::create_dir_all(d.join(".husky")).unwrap();
+        std::fs::write(d.join("pnpm-workspace.yaml"), "packages: [apps/*]\n").unwrap();
+        std::fs::write(d.join("apps/web/package.json"), "{}").unwrap();
+        std::fs::write(
+            d.join("package.json"),
+            "{\"scripts\":{\"test\":\"turbo test\"}}",
+        )
+        .unwrap();
+        std::fs::write(d.join("pnpm-lock.yaml"), "").unwrap();
+        std::fs::write(d.join("Makefile"), "setup:\n\tpnpm i\ntest:\n\tpnpm t\n").unwrap();
+        std::fs::write(
+            d.join(".gitattributes"),
+            "*.secret filter=git-crypt diff=git-crypt\n",
+        )
+        .unwrap();
+        let (setup, checks, from) = commands(&d);
+        assert_eq!(setup[0], "make setup");
+        assert!(checks.contains(&"make test".to_string()));
+        assert!(from.contains(&"Makefile".to_string()));
+        assert_eq!(workdirs(&d), vec!["apps/web"]);
+        assert_eq!(hook_manager(&d), "husky");
+        assert_eq!(encrypted(&d), "git-crypt");
+        assert_eq!(case_clashes("README.md\nreadme.md\nsrc/a.ts\n"), 1);
+    }
+}

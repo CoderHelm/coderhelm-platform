@@ -161,6 +161,13 @@ pub enum Summary {
     Services {
         used: Box<crate::services::ServicesUsed>,
     },
+    /// How the round uses the person's own project (the run page's "Works
+    /// in" and "Your files"): which copy, the local files brought along
+    /// (names only), setup, shell, port. Runner-made, sent before Claude
+    /// starts.
+    Project {
+        used: Box<crate::project::ProjectUsed>,
+    },
 }
 
 /// One summary with its place in the round.
@@ -317,6 +324,9 @@ pub fn check(e: &Event) -> Option<&'static str> {
             if let Some(why) = used.invalid() {
                 return Some(why);
             }
+        }
+        Summary::Project { used } if crate::project::check_used(used).is_err() => {
+            return Some("a project summary is names and short notes, no secrets");
         }
         _ => {}
     }

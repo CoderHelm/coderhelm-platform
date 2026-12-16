@@ -221,6 +221,7 @@ pub fn machine_view(d: &Device, member_live: bool, works: &[Work], t_now: i64) -
         created_at: d.created_at.clone(),
         docker: beat.docker.clone(),
         setup: beat.setup.clone(),
+        projects: beat.projects.clone(),
     }
 }
 
@@ -254,6 +255,7 @@ async fn machines_of(
         .map(|mut m| {
             if only.is_none() {
                 m.setup = None;
+                m.projects = None;
             }
             m
         })
@@ -665,6 +667,17 @@ pub fn settings_invalid(set: &PersonSettings) -> Option<&'static str> {
     {
         return Some(why);
     }
+    if set.projects.len() > 10 || set.projects.values().any(|r| r.len() > 200) {
+        return Some("Too many machines or repos in How this repo runs.");
+    }
+    if let Some(why) = set
+        .projects
+        .values()
+        .flat_map(|r| r.values())
+        .find_map(runner_api::project::RepoProject::invalid)
+    {
+        return Some(why);
+    }
     if set
         .allowed_commands
         .values()
@@ -708,6 +721,7 @@ pub async fn save_settings(
         || !set.machine_offline.is_empty()
         || !set.services.is_empty()
         || !set.my_dev_database.is_empty()
+        || !set.projects.is_empty()
     {
         let mine: BTreeSet<String> = tables(&state)
             .devices(&claims.team_id)
@@ -721,6 +735,7 @@ pub async fn save_settings(
         set.machine_offline.retain(|k, _| mine.contains(k));
         set.services.retain(|k, _| mine.contains(k));
         set.my_dev_database.retain(|k, _| mine.contains(k));
+        set.projects.retain(|k, _| mine.contains(k));
     }
     let expect = if_match(&headers).unwrap_or(set.version);
     let t = tables(&state);
