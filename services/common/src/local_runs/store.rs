@@ -724,7 +724,7 @@ impl Tables {
         now: i64,
         extra: &[(&str, AttributeValue)],
     ) -> Result<Option<Lease>, String> {
-        let mut expr = "SET lease_holder = :h, lease_until = :u, local_round = :rd, local_round_kind = :rk, local_seq = :zero, local_diff_hash = :empty ADD lease_epoch :one".to_string();
+        let mut expr = "SET lease_holder = :h, lease_until = :u, local_round = :rd, local_round_kind = :rk, local_seq = :zero, local_diff_hash = :empty, local_end_code = :empty ADD lease_epoch :one".to_string();
         let (more, names, values) = set_parts(extra);
         if !extra.is_empty() {
             let more = more.trim_start_matches("SET ");
@@ -1275,6 +1275,9 @@ pub struct RunRecord {
     pub machine_name: String,
     pub fallback_at: i64,
     pub resets_at: String,
+    /// How the last round ended on the machine (`local_end_code`, the
+    /// runner's stable code, as `R-CLAUDE-SIGNED-OUT`), for the run page.
+    pub end_code: String,
     pub trust: String,
     pub gate: Vec<runner_api::upload::GateNote>,
     pub rounds: Vec<runner_api::machines::RoundView>,
@@ -1330,6 +1333,7 @@ impl RunRecord {
             machine_name: gs(i, "runner_machine"),
             fallback_at: gn(i, "local_fallback_at"),
             resets_at: gs(i, "local_resets_at"),
+            end_code: gs(i, "local_end_code"),
             trust: gs(i, "local_trust"),
             gate: serde_json::from_str(&gs(i, "local_gate")).unwrap_or_default(),
             rounds: serde_json::from_str(&gs(i, "local_rounds")).unwrap_or_default(),

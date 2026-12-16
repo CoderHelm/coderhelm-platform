@@ -1341,6 +1341,18 @@ fn copy_into(src: &Path, dst: &Path, from: &str, to: &str) -> std::io::Result<()
     Ok(())
 }
 
+/// The environment the production check reads before setup: Claude's,
+/// and the person's whole shell when the round uses it (setup and the
+/// runner's fetches see all of it).
+pub fn guarded_env(claude_env: &[(String, String)], full: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = claude_env.to_vec();
+    for (k, v) in full {
+        out.retain(|(n, _)| n != k);
+        out.push((k.clone(), v.clone()));
+    }
+    out
+}
+
 /// What a round got ready.
 #[derive(Debug, Clone, Default)]
 pub struct Ready {

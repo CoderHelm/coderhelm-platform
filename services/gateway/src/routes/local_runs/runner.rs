@@ -1675,6 +1675,11 @@ pub async fn finish(
             s(common::truncate_str(&req.resets_at, 40)),
         ));
     }
+    // The runner's stable code, for the run page's words (`R-` and capitals
+    // only: never free text from a machine).
+    if let Some(code) = end_code(&req.code) {
+        sets.push(("local_end_code", s(code)));
+    }
     match t
         .release(&team_id, &run_id, &c.holder(), req.epoch, &sets)
         .await
@@ -1745,6 +1750,17 @@ pub async fn finish(
     )
     .await;
     ok(Finished { next: next.into() })
+}
+
+/// A finish code worth keeping: the runner's `R-` codes, capitals, digits
+/// and dashes, at most 40 characters.
+pub(crate) fn end_code(code: &str) -> Option<&str> {
+    (code.starts_with("R-")
+        && code.len() <= 40
+        && code
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-'))
+    .then_some(code)
 }
 
 // ── A problem report ───────────────────────────────────────────────────
@@ -2095,5 +2111,20 @@ mod projects_tests {
         .fit();
         assert_eq!(inv.repos[0].files.len(), 1);
         assert!(inv.repos[0].port_var.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod end_code_tests {
+    use super::end_code;
+
+    #[test]
+    fn only_runner_codes_are_kept() {
+        assert_eq!(end_code("R-CLAUDE-SIGNED-OUT"), Some("R-CLAUDE-SIGNED-OUT"));
+        assert_eq!(end_code("R-SECRET-IN-CHANGE"), Some("R-SECRET-IN-CHANGE"));
+        assert_eq!(end_code(""), None);
+        assert_eq!(end_code("R-<script>"), None);
+        assert_eq!(end_code("hello"), None);
+        assert_eq!(end_code(&format!("R-{}", "A".repeat(50))), None);
     }
 }

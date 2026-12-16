@@ -698,6 +698,56 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 ready.env.push((p.port_var.clone(), port.to_string()));
             }
         }
+    }
+    // The run's local files (the ones brought along included) and
+    // environment (the person's whole shell, when the round uses it),
+    // before anything runs in the copy, setup included: every value that
+    // could be a secret is held back from all the runner sends while the
+    // round lasts, and a production-looking setting stops the round here
+    // (`secrets`, `prodguard`).
+    let claude_env = profile::claude_env(&ctx.cfg);
+    let pairs = crate::secrets::collect(
+        &worktree,
+        &crate::project::guarded_env(&claude_env, &ready.full_env),
+    );
+    let _held = crate::secrets::Held::new(&c.run_id, pairs.clone());
+    let risks = crate::prodguard::risks(&pairs, &b.repo, &ctx.cfg.safe_env);
+    if let Some(first) = risks.first() {
+        for r in &risks {
+            crate::runlog::write(
+                &c.run_id,
+                "guard",
+                &format!(
+                    "Stopped before starting: {}. If it is safe, run: coderhelm safe {} {}",
+                    r.said(),
+                    b.repo,
+                    r.name
+                ),
+            );
+        }
+        log::event(
+            "production_settings",
+            &[("run", &c.run_id), ("count", &risks.len().to_string())],
+        );
+        let _ = crate::notify::show(
+            &format!("{}: stopped before it started", b.ticket_key),
+            &format!(
+                "{} looks like production. If it is safe for runs, run: coderhelm safe {} {}",
+                first.name, b.repo, first.name
+            ),
+            "",
+        );
+        cleanup(&worktree);
+        let e = End::new(Outcome::NotReady, "R-PRODUCTION-ENV", None);
+        finish(ctx, c, shared, &e);
+        return e;
+    }
+    if let Some(p) = &choice {
+        let env_for_git = if ready.full_env.is_empty() {
+            profile::claude_env(&ctx.cfg)
+        } else {
+            ready.full_env.clone()
+        };
         // Setup: the confirmed command, only when it is also allowed for
         // this repo here; as the person, outside Claude's sandbox.
         if !p.setup.is_empty() {
@@ -844,6 +894,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         finish(ctx, c, shared, &e);
         return e;
     };
+    let claude_version = claude::version(&bin).unwrap_or_default();
     // Toolchains the person allowed the runner to install, before Claude
     // starts (outside Claude's sandbox, run by the runner).
     let toolchains_installed = own.toolchain_install && setup::mise_install(&worktree, &ctx.cfg);
@@ -852,7 +903,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         .args(own.args())
         .current_dir(&worktree)
         .env_clear()
-        .envs(profile::claude_env(&ctx.cfg))
+        .envs(claude_env.clone())
         .envs(ready.env.iter().cloned())
         .envs(crate::project::git_env(true))
         .stdin(Stdio::piped())
@@ -1084,6 +1135,15 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
 
     let stderr = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut end = stopped.unwrap_or_else(|| natural_end(&parser, asked, &stderr));
+    // Claude Code changed under the round (an update by hand or by a
+    // package manager): say so rather than a bare failure.
+    if matches!(end.code, "R-CLAUDE-EXITED" | "R-CLAUDE-ERROR") {
+        let now = claude::version(&bin).unwrap_or_default();
+        if claude_changed(&claude_version, &now) {
+            log::event("claude_changed", &[("run", &c.run_id), ("now", &now)]);
+            end.code = "R-CLAUDE-CHANGED";
+        }
+    }
     if matches!(end.code, "R-EPOCH-MOVED" | "R-WIPE") {
         ob.buffer.delete();
         cleanup(&worktree);
@@ -1153,6 +1213,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         })),
     );
     let mut evidence_sent = false;
+    let mut keep_copy = false;
     if let Some(kind) = end.upload {
         evidence_sent = send_evidence(
             ctx,
@@ -1179,6 +1240,26 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 ob.buffer.delete();
                 cleanup(&worktree);
                 return End::new(Outcome::Stopped, "R-EPOCH-MOVED", None);
+            }
+            Err(ApiError::SecretInChange(where_)) => {
+                // Nothing went out. The copy stays on this machine so the
+                // person can see and fix it; CoderHelm goes on without it.
+                crate::runlog::write(
+                    &c.run_id,
+                    "upload",
+                    &format!(
+                        "Not uploaded: {where_}. The run's copy is kept at {}.",
+                        worktree.display()
+                    ),
+                );
+                log::event("upload_secret", &[("run", &c.run_id)]);
+                let _ = crate::notify::show(
+                    &format!("{}: not uploaded", b.ticket_key),
+                    "The change holds a value from your local files. See: coderhelm logs",
+                    "",
+                );
+                keep_copy = true;
+                end = End::new(Outcome::Failed, "R-SECRET-IN-CHANGE", None);
             }
             Err(e) => {
                 log::event("upload_failed", &[("run", &c.run_id), ("error", &e.code())]);
@@ -1211,8 +1292,15 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     home::remove(&scratch);
     finish(ctx, c, shared, &end);
     ob.buffer.delete();
-    cleanup(&worktree);
+    if !keep_copy {
+        cleanup(&worktree);
+    }
     end
+}
+
+/// Claude Code's version moved between the start and the end of a round.
+pub fn claude_changed(at_start: &str, now: &str) -> bool {
+    !at_start.is_empty() && at_start != now
 }
 
 /// The round's services, when the grant covers its repository.

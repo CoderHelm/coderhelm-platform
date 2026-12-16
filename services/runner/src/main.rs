@@ -33,6 +33,7 @@ fn main() {
         "update" => cli::update_cmd(rest),
         "data" => cli::data(rest),
         "project" | "projects" => coderhelm_runner::project_cli::run(rest),
+        "safe" => cli::safe(rest),
         "daemon" => daemon::daemon(rest.iter().any(|a| a == "--once")),
         "mcp" => {
             let get = |n: &str| {

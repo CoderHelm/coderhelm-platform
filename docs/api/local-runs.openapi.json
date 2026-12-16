@@ -1556,6 +1556,68 @@
         }
       }
     },
+    "/api/local-runs/inbox": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/local-runs/inbox`: every moment CoderHelm told the signed-in\nperson about, newest first, and how many are unread.",
+        "operationId": "inbox",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Inbox"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/inbox/read": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/local-runs/inbox/read`: marks the person's own lines read\n(none named: all of them). Answers the inbox after.",
+        "operationId": "inbox_read",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InboxRead"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Inbox"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/local-runs/push/key": {
       "get": {
         "tags": [
@@ -3721,6 +3783,104 @@
           "alive": {
             "type": "boolean",
             "description": "Claude is still running for it."
+          }
+        }
+      },
+      "Inbox": {
+        "type": "object",
+        "description": "`GET /api/local-runs/inbox`.",
+        "required": [
+          "items",
+          "unread",
+          "on"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InboxItem"
+            },
+            "description": "Newest first, at most [`INBOX_SHOWN`]."
+          },
+          "unread": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Unread lines, all of them (not only those shown).",
+            "minimum": 0
+          },
+          "on": {
+            "type": "boolean",
+            "description": "The team runs tickets on people's machines (local runs are on), so\nthe moments can happen; with it off and nothing kept, the dashboard\nshows no bell."
+          }
+        }
+      },
+      "InboxItem": {
+        "type": "object",
+        "description": "One line of the person's notifications inbox (the bell in the\ndashboard's top bar): every moment CoderHelm told them about, whichever\nchannels it went to, so nothing depends on a machine or a permission.",
+        "required": [
+          "id",
+          "kind",
+          "ticket_key",
+          "title",
+          "body",
+          "link",
+          "at",
+          "read"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "The fixed words' code ([`KINDS`])."
+          },
+          "moment": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Moment"
+              }
+            ]
+          },
+          "ticket_key": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string",
+            "description": "The same words a desktop notification shows ([`words`])."
+          },
+          "body": {
+            "type": "string"
+          },
+          "link": {
+            "type": "string",
+            "description": "The dashboard page it opens (a path)."
+          },
+          "at": {
+            "type": "string",
+            "description": "When it was told (RFC 3339)."
+          },
+          "read": {
+            "type": "boolean"
+          }
+        }
+      },
+      "InboxRead": {
+        "type": "object",
+        "description": "`POST /api/local-runs/inbox/read`: marks lines read.",
+        "properties": {
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The lines to mark read; empty marks every line read."
           }
         }
       },
@@ -6773,6 +6933,10 @@
           "resets_at": {
             "type": "string",
             "description": "When the person's Claude plan resets, while on a limit."
+          },
+          "end_code": {
+            "type": "string",
+            "description": "How the last round ended on the machine: the runner's stable code\n(`R-CLAUDE-SIGNED-OUT`, `R-PRODUCTION-ENV`, `R-SECRET-IN-CHANGE`,\n`R-CLAUDE-CHANGED`...), empty while a round runs or when it ended\nwithout one."
           },
           "progress": {
             "type": "array",
