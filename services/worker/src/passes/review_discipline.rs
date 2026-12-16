@@ -44,6 +44,10 @@
 //!    repeat runs the sandbox's network allowlist refused; the round handed
 //!    "add the hosts to CoderHelm's allowlist" to a person and the pull
 //!    request stayed held.
+//! 8. **A blocking finding's quoted code is in the change** ([`quoted`]):
+//!    the line it copies into `code` is in the file at the head or in what
+//!    the change removed (`review_quote`). A quote that is in neither shows
+//!    no code the finding rests on, so it is a note that names the line.
 
 use super::review_agent::{Evidence, Finding};
 use super::review_policy::demote;
@@ -117,6 +121,9 @@ pub struct Facts<'a> {
     /// Findings whose proof CoderHelm's sandbox couldn't run
     /// ([`unobtainable_items`]).
     pub unobtainable: &'a [String],
+    /// The files' text at the head and the change's patches, for the
+    /// findings' quoted code ([`quoted`]). None: quotes aren't checked.
+    pub quotes: Option<&'a super::review_quote::Sources>,
 }
 
 /// A finding [`judge`] made a note, and why.
@@ -144,6 +151,7 @@ pub fn judge(findings: &mut [Finding], facts: &Facts<'_>) -> Vec<Made> {
         // repository is a note (`review_rules::unchecked_premise`).
         let why = super::review_rules::unchecked_premise(f)
             .or_else(|| actionable_matters.then(|| unactionable(f)).flatten())
+            .or_else(|| quoted(f, facts.quotes))
             .or_else(|| moved(f, facts.earlier))
             .or_else(|| opposite(f, facts.earlier))
             .or_else(|| deferred(f, facts.deferred, facts.changed_since_previous))
@@ -200,6 +208,14 @@ pub fn unactionable(f: &Finding) -> Option<String> {
         );
     }
     None
+}
+
+/// Rule 8: a blocking finding whose quoted code isn't in the change.
+pub fn quoted(f: &Finding, sources: Option<&super::review_quote::Sources>) -> Option<String> {
+    if !f.holds_merge() || by_repo_rule(f) {
+        return None;
+    }
+    sources?.missing(f)
 }
 
 const PARALLEL: &str = "A parallel structure next to an existing one";

@@ -3675,8 +3675,13 @@ async fn run_once(
         Some(run_id) => super::local_run::evidence::for_reviewer(state, &msg.team_id, run_id).await,
         None => String::new(),
     };
+    // Lines a scan of the diff marks for a close look (`review_marks`):
+    // empty on most pull requests.
+    let marks_context = super::review_marks::section(&super::review_marks::scan(
+        &super::review_marks::files_of(&compare),
+    ));
     let extra_context = format!(
-        "{graph_context}{ci_context}{quality_context}{plan_context}{ticket_context}{acceptance_context}{round_context}{deviation_context}{machine_evidence}"
+        "{graph_context}{ci_context}{quality_context}{plan_context}{ticket_context}{acceptance_context}{round_context}{deviation_context}{machine_evidence}{marks_context}"
     );
 
     // CoderHelm's own threads from earlier reviews, with the replies under them.
@@ -4558,6 +4563,27 @@ async fn run_once(
             .as_ref()
             .map(super::review_discipline::unobtainable_items)
             .unwrap_or_default();
+        // The code each blocking finding quotes is read against the file at
+        // the head and the change's patch (`review_quote`); a file no step
+        // read yet is read once.
+        let mut quotes = super::review_quote::Sources::from_compare(&compare);
+        for (path, text) in &head_files {
+            quotes.add_head(path, text);
+        }
+        let to_read: std::collections::BTreeSet<String> = findings
+            .iter()
+            .filter(|f| f.holds_merge() && f.code.as_deref().is_some_and(|c| !c.trim().is_empty()))
+            .map(|f| f.file.clone())
+            .filter(|p| !p.trim().is_empty() && !quotes.has_head(p))
+            .collect();
+        for path in &to_read {
+            if let Ok(text) = github
+                .read_file(&msg.repo_owner, &msg.repo_name, path, &head_sha)
+                .await
+            {
+                quotes.add_head(path, &text);
+            }
+        }
         let made = super::review_discipline::judge(
             &mut findings,
             &super::review_discipline::Facts {
@@ -4568,6 +4594,7 @@ async fn run_once(
                 criteria_proven,
                 ci_green,
                 unobtainable: &unobtainable,
+                quotes: Some(&quotes),
             },
         );
         for m in &made {
