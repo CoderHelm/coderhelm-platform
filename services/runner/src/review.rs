@@ -331,6 +331,8 @@ pub struct ReviewCtx<'a> {
     pub brief: &'a Brief,
     /// The daemon stopped the round (stop, kill switch, lease moved).
     pub stop: &'a dyn Fn() -> bool,
+    /// Claude runs at a lower priority (the person's switch).
+    pub low_priority: bool,
 }
 
 /// One `claude -p` the review starts: its lines go to `on_line`; it is
@@ -343,17 +345,17 @@ fn session(
     minutes: u64,
     on_line: &mut dyn FnMut(&str),
 ) -> Option<(stream::Parser, bool)> {
-    let mut child = Command::new(rc.claude)
-        .args(args)
+    let mut cmd = Command::new(rc.claude);
+    cmd.args(args)
         .current_dir(rc.worktree)
         .env_clear()
         .envs(rc.env.clone())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .ok()?;
+        .process_group(0);
+    crate::awake::lower_priority(&mut cmd, rc.low_priority);
+    let mut child = cmd.spawn().ok()?;
     if let Some(mut stdin) = child.stdin.take() {
         std::thread::spawn(move || {
             let _ = stdin.write_all(input.as_bytes());
