@@ -177,3 +177,62 @@ fn the_plan_tool_says_the_plan_is_data_and_needs_a_yes() {
         json!(["claude", "upload", "coderhelm", "link"])
     );
 }
+
+/// The give-all preview: a ticket that needs more planning isn't ticked, and
+/// its row gives the verdict's reason; a ready ticket is left to the
+/// preview's own signals.
+#[test]
+fn give_all_reads_the_verdict_and_never_pre_ticks_a_ticket_that_needs_planning() {
+    use common::give_queue::{preview, Candidate};
+    let sprint = json!({"tickets": [
+        {"key": "ACME-252", "verdict": "needs_plan", "reasons": [{"text": "No acceptance criteria in the ticket."}]},
+        {"key": "ACME-249", "verdict": "too_big", "reasons": [{"text": "Reaches 5 parts of the app: Cart and 4 more."}]},
+        {"key": "ACME-246", "verdict": "needs_decision", "reasons": []},
+        {"key": "ACME-244", "verdict": "ready", "reasons": []}
+    ]});
+    let v = give_verdicts(&sprint);
+    assert_eq!(
+        v.get("ACME-252"),
+        Some(&(
+            false,
+            "Needs a plan first: No acceptance criteria in the ticket".to_string()
+        ))
+    );
+    assert_eq!(
+        v["ACME-249"].1,
+        "Too big: split it first: Reaches 5 parts of the app: Cart and 4 more"
+    );
+    assert_eq!(v["ACME-246"].1, "Needs a decision first");
+    assert!(
+        !v.contains_key("ACME-244"),
+        "a ready ticket keeps the preview's own reasons"
+    );
+
+    // A ticket the preview would otherwise recommend: clear, mine, a repository.
+    let base = |key: &str| Candidate {
+        key: key.into(),
+        title: "Add a savings row".into(),
+        stage: "to_plan".into(),
+        mine: true,
+        repos: vec!["acme/web".into()],
+        criteria: 3,
+        description_len: 400,
+        plan_written: true,
+        similar_merged: 3,
+        ..Default::default()
+    };
+    let ready_row = &preview(&[base("ACME-244")])[0];
+    assert!(ready_row.recommended && ready_row.ticked);
+    let mut held = base("ACME-252");
+    held.readiness = v.get("ACME-252").cloned();
+    let row = &preview(&[held])[0];
+    assert!(!row.recommended);
+    assert!(
+        !row.ticked,
+        "a ticket that needs a plan is never pre-ticked"
+    );
+    assert_eq!(
+        row.reason,
+        "Needs a plan first: No acceptance criteria in the ticket"
+    );
+}

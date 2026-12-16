@@ -314,6 +314,39 @@ pub fn readiness_json(r: &tr::Readiness) -> Value {
     })
 }
 
+/// What the give-all preview reads from the sprint's verdicts
+/// (`give_queue::Candidate.readiness`), by ticket: a ticket that isn't ready
+/// is not recommended, with the verdict and its first reason ("Needs a plan
+/// first: No acceptance criteria in the ticket"). A ready ticket is left out,
+/// so the preview's own signals (tests in a sensitive area, a ticket better
+/// for a person, past runs) still decide it.
+pub fn give_verdicts(sprint: &Value) -> HashMap<String, (bool, String)> {
+    let mut out = HashMap::new();
+    for t in sprint["tickets"].as_array().into_iter().flatten() {
+        let key = t["key"].as_str().unwrap_or_default();
+        let head = match t["verdict"].as_str() {
+            Some("needs_plan") => "Needs a plan first",
+            Some("needs_decision") => "Needs a decision first",
+            Some("too_big") => "Too big: split it first",
+            _ => continue,
+        };
+        let why = t["reasons"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .trim_end_matches('.');
+        let line = if why.is_empty() {
+            head.to_string()
+        } else {
+            format!("{head}: {why}")
+        };
+        if !key.is_empty() {
+            out.insert(key.to_string(), (false, line));
+        }
+    }
+    out
+}
+
 // ── The sprint ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Default, Clone, Deserialize)]

@@ -755,7 +755,9 @@ pub async fn maybe_pair(
         || msg.resume_from.is_some()
         || continuing_pr
         || agent != AGENT_CODER
-        || matches!(msg.source, TicketSource::Alert)
+        // A voyage item gets two attempts like any ticket (spec 8: the run's
+        // own retries come first); other internal runs keep one.
+        || (matches!(msg.source, TicketSource::Alert) && !common::voyage_run::is_voyage_run(msg))
         || state.config.ticket_queue_url.is_empty()
         || teams_table(state).is_empty()
     {
@@ -798,6 +800,7 @@ pub async fn maybe_pair(
         &chrono::Utc::now().to_rfc3339(),
     );
     pair.source = match msg.source {
+        _ if common::voyage_run::is_voyage_run(msg) => "voyage",
         TicketSource::Jira => "jira",
         TicketSource::Github => "github",
         TicketSource::Alert => "alert",

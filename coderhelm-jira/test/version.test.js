@@ -26,9 +26,9 @@ test("without a context the call still goes out, only without a version", () => 
 test("every event and every registration sent to CoderHelm carries the version", () => {
   const src = (f) => fs.readFileSync(path.join(__dirname, "..", "src", f), "utf8");
   const index = src("index.js");
-  // Both payloads (comment events and issue events) sent to /webhooks/jira.
-  assert.equal(index.split("${GATEWAY_URL}/webhooks/jira").length - 1, 2);
-  assert.equal(index.split("...versionFields(),").length - 1, 2);
+  // Every payload (deletions, comment events and issue events) sent to /webhooks/jira.
+  assert.equal(index.split("${GATEWAY_URL}/webhooks/jira").length - 1, 3);
+  assert.equal(index.split("...versionFields()").length - 1, 3);
   const register = src("register.js");
   assert.ok(register.includes("/integrations/jira/forge-register"));
   assert.ok(register.includes("...versionFields(),"));

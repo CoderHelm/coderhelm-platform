@@ -4,12 +4,12 @@ The Jira app (Atlassian Forge, in `coderhelm-jira/`) publishes itself. Nobody ru
 
 ## How it works
 
-`.github/workflows/jira-app-release.yml` runs on every push to `main` that changes `coderhelm-jira/`, and on demand from the Actions tab (**Jira app release → Run workflow**). Only one release runs at a time; a second one waits, and a release is never cancelled halfway.
+`.github/workflows/jira-app-release.yml` runs on every push to `main` that changes `coderhelm-jira/`, and on demand from the Actions tab (**Run workflow** on the **Jira app release** workflow). Only one release runs at a time; a second one waits, and a release is never cancelled halfway.
 
 Each run:
 
 1. Installs the pinned Forge CLI (`FORGE_CLI_VERSION` in the workflow) and the app's dependencies, rebuilds the settings page, and runs the unit tests.
-2. Checks for new permissions. It compares `manifest.yml` with the manifest of the last released commit, which the `jira-app-production` tag marks. It also runs `forge lint --environment production`, which flags a major version against what production runs now.
+2. Checks for new permissions. It compares `manifest.yml` with the manifest of the last released commit, which the `jira-app-production` tag marks. It also runs `forge lint --environment production`, which flags a major version against what production runs now. A major version stops the run here, before any deploy, unless the owner started it by hand with `allow_major` (see below).
 3. Deploys to `staging`, if that environment exists.
 4. Deploys to `production`.
 5. Moves the `jira-app-production` tag to the released commit.
@@ -42,7 +42,9 @@ Forge makes two kinds of version:
 
   Each site keeps running its previous major version until its admin accepts the new one.
 
-A major version still deploys. The run then:
+A major version does not deploy by itself. The run stops at "Lint and check for new permissions", before staging or production, with "Stopped: this Jira app release is a major version ... needs the owner's OK. Nothing was deployed." and the reasons (`forge_release.py gate`). Pull requests get the same classification in CI ("Jira app stays a minor version"), so a change like that is seen before it merges.
+
+To release it, the owner runs **Run workflow** on the **Jira app release** workflow with **allow_major** ticked. That is the only way: a push never sets it. The run log and summary say the major version was approved that way. The run then:
 
 - writes what changed to the run summary
 - runs `forge install --upgrade` itself, which succeeds only on sites where the token's account is a site admin

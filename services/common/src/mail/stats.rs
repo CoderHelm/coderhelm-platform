@@ -59,7 +59,7 @@ pub fn kind_of(template: &str) -> &'static str {
     match t.as_str() {
         "sign_in" | "team_invite" | "invite" | "welcome" | "verification" | "sign_up" => "sign_in",
         "password_reset" | "forgot_password" => "password_reset",
-        "weekly_summary" => "weekly_summary",
+        "weekly_summary" | "voyage_weekly" => "weekly_summary",
         "token_warning"
         | "token_limit_reached"
         | "token_spend"
@@ -81,6 +81,8 @@ pub fn kind_of(template: &str) -> &'static str {
         | "skill_run_result" | "support_update" | "update_notice" => "notices",
         // Runs on people's machines: their moments and daily digest.
         t if t.starts_with("local_") => "notices",
+        // A voyage's daily digest.
+        "voyage_digest" => "notices",
         t if t.starts_with("run_") || t.starts_with("review_") => "notices",
         _ => "other",
     }
@@ -496,6 +498,8 @@ mod tests {
         assert_eq!(kind_of("two_factor_lockout"), "alerts");
         assert_eq!(kind_of("webhook_disabled"), "alerts");
         assert_eq!(kind_of("weekly_summary"), "weekly_summary");
+        assert_eq!(kind_of("voyage_weekly"), "weekly_summary");
+        assert_eq!(kind_of("voyage_digest"), "notices");
         assert_eq!(kind_of("run_complete"), "notices");
         assert_eq!(kind_of("plugin_approval"), "notices");
         assert_eq!(kind_of("update_notice"), "notices");

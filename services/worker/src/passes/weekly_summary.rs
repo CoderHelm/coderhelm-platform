@@ -2193,6 +2193,101 @@ async fn send(
     sent.map(|_| ()).map_err(|e| e.into())
 }
 
+// ── Voyages ─────────────────────────────────────────────────────────────────
+
+/// The team's members by name (`USER#<id>`, name), for the people a voyage
+/// names as assignees.
+pub(crate) async fn member_names(state: &WorkerState, team_id: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut start: Option<Item> = None;
+    for _ in 0..MAX_PAGES {
+        let Ok(resp) = state
+            .dynamo
+            .query()
+            .table_name(&state.config.users_table_name)
+            .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
+            .expression_attribute_values(":pk", av(team_id))
+            .expression_attribute_values(":p", av("USER#"))
+            .set_exclusive_start_key(start.take())
+            .send()
+            .await
+        else {
+            break;
+        };
+        for i in resp.items() {
+            let name = s(i, "name");
+            if !name.is_empty() && s(i, "status") != "invited" {
+                out.push((s(i, "sk"), name));
+            }
+        }
+        match resp.last_evaluated_key() {
+            Some(k) => start = Some(k.clone()),
+            None => break,
+        }
+    }
+    out
+}
+
+/// A voyage's weekly summary (`voyage_weekly`) to one person on it, when
+/// their weekly summary preference is on: the same preference and the same
+/// unsubscribe link as the team's weekly summary. True when sent.
+pub(crate) async fn send_voyage_weekly(
+    state: &WorkerState,
+    team_id: &str,
+    user_id: &str,
+    params: impl FnOnce(&str) -> serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    let template = "voyage_weekly";
+    if !wants_summary(state, team_id, user_id)
+        .await
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let Some(m) = super::local_run::member(state, team_id, user_id).await else {
+        return false;
+    };
+    let Some(link) = unsubscribe_link(state, team_id, user_id) else {
+        return false;
+    };
+    if m.email.is_empty() {
+        return false;
+    }
+    let p = params(&link);
+    let Some(email) = common::mail::own_email(template, &p) else {
+        warn!(
+            team_id,
+            "Voyages: a weekly summary didn't pass its template's check"
+        );
+        return false;
+    };
+    let mail = common::mail::Mail {
+        kind: template.into(),
+        to: m.email.clone(),
+        template,
+        params: p,
+        ses: common::mail::SesBody::Simple {
+            subject: email.subject.clone(),
+            text: email.text.clone(),
+            html: Some(email.html.clone()),
+            headers: unsubscribe_headers(&link)
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        },
+    };
+    let clock = common::deliveries::Clock::start();
+    let sent = common::mail::send(&crate::clients::email::sender(state), &mail).await;
+    common::deliveries::record(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        team_id,
+        &common::mail::delivery(template, &m.email, &sent, clock.ms()),
+    )
+    .await;
+    sent.is_ok()
+}
+
 /// "2026-W43": the once-per-week marker's key.
 fn week_key(t: DateTime<Utc>) -> String {
     let w = t.iso_week();

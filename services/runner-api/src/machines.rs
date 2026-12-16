@@ -55,6 +55,10 @@ pub enum RouteReason {
     OriginMachineBusyCloud,
     /// The ticket was reassigned: the new assignee's settings decide.
     Reassigned,
+    /// Someone other than the assignee gave the work to CoderHelm (a
+    /// voyage item a manager assigned): it runs in CoderHelm's cloud until
+    /// the assignee takes it, never on their machine unasked.
+    AssignedByOther,
 }
 
 impl RouteReason {
@@ -76,6 +80,7 @@ impl RouteReason {
             RouteReason::OriginMachineWaited => "origin_machine_waited",
             RouteReason::OriginMachineBusyCloud => "origin_machine_busy_cloud",
             RouteReason::Reassigned => "reassigned",
+            RouteReason::AssignedByOther => "assigned_by_other",
         }
     }
 
@@ -658,6 +663,10 @@ pub struct RunLocal {
     /// The person viewing may choose "Run on my machine" / "Wait for my
     /// machine" (they are the assignee).
     pub can_choose_local: bool,
+    /// Who gave the work to CoderHelm for the assignee, when that was
+    /// someone else (`route_reason` `assigned_by_other`): "Assigned by Alex".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub assigned_by: String,
     /// Where this run's follow-ups go, and the one waiting now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<FollowView>,

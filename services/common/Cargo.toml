@@ -96,7 +96,7 @@ flate2 = "1"
 # billing: the Stripe config fields of the deployment's own secret, re-read
 # every 10 minutes (billing::config)
 aws-sdk-secretsmanager = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
-# billing: the API request and response types the dashboard codes against
+# billing and voyage: the API request and response types the dashboard codes against
 utoipa = { version = "5.5", features = ["preserve_order", "preserve_path_order"] }
 lopdf = { version = "0.46", default-features = false }
 yaml-rust2 = "0.13"

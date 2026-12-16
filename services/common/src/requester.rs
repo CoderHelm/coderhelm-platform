@@ -27,6 +27,8 @@ pub const SCHEDULED: &str = "scheduled";
 pub const LOG_FINDING: &str = "log_finding";
 /// A security fix started from an advisory (`common::security_fixes`).
 pub const SECURITY: &str = "security";
+/// A voyage item with no ticket, started by the voyage (`voyage_run`).
+pub const VOYAGE: &str = "voyage";
 
 /// Settings-table sort key prefix of a Jira user CoderHelm has seen.
 pub const JIRA_USER_PREFIX: &str = "JIRAUSER#";

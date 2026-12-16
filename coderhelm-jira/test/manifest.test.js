@@ -35,3 +35,17 @@ test("Link my CoderHelm account is an issue action that adds no scope or web tri
   const triggers = manifest.split("webtrigger:")[1].split("jira:issueAction:")[0];
   assert.equal((triggers.match(/- key:/g) || []).length, 5);
 });
+
+test("the plan tickets release adds only the deleted-issue event: no scope, egress or web trigger", () => {
+  const trigger = manifest.split("- key: coderhelm-jira-trigger")[1].split("- key:")[0];
+  assert.deepStrictEqual(
+    trigger.split("\n").map((l) => l.trim()).filter((l) => l.startsWith("- avi:")).map((l) => l.slice(2)),
+    ["avi:jira:created:issue", "avi:jira:assigned:issue", "avi:jira:updated:issue", "avi:jira:commented:issue", "avi:jira:deleted:issue"],
+  );
+  const external = manifest.split("external:")[1].split("app:")[0];
+  assert.deepStrictEqual(
+    external.split("\n").map((l) => l.trim()).filter((l) => l.startsWith("- ")),
+    ["- https://api.coderhelm.com"],
+  );
+  assert.doesNotMatch(manifest, /jira-software|write:sprint/);
+});
