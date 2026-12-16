@@ -60,6 +60,8 @@ pub struct Shared {
     pub started: Instant,
     /// The plan task last reported, for `coderhelm status`.
     pub task: Mutex<String>,
+    /// Checkpoint now (the machine just woke).
+    pub checkpoint_now: AtomicBool,
 }
 
 impl Shared {
@@ -87,6 +89,17 @@ pub struct Journal {
     pub session_id: String,
     #[serde(default)]
     pub pgid: i32,
+    /// The round's base, for a checkpoint after a restart.
+    #[serde(default)]
+    pub base_sha: String,
+    #[serde(default)]
+    pub ticket_key: String,
+    /// When the journal was written (epoch seconds).
+    #[serde(default)]
+    pub written: i64,
+    /// What the round still has to send, when it couldn't (no network).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<crate::checkpoint::Pending>,
 }
 
 pub fn journal_path(run_id: &str) -> PathBuf {
@@ -94,7 +107,9 @@ pub fn journal_path(run_id: &str) -> PathBuf {
 }
 
 pub fn write_journal(j: &Journal) {
-    if let Ok(b) = serde_json::to_vec(j) {
+    let mut j = j.clone();
+    j.written = chrono::Utc::now().timestamp();
+    if let Ok(b) = serde_json::to_vec(&j) {
         let _ = home::write_private(&journal_path(&j.run_id), &b);
     }
 }
@@ -385,7 +400,8 @@ pub fn run(ctx: Ctx, claimed: Claimed, shared: Arc<Shared>) {
     shared.done.store(true, Ordering::SeqCst);
 }
 
-fn finish(ctx: &Ctx, c: &Claimed, shared: &Shared, e: &End) {
+/// Finishes the round; false when the network never answered.
+fn finish(ctx: &Ctx, c: &Claimed, shared: &Shared, e: &End) -> bool {
     let req = FinishRequest {
         round: c.round,
         epoch: shared.epoch.load(Ordering::SeqCst),
@@ -398,7 +414,7 @@ fn finish(ctx: &Ctx, c: &Claimed, shared: &Shared, e: &End) {
         match ctx.api.finish(&ctx.device_id, &c.run_id, &req) {
             Ok(f) => {
                 log::event("finished", &[("run", &c.run_id), ("next", &f.next)]);
-                return;
+                return true;
             }
             Err(err) if err.transient() => std::thread::sleep(Duration::from_secs(5 * (i + 1))),
             Err(err) => {
@@ -406,10 +422,11 @@ fn finish(ctx: &Ctx, c: &Claimed, shared: &Shared, e: &End) {
                     "finish_failed",
                     &[("run", &c.run_id), ("error", &err.code())],
                 );
-                return;
+                return true;
             }
         }
     }
+    false
 }
 
 /// Commits, posts the diff summary, uploads. Returns the gate's verdict.
@@ -738,6 +755,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    crate::awake::lower_priority(&mut cmd, ctx.person.low_priority);
     let mut child = match cmd.spawn() {
         Ok(ch) => ch,
         Err(_) => {
@@ -757,6 +775,10 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         worktree: worktree.to_string_lossy().into(),
         session_id: String::new(),
         pgid: child.id() as i32,
+        base_sha: b.base_sha.clone(),
+        ticket_key: b.ticket_key.clone(),
+        written: 0,
+        pending: None,
     };
     write_journal(&journal);
     if let Some(mut stdin) = child.stdin.take() {
@@ -805,6 +827,8 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     let mut asked_at: Option<Instant> = None;
     let mut stopped: Option<End> = None;
     let mut eof = false;
+    let mut checkpoints = crate::checkpoint::Clock::new(Instant::now());
+    let mut disk_checked = Instant::now();
 
     loop {
         let minutes = (started.elapsed().as_secs() / 60) as u32;
@@ -902,10 +926,43 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         } else {
             None
         };
+        // The disk, once a minute: a build that fills it stops with a
+        // checkpoint before git can't write.
+        let lim = lim.or_else(|| {
+            if disk_checked.elapsed() < Duration::from_secs(60) {
+                return None;
+            }
+            disk_checked = Instant::now();
+            disk_low_midrun(crate::preflight::disk_free_mb(&home::root()))
+        });
         if let Some(e) = lim {
             kill_group(&mut child);
             stopped = Some(e);
             break;
+        }
+        // A checkpoint every ten minutes, and at once after a wake.
+        let woke = shared.checkpoint_now.load(Ordering::SeqCst);
+        if checkpoints.due(Instant::now(), woke) && !asked {
+            let r = crate::checkpoint::send(
+                &ctx.api,
+                &ctx.device_id,
+                &c.run_id,
+                c.round,
+                shared.epoch.load(Ordering::SeqCst),
+                &b.base_sha,
+                &b.ticket_key,
+                &worktree,
+                &mut ob,
+                UploadKind::Checkpoint,
+            );
+            let net_failed = matches!(&r, Err(e) if e.transient());
+            if let Err(ApiError::EpochMoved) | Err(ApiError::Wipe(_)) = &r {
+                shared.signal(Signal::EpochMoved);
+            }
+            checkpoints.tried(Instant::now(), net_failed);
+            if !net_failed {
+                shared.checkpoint_now.store(false, Ordering::SeqCst);
+            }
         }
         if ob.due(Instant::now()) {
             match ob.flush(|p| ctx.api.events(&ctx.device_id, &c.run_id, p)) {
@@ -998,6 +1055,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             env: profile::claude_env(&ctx.cfg),
             brief: b,
             stop: &stop,
+            low_priority: ctx.person.low_priority,
         };
         let mut fix_parser = stream::Parser::new(&worktree, &home::user_home());
         let minutes = (started.elapsed().as_secs() / 60) as u32;
@@ -1065,6 +1123,14 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 cleanup(&worktree);
                 return End::new(Outcome::Stopped, "R-EPOCH-MOVED", None);
             }
+            Err(e) if e.transient() => {
+                // No network: the work stays on this machine, with what it
+                // still has to send, until the daemon can send it.
+                log::event("upload_kept", &[("run", &c.run_id), ("error", &e.code())]);
+                keep_pending(&mut journal, kind, &end);
+                home::remove(&scratch);
+                return end;
+            }
             Err(ApiError::SecretInChange(where_)) => {
                 // Nothing went out. The copy stays on this machine so the
                 // person can see and fix it; CoderHelm goes on without it.
@@ -1114,12 +1180,41 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         );
     }
     home::remove(&scratch);
-    finish(ctx, c, shared, &end);
+    if !finish(ctx, c, shared, &end) {
+        // The finish met no network: kept for the daemon to finish.
+        keep_pending(&mut journal, UploadKind::Checkpoint, &end);
+        return end;
+    }
     ob.buffer.delete();
     if !keep_copy {
         cleanup(&worktree);
     }
     end
+}
+
+/// Marks the round's journal as kept: the daemon's salvage sends `kind`
+/// and finishes with the round's outcome when the network is back.
+fn keep_pending(journal: &mut Journal, kind: UploadKind, end: &End) {
+    journal.pgid = 0;
+    journal.pending = Some(crate::checkpoint::Pending {
+        kind,
+        outcome: end.outcome,
+        code: end.code.to_string(),
+    });
+    write_journal(journal);
+}
+
+/// The disk is nearly full mid-run (under 1 GB).
+pub fn disk_low_midrun(free_mb: u64) -> Option<End> {
+    (free_mb < 1024).then(|| {
+        let mut e = End::new(
+            Outcome::NotReady,
+            "R-DISK-LOW-MIDRUN",
+            Some(UploadKind::Checkpoint),
+        );
+        e.readiness = Some(Readiness::DiskLow);
+        e
+    })
 }
 
 /// Claude Code's version moved between the start and the end of a round.
