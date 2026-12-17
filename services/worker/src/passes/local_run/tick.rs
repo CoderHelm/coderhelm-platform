@@ -57,6 +57,11 @@ pub(crate) fn decide(
     if rec.executor != Executor::Local || rec.lease.epoch != epoch {
         return Due::Drop;
     }
+    // Taken over: the person has it (and the copy, on their machine) until
+    // they give it back; nothing moves it to the cloud meanwhile.
+    if rec.state == Some(LocalState::TakenOver) {
+        return Due::Drop;
+    }
     let Some(w) = work else {
         return Due::Drop;
     };
@@ -391,6 +396,18 @@ mod tests {
             decide(&lapsed, Some(&w), 3, 1, 600, NOW + 500),
             Due::Cloud(RouteReason::AssigneeOfflineWaited)
         );
+    }
+
+    #[test]
+    fn a_taken_over_run_never_goes_to_the_cloud_by_itself() {
+        // The person's takeover moved the lease to them; it lapses after
+        // three minutes, and the run still waits for them.
+        let mut r = rec(4, "person:USER#priya", NOW - 3600);
+        r.state = Some(LocalState::TakenOver);
+        let w = work("claimed", NOW - 60);
+        assert_eq!(decide(&r, Some(&w), 4, 1, 600, NOW), Due::Drop);
+        assert_eq!(decide(&r, None, 4, 1, 600, NOW + 86_400), Due::Drop);
+        assert_eq!(reason_of("handed_back"), RouteReason::HandedBack);
     }
 
     #[test]

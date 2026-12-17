@@ -22,6 +22,9 @@ pub mod evidence;
 #[cfg(test)]
 mod evidence_tests;
 pub mod follow;
+pub mod handed;
+#[cfg(test)]
+mod handed_tests;
 pub mod mcp;
 #[cfg(test)]
 mod notify_e2e;
@@ -68,6 +71,12 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "evidence::evidence",
     ),
     ("POST", "/runner/runs/:run_id/finish", "runner::finish"),
+    (
+        "POST",
+        "/runner/runs/:run_id/takeover",
+        "handed::runner_takeover",
+    ),
+    ("POST", "/runner/runs/:run_id/handed", "handed::handed"),
     ("POST", "/runner/signout", "runner::signout"),
     ("POST", "/runner/report", "runner::report"),
     ("POST", "/runner/runs/:run_id/asks", "asks::ask"),
@@ -128,6 +137,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "session::send_evidence",
     ),
     ("POST", "/runs/:run_id/local/takeover", "session::takeover"),
+    ("POST", "/runs/:run_id/local/giveback", "handed::give_back"),
     ("GET", "/pulls/review-brief", "session::review_brief"),
     ("GET", "/pulls/ci-repro", "session::ci_repro"),
     ("POST", "/pulls/review-notes", "session::review_note"),

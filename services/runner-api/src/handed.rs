@@ -1,0 +1,110 @@
+//! Handing a run between CoderHelm and the person, both ways.
+//!
+//! - **Take over on my machine.** The person takes their own run over (the
+//!   run page, `coderhelm takeover`, or `/coderhelm:takeover`). The lease
+//!   moves to the person, so nothing of CoderHelm's writes for the run. A
+//!   runner that says it can ([`CAN_HAND_OVER`] in the poll's `can`) gets
+//!   [`crate::poll::LeaseVerdict::HandedOver`] for the round it was
+//!   working: it stops Claude, commits the work so far in the run's copy
+//!   and keeps the copy and Claude's session for the person, then sends
+//!   the work as a [`HandedKind::Copy`] so the run page and the cloud have
+//!   it too. A runner that doesn't say so is fenced out as before.
+//! - **Give it back.** The person's changes in the copy (their commits and
+//!   their uncommitted edits) go back as a [`HandedKind::GiveBack`]; the
+//!   gate checks them like any upload, and the run goes on from them.
+//!   From the dashboard, the machine holding the copy is told in the poll's
+//!   `give_back` and sends it by itself.
+//!
+//! Both are `POST /api/runner/runs/{run_id}/handed`, allowed only while the
+//! run is taken over by the machine's own person.
+
+use serde::{Deserialize, Serialize};
+
+use crate::upload::{GateNote, UploadCommit, Verdict};
+
+/// The word a runner puts in the poll's `can` when it keeps the copy and
+/// the session at a takeover.
+pub const CAN_HAND_OVER: &str = "hand_over";
+
+/// What a handed post carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum HandedKind {
+    /// The round's work so far, at the takeover: kept as the run's
+    /// checkpoint; the run stays with the person.
+    Copy,
+    /// The person's changes: kept as the run's checkpoint, and the run
+    /// goes on from them.
+    GiveBack,
+}
+
+/// `POST /api/runner/runs/{run_id}/handed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct HandedPost {
+    pub kind: HandedKind,
+    /// The round the copy was made for.
+    pub round: u32,
+    /// The commit the copy started from (the round's brief `base_sha`).
+    pub base_sha: String,
+    /// [`crate::upload::diff_hash`] of `commits`.
+    pub diff_hash: String,
+    /// Empty for a give-back with nothing changed: the run goes on from
+    /// its branch as it is.
+    #[serde(default)]
+    pub commits: Vec<UploadCommit>,
+}
+
+/// The answer to [`HandedPost`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct HandedAnswer {
+    pub verdict: Verdict,
+    /// Why refused (a secret, a refused path), never a value.
+    #[serde(default)]
+    pub notes: Vec<GateNote>,
+    /// One sentence for the person.
+    pub message: String,
+}
+
+/// `POST /api/runner/runs/{run_id}/takeover` (and the person's own route):
+/// what the person now holds.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct TakeoverAnswer {
+    pub run_id: String,
+    pub ticket: String,
+    pub repo: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub pull_request: String,
+    #[serde(default)]
+    pub base_sha: String,
+    /// A round was writing: its machine stops at its next heartbeat.
+    pub was_writing: bool,
+    /// The machine that was writing keeps the run's copy for the person.
+    #[serde(default)]
+    pub copy_on: String,
+    pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinds_on_the_wire() {
+        assert_eq!(
+            serde_json::to_value(HandedKind::GiveBack).unwrap(),
+            "give_back"
+        );
+        let p: HandedPost = serde_json::from_value(serde_json::json!({
+            "kind": "copy", "round": 2, "base_sha": "a".repeat(40), "diff_hash": "h"
+        }))
+        .unwrap();
+        assert!(p.commits.is_empty());
+        assert_eq!(p.kind, HandedKind::Copy);
+    }
+}
