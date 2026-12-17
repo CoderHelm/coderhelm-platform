@@ -113,7 +113,10 @@ fn a_named_record_hidden_by_a_name_regex_still_blocks_with_its_scope() {
         .expect("the name regex is raised");
     assert!(review_rules::mandatory(f).is_some(), "{f:?}");
     assert!(
-        f.premise.as_deref().unwrap().contains("the ticket asks to hide \"Gift card\""),
+        f.premise
+            .as_deref()
+            .unwrap()
+            .contains("the ticket asks to hide \"Gift card\""),
         "{f:?}"
     );
 }
