@@ -188,7 +188,7 @@ async fn a_round_asks_its_person_and_always_writes_their_lists() {
     // repository.
     let (_, v) = poll(&state, &tok, beat()).await;
     assert_eq!(
-        v["person"]["allowed_commands"][0]["shape"], "pnpm test:e2e",
+        v["person"]["allowed_commands"][0]["shape"], "pnpm test:e2e *",
         "{v}"
     );
     assert_eq!(

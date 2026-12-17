@@ -473,13 +473,16 @@ pub fn narrowed_note(only: &str) -> String {
 /// and repository (retried on a concurrent save).
 async fn remember(state: &AppState, team: &str, person: &str, a: &Ask) -> Result<(), Response> {
     let t = tables(state);
+    // The day in the person's own time zone, from their notification settings.
+    let zone = super::dash::notify_of(state, team, person).await.time_zone;
+    let day = common::local_runs::notify::local_day(&zone, chrono::Utc::now());
     for _ in 0..3 {
         let mut set: PersonSettings = t
             .settings_of(team, person)
             .await
             .map_err(|e| unavailable("Settings not read", e))?;
         let version = set.version;
-        add_to(&mut set, a);
+        add_to(&mut set, a, &day);
         match t.save_settings(team, person, &set, version).await {
             Ok(Write::Done) => return Ok(()),
             Ok(_) => continue,
@@ -496,11 +499,12 @@ async fn remember(state: &AppState, team: &str, person: &str, a: &Ask) -> Result
 /// The ask's rule, added once to the machine's list for its repository.
 /// Why a rule is on the person's list, for Your machine: "You said Always
 /// on Dec 16, from SHOP-412".
-pub fn always_note(ticket: &str, at: chrono::DateTime<chrono::Utc>) -> String {
-    format!("You said Always on {}, from {ticket}", at.format("%b %-d"))
+pub fn always_note(ticket: &str, day: &str) -> String {
+    format!("You said Always on {day}, from {ticket}")
 }
 
-pub fn add_to(set: &mut PersonSettings, a: &Ask) {
+/// `day` is the person's day ("Dec 16"), for the note.
+pub fn add_to(set: &mut PersonSettings, a: &Ask, day: &str) {
     match a.kind {
         AskKind::Command => {
             let shape = shape_of(&a.subject);
@@ -514,7 +518,7 @@ pub fn add_to(set: &mut PersonSettings, a: &Ask) {
                 list.push(AllowedCommand {
                     shape,
                     repo: a.repo.clone(),
-                    note: always_note(&a.ticket_key, chrono::Utc::now()),
+                    note: always_note(&a.ticket_key, day),
                     on: true,
                 });
             }
@@ -528,7 +532,7 @@ pub fn add_to(set: &mut PersonSettings, a: &Ask) {
                 list.push(runner_api::asks::AllowedDomain {
                     host,
                     repo: a.repo.clone(),
-                    note: always_note(&a.ticket_key, chrono::Utc::now()),
+                    note: always_note(&a.ticket_key, day),
                     on: true,
                 });
             }
@@ -564,13 +568,17 @@ mod tests {
 
     #[test]
     fn an_always_note_says_when_and_from_which_ticket() {
-        let at = chrono::DateTime::parse_from_rfc3339("2026-12-16T15:04:00Z")
+        // 21:30 in New York is already Dec 17 in UTC; the note says the
+        // person's own day.
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-17T02:30:00Z")
             .unwrap()
             .with_timezone(&chrono::Utc);
+        let ny = common::local_runs::notify::local_day("America/New_York", at);
         assert_eq!(
-            always_note("SHOP-412", at),
+            always_note("SHOP-412", &ny),
             "You said Always on Dec 16, from SHOP-412"
         );
+        assert_eq!(common::local_runs::notify::local_day("", at), "Dec 17");
     }
 
     #[test]
@@ -589,19 +597,19 @@ mod tests {
     fn always_writes_the_existing_lists_once() {
         let mut set = PersonSettings::default();
         let a = ask(AskKind::Command, "pnpm test:e2e");
-        add_to(&mut set, &a);
-        add_to(&mut set, &a);
+        add_to(&mut set, &a, "Dec 16");
+        add_to(&mut set, &a, "Dec 16");
         assert_eq!(
             set.allowed_commands["dev_mac"],
             vec![AllowedCommand {
                 shape: "pnpm test:e2e *".into(),
                 repo: "larkspur/checkout".into(),
-                note: always_note("SHOP-412", chrono::Utc::now()),
+                note: always_note("SHOP-412", "Dec 16"),
                 on: true,
             }]
         );
         let d = ask(AskKind::Domain, "Registry.Larkspur.example");
-        add_to(&mut set, &d);
+        add_to(&mut set, &d, "Dec 16");
         assert_eq!(set.allowed_domains["dev_mac"].len(), 1);
         assert_eq!(
             set.allowed_domains["dev_mac"][0].host,
