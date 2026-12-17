@@ -539,6 +539,28 @@ pub fn person_state(
                     .collect()
             })
             .unwrap_or_default(),
+        removed_commands: set
+            .allowed_commands
+            .get(&device.device_id)
+            .map(|v| {
+                v.iter()
+                    .filter(|c| {
+                        !c.on && runner_api::commands::denied_first_word(&c.shape).is_none()
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default(),
+        allowed_domains: set
+            .allowed_domains
+            .get(&device.device_id)
+            .map(|v| {
+                v.iter()
+                    .filter(|d| d.on && runner_api::asks::domain_refusal(&d.host).is_none())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default(),
         // Filled in by the poll from the person's notification choices.
         notify: Default::default(),
         services: services_grants(set, device, team),
