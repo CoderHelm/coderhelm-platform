@@ -871,7 +871,14 @@ pub fn check_item(it: &Item) -> Result<(), Refusal> {
                 format!("`{field}` is too long."),
             ));
         }
-        if let Some(kind) = crate::scan::text_hit(text) {
+        // An id is random by design: only a provider token or a key counts
+        // there (`scan::id_hit`). Every other field gets the strict scan.
+        let hit = if field == "id" {
+            crate::scan::id_hit(text)
+        } else {
+            crate::scan::text_hit(text)
+        };
+        if let Some(kind) = hit {
             return Err(refusal(
                 id,
                 "secret",
@@ -993,6 +1000,56 @@ mod tests {
             tail: tail.into(),
             tail_sha256: sha256_hex(tail),
         }
+    }
+
+    /// Random ids as the server and runner make them (`ev_` and a uuid's 32
+    /// hex digits), from a fixed seed so the test is the same every run.
+    fn random_ids(n: usize) -> Vec<String> {
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        (0..n)
+            .map(|_| {
+                let mut hex = String::new();
+                for _ in 0..2 {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    hex.push_str(&format!("{x:016x}"));
+                }
+                format!("ev_{hex}")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_random_evidence_id_is_never_refused_as_a_secret() {
+        let ids = random_ids(20_000);
+        // The strict text scan does flag some of them: the bug this guards.
+        assert!(
+            ids.iter().any(|id| crate::scan::text_hit(id).is_some()),
+            "the sample no longer shows the case this test covers"
+        );
+        for id in &ids {
+            let mut it = repro();
+            it.id = id.clone();
+            assert_eq!(check_item(&it).map_err(|r| r.field), Ok(()), "{id}");
+        }
+    }
+
+    #[test]
+    fn an_id_carrying_a_provider_token_is_still_refused() {
+        let mut it = repro();
+        it.id = format!("ghp_{}", "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5");
+        let r = check_item(&it).unwrap_err();
+        assert_eq!((r.code.as_str(), r.field.as_str()), ("secret", "id"));
+        // Other fields keep the strict scan.
+        let mut it = repro();
+        let ids = random_ids(400);
+        let strict = ids
+            .iter()
+            .find(|id| crate::scan::text_hit(id).is_some())
+            .unwrap();
+        it.command = format!("pnpm test --token {strict}");
+        assert_eq!(check_item(&it).unwrap_err().field, "command");
     }
 
     pub(crate) fn repro() -> Item {
