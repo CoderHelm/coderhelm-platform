@@ -2305,7 +2305,7 @@
           "epic": {
             "description": "With `link`: the epic's key.",
             "examples": [
-              "ACME-511"
+              "ENG-142"
             ],
             "type": [
               "string",
@@ -11355,7 +11355,7 @@
           "key": {
             "description": "The ticket key.",
             "examples": [
-              "ACME-517"
+              "WEB-42"
             ],
             "type": "string"
           }

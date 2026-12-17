@@ -738,7 +738,7 @@ pub struct EpicSync {
     pub action: String,
     /// With `link`: the epic's key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(example = json!("ACME-511"))]
+    #[schema(example = json!("ENG-142"))]
     pub epic: Option<String>,
     /// With `keep`: the conflict's id, or `item:<item id>` for every open
     /// conflict of one item.

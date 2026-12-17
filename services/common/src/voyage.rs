@@ -1360,7 +1360,7 @@ pub struct SyncConflict {
     #[schema(example = json!("01JB8W2Q7N4D6R8S0T2V4X6Z8A"))]
     pub item_id: String,
     /// The ticket key.
-    #[schema(example = json!("ACME-517"))]
+    #[schema(example = json!("WEB-42"))]
     pub key: String,
     /// `summary`, `description`, `assignee`, `status`, `epic`, `link`,
     /// `epic_status`.
