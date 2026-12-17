@@ -47,10 +47,10 @@ shasum -a 256 -c SHA256SUMS --ignore-missing
 **What CoderHelm does.**
 
 - The runner starts Claude Code in its own settings folder, with only the user settings source and only CoderHelm's MCP server (`--setting-sources user`, `--strict-mcp-config`). Project hooks, project settings, `.mcp.json`, and the person's own plugins and MCP servers never load.
-- The safety profile ships inside the signed runner: Claude Code's `dontAsk` mode with an allowlist of the repository's own commands, a hard deny list (`git push`, `gh`, `curl`, `wget`, publishing packages and more), no reads of credential paths or `.env` files, writes only inside the repository copy, and Claude Code's sandbox with a network allowlist and no unsandboxed commands. The server can narrow the profile, never widen it, and it never widens for a fix round.
+- The safety profile ships inside the signed runner: an allowlist of the repository's own scripts and its languages' common commands, with every other command asked of the person (below), a hard deny list (`git push`, `gh`, `curl`, `wget`, publishing packages and more), no reads of credential paths or `.env` files, writes only inside the repository copy, and Claude Code's sandbox with a network allowlist and no unsandboxed commands. The server can narrow the profile, never widen it, and it never widens for a fix round.
 - The plan comes from CoderHelm's planner. Ticket text, review comments and CI logs reach the agent fenced as content, after a plain statement of what they are, and CI logs are scrubbed and capped.
 - Fix rounds steered by comments go to a person's machine only when the commenter has write access or is a linked team member.
-- Nobody can approve a denied action remotely: not from the dashboard, email, Slack or Teams. A team changes what runs are allowed through its policy, which is versioned and audited.
+- What the allowlist doesn't settle is asked of the run's own person, and only of them: **Allow once**, **Always in this repo** or **Deny**, on the run page, in a notification or with `coderhelm asks`. The hard deny list, reads of credentials and of anything outside the run's copy, and commands that carry a secret are refused before anything is asked, so nobody can approve them, from the machine or anywhere else. **Always** is saved only for command shapes the team's policy lets people allow, and a host that looks like production is never allowed for good. With no answer in 10 minutes the run denies and goes on. A team changes what runs are allowed through its policy, which is versioned and audited.
 
 **What is left.** Data can still leave through hosts the profile allows, such as a package registry, and a teammate can still write a harmful comment, the same power they have over CoderHelm's cloud runs. The upload checks and human review apply either way.
 
@@ -68,6 +68,8 @@ shasum -a 256 -c SHA256SUMS --ignore-missing
 - It flags changes to the test command, skipped or removed tests, and lowered coverage thresholds; a flagged pull request is never merged on its own.
 - The change must match the hash of the run's last progress post and the base it was offered.
 - Then CoderHelm's usual push checks and its own test run, in a sandbox that can't reach GitHub or CoderHelm's data.
+
+**Local files and production settings.** A run can bring gitignored files from the person's clone (such as `.env.local`) into its copy for the app's own commands. Claude can't read them, they are never uploaded, and every value in them, and in the run's environment, that could be a secret is replaced with `[hidden]` in everything the machine sends. A change that would put one of those values into the repository isn't uploaded at all; the run goes to the cloud. Before anything runs, the runner reads those settings and sends the run to the cloud if one looks like production; the person can mark a setting safe for a repository with `coderhelm safe`. A run taken over and given back (`coderhelm takeover`, `coderhelm giveback`) goes through the same checks as any upload.
 
 **What is left.** A harmful change inside ordinary source files. That is what the reviewer, CI and human review are for, as with any pull request.
 
@@ -113,7 +115,6 @@ The runner only does fixed kinds of work, in a CoderHelm copy of a repository th
 
 ## Not in version 1
 
-- Approving a denied action from anywhere but the machine itself.
 - Keeping App map or code map data on disk.
 - Product telemetry from the runner; CoderHelm gets only what it needs to run tickets.
 - Running Claude Code inside a container.
