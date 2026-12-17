@@ -339,4 +339,8 @@ pub struct PersonState {
     /// picked or not, so the picker can start from what is on the machine.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub team_repos: Vec<String>,
+    /// This machine's plan folder as the person chose it (`~/code`);
+    /// empty: the runner picks it (`crate::plan_here::pick_folder`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan_folder: String,
 }

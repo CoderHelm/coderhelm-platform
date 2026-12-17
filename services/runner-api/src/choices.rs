@@ -33,6 +33,22 @@ pub struct Choices {
     /// moment on.
     pub notifications: bool,
     pub local_review: bool,
+    /// "Plan on this Mac too" (`crate::plan_here`).
+    #[serde(default = "yes")]
+    pub plan_here: bool,
+    /// This machine's plan folder; empty: picked.
+    #[serde(default)]
+    pub plan_folder: String,
+    /// The planning model on this machine; empty: the team's.
+    #[serde(default)]
+    pub plan_model: String,
+    /// The coding model on this machine; empty: the team's.
+    #[serde(default)]
+    pub code_model: String,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for Choices {
@@ -56,6 +72,18 @@ impl Choices {
             pause_on_low_battery: set.pause_on_low_battery,
             notifications,
             local_review: set.local_review,
+            plan_here: set.plan_here,
+            plan_folder: String::new(),
+            plan_model: set.plan_model.clone(),
+            code_model: set.code_model.clone(),
+        }
+    }
+
+    /// The choices as `device_id` sees them: its own plan folder too.
+    pub fn of_device(set: &PersonSettings, notifications: bool, device_id: &str) -> Choices {
+        Choices {
+            plan_folder: set.plan_folder.get(device_id).cloned().unwrap_or_default(),
+            ..Choices::of(set, notifications)
         }
     }
 }
@@ -82,6 +110,16 @@ pub struct ChoicesPatch {
     pub notifications: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_review: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_here: Option<bool>,
+    /// The calling machine's plan folder; `""`: picked again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_folder: Option<String>,
+    /// A model id, or `""` / `team` for the team's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_model: Option<String>,
     /// Repositories to add to the picked list (kept in its order, no
     /// repeats).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -118,6 +156,18 @@ impl ChoicesPatch {
     pub fn invalid(&self) -> Option<&'static str> {
         if self.slots.is_some_and(|s| !(1..=3).contains(&s)) {
             return Some("Tickets at the same time is 1, 2 or 3.");
+        }
+        for m in [&self.plan_model, &self.code_model].into_iter().flatten() {
+            if !model_ok(m) {
+                return Some("A model is written as its id, like claude-opus-5-5, or team.");
+            }
+        }
+        if self
+            .plan_folder
+            .as_deref()
+            .is_some_and(|f| f.len() > 1024 || f.chars().any(char::is_control))
+        {
+            return Some("That folder can't be used.");
         }
         if self.add_repos.len() + self.remove_repos.len() > 100 {
             return Some("At most 100 repositories at once.");
@@ -160,6 +210,15 @@ impl ChoicesPatch {
         if let Some(v) = self.local_review {
             set.local_review = v;
         }
+        if let Some(v) = self.plan_here {
+            set.plan_here = v;
+        }
+        if let Some(v) = &self.plan_model {
+            set.plan_model = model_choice(v);
+        }
+        if let Some(v) = &self.code_model {
+            set.code_model = model_choice(v);
+        }
         for r in &self.add_repos {
             if !set.repos.iter().any(|x| x.eq_ignore_ascii_case(r)) {
                 set.repos.push(r.clone());
@@ -168,6 +227,44 @@ impl ChoicesPatch {
         set.repos
             .retain(|x| !self.remove_repos.iter().any(|r| r.eq_ignore_ascii_case(x)));
     }
+}
+
+impl ChoicesPatch {
+    /// [`ChoicesPatch::apply`], with the plan folder kept for `device_id`
+    /// (the machine that sent the patch).
+    pub fn apply_for(&self, set: &mut PersonSettings, device_id: &str) {
+        self.apply(set);
+        if let Some(f) = &self.plan_folder {
+            let f = f.trim();
+            if f.is_empty() {
+                set.plan_folder.remove(device_id);
+            } else if !device_id.is_empty() {
+                set.plan_folder.insert(device_id.to_string(), f.to_string());
+            }
+        }
+    }
+}
+
+/// A model choice as kept: `""` for the team's.
+fn model_choice(v: &str) -> String {
+    let v = v.trim();
+    if v.is_empty() || v.eq_ignore_ascii_case(crate::plan_here::TEAM_MODEL) {
+        String::new()
+    } else {
+        v.to_string()
+    }
+}
+
+/// A model id the CLI may save: `team`, or `claude-` and letters, digits,
+/// dashes and dots.
+pub fn model_ok(v: &str) -> bool {
+    let v = v.trim();
+    v.is_empty()
+        || v.eq_ignore_ascii_case(crate::plan_here::TEAM_MODEL)
+        || (v.starts_with("claude-")
+            && v.len() <= 80
+            && v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.')))
 }
 
 /// `POST /api/runner/settings`: the choices after the patch, and what the
@@ -197,6 +294,10 @@ pub enum Kind {
     Count,
     /// `ask` or `accept`.
     Teammates,
+    /// A folder, or `auto`.
+    Folder,
+    /// A model id, or `team`.
+    Model,
 }
 
 /// One choice, with the name the CLI uses and the words the dashboard
@@ -268,6 +369,30 @@ pub const SETTINGS: &[Setting] = &[
         help: "Your Claude reviews the change with the team's rules before it uploads.",
         kind: Kind::Switch,
     },
+    Setting {
+        key: "plan-here",
+        label: "Plan on this machine too",
+        help: "A ticket that runs here is planned here too, with your Claude and what's on this machine; off plans it in CoderHelm's cloud.",
+        kind: Kind::Switch,
+    },
+    Setting {
+        key: "plan-folder",
+        label: "Where plans run",
+        help: "The folder a plan reads from: auto picks the folder holding your repos' clones (like ~/code). Plans never write there.",
+        kind: Kind::Folder,
+    },
+    Setting {
+        key: "plan-model",
+        label: "Planning model",
+        help: "The model plans here use: team (your team's planning model) or a model id like claude-opus-5-5.",
+        kind: Kind::Model,
+    },
+    Setting {
+        key: "code-model",
+        label: "Coding model",
+        help: "The model coding here uses: team (your team's coding model) or a model id like claude-opus-5-5.",
+        kind: Kind::Model,
+    },
 ];
 
 /// The setting called `key` (an underscore works as a dash).
@@ -294,7 +419,25 @@ pub fn value_words(c: &Choices, key: &str) -> String {
         "ask-first" => yes(c.ask_before_start),
         "battery-pause" => yes(c.pause_on_low_battery),
         "review" => yes(c.local_review),
+        "plan-here" => yes(c.plan_here),
+        "plan-folder" => {
+            if c.plan_folder.is_empty() {
+                "auto".into()
+            } else {
+                c.plan_folder.clone()
+            }
+        }
+        "plan-model" => model_words(&c.plan_model),
+        "code-model" => model_words(&c.code_model),
         _ => String::new(),
+    }
+}
+
+fn model_words(m: &str) -> String {
+    if m.is_empty() {
+        crate::plan_here::TEAM_MODEL.into()
+    } else {
+        m.to_string()
     }
 }
 
@@ -336,6 +479,7 @@ pub fn parse(key: &str, value: &str) -> Result<ChoicesPatch, String> {
                 "ask-first" => p.ask_before_start = Some(v),
                 "battery-pause" => p.pause_on_low_battery = Some(v),
                 "review" => p.local_review = Some(v),
+                "plan-here" => p.plan_here = Some(v),
                 _ => return Err(bad("on or off")),
             }
         }
@@ -348,6 +492,27 @@ pub fn parse(key: &str, value: &str) -> Result<ChoicesPatch, String> {
             "accept" | "on" | "yes" => p.accept_voyage_items = Some(true),
             _ => return Err(bad("ask or accept")),
         },
+        Kind::Folder => {
+            let v = value.trim();
+            if v.is_empty() {
+                return Err(bad("a folder or auto"));
+            }
+            p.plan_folder = Some(if v.eq_ignore_ascii_case("auto") {
+                String::new()
+            } else {
+                v.to_string()
+            });
+        }
+        Kind::Model => {
+            if value.trim().is_empty() || !model_ok(value) {
+                return Err(bad("team or a model id like claude-opus-5-5"));
+            }
+            let m = Some(value.trim().to_string());
+            match s.key {
+                "plan-model" => p.plan_model = m,
+                _ => p.code_model = m,
+            }
+        }
     }
     Ok(p)
 }
@@ -366,6 +531,10 @@ pub fn diff(from: &Choices, to: &Choices) -> ChoicesPatch {
         pause_on_low_battery: ch(from.pause_on_low_battery, to.pause_on_low_battery),
         notifications: ch(from.notifications, to.notifications),
         local_review: ch(from.local_review, to.local_review),
+        plan_here: ch(from.plan_here, to.plan_here),
+        plan_folder: (from.plan_folder != to.plan_folder).then(|| to.plan_folder.clone()),
+        plan_model: (from.plan_model != to.plan_model).then(|| to.plan_model.clone()),
+        code_model: (from.code_model != to.code_model).then(|| to.code_model.clone()),
         add_repos: to
             .repos
             .iter()
@@ -460,6 +629,58 @@ mod tests {
             assert!(!s.label.is_empty() && !s.help.is_empty());
         }
         assert_eq!(value_words(&c, "teammate-items"), "ask");
+    }
+
+    #[test]
+    fn plan_choices_parse_save_per_machine_and_read_back() {
+        assert_eq!(parse("plan-here", "off").unwrap().plan_here, Some(false));
+        assert_eq!(
+            parse("plan-folder", "~/code")
+                .unwrap()
+                .plan_folder
+                .as_deref(),
+            Some("~/code")
+        );
+        assert_eq!(
+            parse("plan-folder", "auto").unwrap().plan_folder.as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            parse("plan-model", "claude-fable-5-1")
+                .unwrap()
+                .plan_model
+                .as_deref(),
+            Some("claude-fable-5-1")
+        );
+        assert!(parse("code-model", "opus; rm -rf").is_err());
+        let mut set = PersonSettings::default();
+        assert!(set.plan_here, "plan here is on by default");
+        let p = ChoicesPatch {
+            plan_folder: Some("~/code".into()),
+            plan_model: Some("claude-opus-5-5".into()),
+            code_model: Some("team".into()),
+            ..Default::default()
+        };
+        p.apply_for(&mut set, "dev_1");
+        assert_eq!(
+            set.plan_folder.get("dev_1").map(String::as_str),
+            Some("~/code")
+        );
+        assert_eq!(set.plan_model, "claude-opus-5-5");
+        assert_eq!(set.code_model, "");
+        let c = Choices::of_device(&set, true, "dev_1");
+        assert_eq!(value_words(&c, "plan-folder"), "~/code");
+        assert_eq!(value_words(&c, "code-model"), "team");
+        assert_eq!(
+            value_words(&Choices::of_device(&set, true, "dev_2"), "plan-folder"),
+            "auto"
+        );
+        ChoicesPatch {
+            plan_folder: Some(String::new()),
+            ..Default::default()
+        }
+        .apply_for(&mut set, "dev_1");
+        assert!(set.plan_folder.is_empty());
     }
 
     #[test]
