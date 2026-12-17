@@ -578,6 +578,347 @@
         }
       }
     },
+    "/api/runner/runs/{run_id}/asks": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "A round asks the person (fenced by its lease).",
+        "operationId": "ask",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AskPost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ask"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "epoch_moved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/runs/{run_id}/asks/{ask_id}": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "One ask's answer, for the round waiting on it.",
+        "operationId": "ask_status",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ask_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ask"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/asks": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "The asks waiting on the person, for `coderhelm asks`.",
+        "operationId": "machine_asks",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AskList"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/runs/{run_id}/asks/{ask_id}/answer": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "The person answers from their machine (`coderhelm allow`).",
+        "operationId": "machine_answer",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ask_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AskAnswerBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ask"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/local/asks": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/runs/{run_id}/local/asks`: the run's asks, newest first.",
+        "operationId": "run_asks",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AskList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/asks": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/local-runs/asks`: the person's recent asks across their runs,\nnewest first (Your machine).",
+        "operationId": "my_asks",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AskList"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/local/asks/{ask_id}": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/runs/{run_id}/local/asks/{ask_id}`: the person answers.",
+        "operationId": "run_answer",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ask_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AskAnswerBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ask"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/runner/project": {
       "post": {
         "tags": [
@@ -2132,6 +2473,30 @@
           }
         }
       },
+      "AllowedDomain": {
+        "type": "object",
+        "description": "A host the person allows runs on one machine to reach, for one\nrepository.",
+        "required": [
+          "host",
+          "repo"
+        ],
+        "properties": {
+          "host": {
+            "type": "string",
+            "description": "`registry.example.com` or `*.example.com`."
+          },
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "note": {
+            "type": "string"
+          },
+          "on": {
+            "type": "boolean"
+          }
+        }
+      },
       "Answered": {
         "type": "object",
         "description": "A question asked earlier in the run, and its answer.",
@@ -2145,6 +2510,163 @@
           },
           "answer": {
             "type": "string"
+          }
+        }
+      },
+      "Ask": {
+        "type": "object",
+        "description": "One ask, as stored and shown.",
+        "required": [
+          "ask_id",
+          "run_id",
+          "repo",
+          "device_id",
+          "round",
+          "kind",
+          "subject",
+          "can_always",
+          "asked_at",
+          "deadline"
+        ],
+        "properties": {
+          "ask_id": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "ticket_key": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "machine_name": {
+            "type": "string"
+          },
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AskKind"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "learned": {
+            "type": "boolean",
+            "description": "Learned from a denial the round already went past: no \"Allow once\",\nnothing waits on the answer."
+          },
+          "can_always": {
+            "type": "boolean",
+            "description": "Whether \"Always in this repo\" is offered: a command that could be a\nrule, a host that may be added."
+          },
+          "asked_at": {
+            "type": "string",
+            "description": "RFC 3339."
+          },
+          "deadline": {
+            "type": "string",
+            "description": "RFC 3339: no answer by then denies."
+          },
+          "answer": {
+            "$ref": "#/components/schemas/AskAnswer"
+          },
+          "answered_at": {
+            "type": "string",
+            "description": "RFC 3339, when answered."
+          },
+          "answered_in": {
+            "type": "string",
+            "description": "Where it was answered: `dashboard`, `cli`, or empty."
+          },
+          "note": {
+            "type": "string",
+            "description": "One plain sentence when \"Always\" could only allow it once."
+          }
+        }
+      },
+      "AskAnswer": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "once",
+          "always",
+          "deny",
+          "expired"
+        ]
+      },
+      "AskAnswerBody": {
+        "type": "object",
+        "description": "The person's answer (`POST /api/runs/{run_id}/local/asks/{ask_id}` and\n`POST /api/runner/asks/{run_id}/{ask_id}/answer`).",
+        "required": [
+          "answer"
+        ],
+        "properties": {
+          "answer": {
+            "$ref": "#/components/schemas/AskAnswer",
+            "description": "`once`, `always` or `deny`."
+          }
+        }
+      },
+      "AskKind": {
+        "type": "string",
+        "enum": [
+          "command",
+          "domain"
+        ]
+      },
+      "AskList": {
+        "type": "object",
+        "description": "The asks a machine or a page lists.",
+        "required": [
+          "asks"
+        ],
+        "properties": {
+          "asks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Ask"
+            }
+          }
+        }
+      },
+      "AskPost": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/asks`, fenced by the round's lease.",
+        "required": [
+          "round",
+          "epoch",
+          "kind",
+          "subject"
+        ],
+        "properties": {
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AskKind"
+          },
+          "subject": {
+            "type": "string",
+            "description": "The command as Claude wants to run it, or the host."
+          },
+          "learned": {
+            "type": "boolean",
+            "description": "Learned from a denial the round already went past (a host the\nsandbox refused): nothing waits on it; the answer is for later runs."
           }
         }
       },
@@ -4809,6 +5331,13 @@
               }
             ]
           },
+          "suggestions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Suggestion"
+            },
+            "description": "Rules the runner suggests for the picked repositories, to confirm\non Your machine (shown to the person only)."
+          },
           "projects": {
             "oneOf": [
               {
@@ -5418,6 +5947,19 @@
               "type": "string"
             }
           },
+          "allowed_domains": {
+            "type": "object",
+            "description": "Network hosts the person lets runs reach on each machine (device id\nto hosts), per repository, beyond the package registries every run\nreaches. Off unless set; \"Always\" on an ask adds one.",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/AllowedDomain"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "preferred_machine": {
             "$ref": "#/components/schemas/PreferredMachine",
             "description": "Which machine gets new tickets."
@@ -5544,6 +6086,20 @@
               "$ref": "#/components/schemas/AllowedCommand"
             },
             "description": "Commands the person allowed on this machine that the team permits\n(the runner still drops anything on its hard-deny list)."
+          },
+          "allowed_domains": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AllowedDomain"
+            },
+            "description": "Hosts the person lets runs reach on this machine, per repository\n(the runner still drops any [`crate::asks::domain_refusal`] names)."
+          },
+          "removed_commands": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AllowedCommand"
+            },
+            "description": "Commands the person turned off on this machine, per repository:\ndenied in runs even when a default allows them (a repository\nscript they removed on Your machine)."
           },
           "notify": {
             "$ref": "#/components/schemas/RunnerNotify",
@@ -5748,6 +6304,13 @@
                 "description": "What of the person's own Claude setup this machine has, for \"Use my\nsetup\": names and descriptions only. Sent when it changed."
               }
             ]
+          },
+          "suggestions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Suggestion"
+            },
+            "description": "Rules the runner suggests for the picked repositories, from their own\nscripts and the person's own Claude allow rules, filtered through the\nhard denials. Shown on Your machine; nothing is used until the person\nconfirms. Sent when it changed."
           },
           "projects": {
             "oneOf": [
@@ -7809,6 +8372,33 @@
           "earlier_version": {
             "type": "boolean",
             "description": "The item's `diff_hash` isn't the round's final upload's: it is for\nan earlier version of the change."
+          }
+        }
+      },
+      "Suggestion": {
+        "type": "object",
+        "description": "A rule the runner suggests before the first run in a repository, from\nthe repository's own scripts or the person's own Claude allow rules.\nNothing is used until the person confirms it on Your machine.",
+        "required": [
+          "repo",
+          "shape",
+          "from"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "shape": {
+            "type": "string",
+            "description": "A command shape, as `pnpm run test:e2e *`."
+          },
+          "from": {
+            "type": "string",
+            "description": "Where it comes from: `package.json`, `Makefile`, `your Claude\nsettings`, `the repository's Claude settings`."
+          },
+          "default": {
+            "type": "boolean",
+            "description": "The repository's own script or target: allowed in every run by\ndefault (the person can remove it). Otherwise a suggestion to\nconfirm."
           }
         }
       },
