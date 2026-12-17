@@ -460,6 +460,8 @@ async fn a_runner_connects_claims_reports_uploads_and_finishes() {
             claude_version: "2.1.345".into(),
             model: "opus".into(),
             only_coderhelm_mcp: true,
+            requested_model: String::new(),
+            model_note: String::new(),
         },
     };
     let (s, ack) = post_events(&state, &tok, "RUN1", 1, vec![start, diff_event(2, &good)]).await;

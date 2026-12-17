@@ -41,6 +41,8 @@
 //!   already allow, put to the person.
 //! - [`handed`]: taking a run over on the person's machine, and giving it
 //!   back.
+//! - [`plan_here`]: planning on the person's machine, its folder, and the
+//!   models a local round runs on.
 
 pub mod asks;
 pub mod brain;
@@ -53,6 +55,7 @@ pub mod handed;
 pub mod machines;
 pub mod notify;
 pub mod paths;
+pub mod plan_here;
 pub mod policy;
 pub mod poll;
 pub mod progress;

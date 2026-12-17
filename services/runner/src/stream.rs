@@ -436,6 +436,8 @@ impl Parser {
                         claude_version: self.claude_version.clone(),
                         model: v["model"].as_str().unwrap_or("").to_string(),
                         only_coderhelm_mcp: only,
+                        requested_model: String::new(),
+                        model_note: String::new(),
                     },
                     urgent: true,
                     progress: true,

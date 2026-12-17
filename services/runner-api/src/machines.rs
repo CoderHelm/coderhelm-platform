@@ -460,6 +460,23 @@ pub struct PersonSettings {
     /// settings still decide where and when. Off unless they turn it on.
     #[serde(default)]
     pub accept_voyage_items: bool,
+    /// "Plan on this Mac too": a run that comes to this person's machine
+    /// is planned there as well (`crate::plan_here`). On unless they turn
+    /// it off.
+    #[serde(default = "yes")]
+    pub plan_here: bool,
+    /// Each machine's plan folder (device id to path); absent: picked
+    /// (`crate::plan_here::pick_folder`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plan_folder: BTreeMap<String, String>,
+    /// The model a plan on this person's machine runs on; empty or `team`:
+    /// the team's planning model.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan_model: String,
+    /// The model coding on this person's machine runs on; empty or `team`:
+    /// the team's coding model.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code_model: String,
 }
 
 /// A command shape a person allows on one machine, for one repository.

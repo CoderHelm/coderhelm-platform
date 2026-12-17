@@ -350,6 +350,7 @@ pub fn daemon(once: bool) -> i32 {
             user_active: None,
             disk_free_mb: picture.disk_free_mb,
             toolchain: picture.toolchain.clone(),
+            plan_folder: String::new(),
             held: held
                 .values()
                 .map(|h| HeldRun {
