@@ -59,6 +59,9 @@ pub enum RouteReason {
     /// voyage item a manager assigned): it runs in CoderHelm's cloud until
     /// the assignee takes it, never on their machine unasked.
     AssignedByOther,
+    /// The person took the run over and gave it back: it goes on from
+    /// their changes (`crate::handed`).
+    HandedBack,
 }
 
 impl RouteReason {
@@ -81,6 +84,7 @@ impl RouteReason {
             RouteReason::OriginMachineBusyCloud => "origin_machine_busy_cloud",
             RouteReason::Reassigned => "reassigned",
             RouteReason::AssignedByOther => "assigned_by_other",
+            RouteReason::HandedBack => "handed_back",
         }
     }
 

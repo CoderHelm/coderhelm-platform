@@ -341,6 +341,38 @@ pub fn blob(worktree: &Path, commit: &str, path: &str) -> Result<Vec<u8>, GitErr
     out_bytes(worktree, &["show", &format!("{commit}:{path}")])
 }
 
+/// A commit of everything in `repo` now (its HEAD, plus staged,
+/// unstaged and untracked files git doesn't ignore), made without
+/// touching the person's branch, index or working tree: a temporary
+/// index (`GIT_INDEX_FILE`), `write-tree`, then `commit-tree` on HEAD. Only
+/// new objects are written; no ref moves. Answers the commit.
+pub fn snapshot_commit(repo: &Path, message: &str) -> Result<String, GitError> {
+    let failed = || GitError { class: "failed" };
+    let tmp = home::state_dir().join(format!("snapshot-index-{:08x}", rand::random::<u32>()));
+    if let Some(d) = tmp.parent() {
+        home::private_dir(d).map_err(|_| failed())?;
+    }
+    let with_index = |args: &[&str]| -> Result<String, GitError> {
+        let mut c = cmd(Some(repo));
+        c.env("GIT_INDEX_FILE", &tmp)
+            .env("GIT_AUTHOR_NAME", "CoderHelm snapshot")
+            .env("GIT_AUTHOR_EMAIL", "snapshot@coderhelm.invalid")
+            .env("GIT_COMMITTER_NAME", "CoderHelm snapshot")
+            .env("GIT_COMMITTER_EMAIL", "snapshot@coderhelm.invalid")
+            .args(args);
+        run(c).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    let r = (|| {
+        let head = with_index(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+        with_index(&["read-tree", &head])?;
+        with_index(&["add", "-A"])?;
+        let tree = with_index(&["write-tree"])?;
+        with_index(&["commit-tree", &tree, "-p", &head, "-m", message])
+    })();
+    home::remove(&tmp);
+    r
+}
+
 /// A commit's message.
 pub fn message(worktree: &Path, commit: &str) -> Result<String, GitError> {
     out(worktree, &["log", "-1", "--format=%B", commit]).map(|s| s.trim().to_string())
@@ -434,5 +466,62 @@ mod tests {
         assert_eq!(blob(&wt, &commits[0], "src.txt").unwrap(), b"new\n");
         remove_worktree(&origin, &wt).unwrap();
         assert!(!wt.exists());
+    }
+
+    #[test]
+    fn a_snapshot_leaves_the_branch_index_and_files_alone() {
+        let _h = home::testenv::home("gitsnap");
+        home::ensure().unwrap();
+        let repo = home::root().join("mine");
+        std::fs::create_dir_all(&repo).unwrap();
+        out(&repo, &["init", "-q", "-b", "main"]).unwrap();
+        out(&repo, &["config", "user.email", "priya@larkspur.example"]).unwrap();
+        out(&repo, &["config", "user.name", "Priya Raman"]).unwrap();
+        std::fs::write(repo.join("a.ts"), "one\n").unwrap();
+        std::fs::write(repo.join(".gitignore"), "secret.local\n").unwrap();
+        out(&repo, &["add", "-A"]).unwrap();
+        out(&repo, &["commit", "-q", "-m", "base"]).unwrap();
+        out(&repo, &["checkout", "-q", "-b", "priya/order-total"]).unwrap();
+        // Staged, unstaged, untracked and ignored.
+        std::fs::write(repo.join("a.ts"), "two\n").unwrap();
+        out(&repo, &["add", "a.ts"]).unwrap();
+        std::fs::write(repo.join("a.ts"), "three\n").unwrap();
+        std::fs::write(repo.join("new.ts"), "fresh\n").unwrap();
+        std::fs::write(repo.join("secret.local"), "x\n").unwrap();
+        let head = out(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let status = out(&repo, &["status", "--porcelain"]).unwrap();
+        let staged = out(&repo, &["diff", "--cached", "--name-only"]).unwrap();
+
+        let snap = snapshot_commit(&repo, "snapshot").unwrap();
+
+        assert_eq!(out(&repo, &["rev-parse", "HEAD"]).unwrap(), head);
+        assert_eq!(
+            out(&repo, &["symbolic-ref", "--short", "HEAD"])
+                .unwrap()
+                .trim(),
+            "priya/order-total"
+        );
+        assert_eq!(out(&repo, &["status", "--porcelain"]).unwrap(), status);
+        assert_eq!(
+            out(&repo, &["diff", "--cached", "--name-only"]).unwrap(),
+            staged
+        );
+        assert_eq!(std::fs::read(repo.join("a.ts")).unwrap(), b"three\n");
+        // The snapshot holds the files as they are on disk, ignored ones left out.
+        assert_eq!(blob(&repo, &snap, "a.ts").unwrap(), b"three\n");
+        assert_eq!(blob(&repo, &snap, "new.ts").unwrap(), b"fresh\n");
+        assert!(blob(&repo, &snap, "secret.local").is_err());
+        assert_eq!(
+            out(&repo, &["rev-parse", &format!("{snap}^")]).unwrap(),
+            head
+        );
+        // No temporary index left behind.
+        assert!(!std::fs::read_dir(home::state_dir())
+            .unwrap()
+            .flatten()
+            .any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with("snapshot-index")));
     }
 }

@@ -40,6 +40,9 @@ Settings
 Runs
   coderhelm runs [--json]       what runs here, what waits for your yes, what ran
   coderhelm start <ticket>      say yes to a ticket waiting to start here
+  coderhelm start <ticket> --from-here   start it from your branch and uncommitted changes here
+  coderhelm takeover <ticket>   take your run over: its copy opens here, Claude resumes there
+  coderhelm giveback <ticket>   give it back: your changes go back and CoderHelm goes on
   coderhelm logs <ticket> [-f] [--full]   one run's log (followed while it runs)
   coderhelm watch               every run here, live
   coderhelm logs                the runner's own log
@@ -562,10 +565,17 @@ pub fn pause(on: bool) -> i32 {
 }
 
 pub fn start(args: &[String]) -> i32 {
-    let Some(t) = args.first() else {
+    let Some(t) = args.first().filter(|a| !a.starts_with('-')) else {
         eprintln!("Which ticket? coderhelm start SHOP-412");
         return 1;
     };
+    if args.iter().any(|a| a == "--from-here") {
+        let here = std::env::current_dir().unwrap_or_default();
+        let ok = crate::handover::cmd_from_here(t, &here, interactive(args));
+        if ok != 0 {
+            return ok;
+        }
+    }
     let dir = home::state_dir().join("start");
     let _ = home::private_dir(&dir);
     let _ = home::write_private(&dir.join(crate::notify::key(t)), b"yes");

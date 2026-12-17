@@ -43,6 +43,10 @@ pub enum Signal {
     EpochMoved,
     /// The machine wipes: kill, send nothing.
     Wipe,
+    /// The person took the run over: kill, commit the work so far, keep
+    /// the copy and the conversation for them (`handover`), finish
+    /// nothing (the round already ended on the server).
+    HandedOver,
 }
 
 /// A round as the daemon sees it while it runs.
@@ -67,8 +71,11 @@ pub struct Shared {
 impl Shared {
     pub fn signal(&self, s: Signal) {
         let mut g = self.signal.lock().unwrap_or_else(|e| e.into_inner());
-        // EpochMoved and Wipe outrank the others.
-        if !matches!(*g, Some(Signal::EpochMoved | Signal::Wipe)) {
+        // EpochMoved, Wipe and a takeover outrank the others.
+        if !matches!(
+            *g,
+            Some(Signal::EpochMoved | Signal::Wipe | Signal::HandedOver)
+        ) {
             *g = Some(s);
         }
     }
@@ -673,6 +680,15 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         finish(ctx, c, shared, &e);
         return e;
     }
+    // "Continue from my current work": the person's snapshot, when they
+    // asked for this ticket to start from it here.
+    if let Some(n) = crate::handover::apply_from_here(&b.ticket_key, &worktree) {
+        crate::runlog::write(
+            &c.run_id,
+            "start",
+            &format!("Started from your current work ({n} files)"),
+        );
+    }
 
     // The profile, written fresh.
     let mut limits = b.limits.clone();
@@ -1073,6 +1089,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             stopped = Some(match sig {
                 Signal::EpochMoved => End::new(Outcome::Stopped, "R-EPOCH-MOVED", None),
                 Signal::Wipe => End::new(Outcome::Stopped, "R-WIPE", None),
+                Signal::HandedOver => End::new(Outcome::Stopped, "R-HANDED-OVER", None),
                 Signal::Stop => {
                     End::new(Outcome::Stopped, "R-STOPPED", Some(UploadKind::Checkpoint))
                 }
@@ -1193,6 +1210,31 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
     }
     home::remove(&mcp::socket_path(&c.run_id));
+    if stopped.as_ref().is_some_and(|e| e.code == "R-HANDED-OVER") {
+        // The copy and Claude's conversation are the person's now.
+        let h = crate::handover::keep(
+            &c.run_id,
+            &b.ticket_key,
+            &b.repo,
+            c.round,
+            &b.base_sha,
+            &worktree,
+            &parser.session_id,
+            ctx.team.keep_sessions,
+        );
+        ob.buffer.delete();
+        home::remove(&home::run_dir().join(&c.run_id));
+        home::remove(&home::runs_state_dir().join(&c.run_id));
+        home::remove(&scratch);
+        crate::handover::send_copy(&ctx.api, &ctx.device_id, &h);
+        crate::handover::open_copy(&worktree);
+        let _ = crate::notify::show(
+            &format!("{} is yours now", b.ticket_key),
+            &format!("Its copy is open. Go on with: {}", h.resume),
+            "",
+        );
+        return End::new(Outcome::Stopped, "R-HANDED-OVER", None);
+    }
     clean_session(&parser.session_id);
 
     let stderr = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();

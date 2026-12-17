@@ -2351,6 +2351,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::local_runs::session::takeover),
         )
         .route(
+            "/runs/:run_id/local/giveback",
+            post(routes::local_runs::handed::give_back),
+        )
+        .route(
             "/pulls/review-brief",
             get(routes::local_runs::session::review_brief),
         )
@@ -2534,6 +2538,14 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/runs/:run_id/finish",
             post(routes::local_runs::runner::finish),
+        )
+        .route(
+            "/runs/:run_id/takeover",
+            post(routes::local_runs::handed::runner_takeover),
+        )
+        .route(
+            "/runs/:run_id/handed",
+            post(routes::local_runs::handed::handed),
         )
         .route("/signout", post(routes::local_runs::runner::signout))
         // The runner's install script, for a self-hosted install's one-line

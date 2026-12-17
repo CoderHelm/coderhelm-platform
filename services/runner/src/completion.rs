@@ -28,6 +28,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("logs", "a run's log, or the runner's own"),
     ("watch", "every run here, live"),
     ("start", "say yes to a ticket waiting to start here"),
+    ("takeover", "take your run over on this machine"),
+    ("giveback", "give a run you took over back to CoderHelm"),
     ("pause", "take no new tickets here"),
     ("resume", "take tickets again"),
     ("fix", "each problem with its fix"),
