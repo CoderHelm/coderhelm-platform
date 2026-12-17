@@ -32,6 +32,8 @@ case ":${PATH}:" in
   *:"$HOME/.coderhelm/bin":*) ;;
   *) export PATH="$HOME/.coderhelm/bin:$PATH" ;;
 esac
+# Tab completion in zsh (bash and fish find theirs by themselves).
+if [ -n "${ZSH_VERSION-}" ]; then eval 'fpath=("$HOME/.coderhelm/completions" $fpath)'; fi
 "#;
 
 /// `~/.coderhelm/env.fish`, as the installer writes it.

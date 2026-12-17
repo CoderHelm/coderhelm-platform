@@ -2017,7 +2017,7 @@ pub async fn save_notifications(
     State(state): State<Shared>,
     Extension(claims): Extension<Claims>,
     headers: HeaderMap,
-    Json(mut n): Json<LocalNotify>,
+    Json(n): Json<LocalNotify>,
 ) -> Response {
     if let Err(r) = claims.require_role(1).map_err(role_refused) {
         return r;
@@ -2029,17 +2029,30 @@ pub async fn save_notifications(
         return invalid("That time zone isn't one CoderHelm knows.");
     }
     let expect = if_match(&headers).unwrap_or(n.version);
+    match write_notify(&state, &claims.team_id, &claims.sub, n, expect).await {
+        Ok(n) => ok(n),
+        Err(None) => conflict("Your choices changed somewhere else. Load them again."),
+        Err(Some(e)) => unavailable("Choices not saved", e),
+    }
+}
+
+/// Writes the person's notification choices if their version is still
+/// `expect`; `Err(None)` when it moved on.
+pub async fn write_notify(
+    state: &AppState,
+    team: &str,
+    person: &str,
+    mut n: LocalNotify,
+    expect: u64,
+) -> Result<LocalNotify, Option<String>> {
     n.version = expect + 1;
-    let data = match serde_json::to_string(&n) {
-        Ok(d) => d,
-        Err(e) => return unavailable("Choices not written", e),
-    };
+    let data = serde_json::to_string(&n).map_err(|e| Some(e.to_string()))?;
     let mut q = state
         .dynamo
         .put_item()
         .table_name(&state.config.settings_table_name)
-        .item("pk", s(&claims.team_id))
-        .item("sk", s(&format!("{}{}", nt::NOTIFY_PREFIX, claims.sub)))
+        .item("pk", s(team))
+        .item("sk", s(&format!("{}{}", nt::NOTIFY_PREFIX, person)))
         .item("data", s(&data))
         .item("version", AttributeValue::N(n.version.to_string()));
     q = if expect == 0 {
@@ -2049,14 +2062,11 @@ pub async fn save_notifications(
     }
     .expression_attribute_values(":v", AttributeValue::N(expect.to_string()));
     match q.send().await {
-        Ok(_) => ok(n),
-        Err(e) if format!("{e:?}").contains("ConditionalCheckFailed") => {
-            conflict("Your choices changed somewhere else. Load them again.")
-        }
-        Err(e) => unavailable(
-            "Choices not saved",
-            aws_sdk_dynamodb::error::DisplayErrorContext(&e),
-        ),
+        Ok(_) => Ok(n),
+        Err(e) if format!("{e:?}").contains("ConditionalCheckFailed") => Err(None),
+        Err(e) => Err(Some(
+            aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string(),
+        )),
     }
 }
 

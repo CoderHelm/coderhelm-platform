@@ -525,6 +525,8 @@ pub fn person_state(
         projects: projects_for(set, device, team),
         keep_awake: set.keep_awake,
         low_priority: set.low_priority,
+        // Filled in by the poll from the team's repositories.
+        team_repos: Vec::new(),
     }
 }
 
@@ -923,6 +925,7 @@ pub async fn poll(
         .await
         .unwrap_or_default();
     let mut person = person_state(&settings, &c.device, &team);
+    person.team_repos = team_repos(&state, &c.device.team_id, &team).await;
     let choices = super::dash::notify_of(&state, &c.device.team_id, &c.device.person_id).await;
     person.notify = common::local_runs::notify::for_runner(&choices, chrono::Utc::now());
     if let Some(h) = &req.desktop {
@@ -1860,6 +1863,176 @@ pub async fn save_project(
         ErrorCode::Invalid,
         "Your settings kept changing somewhere else. Try again.",
     )
+}
+
+/// The team's repositories the person may run on a machine: the enabled
+/// ones the local runs policy allows, sorted, names only.
+pub async fn team_repos(state: &AppState, team_id: &str, team: &super::Team) -> Vec<String> {
+    let out = match state
+        .dynamo
+        .query()
+        .table_name(&state.config.repos_table_name)
+        .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
+        .expression_attribute_values(":pk", AttributeValue::S(team_id.to_string()))
+        .expression_attribute_values(":p", AttributeValue::S("REPO#".into()))
+        .send()
+        .await
+    {
+        Ok(o) => o,
+        Err(e) => {
+            warn!(
+                "team repos not read: {}",
+                aws_sdk_dynamodb::error::DisplayErrorContext(&e)
+            );
+            return Vec::new();
+        }
+    };
+    let mut repos: Vec<String> = out
+        .items()
+        .iter()
+        .filter(|it| it.get("enabled").and_then(|v| v.as_bool().ok()) != Some(&false))
+        .filter_map(|it| it.get("repo_name").and_then(|v| v.as_s().ok()).cloned())
+        .filter(|r| runner_api::choices::repo_ok(r) && team.policy.local_runs.repo_allowed(r))
+        .collect();
+    repos.sort_by_key(|r| r.to_ascii_lowercase());
+    repos.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    repos.truncate(500);
+    repos
+}
+
+/// The desktop column of the person's notification choices has a moment
+/// on.
+pub fn desktop_on(n: &runner_api::notify::LocalNotify) -> bool {
+    n.grid
+        .values()
+        .any(|row| row.get(&runner_api::notify::Channel::Desktop) == Some(&true))
+}
+
+/// Turns the desktop column off, or back to its defaults.
+pub fn set_desktop(n: &mut runner_api::notify::LocalNotify, on: bool) {
+    use runner_api::notify::Channel;
+    for (m, row) in n.grid.iter_mut() {
+        if row.contains_key(&Channel::Desktop) {
+            row.insert(Channel::Desktop, on && m.default_on(Channel::Desktop));
+        }
+    }
+}
+
+/// `coderhelm setup` and `coderhelm settings`: reads the person's choices
+/// (an empty patch) or changes some, on the same record the dashboard
+/// saves, with the same checks.
+#[utoipa::path(post, path = "/api/runner/settings", tag = "Runner", request_body = runner_api::choices::ChoicesPatch,
+    responses((status = 200, body = runner_api::choices::RunnerSettings), (status = 400, body = ErrorBody), (status = 409, body = ErrorBody)))]
+pub async fn settings(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(patch): Json<runner_api::choices::ChoicesPatch>,
+) -> Response {
+    let c = match caller(&state, &headers).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let bad = |why: &str| fail(StatusCode::BAD_REQUEST, ErrorCode::Invalid, why);
+    if let Some(why) = patch.invalid() {
+        return bad(why);
+    }
+    let team = match super::team(&state, &c.device.team_id).await {
+        Ok(t) => t,
+        Err(e) => return unavailable("Team policy not read", e),
+    };
+    let repos = team_repos(&state, &c.device.team_id, &team).await;
+    if let Some(r) = patch
+        .add_repos
+        .iter()
+        .find(|r| !repos.iter().any(|t| t.eq_ignore_ascii_case(r)))
+    {
+        return bad(&format!(
+            "{r} isn't one of your team's repos on CoderHelm, or your team keeps it in the cloud. An admin adds it in Settings, Repositories; see yours with: coderhelm repos"
+        ));
+    }
+    // Names as the team writes them.
+    let mut patch = patch;
+    for r in patch.add_repos.iter_mut() {
+        if let Some(t) = repos.iter().find(|t| t.eq_ignore_ascii_case(r)) {
+            *r = t.clone();
+        }
+    }
+    let t = tables(&state);
+    let (team_id, person) = (c.device.team_id.clone(), c.device.person_id.clone());
+    let only_notifications = runner_api::choices::ChoicesPatch {
+        notifications: None,
+        ..patch.clone()
+    }
+    .is_empty();
+    let mut saved = None;
+    for _ in 0..3 {
+        let mut set = match t.settings_of(&team_id, &person).await {
+            Ok(s) => s,
+            Err(e) => return unavailable("Settings not read", e),
+        };
+        if only_notifications {
+            saved = Some(set);
+            break;
+        }
+        let expect = set.version;
+        patch.apply(&mut set);
+        if let Some(why) = super::dash::settings_invalid(&set) {
+            return bad(why);
+        }
+        match t.save_settings(&team_id, &person, &set, expect).await {
+            Ok(common::local_runs::store::Write::Done) => {
+                set.version = expect + 1;
+                saved = Some(set);
+                break;
+            }
+            Ok(_) => continue,
+            Err(e) => return unavailable("Settings not saved", e),
+        }
+    }
+    let Some(set) = saved else {
+        return fail(
+            StatusCode::CONFLICT,
+            ErrorCode::Invalid,
+            "Your settings kept changing somewhere else. Try again.",
+        );
+    };
+    let mut n = super::dash::notify_of(&state, &team_id, &person).await;
+    if let Some(on) = patch.notifications {
+        let mut done = false;
+        for _ in 0..3 {
+            let mut next = n.clone();
+            set_desktop(&mut next, on);
+            let expect = n.version;
+            match super::dash::write_notify(&state, &team_id, &person, next, expect).await {
+                Ok(w) => {
+                    n = w;
+                    done = true;
+                    break;
+                }
+                Err(None) => n = super::dash::notify_of(&state, &team_id, &person).await,
+                Err(Some(e)) => return unavailable("Notification choices not saved", e),
+            }
+        }
+        if !done {
+            return fail(
+                StatusCode::CONFLICT,
+                ErrorCode::Invalid,
+                "Your notification choices kept changing somewhere else. Try again.",
+            );
+        }
+    }
+    let app = common::public_urls::app_url_from_env()
+        .trim_end_matches('/')
+        .to_string();
+    ok(runner_api::choices::RunnerSettings {
+        choices: runner_api::choices::Choices::of(&set, desktop_on(&n)),
+        version: set.version,
+        team_repos: repos,
+        link: format!(
+            "{app}/machine/settings?id={}",
+            urlencoding::encode(&c.device.device_id)
+        ),
+    })
 }
 
 /// A problem report from `coderhelm report`, sent after the person read the

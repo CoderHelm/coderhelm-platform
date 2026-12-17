@@ -33,10 +33,13 @@
 //!   a run may use.
 //! - [`evidence`]: typed evidence a machine sends back, never a pass.
 //! - [`repro`]: the brief a CI fix round reproduces the failing check from.
+//! - [`choices`]: the choices `coderhelm setup` asks and Your machine
+//!   shows, one record on the server.
 //! - [`commands`]: the first words no allowed command may start with.
 //! - [`summary`]: the words a fix round's tasks may carry.
 
 pub mod brain;
+pub mod choices;
 pub mod commands;
 pub mod data;
 pub mod enrol;

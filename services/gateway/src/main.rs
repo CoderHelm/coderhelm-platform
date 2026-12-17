@@ -2545,6 +2545,7 @@ fn build_app(state: Arc<AppState>) -> Router {
             get(routes::local_runs::runner::install_script),
         )
         .route("/project", post(routes::local_runs::runner::save_project))
+        .route("/settings", post(routes::local_runs::runner::settings))
         .route(
             "/report",
             post(routes::local_runs::runner::report)

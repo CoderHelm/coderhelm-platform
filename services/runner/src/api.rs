@@ -341,6 +341,16 @@ impl Api {
         self.call(dev, "/api/runner/project", b)
     }
 
+    /// `coderhelm setup` and `coderhelm settings`: the person's choices,
+    /// after `patch` (an empty patch only reads them).
+    pub fn settings(
+        &self,
+        dev: &str,
+        patch: &runner_api::choices::ChoicesPatch,
+    ) -> Result<runner_api::choices::RunnerSettings, ApiError> {
+        self.call(dev, "/api/runner/settings", patch)
+    }
+
     pub fn signout(&self, dev: &str) -> Result<serde_json::Value, ApiError> {
         self.call(dev, "/api/runner/signout", &serde_json::json!({}))
     }
