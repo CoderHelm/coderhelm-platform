@@ -23,7 +23,16 @@ name: Runner release
 #            when the APPLE_* secrets are set (see below); without them it
 #            passes the binaries on unsigned and says so.
 #   package  the archives and SHA256SUMS.
-#   publish  signs SHA256SUMS, attests, publishes. A tag push only.
+#   install  the runner install end-to-end test (the install command in a
+#            new terminal, against a local gateway) with the binaries this
+#            run built: the signed macOS arm64 one on macOS, the Linux
+#            x86_64 one on Linux. Merges and the deploy never wait for a
+#            macOS machine (the macOS test is its own workflow,
+#            runner-install-mac.yml, outside CI), so this is where nothing
+#            the macOS test has not passed on reaches a Mac. A macOS machine
+#            that never comes cancels the job: re-run it.
+#   publish  signs SHA256SUMS, attests, publishes. A tag push only, and
+#            only after install passed.
 #   formula  the Homebrew formula for the release (an artifact to copy to
 #            the tap repository, CoderHelm/homebrew-tap).
 #
@@ -271,6 +280,69 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # The install test with the shipped binaries: the gateway and the install
+  # script from the tagged commit, the runner this run built (the e2e test
+  # packs CODERHELM_E2E_RUNNER into a release archive and installs it with
+  # scripts/runner/install.sh). Read-only token, no secrets. The build
+  # cache is only restored, never saved: nothing built here ships.
+  install:
+    name: Install end to end (${{ matrix.asset }})
+    needs: [check, build, macos]
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - asset: macos-arm64
+            artifact: signed-macos-arm64
+            os: macos-latest
+          - asset: linux-x86_64
+            artifact: bin-linux-x86_64
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    defaults:
+      run:
+        working-directory: services
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: shipped
+      - name: The shipped runner runs and names its version
+        env:
+          WANT: ${{ needs.check.outputs.version }}
+        run: |
+          bin="$GITHUB_WORKSPACE/shipped/coderhelm"
+          chmod 0755 "$bin"
+          got=$("$bin" --version)
+          echo "$got"
+          case "$got" in *"$WANT"*) ;; *) echo "::error::coderhelm --version says '$got', not $WANT"; exit 1 ;; esac
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: services
+          shared-key: install-e2e
+          save-if: false
+      - name: The install script's tests
+        timeout-minutes: 10
+        run: sh ../scripts/runner/test_install.sh
+      - name: The install command in a new terminal, with the shipped runner
+        timeout-minutes: 60
+        env:
+          # The gateway's test build is large; two at a time fits the
+          # runner's memory.
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          export CODERHELM_E2E_RUNNER="$GITHUB_WORKSPACE/shipped/coderhelm"
+          cargo test --locked -p gateway --bin gateway -- routes::local_runs::e2e::the_install_command_works_in_a_new_terminal --exact
+
   package:
     name: Archives and checksums
     needs: [check, build, macos]
@@ -319,7 +391,7 @@ jobs:
   # repository (no checkout). A tag push only, never a dry run.
   publish:
     name: Sign and publish
-    needs: [check, package]
+    needs: [check, package, install]
     if: needs.check.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:

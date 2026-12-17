@@ -1,0 +1,175 @@
+name: Runner install (macOS)
+
+# The runner install end-to-end test on macOS: the install command pasted
+# into a new terminal against a local gateway, Claude signed in on the
+# terminal's own device, `coderhelm` on PATH in new shells, no second
+# sign-in on a second run, and status ends Ready; also the runner's own
+# terminal tests (tests/setup_terminal.rs) and the install script's tests.
+# CI runs the same test on Linux ("Runner install end to end
+# (ubuntu-latest)" in ci.yml).
+#
+# Why it is a workflow of its own: GitHub's hosted macOS machines are scarce.
+# A macOS job inside CI often waited 15 minutes or more for a machine, was
+# cancelled before it ran a step, or took 45 minutes, and CI's verdict waited
+# with it: every merge (the merge queue) and the deploy (deploy.yml reads
+# CI's push run on main, main_ci.py and deploy_gate.py). Here it is never
+# part of CI's conclusion and never a required check, so a missing or slow
+# macOS machine holds nothing. Its failures stay loud:
+#
+# - a pull request shows this check red;
+# - a red run on main opens (or comments on) one issue, "Runner install
+#   (macOS) is failing on main", and the next green run on main closes it;
+# - the runner release (runner-release.yml) runs the same test against the
+#   macOS binary it built and signed, and publishes nothing unless it
+#   passes, so nothing this test has not passed on reaches a Mac.
+#
+# Starts its macOS job only when the change touches what the test covers
+# (.github/scripts/install_affected.py --leg macos): on pull requests, on
+# pushes to main (the pushed commits against the previous head) and by hand
+# (always). The merge queue's commits skip it (merge_group is here so the
+# check reports there under the same name, .github/scripts/check_workflows.py).
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
+# A new push to a pull request cancels the run on its old head; every commit
+# on main keeps its own run, so a covered change is never skipped because a
+# later, uncovered commit replaced its run.
+concurrency:
+  group: runner-install-mac-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  changes:
+    name: Changed files (macOS install)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run: ${{ steps.diff.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The merge commit and its first parent (the base it merged onto).
+          fetch-depth: 2
+      # A pull request: the merge commit against its base. A push to main:
+      # the new head against the one before the push. By hand: always runs.
+      # Any diff that does not work lists no files, and no files runs it.
+      - name: Does the change touch what the test covers?
+        id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT" = merge_group ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "The merge queue: this test runs on the pull request and on main, not here."
+            exit 0
+          fi
+          files=""
+          if [ "$EVENT" = pull_request ] && git rev-parse --verify -q HEAD^2 >/dev/null; then
+            files=$(git diff --name-only HEAD^1 HEAD) || files=""
+          elif [ "$EVENT" = push ] && [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ] \
+            && git fetch --quiet --no-tags --depth=1 origin "$BEFORE"; then
+            files=$(git diff --name-only "$BEFORE" "$SHA") || files=""
+          fi
+          run=$(printf '%s\n' "$files" | python3 .github/scripts/install_affected.py --leg macos) || run=true
+          [ "$run" = false ] || run=true
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "Changed files:"
+          printf '%s\n' "$files"
+          echo "The macOS install test runs: $run"
+
+  install-e2e:
+    name: Runner install end to end (macos-latest)
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 75
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    defaults:
+      run:
+        working-directory: services
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      # Shared with the runner release's install test, which only restores.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: services
+          shared-key: install-e2e
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: The runner's terminal tests and the install script's tests
+        timeout-minutes: 20
+        run: |
+          cargo build -p coderhelm-runner --bin coderhelm
+          cargo test -p coderhelm-runner --test setup_terminal
+          sh ../scripts/runner/test_install.sh
+      - name: The install command in a new terminal, against a local gateway
+        timeout-minutes: 50
+        env:
+          # The gateway's test build is large; two at a time fits the
+          # macOS runner's memory.
+          CARGO_BUILD_JOBS: "2"
+        run: cargo test -p gateway --bin gateway -- routes::local_runs::e2e::the_install_command_works_in_a_new_terminal --exact
+
+  # Main only: a red (or cancelled, timed out) run opens one issue, or adds
+  # the run to it when it is already open; a green run closes it. A run that
+  # skipped the test (nothing it covers changed) says nothing either way.
+  report:
+    name: Report on main
+    needs: [changes, install-e2e]
+    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.run == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - name: Open, update or close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RESULT: ${{ needs.install-e2e.result }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Runner install (macOS) is failing on main"
+          open=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
+            --jq "[.[] | select(.title == \"$title\")][0].number // empty")
+          if [ "$RESULT" = success ]; then
+            if [ -n "$open" ]; then
+              gh issue comment "$open" --body "Green again on $SHA: $RUN_URL"
+              gh issue close "$open" --reason completed
+              echo "Closed #$open: the macOS install test passed on $SHA."
+            else
+              echo "The macOS install test passed on $SHA; no issue open."
+            fi
+            exit 0
+          fi
+          body="The runner install end-to-end test on macOS ended **$RESULT** on main at $SHA: $RUN_URL
+
+          Merges and the deploy do not wait for this test (macOS machines are scarce), so main can carry a change it has not passed on. The runner release (runner-release.yml) runs the same test before it publishes, so a runner-v* tag on main publishes nothing until this is fixed. A run that never got a macOS machine ends cancelled: re-run it. The next green run on main closes this issue."
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body "$body"
+            echo "::error::The macOS install test ended $RESULT on $SHA; added to #$open."
+          else
+            url=$(gh issue create --title "$title" --body "$body")
+            echo "::error::The macOS install test ended $RESULT on $SHA; opened $url."
+          fi
+          exit 1
