@@ -328,6 +328,17 @@ impl Api {
         }
     }
 
+    /// A plan round's plan (`runner_api::plan_here`): every held value is
+    /// hidden from it first, as from any body.
+    pub fn plan(
+        &self,
+        dev: &str,
+        run_id: &str,
+        b: &runner_api::plan_here::PlanSubmit,
+    ) -> Result<runner_api::plan_here::PlanTaken, ApiError> {
+        self.call(dev, &format!("/api/runner/runs/{}/plan", seg(run_id)), b)
+    }
+
     pub fn finish(&self, dev: &str, run_id: &str, b: &FinishRequest) -> Result<Finished, ApiError> {
         self.call(dev, &format!("/api/runner/runs/{}/finish", seg(run_id)), b)
     }

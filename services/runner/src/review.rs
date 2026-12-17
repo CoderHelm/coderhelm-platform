@@ -128,6 +128,7 @@ pub fn review_args(settings: &Path, mcp: &Path, keep_sessions: bool, model: &str
             stall_minutes: rv::REVIEW_MINUTES as u32,
             model: model.to_string(),
             commands: Vec::new(),
+            fallback_models: Vec::new(),
         },
         keep_sessions,
     };
@@ -578,6 +579,7 @@ mod tests {
                 stall_minutes: 15,
                 model: String::new(),
                 commands: vec!["npm test".into()],
+                fallback_models: Vec::new(),
             },
             keep_sessions: false,
         }

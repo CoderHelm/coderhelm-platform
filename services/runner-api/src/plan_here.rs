@@ -418,7 +418,10 @@ mod tests {
     fn a_chosen_folder_must_exist_be_readable_and_hold_the_clone() {
         let own = home().join("code/checkout");
         let code = home().join("code");
-        assert_eq!(check_folder(&code, Some(&own), &home(), true, true, 5), Ok(()));
+        assert_eq!(
+            check_folder(&code, Some(&own), &home(), true, true, 5),
+            Ok(())
+        );
         assert!(check_folder(&code, Some(&own), &home(), false, true, 5)
             .unwrap_err()
             .contains("isn't there"));
