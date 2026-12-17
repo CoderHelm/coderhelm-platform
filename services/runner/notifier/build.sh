@@ -11,6 +11,13 @@ app="$out/CoderHelm Notifier.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"
 cp "$here/Info.plist" "$app/Contents/Info.plist"
+# CoderHelm's mark as the app icon (the permission prompt and every
+# notification show it): drawn at each size, packed by iconutil.
+mkdir -p "$app/Contents/Resources"
+icons=$(mktemp -d)
+swift "$here/icon.swift" "$icons/AppIcon.iconset"
+iconutil -c icns "$icons/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
+rm -rf "$icons"
 swiftc -O -target "$target" -framework AppKit -framework UserNotifications \
   "$here/main.swift" -o "$app/Contents/MacOS/coderhelm-notifier"
 if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then

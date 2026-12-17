@@ -71,6 +71,35 @@ pub fn helper_places(exe: Option<&std::path::Path>, home: &std::path::Path) -> V
         .collect()
 }
 
+/// Launch Services' register tool.
+pub const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+
+/// The commands that make macOS read a replaced helper bundle again (its
+/// icon included): a new modification time, and Launch Services told to
+/// register it now. macOS keeps an app's icon by bundle; a bundle replaced
+/// in place would go on showing the old, blank one.
+pub fn register_commands(app: &std::path::Path) -> Vec<Command> {
+    let mut touch = Command::new("/usr/bin/touch");
+    touch.arg(app);
+    let mut ls = Command::new(LSREGISTER);
+    ls.arg("-f").arg(app);
+    vec![touch, ls]
+}
+
+/// Runs [`register_commands`] on macOS; failures change nothing else.
+pub fn register_helper(app: &std::path::Path) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    for mut c in register_commands(app) {
+        let _ = c
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 /// The helper's executable inside its bundle.
 pub const HELPER_EXE: &str = "Contents/MacOS/coderhelm-notifier";
 
@@ -588,5 +617,25 @@ mod tests {
         );
         assert!(helper_result("nope").is_err());
         assert!(DENIED.contains("System Settings > Notifications > CoderHelm"));
+    }
+
+    #[test]
+    fn a_replaced_helper_is_registered_again_for_its_icon() {
+        let app = std::path::Path::new("/Users/dana/.coderhelm/CoderHelm Notifier.app");
+        let c = register_commands(app);
+        assert_eq!(c[0].get_program(), "/usr/bin/touch");
+        assert_eq!(c[1].get_program(), LSREGISTER);
+        assert_eq!(
+            args(&c[1]),
+            ["-f", "/Users/dana/.coderhelm/CoderHelm Notifier.app"]
+        );
+    }
+
+    #[test]
+    fn the_helper_names_its_icon() {
+        let plist = include_str!("../notifier/Info.plist");
+        assert!(plist.contains("<key>CFBundleIconFile</key><string>AppIcon</string>"));
+        let build = include_str!("../notifier/build.sh");
+        assert!(build.contains("Contents/Resources/AppIcon.icns"));
     }
 }

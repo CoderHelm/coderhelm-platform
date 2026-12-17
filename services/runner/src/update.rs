@@ -641,6 +641,7 @@ pub fn apply(new_bin: &Path, tag: &str) -> Result<(), String> {
             .arg(&app)
             .arg(&dest)
             .status();
+        crate::notify::register_helper(&dest);
     }
     let mut cfg = home::Config::load();
     if let Some(v) = tag_version(tag) {
