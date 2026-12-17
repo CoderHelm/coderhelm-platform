@@ -106,8 +106,8 @@ async fn a_round_asks_its_person_and_always_writes_their_lists() {
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
 
-    // "Always" on a command the team's list doesn't hold: allowed once,
-    // and said.
+    // "Always" with no team list of commands: kept for good. A team list
+    // only narrows; it is never needed first.
     let (s, a) = read(
         asks::run_answer(
             State(state.clone()),
@@ -121,8 +121,7 @@ async fn a_round_asks_its_person_and_always_writes_their_lists() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{a}");
-    assert_eq!(a["answer"], "once");
-    assert!(a["note"].as_str().unwrap().contains("team's list"));
+    assert_eq!(a["answer"], "always", "{a}");
 
     // The round reads it.
     let (_, a) = read(
@@ -134,7 +133,7 @@ async fn a_round_asks_its_person_and_always_writes_their_lists() {
         .await,
     )
     .await;
-    assert_eq!(a["answer"], "once");
+    assert_eq!(a["answer"], "always");
 
     // A host the sandbox refused: learned, no "once", "always" writes it.
     let (_, host) = read(
@@ -185,8 +184,13 @@ async fn a_round_asks_its_person_and_always_writes_their_lists() {
     let (s, _) = answer(AskAnswer::Deny).await;
     assert_eq!(s, StatusCode::CONFLICT, "answered once only");
 
-    // The next poll carries the host for this machine and repository.
+    // The next poll carries the host and the command for this machine and
+    // repository.
     let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(
+        v["person"]["allowed_commands"][0]["shape"], "pnpm test:e2e",
+        "{v}"
+    );
     assert_eq!(
         v["person"]["allowed_domains"][0]["host"], "npm.registry.larkspur.example",
         "{v}"
