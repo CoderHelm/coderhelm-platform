@@ -522,7 +522,8 @@ pub const TOOLS: &[Tool] = &[
                             "type": "object",
                             "properties": {
                                 "text": { "type": "string", "description": "The rule in the person's words, one rule." },
-                                "repos": { "type": "array", "items": { "type": "string" }, "description": "owner/name of the repositories it holds in." }
+                                "repos": { "type": "array", "items": { "type": "string" }, "description": "owner/name of the repositories it holds in." },
+                                "applies_when": { "type": "string", "description": "When the rule applies: what a change must do for the rule to say anything about it (\"a ticket names a record to hide\"). Left out, it is read from the rule's words. A rule never speaks to a change outside it." }
                             },
                             "required": ["text"],
                             "additionalProperties": false
@@ -2415,7 +2416,14 @@ pub fn team_rules_body(args: &Value, app: &str) -> Result<Value, String> {
                 _ => r["text"].as_str()?.to_string(),
             };
             let own = r["repos"].as_array().filter(|a| !a.is_empty());
-            Some(json!({ "text": text, "repos": own.cloned().unwrap_or_else(|| shared.clone()) }))
+            let mut rule =
+                json!({ "text": text, "repos": own.cloned().unwrap_or_else(|| shared.clone()) });
+            // When the rule applies, when the app says; else the gateway
+            // reads it from the rule's words.
+            if let Some(w) = r["applies_when"].as_str().filter(|w| !w.trim().is_empty()) {
+                rule["applies_when"] = json!(w.trim());
+            }
+            Some(rule)
         })
         .collect();
     if rules.is_empty() {

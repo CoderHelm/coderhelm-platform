@@ -2125,6 +2125,9 @@ async fn propose_rules(state: &WorkerState, msg: &FeedbackMessage) {
         }
         let rule = tr::TeamRule {
             id: tr::review_id(&repo, msg.pr_number, comment),
+            // Learned with when it applies, so it never speaks to a change
+            // that does none of it.
+            applies_when: tr::scope_of(&text),
             text,
             repos,
             status: tr::PROPOSED.into(),

@@ -390,7 +390,8 @@ pub fn diff_check_findings(
 }
 
 /// The review's findings, with no model, for data hidden in the wrong
-/// place (`common::source_rules`): a filter on one page of fetched results
+/// place (`common::source_rules`), each only inside its rule's scope
+/// (`source_rules::RULES`): a filter on one page of fetched results
 /// and a record the ticket names hidden by a pattern or its shape block,
 /// as verified defects with the failing input; a website filter for a data
 /// problem `plan` (the planner's findings) puts upstream is a note.
@@ -436,7 +437,14 @@ pub fn source_findings(
                 caused_by_diff: Some(true),
                 ..Default::default()
             };
-            require(&mut f, rule, &format!("`{}` adds `{}`", h.path, h.line));
+            // The premise is the fact that put the change in the rule's
+            // scope: a change out of scope has no hit, so the rule never
+            // blocks it.
+            require(
+                &mut f,
+                rule,
+                &format!("{}: `{}` adds `{}`", h.scope, h.path, h.line),
+            );
             out.push(f);
         }
     }

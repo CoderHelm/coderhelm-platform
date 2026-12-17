@@ -21,9 +21,17 @@
 //! (`ownership::coder_stance`, `ownership::planner_stance`), [`REVIEW_RULE`]
 //! what the reviewer is told, and the checks below are what the review
 //! raises with no model, only where the diff shows it plainly:
-//! [`page_filters`] (a filter on a page of fetched results, in a file that
-//! paginates) and [`pattern_hides`] (a record hidden by a pattern or its
-//! shape, when [`names_a_record`] says the ticket names one).
+//! [`page_filters`] (a filter on a page of fetched results, in a hunk that
+//! fetches the page) and [`pattern_hides`] (a record hidden by a pattern or
+//! its shape, when [`named_record`] finds the record a ticket asks to hide
+//! and the hunk is about that record).
+//!
+//! Each rule has a scope, what a change must do for the rule to apply
+//! ([`RULES`], `applies_when`). A change that does none of it (memoizing a
+//! list, a search box, cleaning text while mapping data) gets nothing from
+//! the rule, and a required rule never blocks a change out of its scope:
+//! every finding the checks raise carries the fact that put the change in
+//! scope as its premise.
 
 /// The rules, in plain words with examples, for the planner and the coder.
 pub const GUIDANCE: &str = "How CoderHelm fixes data (built in, for every repository):\n\
@@ -45,19 +53,25 @@ pub const GUIDANCE: &str = "How CoderHelm fixes data (built in, for every reposi
      - Run a formatter only on the lines you change, never on a whole file. Formatting on lines \
      the change doesn't otherwise touch is put back before the commit.\n\n";
 
-/// What the reviewer is told about the same rules.
-pub const REVIEW_RULE: &str = "DATA AT ITS SOURCE: (1) a diff that filters list results in \
-     code after a paginated fetch (a page of results from an API or a query, then \
-     `.filter(...)` on it) is a blocking finding, category \"data\", evidence \"verified-defect\", \
-     with `failing_input` a page where a hidden item makes the page short and the count wrong: \
-     the hiding belongs in the query or upstream. (2) When the ticket names a specific record \
-     to hide or exclude and the diff hides it by a heuristic (its schedule, duration, a name \
-     pattern, a missing field) instead of its stable ID, that is a blocking finding: the \
-     heuristic also matches real records, and `failing_input` names one. (3) When the \
-     planner's findings say the data problem is upstream (a sync, an import, a feed) and the \
-     diff filters it in the website instead, raise one non-blocking note that the fix belongs \
-     at the source. A filter the ticket asks for in how the website shows things is none of \
-     these. ";
+/// What the reviewer is told about the same rules: each one's scope first,
+/// and nothing said when a change is outside all three.
+pub const REVIEW_RULE: &str = "DATA AT ITS SOURCE: three rules, each with a scope. First decide \
+     whether the diff does what a rule's scope names; when it does not, that rule says nothing \
+     about this pull request (no finding, no note, no `team_rule`). Memoizing a list, a search \
+     or sort box, cleaning or sanitizing text while mapping data, or any change that hides no \
+     record is outside all three. (1) Applies when the diff filters the results of a paginated \
+     fetch in code (a page of results from an API or a query, then `.filter(...)` on it): a \
+     blocking finding, category \"data\", evidence \"verified-defect\", with `failing_input` a \
+     page where a hidden item makes the page short and the count wrong: the hiding belongs in \
+     the query or upstream. (2) Applies when the ticket names one specific record to hide or \
+     exclude AND the diff hides that record: when it hides it by a heuristic (its schedule, \
+     duration, a name pattern, a missing field) instead of its stable ID, that is a blocking \
+     finding: the heuristic also matches real records, and `failing_input` names one. A diff \
+     that hides no record the ticket names is out of scope, whatever patterns it uses. (3) \
+     Applies when the planner's findings say the data problem is upstream (a sync, an import, \
+     a feed) and the diff filters it in the website instead: one non-blocking note that the \
+     fix belongs at the source. A filter the ticket asks for in how the website shows things \
+     is none of these. ";
 
 /// The title of a filter on one page of fetched results.
 pub const PAGE_FILTER_TITLE: &str = "A filter on one page of results";
@@ -70,6 +84,45 @@ pub const UPSTREAM_NOTE_TITLE: &str = "A website filter for a data problem at it
 pub const PAGE_FILTER_RULE: &str = "never filter results after the API paginates them: hide in the query or upstream so counts and pages stay right";
 /// The rule a pattern hide breaks.
 pub const BY_ID_RULE: &str = "a record the ticket names is hidden by its stable ID, never by its schedule, its shape or a name pattern";
+/// The rule a website filter for an upstream problem breaks (a note).
+pub const UPSTREAM_RULE: &str =
+    "a data problem the plan puts upstream is fixed in the sync or import, by the record's ID";
+
+/// One of the rules with its scope: what a change must do for the rule to
+/// apply. Outside it, the rule raises nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rule {
+    pub title: &'static str,
+    pub rule: &'static str,
+    pub applies_when: &'static str,
+}
+
+/// The three rules and their scopes.
+pub const RULES: [Rule; 3] = [
+    Rule {
+        title: PAGE_FILTER_TITLE,
+        rule: PAGE_FILTER_RULE,
+        applies_when: "a hunk fetches one page of results (a page, cursor, offset or limit parameter) and the change filters that page's results in code",
+    },
+    Rule {
+        title: PATTERN_HIDE_TITLE,
+        rule: BY_ID_RULE,
+        applies_when: "the ticket asks to hide or exclude one specific record it names (a quoted name or an ID), and the change hides that record",
+    },
+    Rule {
+        title: UPSTREAM_NOTE_TITLE,
+        rule: UPSTREAM_RULE,
+        applies_when: "the planner's findings put the data problem upstream, and the change filters it in the website",
+    },
+];
+
+/// The scope of the rule a finding's title names.
+pub fn applies_when(title: &str) -> Option<&'static str> {
+    RULES
+        .iter()
+        .find(|r| r.title == title)
+        .map(|r| r.applies_when)
+}
 
 fn ext(path: &str) -> String {
     path.rsplit('/')
@@ -164,11 +217,54 @@ const RESULT_NAMES: &[&str] = &[
     "page", "entries", "list", "hits",
 ];
 
-/// Whether a patch says its file fetches one page at a time: a page
-/// parameter in the lines it adds or the lines around them.
+/// Whether a patch (or one hunk of it) says it fetches one page at a
+/// time: a page parameter in the lines it adds or the lines around them.
 pub fn paginates(patch: &str) -> bool {
     let t = patch.to_ascii_lowercase().replace(' ', "");
     PAGE_WORDS.iter().any(|w| t.contains(w))
+}
+
+/// What says a hunk fetches results: a request, a query, a client call.
+const FETCH_WORDS: &[&str] = &[
+    "fetch(",
+    "axios",
+    "await ",
+    ".get(",
+    ".post(",
+    "request(",
+    "query(",
+    "usequery",
+    "useinfinitequery",
+    "useswr",
+    "api.",
+    "client.",
+    ".json()",
+    "requests.",
+    "httpx.",
+    "cursor.execute",
+    ".findmany(",
+    ".find(",
+];
+
+/// Whether a hunk fetches results.
+fn fetches(hunk: &str) -> bool {
+    let t = hunk.to_ascii_lowercase();
+    FETCH_WORDS.iter().any(|w| t.contains(w))
+}
+
+/// A patch's hunks, each its own text (the `@@` header with its lines). A
+/// patch with no header is one hunk.
+fn hunks(patch: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for l in patch.lines() {
+        if l.starts_with("@@") || out.is_empty() {
+            out.push(String::new());
+        }
+        let h = out.last_mut().expect("a hunk was pushed");
+        h.push_str(l);
+        h.push('\n');
+    }
+    out
 }
 
 /// The receiver of a `.filter(` call on `line`: the name or path before it.
@@ -204,16 +300,24 @@ fn is_results(recv: &str) -> bool {
         })
 }
 
-/// The lines a patch adds that filter a page of fetched results in code,
-/// when the file fetches one page at a time ([`paginates`]). Empty for a
-/// file the checks don't read.
+/// The lines a patch adds that filter a page of fetched results in code:
+/// only in a hunk that fetches results one page at a time ([`paginates`]
+/// and a fetch in the same hunk), so a filter elsewhere in a file that
+/// happens to mention a page size is out of scope. Empty for a file the
+/// checks don't read.
 pub fn page_filters(path: &str, patch: &str) -> Vec<String> {
-    if !is_code(path) || !paginates(patch) {
+    if !is_code(path) {
         return Vec::new();
     }
-    added(patch)
-        .filter(|l| filter_receiver(l).is_some_and(|r| is_results(&r)))
-        .map(|l| l.trim().to_string())
+    hunks(patch)
+        .iter()
+        .filter(|h| paginates(h) && fetches(h))
+        .flat_map(|h| {
+            added(h)
+                .filter(|l| filter_receiver(l).is_some_and(|r| is_results(&r)))
+                .map(|l| l.trim().to_string())
+                .collect::<Vec<_>>()
+        })
         .collect()
 }
 
@@ -271,9 +375,37 @@ fn compares_id(line: &str) -> bool {
             .any(|w| line.contains(w))
 }
 
+/// What rewrites text rather than hiding a record: cleaning markup,
+/// sanitizing, replacing.
+const TRANSFORM_WORDS: &[&str] = &[
+    ".replace(",
+    ".replaceall(",
+    "re.sub(",
+    "sanitize",
+    "striptags",
+    "strip_tags",
+    "dompurify",
+];
+
+/// Whether a line carries a literal to match against: a quoted string or a
+/// regex literal. A pattern test on a variable (`name.includes(query)`) is
+/// a search a person types, not a record hidden by a pattern.
+fn has_literal(line: &str) -> bool {
+    // A regex literal with spaces in it (`/gift card/i`) is still one.
+    line.contains('"')
+        || line.contains('\'')
+        || line.contains('`')
+        || has_regex_literal(line)
+        || line.matches('/').count() >= 2
+}
+
 /// The lines a patch adds that hide or exclude a record by a pattern on
-/// its name or a guess from its shape (its schedule, its sessions) rather
-/// than its stable ID. Empty for a file the checks don't read.
+/// its name (a literal: a quoted word or a regex) or a guess from its shape
+/// (its schedule, its sessions) rather than its stable ID. A search on what
+/// a person typed and a rewrite of text (sanitizing, replacing) hide no
+/// record. Empty for a file the checks don't read. Which record the line
+/// hides is not read here: [`check`] keeps only the hunks about the record
+/// the ticket names.
 pub fn pattern_hides(path: &str, patch: &str) -> Vec<String> {
     if !is_code(path) {
         return Vec::new();
@@ -295,11 +427,13 @@ pub fn pattern_hides(path: &str, patch: &str) -> Vec<String> {
             // The hide is on the line, or on the next one (`if ...:` then
             // `continue`).
             let hidden = hides(l) || lines.get(i + 1).is_some_and(|n| hides(n));
+            let rewrite = TRANSFORM_WORDS.iter().any(|w| t.contains(w)) && !t.contains(".filter(");
+            let by_pattern = (PATTERN_WORDS.iter().any(|w| t.contains(w)) && has_literal(l))
+                || has_regex_literal(l);
             !comment
                 && hidden
-                && (PATTERN_WORDS.iter().any(|w| t.contains(w))
-                    || SHAPE_WORDS.iter().any(|w| t.contains(w))
-                    || has_regex_literal(l))
+                && !rewrite
+                && (by_pattern || SHAPE_WORDS.iter().any(|w| t.contains(w)))
                 && !compares_id(l)
         })
         .map(|(_, l)| l.trim().to_string())
@@ -326,10 +460,16 @@ fn has_regex_literal(line: &str) -> bool {
 
 /// Words a ticket uses to ask for a record to go away.
 const HIDE_ASKS: &[&str] = &[
-    "hide",
-    "remove",
-    "exclude",
-    "filter out",
+    " hide ",
+    " hides ",
+    " hiding ",
+    " hidden ",
+    " remove ",
+    " removed ",
+    " exclude ",
+    " excluded ",
+    " excluding ",
+    " filter out ",
     "should not show",
     "shouldn't show",
     "should not appear",
@@ -343,30 +483,172 @@ const HIDE_ASKS: &[&str] = &[
     "shows up",
 ];
 
-/// Whether the ticket names one specific record to hide or exclude: it
-/// asks for one to go away and names it (a quoted name, or an ID: a token
-/// with digits, or a `#`).
-pub fn names_a_record(ticket: &str) -> bool {
-    let t = ticket.to_ascii_lowercase();
-    if !HIDE_ASKS.iter().any(|w| t.contains(w)) {
-        return false;
+/// The record a ticket asks to hide: its quoted name, its ID, or both.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NamedRecord {
+    pub name: Option<String>,
+    pub id: Option<String>,
+}
+
+/// Words too common to tie a hunk to a record's name.
+const NAME_STOPWORDS: &[&str] = &[
+    "the", "and", "for", "from", "with", "item", "items", "record", "records", "list", "page",
+];
+
+impl NamedRecord {
+    /// How the record is named, for a finding's premise.
+    pub fn label(&self) -> String {
+        match (&self.name, &self.id) {
+            (Some(n), Some(i)) => format!("\"{n}\" ({i})"),
+            (Some(n), None) => format!("\"{n}\""),
+            (None, Some(i)) => i.clone(),
+            (None, None) => String::new(),
+        }
     }
-    let quoted = [('"', '"'), ('\u{201c}', '\u{201d}')]
+
+    /// Whether `text` (a hunk) is about this record: it carries its ID, or
+    /// a word of its name.
+    pub fn named_in(&self, text: &str) -> bool {
+        let t = text.to_ascii_lowercase();
+        if self
+            .id
+            .as_deref()
+            .is_some_and(|i| t.contains(&i.to_ascii_lowercase()))
+        {
+            return true;
+        }
+        self.name.as_deref().is_some_and(|n| {
+            n.to_ascii_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| w.chars().count() >= 3 && !NAME_STOPWORDS.contains(w))
+                .any(|w| t.contains(w))
+        })
+    }
+}
+
+/// The ticket's prose: no code (fenced blocks, inline spans), no links, no
+/// markdown heading or list marks. A PR description's `## Summary` or a
+/// `#123` reference names no record.
+fn prose(ticket: &str) -> String {
+    let mut out = String::new();
+    let mut fenced = false;
+    for line in ticket.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        let t = t.trim_start_matches(['#', '>', '-', '*', ' ']);
+        // Inline code spans are code, not the record's name.
+        let mut keep = String::new();
+        for (i, part) in t.split('`').enumerate() {
+            if i % 2 == 0 {
+                keep.push_str(part);
+            } else {
+                keep.push(' ');
+            }
+        }
+        let words: Vec<&str> = keep
+            .split_whitespace()
+            .filter(|w| !w.contains("://") && !w.starts_with("www."))
+            .collect();
+        out.push_str(&words.join(" "));
+        out.push('\n');
+    }
+    out
+}
+
+/// A token that reads as a record's ID: four or more characters with three
+/// digits or more. A ticket key (`ABC-123`), an issue or pull request
+/// reference (`#123`), a version (`1.2.3`), a date or a commit hash is not
+/// one.
+fn record_id(word: &str) -> Option<String> {
+    let w = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
+    if word.trim_start_matches(['(', '[']).starts_with('#') {
+        return None;
+    }
+    let digits = w.chars().filter(|c| c.is_ascii_digit()).count();
+    if w.chars().count() < 4 || digits < 3 || w.contains('.') || w.contains('/') {
+        return None;
+    }
+    // A ticket key: letters, a dash, digits.
+    if let Some((k, n)) = w.split_once('-') {
+        if !k.is_empty()
+            && k.chars().all(|c| c.is_ascii_alphabetic())
+            && !n.is_empty()
+            && n.chars().all(|c| c.is_ascii_digit())
+            && k.chars().any(|c| c.is_ascii_uppercase())
+        {
+            return None;
+        }
+    }
+    // A date (2026-12-17) or a commit hash.
+    if w.chars().all(|c| c.is_ascii_digit() || c == '-') && w.contains('-') {
+        return None;
+    }
+    if w.len() >= 7
+        && w.chars().all(|c| c.is_ascii_hexdigit())
+        && w.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    Some(w.to_string())
+}
+
+/// The first quoted name (2 to 60 characters) in a sentence.
+fn quoted_name(sentence: &str) -> Option<String> {
+    [('"', '"'), ('\u{201c}', '\u{201d}')]
         .iter()
-        .any(|(open, close)| {
-            ticket.split_once(*open).is_some_and(|(_, rest)| {
-                rest.find(*close)
-                    .is_some_and(|end| (2..=60).contains(&rest[..end].chars().count()))
+        .find_map(|(open, close)| {
+            let (_, rest) = sentence.split_once(*open)?;
+            let end = rest.find(*close)?;
+            let n = rest[..end].trim();
+            (2..=60).contains(&n.chars().count()).then(|| n.to_string())
+        })
+}
+
+/// The one record the ticket asks to hide or exclude: a sentence of its
+/// prose that asks for something to go away and names it there (a quoted
+/// name or an ID). `None` when no sentence does: a ticket about memoizing
+/// a list or cleaning text names no record to hide, even when it says
+/// "remove" somewhere and quotes something somewhere else.
+pub fn named_record(ticket: &str) -> Option<NamedRecord> {
+    let text = prose(ticket);
+    for sentence in text.split(['.', '!', '?', '\n', ';']) {
+        let words: String = sentence
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '\'' {
+                    c
+                } else {
+                    ' '
+                }
             })
-        });
-    let id = ticket.split_whitespace().any(|w| {
-        let w = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '#' && c != '_');
-        (w.starts_with('#') && w.len() > 1)
-            || (w.len() >= 4
-                && w.chars().filter(|c| c.is_ascii_digit()).count() >= 3
-                && w.chars().any(|c| c.is_ascii_alphanumeric()))
-    });
-    quoted || id
+            .collect();
+        let lower = format!(
+            " {} ",
+            words.split_whitespace().collect::<Vec<_>>().join(" ")
+        );
+        if !HIDE_ASKS.iter().any(|w| lower.contains(w)) {
+            continue;
+        }
+        let name = quoted_name(sentence);
+        let id = sentence.split_whitespace().find_map(record_id);
+        if name.is_some() || id.is_some() {
+            return Some(NamedRecord { name, id });
+        }
+    }
+    None
+}
+
+/// Whether the ticket names one specific record to hide or exclude
+/// ([`named_record`]).
+pub fn names_a_record(ticket: &str) -> bool {
+    named_record(ticket).is_some()
 }
 
 /// Words that put a data problem at its source.
@@ -398,12 +680,17 @@ pub struct Hit {
     pub path: String,
     /// The added line.
     pub line: String,
+    /// Why the change is in the rule's scope, in words: the fact a required
+    /// rule rests on (`review_rules::require`).
+    pub scope: String,
 }
 
 /// What the checks find in a diff (`files`: path, status, patch), with
 /// `ticket` the ticket's words and `plan` the planner's findings: page
-/// filters, pattern hides (only when the ticket names a record), and
-/// website exclusions the plan puts upstream (only when it does).
+/// filters (only in a hunk that fetches a page), pattern hides (only when
+/// the ticket names a record to hide and the hunk is about that record),
+/// and website exclusions the plan puts upstream (only when it does). A
+/// change outside every scope finds nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Found {
     pub page_filters: Vec<Hit>,
@@ -414,7 +701,7 @@ pub struct Found {
 /// Reads a diff for the three checks.
 pub fn check(files: &[(String, String, String)], ticket: &str, plan: &str) -> Found {
     let mut f = Found::default();
-    let named = names_a_record(ticket);
+    let named = named_record(ticket);
     let upstream = says_upstream(plan);
     for (path, status, patch) in files {
         if status == "removed" {
@@ -425,15 +712,30 @@ pub fn check(files: &[(String, String, String)], ticket: &str, plan: &str) -> Fo
             f.page_filters.push(Hit {
                 path: path.clone(),
                 line: l.clone(),
+                scope: "this hunk fetches one page of results and filters that page in code"
+                    .to_string(),
             });
         }
-        let hides = pattern_hides(path, patch);
-        if named {
-            for l in &hides {
-                f.pattern_hides.push(Hit {
-                    path: path.clone(),
-                    line: l.clone(),
-                });
+        // A pattern hide is in scope only in a hunk about the record the
+        // ticket asks to hide: a regex or a schedule check anywhere else
+        // hides nothing the ticket names.
+        let mut hides: Vec<String> = Vec::new();
+        if let Some(rec) = &named {
+            for h in hunks(patch).iter().filter(|h| rec.named_in(h)) {
+                for l in pattern_hides(path, h) {
+                    if hides.contains(&l) {
+                        continue;
+                    }
+                    f.pattern_hides.push(Hit {
+                        path: path.clone(),
+                        line: l.clone(),
+                        scope: format!(
+                            "the ticket asks to hide {}, and this hunk is about that record",
+                            rec.label()
+                        ),
+                    });
+                    hides.push(l);
+                }
             }
         }
         if upstream && is_frontend(path) {
@@ -449,10 +751,11 @@ pub fn check(files: &[(String, String, String)], ticket: &str, plan: &str) -> Fo
                 })
                 .map(|l| l.trim().to_string());
             if let Some(line) = line {
-                if !pages.contains(&line) && !(named && hides.contains(&line)) {
+                if !pages.contains(&line) && !hides.contains(&line) {
                     f.upstream.push(Hit {
                         path: path.clone(),
                         line,
+                        scope: "the planner's findings put this data problem upstream".to_string(),
                     });
                 }
             }
@@ -540,5 +843,115 @@ mod tests {
         );
         assert!(f.page_filters.is_empty());
         assert_eq!(f.upstream.len(), 1);
+    }
+
+    /// A pull request that memoizes a list to cut re-renders: its
+    /// description says "remove" and carries a heading and a reference, and
+    /// its diff filters by what a person types.
+    const MEMO_BODY: &str = "## Summary\nWrap `RosterTable` in `React.memo` and memoize the visible rows to remove extra re-renders when the parent ticks.\n\n## Testing\n- Profiled before and after (#4821)\n- Closes ENG-2041\n";
+    const MEMO_PATCH: &str = "@@ -12,9 +12,14 @@ export function RosterTable({ members, query, page }) {\n-  const rows = members.filter((m) => m.name.toLowerCase().includes(query.toLowerCase()));\n+  const rows = useMemo(\n+    () => members.filter((m) => m.name.toLowerCase().includes(query.toLowerCase())),\n+    [members, query],\n+  );\n+  const upcoming = useMemo(() => rows.filter((m) => m.schedule.length > 0), [rows]);\n   return <Table rows={upcoming} page={page} limit={25} />;\n }\n";
+
+    /// A pull request that cleans word-processor markup out of
+    /// descriptions while mapping records.
+    const SANITIZE_BODY: &str = "Descriptions pasted from a word processor carry \"MsoNormal\" classes and empty paragraphs. Strip that markup while mapping lessons so the page renders clean text.";
+    const SANITIZE_PATCH: &str = "@@ -30,6 +30,15 @@ def to_lesson(raw):\n+def clean_description(html):\n+    if not html:\n+        return \"\"\n+    html = re.sub(r'\\sclass=\"?Mso[^\" >]*\"?', \"\", html)\n+    html = re.sub(r\"<o:p>\\s*</o:p>\", \"\", html, flags=re.I)\n+    return html.strip()\n+\n+def keep_classes(node):\n+    return [c for c in node[\"class\"] if not c.lower().startswith(\"mso\")]\n+\n def to_lesson(raw):\n     return {\n-        \"description\": raw[\"description\"],\n+        \"description\": clean_description(raw[\"description\"]),\n     }\n";
+
+    fn diff(path: &str, patch: &str) -> Vec<(String, String, String)> {
+        vec![(path.to_string(), "modified".to_string(), patch.to_string())]
+    }
+
+    #[test]
+    fn a_memoized_list_is_outside_every_rule() {
+        assert_eq!(named_record(MEMO_BODY), None);
+        assert_eq!(
+            check(
+                &diff("web/src/components/RosterTable.tsx", MEMO_PATCH),
+                MEMO_BODY,
+                ""
+            ),
+            Found::default()
+        );
+    }
+
+    #[test]
+    fn a_sanitizer_is_outside_every_rule() {
+        // It quotes a class name, but no sentence asks to hide a record.
+        assert_eq!(named_record(SANITIZE_BODY), None);
+        assert_eq!(
+            check(&diff("sync/lessons.py", SANITIZE_PATCH), SANITIZE_BODY, ""),
+            Found::default()
+        );
+        // Rewriting text hides no record, under any ticket.
+        let rewrite =
+            "@@ -1,2 +1,3 @@\n+    html = re.sub(r\"<o:p>\\s*</o:p>\", \"\", html, flags=re.I)\n";
+        assert!(pattern_hides("sync/lessons.py", rewrite).is_empty());
+    }
+
+    #[test]
+    fn a_pattern_hide_in_a_hunk_about_another_thing_is_out_of_scope() {
+        // The ticket names a record, and the diff has a pattern filter, but
+        // not on that record.
+        let ticket = "The \"Gift card\" item shows up in the class list. It should not show.";
+        let patch =
+            "@@ -1,2 +1,3 @@\n+const staff = people.filter((p) => !/contractor/i.test(p.role));\n";
+        assert_eq!(
+            check(&diff("web/src/staff.tsx", patch), ticket, ""),
+            Found::default()
+        );
+    }
+
+    #[test]
+    fn a_named_record_hidden_by_a_name_regex_is_in_scope() {
+        let ticket = "The \"Gift card\" item shows up in the class list. It should not show.";
+        let patch =
+            "@@ -1,2 +1,3 @@\n+const shown = items.filter((i) => !/gift card/i.test(i.name));\n";
+        let f = check(&diff("web/src/list.tsx", patch), ticket, "");
+        assert_eq!(f.pattern_hides.len(), 1);
+        assert!(
+            f.pattern_hides[0].scope.contains("\"Gift card\""),
+            "{:?}",
+            f
+        );
+        assert!(f.page_filters.is_empty() && f.upstream.is_empty());
+    }
+
+    #[test]
+    fn what_names_a_record_and_what_does_not() {
+        assert_eq!(
+            named_record("Hide vendor item 48213 from the schedule"),
+            Some(NamedRecord {
+                name: None,
+                id: Some("48213".into())
+            })
+        );
+        // A heading, an issue reference, a ticket key, a date and a commit
+        // hash name no record.
+        assert_eq!(
+            named_record("## Remove\nRemove the flicker (#1234, ENG-5521, 2026-12-01, 9f3c2a1b)"),
+            None
+        );
+        // "remove" in one sentence and a quote in another: no record.
+        assert_eq!(
+            named_record("Remove extra re-renders. The header says \"Roster\"."),
+            None
+        );
+        // A quote inside inline code is code.
+        assert_eq!(named_record("Remove the `\"Roster\"` re-render"), None);
+    }
+
+    #[test]
+    fn every_rule_states_when_it_applies() {
+        for r in RULES {
+            assert!(!r.applies_when.is_empty(), "{}", r.title);
+            assert_eq!(applies_when(r.title), Some(r.applies_when));
+        }
+        assert!(REVIEW_RULE.contains("says nothing"));
+    }
+
+    #[test]
+    fn a_filter_far_from_the_fetch_is_not_a_page_filter() {
+        // The file paginates in one hunk and filters a local list in another.
+        let patch = "@@ -1,3 +1,3 @@\n const res = await fetch(`/api/a?page=${p}`);\n@@ -40,2 +40,3 @@ function Legend() {\n+  const rows = list.filter((r) => r.visible);\n";
+        assert!(page_filters("web/src/pages/a.tsx", patch).is_empty());
     }
 }

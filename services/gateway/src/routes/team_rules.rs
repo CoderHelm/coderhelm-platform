@@ -118,6 +118,10 @@ pub struct NewRule {
     pub text: String,
     #[serde(default)]
     pub repos: Vec<String>,
+    /// When the rule applies, in words; left out, it is read from the
+    /// rule's own words (`team_rules::scope_of`).
+    #[serde(default)]
+    pub applies_when: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -160,8 +164,13 @@ pub fn planned(
             already.push(k.clone());
             continue;
         }
+        let applies_when = match r.applies_when.as_deref().map(tr::clean) {
+            Some(w) if !w.is_empty() => w,
+            _ => tr::scope_of(&text),
+        };
         new.push(TeamRule {
             id: tr::new_id(),
+            applies_when,
             text,
             repos,
             status: tr::KEPT.into(),
@@ -263,6 +272,8 @@ pub async fn update(
         if t.is_empty() {
             return Err(refused(StatusCode::BAD_REQUEST, "A rule needs words."));
         }
+        // New words, new scope: read again from them.
+        r.applies_when = tr::scope_of(&t);
         r.text = t;
     }
     if let Some(repos) = body.repos.as_deref() {
@@ -332,22 +343,27 @@ mod tests {
             NewRule {
                 text: "- Exclude vendor records by program ID".into(),
                 repos: vec![],
+                applies_when: None,
             },
             NewRule {
                 text: "keep descriptions SHORT".into(),
                 repos: vec![],
+                applies_when: None,
             },
             NewRule {
                 text: "Exclude vendor records by program ID".into(),
                 repos: vec![],
+                applies_when: None,
             },
             NewRule {
                 text: "Only filter in web for how it shows things".into(),
                 repos: vec![],
+                applies_when: None,
             },
             NewRule {
                 text: "  ".into(),
                 repos: vec![],
+                applies_when: None,
             },
         ];
         let scopes = vec![
@@ -372,5 +388,34 @@ mod tests {
         assert_eq!(new[0].source.kind, "chat");
         assert_eq!(new[0].status, tr::KEPT);
         assert_eq!(new[1].repos, vec!["acme/web".to_string()]);
+    }
+
+    #[test]
+    fn a_saved_rule_keeps_when_it_applies() {
+        let body = vec![
+            NewRule {
+                text: "When a ticket names a record to hide, hide it by its stable ID.".into(),
+                repos: vec![],
+                applies_when: None,
+            },
+            NewRule {
+                text: "Hide records by their stable ID.".into(),
+                repos: vec![],
+                applies_when: Some("a change hides a record a ticket names".into()),
+            },
+        ];
+        let (new, _) = planned(
+            &body,
+            vec![vec![], vec![]],
+            &[],
+            &tr::Source::default(),
+            "dana@example.com",
+            "now",
+        );
+        assert_eq!(new[0].applies_when, "a ticket names a record to hide");
+        assert_eq!(
+            new[1].applies_when,
+            "a change hides a record a ticket names"
+        );
     }
 }

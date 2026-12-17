@@ -79,6 +79,12 @@ pub struct TeamRule {
     /// The repositories it holds in (`owner/name`); empty for every one.
     #[serde(default)]
     pub repos: Vec<String>,
+    /// When it applies: what a change must do for the rule to say anything
+    /// about it, set when the rule is learned ([`scope_of`]). Empty: the
+    /// rule's own subject is its scope. Either way a change that does none
+    /// of it gets nothing from the rule ([`SCOPE_RULE`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub applies_when: String,
     /// [`KEPT`], [`PROPOSED`] or [`DISMISSED`].
     pub status: String,
     pub source: Source,
@@ -238,6 +244,88 @@ pub fn clean(text: &str) -> String {
     crate::truncate_str(&one, MAX_RULE_CHARS).trim().to_string()
 }
 
+// ── When a rule applies ────────────────────────────────────────────────────
+
+/// What every agent reading the team's rules is told about their scope: a
+/// rule is about one kind of change, and says nothing about any other.
+pub const SCOPE_RULE: &str = "Each rule applies only to a change that does what the rule is \
+     about (its \"applies when\", or the rule's own subject). Decide that from the diff first: \
+     when the change does none of it, the rule raises nothing, and a rule never blocks a change \
+     outside its scope.";
+
+/// Words that open the condition a rule holds under.
+const WHEN_WORDS: &[&str] = &[
+    "whenever",
+    "when",
+    "if",
+    "before",
+    "after",
+    "for any",
+    "for every",
+    "for each",
+];
+
+/// The scope a rule states, set when the rule is learned: the condition it
+/// names ("When a ticket names a record to hide, ..." gives "a ticket names
+/// a record to hide"; "Use the shared client for calls to the billing API"
+/// gives "calls to the billing API"). Empty when the rule names none: its
+/// own subject is then its scope.
+pub fn scope_of(text: &str) -> String {
+    let t = text.trim();
+    let lower = t.to_ascii_lowercase();
+    let ends = |rest: &str| -> String {
+        let cut = rest
+            .find([',', ';', ':', '.'])
+            .or_else(|| rest.to_ascii_lowercase().find(" then "))
+            .unwrap_or(rest.len());
+        rest[..cut].trim().to_string()
+    };
+    // "When X, do Y": the clause before the first comma.
+    for w in WHEN_WORDS {
+        if lower.starts_with(&format!("{w} ")) {
+            let c = ends(&t[w.len() + 1..]);
+            if c.split_whitespace().count() >= 2 {
+                return c;
+            }
+        }
+    }
+    // "Do Y when X" / "Do Y for calls to X": the clause after the word.
+    for w in WHEN_WORDS
+        .iter()
+        .chain(["for calls to", "in files", "on pages"].iter())
+    {
+        if let Some(at) = lower.find(&format!(" {w} ")) {
+            let start = if w.starts_with("for calls")
+                || w.starts_with("in files")
+                || w.starts_with("on pages")
+            {
+                at + 1
+            } else {
+                at + w.len() + 2
+            };
+            let c = ends(&t[start..]);
+            if c.split_whitespace().count() >= 2 {
+                return c;
+            }
+        }
+    }
+    String::new()
+}
+
+/// A rule as an agent reads it: its text, and when it applies when it says.
+fn line(r: &TeamRule) -> String {
+    let scope = if r.applies_when.trim().is_empty() {
+        scope_of(&r.text)
+    } else {
+        r.applies_when.trim().to_string()
+    };
+    if scope.is_empty() {
+        format!("- {}", r.text.trim())
+    } else {
+        format!("- {} (applies when: {scope})", r.text.trim())
+    }
+}
+
 // ── What agents read ───────────────────────────────────────────────────────
 
 /// The kept rules for one scope as instructions text: `None` for the
@@ -246,16 +334,16 @@ pub fn section(rules: &[TeamRule], repo: Option<&str>) -> String {
     let lines: Vec<String> = rules
         .iter()
         .filter(|r| r.kept() && r.holds_in(repo))
-        .map(|r| format!("- {}", r.text.trim()))
+        .map(line)
         .collect();
     if lines.is_empty() {
         return String::new();
     }
     let head = match repo {
-        None => "Rules your team stated for every repository:".to_string(),
-        Some(r) => format!("Rules your team stated for {r}:"),
+        None => "Rules your team stated for every repository".to_string(),
+        Some(r) => format!("Rules your team stated for {r}"),
     };
-    format!("{head}\n{}", lines.join("\n"))
+    format!("{head}. {SCOPE_RULE}\n{}", lines.join("\n"))
 }
 
 /// An instructions text with the kept rules of its scope after it: `sk` is
@@ -290,6 +378,9 @@ pub struct Proposal {
     pub text: String,
     /// The repositories it names (`owner/name`); empty for every one.
     pub repos: Vec<String>,
+    /// When it applies ([`scope_of`]); empty: its own subject.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub applies_when: String,
 }
 
 /// Words that make a statement hold from now on.
@@ -589,6 +680,7 @@ pub fn from_chat(message: &str, repos: &[String]) -> Vec<Proposal> {
         }
         out.push(Proposal {
             repos: named_repos(&text, repos),
+            applies_when: scope_of(&text),
             text,
         });
         if out.len() >= MAX_PER_SAVE {
@@ -855,14 +947,14 @@ mod tests {
             rule("Dismissed.", &["acme/web"], DISMISSED),
         ];
         let g = with_rules("INSTRUCTIONS#GLOBAL", "Use tabs.", &rules);
-        assert!(g.starts_with(
-            "Use tabs.\n\nRules your team stated for every repository:\n- Keep descriptions short."
-        ));
+        assert!(g.starts_with(&format!(
+            "Use tabs.\n\nRules your team stated for every repository. {SCOPE_RULE}\n- Keep descriptions short."
+        )));
         assert!(!g.contains("Proposed only") && !g.contains("vendor"));
         let d = with_rules("INSTRUCTIONS#REPO#acme/data-sync", "", &rules);
         assert_eq!(
             d,
-            "Rules your team stated for acme/data-sync:\n- Exclude vendor records by program ID."
+            format!("Rules your team stated for acme/data-sync. {SCOPE_RULE}\n- Exclude vendor records by program ID.")
         );
         assert_eq!(with_rules("INSTRUCTIONS#REPO#acme/web", "x", &rules), "x");
         assert_eq!(with_rules("VOICE#GLOBAL", "v", &rules), "v");
@@ -885,5 +977,49 @@ mod tests {
     fn clean_strips_markers_and_caps_length() {
         assert_eq!(clean("  - Use   tabs  "), "Use tabs");
         assert_eq!(clean(&"a".repeat(2000)).len(), MAX_RULE_CHARS);
+    }
+
+    #[test]
+    fn a_rule_learned_with_a_condition_keeps_it_as_its_scope() {
+        assert_eq!(
+            scope_of("When a ticket names a record to hide, hide it by its stable ID, never by a name pattern."),
+            "a ticket names a record to hide"
+        );
+        assert_eq!(
+            scope_of("Hide a record by its ID when the ticket names the record to hide."),
+            "the ticket names the record to hide"
+        );
+        assert_eq!(
+            scope_of("Use the shared client for calls to the billing API."),
+            "for calls to the billing API"
+        );
+        assert_eq!(scope_of("Keep descriptions short."), "");
+        // Chat keeps the scope with the rule.
+        let found = from_chat(
+            "From now on, when a ticket names a record to hide, hide it by its ID.",
+            &repos(),
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].applies_when, "a ticket names a record to hide");
+    }
+
+    #[test]
+    fn agents_read_each_rule_with_when_it_applies_and_that_it_says_nothing_outside() {
+        let mut r = rule(
+            "A record the ticket names is hidden by its stable ID, never by a name pattern.",
+            &[],
+            KEPT,
+        );
+        r.applies_when =
+            "the ticket asks to hide a record it names, and the change hides it".into();
+        let s = section(&[r], None);
+        assert!(s.contains(SCOPE_RULE), "{s}");
+        assert!(
+            s.contains("(applies when: the ticket asks to hide a record it names, and the change hides it)"),
+            "{s}"
+        );
+        // A rule kept before scopes existed reads its scope from its words.
+        let old = rule("When a list is paginated, filter in the query.", &[], KEPT);
+        assert!(section(&[old], None).contains("(applies when: a list is paginated)"));
     }
 }
