@@ -27,6 +27,9 @@ pub struct ModelProvider {
     /// what the team allows (`common::rewards::models`). Set once the
     /// review's strategy is picked; never outside the allowed set.
     pub review_override: Option<String>,
+    /// The team's planning model (Settings, AI models, Planning): every pass
+    /// that writes or revises a plan runs on it (`common::plan_model`).
+    pub plan_model: String,
     /// Counts this team's model calls (set by `load_for_team`). Required:
     /// there is no provider, so no client, whose calls go uncounted.
     pub meter: common::usage::UsageMeter,
@@ -132,6 +135,11 @@ impl ModelProvider {
             .filter(|m| !m.trim().is_empty())
             .map(|m| common::model_ids::current(m).to_string())
             .unwrap_or_else(|| "claude-opus-5-5".to_string());
+        let plan_model = common::plan_model::chosen(
+            item.get("plan_model")
+                .and_then(|v| v.as_s().ok())
+                .map(String::as_str),
+        );
         let review_route = ReviewRoute::parse(
             item.get("review_model_route")
                 .and_then(|v| v.as_s().ok())
@@ -153,6 +161,7 @@ impl ModelProvider {
             heavy_model_chosen,
             review_route,
             review_override: None,
+            plan_model,
             meter: common::usage::UsageMeter::dynamo(dynamo.clone(), &analytics_table, team_id),
             scope: super::policy::PolicyScope {
                 team: team_id.to_string(),
@@ -222,6 +231,18 @@ impl ModelProvider {
     /// (`passes::replay`) gates any change here.
     pub fn judgment_model_id(&self) -> &str {
         self.heavy_model_id()
+    }
+
+    /// The planning model: the team's own choice, else the best model
+    /// (`common::plan_model`). Never chosen by the earned budget.
+    pub fn plan_model_id(&self) -> &str {
+        &self.plan_model
+    }
+
+    /// The models a plan tries in order when the key refuses one: the
+    /// planning model first, never a model the team can't pick.
+    pub fn plan_ladder(&self) -> Vec<String> {
+        common::plan_model::ladder(&self.plan_model, &self.heavy_model)
     }
 
     /// What the team's settings say, for the allocator's model choice.
@@ -786,6 +807,7 @@ mod client_tests {
             heavy_model_chosen: chosen,
             review_route: ReviewRoute::Strongest,
             review_override: None,
+            plan_model: common::plan_model::BEST.into(),
             meter: common::usage::UsageMeter::memory("t").0,
             scope: Default::default(),
         }

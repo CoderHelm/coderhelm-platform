@@ -984,7 +984,8 @@ pub const TOOLS: &[Tool] = &[
                     "start_after": { "type": "string", "description": "Start only after this ticket, such as ACME-9." },
                     "condition": { "type": "string", "enum": ["merged", "on_staging", "in_production"], "description": "How far start_after must get first: merged (default), on_staging or in_production." },
                     "start_now": { "type": "boolean", "description": "Start now, removing the order rules that hold it. Not with start_after." },
-                    "where": { "type": "string", "enum": ["local", "cloud"], "description": "Where this one ticket runs: local (the person's own machine, when its runner is on) or cloud. Leave out for the person's usual choice." }
+                    "where": { "type": "string", "enum": ["local", "cloud"], "description": "Where this one ticket runs: local (the person's own machine, when its runner is on) or cloud. Leave out for the person's usual choice." },
+                    "plan_on": { "type": "string", "enum": ["mac", "cloud"], "description": "Where this ticket's plan is written: mac (the person's own machine, when it is set up) or cloud. Leave out for their Plan on this Mac too setting." }
                 }),
                 &["key"],
             )
@@ -2482,6 +2483,9 @@ async fn for_you_give(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
     }
     if let Some(w) = arg(args, "where") {
         body["where"] = json!(w);
+    }
+    if let Some(p) = arg(args, "plan_on") {
+        body["plan_on"] = json!(p);
     }
     call(api, c, Method::POST, "/api/foryou/give", Some(body))
         .await

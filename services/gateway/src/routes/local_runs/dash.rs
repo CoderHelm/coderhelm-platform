@@ -224,6 +224,7 @@ pub fn machine_view(d: &Device, member_live: bool, works: &[Work], t_now: i64) -
         suggestions: beat.suggestions.clone(),
         projects: beat.projects.clone(),
         notes: beat.notes.iter().cloned().map(|n| n.said()).collect(),
+        plan_folder: beat.plan_folder.clone(),
     }
 }
 
@@ -642,6 +643,23 @@ pub fn settings_invalid(set: &PersonSettings) -> Option<&'static str> {
     if !(1..=3).contains(&set.slots) {
         return Some("Run 1 to 3 tickets at a time.");
     }
+    // A model the person picks for their machine: the team's, or one a
+    // team may pick (their own Claude plan decides the rest on the machine).
+    let model_ok = |m: &str| {
+        let m = m.trim();
+        m.is_empty() || m == runner_api::plan_here::TEAM_MODEL || common::model_ids::is_selectable(m)
+    };
+    if !model_ok(&set.plan_model) || !model_ok(&set.code_model) {
+        return Some("Pick the team's model or one from the list.");
+    }
+    if set.plan_folder.len() > 10
+        || set.plan_folder.values().any(|p| {
+            let p = p.trim();
+            p.len() > 400 || !(p.starts_with('/') || p.starts_with('~'))
+        })
+    {
+        return Some("A plan folder is a full path, such as ~/code.");
+    }
     if set.repos.len() > 200 || set.repos.iter().any(|r| r.len() > 200 || !r.contains('/')) {
         return Some("Repositories are written as owner/name.");
     }
@@ -739,6 +757,7 @@ pub async fn save_settings(
         || !set.services.is_empty()
         || !set.my_dev_database.is_empty()
         || !set.projects.is_empty()
+        || !set.plan_folder.is_empty()
     {
         let mine: BTreeSet<String> = tables(&state)
             .devices(&claims.team_id)
@@ -754,6 +773,7 @@ pub async fn save_settings(
         set.services.retain(|k, _| mine.contains(k));
         set.my_dev_database.retain(|k, _| mine.contains(k));
         set.projects.retain(|k, _| mine.contains(k));
+        set.plan_folder.retain(|k, _| mine.contains(k));
     }
     let expect = if_match(&headers).unwrap_or(set.version);
     let t = tables(&state);

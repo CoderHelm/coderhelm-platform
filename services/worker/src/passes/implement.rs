@@ -1090,6 +1090,21 @@ pub async fn run(
         None => None,
     };
     let model_id = provider.implement_model_for(chosen_model.as_deref(), complexity);
+    // The run page says which model coded, and when it isn't the route's
+    // own model for this kind of ticket, why.
+    if let Some(rid) = run_id {
+        let route = provider.implement_model_id(complexity);
+        let note = if model_id != route {
+            format!(
+                "Coded with {} instead of {}: a model strategy CoderHelm is measuring on this kind of work",
+                common::local_runs::api::plan_here::short_name(model_id),
+                common::local_runs::api::plan_here::short_name(route)
+            )
+        } else {
+            String::new()
+        };
+        record_coded_with(state, &msg.team_id, rid, model_id, &note).await;
+    }
     let opts = llm::ConverseOptions {
         max_turns: match complexity {
             "simple" => 40,
@@ -5851,4 +5866,20 @@ mod log_outcome_tests {
             OutcomeStatus::Ok
         );
     }
+}
+
+/// Records which model wrote a run's code in the cloud, for the run page.
+async fn record_coded_with(state: &WorkerState, team: &str, run_id: &str, model: &str, note: &str) {
+    let _ = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", super::attr_s(team))
+        .key("run_id", super::attr_s(run_id))
+        .condition_expression("attribute_exists(run_id)")
+        .update_expression("SET coded_with = :m, code_model_note = :n")
+        .expression_attribute_values(":m", super::attr_s(model))
+        .expression_attribute_values(":n", super::attr_s(note))
+        .send()
+        .await;
 }

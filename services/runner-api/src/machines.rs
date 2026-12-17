@@ -194,6 +194,10 @@ pub struct Machine {
     /// each with what to do. Shown to the machine's person only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<MachineNote>,
+    /// Where plans run on this machine, as the person reads it (`~/code`),
+    /// from its last heartbeat (`poll::PollRequest::plan_folder`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan_folder: String,
 }
 
 /// One thing the runner noticed about its machine, as a kind and a short

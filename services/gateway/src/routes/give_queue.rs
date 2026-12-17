@@ -500,6 +500,10 @@ pub struct StartBody {
     /// 1 (the default): one after the other; 2: two at a time.
     #[serde(default)]
     pub parallel: Option<u8>,
+    /// Where the tickets' plans are written (`mac` or `cloud`); absent:
+    /// each person's "Plan on this Mac too".
+    #[serde(default)]
+    pub plan_on: Option<String>,
 }
 
 /// POST /api/navigator/give-all
@@ -601,11 +605,12 @@ pub async fn start(
     }
     // Then each give, the way For you gives one (four at a time).
     use futures::StreamExt;
+    let plan_on = body.plan_on.clone();
     let gives: Vec<(String, Result<(), String>)> = futures::stream::iter(keys.clone())
         .map(|key| {
-            let (state, claims) = (state.clone(), claims.clone());
+            let (state, claims, plan_on) = (state.clone(), claims.clone(), plan_on.clone());
             async move {
-                let r = give_one(&state, &claims, &key).await;
+                let r = give_one(&state, &claims, &key, plan_on.as_deref()).await;
                 (key, r)
             }
         })
@@ -742,13 +747,19 @@ async fn undo_rules(rules: &dyn RuleStore, team: &str, by: &str) {
 
 /// One give, as For you makes it. Already CoderHelm's counts as given (a
 /// re-click never gives twice: the give and `ticket_lock` refuse a second).
-async fn give_one(state: &Arc<AppState>, claims: &Claims, key: &str) -> Result<(), String> {
+async fn give_one(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    key: &str,
+    plan_on: Option<&str>,
+) -> Result<(), String> {
     let body = super::foryou_give::GiveBody {
         key: key.to_string(),
         plan_first: false,
         start_after: None,
         start_now: false,
         run_where: None,
+        plan_on: plan_on.map(str::to_string),
     };
     match super::foryou_give::give(State(state.clone()), Extension(claims.clone()), Json(body))
         .await

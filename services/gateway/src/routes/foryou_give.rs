@@ -222,6 +222,11 @@ pub struct GiveBody {
     /// the assignee may pick it) or `cloud`. Absent: the usual rule.
     #[serde(default, rename = "where")]
     pub run_where: Option<String>,
+    /// Where this ticket's plan is written: `mac` (its assignee's machine,
+    /// only the assignee may pick it) or `cloud`. Absent: the person's
+    /// "Plan on this Mac too".
+    #[serde(default)]
+    pub plan_on: Option<String>,
 }
 
 /// POST /api/foryou/give — start CoderHelm on one of your sprint tickets.
@@ -239,6 +244,13 @@ pub async fn give(
         .is_some_and(|w| !matches!(w, "local" | "cloud"))
     {
         return Err(refuse(StatusCode::BAD_REQUEST, "Where is local or cloud."));
+    }
+    if body
+        .plan_on
+        .as_deref()
+        .is_some_and(|p| runner_api::plan_here::PlanOn::parse(p).is_none())
+    {
+        return Err(refuse(StatusCode::BAD_REQUEST, "Plan on is mac or cloud."));
     }
     let (_, account, r) = own_ticket(&state, &claims, &key).await?;
     // A run already working on it: nothing doubles.
@@ -349,8 +361,16 @@ pub async fn give(
     };
     // The one-off choice of where it runs, read when its Jira event starts
     // the run (the ticket is the giver's own: they are its assignee).
-    if let Some(w) = body.run_where.as_deref() {
-        super::local_runs::remember_give_route(&state, team, &key, &claims.sub, w).await;
+    if body.run_where.is_some() || body.plan_on.is_some() {
+        super::local_runs::remember_give_route(
+            &state,
+            team,
+            &key,
+            &claims.sub,
+            body.run_where.as_deref().unwrap_or(""),
+            body.plan_on.as_deref(),
+        )
+        .await;
     }
     // The run reads the order when it starts, which is after this.
     give_start::links_ignored(&state, team, &changed.change).await;

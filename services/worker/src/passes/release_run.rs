@@ -965,6 +965,7 @@ pub fn ticket_of_run(
         new_run_id: Some(run_id.to_string()),
         assignee_id: None,
         route_override: None,
+        plan_on: None,
         followup_of: None,
         after_merge: false,
         merged_note: None,

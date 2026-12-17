@@ -5042,6 +5042,7 @@ async fn fix_context(
         new_run_id: None,
         assignee_id: None,
         route_override: None,
+        plan_on: None,
         followup_of: None,
         after_merge: false,
         merged_note: common::merged_ticket::note_of(run_record),

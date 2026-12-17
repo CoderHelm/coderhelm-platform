@@ -97,6 +97,7 @@ pub(crate) fn limits(
         wall_minutes: p.wall_minutes,
         stall_minutes: p.stall_minutes,
         model: String::new(),
+        fallback_models: Vec::new(),
         commands,
     }
 }
@@ -292,6 +293,7 @@ async fn offer(
         // Set at claim time, from the team's data block and the person's
         // choice for the machine that claims it.
         my_db: None,
+        plan_prompt: None,
     };
     // What the round knows of the brain: the plan's reasons from the
     // planner's own words, lessons, skills, the map and memories.

@@ -3837,7 +3837,7 @@ async fn run_passes(
             plan::mark_plan_run(state, msg, run_id).await;
             plan
         } else {
-            plan::run(
+            match plan::run(
                 state,
                 msg,
                 &github,
@@ -3849,10 +3849,19 @@ async fn run_passes(
                 &history,
                 settled_repo,
             )
-            .await?
+            .await
+            {
+                Ok(p) => p,
+                // The person's machine writes the plan: this step ends here.
+                Err(e) if local_run::plan_here::offered(e.as_ref()) => {
+                    close_memory(state, agent_memory.take()).await;
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
         }
     } else {
-        plan::run(
+        match plan::run(
             state,
             msg,
             &github,
@@ -3864,8 +3873,21 @@ async fn run_passes(
             &history,
             settled_repo,
         )
-        .await?
+        .await
+        {
+            Ok(p) => p,
+            // The person's machine writes the plan: this step ends here.
+            Err(e) if local_run::plan_here::offered(e.as_ref()) => {
+                close_memory(state, agent_memory.take()).await;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
     };
+    // Planned for this run: a plan written again in this step (a switch
+    // of repository, a file mismatch) is written here, never offered to a
+    // machine again (`local_run::plan_here`).
+    msg.plan_on = Some(local_run::plan_here::PLANNED.to_string());
     if !resumed_plan {
         write_pass_trace(
             state,

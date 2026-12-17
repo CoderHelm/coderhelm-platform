@@ -17,6 +17,7 @@ pub(crate) mod hand_off;
 pub(crate) mod land;
 pub(crate) mod merge_rule;
 pub(crate) mod own_setup;
+pub(crate) mod plan_here;
 pub(crate) mod tick;
 
 use aws_sdk_dynamodb::types::AttributeValue;

@@ -32,6 +32,7 @@ pub mod mcp;
 mod notify_e2e;
 #[cfg(test)]
 pub mod openapi;
+pub mod plan_on;
 pub mod review_rules;
 pub mod runner;
 pub mod session;
@@ -73,6 +74,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "evidence::evidence",
     ),
     ("POST", "/runner/runs/:run_id/finish", "runner::finish"),
+    ("POST", "/runner/runs/:run_id/plan", "plan_on::plan"),
     (
         "POST",
         "/runner/runs/:run_id/takeover",
@@ -119,6 +121,11 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/local-runs/kill", "dash::kill"),
     ("GET", "/runs/:run_id/local", "dash::run_local"),
     ("POST", "/runs/:run_id/local/where", "dash::run_where"),
+    (
+        "POST",
+        "/runs/:run_id/local/plan-on",
+        "plan_on::run_plan_on",
+    ),
     (
         "POST",
         "/runs/:run_id/local/follow-up",
@@ -435,6 +442,7 @@ pub async fn remember_give_route(
     ticket: &str,
     owner: &str,
     route: &str,
+    plan_on: Option<&str>,
 ) {
     use aws_sdk_dynamodb::types::AttributeValue as A;
     let r = state
@@ -446,6 +454,15 @@ pub async fn remember_give_route(
         .item("owner", A::S(owner.to_string()))
         .item("route", A::S(route.to_string()))
         .item(
+            "plan_on",
+            A::S(
+                plan_on
+                    .and_then(runner_api::plan_here::PlanOn::parse)
+                    .map(|p| p.as_str().to_string())
+                    .unwrap_or_default(),
+            ),
+        )
+        .item(
             "ttl",
             A::N((now() + common::foryou::GIVE_WINDOW_SECS).to_string()),
         )
@@ -456,12 +473,12 @@ pub async fn remember_give_route(
     }
 }
 
-/// The give's choice for `ticket`, taken once: `(owner, route)`.
+/// The give's choice for `ticket`, taken once: `(owner, route, plan_on)`.
 pub async fn take_give_route(
     state: &AppState,
     team: &str,
     ticket: &str,
-) -> Option<(String, String)> {
+) -> Option<(String, String, String)> {
     use aws_sdk_dynamodb::types::AttributeValue as A;
     let r = state
         .dynamo
@@ -485,7 +502,7 @@ pub async fn take_give_route(
         .and_then(|v| v.as_n().ok())
         .and_then(|n| n.parse().ok())
         .unwrap_or(0);
-    (ttl >= now()).then(|| (g("owner"), g("route")))
+    (ttl >= now()).then(|| (g("owner"), g("route"), g("plan_on")))
 }
 
 /// The member a tracker account is linked to (a proven link), as
@@ -533,19 +550,33 @@ pub async fn member_of_jira_account(state: &AppState, team: &str, account: &str)
     }
 }
 
-/// The ticket's assignee as a member, and the give's one-off route (a
-/// `local` choice only when the giver is the assignee).
+/// The ticket's assignee as a member, the give's one-off route (a
+/// `local` choice only when the giver is the assignee) and its one-off
+/// choice of where the plan is written (`plan_on_for`).
 pub async fn ticket_route(
     state: &AppState,
     team: &str,
     ticket: &str,
     assignee_account: &str,
-) -> (Option<String>, Option<String>) {
+) -> (Option<String>, Option<String>, Option<String>) {
     let assignee = member_of_jira_account(state, team, assignee_account).await;
-    let route = take_give_route(state, team, ticket)
-        .await
-        .and_then(|(owner, route)| route_override_for(&owner, &route, assignee.as_deref()));
-    (assignee, route)
+    let Some((owner, route, plan_on)) = take_give_route(state, team, ticket).await else {
+        return (assignee, None, None);
+    };
+    let over = route_override_for(&owner, &route, assignee.as_deref());
+    let plan = plan_on_for(&owner, &plan_on, assignee.as_deref());
+    (assignee, over, plan)
+}
+
+/// A give's plan choice as the run takes it: `cloud` from anyone, `mac`
+/// only from the assignee (nothing runs on a person's machine unasked).
+pub fn plan_on_for(owner: &str, plan_on: &str, assignee: Option<&str>) -> Option<String> {
+    use runner_api::plan_here::PlanOn;
+    match PlanOn::parse(plan_on)? {
+        PlanOn::Cloud => Some("cloud".into()),
+        PlanOn::Mac if assignee == Some(owner) => Some("mac".into()),
+        PlanOn::Mac => None,
+    }
 }
 
 /// A give's route as the run takes it: `cloud` from anyone who gave it,
@@ -562,6 +593,23 @@ pub fn route_override_for(owner: &str, route: &str, assignee: Option<&str>) -> O
 }
 
 pub type Shared = Arc<AppState>;
+
+#[cfg(test)]
+mod plan_on_tests {
+    use super::plan_on_for;
+
+    #[test]
+    fn a_give_plans_on_the_mac_only_for_its_own_assignee() {
+        let dana = "USER#dana";
+        assert_eq!(plan_on_for(dana, "mac", Some(dana)).as_deref(), Some("mac"));
+        assert_eq!(plan_on_for("USER#sam", "mac", Some(dana)), None);
+        assert_eq!(
+            plan_on_for("USER#sam", "cloud", Some(dana)).as_deref(),
+            Some("cloud")
+        );
+        assert_eq!(plan_on_for(dana, "", Some(dana)), None);
+    }
+}
 
 #[cfg(test)]
 mod give_route_tests {
