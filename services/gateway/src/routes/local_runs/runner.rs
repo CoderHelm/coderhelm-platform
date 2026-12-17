@@ -512,7 +512,7 @@ pub fn person_state(
             .get(&device.device_id)
             .map(|v| {
                 v.iter()
-                    .filter(|c| c.on && allowable.iter().any(|a| a == &c.shape))
+                    .filter(|c| c.on && runner_api::commands::person_may_allow(allowable, &c.shape))
                     .cloned()
                     .collect()
             })

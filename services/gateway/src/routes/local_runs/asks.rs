@@ -424,11 +424,12 @@ async fn answer(
                 }
                 AskKind::Command => "Allowed once: this command can't be a rule.".into(),
             };
-        } else if asks[i].kind == AskKind::Command
-            && !team_allows(state, team, &shape_of(&asks[i].subject)).await
-        {
+        } else if let Some(only) = match asks[i].kind {
+            AskKind::Command => team_narrows(state, team, &shape_of(&asks[i].subject)).await,
+            AskKind::Domain => None,
+        } {
             settled = AskAnswer::Once;
-            asks[i].note = "Allowed once: your team's list of commands people may allow doesn't include it. An admin can add it in Settings, Local runs.".into();
+            asks[i].note = narrowed_note(&only);
         } else if let Err(r) = remember(state, team, person, &asks[i]).await {
             return r;
         }
@@ -443,17 +444,28 @@ async fn answer(
     ok(a)
 }
 
-/// Whether the team lets people allow this command shape on their machines
-/// (`allowable_commands`, the same bound the poll applies).
-async fn team_allows(state: &AppState, team: &str, shape: &str) -> bool {
+/// When the team's list of commands people may allow leaves `shape` out,
+/// the list in words ("your team allows only ..."); `None` when the shape
+/// may be allowed. A list only narrows: an empty one allows anything that
+/// isn't hard-denied (`runner_api::commands::person_may_allow`). A team
+/// that can't be read narrows to nothing allowed for good.
+async fn team_narrows(state: &AppState, team: &str, shape: &str) -> Option<String> {
     match super::team(state, team).await {
-        Ok(t) => t
-            .policy
-            .local_runs
-            .allowable_commands
-            .iter()
-            .any(|a| a == shape),
-        Err(_) => false,
+        Ok(t) => {
+            let list = &t.policy.local_runs.allowable_commands;
+            (!runner_api::commands::person_may_allow(list, shape))
+                .then(|| runner_api::commands::team_allows_only(list))
+        }
+        Err(_) => Some(String::new()),
+    }
+}
+
+/// The note on an "Always" that the team's list turned into "once".
+pub fn narrowed_note(only: &str) -> String {
+    if only.is_empty() {
+        "Allowed once: this command couldn't be kept for good right now. Try Always again on the next ask.".into()
+    } else {
+        format!("Allowed once: {only}. An admin can change that in Settings, Local runs.")
     }
 }
 
@@ -461,13 +473,16 @@ async fn team_allows(state: &AppState, team: &str, shape: &str) -> bool {
 /// and repository (retried on a concurrent save).
 async fn remember(state: &AppState, team: &str, person: &str, a: &Ask) -> Result<(), Response> {
     let t = tables(state);
+    // The day in the person's own time zone, from their notification settings.
+    let zone = super::dash::notify_of(state, team, person).await.time_zone;
+    let day = common::local_runs::notify::local_day(&zone, chrono::Utc::now());
     for _ in 0..3 {
         let mut set: PersonSettings = t
             .settings_of(team, person)
             .await
             .map_err(|e| unavailable("Settings not read", e))?;
         let version = set.version;
-        add_to(&mut set, a);
+        add_to(&mut set, a, &day);
         match t.save_settings(team, person, &set, version).await {
             Ok(Write::Done) => return Ok(()),
             Ok(_) => continue,
@@ -482,7 +497,14 @@ async fn remember(state: &AppState, team: &str, person: &str, a: &Ask) -> Result
 }
 
 /// The ask's rule, added once to the machine's list for its repository.
-pub fn add_to(set: &mut PersonSettings, a: &Ask) {
+/// Why a rule is on the person's list, for Your machine: "You said Always
+/// on Dec 16, from SHOP-412".
+pub fn always_note(ticket: &str, day: &str) -> String {
+    format!("You said Always on {day}, from {ticket}")
+}
+
+/// `day` is the person's day ("Dec 16"), for the note.
+pub fn add_to(set: &mut PersonSettings, a: &Ask, day: &str) {
     match a.kind {
         AskKind::Command => {
             let shape = shape_of(&a.subject);
@@ -496,7 +518,7 @@ pub fn add_to(set: &mut PersonSettings, a: &Ask) {
                 list.push(AllowedCommand {
                     shape,
                     repo: a.repo.clone(),
-                    note: format!("Allowed from {}", a.ticket_key),
+                    note: always_note(&a.ticket_key, day),
                     on: true,
                 });
             }
@@ -510,7 +532,7 @@ pub fn add_to(set: &mut PersonSettings, a: &Ask) {
                 list.push(runner_api::asks::AllowedDomain {
                     host,
                     repo: a.repo.clone(),
-                    note: format!("Allowed from {}", a.ticket_key),
+                    note: always_note(&a.ticket_key, day),
                     on: true,
                 });
             }
@@ -545,22 +567,49 @@ mod tests {
     }
 
     #[test]
+    fn an_always_note_says_when_and_from_which_ticket() {
+        // 21:30 in New York is already Dec 17 in UTC; the note says the
+        // person's own day.
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-17T02:30:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let ny = common::local_runs::notify::local_day("America/New_York", at);
+        assert_eq!(
+            always_note("SHOP-412", &ny),
+            "You said Always on Dec 16, from SHOP-412"
+        );
+        assert_eq!(common::local_runs::notify::local_day("", at), "Dec 17");
+    }
+
+    #[test]
+    fn a_narrowed_always_says_what_the_team_allows() {
+        let n = narrowed_note(&runner_api::commands::team_allows_only(&[
+            "make test *".into()
+        ]));
+        assert_eq!(
+            n,
+            "Allowed once: your team allows only `make test *`. An admin can change that in Settings, Local runs."
+        );
+        assert!(narrowed_note("").starts_with("Allowed once:"));
+    }
+
+    #[test]
     fn always_writes_the_existing_lists_once() {
         let mut set = PersonSettings::default();
         let a = ask(AskKind::Command, "pnpm test:e2e");
-        add_to(&mut set, &a);
-        add_to(&mut set, &a);
+        add_to(&mut set, &a, "Dec 16");
+        add_to(&mut set, &a, "Dec 16");
         assert_eq!(
             set.allowed_commands["dev_mac"],
             vec![AllowedCommand {
                 shape: "pnpm test:e2e *".into(),
                 repo: "larkspur/checkout".into(),
-                note: "Allowed from SHOP-412".into(),
+                note: always_note("SHOP-412", "Dec 16"),
                 on: true,
             }]
         );
         let d = ask(AskKind::Domain, "Registry.Larkspur.example");
-        add_to(&mut set, &d);
+        add_to(&mut set, &d, "Dec 16");
         assert_eq!(set.allowed_domains["dev_mac"].len(), 1);
         assert_eq!(
             set.allowed_domains["dev_mac"][0].host,

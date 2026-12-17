@@ -68,6 +68,14 @@ pub fn local_minutes(time_zone: &str, now: DateTime<Utc>) -> u32 {
     t.hour() * 60 + t.minute()
 }
 
+/// The person's day at `now`, as people write it ("Dec 16"); UTC when the
+/// zone isn't set.
+pub fn local_day(time_zone: &str, now: DateTime<Utc>) -> String {
+    now.with_timezone(&zone(time_zone))
+        .format("%b %-d")
+        .to_string()
+}
+
 /// An IANA time zone CoderHelm knows (`Europe/Madrid`).
 pub fn known_zone(time_zone: &str) -> bool {
     time_zone.parse::<chrono_tz::Tz>().is_ok()
