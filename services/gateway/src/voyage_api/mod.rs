@@ -5,6 +5,7 @@
 
 pub mod assign;
 pub mod edits;
+pub mod epic_sync;
 pub mod from_plan;
 pub mod intake;
 pub mod run;

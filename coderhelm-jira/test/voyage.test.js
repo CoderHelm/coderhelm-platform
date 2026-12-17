@@ -151,3 +151,119 @@ test("assign sets the issue's assignee by account id, or clears it", async () =>
   assert.equal(bad.status, 400);
   assert.equal(calls.length, 2);
 });
+
+// ── Epic sync ────────────────────────────────────────────────────────────────
+
+const FIELDS = [
+  { id: "customfield_10019", name: "Rank" },
+  { id: "customfield_10016", name: "Story point estimate", schema: { custom: "com.pyxis.greenhopper.jira:jsw-story-points" } },
+];
+
+test("epic reads the epic and its project, and refuses an issue that isn't one", async () => {
+  const { deps } = jira({
+    "GET /rest/api/3/issue/ACME-511": [200, { fields: { summary: "Saved addresses", status: { name: "In Progress", statusCategory: { key: "indeterminate" } },
+      issuetype: { name: "Epic", hierarchyLevel: 1 }, project: { key: "ACME" } } }],
+    "GET /rest/api/3/issue/ACME-512": [200, { fields: { summary: "API", issuetype: { name: "Story", hierarchyLevel: 0 }, project: { key: "ACME" } } }],
+    "GET /rest/api/3/project/ACME": [200, { key: "ACME", style: "classic", archived: false }],
+  });
+  const a = await v.voyageOp({ op: "epic", key: "ACME-511" }, deps);
+  assert.deepEqual(a.epic, { key: "ACME-511", summary: "Saved addresses", status: "In Progress", category: "indeterminate",
+    project: { key: "ACME", style: "classic", archived: false } });
+  const b = await v.voyageOp({ op: "epic", key: "ACME-512" }, deps);
+  assert.equal(b.ok, false);
+  assert.match(b.reason, /ACME-512 is a Story, not an epic/);
+  assert.equal((await v.voyageOp({ op: "epic", key: "nope" }, deps)).status, 400);
+});
+
+test("children are read by rank a page at a time, sub-tasks left out, with points and blocks links", async () => {
+  const { deps, calls } = jira({
+    "GET /rest/api/3/field": [200, FIELDS],
+    "POST /rest/api/3/search/jql": [200, { nextPageToken: "tok-2", isLast: false, issues: [
+      { key: "ACME-512", fields: { summary: "API", description: { type: "doc", content: [] }, status: { name: "To Do", statusCategory: { key: "new" } },
+        resolution: null, assignee: { displayName: "Sam Lee", accountId: "acct-sam-0001" }, issuetype: { name: "Story", hierarchyLevel: 0 },
+        parent: { key: "ACME-511" }, customfield_10019: "0|i0001:", customfield_10016: 3,
+        issuelinks: [{ type: { name: "Blocks" }, inwardIssue: { key: "ACME-510" } }, { type: { name: "Relates" }, inwardIssue: { key: "ACME-9" } }] } },
+      { key: "ACME-540", fields: { summary: "Copy", issuetype: { name: "Sub-task", subtask: true }, parent: { key: "ACME-511" } } },
+    ] }],
+  });
+  const a = await v.voyageOp({ op: "children", key: "ACME-511", page: "tok-1" }, deps);
+  assert.equal(a.ok, true);
+  assert.equal(a.next, "tok-2");
+  assert.equal(a.issues.length, 1);
+  const c = a.issues[0];
+  assert.equal(c.rank, "0|i0001:");
+  assert.equal(c.points, 3);
+  assert.deepEqual(c.blocked_by, ["ACME-510"]);
+  assert.deepEqual(c.assignee, { displayName: "Sam Lee", accountId: "acct-sam-0001" });
+  assert.equal(c.parent, "ACME-511");
+  const search = calls.find((x) => x.path.startsWith("/rest/api/3/search/jql")).body;
+  assert.equal(search.jql, "parent = ACME-511 ORDER BY Rank ASC");
+  assert.equal(search.nextPageToken, "tok-1");
+  assert.ok(search.fields.includes("customfield_10019") && search.fields.includes("customfield_10016"));
+});
+
+test("children fall back to Epic Link where the site refuses parent, and say when there are no more", async () => {
+  let n = 0;
+  const route2 = (strings, ...vals) => strings.reduce((a, s, i) => a + s + (i < vals.length ? encodeURIComponent(vals[i]) : ""), "");
+  const jqls = [];
+  const requestJira = async (path, init = {}) => {
+    if (path.startsWith("/rest/api/3/field")) return { ok: true, status: 200, json: async () => [] };
+    const body = JSON.parse(init.body);
+    jqls.push(body.jql);
+    n += 1;
+    if (n === 1) return { ok: false, status: 400, json: async () => ({}), text: async () => '{"errorMessages":["Field \'parent\' does not support searching"]}' };
+    return { ok: true, status: 200, json: async () => ({ isLast: true, issues: [] }) };
+  };
+  const a = await v.voyageOp({ op: "children", key: "ACME-511" }, { requestJira, route: route2 });
+  assert.equal(a.ok, true);
+  assert.equal(a.next, null);
+  assert.deepEqual(jqls, ["parent = ACME-511 ORDER BY created ASC", '"Epic Link" = ACME-511 ORDER BY created ASC']);
+});
+
+test("issues says where each one went, or that Jira won't show it", async () => {
+  const { deps } = jira({
+    "GET /rest/api/3/issue/ACME-512": [200, { fields: { parent: { key: "ACME-600" }, issuetype: { name: "Story", hierarchyLevel: 0 } } }],
+    "GET /rest/api/3/issue/ACME-513": [404, { errorMessages: ["Issue does not exist"] }],
+    "GET /rest/api/3/issue/ACME-514": [403, { errorMessages: ["You do not have permission"] }],
+  });
+  const a = await v.voyageOp({ op: "issues", keys: ["ACME-512", "ACME-513", "ACME-514", "bad"] }, deps);
+  assert.deepEqual(a.issues, [
+    { key: "ACME-512", found: true, status: 200, parent: "ACME-600", issue_type: "Story", hierarchy: 0 },
+    { key: "ACME-513", found: false, status: 404 },
+    { key: "ACME-514", found: false, status: 403 },
+  ]);
+});
+
+test("edit writes a summary and description without notifying, and passes Jira's refusal on", async () => {
+  const { deps, calls } = jira({ "PUT /rest/api/3/issue/ACME-512": [204, {}] });
+  const a = await v.voyageOp({ op: "edit", key: "ACME-512", summary: "  Addresses API  ", description: "Do it." }, deps);
+  assert.equal(a.ok, true);
+  assert.equal(calls[0].path, "/rest/api/3/issue/ACME-512?notifyUsers=false");
+  assert.equal(calls[0].body.fields.summary, "Addresses API");
+  assert.equal(calls[0].body.fields.description.type, "doc");
+  const { deps: d2 } = jira({ "PUT /rest/api/3/issue/ACME-512": [400, { errors: { summary: "Field 'summary' cannot be set. It is not on the appropriate screen, or unknown." } }] });
+  const b = await v.voyageOp({ op: "edit", key: "ACME-512", summary: "x" }, d2);
+  assert.equal(b.ok, false);
+  assert.match(b.reason, /not on the appropriate screen/);
+});
+
+test("comment posts the text as a document", async () => {
+  const { deps, calls } = jira({ "POST /rest/api/3/issue/ACME-512/comment": [201, { id: "1" }] });
+  assert.equal((await v.voyageOp({ op: "comment", key: "ACME-512", text: "CoderHelm merged it." }, deps)).ok, true);
+  assert.equal(calls[0].body.body.type, "doc");
+  assert.equal((await v.voyageOp({ op: "comment", key: "ACME-512", text: "" }, deps)).status, 400);
+});
+
+test("transitions carry their screen's fields and a transition can set a resolution", async () => {
+  const { deps, calls } = jira({
+    "GET /rest/api/3/issue/ACME-512?fields=status": [200, { fields: { status: { name: "In Review", statusCategory: { key: "indeterminate" } } } }],
+    "GET /rest/api/3/issue/ACME-512/transitions": [200, { transitions: [{ id: "31", name: "Done", to: { name: "Done", statusCategory: { key: "done" } },
+      fields: { resolution: { required: true, allowedValues: [{ name: "Done" }, { name: "Won't Do" }] } } }] }],
+    "POST /rest/api/3/issue/ACME-512/transitions": [204, {}],
+  });
+  const a = await v.voyageOp({ op: "transitions", key: "ACME-512" }, deps);
+  assert.ok(calls[1].path.endsWith("?expand=transitions.fields"));
+  assert.deepEqual(a.transitions[0].fields.resolution, { required: true, hasDefaultValue: false, allowedValues: [{ name: "Done" }, { name: "Won't Do" }] });
+  await v.voyageOp({ op: "transition", key: "ACME-512", id: "31", resolution: "Done" }, deps);
+  assert.deepEqual(calls[2].body, { transition: { id: "31" }, fields: { resolution: { name: "Done" } } });
+});

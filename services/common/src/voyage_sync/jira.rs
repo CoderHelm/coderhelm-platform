@@ -225,6 +225,13 @@ pub struct Transition {
     pub to: String,
     /// The target status's category key: `new`, `indeterminate` or `done`.
     pub category: String,
+    /// The transition's screen asks for fields other than the resolution:
+    /// CoderHelm can't fill them, so it never takes this move.
+    pub needs_fields: bool,
+    /// The screen asks for a resolution.
+    pub needs_resolution: bool,
+    /// The resolution to give: "Done" when it is allowed, else the first.
+    pub resolution: Option<String>,
 }
 
 pub fn parse_transitions(v: &Value) -> Vec<Transition> {
@@ -245,6 +252,25 @@ pub fn parse_transitions(v: &Value) -> Vec<Transition> {
                     .or(t["to"]["category"].as_str())
                     .unwrap_or("")
                     .to_string(),
+                needs_fields: t["fields"].as_object().is_some_and(|f| {
+                    f.iter().any(|(k, v)| {
+                        k != "resolution" && v["required"] == true && v["hasDefaultValue"] != true
+                    })
+                }),
+                needs_resolution: t["fields"]["resolution"]["required"] == true,
+                resolution: {
+                    let names: Vec<String> = t["fields"]["resolution"]["allowedValues"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|r| r["name"].as_str().map(str::to_string))
+                        .collect();
+                    names
+                        .iter()
+                        .find(|n| n.eq_ignore_ascii_case("done") || n.eq_ignore_ascii_case("fixed"))
+                        .or(names.first())
+                        .cloned()
+                },
             })
         })
         .collect()
@@ -255,6 +281,16 @@ pub fn parse_transitions(v: &Value) -> Vec<Transition> {
 /// no fitting move (the ticket then stays, and the comment says where the
 /// run is).
 pub fn pick_transition<'a>(
+    all: &'a [Transition],
+    m: Moment,
+    current_category: &str,
+) -> Option<&'a Transition> {
+    let ok: Vec<Transition> = all.iter().filter(|t| !t.needs_fields).cloned().collect();
+    let picked = pick_among(&ok, m, current_category)?;
+    all.iter().find(|t| t.id == picked.id)
+}
+
+fn pick_among<'a>(
     ts: &'a [Transition],
     m: Moment,
     current_category: &str,
@@ -554,7 +590,9 @@ impl ForgeJira {
             .map(|_| ())
     }
 
-    /// Moves `key` for a run milestone; `Ok(None)` when it stays.
+    /// Moves `key` for a run milestone; `Ok(None)` when it stays (it is
+    /// there already, or the workflow has no move that fits, or every
+    /// fitting move asks for a field CoderHelm can't fill).
     pub async fn move_for(&self, key: &str, m: Moment) -> Result<Option<String>, TrackerError> {
         let v = self.op(json!({ "op": "transitions", "key": key })).await?;
         let ts = parse_transitions(&v);
@@ -562,10 +600,113 @@ impl ForgeJira {
         let Some(t) = pick_transition(&ts, m, current) else {
             return Ok(None);
         };
-        self.op(json!({ "op": "transition", "key": key, "id": t.id }))
-            .await?;
+        let mut op = json!({ "op": "transition", "key": key, "id": t.id });
+        if t.needs_resolution {
+            op["resolution"] = json!(t.resolution.clone().unwrap_or_else(|| "Done".into()));
+        }
+        self.op(op).await?;
         Ok(Some(t.to.clone()))
     }
+
+    /// The epic: its summary, status and project (`epic` operation).
+    pub async fn epic(&self, key: &str) -> Result<super::epic::EpicInfo, TrackerError> {
+        let v = self.op(json!({ "op": "epic", "key": key })).await?;
+        let e = &v["epic"];
+        Ok(super::epic::EpicInfo {
+            key: e["key"].as_str().unwrap_or(key).to_string(),
+            summary: e["summary"].as_str().unwrap_or("").to_string(),
+            status: e["status"].as_str().unwrap_or("").to_string(),
+            category: e["category"].as_str().unwrap_or("").to_string(),
+            project: e["project"]["key"].as_str().unwrap_or("").to_string(),
+            style: e["project"]["style"].as_str().unwrap_or("").to_string(),
+            archived: e["project"]["archived"] == true,
+        })
+    }
+
+    /// One page of the epic's children, by rank, and the next page's token.
+    pub async fn children(
+        &self,
+        key: &str,
+        page: Option<&str>,
+    ) -> Result<(Vec<super::epic::Child>, Option<String>), TrackerError> {
+        let mut op = json!({ "op": "children", "key": key });
+        if let Some(p) = page {
+            op["page"] = json!(p);
+        }
+        let v = self.op(op).await?;
+        let kids = v["issues"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(super::epic::child_of)
+            .collect();
+        Ok((
+            kids,
+            v["next"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        ))
+    }
+
+    /// Where issues are now: their parent and type, or that Jira says they
+    /// don't exist or won't show them (`issues` operation).
+    pub async fn whereabouts(
+        &self,
+        keys: &[String],
+    ) -> Result<Vec<super::epic::Gone>, TrackerError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let v = self
+            .op(json!({ "op": "issues", "keys": keys.iter().take(50).collect::<Vec<_>>() }))
+            .await?;
+        Ok(v["issues"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| {
+                Some(super::epic::Gone {
+                    key: i["key"].as_str()?.to_string(),
+                    deleted: i["status"].as_u64() == Some(404) && i["found"] != true,
+                    hidden: i["status"].as_u64() == Some(403),
+                    parent: i["parent"].as_str().unwrap_or("").to_string(),
+                    issue_type: i["issue_type"].as_str().unwrap_or("").to_string(),
+                    hierarchy: i["hierarchy"].as_i64().unwrap_or(0) as i32,
+                })
+            })
+            .collect())
+    }
+
+    /// Sets a ticket's summary and description (`edit` operation).
+    pub async fn edit(
+        &self,
+        key: &str,
+        summary: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<(), TrackerError> {
+        let mut op = json!({ "op": "edit", "key": key });
+        if let Some(s) = summary {
+            op["summary"] = json!(super::cut(s, 254));
+        }
+        if let Some(d) = description {
+            op["description"] = json!(d);
+        }
+        self.op(op).await.map(|_| ())
+    }
+
+    /// Adds a comment (`comment` operation).
+    pub async fn comment(&self, key: &str, text: &str) -> Result<(), TrackerError> {
+        self.op(json!({ "op": "comment", "key": key, "text": super::cut(text, 4000) }))
+            .await
+            .map(|_| ())
+    }
+}
+
+/// Whether a refusal means the app predates an operation: an app from
+/// before epic sync answers `unknown operation`.
+pub fn is_old_op(e: &TrackerError) -> bool {
+    e.status == 426 || (e.status == 400 && e.reason.contains("unknown operation"))
 }
 
 #[doc(hidden)]
@@ -591,6 +732,33 @@ pub mod fake {
         /// Answer like an app from before voyages.
         pub old: bool,
         pub ops: Vec<String>,
+        /// Answer epic sync's operations like an app from before it.
+        pub no_epic_ops: bool,
+        /// Children per page (100 when 0).
+        pub page_size: usize,
+        /// Operations refused once with (status, reason), by name.
+        pub refuse_op: HashMap<String, (u16, String)>,
+        /// Keys the app can't see.
+        pub hidden: Vec<String>,
+        /// Edits made: (key, the operation).
+        pub edits: Vec<(String, Value)>,
+        pub comments: Vec<(String, String)>,
+        /// The workflow's moves, when not the usual three.
+        pub transitions: Option<Value>,
+        /// The project is archived.
+        pub archived: bool,
+    }
+
+    impl State {
+        /// Adds an issue in the flat shape the app answers with.
+        pub fn put(&mut self, v: Value) {
+            let key = v["key"].as_str().unwrap_or("").to_string();
+            self.issues.retain(|i| i["key"] != key.as_str());
+            self.issues.push(v);
+        }
+        pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
+            self.issues.iter_mut().find(|i| i["key"] == key)
+        }
     }
 
     #[derive(Default)]
@@ -633,8 +801,118 @@ pub mod fake {
                 return answer(400, json!({ "error": "projectKey and summary required" }));
             }
             let op = &body["voyage"];
-            s.ops.push(op["op"].as_str().unwrap_or("").to_string());
-            match op["op"].as_str().unwrap_or("") {
+            let name = op["op"].as_str().unwrap_or("").to_string();
+            s.ops.push(name.clone());
+            if let Some((st, why)) = s.refuse_op.remove(&name) {
+                let mut a = json!({ "voyage": 1, "ok": false, "status": st, "reason": why });
+                if st == 429 {
+                    a["retry_after"] = json!(30);
+                }
+                return answer(200, a);
+            }
+            let epic_op = matches!(
+                name.as_str(),
+                "epic" | "children" | "issues" | "edit" | "comment"
+            );
+            if s.no_epic_ops && epic_op {
+                return answer(
+                    200,
+                    json!({ "voyage": 1, "ok": false, "status": 400, "reason": "unknown operation" }),
+                );
+            }
+            match name.as_str() {
+                "epic" => {
+                    let key = op["key"].as_str().unwrap_or("");
+                    if s.hidden.iter().any(|h| h == key) {
+                        return answer(
+                            200,
+                            json!({ "voyage": 1, "ok": false, "status": 404, "reason": "Issue does not exist or you do not have permission to see it." }),
+                        );
+                    }
+                    match s.issues.iter().find(|i| i["key"] == key) {
+                        Some(e) => answer(
+                            200,
+                            json!({ "voyage": 1, "ok": true, "epic": {
+                                "key": key, "summary": e["summary"], "status": e["status"], "category": e["category"],
+                                "project": { "key": key.split('-').next().unwrap_or(""), "style": "next-gen", "archived": s.archived },
+                            }}),
+                        ),
+                        None => answer(
+                            200,
+                            json!({ "voyage": 1, "ok": false, "status": 404, "reason": "Issue does not exist or you do not have permission to see it." }),
+                        ),
+                    }
+                }
+                "children" => {
+                    let key = op["key"].as_str().unwrap_or("");
+                    let size = if s.page_size == 0 { 100 } else { s.page_size };
+                    let start: usize = op["page"]
+                        .as_str()
+                        .and_then(|p| p.parse().ok())
+                        .unwrap_or(0);
+                    let mut kids: Vec<Value> = s
+                        .issues
+                        .iter()
+                        .filter(|i| {
+                            i["parent"] == key && !s.hidden.iter().any(|h| i["key"] == h.as_str())
+                        })
+                        .filter(|i| i["hierarchy"].as_i64().unwrap_or(0) >= 0)
+                        .cloned()
+                        .collect();
+                    kids.sort_by(|a, b| {
+                        a["rank"]
+                            .as_str()
+                            .unwrap_or("")
+                            .cmp(b["rank"].as_str().unwrap_or(""))
+                    });
+                    let page: Vec<Value> = kids.iter().skip(start).take(size).cloned().collect();
+                    let next = (start + size < kids.len()).then(|| (start + size).to_string());
+                    answer(
+                        200,
+                        json!({ "voyage": 1, "ok": true, "issues": page, "next": next }),
+                    )
+                }
+                "issues" => {
+                    let keys: Vec<String> = op["keys"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|k| k.as_str().map(str::to_string))
+                        .collect();
+                    let out: Vec<Value> = keys
+                        .iter()
+                        .map(|k| {
+                            if s.hidden.contains(k) {
+                                return json!({ "key": k, "found": false, "status": 403 });
+                            }
+                            match s.issues.iter().find(|i| i["key"] == k.as_str()) {
+                                Some(i) => json!({ "key": k, "found": true, "status": 200, "parent": i["parent"], "issue_type": i["issue_type"], "hierarchy": i["hierarchy"].as_i64().unwrap_or(0) }),
+                                None => json!({ "key": k, "found": false, "status": 404 }),
+                            }
+                        })
+                        .collect();
+                    answer(200, json!({ "voyage": 1, "ok": true, "issues": out }))
+                }
+                "edit" => {
+                    let key = op["key"].as_str().unwrap_or("").to_string();
+                    s.edits.push((key.clone(), op.clone()));
+                    if let Some(i) = s.issues.iter_mut().find(|i| i["key"] == key.as_str()) {
+                        if let Some(t) = op["summary"].as_str() {
+                            i["summary"] = json!(t);
+                        }
+                        if let Some(d) = op["description"].as_str() {
+                            i["description"] = json!(d);
+                        }
+                    }
+                    answer(200, json!({ "voyage": 1, "ok": true }))
+                }
+                "comment" => {
+                    s.comments.push((
+                        op["key"].as_str().unwrap_or("").into(),
+                        op["text"].as_str().unwrap_or("").into(),
+                    ));
+                    answer(200, json!({ "voyage": 1, "ok": true }))
+                }
                 "check" => answer(
                     200,
                     json!({
@@ -701,10 +979,12 @@ pub mod fake {
                         511 + s.issues.len()
                     );
                     let id = (20000 + s.issues.len()).to_string();
+                    let rank = format!("0|i{:05}:", s.issues.len());
                     s.issues.push(json!({
                         "key": key, "id": id, "summary": summary,
                         "description": op["description"], "labels": op["labels"], "parent": op["parent"],
                         "fields": op["fields"], "issue_type_id": op["issue_type_id"], "status": "To Do", "category": "new",
+                        "hierarchy": 0, "rank": rank,
                     }));
                     answer(
                         200,
@@ -718,6 +998,10 @@ pub mod fake {
                     ));
                     answer(200, json!({ "voyage": 1, "ok": true }))
                 }
+                "transitions" if s.transitions.is_some() => answer(
+                    200,
+                    json!({ "voyage": 1, "ok": true, "category": "indeterminate", "transitions": s.transitions.clone() }),
+                ),
                 "transitions" => answer(
                     200,
                     json!({
@@ -730,10 +1014,17 @@ pub mod fake {
                     }),
                 ),
                 "transition" => {
-                    s.moves.push((
-                        op["key"].as_str().unwrap().into(),
-                        op["id"].as_str().unwrap().into(),
-                    ));
+                    let key = op["key"].as_str().unwrap().to_string();
+                    let (st, cat) = match op["id"].as_str().unwrap_or("") {
+                        "11" => ("In Progress", "indeterminate"),
+                        "21" => ("In Review", "indeterminate"),
+                        _ => ("Done", "done"),
+                    };
+                    if let Some(i) = s.issues.iter_mut().find(|i| i["key"] == key.as_str()) {
+                        i["status"] = json!(st);
+                        i["category"] = json!(cat);
+                    }
+                    s.moves.push((key, op["id"].as_str().unwrap().into()));
                     answer(200, json!({ "voyage": 1, "ok": true }))
                 }
                 _ => answer(

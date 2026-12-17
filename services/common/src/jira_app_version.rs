@@ -435,7 +435,8 @@ mod tests {
                 "tickets added to a sprint for Navigator",
                 "each team's own pace for Navigator",
                 "when each ticket finished, for Navigator's forecast",
-                "description and linked tickets in a ticket's details"
+                "description and linked tickets in a ticket's details",
+                "Voyages synced with a Jira epic"
             ]
         );
         assert_eq!(
@@ -446,17 +447,19 @@ mod tests {
                 "tickets added to a sprint for Navigator",
                 "each team's own pace for Navigator",
                 "when each ticket finished, for Navigator's forecast",
-                "description and linked tickets in a ticket's details"
+                "description and linked tickets in a ticket's details",
+                "Voyages synced with a Jira epic"
             ]
         );
-        assert_eq!(missing_since(Version::parse("7.2.0")).len(), 4);
-        assert_eq!(missing_since(Version::parse("7.21.0")).len(), 2);
-        assert_eq!(missing_since(Version::parse("7.22.0")).len(), 1);
-        assert!(missing_since(Version::parse("7.23.0")).is_empty());
+        assert_eq!(missing_since(Version::parse("7.2.0")).len(), 5);
+        assert_eq!(missing_since(Version::parse("7.21.0")).len(), 3);
+        assert_eq!(missing_since(Version::parse("7.22.0")).len(), 2);
+        assert_eq!(missing_since(Version::parse("7.23.0")).len(), 1);
+        assert!(missing_since(Version::parse("7.24.0")).is_empty());
         assert_eq!(missing_on_major(5).len(), features().len());
         assert_eq!(
             missing_on_major(6).len(),
-            9,
+            10,
             "a site on 6 lacks everything 7 added"
         );
         assert!(missing_on_major(7).is_empty());
@@ -531,7 +534,7 @@ mod tests {
             "a self-hosted copy"
         );
         // Behind the latest, but newer than every feature: no Missing sentence.
-        let b = assess(Some(&seen("7.23.0")), Some(&latest("7.24.0")), SITE).unwrap();
+        let b = assess(Some(&seen("7.24.0")), Some(&latest("7.25.0")), SITE).unwrap();
         assert!(b.missing.is_empty());
         assert!(!b.message.contains("Missing"));
     }

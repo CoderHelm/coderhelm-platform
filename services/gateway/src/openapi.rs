@@ -160,6 +160,11 @@ pub const PUBLIC_ROUTES: &[PublicRoute] = &[
         "voyages::switch_tracker",
     ),
     key(
+        "POST",
+        "/api/voyages/:voyage_id/epic-sync",
+        "voyages::epic_sync",
+    ),
+    key(
         "GET",
         "/api/voyages/:voyage_id/approval",
         "voyages::get_approval",
@@ -432,6 +437,7 @@ are verified by their signatures.";
         crate::routes::voyages::create_tickets,
         crate::routes::voyages::update_settings,
         crate::routes::voyages::switch_tracker,
+        crate::routes::voyages::epic_sync,
         crate::routes::voyages::get_approval,
         crate::routes::voyages::approve,
         crate::routes::voyages::pause,

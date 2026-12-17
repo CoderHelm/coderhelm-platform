@@ -409,7 +409,7 @@ pub async fn enrich(state: &Arc<AppState>, claims: &Claims, voyage: &mut Voyage)
     // What the tracker sync raised: conflicts, scope proposals, deleted tickets.
     let sync = {
         use common::voyage_sync::store::SyncRows;
-        crate::voyage_api::tickets::PlansSync::of(state)
+        crate::voyage_api::tickets::plans_sync(state)
             .needs(&claims.team_id, &voyage.id)
             .await
             .unwrap_or_default()
@@ -696,7 +696,7 @@ mod tests {
                 question_id: String::new(),
                 waits_on: String::new(),
             };
-            crate::voyage_api::tickets::PlansSync::of(&state)
+            crate::voyage_api::tickets::plans_sync(&state)
                 .add_needs("TEAM#acme", "v1", &deleted)
                 .await
                 .unwrap();

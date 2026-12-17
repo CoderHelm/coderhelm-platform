@@ -214,7 +214,7 @@ exports.handler = async (event, context) => {
   let fields = {};
   if (issue.id) {
     try {
-      const res = await api.asApp().requestJira(route`/rest/api/3/issue/${issue.id}?fields=summary,description,labels,assignee,reporter,creator,project,attachment,issuetype,comment,issuelinks,status`);
+      const res = await api.asApp().requestJira(route`/rest/api/3/issue/${issue.id}?fields=summary,description,labels,assignee,reporter,creator,project,attachment,issuetype,comment,issuelinks,status,parent,resolution`);
       if (res.ok) {
         const full = await res.json();
         fields = full.fields || {};
@@ -254,7 +254,13 @@ exports.handler = async (event, context) => {
         reporter: fields.reporter,
         creator: fields.creator,
         project: fields.project,
-        issuetype: fields.issuetype ? { name: fields.issuetype.name } : undefined,
+        issuetype: fields.issuetype
+          ? { name: fields.issuetype.name, hierarchyLevel: fields.issuetype.hierarchyLevel, subtask: fields.issuetype.subtask === true }
+          : undefined,
+        // The epic (or story, for a sub-task) over it and how it was closed:
+        // a voyage synced with an epic follows its children.
+        parent: fields.parent && fields.parent.key ? { key: fields.parent.key } : undefined,
+        resolution: fields.resolution && fields.resolution.name ? { name: fields.resolution.name } : undefined,
         // The status and its category, for planned items that follow it.
         status: fields.status
           ? { name: fields.status.name, statusCategory: { key: fields.status.statusCategory && fields.status.statusCategory.key } }

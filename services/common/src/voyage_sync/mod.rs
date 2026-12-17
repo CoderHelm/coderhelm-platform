@@ -29,6 +29,9 @@
 //! Nothing here writes the word "voyage" into Jira: there the epic is just
 //! an epic.
 
+pub mod dynamo;
+pub mod epic;
+pub mod epic_run;
 pub mod github;
 pub mod jira;
 pub mod plan;
