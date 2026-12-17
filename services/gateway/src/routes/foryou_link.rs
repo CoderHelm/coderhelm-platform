@@ -132,14 +132,329 @@ pub async fn linked_jira(state: &AppState, team: &str, user: &str) -> Option<Str
     link_of(state, team, user).await.map(|(a, _)| a)
 }
 
-/// The Jira account this user proved is theirs with the signed code. Only
-/// this one opens actions (starting runs, the needs list); a match or a pick
-/// is enough to show a sprint and nothing more.
+/// The Jira account this user proved is theirs with the signed code or
+/// Atlassian sign-in. Only this one opens actions (starting runs, the needs
+/// list); a match or a pick is enough to show a sprint and nothing more.
+/// Goes through [`jira_proof`], so a proof that lost its account row, or one
+/// the same person made under another sign-in, is repaired on the way.
 pub async fn proven_jira(state: &AppState, team: &str, user: &str) -> Option<String> {
-    link_of(state, team, user)
+    jira_proof(state, team, user)
         .await
-        .filter(|(_, m)| m.is_proof())
-        .map(|(a, _)| a)
+        .proven()
+        .map(str::to_string)
+}
+
+/// Where a person stands for acting on Jira tickets as themselves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Proof {
+    /// Proven with a code from Jira or Atlassian sign-in.
+    Proven(String),
+    /// Linked by a pick or a match: shows their sprint, opens no action.
+    Unproven {
+        account: String,
+        method: foryou::LinkMethod,
+    },
+    /// Their proven account is now held by another person (a stale link).
+    Held(String),
+    /// No link at all.
+    None,
+}
+
+impl Proof {
+    pub fn proven(&self) -> Option<&str> {
+        match self {
+            Proof::Proven(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// The word the dashboard reads (`jira.state` of a needs-proof answer).
+    pub fn state(&self) -> &'static str {
+        match self {
+            Proof::Proven(_) => "proven",
+            Proof::Unproven { .. } => "unproven",
+            Proof::Held(_) => "held",
+            Proof::None => "not_linked",
+        }
+    }
+
+    pub fn account(&self) -> Option<&str> {
+        match self {
+            Proof::Proven(a) | Proof::Held(a) => Some(a),
+            Proof::Unproven { account, .. } => Some(account),
+            Proof::None => None,
+        }
+    }
+}
+
+/// What to do with a person's own link, given who the account's row names.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OwnLink {
+    /// The account row names this person: proven.
+    Proven,
+    /// The account row names nobody: claim it back for this person.
+    Reclaim,
+    /// The account row names someone else: the link is stale.
+    Held,
+}
+
+/// Pure: a proven link row checked against its account row's holder.
+pub(crate) fn check_own(user: &str, holder: &str) -> OwnLink {
+    let holder = holder.trim().trim_start_matches("USER#");
+    if holder.is_empty() {
+        OwnLink::Reclaim
+    } else if holder == user.trim_start_matches("USER#") {
+        OwnLink::Proven
+    } else {
+        OwnLink::Held
+    }
+}
+
+/// Pure: whether another CoderHelm user of the team is this same person by
+/// their sign-in email: both active members, the same address exactly
+/// (ignoring case), never an empty one or an invitation.
+pub(crate) fn same_person(me_email: &str, other_email: &str, other_status: &str) -> bool {
+    let (a, b) = (me_email.trim(), other_email.trim());
+    !a.is_empty() && a.contains('@') && a.eq_ignore_ascii_case(b) && other_status != "invited"
+}
+
+/// The person's standing for acting on Jira tickets, with repairs:
+///
+/// - a proven link whose account row names nobody is claimed back (the row
+///   was released by a write that failed half way);
+/// - a proven link whose account row names another person is stale: it
+///   proves nothing ([`Proof::Held`]);
+/// - with no proven link, a proven link the same person made under another
+///   sign-in to this team (the same email, another user id) is moved to this
+///   one. The proof was made by that person, so it stays theirs.
+pub async fn jira_proof(state: &AppState, team: &str, user: &str) -> Proof {
+    let user = user.strip_prefix("USER#").unwrap_or(user);
+    let own = link_of(state, team, user).await;
+    if let Some((account, method)) = &own {
+        if method.is_proof() {
+            let holder = account_holder(state, team, account).await;
+            return match holder.as_deref().map(|h| check_own(user, h)) {
+                // Unreadable: the user row alone decides, as before.
+                None | Some(OwnLink::Proven) => Proof::Proven(account.clone()),
+                Some(OwnLink::Reclaim) => {
+                    if reclaim(state, team, account, user, *method).await {
+                        info!(team_id = %team, "Jira link: a proven link's account row was claimed back");
+                        Proof::Proven(account.clone())
+                    } else {
+                        Proof::Held(account.clone())
+                    }
+                }
+                Some(OwnLink::Held) => {
+                    info!(team_id = %team, "Jira link: a proven link is stale, its account is another person's");
+                    Proof::Held(account.clone())
+                }
+            };
+        }
+    }
+    if let Some(account) = adopt_other_sign_in(state, team, user, own.as_ref()).await {
+        return Proof::Proven(account);
+    }
+    match own {
+        Some((account, method)) => Proof::Unproven { account, method },
+        None => Proof::None,
+    }
+}
+
+/// Who the account's row names (`Some("")` for nobody), `None` unread.
+async fn account_holder(state: &AppState, team: &str, account: &str) -> Option<String> {
+    let r = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", s(team))
+        .key("sk", s(&common::requester::jira_user_sk(account)))
+        .consistent_read(true)
+        .send()
+        .await
+        .ok()?;
+    Some(
+        r.item()
+            .map(|i| get_s(i, foryou::FIELD_LINKED_USER))
+            .unwrap_or_default(),
+    )
+}
+
+/// Claims an account row that names nobody for this user.
+async fn reclaim(
+    state: &AppState,
+    team: &str,
+    account: &str,
+    user: &str,
+    method: foryou::LinkMethod,
+) -> bool {
+    state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", s(team))
+        .key("sk", s(&common::requester::jira_user_sk(account)))
+        .update_expression("SET #l = :u, linked_at = :t, link_method = :m")
+        .condition_expression("attribute_not_exists(#l) OR #l = :u OR #l = :e")
+        .expression_attribute_names("#l", foryou::FIELD_LINKED_USER)
+        .expression_attribute_values(":u", s(user))
+        .expression_attribute_values(":e", s(""))
+        .expression_attribute_values(":t", s(&chrono::Utc::now().to_rfc3339()))
+        .expression_attribute_values(":m", s(method.as_str()))
+        .send()
+        .await
+        .is_ok()
+}
+
+/// Moves a proven link the same person made under another sign-in to this
+/// user id. Answers the account when it moved.
+async fn adopt_other_sign_in(
+    state: &AppState,
+    team: &str,
+    user: &str,
+    own: Option<&(String, foryou::LinkMethod)>,
+) -> Option<String> {
+    let users = &state.config.users_table_name;
+    let me = state
+        .dynamo
+        .get_item()
+        .table_name(users)
+        .key("pk", s(team))
+        .key("sk", s(&format!("USER#{user}")))
+        .projection_expression("email")
+        .send()
+        .await
+        .ok()?
+        .item?;
+    let email = get_s(&me, "email");
+    if email.trim().is_empty() {
+        return None;
+    }
+    let mut start = None;
+    let mut others = Vec::new();
+    for _ in 0..5 {
+        let r = state
+            .dynamo
+            .query()
+            .table_name(users)
+            .key_condition_expression("pk = :p AND begins_with(sk, :u)")
+            .expression_attribute_values(":p", s(team))
+            .expression_attribute_values(":u", s("USER#"))
+            .set_exclusive_start_key(start.take())
+            .send()
+            .await
+            .ok()?;
+        for i in r.items() {
+            let id = get_s(i, "sk");
+            let id = id.trim_start_matches("USER#");
+            if id != user && same_person(&email, &get_s(i, "email"), &get_s(i, "status")) {
+                others.push(id.to_string());
+            }
+        }
+        match r.last_evaluated_key() {
+            Some(k) if !k.is_empty() => start = Some(k.clone()),
+            _ => break,
+        }
+    }
+    for old in others {
+        let Some((account, method)) = link_of(state, team, &old).await else {
+            continue;
+        };
+        if !method.is_proof() {
+            continue;
+        }
+        if account_holder(state, team, &account).await.as_deref() != Some(old.as_str()) {
+            continue;
+        }
+        let at = chrono::Utc::now().to_rfc3339();
+        let moved = state
+            .dynamo
+            .update_item()
+            .table_name(&state.config.settings_table_name)
+            .key("pk", s(team))
+            .key("sk", s(&common::requester::jira_user_sk(&account)))
+            .update_expression("SET #l = :u, linked_at = :t, link_method = :m")
+            .condition_expression("#l = :old")
+            .expression_attribute_names("#l", foryou::FIELD_LINKED_USER)
+            .expression_attribute_values(":u", s(user))
+            .expression_attribute_values(":old", s(&old))
+            .expression_attribute_values(":t", s(&at))
+            .expression_attribute_values(":m", s(method.as_str()))
+            .send()
+            .await;
+        if moved.is_err() {
+            continue;
+        }
+        let put = state
+            .dynamo
+            .put_item()
+            .table_name(&state.config.settings_table_name)
+            .item("pk", s(team))
+            .item("sk", s(&foryou::jira_link_sk(user)))
+            .item("account_id", s(&account))
+            .item("linked_at", s(&at))
+            .item("method", s(method.as_str()))
+            .send()
+            .await;
+        if put.is_err() {
+            warn!(team_id = %team, "Jira link: a moved link's user row wasn't written");
+            return None;
+        }
+        let _ = state
+            .dynamo
+            .delete_item()
+            .table_name(&state.config.settings_table_name)
+            .key("pk", s(team))
+            .key("sk", s(&foryou::jira_link_sk(&old)))
+            .condition_expression("account_id = :a")
+            .expression_attribute_values(":a", s(&account))
+            .send()
+            .await;
+        if let Some((prev, _)) = own.filter(|(a, _)| a != &account) {
+            release_account(state, team, prev, user).await;
+        }
+        info!(team_id = %team, "Jira link: a proven link moved to the same person's other sign-in");
+        return Some(account);
+    }
+    None
+}
+
+/// The answer to a give that needs the person's proven Jira link: what the
+/// dashboard shows inline, with the one action that fixes it there.
+pub fn needs_proof(proof: &Proof, name: Option<&str>, atlassian: bool) -> Value {
+    let name = name.map(str::trim).filter(|n| !n.is_empty());
+    let error = match (proof, name) {
+        (Proof::Unproven { .. }, Some(n)) => format!(
+            "CoderHelm has you as {n} in Jira, but Jira hasn't confirmed it's you yet. Confirm it once and the ticket is given."
+        ),
+        (Proof::Unproven { .. }, None) => "Jira hasn't confirmed your account yet. Confirm it once and the ticket is given.".to_string(),
+        (Proof::Held(_), _) => "Your Jira account is now linked to another CoderHelm user. Link yours again and the ticket is given.".to_string(),
+        _ => "CoderHelm doesn't know which Jira account is yours yet. Link it once and the ticket is given.".to_string(),
+    };
+    json!({
+        "error": error,
+        "needs": "jira_proof",
+        "jira": {
+            "state": proof.state(),
+            "name": name,
+            "method": match proof { Proof::Unproven { method, .. } => Some(method.as_str()), _ => None },
+        },
+        // One click when this install has Atlassian sign-in; else the code.
+        "atlassian": atlassian,
+    })
+}
+
+/// [`needs_proof`] for this person, read from the store.
+pub async fn needs_proof_for(state: &AppState, team: &str, proof: &Proof) -> Value {
+    let name = match proof.account() {
+        Some(a) => seen_jira_users(state, team)
+            .await
+            .into_iter()
+            .find(|u| u.account_id == a)
+            .map(|u| u.name),
+        None => None,
+    };
+    let atlassian = super::atlassian_link::available(state, team).await;
+    needs_proof(proof, name.as_deref(), atlassian)
 }
 
 /// The Jira account this user is linked to and how it was linked.

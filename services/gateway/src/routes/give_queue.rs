@@ -145,7 +145,8 @@ async fn rows_of(
     .await
     .map(|v| super::readiness::give_verdicts(&v))
     .unwrap_or_default();
-    let account = super::foryou_link::proven_jira(state, team, &user_of(claims)).await;
+    let proof = super::foryou_link::jira_proof(state, team, &user_of(claims)).await;
+    let account = proof.proven().map(str::to_string);
     let r = foryou::reads(state, claims, account.as_deref(), false).await;
     let mine: Vec<SprintTicket> = match (&account, &r.sprint) {
         (Some(_), Sprint::Ok(list)) => list.iter().map(foryou::sprint_ticket).collect(),
@@ -371,10 +372,18 @@ pub async fn preview(
 ) -> Result<Json<Value>, Refusal> {
     let (nav, sprint, name) = sprint_of(&state, &claims, &w).await?;
     let (rows, linked) = rows_of(&state, &claims, &nav, &w).await?;
+    // Not proven: what the sheet shows inline to prove it there.
+    let proof = if linked {
+        Value::Null
+    } else {
+        let p = super::foryou_link::jira_proof(&state, &claims.team_id, &user_of(&claims)).await;
+        super::foryou_link::needs_proof_for(&state, &claims.team_id, &p).await
+    };
     Ok(Json(json!({
         "sprint": {"id": sprint, "name": name},
         "rows": rows,
         "linked": linked,
+        "proof": proof,
         "can_give": may_give(&claims),
         "parallel": 1,
         "max_parallel": give_queue::MAX_PARALLEL,
@@ -539,9 +548,10 @@ pub async fn start(
     }
     let (rows, linked) = rows_of(&state, &claims, &nav, &w).await?;
     if !linked {
-        return Err(refuse(
+        let proof = super::foryou_link::jira_proof(&state, team, &user_of(&claims)).await;
+        return Err((
             StatusCode::CONFLICT,
-            "Link your Jira account first (Connect Jira on the For you page): only a ticket's assignee can give it.",
+            Json(super::foryou_link::needs_proof_for(&state, team, &proof).await),
         ));
     }
     let chosen =
