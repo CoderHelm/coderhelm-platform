@@ -195,6 +195,8 @@ jobs:
           [ "$(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist")" = AppIcon ] || { echo "::error::the notifier's Info.plist names no icon"; exit 1; }
           iconutil -c iconset "$app/Contents/Resources/AppIcon.icns" -o "$RUNNER_TEMP/check.iconset"
           [ "$(ls "$RUNNER_TEMP/check.iconset" | wc -l)" -eq 10 ] || { echo "::error::the notifier's icon is missing sizes"; ls "$RUNNER_TEMP/check.iconset"; exit 1; }
+          # The macOS shape, transparent outside it (macOS doesn't mask icons).
+          sips -g hasAlpha "$RUNNER_TEMP/check.iconset/icon_512x512@2x.png" | grep -q 'hasAlpha: yes' || { echo "::error::the notifier's icon has no transparent margin"; exit 1; }
       - name: It runs and names its version
         if: matrix.asset == 'linux-x86_64' || matrix.asset == 'macos-arm64'
         env:
