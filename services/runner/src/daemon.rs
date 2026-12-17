@@ -495,13 +495,14 @@ pub fn daemon(once: bool) -> i32 {
             let shown = if cfg.first_showing(&n.id) {
                 cfg_changed = true;
                 let (t, b) = notify::words(n);
-                notify::show(&t, &b, &n.link)
+                notify::deliver(&t, &b, &n.link)
             } else {
-                Ok(())
+                Ok("")
             };
             acks.push(NoticeAck {
                 id: n.id.clone(),
                 shown: shown.is_ok(),
+                via: shown.as_ref().map(|v| v.to_string()).unwrap_or_default(),
                 reason: shown.err().unwrap_or_default(),
             });
         }
@@ -629,8 +630,8 @@ pub fn daemon(once: bool) -> i32 {
                     // The unit restarts us on the new binary.
                     return 0;
                 }
-                Ok(None) => {}
-                Err(_) => log::event("update_refused", &[]),
+                Ok(None) => log::event("update_checked", &[("version", home::VERSION)]),
+                Err(why) => log::event("update_refused", &[("why", &why)]),
             }
         }
 

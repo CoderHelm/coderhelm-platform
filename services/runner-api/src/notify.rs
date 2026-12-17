@@ -373,6 +373,19 @@ pub struct NoticeAck {
     /// Why not (`notify-send exited 1`, `notifications are off`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
+    /// What showed it ([`DesktopHealth::tool`]). Empty from a runner before
+    /// 0.1.3: the poll's `desktop.tool` says it then.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub via: String,
+}
+
+/// Whether macOS or Linux confirmed a notification `via` this tool showed.
+/// The helper waits for Notification Center's answer; `osascript` and
+/// `terminal-notifier` exit 0 whether or not anything appeared (macOS
+/// drops them silently when Script Editor or terminal-notifier isn't
+/// allowed), so their "shown" is only "handed to the system".
+pub fn confirmed_via(via: &str) -> bool {
+    matches!(via, "helper" | "notify-send" | "test-stub")
 }
 
 /// Whether this machine can show notifications, as far as the runner can
@@ -438,6 +451,17 @@ pub struct ChannelHealth {
     pub last_fail_reason: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_fail_at: String,
+    /// What showed the last delivery (desktop: `helper`, `osascript`, ...).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_ok_via: String,
+    /// The last delivery was confirmed by the system ([`confirmed_via`]);
+    /// false: handed to macOS without an answer, which may not show it.
+    #[serde(default)]
+    pub last_ok_confirmed: bool,
+    /// What the person can do about the last delivery or failure, in one
+    /// line ("Run coderhelm update on Dana's MacBook").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fix: String,
 }
 
 /// `GET /api/local-runs/notifications/health`.
@@ -546,7 +570,46 @@ pub struct TestAnswer {
     pub sent: bool,
     /// One plain line: "Sent to Dana's MacBook" or why not.
     pub line: String,
+    /// A desktop test's notice, to follow with
+    /// `GET /api/local-runs/notifications/test/{id}` until each machine
+    /// answers.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
 }
+
+/// `GET /api/local-runs/notifications/test/{id}`: what each machine did
+/// with a desktop test.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct TestStatus {
+    pub id: String,
+    /// Every machine answered, or the wait is over.
+    pub done: bool,
+    pub machines: Vec<TestMachine>,
+}
+
+/// One machine's answer to a desktop test.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct TestMachine {
+    pub name: String,
+    /// `waiting` (not taken yet), `taken` (taken, no answer yet),
+    /// `delivered` (the system confirmed it), `handed` (handed to macOS,
+    /// which may not show it), `failed`, or `missed` (no answer in time).
+    pub state: String,
+    /// The plain line: why it failed, or what to do.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub line: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub via: String,
+}
+
+/// How long a desktop test waits for the machines' answers.
+pub const TEST_WAIT_SECS: i64 = 60;
+
+/// The first runner version whose macOS notifications are CoderHelm's own
+/// (the helper app) and confirmed.
+pub const CONFIRMED_NOTIFY_VERSION: &str = "0.1.3";
 
 /// A ticket key as shown: letters, digits, `-` and `#` only.
 pub fn shown_key(k: &str) -> String {

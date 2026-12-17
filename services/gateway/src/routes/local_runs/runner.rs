@@ -868,17 +868,23 @@ async fn take_notices(
     state: &AppState,
     c: &Caller,
     acks: &[runner_api::notify::NoticeAck],
-    acks_supported: bool,
+    desktop: Option<&runner_api::notify::DesktopHealth>,
+    runner_version: &str,
 ) -> Vec<Notice> {
     common::local_runs::send::offer(
         &state.dynamo,
         &state.config.settings_table_name,
         &c.device.team_id,
         &c.device.person_id,
-        &c.device.device_id,
-        &c.device.machine_name,
+        &common::local_runs::send::Answering {
+            device: &c.device.device_id,
+            machine_name: &c.device.machine_name,
+            tool: desktop.map_or("", |d| d.tool.as_str()),
+            runner_version,
+            mac: c.device.os == runner_api::Os::Macos,
+        },
         acks,
-        acks_supported,
+        desktop.is_some(),
     )
     .await
 }
@@ -966,7 +972,8 @@ pub async fn poll(
         // Acknowledgements are recorded once, on the first pass.
         let acks: &[runner_api::notify::NoticeAck] = if first { &req.acks } else { &[] };
         first = false;
-        let notices = take_notices(&state, &c, acks, req.desktop.is_some()).await;
+        let notices =
+            take_notices(&state, &c, acks, req.desktop.as_ref(), &req.runner_version).await;
         let command = team.paused().then_some(Command::StopAll);
         let give_back = if req.handed.is_empty() {
             Vec::new()

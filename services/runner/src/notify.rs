@@ -13,8 +13,13 @@
 //!
 //! A non-zero exit is logged and kept as the machine's notification health
 //! (sent with each poll, shown on the settings page), and each notice from
-//! the server is acknowledged as shown or not. `CODERHELM_NOTIFY=off`
-//! (tests) turns them off.
+//! the server is acknowledged as shown or not, with the tool that showed
+//! it. Only the helper's "shown" is confirmed: it waits for Notification
+//! Center's answer and writes it to a result file the runner reads
+//! (`--result`); `osascript` and `terminal-notifier` exit 0 even when macOS
+//! drops the notification. `CODERHELM_NOTIFY=off` (tests) turns them off;
+//! `CODERHELM_NOTIFIER=<executable>` runs that executable as the helper
+//! (same arguments, started directly: the end-to-end tests' stand-in).
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -66,10 +71,13 @@ pub fn helper_places(exe: Option<&std::path::Path>, home: &std::path::Path) -> V
         .collect()
 }
 
+/// The helper's executable inside its bundle.
+pub const HELPER_EXE: &str = "Contents/MacOS/coderhelm-notifier";
+
 fn helper_in(exe: Option<&std::path::Path>, home: &std::path::Path) -> Option<PathBuf> {
     helper_places(exe, home)
         .into_iter()
-        .find(|p| p.join("Contents/MacOS/coderhelm-notifier").is_file())
+        .find(|p| p.join(HELPER_EXE).is_file())
 }
 
 /// What the helper wrote about its permission: `denied` when the person
@@ -119,6 +127,9 @@ pub fn tool() -> Tool {
     static FOUND: std::sync::OnceLock<Tool> = std::sync::OnceLock::new();
     FOUND
         .get_or_init(|| {
+            if let Some(p) = std::env::var_os("CODERHELM_NOTIFIER").filter(|p| !p.is_empty()) {
+                return Tool::Helper(PathBuf::from(p));
+            }
             if cfg!(target_os = "macos") {
                 if let Some(h) = helper() {
                     return Tool::Helper(h);
@@ -142,17 +153,38 @@ pub fn tool() -> Tool {
         .clone()
 }
 
-/// The command that shows one notification with `tool`.
-pub fn command(tool: &Tool, title: &str, body: &str, link: &str, group: &str) -> Command {
+/// The command that shows one notification with `tool`. The helper writes
+/// what Notification Center answered to `result`.
+pub fn command(
+    tool: &Tool,
+    title: &str,
+    body: &str,
+    link: &str,
+    group: &str,
+    result: &std::path::Path,
+) -> Command {
     match tool {
         Tool::Helper(app) => {
-            // Through Launch Services, so the notification is CoderHelm's
-            // (its name and icon) and a click reaches the helper again.
-            let mut c = Command::new("/usr/bin/open");
-            c.args(["-g", "-n", "-a"]).arg(app).args([
-                "--args", "--title", title, "--body", body, "--link", link, "--group", group,
-            ]);
-            c
+            let args = [
+                "--title", title, "--body", body, "--link", link, "--group", group,
+            ];
+            let result = result.to_string_lossy();
+            if app.extension().is_some_and(|e| e == "app") {
+                // Through Launch Services, so the notification is
+                // CoderHelm's (its name and icon) and a click reaches the
+                // helper again.
+                let mut c = Command::new("/usr/bin/open");
+                c.args(["-g", "-n", "-a"])
+                    .arg(app)
+                    .arg("--args")
+                    .args(args)
+                    .args(["--result", &result]);
+                c
+            } else {
+                let mut c = Command::new(app);
+                c.args(args).args(["--result", &result]);
+                c
+            }
         }
         Tool::TerminalNotifier(bin) => {
             let mut c = Command::new(bin);
@@ -213,16 +245,13 @@ pub fn health() -> DesktopHealth {
     if let (Tool::Helper(_), Some(a)) = (&t, helper_permission()) {
         if a == "denied" {
             h.ok = false;
-            h.reason = OFF_FOR_CODERHELM.into();
+            h.reason = DENIED.into();
         }
     }
     h.tool = t.name().into();
     h.clickable = t.clickable();
     h
 }
-
-/// The readiness line when the OS refuses CoderHelm's notifications.
-pub const OFF_FOR_CODERHELM: &str = "Notifications are off for CoderHelm in System Settings";
 
 fn record(r: &Result<(), String>) {
     let t = tool();
@@ -237,12 +266,56 @@ fn record(r: &Result<(), String>) {
 /// Shows one notification that opens `link` on a click. `Err` says why it
 /// didn't show.
 pub fn show(title: &str, body: &str, link: &str) -> Result<(), String> {
+    deliver(title, body, link).map(|_| ())
+}
+
+/// How long the helper may take to say what Notification Center did (the
+/// first time, macOS asks the person to allow CoderHelm meanwhile).
+const HELPER_WAIT: Duration = Duration::from_secs(8);
+
+/// The line when the person hasn't answered macOS's question yet.
+pub const ASKING: &str = "macOS is asking whether CoderHelm may show notifications: choose Allow on that prompt, then send another test.";
+
+/// The line when the person turned CoderHelm's notifications off.
+pub const DENIED: &str = "Notifications are off for CoderHelm on this Mac: open System Settings > Notifications > CoderHelm and turn on Allow notifications.";
+
+/// The line when banners are set to None.
+pub const NO_BANNERS: &str = "CoderHelm's notifications are set to None on this Mac, so they only collect in Notification Center: open System Settings > Notifications > CoderHelm and choose Banners or Alerts.";
+
+/// What the helper's result file says, as `deliver`'s answer.
+pub fn helper_result(text: &str) -> Result<(), String> {
+    let v: serde_json::Value = serde_json::from_str(text)
+        .map_err(|_| "CoderHelm's notifier wrote an unreadable answer".to_string())?;
+    if v["shown"] == true {
+        if v["alert_style"] == "none" {
+            return Err(NO_BANNERS.into());
+        }
+        return Ok(());
+    }
+    match v["authorization"].as_str() {
+        Some("denied") => Err(DENIED.into()),
+        Some("not_determined") => Err(ASKING.into()),
+        _ => Err(format!(
+            "macOS refused the notification: {}",
+            v["error"].as_str().unwrap_or("no reason given")
+        )),
+    }
+}
+
+/// [`show`], answering which tool showed it (`helper`, `osascript`, ...).
+pub fn deliver(title: &str, body: &str, link: &str) -> Result<&'static str, String> {
     if std::env::var("CODERHELM_NOTIFY").as_deref() == Ok("off") {
         return Err("notifications are turned off on this machine".into());
     }
     let t = tool();
     let group = format!("coderhelm-{}", link.len() % 97);
-    let mut c = command(&t, title, body, link, &group);
+    let result = crate::home::state_dir()
+        .join("notify")
+        .join(format!("{}.json", result_name()));
+    if matches!(t, Tool::Helper(_)) {
+        let _ = crate::home::private_dir(result.parent().expect("has a folder"));
+    }
+    let mut c = command(&t, title, body, link, &group, &result);
     c.stdin(Stdio::null()).stderr(Stdio::null());
     let r = match &t {
         Tool::NotifySend { actions: true } if !link.is_empty() => wait_for_click(c, link),
@@ -262,11 +335,54 @@ pub fn show(title: &str, body: &str, link: &str) -> Result<(), String> {
                 }
             }),
     };
+    let r = match (r, &t) {
+        (Ok(()), Tool::Helper(_)) => wait_for_helper(&result),
+        (r, _) => r,
+    };
     if let Err(why) = &r {
         crate::log::event("notify_failed", &[("tool", t.name()), ("why", why)]);
+    } else {
+        crate::log::event("notify_shown", &[("tool", t.name())]);
     }
     record(&r);
-    r
+    r.map(|_| t.name())
+}
+
+/// A fresh result file name: the time, this process and a counter.
+fn result_name() -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{t}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    )
+}
+
+/// The helper's answer, waited for: its result file, else its permission
+/// file ([`helper_permission`]) once the wait is over.
+fn wait_for_helper(result: &std::path::Path) -> Result<(), String> {
+    let until = std::time::Instant::now() + HELPER_WAIT;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(result) {
+            if !text.trim().is_empty() {
+                let _ = std::fs::remove_file(result);
+                return helper_result(&text);
+            }
+        }
+        if std::time::Instant::now() >= until {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    match helper_permission().as_deref() {
+        Some("denied") => Err(DENIED.into()),
+        Some("authorized") => Err("CoderHelm's notifier didn't say whether macOS showed it. Run coderhelm update, then send another test.".into()),
+        _ => Err(ASKING.into()),
+    }
 }
 
 /// `notify-send --wait`: it waits until the notification closes. A quick
@@ -382,15 +498,17 @@ mod tests {
             "B",
             link,
             "g",
+            std::path::Path::new("/r.json"),
         );
         let a = args(&tn);
         assert!(a.windows(2).any(|w| w == ["-open", link]));
-        let ns = command(&Tool::NotifySend { actions: true }, "T", "B", link, "g");
+        let r = std::path::Path::new("/r.json");
+        let ns = command(&Tool::NotifySend { actions: true }, "T", "B", link, "g", r);
         let a = args(&ns);
         assert!(
             a.contains(&"--action=default=Open".to_string()) && a.contains(&"--wait".to_string())
         );
-        let old = command(&Tool::NotifySend { actions: false }, "T", "B", link, "g");
+        let old = command(&Tool::NotifySend { actions: false }, "T", "B", link, "g", r);
         assert!(!args(&old).contains(&"--wait".to_string()));
         let h = command(
             &Tool::Helper("/x/CoderHelm Notifier.app".into()),
@@ -398,9 +516,15 @@ mod tests {
             "B",
             link,
             "g",
+            r,
         );
         let a = args(&h);
         assert!(a.windows(2).any(|w| w == ["--link", link]));
+        assert!(a.windows(2).any(|w| w == ["--result", "/r.json"]));
+        assert_eq!(h.get_program(), "/usr/bin/open");
+        // A plain executable (the tests' stand-in) runs directly.
+        let d = command(&Tool::Helper("/x/notifier".into()), "T", "B", link, "g", r);
+        assert_eq!(d.get_program(), "/x/notifier");
         assert!(Tool::Helper("/x".into()).clickable() && !Tool::Osascript.clickable());
     }
 
@@ -437,5 +561,32 @@ mod tests {
         c.args(["-c", "exit 1"]);
         let s = c.status().unwrap();
         assert!(!s.success() && s.code() == Some(1));
+    }
+
+    #[test]
+    fn the_helper_answer_says_what_to_do() {
+        assert_eq!(
+            helper_result(r#"{"shown":true,"alert_style":"banner"}"#),
+            Ok(())
+        );
+        assert_eq!(
+            helper_result(r#"{"shown":true,"alert_style":"none"}"#),
+            Err(NO_BANNERS.into())
+        );
+        assert_eq!(
+            helper_result(r#"{"shown":false,"authorization":"denied"}"#),
+            Err(DENIED.into())
+        );
+        assert_eq!(
+            helper_result(r#"{"shown":false,"authorization":"not_determined"}"#),
+            Err(ASKING.into())
+        );
+        assert!(
+            helper_result(r#"{"shown":false,"authorization":"authorized","error":"busy"}"#)
+                .unwrap_err()
+                .contains("busy")
+        );
+        assert!(helper_result("nope").is_err());
+        assert!(DENIED.contains("System Settings > Notifications > CoderHelm"));
     }
 }

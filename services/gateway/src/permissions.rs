@@ -299,6 +299,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "local_runs::dash::learning",
             "local_runs::dash::notifications",
             "local_runs::dash::notify_health",
+            "local_runs::dash::notify_test_status",
             "local_runs::dash::inbox",
             "local_runs::dash::inbox_read",
             "local_runs::dash::push_key",
