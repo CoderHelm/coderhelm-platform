@@ -20,6 +20,7 @@ function repo(files) {
   g("config", "commit.gpgsign", "false");
   const base = {
     "scripts/rust-build.sh": "cargo zigbuild\n",
+    ".github/actions/lambda-toolchain/action.yml": "name: Lambda build toolchain\n",
     ".github/workflows/deploy.yml": "name: Deploy\n",
     "services/Cargo.toml": "[workspace]\n",
     "services/worker/src/main.rs": "fn main() {}\n",
@@ -50,11 +51,13 @@ test("a pin or docs change keeps the digest; a source change moves it", () => {
   assert.notEqual(r.change({ "services/worker/src/main.rs": "fn main() { }\n" }), r.first);
 });
 
-test("the build command and the deploy workflow are inputs", () => {
+test("the build command and the toolchain are inputs; the workflows that run them are not", () => {
   const r = repo({});
   const a = r.change({ "scripts/rust-build.sh": "cargo zigbuild --release\n" });
   assert.notEqual(a, r.first);
-  assert.notEqual(r.change({ ".github/workflows/deploy.yml": "name: Deploy 2\n" }), a);
+  const b = r.change({ ".github/actions/lambda-toolchain/action.yml": "name: Lambda build toolchain 2\n" });
+  assert.notEqual(b, a);
+  assert.equal(r.change({ ".github/workflows/deploy.yml": "name: Deploy 2\n" }), b);
 });
 
 test("a file a source includes from outside services/ is an input", () => {

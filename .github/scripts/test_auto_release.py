@@ -350,8 +350,10 @@ class Wiring(unittest.TestCase):
         self.assertEqual(job["with"]["commit"], "${{ github.sha }}")
         self.assertIn("deploy", job["needs"])
         self.assertEqual(job["permissions"]["id-token"], "write")
-        # The scheduled deploys release nothing; a deploy by hand with "stable release" does.
-        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.stable_release", job["if"])
+        # Every deploy that shipped something releases it: a beta, or stable
+        # when run by hand with "stable release".
+        self.assertEqual(job["with"]["mode"],
+                         "${{ (github.event_name == 'workflow_dispatch' && inputs.stable_release) && 'stable' || 'beta-after-deploy' }}")
         on = deploy.get("on", deploy.get(True))
         self.assertEqual(on["workflow_dispatch"]["inputs"]["stable_release"]["default"], False)
         # A called workflow's jobs get no more than the calling job grants.
@@ -401,14 +403,43 @@ class Wiring(unittest.TestCase):
         self.assertIn('--min-gap-hours "$gap"', plan)
         # The nightly stays, with no gap.
         self.assertIn("17 6 * * *", [s["cron"] for s in on["schedule"]])
+        # deploy.yml calls this with mode beta-after-deploy; a re-run there
+        # (a person asking) cuts the beta with no gap; nothing else may be asked.
+        self.assertIn('beta-after-deploy) mode=beta-after-deploy; [ "${GITHUB_RUN_ATTEMPT:-1}" -gt 1 ] && mode=beta ;;', guard)
+        self.assertEqual(on["workflow_call"]["inputs"]["mode"]["default"], "stable")
         _, deploy = self.load("deploy.yml")
-        beta = deploy["jobs"]["beta"]
-        self.assertEqual(beta["needs"], ["gate", "deploy"])
-        self.assertTrue(beta["if"].startswith("success() && needs.gate.outputs.changed == 'true'"))
-        self.assertIn("!(github.event_name == 'workflow_dispatch' && inputs.stable_release)", beta["if"])
-        self.assertEqual(beta["permissions"], {"actions": "write"})
-        self.assertEqual(beta["steps"][-1]["run"],
-                         'gh workflow run auto-release.yml -R "$GITHUB_REPOSITORY" --ref main -f mode=beta-after-deploy')
+        self.assertNotIn("beta", deploy["jobs"])
+
+    def test_a_person_s_beta_is_never_held_by_the_gap(self):
+        _, doc = self.load("auto-release.yml")
+        plan = next(s for s in doc["jobs"]["plan"]["steps"] if s.get("id") == "plan")["run"]
+        # Only beta-after-deploy gets the gap; mode beta by hand plans with 0.
+        self.assertIn("gap=0", plan)
+        self.assertEqual(plan.count('gap="$BETA_GAP_HOURS"'), 1)
+        self.assertIn('[ "$MODE" = beta-after-deploy ] && gap="$BETA_GAP_HOURS"', plan)
+
+    def test_a_beta_of_an_older_deployed_commit_is_cut_in_its_own_deploy_run(self):
+        _, doc = self.load("auto-release.yml")
+        on = doc.get("on", doc.get(True))
+        self.assertIn("commit", on["workflow_dispatch"]["inputs"])
+        guard = next(s for s in doc["jobs"]["plan"]["steps"] if s.get("id") == "guard")["run"]
+        other = guard.split('if [ "$GITHUB_SHA" != "$COMMIT" ]; then')[1].split("# The nightly run waits")[0]
+        # Only a person's beta by hand, of a commit main's deploy shipped, on main,
+        # in a finished deploy run whose own release job ran.
+        self.assertIn('[ "$EVENT" != workflow_dispatch ] || [ "$mode" != beta ]', other)
+        self.assertIn("run=$(deployed)", other)
+        self.assertIn("compare/$COMMIT...main", other)
+        self.assertIn('Self-host release / Plan the releases', other)
+        self.assertIn("rerun_run=$run", other)
+        # This run signs nothing for it: no commit output, so no plan, no tag.
+        self.assertNotIn("commit=", other)
+        plan = next(s for s in doc["jobs"]["plan"]["steps"] if s.get("id") == "plan")
+        self.assertEqual(plan["if"], "steps.guard.outputs.rerun_run == ''")
+        handoff = doc["jobs"]["handoff"]
+        self.assertEqual(handoff["permissions"], {"actions": "write"})
+        self.assertNotIn("environment", handoff)
+        self.assertFalse(any("checkout" in (s.get("uses") or "") for s in handoff["steps"]))
+        self.assertIn('gh run rerun "$RUN" --job "$JOB"', handoff["steps"][0]["run"])
 
     def test_promotion_never_waits_on_the_schedule(self):
         _, doc = self.load("auto-release.yml")

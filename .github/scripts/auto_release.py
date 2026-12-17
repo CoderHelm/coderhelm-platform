@@ -587,14 +587,15 @@ def _api_json(path):
 
 def _due_record(repo):
     """The newest skip record: the DUE_ARTIFACT of a run of auto-release.yml on
-    this repository's main, for that run's own commit. None when there is none."""
+    this repository's main, or of deploy.yml there (which calls it after each
+    deploy), for that run's own commit. None when there is none."""
     found = _api_json("repos/%s/actions/artifacts?name=%s&per_page=20" % (repo, DUE_ARTIFACT)) or {}
     arts = sorted((a for a in found.get("artifacts") or [] if not a.get("expired")),
                   key=lambda a: a.get("created_at") or "", reverse=True)
     for a in arts:
         run = (a.get("workflow_run") or {}).get("id")
         r = _api_json("repos/%s/actions/runs/%s" % (repo, run)) if run else None
-        if not r or r.get("path") != ".github/workflows/auto-release.yml" or r.get("head_branch") != "main" \
+        if not r or r.get("path") not in RELEASE_PATHS or r.get("head_branch") != "main" \
                 or (r.get("head_repository") or {}).get("full_name") != repo:
             continue
         try:
@@ -621,12 +622,21 @@ def _released_in(repo, commit, since):
     return None
 
 
+# The workflows a release runs in: auto-release.yml itself, and deploy.yml,
+# which calls it after each deploy of main.
+RELEASE_PATHS = (".github/workflows/auto-release.yml", ".github/workflows/deploy.yml")
+
+
 def _busy(repo):
-    """A run of auto-release.yml is queued or running (or can't be told)."""
-    found = _api_json("repos/%s/actions/workflows/auto-release.yml/runs?per_page=20" % repo)
-    if found is None:
-        return True
-    return any(r.get("status") != "completed" for r in found.get("workflow_runs") or [])
+    """A run of auto-release.yml, or of deploy.yml (which releases after its
+    deploy), is queued or running (or can't be told)."""
+    for wf in ("auto-release.yml", "deploy.yml"):
+        found = _api_json("repos/%s/actions/workflows/%s/runs?branch=main&per_page=20" % (repo, wf))
+        if found is None:
+            return True
+        if any(r.get("status") != "completed" for r in found.get("workflow_runs") or []):
+            return True
+    return False
 
 
 def _published(repo):

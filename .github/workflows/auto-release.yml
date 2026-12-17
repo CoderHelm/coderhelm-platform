@@ -7,7 +7,8 @@ name: Auto release
 #   beta     vX.Y.Z-beta.YYYYMMDD of main's deployed head, when anything
 #            that ships changed since the last release: after a deploy of
 #            main (at most one every BETA_GAP_HOURS), and nightly as the
-#            fallback. A GitHub prerelease; launch/beta.json names it.
+#            fallback; or whenever a person asks for one (no gap). A
+#            GitHub prerelease; launch/beta.json names it.
 #   stable   vX.Y.Z: the newest beta proven on a live install, promoted
 #            on that evidence, never on age (same commit, same number
 #            without the suffix; .github/scripts/auto_release.py, "ready"):
@@ -21,11 +22,11 @@ name: Auto release
 #            (and beta.json, when newer).
 #
 # What starts it:
-#   a deploy of main   deploy.yml, once its CDK deploy succeeded, runs this
-#                      by hand on main with mode beta-after-deploy: a beta
-#                      of main's head when that head is the deployed commit,
-#                      unless the newest published release is under
-#                      BETA_GAP_HOURS old. Installs on the beta channel
+#   a deploy of main   deploy.yml, once its CDK deploy succeeded, calls this
+#                      (workflow_call) in the same run with mode
+#                      beta-after-deploy: a beta of exactly the commit it
+#                      deployed, even when main moved on since, unless the
+#                      newest published release is under BETA_GAP_HOURS old. Installs on the beta channel
 #                      install at most every two hours by default, and a
 #                      beta needs a post-update watch on a live install
 #                      before it can be promoted, so a burst of merges makes
@@ -54,7 +55,16 @@ name: Auto release
 #                      a stable release of exactly the commit it deployed.
 #   by hand            mode promote (the newest ready beta, or the one in
 #                      "version", once it is ready too), beta or stable
-#                      (main's head, once deployed).
+#                      (main's head, once deployed). A person's beta is
+#                      never held by the gap: the gap spaces out the betas
+#                      deploys cut on their own, not the ones asked for.
+#                      mode beta with "commit", a commit main's deploy
+#                      shipped that is no longer main's head: this run can't
+#                      sign for it (the signature names the run's commit),
+#                      so it re-runs "Plan the releases" in that commit's
+#                      own deploy run (deploy.yml, job "Self-host release"),
+#                      whose commit it is; a re-run there is a person's
+#                      request, so that beta skips the gap too.
 #
 #   evidence  promotions only, in "release-auto": reads the installs'
 #             release reports (one Query of the RELEASE_EVIDENCE partition
@@ -101,6 +111,9 @@ name: Auto release
 # commit and installs accept it. A called workflow is read from the caller's
 # own commit, so this file and release.yml are still that commit's reviewed
 # copies, and the certificate still names this file (job_workflow_ref).
+# A re-run of a job in that run keeps its ref and commit, which is why a
+# beta of an older deployed commit is cut by re-running there (above), and
+# never by a run on main's newer head.
 on:
   workflow_call:
     inputs:
@@ -108,6 +121,11 @@ on:
         description: The main commit the hosted deploy shipped (full SHA)
         required: true
         type: string
+      mode:
+        description: "stable: a stable release of the commit now. beta-after-deploy: a beta of it, unless the newest release is younger than the gap."
+        required: false
+        type: string
+        default: stable
     secrets:
       AWS_ACCOUNT_ID:
         required: true
@@ -118,13 +136,17 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "promote: a beta becomes stable now. beta or stable: a release of main's head now (once deployed). beta-after-deploy: what each deploy of main starts (a beta, unless the newest release is younger than the gap)."
+        description: "promote: a beta becomes stable now. beta or stable: a release of main's head now (once deployed); a beta is never held by the gap, and with commit, of that deployed commit. beta-after-deploy: what the gap's waiter starts (a beta, unless the newest release is younger than the gap)."
         required: true
         type: choice
         options: [promote, beta, stable, beta-after-deploy]
         default: promote
       version:
         description: "promote only: the beta (vX.Y.Z-beta.YYYYMMDD) or the stable vX.Y.Z it becomes, once proven on a live install. Empty: the newest proven beta."
+        required: false
+        type: string
+      commit:
+        description: "beta only: a commit main's deploy shipped (full SHA). Empty: main's head. Another commit: its own deploy run cuts the beta (its \"Plan the releases\" job is re-run), with no gap."
         required: false
         type: string
   schedule:
@@ -191,6 +213,8 @@ jobs:
       count: ${{ steps.plan.outputs.count || '0' }}
       mode: ${{ steps.guard.outputs.mode }}
       due_record: ${{ steps.plan.outputs.due_record }}
+      rerun_run: ${{ steps.guard.outputs.rerun_run }}
+      rerun_job: ${{ steps.guard.outputs.rerun_job }}
     steps:
       # A new release's signature names this run's ref and commit, and installs
       # require refs/heads/main and the tag's commit: the run must be on main,
@@ -210,7 +234,15 @@ jobs:
         run: |
           [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::Run this on main, not $GITHUB_REF"; exit 1; }
           case "$GITHUB_WORKFLOW_REF" in
-            "$GITHUB_REPOSITORY/.github/workflows/deploy.yml@refs/heads/main") mode=stable ;;
+            "$GITHUB_REPOSITORY/.github/workflows/deploy.yml@refs/heads/main")
+              # Called by the deploy: stable (run by hand with "stable
+              # release") or beta-after-deploy. A re-run of this job in that
+              # run is a person asking for the beta: no gap.
+              case "${ASKED:-stable}" in
+                stable) mode=stable ;;
+                beta-after-deploy) mode=beta-after-deploy; [ "${GITHUB_RUN_ATTEMPT:-1}" -gt 1 ] && mode=beta ;;
+                *) echo "::error::deploy.yml may ask for stable or beta-after-deploy, not \"$ASKED\""; exit 1 ;;
+              esac ;;
             "$GITHUB_REPOSITORY/.github/workflows/auto-release.yml@refs/heads/main")
               if [ "$EVENT" != schedule ]; then mode="$ASKED"
               elif [ "$SCHEDULE" = "17 10 * * *" ]; then mode=promote
@@ -223,18 +255,36 @@ jobs:
           [ "$mode" = promote ] && exit 0
           COMMIT="${COMMIT_IN:-$GITHUB_SHA}"
           [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit must be a full commit SHA"; exit 1; }
-          if [ "$GITHUB_SHA" != "$COMMIT" ]; then
-            echo "::error::This run is on $GITHUB_SHA, not $COMMIT: a release is cut only from the run of the commit it releases (the deploy of $COMMIT releases it)"
-            exit 1
-          fi
           deployed() {
-            for run in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy.yml/runs?branch=main&head_sha=$COMMIT&per_page=20" --jq '.workflow_runs[] | select(.event == "workflow_run" or .event == "schedule" or .event == "workflow_dispatch") | .id'); do
-              if [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs" --jq '[.jobs[] | select(.name == "CDK Deploy" and .conclusion == "success")] | length')" -gt 0 ]; then echo "$run"; return 0; fi
+            for run in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy.yml/runs?branch=main&head_sha=$COMMIT&per_page=20" --jq ".workflow_runs[] | select(.head_branch == \"main\" and .head_repository.full_name == \"$GITHUB_REPOSITORY\" and (.event == \"push\" or .event == \"schedule\" or .event == \"workflow_dispatch\" or .event == \"workflow_run\")) | .id"); do
+              if [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" --jq '[.jobs[] | select(.name == "CDK Deploy" and .conclusion == "success")] | length')" -gt 0 ]; then echo "$run"; return 0; fi
             done
             return 1
           }
+          if [ "$GITHUB_SHA" != "$COMMIT" ]; then
+            # Only a person's beta names another commit (the input exists
+            # only by hand). This run can't sign for it; that commit's own
+            # deploy run can: re-run its "Plan the releases" job there.
+            if [ "$EVENT" != workflow_dispatch ] || [ "$mode" != beta ]; then
+              echo "::error::This run is on $GITHUB_SHA, not $COMMIT: a release is cut only from the run of the commit it releases (the deploy of $COMMIT releases it)"
+              exit 1
+            fi
+            run=$(deployed) || { echo "::error::No successful CDK deploy of $COMMIT on main: only a deployed commit gets a beta"; exit 1; }
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$COMMIT...main" --jq .status)
+            case "$status" in ahead | identical) ;; *) echo "::error::$COMMIT is not on main ($status)"; exit 1 ;; esac
+            [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq .status)" = completed ] \
+              || { echo "::error::Deploy run $run of $COMMIT is still going; its own release step runs when its deploy is done"; exit 1; }
+            job=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" --jq '[.jobs[] | select(.name == "Self-host release / Plan the releases" and .conclusion != "skipped")] | first | .id // empty')
+            [ -n "$job" ] || { echo "::error::Deploy run $run of $COMMIT has no release of its own to run again (a run by hand with \"stable release\", or from before releases were cut in the deploy's run)"; exit 1; }
+            echo "Deploy run $run shipped $COMMIT: its \"Plan the releases\" job ($job) runs again there and cuts the beta, without the gap"
+            {
+              echo "rerun_run=$run"
+              echo "rerun_job=$job"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # The nightly run waits for the deploy of main's head (the deploy
-          # follows CI on main, with a 10-minute schedule as its fallback);
+          # follows the push to main, with a 10-minute schedule as its fallback);
           # by hand, it must be deployed already. After a deploy, main's
           # head is that deploy's commit unless main moved on since; then
           # the newer commit's own deploy starts its beta.
@@ -260,12 +310,16 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      # A new release ships only a commit CI passed on, on main: its push
-      # run, which tests the merged result (.github/scripts/main_ci.py). The
-      # deploy of the commit required it already; it is read again here, so
-      # a red main is never released, whatever started this run. Tonight's
-      # beta is skipped; a release by hand or from deploy.yml fails. A
-      # promotion signs nothing new: its beta passed this when it was cut.
+      # A new release ships only a commit CI passed on in the merge queue:
+      # the queue's run, which tested exactly this commit, the merged result,
+      # in full (.github/scripts/main_ci.py). That includes the replay of
+      # the waits that once outlived their runs (services/common/src/
+      # wait_replay.rs, in the common leg's unit tests): a release is never
+      # cut while a wait would still hang. The deploy of the commit required
+      # it already; it is read again here, so a red or untested commit is
+      # never released, whatever started this run. Tonight's beta is
+      # skipped; a release by hand or from deploy.yml fails. A promotion
+      # signs nothing new: its beta passed this when it was cut.
       - id: ci
         name: CI passed on the commit
         if: steps.guard.outputs.commit != ''
@@ -281,46 +335,19 @@ jobs:
             exit 0
           fi
           exit 1
-      # A new release, beta included, is never cut while a wait would still
-      # hang: the replay of the waits that once outlived their runs
-      # (services/common/src/wait_replay.rs) must pass on the commit. This
-      # is the check itself, not a release-blocker issue, which holds a
-      # promotion only: a beta is cut from this run, so a hanging wait
-      # stops it here. Tonight's beta is skipped; a release by hand or
-      # from deploy.yml fails.
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        if: steps.guard.outputs.commit != '' && steps.ci.outputs.red != 'true'
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.guard.outputs.commit != '' && steps.ci.outputs.red != 'true'
-        with:
-          workspaces: services
-          cache-on-failure: true
-      - id: replay
-        name: No wait would hang
-        if: steps.guard.outputs.commit != '' && steps.ci.outputs.red != 'true'
-        working-directory: services
-        env:
-          MODE: ${{ steps.guard.outputs.mode }}
-        run: |
-          if cargo test -p common wait_replay; then exit 0; fi
-          if [ "$MODE" = nightly ] || [ "$MODE" = beta-after-deploy ]; then
-            echo "::warning::A wait would hang on this commit: no beta now"
-            echo "red=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          exit 1
       - id: plan
         name: Versions, notes, or skip
+        # A person's beta of another deployed commit is cut in that commit's
+        # deploy run (job "handoff" below), not here.
+        if: steps.guard.outputs.rerun_run == ''
         env:
           MODE: ${{ steps.guard.outputs.mode }}
           COMMIT: ${{ steps.guard.outputs.commit }}
           CI_RED: ${{ steps.ci.outputs.red }}
-          REPLAY_RED: ${{ steps.replay.outputs.red }}
           VERSION: ${{ inputs.version }}
           REPORTS: ${{ needs.evidence.outputs.reports }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          [ "$REPLAY_RED" = true ] && CI_RED=true
           gap=0
           if [ "$MODE" = nightly ] || [ "$MODE" = beta-after-deploy ]; then
             # A beta of main's head, once it is deployed and CI passed on
@@ -375,6 +402,30 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RECORD: ${{ needs.plan.outputs.due_record }}
         run: gh workflow run beta-follow-up.yml -R "$GITHUB_REPOSITORY" --ref main -f record="$RECORD"
+
+  # A person's beta of a deployed commit that is no longer main's head: run
+  # "Plan the releases" again in that commit's own deploy run (the guard
+  # found it and checked it shipped the commit), where the run is on that
+  # commit and its re-run cuts the beta without the gap. No checkout: this
+  # job only starts the re-run.
+  handoff:
+    name: Cut the beta in its deploy run
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.rerun_run != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # re-run the deploy run's release job
+    steps:
+      - name: Re-run "Plan the releases" in the deploy run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ needs.plan.outputs.rerun_run }}
+          JOB: ${{ needs.plan.outputs.rerun_job }}
+        run: |
+          [[ "$RUN" =~ ^[0-9]+$ ]] && [[ "$JOB" =~ ^[0-9]+$ ]] || { echo "::error::bad run or job id"; exit 1; }
+          gh run rerun "$RUN" --job "$JOB" -R "$GITHUB_REPOSITORY"
+          echo "The beta is cut in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN"
 
   tag:
     name: Attest and tag ${{ matrix.tag }}
