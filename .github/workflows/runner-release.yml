@@ -189,6 +189,12 @@ jobs:
         run: |
           case "$TARGET" in aarch64-*) t=arm64-apple-macos12 ;; *) t=x86_64-apple-macos12 ;; esac
           sh services/runner/notifier/build.sh out "$t"
+          # CoderHelm's icon is in the bundle, every size, and named.
+          app="out/CoderHelm Notifier.app"
+          test -s "$app/Contents/Resources/AppIcon.icns" || { echo "::error::the notifier has no AppIcon.icns"; exit 1; }
+          [ "$(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist")" = AppIcon ] || { echo "::error::the notifier's Info.plist names no icon"; exit 1; }
+          iconutil -c iconset "$app/Contents/Resources/AppIcon.icns" -o "$RUNNER_TEMP/check.iconset"
+          [ "$(ls "$RUNNER_TEMP/check.iconset" | wc -l)" -eq 10 ] || { echo "::error::the notifier's icon is missing sizes"; ls "$RUNNER_TEMP/check.iconset"; exit 1; }
       - name: It runs and names its version
         if: matrix.asset == 'linux-x86_64' || matrix.asset == 'macos-arm64'
         env:
@@ -298,6 +304,7 @@ jobs:
             # The macOS notification helper rides along when it was built.
             set -- coderhelm
             if [ -d "$src/CoderHelm Notifier.app" ]; then
+              [ -s "$src/CoderHelm Notifier.app/Contents/Resources/AppIcon.icns" ] || { echo "::error::the $a notifier lost its icon"; exit 1; }
               chmod 0755 "$src/CoderHelm Notifier.app/Contents/MacOS/coderhelm-notifier"
               set -- coderhelm "CoderHelm Notifier.app"
             fi

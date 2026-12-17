@@ -461,6 +461,12 @@ main() {
     if tar -xzf "$tmp/$asset" -C "$tmp/x" "CoderHelm Notifier.app" 2>/dev/null && [ -d "$tmp/x/CoderHelm Notifier.app" ]; then
       rm -rf "$home/CoderHelm Notifier.app"
       cp -R "$tmp/x/CoderHelm Notifier.app" "$home/CoderHelm Notifier.app"
+      # macOS keeps an app's icon by bundle: register the new one so its
+      # permission prompt and notifications show CoderHelm's icon, not the
+      # old blank one.
+      touch "$home/CoderHelm Notifier.app"
+      lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+      [ -x "$lsregister" ] && "$lsregister" -f "$home/CoderHelm Notifier.app" >/dev/null 2>&1 || true
     fi
     say "Installed the CoderHelm runner $version at $dest"
   fi
