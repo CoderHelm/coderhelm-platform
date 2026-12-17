@@ -2218,17 +2218,77 @@ pub async fn notify_test(
             "A few tests were sent already. Try again in an hour.",
         );
     }
+    let machines = test_targets(&state, &claims).await;
     let r = common::local_runs::send::test(
         &send_ctx(&state),
         &claims.team_id,
         &claims.sub,
         req.channel,
+        &machines,
     )
     .await;
     ok(match r {
-        Ok(line) => runner_api::notify::TestAnswer { sent: true, line },
-        Err(line) => runner_api::notify::TestAnswer { sent: false, line },
+        Ok((line, id)) => runner_api::notify::TestAnswer {
+            sent: true,
+            line,
+            id,
+        },
+        Err(line) => runner_api::notify::TestAnswer {
+            sent: false,
+            line,
+            id: String::new(),
+        },
     })
+}
+
+/// The person's active machines, as a desktop test sees them.
+async fn test_targets(
+    state: &AppState,
+    claims: &Claims,
+) -> Vec<common::local_runs::send::TestTarget> {
+    tables(state)
+        .devices(&claims.team_id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| d.person_id == claims.sub && d.active())
+        .map(|d| {
+            let beat = d.beat.clone().unwrap_or_default();
+            common::local_runs::send::TestTarget {
+                device_id: d.device_id.clone(),
+                name: d.machine_name.clone(),
+                last_seen: d.last_seen,
+                runner_version: beat.runner_version,
+                mac: d.os == runner_api::Os::Macos,
+            }
+        })
+        .collect()
+}
+
+/// `GET /api/local-runs/notifications/test/{id}`: what each machine did
+/// with a desktop test, until each answered or a minute passed.
+#[utoipa::path(get, path = "/api/local-runs/notifications/test/{id}", tag = "Local runs",
+    params(("id" = String, Path, description = "The test's id, from the test's answer")),
+    responses((status = 200, body = runner_api::notify::TestStatus), (status = 404, body = ErrorBody)))]
+pub async fn notify_test_status(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<String>,
+) -> Response {
+    let machines = test_targets(&state, &claims).await;
+    match common::local_runs::send::test_status(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &claims.team_id,
+        &claims.sub,
+        &id,
+        &machines,
+    )
+    .await
+    {
+        Some(st) => ok(st),
+        None => not_found("No such test. Send another one."),
+    }
 }
 
 // ── Mail: the setup link, asking an admin ──────────────────────────────
