@@ -2369,7 +2369,8 @@ pub fn team_rules_block(team_instructions: &str) -> String {
     }
     format!(
         "{block}\n\nHold this PR to them, whoever wrote it: a change that breaks one is a \
-         finding that names the rule."
+         finding that names the rule. {}",
+        common::team_rules::SCOPE_RULE
     )
 }
 
@@ -3080,8 +3081,10 @@ pub const BLOCKING_RULE: &str =
      THE PR'S OWN GOAL: read the title and description for what the PR says it fixes or \
      achieves, and compare. A finding that the change doesn't achieve it (the very problem it \
      sets out to remove still happens) sets `defeats_goal`: true and quotes the stated goal. \
-     TEAM RULES: when the change breaks a written rule from the team's or the repository's \
-     instructions listed in the prompt, set `team_rule` to the rule's text exactly as written. \
+     TEAM RULES: a written rule applies only to a change that does what the rule is about \
+     (its \"applies when\", or the rule's own subject): decide that first from the diff, and \
+     when the change does none of it, the rule raises nothing. When the change is in a rule's \
+     scope and breaks it, set `team_rule` to the rule's text exactly as written. \
      A preference you infer yourself (naming, structure, style) is not a team rule: leave \
      `team_rule` out. ";
 

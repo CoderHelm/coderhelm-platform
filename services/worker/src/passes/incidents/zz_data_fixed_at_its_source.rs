@@ -74,6 +74,50 @@ fn a_named_record_hidden_by_its_schedule_shape_blocks_and_an_id_does_not() {
         .all(|f| f.title != common::source_rules::PATTERN_HIDE_TITLE));
 }
 
+/// A pull request the reviewer read with no CoderHelm ticket: its
+/// description is the only "ticket", a heading, a "remove" and a reference
+/// in it.
+const MEMO_PR_BODY: &str = "## Summary\nMemoize the roster rows so typing in the search box doesn't remove focus or re-render the table (#212).\n\n## Testing\nProfiled in the browser.";
+
+#[test]
+fn a_rule_says_nothing_about_a_pull_request_outside_its_scope() {
+    // Memoizing a list a person searches: no record hidden.
+    let memo = vec![(
+        "web/src/components/RosterTable.tsx".to_string(),
+        "modified".to_string(),
+        "@@ -8,6 +8,10 @@ export function RosterTable({ members, query, page }) {\n-  const rows = members.filter((m) => m.name.toLowerCase().includes(query.toLowerCase()));\n+  const rows = useMemo(\n+    () => members.filter((m) => m.name.toLowerCase().includes(query.toLowerCase())),\n+    [members, query],\n+  );\n   return <Table rows={rows} page={page} limit={25} />;\n".to_string(),
+    )];
+    assert!(review_rules::source_findings(&memo, &format!("\n{MEMO_PR_BODY}"), "").is_empty());
+    // Cleaning word-processor markup out of descriptions while mapping.
+    let sanitize = vec![(
+        "sync/lessons.py".to_string(),
+        "modified".to_string(),
+        "@@ -30,3 +30,8 @@ def to_lesson(raw):\n+def keep_classes(node):\n+    return [c for c in node[\"class\"] if not c.lower().startswith(\"mso\")]\n+\n+def clean(html):\n+    return re.sub(r\"<o:p>\\s*</o:p>\", \"\", html, flags=re.I)\n".to_string(),
+    )];
+    let body = "\n## Summary\nRemove word-processor markup (\"MsoNormal\" classes) from lesson descriptions while mapping.";
+    assert!(review_rules::source_findings(&sanitize, body, "").is_empty());
+}
+
+#[test]
+fn a_named_record_hidden_by_a_name_regex_still_blocks_with_its_scope() {
+    let diff = vec![(
+        "web/src/pages/classes.tsx".to_string(),
+        "modified".to_string(),
+        "@@ -4,3 +4,4 @@\n const items = await loadItems();\n+const shown = items.filter((i) => !/gift card/i.test(i.name));\n"
+            .to_string(),
+    )];
+    let found = review_rules::source_findings(&diff, TICKET, "");
+    let f = found
+        .iter()
+        .find(|f| f.title == common::source_rules::PATTERN_HIDE_TITLE)
+        .expect("the name regex is raised");
+    assert!(review_rules::mandatory(f).is_some(), "{f:?}");
+    assert!(
+        f.premise.as_deref().unwrap().contains("the ticket asks to hide \"Gift card\""),
+        "{f:?}"
+    );
+}
+
 #[test]
 fn a_website_filter_for_a_problem_the_plan_puts_upstream_is_a_note() {
     let diff = vec![(
