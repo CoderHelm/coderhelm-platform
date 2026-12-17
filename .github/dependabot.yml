@@ -6,12 +6,19 @@
 # and one for major updates, each covering every directory. Security updates
 # come in their own group as alerts arrive. Each pull request carries the
 # review label, so CoderHelm reviews it like any other change.
+#
+# Version updates open on Sunday at 03:00 New York time, when nothing is
+# merged or released, so their CI runs never wait in line with release work
+# for the plan's runners. Security updates still open as alerts arrive.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+      day: sunday
+      time: "03:00"
+      timezone: America/New_York
     open-pull-requests-limit: 3
     labels: ["dependencies", "github_actions", "ch-review"]
     groups:
@@ -29,6 +36,9 @@ updates:
     directory: /services
     schedule:
       interval: weekly
+      day: sunday
+      time: "03:00"
+      timezone: America/New_York
     open-pull-requests-limit: 3
     labels: ["dependencies", "ch-review"]
     groups:
@@ -65,6 +75,9 @@ updates:
       - /lambda/mcp-proxy
     schedule:
       interval: weekly
+      day: sunday
+      time: "03:00"
+      timezone: America/New_York
     open-pull-requests-limit: 3
     labels: ["dependencies", "javascript", "ch-review"]
     groups:
@@ -108,6 +121,9 @@ updates:
       - /services/worker/floorplan/fixtures/library/library-web
     schedule:
       interval: weekly
+      day: sunday
+      time: "03:00"
+      timezone: America/New_York
     open-pull-requests-limit: 0
     labels: ["dependencies", "javascript", "ch-review"]
     groups:
@@ -122,6 +138,9 @@ updates:
     directory: /lambda/log-analyzer
     schedule:
       interval: weekly
+      day: sunday
+      time: "03:00"
+      timezone: America/New_York
     open-pull-requests-limit: 3
     labels: ["dependencies", "ch-review"]
     groups:
