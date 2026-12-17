@@ -1519,6 +1519,110 @@ async fn a_round_runs_on_priyas_machine_end_to_end() {
     w.check_no_secret_stored().await;
 }
 
+/// `coderhelm setup` with no terminal, on a machine with a clone of the
+/// team's repo in its code folder: the clone's repo is picked and the
+/// clone saved as how it runs here, every other choice at its default,
+/// with no question asked. Then the choices from the terminal land on the
+/// record the dashboard reads: `settings set`, `remove`, and `add` run
+/// inside the clone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn setup_picks_the_clone_here_and_terminal_choices_reach_the_dashboards_record() {
+    require_runner();
+    let w = World::new("picks", "run_421", Edit::Plan).await;
+    w.f.store.put(
+        "repos",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!(format!("REPO#{REPO}"))),
+            ("repo_name", json!(REPO)),
+            ("enabled", json!(true)),
+        ],
+    );
+    // Nothing picked yet.
+    let t = w.tables();
+    let before = t.settings_of(TEAM, USER).await.unwrap();
+    let fresh = PersonSettings {
+        repos: Vec::new(),
+        ..before.clone()
+    };
+    t.save_settings(TEAM, USER, &fresh, before.version)
+        .await
+        .unwrap();
+    // Priya's own clone, in her code folder.
+    let clone = w.home().join("code/checkout");
+    std::fs::create_dir_all(&clone).unwrap();
+    git(&clone, &["init", "-q"]);
+    git(
+        &clone,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/larkspur/checkout.git",
+        ],
+    );
+    std::fs::write(clone.join(".gitignore"), ".env.local\n").unwrap();
+    std::fs::write(clone.join(".env.local"), "API_URL=http://localhost:4000\n").unwrap();
+
+    w.setup().await;
+    let set = t.settings_of(TEAM, USER).await.unwrap();
+    assert_eq!(set.repos, vec![REPO.to_string()], "{}", w.dump());
+    assert!(set.keep_awake && set.low_priority && !set.accept_voyage_items);
+    let dev = t
+        .devices(TEAM)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|d| d.person_id == USER)
+        .unwrap()
+        .device_id;
+    let p = &set.projects[&dev][REPO];
+    assert!(p.confirmed);
+    assert_eq!(p.clone, "~/code/checkout");
+    assert_eq!(p.files, vec![".env.local".to_string()]);
+
+    let run = |args: &[&str], dir: Option<&Path>| {
+        let mut c = w.runner(args);
+        if let Some(d) = dir {
+            c.current_dir(d);
+        }
+        c.spawn().unwrap()
+    };
+    // One setting from the terminal; the dashboard's record shows it.
+    let out = wait(
+        run(&["settings", "set", "keep-awake", "off"], None),
+        Duration::from_secs(30),
+    )
+    .await;
+    assert_eq!(out.status, Some(0), "{} {}", out.stdout, out.stderr);
+    assert!(!t.settings_of(TEAM, USER).await.unwrap().keep_awake);
+    let out = wait(run(&["settings", "--json"], None), Duration::from_secs(30)).await;
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["choices"]["keep_awake"], false);
+    assert_eq!(v["team_repos"], json!([REPO]));
+
+    // `remove` takes it off; `add` in the clone's folder puts it back.
+    let out = wait(run(&["remove", REPO], None), Duration::from_secs(30)).await;
+    assert_eq!(out.status, Some(0), "{} {}", out.stdout, out.stderr);
+    assert!(t.settings_of(TEAM, USER).await.unwrap().repos.is_empty());
+    let out = wait(run(&["add"], Some(&clone)), Duration::from_secs(30)).await;
+    assert_eq!(out.status, Some(0), "{} {}", out.stdout, out.stderr);
+    assert!(
+        out.stdout.contains("Added larkspur/checkout"),
+        "{}",
+        out.stdout
+    );
+    assert_eq!(
+        t.settings_of(TEAM, USER).await.unwrap().repos,
+        vec![REPO.to_string()]
+    );
+    let out = wait(run(&["repos", "--json"], None), Duration::from_secs(30)).await;
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["repos"][0]["repo"], REPO);
+    assert_eq!(v["repos"][0]["state"], "picked");
+    assert_eq!(v["repos"][0]["clone"], "~/code/checkout");
+}
+
 /// The same round with a CI workflow in the edit: the gate refuses the
 /// upload, nothing is queued to land, and the run moves to the cloud.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1875,7 +1979,8 @@ impl World {
                     consent_link = Some(link);
                 }
             }
-            let asked = out.matches("Enter to confirm").count();
+            // Setup's one screen: Enter takes its defaults.
+            let asked = out.matches("Enter to accept").count();
             if asked > answered {
                 keyboard.write_all(b"\n").unwrap();
                 keyboard.flush().unwrap();

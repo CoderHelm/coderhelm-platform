@@ -66,10 +66,17 @@ pub fn person_home() -> PathBuf {
 /// `~/code/web` for a path in the home folder, else the path.
 pub fn label(p: &Path) -> String {
     let home = person_home();
-    match p.strip_prefix(&home) {
-        Ok(rest) if !rest.as_os_str().is_empty() => format!("~/{}", rest.to_string_lossy()),
-        _ => p.to_string_lossy().to_string(),
+    // The home folder as written and as the disk resolves it (on macOS
+    // /tmp is /private/tmp, and a folder found from `pwd` is resolved).
+    let real = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+    for h in [&home, &real] {
+        if let Ok(rest) = p.strip_prefix(h) {
+            if !rest.as_os_str().is_empty() {
+                return format!("~/{}", rest.to_string_lossy());
+            }
+        }
     }
+    p.to_string_lossy().to_string()
 }
 
 /// The path a label names.
@@ -181,7 +188,12 @@ pub fn git_env(hooks_off: bool) -> Vec<(String, String)> {
 /// The GitHub repos (`owner/name`, lower case) a clone's `.git/config`
 /// points at, read as text (no git run, no hooks).
 pub fn remotes_of(clone: &Path) -> Vec<String> {
-    let cfg = clone.join(".git").join("config");
+    remotes_in(&clone.join(".git").join("config"))
+}
+
+/// The GitHub repos a git config file's remotes point at.
+fn remotes_in(cfg: &Path) -> Vec<String> {
+    let cfg = cfg.to_path_buf();
     let Ok(m) = std::fs::symlink_metadata(&cfg) else {
         return Vec::new();
     };
@@ -203,6 +215,32 @@ pub fn remotes_of(clone: &Path) -> Vec<String> {
         }
     }
     out
+}
+
+/// The clone `dir` is in (`dir` or a folder above it) and the GitHub
+/// repos its remotes point at. In a worktree, the clone it belongs to.
+/// None outside a clone, or for a clone with no GitHub remote.
+pub fn clone_of(dir: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let mut d = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    for _ in 0..64 {
+        let git = d.join(".git");
+        if git.is_dir() {
+            let r = remotes_of(&d);
+            return (!r.is_empty()).then_some((d, r));
+        }
+        if git.is_file() {
+            // A worktree: `gitdir: <clone>/.git/worktrees/<name>`.
+            let text = std::fs::read_to_string(&git).unwrap_or_default();
+            let gitdir = text.trim().strip_prefix("gitdir:")?.trim().to_string();
+            let common = PathBuf::from(&gitdir[..gitdir.find("/.git/worktrees/")?]);
+            let r = remotes_of(&common);
+            return (!r.is_empty()).then_some((common, r));
+        }
+        if !d.pop() {
+            break;
+        }
+    }
+    None
 }
 
 /// Folders the background service never walks into.
@@ -1056,6 +1094,32 @@ pub fn found_for(
     f
 }
 
+/// What `coderhelm setup` shows of one clone, quickly: its local files,
+/// setup and check commands and port variable (no shell, no git run but
+/// `check-ignore` for the files).
+pub fn quick_found(repo: &str, dir: &Path) -> ProjectFound {
+    let mut f = ProjectFound {
+        repo: repo.to_string(),
+        clones: vec![clone_found(dir, repo, false)],
+        ..Default::default()
+    };
+    f.files = local_files(dir);
+    let (setup, mut checks, from) = commands(dir);
+    f.setup = setup;
+    f.hooks = hook_manager(dir);
+    if !f.hooks.is_empty() {
+        checks.push(HOOK_CHECK.into());
+    }
+    f.checks = checks;
+    f.from = from;
+    let (ports, server) = ports(dir);
+    f.ports = ports;
+    if server {
+        f.port_var = "PORT".into();
+    }
+    f
+}
+
 /// Megabytes under `p` (`du`, within 20 seconds; 0 when it can't tell).
 pub fn disk_mb(p: &Path) -> u64 {
     if !p.exists() {
@@ -1080,10 +1144,37 @@ pub fn inventory(
     chosen: &BTreeMap<String, RepoProject>,
     deep: bool,
 ) -> ProjectInventory {
+    inventory_with(repos, &[], chosen, deep)
+}
+
+/// [`inventory`] for the picked `repos`, plus each of `look_for` (the
+/// team's other repositories) that has a clone here: so the picker can
+/// start from what is on the machine. Nothing is said about a repo of
+/// `look_for` with no clone.
+pub fn inventory_with(
+    repos: &[String],
+    look_for: &[String],
+    chosen: &BTreeMap<String, RepoProject>,
+    deep: bool,
+) -> ProjectInventory {
     let links = Links::load();
-    let found = find_clones(repos, &scan_roots(deep), 4, deep);
+    let mut all: Vec<String> = repos.to_vec();
+    for r in look_for {
+        if !all.iter().any(|x| x.eq_ignore_ascii_case(r)) {
+            all.push(r.clone());
+        }
+    }
+    let found = find_clones(&all, &scan_roots(deep), 4, deep);
     let mut out = ProjectInventory::default();
-    for repo in repos {
+    for repo in &all {
+        let picked = repos.iter().any(|x| x.eq_ignore_ascii_case(repo));
+        let known = chosen.contains_key(repo)
+            || links.links.contains_key(repo)
+            || links.scanned.get(repo).is_some_and(|v| !v.is_empty())
+            || found.get(repo).is_some_and(|v| !v.is_empty());
+        if !picked && !known {
+            continue;
+        }
         let mut clones: Vec<PathBuf> = Vec::new();
         let mut push = |p: PathBuf| {
             if !clones.contains(&p) {

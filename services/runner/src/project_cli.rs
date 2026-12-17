@@ -13,6 +13,32 @@ use crate::home;
 use crate::project::{self, Links, LocalState};
 
 pub fn run(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--json") {
+        let st = LocalState::load();
+        let only = args
+            .iter()
+            .skip_while(|a| *a != "show")
+            .nth(1)
+            .filter(|a| !a.starts_with('-'));
+        let repos: Vec<&ProjectFound> = st
+            .found
+            .repos
+            .iter()
+            .filter(|f| only.is_none_or(|r| f.repo.eq_ignore_ascii_case(r)))
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "found": repos,
+                "chosen": st.chosen,
+                "copies": st.found.copies,
+                "disk_mb": st.found.disk_mb,
+                "at": st.at,
+            }))
+            .unwrap_or_default()
+        );
+        return 0;
+    }
     match args.first().map(String::as_str) {
         None | Some("list") => list(None),
         Some("show") => list(args.get(1).map(String::as_str)),
@@ -21,7 +47,7 @@ pub fn run(args: &[String]) -> i32 {
         Some("use") => use_cmd(&args[1..]),
         Some("clean") => clean(),
         Some(other) => {
-            eprintln!("coderhelm project: no command {other}. Try: coderhelm project, scan, link, use, clean.");
+            eprintln!("coderhelm project: no command {other}. Try: coderhelm project show, scan, link, use or clean.");
             2
         }
     }
@@ -248,7 +274,7 @@ fn scan() -> i32 {
         }
     }
     if repos.is_empty() {
-        println!("This machine has no repos yet. Pick them on Your machine in CoderHelm first.");
+        println!("This machine has no repos yet. Run coderhelm add in a clone's folder, or coderhelm setup to find your clones.");
         return 0;
     }
     println!(
@@ -280,14 +306,16 @@ fn scan() -> i32 {
 
 fn link(repo: Option<&String>, dir: Option<&String>) -> i32 {
     let (Some(repo), Some(dir)) = (repo, dir) else {
-        eprintln!("coderhelm project link <owner/name> <folder>");
+        eprintln!(
+            "coderhelm project link <owner/name> <folder>, or in the clone's folder: coderhelm add"
+        );
         return 2;
     };
     let path =
         std::fs::canonicalize(project::unlabel(dir)).unwrap_or_else(|_| project::unlabel(dir));
     if !project::clone_ok(&path, repo) {
         eprintln!(
-            "{} isn't a clone of {repo}: its remotes are {:?}.",
+            "{} isn't a clone of {repo}: its remotes are {:?}. Link a clone of it, or in that clone's folder run: coderhelm add",
             path.display(),
             project::remotes_of(&path)
         );
@@ -439,7 +467,10 @@ fn use_cmd(args: &[String]) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("Not saved: {}", e.code());
+            eprintln!(
+                "Not saved: {}",
+                crate::repos_cli::said(&e, "coderhelm project use")
+            );
             1
         }
     }

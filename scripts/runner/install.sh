@@ -196,7 +196,9 @@ modify_path() {
     'case ":${PATH}:" in' \
     '  *:"$HOME/.coderhelm/bin":*) ;;' \
     '  *) export PATH="$HOME/.coderhelm/bin:$PATH" ;;' \
-    'esac' > "$home_dir/env"
+    'esac' \
+    '# Tab completion in zsh (bash and fish find theirs by themselves).' \
+    'if [ -n "${ZSH_VERSION-}" ]; then eval '"'"'fpath=("$HOME/.coderhelm/completions" $fpath)'"'"'; fi' > "$home_dir/env"
   # shellcheck disable=SC2016 # as above, for fish
   printf '%s\n' \
     '# Added by the CoderHelm installer: puts coderhelm on PATH.' \
@@ -498,6 +500,10 @@ main() {
   # The rest of this run (setup, and the commands it names) finds it too.
   PATH="$bin_dir:$PATH"
   export PATH
+  # Tab completion for zsh, bash and fish, where each shell loads it.
+  if [ "$modify" = 1 ]; then
+    "$dest" completion --install >/dev/null 2>&1 || true
+  fi
 
   set -- setup
   if [ -n "$server" ] && [ "$server" != "$DEFAULT_SERVER" ]; then

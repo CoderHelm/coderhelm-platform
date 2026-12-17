@@ -1092,6 +1092,57 @@
         }
       }
     },
+    "/api/runner/settings": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`coderhelm setup` and `coderhelm settings`: reads the person's choices\n(an empty patch) or changes some, on the same record the dashboard\nsaves, with the same checks.",
+        "operationId": "settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChoicesPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunnerSettings"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/local-runs/me": {
       "get": {
         "tags": [
@@ -3170,6 +3221,139 @@
           "fix": {
             "type": "string",
             "description": "What the person can do about the last delivery or failure, in one\nline (\"Run coderhelm update on Dana's MacBook\")."
+          }
+        }
+      },
+      "Choices": {
+        "type": "object",
+        "description": "The choices, as the CLI shows them.",
+        "required": [
+          "on",
+          "slots",
+          "keep_awake",
+          "low_priority",
+          "accept_voyage_items",
+          "ask_before_start",
+          "pause_on_low_battery",
+          "notifications",
+          "local_review"
+        ],
+        "properties": {
+          "on": {
+            "type": "boolean",
+            "description": "\"Run my tickets on my machine\"."
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Repositories (`owner/name`) that run here; empty: every repository\nthe machine reports ready."
+          },
+          "slots": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Tickets at the same time, 1 to 3.",
+            "minimum": 0
+          },
+          "keep_awake": {
+            "type": "boolean"
+          },
+          "low_priority": {
+            "type": "boolean"
+          },
+          "accept_voyage_items": {
+            "type": "boolean",
+            "description": "Items teammates give the person are accepted without asking each\ntime. Off: \"ask me each time\"."
+          },
+          "ask_before_start": {
+            "type": "boolean"
+          },
+          "pause_on_low_battery": {
+            "type": "boolean"
+          },
+          "notifications": {
+            "type": "boolean",
+            "description": "The desktop column of the person's notification choices has any\nmoment on."
+          },
+          "local_review": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ChoicesPatch": {
+        "type": "object",
+        "description": "Some choices to change. Absent fields stay as they are.",
+        "properties": {
+          "on": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "slots": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "keep_awake": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "low_priority": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "accept_voyage_items": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "ask_before_start": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "pause_on_low_battery": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "notifications": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "local_review": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "add_repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Repositories to add to the picked list (kept in its order, no\nrepeats)."
+          },
+          "remove_repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Repositories to take off the picked list."
           }
         }
       },
@@ -6443,6 +6627,13 @@
           "low_priority": {
             "type": "boolean",
             "description": "Claude runs at a lower CPU priority."
+          },
+          "team_repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The team's repositories the person may run on a machine\n(`owner/name`): the runner looks for the person's clones of these,\npicked or not, so the picker can start from what is on the machine."
           }
         }
       },
@@ -8055,6 +8246,35 @@
           "urgent_through": {
             "type": "boolean",
             "description": "Urgent moments come through quiet hours."
+          }
+        }
+      },
+      "RunnerSettings": {
+        "type": "object",
+        "description": "`POST /api/runner/settings`: the choices after the patch, and what the\nrunner needs to suggest repositories.",
+        "required": [
+          "choices"
+        ],
+        "properties": {
+          "choices": {
+            "$ref": "#/components/schemas/Choices"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bumped on every save of the record.",
+            "minimum": 0
+          },
+          "team_repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The team's repositories the person may run on a machine\n(`owner/name`): the ones the runner looks for clones of."
+          },
+          "link": {
+            "type": "string",
+            "description": "The machine's settings page on the dashboard."
           }
         }
       },

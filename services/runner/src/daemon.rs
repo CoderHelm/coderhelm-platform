@@ -320,12 +320,13 @@ pub fn daemon(once: bool) -> i32 {
                 }
             }
             let chosen = person.projects.clone();
+            let look_for = person.team_repos.clone();
             let held_ids: Vec<String> = held.keys().cloned().collect();
             let slot = projects.clone();
             let busy = projects_busy.clone();
             std::thread::spawn(move || {
                 crate::project::sweep_copies(&held_ids);
-                let found = crate::project::inventory(&repos, &chosen, false);
+                let found = crate::project::inventory_with(&repos, &look_for, &chosen, false);
                 crate::project::LocalState {
                     found: found.clone(),
                     chosen,
@@ -435,7 +436,19 @@ pub fn daemon(once: bool) -> i32 {
             // New choices: look again now (the chosen clone, its files).
             projects_at = None;
         }
+        if resp.person.team_repos != person.team_repos {
+            // The team's repos changed (or this is the first answer): look
+            // for clones of them now.
+            projects_at = None;
+        }
+        let repos_changed = resp.person.repos != person.repos;
         person = resp.person.clone();
+        if repos_changed && cfg.repos.is_empty() {
+            // The picked repos come from the server: say at once whether
+            // each is ready here, so offers for them aren't held back.
+            picture = preflight::check(&team, &repos_for(&cfg, &person));
+            last_check = Instant::now();
+        }
 
         match &resp.command {
             Some(Command::Wipe { reason }) => {

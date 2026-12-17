@@ -13,34 +13,91 @@ use crate::{claude, daemon, home, keystore, log, preflight, unit, update, wipe};
 pub const HELP: &str =
     "coderhelm: runs your CoderHelm tickets on this machine with your own Claude Code.
 
-  coderhelm setup [--server URL] [--proxy URL] [--ca PATH] [--yes]
+Start
+  coderhelm                     this machine's state and the next step
+  coderhelm setup [--yes] [--scan-all] [--server URL] [--proxy URL] [--ca PATH]
+                                connect, and choose what runs here (Enter takes the defaults)
   coderhelm status [--json] [--follow] [--repo owner/name]
+
+Repos
+  coderhelm repos [--all] [--json]   what runs here, and clones found on this machine
+  coderhelm add [folder | owner/name]   run a repo here (the folder you're in by default)
+  coderhelm remove <owner/name | folder>   stop running a repo here
+  coderhelm project [show <repo>] [--json]   how each repo runs here: your clone, local files, setup, checks
+  coderhelm project scan        look for your clones again (Documents, Desktop and Downloads too)
+  coderhelm project link <repo> <folder>   use this clone of the repo
+  coderhelm project use <repo> [--clone DIR | --own-copy] [--bring FILE]... [--setup CMD | --no-setup]
+                       [--check CMD]... [--workdir DIR] [--shell login|runner] [--port-var NAME | --no-port]
+  coderhelm project clean       remove run copies no run holds
+
+Settings
+  coderhelm settings [--json]   how runs use this machine; with a terminal, a letter changes one
+  coderhelm settings set <setting> <value>   e.g. coderhelm settings set keep-awake off
   coderhelm pause | resume
+  coderhelm safe [owner/name VARIABLE] [--remove]   mark a production-looking setting safe for runs here
+  coderhelm data add | show | test | remove   your own dev database, if your team allows it
+
+Runs
+  coderhelm runs [--json]       what runs here, what waits for your yes, what ran
   coderhelm start <ticket>      say yes to a ticket waiting to start here
   coderhelm asks                what runs are asking you to allow
   coderhelm allow <ask> once|always|deny   answer one
   coderhelm start <ticket> --from-here   start it from your branch and uncommitted changes here
   coderhelm takeover <ticket>   take your run over: its copy opens here, Claude resumes there
   coderhelm giveback <ticket>   give it back: your changes go back and CoderHelm goes on
-  coderhelm fix                 each problem with its fix
-  coderhelm claude-login        sign in Claude for CoderHelm runs again
-  coderhelm update [--rollback] check and apply a verified update now
-  coderhelm notify test          show one notification of each kind here
-  coderhelm data add | show | test | remove   your own dev database, if your team allows it
-  coderhelm project [show <repo>]   how each repo runs here: your clone, local files, setup, checks
-  coderhelm project scan        look for your clones (Documents, Desktop and Downloads too)
-  coderhelm project link <repo> <folder>   use this clone of the repo
-  coderhelm project use <repo> [--clone DIR | --own-copy] [--bring FILE]... [--setup CMD | --no-setup]
-                       [--check CMD]... [--workdir DIR] [--shell login|runner] [--port-var NAME | --no-port]
-  coderhelm project clean       remove run copies no run holds
-  coderhelm safe [owner/name VARIABLE] [--remove]   mark a production-looking setting safe for runs here
-  coderhelm runs [--json]       what runs here, what waits for your yes, what ran
   coderhelm logs <ticket> [-f] [--full]   one run's log (followed while it runs)
   coderhelm watch               every run here, live
   coderhelm logs                the runner's own log
+
+Help
+  coderhelm fix                 each problem with its fix
   coderhelm diagnose [--save-only]
-  coderhelm uninstall
+  coderhelm claude-login        sign in Claude for CoderHelm runs again
+  coderhelm update [--rollback] check and apply a verified update now
+  coderhelm notify test         show one notification of each kind here
+  coderhelm completion zsh | bash | fish | --install   tab completion
+  coderhelm uninstall           take CoderHelm off this machine
 ";
+
+/// What an unknown command gets: the nearest one, and where the rest are.
+pub fn unknown_command(cmd: &str) -> String {
+    let near = crate::completion::COMMANDS
+        .iter()
+        .map(|(c, _)| (edits(cmd, c), *c))
+        .filter(|(d, c)| *d <= 2.max(c.len() / 3))
+        .min();
+    match near {
+        Some((_, c)) => format!("coderhelm: no command {cmd}. Did you mean: coderhelm {c}? All commands: coderhelm help"),
+        None => format!("coderhelm: no command {cmd}. All commands: coderhelm help"),
+    }
+}
+
+/// Edits between two words (a swap of two neighbours counts as one), for
+/// "did you mean".
+fn edits(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut v = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                v = v.min(d[i - 2][j - 2] + 1);
+            }
+            d[i][j] = v;
+        }
+    }
+    d[a.len()][b.len()]
+}
 
 /// Whether a person can answer: there is a terminal (stdin, or the one
 /// this process runs in when stdin is a pipe, as under `curl | sh`) and
@@ -68,7 +125,7 @@ pub(crate) fn ask(prompt: &str) -> String {
     s.trim().to_string()
 }
 
-fn flag(args: &[String], name: &str) -> Option<String> {
+pub(crate) fn flag(args: &[String], name: &str) -> Option<String> {
     args.iter()
         .position(|a| a == name)
         .and_then(|i| args.get(i + 1).cloned())
@@ -319,8 +376,11 @@ pub fn setup(args: &[String]) -> i32 {
         return 1;
     }
 
-    // Repos, suggested by the server.
-    let picture = preflight::check(&TeamState::default(), &cfg.repos);
+    // What runs here, in one screen: the clones found on this machine
+    // ticked, and every choice with its default. Enter (or --yes, or no
+    // terminal) takes them; saved to the person's record, the one Your
+    // machine shows.
+    let picture = preflight::check(&TeamState::default(), &[]);
     let resp = api.poll(
         &cfg.device_id,
         &PollRequest {
@@ -335,53 +395,34 @@ pub fn setup(args: &[String]) -> i32 {
             ..Default::default()
         },
     );
-    let suggested = resp
+    let confirmed = resp
         .as_ref()
-        .map(|r| r.person.repos.clone())
+        .map(|r| r.person.projects.clone())
         .unwrap_or_default();
-    if !suggested.is_empty() {
-        let mut on: Vec<bool> = suggested.iter().enumerate().map(|(i, _)| i < 3).collect();
-        // Without a terminal (or with --yes), the server's top picks stand.
-        let mut asking = interactive;
-        while asking {
-            println!("\nRun tickets for these repos? (type numbers to change, Enter to confirm)");
-            for (i, r) in suggested.iter().enumerate() {
-                println!(" {:>2}. [{}] {r}", i + 1, if on[i] { "x" } else { " " });
-            }
-            let a = ask("> ");
-            if a.is_empty() {
-                asking = false;
-                continue;
-            }
-            for n in a
-                .split(|c: char| !c.is_ascii_digit())
-                .filter_map(|n| n.parse::<usize>().ok())
-            {
-                if (1..=on.len()).contains(&n) {
-                    on[n - 1] = !on[n - 1];
-                }
-            }
+    let done = match crate::repos_cli::setup_screen(&api, &mut cfg, args, &confirmed) {
+        Ok(d) => Some(d),
+        Err(e) => {
+            println!("\n{e}");
+            None
         }
-        cfg.repos = suggested
-            .iter()
-            .zip(&on)
-            .filter(|(_, o)| **o)
-            .map(|(r, _)| r.clone())
-            .collect();
-        let _ = cfg.save();
-    }
+    };
+    let repos: Vec<String> = done
+        .as_ref()
+        .map(|d| d.choices.repos.clone())
+        .unwrap_or_else(|| cfg.repos.clone());
     println!();
     let tools = preflight::toolchain();
-    for r in &cfg.repos {
+    for r in &repos {
         match preflight::repo_tool_missing(&home::clone_dir(r), &tools) {
             Some(t) => println!("Checking {r}... needs {t}."),
             None => println!("Checking {r}... ready."),
         }
     }
-    let p = preflight::check(&TeamState::default(), &cfg.repos);
+    let p = preflight::check(&TeamState::default(), &repos);
     for code in &p.readiness {
         println!("{} Fix: {}", code.line(), preflight::fix_line(*code));
     }
+    crate::completion::install();
 
     let bin = std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())
@@ -411,16 +452,26 @@ pub fn setup(args: &[String]) -> i32 {
     }
     // The first notification while the person is here, so the OS asks to
     // allow them now rather than when a run needs them.
-    if std::env::var("CODERHELM_NOTIFY").as_deref() != Ok("off") {
+    let notify = done.as_ref().is_none_or(|d| d.choices.notifications);
+    if notify && std::env::var("CODERHELM_NOTIFY").as_deref() != Ok("off") {
         println!("{}", crate::notify::first_run());
     }
-    println!("\nReady. Tickets assigned to you with the CoderHelm label now run here.");
+    match &done {
+        Some(d) => {
+            println!("\nReady.");
+            print!(
+                "{}",
+                crate::repos_cli::summary(&d.choices, &d.link, crate::repos_cli::machine_word())
+            );
+        }
+        None => println!("\nReady. Tickets assigned to you with the CoderHelm label now run here."),
+    }
     println!("Turn it off any time: coderhelm pause");
     0
 }
 
 /// The machine's state in a few words, from the agent's last report.
-fn state_words(s: Option<&daemon::Status>) -> String {
+pub(crate) fn state_words(s: Option<&daemon::Status>) -> String {
     match s {
         None => "Not running (the CoderHelm agent hasn't reported yet)".to_string(),
         Some(s) if !s.connected => "Can't reach CoderHelm".into(),
@@ -708,6 +759,7 @@ pub fn uninstall() -> i32 {
         }
     }
     remove_path_lines();
+    crate::completion::uninstall();
     let cfg = home::Config::load();
     if cfg.enrolled() {
         if let Ok(api) = Api::new(&cfg) {
@@ -970,6 +1022,16 @@ pub fn safe(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_command_names_the_nearest() {
+        assert!(unknown_command("stauts").contains("Did you mean: coderhelm status?"));
+        assert!(unknown_command("setings").contains("coderhelm settings"));
+        assert_eq!(
+            unknown_command("zzzzzzzzzz"),
+            "coderhelm: no command zzzzzzzzzz. All commands: coderhelm help"
+        );
+    }
 
     #[test]
     fn uninstall_takes_out_only_the_installers_line() {

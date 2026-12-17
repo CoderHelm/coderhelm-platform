@@ -178,6 +178,10 @@ pub struct Config {
     /// `owner/name VARIABLE` (`coderhelm safe`). Kept on this machine only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub safe_env: Vec<String>,
+    /// `coderhelm setup` has shown its choices on this machine once (later
+    /// setups show the saved ones as they are).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub choices_seen: bool,
 }
 
 impl Config {

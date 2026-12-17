@@ -329,4 +329,9 @@ pub struct PersonState {
     /// Claude runs at a lower CPU priority.
     #[serde(default)]
     pub low_priority: bool,
+    /// The team's repositories the person may run on a machine
+    /// (`owner/name`): the runner looks for the person's clones of these,
+    /// picked or not, so the picker can start from what is on the machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub team_repos: Vec<String>,
 }

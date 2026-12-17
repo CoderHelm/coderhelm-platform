@@ -13,6 +13,8 @@ mod asks_tests;
 pub mod brain;
 #[cfg(test)]
 mod brain_tests;
+#[cfg(test)]
+mod choices_tests;
 pub mod dash;
 pub mod dash_brain;
 pub mod data;
@@ -92,6 +94,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ),
     ("POST", "/runner/asks", "asks::machine_asks"),
     ("POST", "/runner/project", "runner::save_project"),
+    ("POST", "/runner/settings", "runner::settings"),
     ("GET", "/local-runs/me", "dash::me"),
     ("PUT", "/local-runs/me/settings", "dash::save_settings"),
     ("GET", "/local-runs/enrol/:request_id", "dash::consent"),

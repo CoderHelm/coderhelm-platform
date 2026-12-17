@@ -1,0 +1,477 @@
+//! The choices a person makes for running tickets on their machine, as
+//! `coderhelm setup` asks them, `coderhelm settings` changes them and Your
+//! machine shows them. There is one record: the person's
+//! [`PersonSettings`] on the server (and, for notifications, the desktop
+//! column of their notification choices). The runner reads and changes it
+//! with `POST /api/runner/settings`: a [`ChoicesPatch`], never a whole
+//! record, so a runner that doesn't know a newer field never resets it.
+
+use serde::{Deserialize, Serialize};
+
+use crate::machines::PersonSettings;
+
+/// The choices, as the CLI shows them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Choices {
+    /// "Run my tickets on my machine".
+    pub on: bool,
+    /// Repositories (`owner/name`) that run here; empty: every repository
+    /// the machine reports ready.
+    #[serde(default)]
+    pub repos: Vec<String>,
+    /// Tickets at the same time, 1 to 3.
+    pub slots: u32,
+    pub keep_awake: bool,
+    pub low_priority: bool,
+    /// Items teammates give the person are accepted without asking each
+    /// time. Off: "ask me each time".
+    pub accept_voyage_items: bool,
+    pub ask_before_start: bool,
+    pub pause_on_low_battery: bool,
+    /// The desktop column of the person's notification choices has any
+    /// moment on.
+    pub notifications: bool,
+    pub local_review: bool,
+}
+
+impl Default for Choices {
+    /// What a new person starts with (the record's own defaults, and
+    /// notifications on).
+    fn default() -> Self {
+        Choices::of(&PersonSettings::default(), true)
+    }
+}
+
+impl Choices {
+    pub fn of(set: &PersonSettings, notifications: bool) -> Choices {
+        Choices {
+            on: set.on,
+            repos: set.repos.clone(),
+            slots: set.slots.clamp(1, 3),
+            keep_awake: set.keep_awake,
+            low_priority: set.low_priority,
+            accept_voyage_items: set.accept_voyage_items,
+            ask_before_start: set.ask_before_start,
+            pause_on_low_battery: set.pause_on_low_battery,
+            notifications,
+            local_review: set.local_review,
+        }
+    }
+}
+
+/// Some choices to change. Absent fields stay as they are.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ChoicesPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_awake: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_priority: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_voyage_items: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_before_start: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_on_low_battery: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_review: Option<bool>,
+    /// Repositories to add to the picked list (kept in its order, no
+    /// repeats).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add_repos: Vec<String>,
+    /// Repositories to take off the picked list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_repos: Vec<String>,
+}
+
+/// A repository name as `owner/name`.
+pub fn repo_ok(r: &str) -> bool {
+    let mut parts = r.split('/');
+    let (Some(o), Some(n), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let part = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.len() <= 100
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    part(o) && part(n)
+}
+
+impl ChoicesPatch {
+    /// Nothing to change: a read.
+    pub fn is_empty(&self) -> bool {
+        *self == ChoicesPatch::default()
+    }
+
+    /// Why it can't be saved.
+    pub fn invalid(&self) -> Option<&'static str> {
+        if self.slots.is_some_and(|s| !(1..=3).contains(&s)) {
+            return Some("Tickets at the same time is 1, 2 or 3.");
+        }
+        if self.add_repos.len() + self.remove_repos.len() > 100 {
+            return Some("At most 100 repositories at once.");
+        }
+        if self
+            .add_repos
+            .iter()
+            .chain(&self.remove_repos)
+            .any(|r| !repo_ok(r))
+        {
+            return Some("Repositories are written as owner/name.");
+        }
+        None
+    }
+
+    /// Changes `set` (everything but notifications, which live in the
+    /// person's notification choices).
+    pub fn apply(&self, set: &mut PersonSettings) {
+        if let Some(v) = self.on {
+            set.on = v;
+        }
+        if let Some(v) = self.slots {
+            set.slots = v.clamp(1, 3);
+        }
+        if let Some(v) = self.keep_awake {
+            set.keep_awake = v;
+        }
+        if let Some(v) = self.low_priority {
+            set.low_priority = v;
+        }
+        if let Some(v) = self.accept_voyage_items {
+            set.accept_voyage_items = v;
+        }
+        if let Some(v) = self.ask_before_start {
+            set.ask_before_start = v;
+        }
+        if let Some(v) = self.pause_on_low_battery {
+            set.pause_on_low_battery = v;
+        }
+        if let Some(v) = self.local_review {
+            set.local_review = v;
+        }
+        for r in &self.add_repos {
+            if !set.repos.iter().any(|x| x.eq_ignore_ascii_case(r)) {
+                set.repos.push(r.clone());
+            }
+        }
+        set.repos
+            .retain(|x| !self.remove_repos.iter().any(|r| r.eq_ignore_ascii_case(x)));
+    }
+}
+
+/// `POST /api/runner/settings`: the choices after the patch, and what the
+/// runner needs to suggest repositories.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RunnerSettings {
+    pub choices: Choices,
+    /// Bumped on every save of the record.
+    #[serde(default)]
+    pub version: u64,
+    /// The team's repositories the person may run on a machine
+    /// (`owner/name`): the ones the runner looks for clones of.
+    #[serde(default)]
+    pub team_repos: Vec<String>,
+    /// The machine's settings page on the dashboard.
+    #[serde(default)]
+    pub link: String,
+}
+
+/// What kind of value a setting takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// `on` or `off`.
+    Switch,
+    /// 1, 2 or 3.
+    Count,
+    /// `ask` or `accept`.
+    Teammates,
+}
+
+/// One choice, with the name the CLI uses and the words the dashboard
+/// shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Setting {
+    /// `coderhelm settings set <key> <value>`.
+    pub key: &'static str,
+    /// The setup screen's and the dashboard's label.
+    pub label: &'static str,
+    /// One line on what it does.
+    pub help: &'static str,
+    pub kind: Kind,
+}
+
+/// Every choice, in the order setup shows them.
+pub const SETTINGS: &[Setting] = &[
+    Setting {
+        key: "run-here",
+        label: "Run my tickets on this machine",
+        help: "Tickets given to CoderHelm and assigned to you run here; off sends them to CoderHelm's cloud.",
+        kind: Kind::Switch,
+    },
+    Setting {
+        key: "at-once",
+        label: "Tickets at the same time",
+        help: "More at once uses more of your laptop and your Claude plan's limits.",
+        kind: Kind::Count,
+    },
+    Setting {
+        key: "keep-awake",
+        label: "Keep this machine awake while a run is going",
+        help: "Only while it's plugged in.",
+        kind: Kind::Switch,
+    },
+    Setting {
+        key: "low-priority",
+        label: "Run Claude at lower priority",
+        help: "Your own apps get the processor first, so your machine stays fast.",
+        kind: Kind::Switch,
+    },
+    Setting {
+        key: "teammate-items",
+        label: "Items teammates give me",
+        help: "ask: each one waits for your yes before it uses your machine and your plan. accept: they start without asking.",
+        kind: Kind::Teammates,
+    },
+    Setting {
+        key: "notifications",
+        label: "Notifications on this machine",
+        help: "When a run needs you, finishes or is blocked.",
+        kind: Kind::Switch,
+    },
+    Setting {
+        key: "ask-first",
+        label: "Ask before each start",
+        help: "A notification asks first; no answer in 2 minutes and the ticket goes where your offline choice says.",
+        kind: Kind::Switch,
+    },
+    Setting {
+        key: "battery-pause",
+        label: "Pause on battery below 20%",
+        help: "A run that's going keeps going.",
+        kind: Kind::Switch,
+    },
+    Setting {
+        key: "review",
+        label: "Review my change before it uploads",
+        help: "Your Claude reviews the change with the team's rules before it uploads.",
+        kind: Kind::Switch,
+    },
+];
+
+/// The setting called `key` (an underscore works as a dash).
+pub fn setting(key: &str) -> Option<&'static Setting> {
+    let k = key.trim().to_ascii_lowercase().replace('_', "-");
+    SETTINGS.iter().find(|s| s.key == k)
+}
+
+/// A setting's value in words, as `coderhelm settings` prints it.
+pub fn value_words(c: &Choices, key: &str) -> String {
+    let yes = |b: bool| if b { "on" } else { "off" }.to_string();
+    match key {
+        "run-here" => yes(c.on),
+        "at-once" => c.slots.to_string(),
+        "keep-awake" => yes(c.keep_awake),
+        "low-priority" => yes(c.low_priority),
+        "teammate-items" => if c.accept_voyage_items {
+            "accept"
+        } else {
+            "ask"
+        }
+        .into(),
+        "notifications" => yes(c.notifications),
+        "ask-first" => yes(c.ask_before_start),
+        "battery-pause" => yes(c.pause_on_low_battery),
+        "review" => yes(c.local_review),
+        _ => String::new(),
+    }
+}
+
+fn switch(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "on" | "yes" | "y" | "true" | "1" => Some(true),
+        "off" | "no" | "n" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// The patch `coderhelm settings set <key> <value>` sends, or what to
+/// type instead.
+pub fn parse(key: &str, value: &str) -> Result<ChoicesPatch, String> {
+    let Some(s) = setting(key) else {
+        let keys: Vec<&str> = SETTINGS.iter().map(|s| s.key).collect();
+        return Err(format!(
+            "No setting called {key}. Settings: {}. See them all: coderhelm settings",
+            keys.join(", ")
+        ));
+    };
+    let bad = |want: &str| {
+        format!(
+            "{} takes {want}. For example: coderhelm settings set {} {}",
+            s.key,
+            s.key,
+            want.split(' ').next().unwrap_or("on")
+        )
+    };
+    let mut p = ChoicesPatch::default();
+    match s.kind {
+        Kind::Switch => {
+            let v = switch(value).ok_or_else(|| bad("on or off"))?;
+            match s.key {
+                "run-here" => p.on = Some(v),
+                "keep-awake" => p.keep_awake = Some(v),
+                "low-priority" => p.low_priority = Some(v),
+                "notifications" => p.notifications = Some(v),
+                "ask-first" => p.ask_before_start = Some(v),
+                "battery-pause" => p.pause_on_low_battery = Some(v),
+                "review" => p.local_review = Some(v),
+                _ => return Err(bad("on or off")),
+            }
+        }
+        Kind::Count => match value.trim().parse::<u32>() {
+            Ok(n @ 1..=3) => p.slots = Some(n),
+            _ => return Err(bad("1, 2 or 3")),
+        },
+        Kind::Teammates => match value.trim().to_ascii_lowercase().as_str() {
+            "ask" | "off" | "no" => p.accept_voyage_items = Some(false),
+            "accept" | "on" | "yes" => p.accept_voyage_items = Some(true),
+            _ => return Err(bad("ask or accept")),
+        },
+    }
+    Ok(p)
+}
+
+/// The patch that turns `from` into `to` (only what differs; repos
+/// included).
+pub fn diff(from: &Choices, to: &Choices) -> ChoicesPatch {
+    let ch = |a: bool, b: bool| (a != b).then_some(b);
+    ChoicesPatch {
+        on: ch(from.on, to.on),
+        slots: (from.slots != to.slots).then_some(to.slots),
+        keep_awake: ch(from.keep_awake, to.keep_awake),
+        low_priority: ch(from.low_priority, to.low_priority),
+        accept_voyage_items: ch(from.accept_voyage_items, to.accept_voyage_items),
+        ask_before_start: ch(from.ask_before_start, to.ask_before_start),
+        pause_on_low_battery: ch(from.pause_on_low_battery, to.pause_on_low_battery),
+        notifications: ch(from.notifications, to.notifications),
+        local_review: ch(from.local_review, to.local_review),
+        add_repos: to
+            .repos
+            .iter()
+            .filter(|r| !from.repos.iter().any(|x| x.eq_ignore_ascii_case(r)))
+            .cloned()
+            .collect(),
+        remove_repos: from
+            .repos
+            .iter()
+            .filter(|r| !to.repos.iter().any(|x| x.eq_ignore_ascii_case(r)))
+            .cloned()
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_person_starts_on_with_one_at_a_time_and_asked_about_teammates() {
+        let c = Choices::default();
+        assert!(c.on && c.keep_awake && c.low_priority && c.notifications);
+        assert_eq!(c.slots, 1);
+        assert!(!c.accept_voyage_items, "teammates' items ask by default");
+        assert!(c.repos.is_empty());
+    }
+
+    #[test]
+    fn a_patch_changes_only_what_it_names() {
+        let mut set = PersonSettings {
+            repos: vec!["larkspur/checkout".into()],
+            ..Default::default()
+        };
+        let before = set.clone();
+        ChoicesPatch::default().apply(&mut set);
+        assert_eq!(set, before);
+        let p = ChoicesPatch {
+            keep_awake: Some(false),
+            add_repos: vec!["larkspur/api".into(), "Larkspur/Checkout".into()],
+            ..Default::default()
+        };
+        p.apply(&mut set);
+        assert!(!set.keep_awake);
+        assert!(set.low_priority);
+        assert_eq!(set.repos, vec!["larkspur/checkout", "larkspur/api"]);
+        ChoicesPatch {
+            remove_repos: vec!["LARKSPUR/checkout".into()],
+            ..Default::default()
+        }
+        .apply(&mut set);
+        assert_eq!(set.repos, vec!["larkspur/api"]);
+    }
+
+    #[test]
+    fn settings_parse_from_the_cli_and_say_what_to_type_when_wrong() {
+        assert_eq!(parse("keep-awake", "off").unwrap().keep_awake, Some(false));
+        assert_eq!(parse("keep_awake", "ON").unwrap().keep_awake, Some(true));
+        assert_eq!(parse("at-once", "2").unwrap().slots, Some(2));
+        assert_eq!(
+            parse("teammate-items", "accept")
+                .unwrap()
+                .accept_voyage_items,
+            Some(true)
+        );
+        let e = parse("at-once", "5").unwrap_err();
+        assert!(e.contains("coderhelm settings set at-once 1"), "{e}");
+        let e = parse("keep-awak", "on").unwrap_err();
+        assert!(
+            e.contains("keep-awake") && e.contains("coderhelm settings"),
+            "{e}"
+        );
+        assert!(ChoicesPatch {
+            slots: Some(4),
+            ..Default::default()
+        }
+        .invalid()
+        .is_some());
+        assert!(ChoicesPatch {
+            add_repos: vec!["../etc".into()],
+            ..Default::default()
+        }
+        .invalid()
+        .is_some());
+    }
+
+    #[test]
+    fn every_setting_has_words_and_a_value() {
+        let c = Choices::default();
+        for s in SETTINGS {
+            assert!(!value_words(&c, s.key).is_empty(), "{}", s.key);
+            assert!(!s.label.is_empty() && !s.help.is_empty());
+        }
+        assert_eq!(value_words(&c, "teammate-items"), "ask");
+    }
+
+    #[test]
+    fn diff_sends_only_changes() {
+        let a = Choices::default();
+        let mut b = a.clone();
+        assert!(diff(&a, &b).is_empty());
+        b.slots = 2;
+        b.repos = vec!["larkspur/checkout".into()];
+        let d = diff(&a, &b);
+        assert_eq!(d.slots, Some(2));
+        assert_eq!(d.add_repos, vec!["larkspur/checkout"]);
+        assert!(d.on.is_none());
+    }
+}

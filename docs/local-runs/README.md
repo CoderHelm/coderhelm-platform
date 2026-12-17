@@ -22,7 +22,9 @@ The script downloads the runner for your system, checks that CoderHelm's release
 
 1. opens your browser to connect this machine to your CoderHelm team (one click if you are signed in; the page and the terminal show the same 4 digit code);
 2. finds Claude Code and signs Claude in for CoderHelm runs, in your browser (see [Your Claude account](#your-claude-account));
-3. suggests the repositories you work in, and checks each one is ready on this machine.
+3. shows one screen: the clones of your team's repositories it found on this machine (the folder you ran it in, and the usual code folders of your home folder; Documents, Desktop and Downloads only after you say yes or with `--scan-all`), ticked, and how runs use the machine, each choice with its default. Enter takes them all; `--yes`, or no terminal, takes them without asking. They are saved to the same settings Your machine shows; then it checks each repository is ready on this machine.
+
+Later: `coderhelm add` in a clone's folder runs that repository here, `coderhelm remove owner/name` stops it, `coderhelm repos` lists them with the clones found, and `coderhelm settings` shows or changes the choices (`coderhelm settings set keep-awake off`). `coderhelm` on its own shows the machine's state and the next step. Tab completion for zsh, bash and fish is installed with the runner (`coderhelm completion --install` puts it back).
 
 When it says **Ready**, tickets assigned to you with the CoderHelm label run on this machine. `coderhelm status` says the same at any time, with the Claude account runs use.
 
@@ -132,10 +134,10 @@ Every moment of a run on your machine (a question, an ask, a pull request, a fai
 ## Removing a machine
 
 ```sh
-coderhelm remove
+coderhelm uninstall
 ```
 
-The machine stops taking tickets, and the runner deletes its repository copies and CoderHelm's Claude folder.
+(`coderhelm remove` stops running one repository on this machine; on its own it names this command.) The machine stops taking tickets, and the runner deletes its repository copies and CoderHelm's Claude folder.
 
 If the machine is lost, remove it from your page in CoderHelm (or ask an admin to, from the list of runners). That ends its access at once. If it ever connects again, the runner deletes everything CoderHelm put on it.
 
