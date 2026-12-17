@@ -221,6 +221,7 @@ pub fn machine_view(d: &Device, member_live: bool, works: &[Work], t_now: i64) -
         created_at: d.created_at.clone(),
         docker: beat.docker.clone(),
         setup: beat.setup.clone(),
+        suggestions: beat.suggestions.clone(),
         projects: beat.projects.clone(),
         notes: beat.notes.iter().cloned().map(|n| n.said()).collect(),
     }
@@ -256,6 +257,7 @@ async fn machines_of(
         .map(|mut m| {
             if only.is_none() {
                 m.setup = None;
+                m.suggestions.clear();
                 m.projects = None;
                 m.notes.clear();
             }
@@ -718,8 +720,21 @@ pub async fn save_settings(
     if let Some(why) = settings_invalid(&set) {
         return invalid(why);
     }
+    if let Some(d) = set
+        .allowed_domains
+        .values()
+        .flatten()
+        .find(|d| runner_api::asks::domain_refusal(&d.host).is_some())
+    {
+        return invalid(&format!(
+            "`{}` can't be allowed: {}.",
+            d.host.trim(),
+            runner_api::asks::domain_refusal(&d.host).unwrap_or("")
+        ));
+    }
     // Commands only for the person's own machines.
     if !set.allowed_commands.is_empty()
+        || !set.allowed_domains.is_empty()
         || !set.machine_offline.is_empty()
         || !set.services.is_empty()
         || !set.my_dev_database.is_empty()
@@ -734,6 +749,7 @@ pub async fn save_settings(
             .map(|d| d.device_id)
             .collect();
         set.allowed_commands.retain(|k, _| mine.contains(k));
+        set.allowed_domains.retain(|k, _| mine.contains(k));
         set.machine_offline.retain(|k, _| mine.contains(k));
         set.services.retain(|k, _| mine.contains(k));
         set.my_dev_database.retain(|k, _| mine.contains(k));

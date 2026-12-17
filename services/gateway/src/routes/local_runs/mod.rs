@@ -7,6 +7,9 @@
 //! The dashboard's contract is its own OpenAPI document,
 //! `docs/api/local-runs.openapi.json` ([`openapi`]).
 
+pub mod asks;
+#[cfg(test)]
+mod asks_tests;
 pub mod brain;
 #[cfg(test)]
 mod brain_tests;
@@ -19,6 +22,9 @@ pub mod evidence;
 #[cfg(test)]
 mod evidence_tests;
 pub mod follow;
+pub mod handed;
+#[cfg(test)]
+mod handed_tests;
 pub mod mcp;
 #[cfg(test)]
 mod notify_e2e;
@@ -65,8 +71,26 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "evidence::evidence",
     ),
     ("POST", "/runner/runs/:run_id/finish", "runner::finish"),
+    (
+        "POST",
+        "/runner/runs/:run_id/takeover",
+        "handed::runner_takeover",
+    ),
+    ("POST", "/runner/runs/:run_id/handed", "handed::handed"),
     ("POST", "/runner/signout", "runner::signout"),
     ("POST", "/runner/report", "runner::report"),
+    ("POST", "/runner/runs/:run_id/asks", "asks::ask"),
+    (
+        "POST",
+        "/runner/runs/:run_id/asks/:ask_id",
+        "asks::ask_status",
+    ),
+    (
+        "POST",
+        "/runner/runs/:run_id/asks/:ask_id/answer",
+        "asks::machine_answer",
+    ),
+    ("POST", "/runner/asks", "asks::machine_asks"),
     ("POST", "/runner/project", "runner::save_project"),
     ("GET", "/local-runs/me", "dash::me"),
     ("PUT", "/local-runs/me/settings", "dash::save_settings"),
@@ -98,6 +122,13 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "follow::run_follow_up",
     ),
     ("POST", "/runs/:run_id/local/held", "dash::run_held"),
+    ("GET", "/runs/:run_id/local/asks", "asks::run_asks"),
+    (
+        "POST",
+        "/runs/:run_id/local/asks/:ask_id",
+        "asks::run_answer",
+    ),
+    ("GET", "/local-runs/asks", "asks::my_asks"),
     ("POST", "/runs/:run_id/local/start", "dash::run_start"),
     ("POST", "/runs/:run_id/local/rating", "dash::run_rating"),
     (
@@ -106,6 +137,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "session::send_evidence",
     ),
     ("POST", "/runs/:run_id/local/takeover", "session::takeover"),
+    ("POST", "/runs/:run_id/local/giveback", "handed::give_back"),
     ("GET", "/pulls/review-brief", "session::review_brief"),
     ("GET", "/pulls/ci-repro", "session::ci_repro"),
     ("POST", "/pulls/review-notes", "session::review_note"),
