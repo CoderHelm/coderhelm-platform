@@ -2096,3 +2096,182 @@ async fn the_install_command_works_in_a_new_terminal() {
         st.stdout
     );
 }
+
+/// What the dashboard's "Send a test" answers, then what each machine did,
+/// through the real routes with Priya's session.
+async fn send_a_test(w: &World) -> (Value, Value) {
+    let c = reqwest::Client::new();
+    let r = c
+        .post(format!("{}/api/local-runs/notifications/test", w.server))
+        .header(header::COOKIE, w.session_cookie())
+        .json(&json!({"channel": "desktop"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        r.status().is_success(),
+        "{}",
+        r.text().await.unwrap_or_default()
+    );
+    let answer: Value = r.json().await.unwrap();
+    let Some(id) = answer["id"]
+        .as_str()
+        .filter(|_| answer["sent"] == json!(true))
+    else {
+        return (answer, Value::Null);
+    };
+    let started = Instant::now();
+    loop {
+        let st: Value = c
+            .get(format!(
+                "{}/api/local-runs/notifications/test/{id}",
+                w.server
+            ))
+            .header(header::COOKIE, w.session_cookie())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if st["done"] == json!(true) || started.elapsed() > Duration::from_secs(45) {
+            return (answer, st);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+async fn desktop_row(w: &World) -> Value {
+    let v: Value = reqwest::Client::new()
+        .get(format!("{}/api/local-runs/notifications/health", w.server))
+        .header(header::COOKIE, w.session_cookie())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    v["channels"]
+        .as_array()
+        .and_then(|a| a.iter().find(|c| c["channel"] == json!("desktop")).cloned())
+        .unwrap_or(Value::Null)
+}
+
+/// "Send a test" on the settings page, end to end with the real runner: the
+/// server refuses to say "sent" while the machine is offline; once its
+/// daemon polls, the test reaches it within seconds, its notifier (a
+/// stand-in with the helper's arguments and result file) answers, and the
+/// row says delivered only because the notifier said macOS took it. When
+/// macOS refuses (notifications off for CoderHelm), the row says so and how
+/// to turn them on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn send_a_test_reaches_the_real_runner_and_says_what_macos_did() {
+    require_runner();
+    let w = World::new("notify", "run_notify", Edit::Plan).await;
+    w.setup().await;
+
+    // Connected, but its daemon last polled a quarter of an hour ago:
+    // never "sent".
+    let d = w.tables().devices(TEAM).await.unwrap().remove(0);
+    let ago = chrono::Utc::now().timestamp() - 900;
+    let _ = w
+        .tables()
+        .beat(
+            TEAM,
+            &d.device_id,
+            &runner_api::poll::PollRequest::default(),
+            ago,
+        )
+        .await;
+    let (answer, _) = send_a_test(&w).await;
+    assert_eq!(answer["sent"], json!(false), "{answer}");
+    let line = answer["line"].as_str().unwrap_or("");
+    assert!(line.starts_with("Machine offline: "), "{line}");
+
+    // The daemon, paused here so it takes no work; notices still come.
+    std::fs::write(w.home().join(".coderhelm/state/paused"), b"").unwrap();
+    let notifier = w.bin_dir().join("coderhelm-notifier");
+    let shown = w.out().join("notified.txt");
+    let answer_file = w.out().join("notifier_answer.json");
+    std::fs::write(&answer_file, r#"{"shown":true,"alert_style":"banner"}"#).unwrap();
+    write_exec(
+        &notifier,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> {shown}\nwhile [ $# -gt 0 ]; do [ \"$1\" = --result ] && cp {answer} \"$2\"; shift; done\n",
+            shown = sh_quote(&shown.to_string_lossy()),
+            answer = sh_quote(&answer_file.to_string_lossy()),
+        ),
+    );
+    let mut daemon = w.runner(&["daemon"]);
+    daemon
+        .env_remove("CODERHELM_NOTIFY")
+        .env("CODERHELM_NOTIFIER", &notifier);
+    let mut agent = daemon.spawn().unwrap();
+    let status_file = w.home().join(".coderhelm/state/status.json");
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(30)
+        && !std::fs::read_to_string(&status_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .is_some_and(|v| v["connected"] == json!(true))
+    {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let sent_at = Instant::now();
+    let (answer, st) = send_a_test(&w).await;
+    assert_eq!(answer["sent"], json!(true), "{answer}");
+    assert!(
+        answer["line"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("Sent to "),
+        "{answer}"
+    );
+    assert_eq!(st["done"], json!(true), "{st}\n{}", w.dump());
+    assert_eq!(
+        st["machines"][0]["state"],
+        json!("delivered"),
+        "{st}\n{}",
+        w.dump()
+    );
+    assert!(
+        sent_at.elapsed() < Duration::from_secs(15),
+        "a test took {:?}",
+        sent_at.elapsed()
+    );
+    let args = std::fs::read_to_string(&shown).unwrap_or_default();
+    assert!(args.contains("CoderHelm test notification"), "{args}");
+    assert!(args.contains("/settings/notifications"), "{args}");
+    let row = desktop_row(&w).await;
+    assert_eq!(row["state"], json!("delivered"), "{row}");
+    assert_eq!(row["last_ok_via"], json!("helper"), "{row}");
+    assert_eq!(row["last_ok_confirmed"], json!(true), "{row}");
+
+    // macOS refuses: notifications are off for CoderHelm.
+    std::fs::write(&answer_file, r#"{"shown":false,"authorization":"denied"}"#).unwrap();
+    let (answer, st) = send_a_test(&w).await;
+    let _ = agent.kill();
+    let _ = agent.wait();
+    assert_eq!(answer["sent"], json!(true), "{answer}");
+    assert_eq!(
+        st["machines"][0]["state"],
+        json!("failed"),
+        "{st}\n{}",
+        w.dump()
+    );
+    let line = st["machines"][0]["line"].as_str().unwrap_or("");
+    assert!(
+        line.contains("System Settings > Notifications > CoderHelm"),
+        "{line}"
+    );
+    let row = desktop_row(&w).await;
+    assert_eq!(row["state"], json!("failed"), "{row}");
+    assert!(
+        row["last_fail_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("turn on Allow notifications"),
+        "{row}"
+    );
+}

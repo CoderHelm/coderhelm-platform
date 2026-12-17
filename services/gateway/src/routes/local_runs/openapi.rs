@@ -66,6 +66,7 @@ refresh token). Saves that carry a `version` take it back in `If-Match`. Errors 
         super::dash::save_notifications,
         super::dash::notify_health,
         super::dash::notify_test,
+        super::dash::notify_test_status,
         super::dash::inbox,
         super::dash::inbox_read,
         super::dash::push_key,
