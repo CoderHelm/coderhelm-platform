@@ -297,12 +297,16 @@ pub fn decide(
 /// edit adds scope or touches the checks, which CoderHelm keeps: then it is
 /// proposed.
 fn text_edit(item: &Item, last: Option<&Snapshot>, text: &str, key: &str, tn: &str) -> Vec<Action> {
+    let base = last
+        .map(|l| l.text.clone())
+        .unwrap_or_else(|| item_text(item));
+    text_edit_from(item, &base, text, key, tn)
+}
+
+/// [`text_edit`] against the text last synced (`base`).
+pub fn text_edit_from(item: &Item, base: &str, text: &str, key: &str, tn: &str) -> Vec<Action> {
     let now: Parts = plan::parts(text);
-    let before: Parts = plan::parts(
-        &last
-            .map(|l| l.text.clone())
-            .unwrap_or_else(|| item_text(item)),
-    );
+    let before: Parts = plan::parts(base);
     let ours: Vec<String> = item
         .done_when
         .iter()

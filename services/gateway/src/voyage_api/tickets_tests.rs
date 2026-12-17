@@ -93,7 +93,7 @@ async fn world(v: Voyage) -> World {
         user: "USER#dana".into(),
         user_name: "dana@acme.test".into(),
         rows: mem.clone(),
-        sync: Arc::new(PlansSync::of(&state)),
+        sync: Arc::new(plans_sync(&state)),
         jira: Some(common::voyage_sync::jira::fake::client(jira.clone())),
         jira_off: String::new(),
         jira_account: Some("acct-dana-0001".into()),

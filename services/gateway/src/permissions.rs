@@ -395,6 +395,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "voyages::create_tickets",
             "voyages::update_settings",
             "voyages::switch_tracker",
+            "voyages::epic_sync",
             "voyages::approve",
             "voyages::pause",
             "voyages::resume",

@@ -1319,6 +1319,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::voyages::switch_tracker),
         )
         .route(
+            "/voyages/:voyage_id/epic-sync",
+            post(routes::voyages::epic_sync),
+        )
+        .route(
             "/voyages/:voyage_id/approval",
             get(routes::voyages::get_approval),
         )

@@ -1317,6 +1317,73 @@ pub struct SyncState {
     #[serde(default)]
     #[schema(example = json!("Last change from Jira 12 min ago: Sam moved KEY-123 to Sprint 49."))]
     pub last_change: String,
+    /// When the epic and its children were last read whole (RFC 3339).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("2026-12-16T14:05:00Z"))]
+    pub last_synced_at: String,
+    /// `two_way` (Jira and CoderHelm both write), `one_way` (CoderHelm
+    /// writes to Jira but can't read the epic: `reason` says why), or empty
+    /// when the voyage isn't synced with an epic.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("two_way"))]
+    pub mode: String,
+    /// Why the sync is one-way or failing, or what it left out, in words.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("Jira asked CoderHelm to slow down. The next read is at 14:20."))]
+    pub reason: String,
+    /// The epic's own summary as last read.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("Saved addresses at checkout"))]
+    pub epic_title: String,
+    /// The epic's status as last read ("In Progress").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("In Progress"))]
+    pub epic_status: String,
+    /// Child issues of the epic at the last read (sub-tasks not counted).
+    #[serde(default)]
+    #[schema(example = json!(14))]
+    pub children: u32,
+    /// Fields both sides changed since they last matched. A field's owner
+    /// wins at once (`kept`), and a person may keep the other side's value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<SyncConflict>,
+}
+
+/// One field both Jira and CoderHelm changed since the last sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, ToSchema)]
+pub struct SyncConflict {
+    /// Id, for the keep call.
+    #[schema(example = json!("c-01JB8W2Q7N"))]
+    pub id: String,
+    /// The item, or empty for the epic itself.
+    #[serde(default)]
+    #[schema(example = json!("01JB8W2Q7N4D6R8S0T2V4X6Z8A"))]
+    pub item_id: String,
+    /// The ticket key.
+    #[schema(example = json!("WEB-42"))]
+    pub key: String,
+    /// `summary`, `description`, `assignee`, `status`, `epic`, `link`,
+    /// `epic_status`.
+    #[schema(example = json!("summary"))]
+    pub field: String,
+    /// Jira's value, in words.
+    #[schema(example = json!("Preselect the saved default address"))]
+    pub jira: String,
+    /// CoderHelm's value, in words.
+    #[schema(example = json!("Preselect the default address"))]
+    pub coderhelm: String,
+    /// The side whose value stands now: `jira`, `coderhelm`, or empty while
+    /// it waits for a person (a running item, or "Ask each time").
+    #[serde(default)]
+    #[schema(example = json!("jira"))]
+    pub kept: String,
+    /// Who changed it in Jira, when the event said.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("Sam Lee"))]
+    pub by: String,
+    /// When it was seen (RFC 3339).
+    #[schema(example = json!("2026-12-16T14:05:00Z"))]
+    pub at: String,
 }
 
 /// A risk, with an action when there is one ("Add the rule").

@@ -130,7 +130,6 @@ async fn effects(state: &Arc<AppState>, claims: &Claims, v: &Voyage, fx: &[Effec
                     | Effect::MarkFlaky { .. }
                     | Effect::NewApproach { .. }
                     | Effect::TellPerson { .. }
-                    | Effect::SettleConflict { .. }
                     | Effect::Scope { .. }
                     | Effect::EndChecked { .. }
                     | Effect::RerunCheck { .. }
@@ -161,6 +160,18 @@ async fn effects(state: &Arc<AppState>, claims: &Claims, v: &Voyage, fx: &[Effec
                     tracing::warn!(item = %item_id, status = %code, "The split was not made");
                 }
             }
+            // Keep Jira's or CoderHelm's: applied here, on the voyage's
+            // epic sync (`voyage_api::epic_sync`), never only logged.
+            Effect::SettleConflict { item_id, keep } => {
+                settle(state, claims, v, item_id, keep).await;
+            }
+            // A proposed item answered: the sync's card for it is done.
+            Effect::Scope { item_id, .. } => {
+                use common::voyage_sync::store::SyncRows;
+                let _ = crate::voyage_api::tickets::plans_sync(state)
+                    .clear_needs(team, &v.id, item_id)
+                    .await;
+            }
             Effect::DropRulesOn { item_id } => {
                 if let Some(it) = v.items.iter().find(|i| &i.id == item_id) {
                     drop_rules_on(state, team, v, it).await;
@@ -173,6 +184,34 @@ async fn effects(state: &Arc<AppState>, claims: &Claims, v: &Voyage, fx: &[Effec
             _ => {}
         }
     }
+}
+
+/// Applies "Keep the tracker's" or "Keep CoderHelm's" on an item's open
+/// conflicts. A voyage synced with an epic settles them on its sync (the
+/// value is written where it was kept, a run stops when Jira's closed it).
+async fn settle(state: &Arc<AppState>, claims: &Claims, v: &Voyage, item_id: &str, keep: &str) {
+    let keep = if keep == "coderhelm" {
+        "coderhelm"
+    } else {
+        "jira"
+    };
+    let open = v.sync.conflicts.iter().any(|c| c.item_id == item_id);
+    let ctx = crate::voyage_api::tickets::ctx_for(state, claims).await;
+    if open {
+        let body = EpicSync {
+            action: "keep".into(),
+            epic: None,
+            conflict: Some(format!("item:{item_id}")),
+            keep: Some(keep.into()),
+        };
+        match crate::voyage_api::epic_sync::act_with(&ctx, &v.id, &body).await {
+            Ok(Some(run)) => crate::voyage_api::epic_sync::stop_run(state, claims, &run).await,
+            Ok(None) => {}
+            Err((_, why)) => tracing::warn!(item = %item_id, "conflict not settled: {why}"),
+        }
+    }
+    // The needs-you card is answered either way.
+    let _ = ctx.sync.clear_needs(&claims.team_id, &v.id, item_id).await;
 }
 
 /// A dropped item: the voyage's rules that wait on it go, so what waited on

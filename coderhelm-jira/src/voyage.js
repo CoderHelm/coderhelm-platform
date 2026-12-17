@@ -17,7 +17,8 @@
  * with Jira's own words, and `retry_after` on a rate limit.
  *
  * Only the write scope the app already has (`write:jira-work`) is used: no
- * sprint is ever set, so no Jira Software scope is needed.
+ * sprint or rank is ever set, so no Jira Software scope is needed. Epic sync
+ * adds `epic`, `children`, `issues`, `edit` and `comment` (below).
  *
  * `deps` is `{ requestJira, route }` (the app's `api.asApp().requestJira`
  * and Forge's `route` tag), so this file is tested without Forge.
@@ -269,7 +270,7 @@ async function transitions(v, { requestJira, route }) {
   const st = await requestJira(route`/rest/api/3/issue/${key}?fields=status`);
   if (!st.ok) return fromJira(st);
   const status = ((await st.json()).fields || {}).status || {};
-  const res = await requestJira(route`/rest/api/3/issue/${key}/transitions`);
+  const res = await requestJira(route`/rest/api/3/issue/${key}/transitions?expand=transitions.fields`);
   if (!res.ok) return fromJira(res);
   const body = await res.json();
   return done({
@@ -279,17 +280,34 @@ async function transitions(v, { requestJira, route }) {
       id: String(t.id),
       name: t.name || "",
       to: { name: (t.to && t.to.name) || "", statusCategory: { key: (t.to && t.to.statusCategory && t.to.statusCategory.key) || "" } },
+      // The transition screen's fields: CoderHelm fills only a resolution.
+      fields: screenOf(t.fields),
     })),
   });
+}
+
+/** A transition screen's fields: required or not, a default, the allowed names. */
+function screenOf(fields) {
+  const out = {};
+  for (const [id, f] of Object.entries(fields || {})) {
+    out[id] = {
+      required: f && f.required === true,
+      hasDefaultValue: f && f.hasDefaultValue === true,
+      allowedValues: (Array.isArray(f && f.allowedValues) ? f.allowedValues : []).map((a) => ({ name: (a && (a.name || a.value)) || "" })),
+    };
+  }
+  return out;
 }
 
 async function transition(v, { requestJira, route }) {
   const key = String(v.key || "");
   if (!KEY.test(key) || !ID.test(String(v.id || ""))) return refused(400, "not an issue key and a transition");
+  const body = { transition: { id: String(v.id) } };
+  if (typeof v.resolution === "string" && v.resolution.trim()) body.fields = { resolution: { name: v.resolution.trim().slice(0, 60) } };
   const res = await requestJira(route`/rest/api/3/issue/${key}/transitions`, {
     method: "POST",
     headers: { Accept: "application/json", "Content-Type": "application/json" },
-    body: JSON.stringify({ transition: { id: String(v.id) } }),
+    body: JSON.stringify(body),
   });
   if (!res.ok) return fromJira(res);
   return done({});
@@ -315,7 +333,162 @@ async function assign(v, { requestJira, route }) {
   return done({});
 }
 
-const OPS = { check, search, get, create, link, transitions, transition, assign };
+// ── Epic sync ────────────────────────────────────────────────────────────────
+//
+// CoderHelm keeps a plan in step with an epic: it reads the epic and its
+// children (by rank, a page at a time), where an issue went when it left,
+// and writes back only a summary or description of a story it made, a
+// comment, or a status move. Reads and writes use the scopes the app
+// already has (read:jira-work, write:jira-work): the rank is read, never
+// set (setting it needs Jira Software's write:issue:jira-software).
+
+/** Children per page. */
+const PAGE = 100;
+
+/** The site's Rank and story points field ids, by their names. */
+async function sprintFields({ requestJira, route }) {
+  const res = await requestJira(route`/rest/api/3/field`);
+  if (!res.ok) return { rank: null, points: [] };
+  const list = await res.json();
+  const name = (f) => String((f && f.name) || "").toLowerCase();
+  const rank = (Array.isArray(list) ? list : []).find((f) => name(f) === "rank");
+  const points = (Array.isArray(list) ? list : [])
+    .filter((f) => ["story points", "story point estimate"].includes(name(f)) || String((f.schema && f.schema.custom) || "").endsWith("jsw-story-points"))
+    .map((f) => f.id);
+  return { rank: rank ? rank.id : null, points };
+}
+
+/** One child as CoderHelm reads it; the description stays in Jira's own format. */
+function childOf(i, ids) {
+  const f = i.fields || {};
+  const it = f.issuetype || {};
+  const points = (ids.points || []).map((id) => f[id]).find((x) => typeof x === "number");
+  return {
+    key: i.key,
+    summary: f.summary || "",
+    description: f.description || null,
+    status: (f.status && f.status.name) || "",
+    category: (f.status && f.status.statusCategory && f.status.statusCategory.key) || "",
+    resolution: (f.resolution && f.resolution.name) || "",
+    assignee: f.assignee ? { displayName: f.assignee.displayName || "", accountId: f.assignee.accountId || "" } : null,
+    issue_type: it.name || "",
+    hierarchy: typeof it.hierarchyLevel === "number" ? it.hierarchyLevel : it.subtask ? -1 : 0,
+    parent: (f.parent && f.parent.key) || "",
+    rank: (ids.rank && typeof f[ids.rank] === "string" && f[ids.rank]) || "",
+    points: typeof points === "number" ? points : null,
+    blocked_by: (Array.isArray(f.issuelinks) ? f.issuelinks : [])
+      .filter((l) => l && l.type && String(l.type.name || "").toLowerCase() === "blocks" && l.inwardIssue && l.inwardIssue.key)
+      .map((l) => l.inwardIssue.key),
+  };
+}
+
+async function epic(v, { requestJira, route }) {
+  const key = String(v.key || "");
+  if (!KEY.test(key)) return refused(400, "not an issue key");
+  const res = await requestJira(route`/rest/api/3/issue/${key}?fields=summary,status,issuetype,project`);
+  if (!res.ok) return fromJira(res);
+  const f = (await res.json()).fields || {};
+  const it = f.issuetype || {};
+  const level = typeof it.hierarchyLevel === "number" ? it.hierarchyLevel : String(it.name || "").toLowerCase() === "epic" ? 1 : 0;
+  if (level < 1) return refused(400, `${key} is a ${it.name || "issue"}, not an epic`);
+  const projectKey = (f.project && f.project.key) || key.split("-")[0];
+  const pr = await requestJira(route`/rest/api/3/project/${projectKey}`);
+  const p = pr.ok ? await pr.json() : {};
+  return done({
+    epic: {
+      key,
+      summary: f.summary || "",
+      status: (f.status && f.status.name) || "",
+      category: (f.status && f.status.statusCategory && f.status.statusCategory.key) || "",
+      project: { key: projectKey, style: p.style || "", archived: p.archived === true },
+    },
+  });
+}
+
+/** The fields a child read asks for. */
+function childFields(ids) {
+  return ["summary", "description", "status", "resolution", "assignee", "issuetype", "parent", "issuelinks", ...(ids.rank ? [ids.rank] : []), ...(ids.points || [])];
+}
+
+async function children(v, deps) {
+  const { requestJira, route } = deps;
+  const key = String(v.key || "");
+  if (!KEY.test(key)) return refused(400, "not an issue key");
+  const ids = await sprintFields(deps);
+  const page = typeof v.page === "string" && /^[A-Za-z0-9+/=_-]{1,2000}$/.test(v.page) ? v.page : undefined;
+  // `parent` covers both team-managed and company-managed projects (the
+  // old Epic Link field was folded into it); a site that still refuses it
+  // is asked by Epic Link.
+  const order = ids.rank ? " ORDER BY Rank ASC" : " ORDER BY created ASC";
+  const ask = async (jql) =>
+    requestJira(route`/rest/api/3/search/jql`, {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({ jql, maxResults: PAGE, fields: childFields(ids), ...(page ? { nextPageToken: page } : {}) }),
+    });
+  let res = await ask(`parent = ${key}${order}`);
+  if (res.status === 400) res = await ask(`"Epic Link" = ${key}${order}`);
+  if (!res.ok) return fromJira(res);
+  const body = await res.json();
+  const issues = (body.issues || []).map((i) => childOf(i, ids)).filter((c) => c.hierarchy >= 0);
+  return done({ issues, next: body.isLast === false || body.nextPageToken ? body.nextPageToken || null : null });
+}
+
+/** Where issues are: their parent and type, or Jira's 404 or 403. */
+async function issues(v, { requestJira, route }) {
+  const keys = (Array.isArray(v.keys) ? v.keys : []).filter((k) => KEY.test(String(k))).slice(0, 50);
+  const out = [];
+  for (const key of keys) {
+    const res = await requestJira(route`/rest/api/3/issue/${key}?fields=parent,issuetype`);
+    if (!res.ok) {
+      out.push({ key, found: false, status: res.status === 404 ? 404 : 403 });
+      continue;
+    }
+    const f = (await res.json()).fields || {};
+    const it = f.issuetype || {};
+    out.push({
+      key,
+      found: true,
+      status: 200,
+      parent: (f.parent && f.parent.key) || "",
+      issue_type: it.name || "",
+      hierarchy: typeof it.hierarchyLevel === "number" ? it.hierarchyLevel : it.subtask ? -1 : 0,
+    });
+  }
+  return done({ issues: out });
+}
+
+/** A story's summary and description, from CoderHelm (stories it made). */
+async function edit(v, { requestJira, route }) {
+  const key = String(v.key || "");
+  if (!KEY.test(key)) return refused(400, "not an issue key");
+  const fields = {};
+  if (typeof v.summary === "string" && v.summary.trim()) fields.summary = v.summary.trim().slice(0, 254);
+  if (typeof v.description === "string") fields.description = followups.descriptionAdf(v.description);
+  if (Object.keys(fields).length === 0) return done({});
+  const res = await requestJira(route`/rest/api/3/issue/${key}?notifyUsers=false`, {
+    method: "PUT",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({ fields }),
+  });
+  if (!res.ok) return fromJira(res);
+  return done({});
+}
+
+async function comment(v, { requestJira, route }) {
+  const key = String(v.key || "");
+  const text = String(v.text || "").trim().slice(0, 4000);
+  if (!KEY.test(key) || !text) return refused(400, "a comment needs an issue key and text");
+  const res = await requestJira(route`/rest/api/3/issue/${key}/comment`, {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({ body: followups.descriptionAdf(text) }),
+  });
+  if (!res.ok) return fromJira(res);
+  return done({});
+}
+
+const OPS = { check, search, get, create, link, transitions, transition, assign, epic, children, issues, edit, comment };
 
 /** Answers one `voyage` operation. */
 async function voyageOp(v, deps) {
@@ -336,4 +509,5 @@ module.exports = {
   storyLabels,
   searchJql,
   foundIssues,
+  childOf,
 };

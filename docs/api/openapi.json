@@ -2282,6 +2282,52 @@
         ],
         "type": "object"
       },
+      "EpicSync": {
+        "description": "The voyage's sync with a Jira epic.",
+        "properties": {
+          "action": {
+            "description": "`link` (sync with `epic`: its child issues join as items), `unlink`\n(stop syncing; both sides keep what they have), `sync_now` (read the\nepic and every child now), or `keep` (settle `conflict` with `keep`).",
+            "examples": [
+              "link"
+            ],
+            "type": "string"
+          },
+          "conflict": {
+            "description": "With `keep`: the conflict's id, or `item:<item id>` for every open\nconflict of one item.",
+            "examples": [
+              "c-01JB8W2Q7N-summary"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "epic": {
+            "description": "With `link`: the epic's key.",
+            "examples": [
+              "ENG-142"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "keep": {
+            "description": "With `keep`: `jira` or `coderhelm`.",
+            "examples": [
+              "coderhelm"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
       "ErrorBody": {
         "description": "The body of every error an API key request gets.",
         "examples": [
@@ -11247,13 +11293,134 @@
         ],
         "type": "object"
       },
+      "SyncConflict": {
+        "description": "One field both Jira and CoderHelm changed since the last sync.",
+        "properties": {
+          "at": {
+            "description": "When it was seen (RFC 3339).",
+            "examples": [
+              "2026-12-16T14:05:00Z"
+            ],
+            "type": "string"
+          },
+          "by": {
+            "description": "Who changed it in Jira, when the event said.",
+            "examples": [
+              "Sam Lee"
+            ],
+            "type": "string"
+          },
+          "coderhelm": {
+            "description": "CoderHelm's value, in words.",
+            "examples": [
+              "Preselect the default address"
+            ],
+            "type": "string"
+          },
+          "field": {
+            "description": "`summary`, `description`, `assignee`, `status`, `epic`, `link`,\n`epic_status`.",
+            "examples": [
+              "summary"
+            ],
+            "type": "string"
+          },
+          "id": {
+            "description": "Id, for the keep call.",
+            "examples": [
+              "c-01JB8W2Q7N"
+            ],
+            "type": "string"
+          },
+          "item_id": {
+            "description": "The item, or empty for the epic itself.",
+            "examples": [
+              "01JB8W2Q7N4D6R8S0T2V4X6Z8A"
+            ],
+            "type": "string"
+          },
+          "jira": {
+            "description": "Jira's value, in words.",
+            "examples": [
+              "Preselect the saved default address"
+            ],
+            "type": "string"
+          },
+          "kept": {
+            "description": "The side whose value stands now: `jira`, `coderhelm`, or empty while\nit waits for a person (a running item, or \"Ask each time\").",
+            "examples": [
+              "jira"
+            ],
+            "type": "string"
+          },
+          "key": {
+            "description": "The ticket key.",
+            "examples": [
+              "WEB-42"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "key",
+          "field",
+          "jira",
+          "coderhelm",
+          "at"
+        ],
+        "type": "object"
+      },
       "SyncState": {
         "description": "The tracker's sync, for the rail.",
         "properties": {
+          "children": {
+            "description": "Child issues of the epic at the last read (sub-tasks not counted).",
+            "examples": [
+              14
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "conflicts": {
+            "description": "Fields both sides changed since they last matched. A field's owner\nwins at once (`kept`), and a person may keep the other side's value.",
+            "items": {
+              "$ref": "#/components/schemas/SyncConflict"
+            },
+            "type": "array"
+          },
+          "epic_status": {
+            "description": "The epic's status as last read (\"In Progress\").",
+            "examples": [
+              "In Progress"
+            ],
+            "type": "string"
+          },
+          "epic_title": {
+            "description": "The epic's own summary as last read.",
+            "examples": [
+              "Saved addresses at checkout"
+            ],
+            "type": "string"
+          },
           "last_change": {
             "description": "\"Last change from Jira 12 min ago: Sam moved KEY-123 to Sprint 49.\"",
             "examples": [
               "Last change from Jira 12 min ago: Sam moved KEY-123 to Sprint 49."
+            ],
+            "type": "string"
+          },
+          "last_synced_at": {
+            "description": "When the epic and its children were last read whole (RFC 3339).",
+            "examples": [
+              "2026-12-16T14:05:00Z"
+            ],
+            "type": "string"
+          },
+          "mode": {
+            "description": "`two_way` (Jira and CoderHelm both write), `one_way` (CoderHelm\nwrites to Jira but can't read the epic: `reason` says why), or empty\nwhen the voyage isn't synced with an epic.",
+            "examples": [
+              "two_way"
             ],
             "type": "string"
           },
@@ -11268,6 +11435,13 @@
             "description": "Parent url.",
             "examples": [
               "https://acme.atlassian.net/browse/ENG-142"
+            ],
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why the sync is one-way or failing, or what it left out, in words.",
+            "examples": [
+              "Jira asked CoderHelm to slow down. The next read is at 14:20."
             ],
             "type": "string"
           },
@@ -17767,6 +17941,172 @@
           }
         ],
         "summary": "The decisions log",
+        "tags": [
+          "Voyages"
+        ]
+      }
+    },
+    "/api/voyages/{voyage_id}/epic-sync": {
+      "post": {
+        "description": "Two-way sync between a voyage and one Jira epic. `link` makes the epic's child issues the voyage's items (rank order, \"blocks\" links, statuses, assignees and story points); an epic syncs with one voyage. Jira owns the summary, description, assignee, rank and estimate; CoderHelm owns run state and its links. When both changed a field, the owner's value stands and `keep` can take the other side's. Every change is in the decisions log, with who and from where. Nothing is ever deleted on either side.",
+        "operationId": "syncVoyageEpic",
+        "parameters": [
+          {
+            "description": "The voyage id.",
+            "in": "path",
+            "name": "voyage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EpicSync"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Voyage"
+                }
+              }
+            },
+            "description": "The voyage.",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not an epic, Jira refused, or the conflict was settled already."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No such voyage, or not on your team."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Another voyage is synced with the epic."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Over the key's rate limit (`rate_limited`), or, for endpoints that start work, over the team's monthly token limit (`token_limit_reached`).",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Retry-After": {
+                "description": "With `rate_limited`: seconds to wait before trying again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Something failed on CoderHelm's side. Safe to retry reads."
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "plans"
+            ]
+          }
+        ],
+        "summary": "Sync with a Jira epic, sync now, or settle a conflict",
         "tags": [
           "Voyages"
         ]

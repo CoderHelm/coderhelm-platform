@@ -54,6 +54,27 @@ pub struct Snapshot {
     pub assignee: String,
     #[serde(default)]
     pub sprint: String,
+    /// Epic sync: the parent (epic) key, status category, resolution,
+    /// issue type, rank, story points and the child keys that block it,
+    /// as last read from Jira.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub parent: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub category: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resolution: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub issue_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rank: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub points: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by: Vec<String>,
+    /// The item state whose status CoderHelm last moved the ticket for
+    /// (so a person moving it back afterwards isn't fought).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pushed_state: String,
 }
 
 /// The voyage's rows, as the model's store keeps them.
@@ -85,6 +106,44 @@ pub trait VoyageRows: Send + Sync {
     ) -> Result<Option<(String, String)>, String>;
     async fn decide(&self, team: &str, voyage_id: &str, d: &Decision) -> Result<(), String>;
     async fn event(&self, team: &str, voyage_id: &str, e: &Event) -> Result<(), String>;
+    /// The voyages synced with the Jira epic `key` (its
+    /// `settings.tracker.jira_epic`), that aren't archived or abandoned.
+    async fn find_by_epic(&self, team: &str, key: &str) -> Result<Vec<String>, String>;
+    /// The voyage's title becomes `title` (the epic was renamed), and a
+    /// running voyage pauses when `pause` (the epic closed, Jira's kept).
+    async fn patch_head(
+        &self,
+        team: &str,
+        voyage_id: &str,
+        title: Option<String>,
+        pause: bool,
+    ) -> Result<(), String>;
+}
+
+/// A voyage that still takes part in a sync: not archived or abandoned.
+pub fn syncs(v: &Voyage) -> bool {
+    !matches!(
+        v.state,
+        crate::voyage::VoyageState::Archived | crate::voyage::VoyageState::Abandoned
+    )
+}
+
+fn head(v: &mut Voyage, title: Option<&str>, pause: bool) {
+    if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
+        v.title = crate::truncate_str(t, 120).to_string();
+    }
+    if pause && v.state == crate::voyage::VoyageState::Running {
+        v.state = crate::voyage::VoyageState::Paused;
+    }
+}
+
+fn epic_is(v: &Voyage, key: &str) -> bool {
+    v.settings.tracker.jira
+        && v.settings
+            .tracker
+            .jira_epic
+            .as_deref()
+            .is_some_and(|e| e.trim().eq_ignore_ascii_case(key.trim()))
 }
 
 /// The sync's own rows.
@@ -126,6 +185,9 @@ pub trait SyncRows: Send + Sync {
     /// `ticket_deleted`), kept until a person answers it.
     async fn add_needs(&self, team: &str, voyage_id: &str, n: &NeedsYou) -> Result<(), String>;
     async fn needs(&self, team: &str, voyage_id: &str) -> Result<Vec<NeedsYou>, String>;
+    /// Removes the needs-you entries the sync raised for `item_id` (all of
+    /// its kinds), once a person answered.
+    async fn clear_needs(&self, team: &str, voyage_id: &str, item_id: &str) -> Result<(), String>;
 }
 
 /// Both, in memory: for tests, and a model for the stores that implement them.
@@ -252,6 +314,27 @@ impl VoyageRows for MemStore {
         lock(&self.events).push((voyage_id.to_string(), e.clone()));
         Ok(())
     }
+    async fn patch_head(
+        &self,
+        team: &str,
+        voyage_id: &str,
+        title: Option<String>,
+        pause: bool,
+    ) -> Result<(), String> {
+        let mut m = lock(&self.voyages);
+        let v = m
+            .get_mut(&(team.to_string(), voyage_id.to_string()))
+            .ok_or("no such voyage")?;
+        head(v, title.as_deref(), pause);
+        Ok(())
+    }
+    async fn find_by_epic(&self, team: &str, key: &str) -> Result<Vec<String>, String> {
+        Ok(lock(&self.voyages)
+            .iter()
+            .filter(|((t, _), v)| t == team && syncs(v) && epic_is(v, key))
+            .map(|((_, id), _)| id.clone())
+            .collect())
+    }
 }
 
 #[async_trait::async_trait]
@@ -343,6 +426,11 @@ impl SyncRows for MemStore {
             .filter(|(t, v, _)| t == team && v == voyage_id)
             .map(|x| x.2.clone())
             .collect())
+    }
+    async fn clear_needs(&self, team: &str, voyage_id: &str, item_id: &str) -> Result<(), String> {
+        lock(&self.needs)
+            .retain(|(t, v, n)| !(t == team && v == voyage_id && n.item_id == item_id));
+        Ok(())
     }
 }
 
@@ -456,6 +544,29 @@ impl VoyageRows for StoreRows {
             .await
             .map(|_| ())
             .map_err(se)
+    }
+    async fn patch_head(
+        &self,
+        team: &str,
+        voyage_id: &str,
+        title: Option<String>,
+        pause: bool,
+    ) -> Result<(), String> {
+        crate::voyage_store::patch(self.voyages.as_ref(), team, voyage_id, move |v| {
+            head(v, title.as_deref(), pause);
+        })
+        .await
+        .map(|_| ())
+        .map_err(se)
+    }
+    async fn find_by_epic(&self, team: &str, key: &str) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        for v in crate::voyage_store::list(self.voyages.as_ref(), team).await? {
+            if syncs(&v) && epic_is(&v, key) {
+                out.push(v.id.clone());
+            }
+        }
+        Ok(out)
     }
 }
 

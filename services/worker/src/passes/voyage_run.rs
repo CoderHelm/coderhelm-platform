@@ -286,6 +286,13 @@ pub async fn on_message(state: &crate::WorkerState, msg: common::messages::Voyag
         }
     }
     let r = advance(&ports, &msg.team_id, &trigger, now).await;
+    // A voyage synced with a Jira epic: its tickets move with the runs.
+    if !msg.voyage_id.is_empty() {
+        super::voyage_epic_sync::push(state, &msg.team_id, &msg.voyage_id).await;
+    }
+    for v in r.done.iter().filter(|v| **v != msg.voyage_id) {
+        super::voyage_epic_sync::push(state, &msg.team_id, v).await;
+    }
     if !r.started.is_empty() || !r.done.is_empty() || !r.over_budget.is_empty() {
         info!(team = %msg.team_id, started = ?r.started, done = ?r.done, over_budget = ?r.over_budget, "Voyages advanced");
     }
@@ -305,6 +312,9 @@ pub async fn sweep(state: &crate::WorkerState) {
     let ports = super::voyage_run_live::Live::new(state);
     for team in teams {
         advance(&ports, &team, &Trigger::Auto, now).await;
+        // Voyages synced with a Jira epic: what no webhook brought, and the
+        // moves the tickets owe.
+        super::voyage_epic_sync::sweep_team(state, &team).await;
     }
 }
 

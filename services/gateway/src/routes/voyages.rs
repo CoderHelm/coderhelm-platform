@@ -728,6 +728,29 @@ pub struct SwitchTracker {
     pub include_merged: bool,
 }
 
+/// The voyage's sync with a Jira epic.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EpicSync {
+    /// `link` (sync with `epic`: its child issues join as items), `unlink`
+    /// (stop syncing; both sides keep what they have), `sync_now` (read the
+    /// epic and every child now), or `keep` (settle `conflict` with `keep`).
+    #[schema(example = json!("link"))]
+    pub action: String,
+    /// With `link`: the epic's key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = json!("ENG-142"))]
+    pub epic: Option<String>,
+    /// With `keep`: the conflict's id, or `item:<item id>` for every open
+    /// conflict of one item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = json!("c-01JB8W2Q7N-summary"))]
+    pub conflict: Option<String>,
+    /// With `keep`: `jira` or `coderhelm`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = json!("coderhelm"))]
+    pub keep: Option<String>,
+}
+
 // ── One item ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1259,6 +1282,37 @@ pub async fn switch_tracker(
 ) -> Res<Voyage> {
     claims.require_role(1)?;
     crate::voyage_api::tickets::switch_tracker(&state, &claims, &voyage_id, body).await
+}
+
+/// POST /api/voyages/:voyage_id/epic-sync
+#[utoipa::path(post, path = "/api/voyages/{voyage_id}/epic-sync", tag = "Voyages", operation_id = "syncVoyageEpic",
+    summary = "Sync with a Jira epic, sync now, or settle a conflict",
+    description = "Two-way sync between a voyage and one Jira epic. `link` makes the epic's child \
+        issues the voyage's items (rank order, \"blocks\" links, statuses, assignees and story \
+        points); an epic syncs with one voyage. Jira owns the summary, description, assignee, rank \
+        and estimate; CoderHelm owns run state and its links. When both changed a field, the \
+        owner's value stands and `keep` can take the other side's. Every change is in the \
+        decisions log, with who and from where. Nothing is ever deleted on either side.",
+    params(("voyage_id" = String, Path, description = "The voyage id.")),
+    request_body = EpicSync,
+    responses((status = 200, description = "The voyage.", body = Voyage),
+        (status = 400, description = "Not an epic, Jira refused, or the conflict was settled already.", body = crate::openapi::ErrorBody),
+        (status = 404, description = "No such voyage, or not on your team.", body = crate::openapi::ErrorBody),
+        (status = 409, description = "Another voyage is synced with the epic.", body = crate::openapi::ErrorBody)),
+    security(("api_key" = ["plans"])))]
+pub async fn epic_sync(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Path(voyage_id): Path<String>,
+    Json(body): Json<EpicSync>,
+) -> Result<Json<Voyage>, (StatusCode, Json<serde_json::Value>)> {
+    if let Err(s) = claims.require_role(1) {
+        return Err((
+            s,
+            Json(serde_json::json!({ "error": "Members and admins can change a voyage's sync." })),
+        ));
+    }
+    crate::voyage_api::epic_sync::act(&state, &claims, &voyage_id, body).await
 }
 
 /// GET /api/voyages/:voyage_id/approval
