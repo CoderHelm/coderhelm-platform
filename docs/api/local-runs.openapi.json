@@ -2019,6 +2019,48 @@
         }
       }
     },
+    "/api/local-runs/notifications/test/{id}": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/local-runs/notifications/test/{id}`: what each machine did\nwith a desktop test, until each answered or a minute passed.",
+        "operationId": "notify_test_status",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The test's id, from the test's answer",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestStatus"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/local-runs/inbox": {
       "get": {
         "tags": [
@@ -3116,6 +3158,18 @@
           },
           "last_fail_at": {
             "type": "string"
+          },
+          "last_ok_via": {
+            "type": "string",
+            "description": "What showed the last delivery (desktop: `helper`, `osascript`, ...)."
+          },
+          "last_ok_confirmed": {
+            "type": "boolean",
+            "description": "The last delivery was confirmed by the system ([`confirmed_via`]);\nfalse: handed to macOS without an answer, which may not show it."
+          },
+          "fix": {
+            "type": "string",
+            "description": "What the person can do about the last delivery or failure, in one\nline (\"Run coderhelm update on Dana's MacBook\")."
           }
         }
       },
@@ -5971,6 +6025,10 @@
           "reason": {
             "type": "string",
             "description": "Why not (`notify-send exited 1`, `notifications are off`)."
+          },
+          "via": {
+            "type": "string",
+            "description": "What showed it ([`DesktopHealth::tool`]). Empty from a runner before\n0.1.3: the poll's `desktop.tool` says it then."
           }
         }
       },
@@ -9200,6 +9258,34 @@
           "line": {
             "type": "string",
             "description": "One plain line: \"Sent to Dana's MacBook\" or why not."
+          },
+          "id": {
+            "type": "string",
+            "description": "A desktop test's notice, to follow with\n`GET /api/local-runs/notifications/test/{id}` until each machine\nanswers."
+          }
+        }
+      },
+      "TestMachine": {
+        "type": "object",
+        "description": "One machine's answer to a desktop test.",
+        "required": [
+          "name",
+          "state"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "description": "`waiting` (not taken yet), `taken` (taken, no answer yet),\n`delivered` (the system confirmed it), `handed` (handed to macOS,\nwhich may not show it), `failed`, or `missed` (no answer in time)."
+          },
+          "line": {
+            "type": "string",
+            "description": "The plain line: why it failed, or what to do."
+          },
+          "via": {
+            "type": "string"
           }
         }
       },
@@ -9212,6 +9298,30 @@
         "properties": {
           "channel": {
             "$ref": "#/components/schemas/Channel"
+          }
+        }
+      },
+      "TestStatus": {
+        "type": "object",
+        "description": "`GET /api/local-runs/notifications/test/{id}`: what each machine did\nwith a desktop test.",
+        "required": [
+          "id",
+          "done",
+          "machines"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "done": {
+            "type": "boolean",
+            "description": "Every machine answered, or the wait is over."
+          },
+          "machines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TestMachine"
+            }
           }
         }
       },

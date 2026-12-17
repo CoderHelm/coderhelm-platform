@@ -2,8 +2,11 @@
 // CoderHelm's (its name and icon) and a click opens the notice's signed-in
 // page. A notification never acts: it only opens the page.
 //
-//   coderhelm-notifier --title T --body B --link URL [--group G]
-//       posts one notification, then quits;
+//   coderhelm-notifier --title T --body B --link URL [--group G] [--result F]
+//       posts one notification, then quits; with --result, writes what
+//       Notification Center answered to F, so the runner acknowledges only
+//       what macOS took ({"shown":true,"alert_style":"banner"}, or
+//       {"shown":false,"authorization":"denied"}, or an "error");
 //   coderhelm-notifier --check
 //       prints the notification permission and quits, without asking.
 //
@@ -39,6 +42,36 @@ func writeStatus(_ s: UNAuthorizationStatus) {
     if CommandLine.arguments.contains("--check") { print(word) }
 }
 
+func statusWord(_ s: UNAuthorizationStatus) -> String {
+    switch s {
+    case .authorized, .provisional: return "authorized"
+    case .denied: return "denied"
+    default: return "not_determined"
+    }
+}
+
+func styleWord(_ s: UNAlertStyle) -> String {
+    switch s {
+    case .banner: return "banner"
+    case .alert: return "alert"
+    default: return "none"
+    }
+}
+
+/// The answer for the runner, when it asked for one.
+func writeResult(_ fields: [String: Any]) {
+    guard let path = arg("result") else { return }
+    guard let data = try? JSONSerialization.data(withJSONObject: fields) else { return }
+    let tmp = path + ".tmp"
+    if FileManager.default.createFile(atPath: tmp, contents: data) {
+        _ = try? FileManager.default.replaceItemAt(URL(fileURLWithPath: path),
+                                                    withItemAt: URL(fileURLWithPath: tmp))
+        if !FileManager.default.fileExists(atPath: path) {
+            try? FileManager.default.moveItem(atPath: tmp, toPath: path)
+        }
+    }
+}
+
 func openLink(_ link: String) {
     guard let u = URL(string: link), u.scheme == "https" || u.scheme == "http" else { return }
     NSWorkspace.shared.open(u)
@@ -65,19 +98,30 @@ final class Notifier: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
             return
         }
         center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
-            self.center.getNotificationSettings { s in writeStatus(s.authorizationStatus) }
-            guard granted else {
-                DispatchQueue.main.async { NSApp.terminate(nil) }
-                return
+            self.center.getNotificationSettings { s in
+                writeStatus(s.authorizationStatus)
+                if !granted {
+                    writeResult(["shown": false, "authorization": statusWord(s.authorizationStatus)])
+                    DispatchQueue.main.async { NSApp.terminate(nil) }
+                }
             }
+            guard granted else { return }
             let c = UNMutableNotificationContent()
             c.title = title
             c.body = arg("body") ?? ""
             c.threadIdentifier = arg("group") ?? "coderhelm"
             c.userInfo = ["link": arg("link") ?? ""]
             let r = UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil)
-            self.center.add(r) { _ in
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { NSApp.terminate(nil) }
+            self.center.add(r) { error in
+                self.center.getNotificationSettings { s in
+                    if let e = error {
+                        writeResult(["shown": false, "authorization": statusWord(s.authorizationStatus),
+                                     "error": e.localizedDescription])
+                    } else {
+                        writeResult(["shown": true, "alert_style": styleWord(s.alertStyle)])
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { NSApp.terminate(nil) }
+                }
             }
         }
     }
