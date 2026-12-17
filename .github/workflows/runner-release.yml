@@ -338,6 +338,18 @@ jobs:
           workspaces: services
           shared-key: install-e2e
           save-if: false
+      # macOS: the workspace crates' incremental build state that the
+      # "Runner install (macOS)" workflow saves on main
+      # (runner-install-mac.yml). Without it the gateway's test build swaps
+      # on the 7 GB macOS runner for 20 to 30 minutes; with it, a few.
+      # Restore only. Linux builds as before.
+      - name: The workspace crates' last build state (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: services/target/debug/incremental
+          key: install-e2e-incremental-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: install-e2e-incremental-${{ runner.os }}-${{ runner.arch }}-
       - name: The install script's tests
         timeout-minutes: 10
         run: sh ../scripts/runner/test_install.sh
@@ -347,8 +359,20 @@ jobs:
           # The gateway's test build is large; two at a time fits the
           # runner's memory.
           CARGO_BUILD_JOBS: "2"
+          # Incremental on macOS, from the state restored above.
+          CARGO_INCREMENTAL: ${{ runner.os == 'macOS' && '1' || '0' }}
         run: |
+          set -o pipefail
           export CODERHELM_E2E_RUNNER="$GITHUB_WORKSPACE/shipped/coderhelm"
+          build() { cargo test --locked -p gateway --bin gateway --no-run 2>&1 | tee "$RUNNER_TEMP/build.log"; }
+          if ! build; then
+            # A rustc crash on the restored state builds once more without
+            # it; a compile error fails here as it would anyway.
+            grep -q "internal compiler error" "$RUNNER_TEMP/build.log" || exit 1
+            echo "::warning::rustc crashed on the saved build state; building without it"
+            rm -rf target/debug/incremental
+            build
+          fi
           cargo test --locked -p gateway --bin gateway -- routes::local_runs::e2e::the_install_command_works_in_a_new_terminal --exact
 
   package:
