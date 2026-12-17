@@ -116,22 +116,21 @@ jobs:
   # "The dashboard is pinned by commit" step of Workflow security above,
   # which always runs. The build and test jobs below then report skipped
   # (a skipped job counts as passed for a required check) instead of
-  # waiting for runners, the macOS one included. A push to main skips them
-  # the same way when the pushed commit changes only that file and CI's
-  # push run on its parent, the same code, succeeded (the verdict the
+  # waiting for runners. A push to main skips them the same way when the
+  # pushed commit changes only that file and CI's push run on its parent,
+  # the same code, succeeded (the verdict the
   # deploy reads, main_ci.py): the run still concludes success, so the
   # deploy and the releases ship it as before. The merge queue and every
   # other change run them all; so does a failure here (the jobs run on
   # anything but an explicit "true").
   # The rule: .github/scripts/pin_only.py.
   #
-  # The same file list says which machines the runner install end-to-end
-  # test starts on (install_os): Linux always, macOS only when the change
-  # touches what the test covers (.github/scripts/install_affected.py), and
-  # always on main. The organization gets few macOS runners: a macOS job
-  # that only skipped its steps still waited 15 to 30 minutes for one, and
-  # a newer push cancelled it before it started (no log: "BlobNotFound").
-  # A failure here leaves install_os empty, and the job then starts on both.
+  # The same file list says whether the runner install end-to-end test
+  # runs its steps (install_e2e, .github/scripts/install_affected.py). Its
+  # macOS leg is not in CI: macOS machines are scarce, and a job waiting for
+  # one held CI's verdict, so every merge and the deploy. It is its own
+  # workflow (runner-install-mac.yml), never part of CI's conclusion or a
+  # required check; the runner release runs it before it publishes.
   #
   # A push to main that its pull request's CI run already tested, byte for
   # byte, skips the same jobs: the pull request merged onto the very main
@@ -156,7 +155,6 @@ jobs:
       skip: ${{ steps.diff.outputs.pin_only == 'true' || steps.tested.outputs.skip == 'true' }}
       pin_only: ${{ steps.diff.outputs.pin_only }}
       install_e2e: ${{ steps.diff.outputs.install_e2e }}
-      install_os: ${{ steps.diff.outputs.install_os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -171,7 +169,7 @@ jobs:
       # A push to main: the commit against its first parent, and only when
       # the push is that one commit and CI passed on the parent
       # (pin_only.py --push). The install test still gets no list there, so
-      # on main it starts on both machines whenever it runs.
+      # on main it runs whenever the build and test jobs do.
       - name: Only the dashboard pin changed?
         id: diff
         env:
@@ -204,21 +202,15 @@ jobs:
             && git fetch --quiet --no-tags --depth=1 origin "$QUEUE_BASE"; then
             files=$(git diff --name-only "$QUEUE_BASE" HEAD) || files=""
           fi
-          install_e2e=$(printf '%s\n' "$files" | python3 .github/scripts/install_affected.py)
-          if [ "$install_e2e" = true ]; then
-            install_os='["macos-latest","ubuntu-latest"]'
-          else
-            install_os='["ubuntu-latest"]'
-          fi
+          install_e2e=$(printf '%s\n' "$files" | python3 .github/scripts/install_affected.py --leg linux)
           {
             echo "pin_only=$pin_only"
             echo "install_e2e=$install_e2e"
-            echo "install_os=$install_os"
           } >> "$GITHUB_OUTPUT"
           echo "Changed files:"
           printf '%s\n' "$files"
           echo "Only the dashboard pin changed: $pin_only"
-          echo "The runner install test is affected: $install_e2e (machines: $install_os)"
+          echo "The runner install test is affected: $install_e2e"
       # A push to main only, and only the one commit its pull request's
       # green run tested (tested_tree.py); any error answers false.
       - name: Already tested by its pull request?
@@ -495,20 +487,21 @@ jobs:
   # Claude signs in on the terminal's own device, `coderhelm` is on PATH in
   # new shells, no second sign-in on a second run, and status ends Ready.
   # Also the runner's own terminal tests (tests/setup_terminal.rs) and the
-  # install script's tests on this OS. Runs when a pull request touches the
+  # install script's tests on Linux. Runs when a pull request touches the
   # runner, the install script, or the local runs routes
-  # (.github/scripts/install_affected.py), and on every push to main. The
-  # Linux leg starts on every pull request and skips its steps otherwise;
-  # the macOS leg starts only then (install_os, job "Changed files").
+  # (.github/scripts/install_affected.py), and on every push to main. It
+  # starts on every pull request and skips its steps otherwise.
+  #
+  # The same test on macOS is the "Runner install (macOS)" workflow
+  # (runner-install-mac.yml), on its own: a missing or slow macOS machine
+  # never holds this run's verdict, a merge or the deploy. A red macOS run on
+  # main opens an issue, and the runner release runs the test on its macOS
+  # binary before it publishes.
   install-e2e:
-    name: Runner install end to end (${{ matrix.os }})
+    name: Runner install end to end (ubuntu-latest)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(needs.changes.outputs.install_os || '["macos-latest","ubuntu-latest"]') }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 75
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -552,7 +545,7 @@ jobs:
         timeout-minutes: 50
         env:
           # The gateway's test build is large; two at a time fits the
-          # macOS runner's memory.
+          # runner's memory.
           CARGO_BUILD_JOBS: "2"
         run: cargo test -p gateway --bin gateway -- routes::local_runs::e2e::the_install_command_works_in_a_new_terminal --exact
 
