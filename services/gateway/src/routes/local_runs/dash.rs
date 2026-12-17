@@ -221,6 +221,7 @@ pub fn machine_view(d: &Device, member_live: bool, works: &[Work], t_now: i64) -
         created_at: d.created_at.clone(),
         docker: beat.docker.clone(),
         setup: beat.setup.clone(),
+        suggestions: beat.suggestions.clone(),
         projects: beat.projects.clone(),
         notes: beat.notes.iter().cloned().map(|n| n.said()).collect(),
     }
@@ -256,6 +257,7 @@ async fn machines_of(
         .map(|mut m| {
             if only.is_none() {
                 m.setup = None;
+                m.suggestions.clear();
                 m.projects = None;
                 m.notes.clear();
             }
@@ -718,8 +720,21 @@ pub async fn save_settings(
     if let Some(why) = settings_invalid(&set) {
         return invalid(why);
     }
+    if let Some(d) = set
+        .allowed_domains
+        .values()
+        .flatten()
+        .find(|d| runner_api::asks::domain_refusal(&d.host).is_some())
+    {
+        return invalid(&format!(
+            "`{}` can't be allowed: {}.",
+            d.host.trim(),
+            runner_api::asks::domain_refusal(&d.host).unwrap_or("")
+        ));
+    }
     // Commands only for the person's own machines.
     if !set.allowed_commands.is_empty()
+        || !set.allowed_domains.is_empty()
         || !set.machine_offline.is_empty()
         || !set.services.is_empty()
         || !set.my_dev_database.is_empty()
@@ -734,6 +749,7 @@ pub async fn save_settings(
             .map(|d| d.device_id)
             .collect();
         set.allowed_commands.retain(|k, _| mine.contains(k));
+        set.allowed_domains.retain(|k, _| mine.contains(k));
         set.machine_offline.retain(|k, _| mine.contains(k));
         set.services.retain(|k, _| mine.contains(k));
         set.my_dev_database.retain(|k, _| mine.contains(k));
@@ -2212,17 +2228,77 @@ pub async fn notify_test(
             "A few tests were sent already. Try again in an hour.",
         );
     }
+    let machines = test_targets(&state, &claims).await;
     let r = common::local_runs::send::test(
         &send_ctx(&state),
         &claims.team_id,
         &claims.sub,
         req.channel,
+        &machines,
     )
     .await;
     ok(match r {
-        Ok(line) => runner_api::notify::TestAnswer { sent: true, line },
-        Err(line) => runner_api::notify::TestAnswer { sent: false, line },
+        Ok((line, id)) => runner_api::notify::TestAnswer {
+            sent: true,
+            line,
+            id,
+        },
+        Err(line) => runner_api::notify::TestAnswer {
+            sent: false,
+            line,
+            id: String::new(),
+        },
     })
+}
+
+/// The person's active machines, as a desktop test sees them.
+async fn test_targets(
+    state: &AppState,
+    claims: &Claims,
+) -> Vec<common::local_runs::send::TestTarget> {
+    tables(state)
+        .devices(&claims.team_id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| d.person_id == claims.sub && d.active())
+        .map(|d| {
+            let beat = d.beat.clone().unwrap_or_default();
+            common::local_runs::send::TestTarget {
+                device_id: d.device_id.clone(),
+                name: d.machine_name.clone(),
+                last_seen: d.last_seen,
+                runner_version: beat.runner_version,
+                mac: d.os == runner_api::Os::Macos,
+            }
+        })
+        .collect()
+}
+
+/// `GET /api/local-runs/notifications/test/{id}`: what each machine did
+/// with a desktop test, until each answered or a minute passed.
+#[utoipa::path(get, path = "/api/local-runs/notifications/test/{id}", tag = "Local runs",
+    params(("id" = String, Path, description = "The test's id, from the test's answer")),
+    responses((status = 200, body = runner_api::notify::TestStatus), (status = 404, body = ErrorBody)))]
+pub async fn notify_test_status(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<String>,
+) -> Response {
+    let machines = test_targets(&state, &claims).await;
+    match common::local_runs::send::test_status(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &claims.team_id,
+        &claims.sub,
+        &id,
+        &machines,
+    )
+    .await
+    {
+        Some(st) => ok(st),
+        None => not_found("No such test. Send another one."),
+    }
 }
 
 // ── Mail: the setup link, asking an admin ──────────────────────────────

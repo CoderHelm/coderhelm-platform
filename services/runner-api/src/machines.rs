@@ -180,6 +180,10 @@ pub struct Machine {
     /// setup" (names and descriptions only; shown to the person only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<crate::setup::SetupInventory>,
+    /// Rules the runner suggests for the picked repositories, to confirm
+    /// on Your machine (shown to the person only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<crate::asks::Suggestion>,
     /// What the runner found of each repo's own project on this machine
     /// (clones, local file names, commands, shell, ports; shown to the
     /// person only).
@@ -410,6 +414,11 @@ pub struct PersonSettings {
     /// within the shapes the team permits. Off unless set.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub allowed_commands: BTreeMap<String, Vec<AllowedCommand>>,
+    /// Network hosts the person lets runs reach on each machine (device id
+    /// to hosts), per repository, beyond the package registries every run
+    /// reaches. Off unless set; "Always" on an ask adds one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub allowed_domains: BTreeMap<String, Vec<crate::asks::AllowedDomain>>,
     /// Which machine gets new tickets.
     #[serde(default)]
     pub preferred_machine: PreferredMachine,

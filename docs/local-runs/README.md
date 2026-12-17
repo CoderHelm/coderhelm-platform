@@ -48,7 +48,7 @@ Options: `--version X.Y.Z` installs a given release, `--no-setup` installs witho
 ### With Homebrew
 
 ```sh
-brew install coderhelm/tap/coderhelm && coderhelm setup
+brew tap coderhelm/tap && brew trust coderhelm/tap && brew install coderhelm && coderhelm setup
 ```
 
 ### Your own CoderHelm install
@@ -75,14 +75,17 @@ Your runs share your Claude plan's limits with the rest of your Claude use.
 
 ## What the runner can and can't touch
 
-The runner works only in a copy of each repository that CoderHelm keeps under `~/.coderhelm`, never in your own working copy. In that copy, Claude Code runs with a fixed safety profile built into the runner:
+A run never works in your own checkout. It works in its own copy: a new git worktree of your clone, at the base branch, once you saved **How this repo runs on your Mac** on Your machine (or `coderhelm project use`), and otherwise a copy CoderHelm keeps under `~/.coderhelm`. Your branch, your uncommitted changes and your files are never touched. When you saved them, the runner also copies the gitignored files the app needs (such as `.env.local`, local config and a repo `.npmrc`) into the run's copy, runs your setup command once before Claude starts, uses your login shell's PATH and version managers, and checks the work with the repository's tests, lint and git hooks. Those local files never leave the machine.
 
-- It can read and change the repository's files, and run the repository's own build, test and lint commands.
+In that copy, Claude Code runs with a fixed safety profile built into the runner:
+
+- It can read and change the repository's files, and run the repository's own scripts and your languages' common build, test, lint and format commands. Commands run as in CI, nothing waits for a keypress, and a command that never ends is stopped after 5 minutes.
 - It can't push, open pull requests, use `gh`, `curl` or `wget`, or publish packages.
-- It can't read your SSH keys, cloud credentials, `.env` files or anything else outside the repository copy.
-- It reaches only the hosts the profile allows (package registries, GitHub for reading, and any your team adds), through Claude Code's sandbox.
-- It loads no personal MCP servers or plugins, and no project hooks or settings from the repository.
-- It can't approve its own denied actions, and nobody can approve them from the dashboard, email or chat. A command the profile refuses stays refused for that run.
+- It can't read your SSH keys, cloud credentials, `.env` files or anything else outside the repository copy. A `.env` file brought into the copy is for the app's own commands; Claude can't open it.
+- It reaches only the hosts the profile allows (package registries, GitHub for reading, and any your team or you add), through Claude Code's sandbox.
+- It loads no personal MCP servers or plugins, and no hooks or settings, yours or the repository's.
+- **It asks you instead of failing quietly.** A command its rules don't allow becomes a question on the run page, in a notification and in `coderhelm asks`: **Allow once**, **Always in this repo** (only for command shapes your team lets people allow) or **Deny**. The run waits up to 10 minutes, then denies and goes on. A host the sandbox refused becomes a question for the next runs: **Allow in this repo** or **Keep blocked**; a host that looks like production is never allowed for good. The hard denials above, reads of credentials and anything outside the copy are never asked about. `coderhelm allow <ask> once|always|deny` answers from the terminal.
+- **Production settings stop a run before it starts.** If a setting your setup brought, or the run's environment, looks like production (a database or service on a host named for production, a live Stripe key, a cloud profile named for production, `NODE_ENV=production` and the like), the run goes to CoderHelm's cloud before anything runs. `coderhelm safe <repo> <SETTING>` marks a setting as safe for runs of that repository on this machine.
 
 The runner never listens on a network port. CoderHelm can narrow the safety profile for your team, never widen it.
 
@@ -92,7 +95,7 @@ When the run is done, the runner uploads its changes. CoderHelm rebuilds the com
 
 Sent to CoderHelm while a ticket runs:
 
-- short progress summaries: which plan task, which files (paths in the repository), what kind of command ran and test counts, with anything that looks like a secret hidden;
+- short progress summaries: which plan task, which files (paths in the repository), what kind of command ran and test counts, with anything that looks like a secret hidden, and every value from your local files and the run's environment that could be a secret replaced with `[hidden]`, whatever it looks like;
 - your answers to questions the run asks;
 - the finished change, for CoderHelm to check and push;
 - the machine's name, its readiness and the runner's version.
@@ -102,7 +105,8 @@ Never sent:
 - Claude's transcript, your prompts or Claude's replies;
 - command output or file contents, apart from the change itself;
 - anything from outside the repository copy;
-- your Claude credentials or your GitHub credentials.
+- your Claude credentials or your GitHub credentials;
+- the local files a run brings along. A change that would put one of their values into the repository isn't uploaded: the run goes to the cloud and `coderhelm logs` names the file and line.
 
 Never sent to your machine: your team's model keys, CoderHelm's GitHub App key, Jira, Slack and other connection credentials, live databases and logs, other repositories' code and other people's work. A run gets a token that reads only what that run needs (its ticket, its repository, your team's rules) and only while the run lasts.
 
@@ -110,10 +114,22 @@ Claude sessions are not kept on your machine by default: the runner starts Claud
 
 ## When your machine is away
 
-A closed lid or a lost connection does not lose the ticket. Your team decides what happens: by default CoderHelm waits 10 minutes for your machine, then runs the ticket in its cloud. A run already in progress continues in the cloud from its last checkpoint.
+A closed lid or a lost connection does not lose the ticket. Your team decides what happens: by default CoderHelm waits 10 minutes for your machine, then runs the ticket in its cloud. A run saves its work to CoderHelm every 10 minutes and the moment the machine wakes, so a run that moves continues in the cloud from its last save, and a restart sends what was on disk before the round goes on.
+
+Two settings on Your machine, both on by default, keep a run going while you work: **Keep this Mac awake while a run is going** (only while plugged in) and **Run Claude at lower priority**, so your own apps stay quick. Your machine also lists, under **About this Mac**, what the runner noticed that can stop a run while you're away, such as a proxy CoderHelm wasn't given, with what to do.
 
 - `coderhelm pause` stops taking tickets; new ones run in CoderHelm's cloud. `coderhelm resume` takes them again.
 - `coderhelm status` shows what is running and whether each repository is ready.
+
+## Take a run over, and give it back
+
+On a running run, **Take over on my machine** on the run page, or `coderhelm takeover <ticket>`, stops Claude at its next check-in and keeps the run's copy on your machine with the work so far, opens it in your editor and shows the command that resumes Claude there. CoderHelm writes nothing for the run while you have it. **Give it back**, or `coderhelm giveback <ticket>`, sends everything in the copy, committed or not, through the same secret check as any upload, and CoderHelm goes on from your changes.
+
+Already started on a ticket yourself? `coderhelm start <ticket> --from-here`, inside your clone, starts the run from your branch and uncommitted changes after a yes. Your branch and files are never touched.
+
+## Notifications
+
+Every moment of a run on your machine (a question, an ask, a pull request, a failed check, a move to the cloud) lands under the bell in the dashboard for 30 days. On a Mac it also shows as a notification from the small CoderHelm app the runner installs, and a click opens the run. You choose in the dashboard's notification settings what also goes to your browser or phone, email or a daily digest.
 
 ## Removing a machine
 

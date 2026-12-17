@@ -27,7 +27,7 @@ use runner_api::notify::{DesktopHealth, LocalNotify, Moment, Notice, NoticeAck};
 use runner_api::run::{ClaimRequest, FinishRequest, Outcome};
 use serde_json::Value;
 
-use super::tests::{beat, claims, enrol, poll, read, seed_run, setup, PRIYA, TEAM};
+use super::tests::{beat, claims, enrol, poll, read, seed_run, setup, PRIYA, SAM, TEAM};
 use super::{dash, runner};
 use crate::fake_aws::Fake;
 use crate::AppState;
@@ -58,6 +58,8 @@ impl Machine {
         req.free_slots = free_slots;
         req.wait_secs = 0;
         req.acks = std::mem::take(&mut self.acks);
+        // A runner whose notifications macOS confirms.
+        req.runner_version = runner_api::notify::CONFIRMED_NOTIFY_VERSION.into();
         req.desktop = Some(DesktopHealth {
             ok: true,
             tool: "notify-send".into(),
@@ -74,6 +76,7 @@ impl Machine {
                 id: n.id,
                 shown: true,
                 reason: String::new(),
+                via: String::new(),
             });
         }
         v
@@ -764,4 +767,147 @@ async fn every_moment_told_is_kept_in_the_inbox_whatever_the_channels() {
     assert_eq!(all.unread, 0);
     assert!(all.items.iter().all(|x| x.read));
     assert_eq!(inbox_of(&state, PRIYA).await.unread, 0, "kept read");
+}
+
+async fn desktop_test(state: &Arc<AppState>, who: &str) -> Value {
+    let (s, v) = read(
+        dash::notify_test(
+            State(state.clone()),
+            Extension(claims(who, "member", Some("priya-raman"))),
+            Json(runner_api::notify::TestRequest {
+                channel: runner_api::notify::Channel::Desktop,
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v
+}
+
+async fn test_status(state: &Arc<AppState>, id: &str) -> Value {
+    let (s, v) = read(
+        dash::notify_test_status(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+            Path(id.to_string()),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v
+}
+
+async fn desktop_health_row(state: &Arc<AppState>) -> Value {
+    let (_, h) = read(
+        dash::notify_health(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+        )
+        .await,
+    )
+    .await;
+    h["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["channel"] == "desktop")
+        .unwrap()
+        .clone()
+}
+
+/// "Send a test" on a Mac running CoderHelm 0.1.1, whose notifications go
+/// through osascript (shown as Script Editor, or dropped when Script
+/// Editor isn't allowed): the row never claims a confirmed delivery, and
+/// says to update. With nobody's machine connected, nothing is "sent".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_test_on_an_old_mac_runner_says_it_is_unconfirmed_and_to_update() {
+    let (_f, state) = setup().await;
+
+    // Sam has no machine: never "sent".
+    let v = desktop_test(&state, SAM).await;
+    assert_eq!(v["sent"], false, "{v}");
+    assert!(
+        v["line"]
+            .as_str()
+            .unwrap()
+            .starts_with("No machine connected"),
+        "{v}"
+    );
+
+    let (token, _, _) = enrol(&state, "Priya's MacBook").await;
+    let v = desktop_test(&state, PRIYA).await;
+    assert_eq!(v["sent"], true, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    assert!(id.starts_with("test:"), "{v}");
+    let st = test_status(&state, &id).await;
+    assert_eq!(st["done"], false, "{st}");
+    assert_eq!(st["machines"][0]["state"], "waiting", "{st}");
+
+    // CoderHelm 0.1.1: it takes the test, shows it through osascript and
+    // acknowledges without naming a tool (its poll says osascript).
+    let old = |acks: Vec<NoticeAck>| {
+        let mut req = beat();
+        req.runner_version = "0.1.1".into();
+        req.wait_secs = 0;
+        req.acks = acks;
+        req.desktop = Some(DesktopHealth {
+            ok: true,
+            tool: "osascript".into(),
+            clickable: false,
+            ..Default::default()
+        });
+        req
+    };
+    let (s, v) = poll(&state, &token, old(vec![])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let got: Vec<Notice> = serde_json::from_value(v["notices"].clone()).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].id, id);
+    assert_eq!(
+        test_status(&state, &id).await["machines"][0]["state"],
+        "taken"
+    );
+    let (s, _) = poll(
+        &state,
+        &token,
+        old(vec![NoticeAck {
+            id: id.clone(),
+            shown: true,
+            reason: String::new(),
+            via: String::new(),
+        }]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let st = test_status(&state, &id).await;
+    assert_eq!(st["done"], true, "{st}");
+    assert_eq!(st["machines"][0]["state"], "handed", "{st}");
+    assert_eq!(st["machines"][0]["via"], "osascript", "{st}");
+    let line = st["machines"][0]["line"].as_str().unwrap();
+    assert!(
+        line.starts_with("Runner is out of date (0.1.1): run coderhelm update on Priya's MacBook"),
+        "{line}"
+    );
+    let row = desktop_health_row(&state).await;
+    assert_eq!(row["state"], "delivered", "{row}");
+    assert_eq!(row["last_ok_confirmed"], false, "{row}");
+    assert_eq!(row["last_ok_via"], "osascript", "{row}");
+    assert!(
+        row["fix"].as_str().unwrap().contains("coderhelm update"),
+        "{row}"
+    );
+
+    // Not Priya's test, or no test at all: nothing to read.
+    let (s, _) = read(
+        dash::notify_test_status(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+            Path("SHOP-412".to_string()),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 }

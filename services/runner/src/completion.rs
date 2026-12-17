@@ -28,6 +28,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("logs", "a run's log, or the runner's own"),
     ("watch", "every run here, live"),
     ("start", "say yes to a ticket waiting to start here"),
+    ("asks", "what runs are asking you to allow"),
+    ("allow", "answer a run's ask: once, always or deny"),
     ("takeover", "take your run over on this machine"),
     ("giveback", "give a run you took over back to CoderHelm"),
     ("pause", "take no new tickets here"),
@@ -49,6 +51,7 @@ const PROJECT: &[&str] = &["show", "scan", "link", "use", "clean"];
 const SETTINGS_SUB: &[&str] = &["set", "get"];
 const DATA: &[&str] = &["add", "show", "test", "remove"];
 const SHELLS: &[&str] = &["zsh", "bash", "fish"];
+const ALLOW: &[&str] = &["once", "always", "deny"];
 
 /// The setting names, for `coderhelm settings set <TAB>`.
 fn setting_keys() -> Vec<&'static str> {
@@ -80,6 +83,7 @@ _coderhelm() {{
     project) (( CURRENT == 3 )) && compadd {project} ;;
     data) (( CURRENT == 3 )) && compadd {data} ;;
     completion) (( CURRENT == 3 )) && compadd {shells} ;;
+    allow) (( CURRENT == 4 )) && compadd {allow} ;;
     settings)
       if (( CURRENT == 3 )); then compadd {settings}
       elif (( CURRENT == 4 )); then compadd {keys}
@@ -93,6 +97,7 @@ _coderhelm "$@"
         project = PROJECT.join(" "),
         data = DATA.join(" "),
         shells = SHELLS.join(" "),
+        allow = ALLOW.join(" "),
         settings = SETTINGS_SUB.join(" "),
         keys = setting_keys().join(" "),
     )
@@ -115,6 +120,7 @@ _coderhelm() {{
     project) [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=($(compgen -W "{project}" -- "$cur")) ;;
     data) [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=($(compgen -W "{data}" -- "$cur")) ;;
     completion) [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=($(compgen -W "{shells}" -- "$cur")) ;;
+    allow) [ "$COMP_CWORD" -eq 3 ] && COMPREPLY=($(compgen -W "{allow}" -- "$cur")) ;;
     settings)
       if [ "$COMP_CWORD" -eq 2 ]; then COMPREPLY=($(compgen -W "{settings}" -- "$cur"))
       elif [ "$COMP_CWORD" -eq 3 ]; then COMPREPLY=($(compgen -W "{keys}" -- "$cur"))
@@ -128,6 +134,7 @@ complete -o default -F _coderhelm coderhelm
         project = PROJECT.join(" "),
         data = DATA.join(" "),
         shells = SHELLS.join(" "),
+        allow = ALLOW.join(" "),
         settings = SETTINGS_SUB.join(" "),
         keys = setting_keys().join(" "),
     )
@@ -153,6 +160,7 @@ pub fn fish() -> String {
     sub(&mut s, "project", PROJECT);
     sub(&mut s, "data", DATA);
     sub(&mut s, "completion", SHELLS);
+    sub(&mut s, "allow", ALLOW);
     sub(&mut s, "settings", SETTINGS_SUB);
     s.push_str(&format!(
         "complete -c coderhelm -n '__fish_seen_subcommand_from set get' -a '{}'\n",

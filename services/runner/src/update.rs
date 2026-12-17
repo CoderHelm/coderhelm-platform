@@ -438,22 +438,17 @@ fn http() -> Result<reqwest::blocking::Client, String> {
     crate::api::http_client(&home::Config::load(), Duration::from_secs(300))
 }
 
-/// The newest runner release tag on GitHub.
-pub fn latest_tag() -> Result<Option<String>, String> {
-    let r = http()?
-        .get(format!(
-            "https://api.github.com/repos/{REPO}/releases?per_page=50"
-        ))
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .map_err(|e| e.without_url().to_string())?;
-    if !r.status().is_success() {
-        return Err(format!("GitHub answered {}", r.status().as_u16()));
-    }
-    let v: serde_json::Value = r.json().map_err(|e| e.to_string())?;
+/// The newest runner release among one page of GitHub's releases list:
+/// `runner-vX.Y.Z` tags only, drafts left out. Pre-releases count: every
+/// runner release is published as one (`--latest=false`, so GitHub's
+/// "latest" stays the self-hosted product's), and what makes a release
+/// trusted is the signed tag and the signature checked after, never
+/// GitHub's labels. A `-rc` suffix is never a runner release
+/// ([`tag_version`]).
+pub fn newest_runner_tag(releases: &serde_json::Value) -> Option<String> {
     let mut best: Option<(String, (u64, u64, u64))> = None;
-    for rel in v.as_array().cloned().unwrap_or_default() {
-        if rel["draft"] == true || rel["prerelease"] == true {
+    for rel in releases.as_array().into_iter().flatten() {
+        if rel["draft"] == true {
             continue;
         }
         let tag = rel["tag_name"].as_str().unwrap_or("");
@@ -467,7 +462,50 @@ pub fn latest_tag() -> Result<Option<String>, String> {
             best = Some((tag.to_string(), t));
         }
     }
-    Ok(best.map(|(t, _)| t))
+    best.map(|(t, _)| t)
+}
+
+/// The newer of two runner tags.
+fn newer_tag(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            let va = tag_version(&a).and_then(|v| runner_api::version_tuple(&v));
+            let vb = tag_version(&b).and_then(|v| runner_api::version_tuple(&v));
+            Some(if vb > va { b } else { a })
+        }
+        (a, b) => a.or(b),
+    }
+}
+
+/// How many pages of 100 releases are read: the repository publishes
+/// several self-hosted releases a day, so the newest runner release can be
+/// far down the list.
+const RELEASE_PAGES: u32 = 5;
+
+/// The newest runner release tag on GitHub.
+pub fn latest_tag() -> Result<Option<String>, String> {
+    let client = http()?;
+    let mut best = None;
+    for page in 1..=RELEASE_PAGES {
+        let r = client
+            .get(format!(
+                "https://api.github.com/repos/{REPO}/releases?per_page=100&page={page}"
+            ))
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .map_err(|e| e.without_url().to_string())?;
+        if !r.status().is_success() {
+            return Err(format!("GitHub answered {}", r.status().as_u16()));
+        }
+        let v: serde_json::Value = r.json().map_err(|e| e.to_string())?;
+        let n = v.as_array().map_or(0, Vec::len);
+        best = newer_tag(best, newest_runner_tag(&v));
+        // Newest first: a page with a runner release ends the search.
+        if best.is_some() || n < 100 {
+            break;
+        }
+    }
+    Ok(best)
 }
 
 /// Whether `tag` is newer than both this binary and the newest version
@@ -729,5 +767,43 @@ mod tests {
         assert_eq!(s[0].1, "coderhelm-macos-arm64.tar.gz");
         let signers = allowed_signers().unwrap();
         assert!(signers.contains("namespaces=\"git\""));
+    }
+
+    #[test]
+    fn the_newest_runner_release_is_found_when_every_one_is_a_prerelease() {
+        // As GitHub lists them on Dec 16: self-hosted betas in between,
+        // every runner release a pre-release, none of them "latest".
+        let page = serde_json::json!([
+            {"tag_name": "v0.8.243-beta.20261216", "prerelease": true, "draft": false},
+            {"tag_name": "runner-v0.1.2", "prerelease": true, "draft": false},
+            {"tag_name": "v0.8.241-beta.20261216", "prerelease": true, "draft": false},
+            {"tag_name": "runner-v0.1.10-rc1", "prerelease": true, "draft": false},
+            {"tag_name": "runner-v0.1.9", "prerelease": false, "draft": true},
+            {"tag_name": "runner-v0.1.1", "prerelease": true, "draft": false},
+            {"tag_name": "runner-v0.1.0", "prerelease": true, "draft": false},
+            {"tag_name": "v0.8.180", "prerelease": false, "draft": false}
+        ]);
+        assert_eq!(newest_runner_tag(&page).as_deref(), Some("runner-v0.1.2"));
+        // Numbers, not text: 0.1.10 is newer than 0.1.9.
+        let page = serde_json::json!([
+            {"tag_name": "runner-v0.1.9", "prerelease": true},
+            {"tag_name": "runner-v0.1.10", "prerelease": true}
+        ]);
+        assert_eq!(newest_runner_tag(&page).as_deref(), Some("runner-v0.1.10"));
+        assert_eq!(newest_runner_tag(&serde_json::json!([])), None);
+        assert_eq!(
+            newest_runner_tag(&serde_json::json!({"message": "rate limited"})),
+            None
+        );
+        assert_eq!(
+            newer_tag(Some("runner-v0.1.2".into()), Some("runner-v0.1.3".into())).as_deref(),
+            Some("runner-v0.1.3")
+        );
+        // And a 0.1.1 install wants it.
+        let cfg = home::Config {
+            highest_version: "0.1.1".into(),
+            ..Default::default()
+        };
+        assert!(wanted(&format!("runner-v{}", "99.0.0"), &cfg));
     }
 }

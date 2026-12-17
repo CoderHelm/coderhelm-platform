@@ -374,6 +374,16 @@ jobs:
           else
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" dist/* --title "CoderHelm runner ${TAG#runner-v}" --notes "$NOTES" --verify-tag --prerelease="$pre" --latest=false
           fi
+          # A plain runner-vX.Y.Z is a full release (runners 0.1.0 to 0.1.2
+          # update only to one; newer ones take pre-releases too), and never
+          # GitHub's "latest". A release kept from an earlier run may carry
+          # another label: set it, and check it.
+          now=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)
+          if [ "$now" != "$pre" ]; then
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --prerelease="$pre" --latest=false
+            now=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)
+            [ "$now" = "$pre" ] || { echo "::error::$TAG is published with prerelease=$now, not $pre"; exit 1; }
+          fi
 
   # The Homebrew formula for this release, from the SHA256SUMS just signed
   # and verified, as an artifact and in the run summary. The tap

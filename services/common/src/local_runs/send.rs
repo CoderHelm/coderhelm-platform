@@ -267,9 +267,70 @@ pub struct Kept {
 }
 
 impl Kept {
+    /// A machine showed it, or handed it to the system without an answer
+    /// (no email fallback then: it may be on the screen).
     fn delivered(&self) -> bool {
-        self.acks.values().any(|v| v == "delivered")
+        self.acks
+            .values()
+            .any(|v| v == DELIVERED || v.starts_with(HANDED))
     }
+}
+
+/// An acknowledgement the system confirmed.
+const DELIVERED: &str = "delivered";
+/// `handed: <tool>`: shown by a tool that can't tell whether macOS showed
+/// it (`osascript`, `terminal-notifier`, a helper before 0.1.3).
+const HANDED: &str = "handed: ";
+
+/// The machine a poll comes from, as its acknowledgements are recorded.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Answering<'a> {
+    pub device: &'a str,
+    pub machine_name: &'a str,
+    /// The tool the machine said it shows notifications with (the poll's
+    /// `desktop.tool`), for acknowledgements that don't name one.
+    pub tool: &'a str,
+    pub runner_version: &'a str,
+    pub mac: bool,
+}
+
+/// The stored answer for an acknowledgement, and the one line to act on.
+pub fn answer_of(a: &NoticeAck, by: &Answering<'_>) -> (String, String) {
+    let target = if by.machine_name.is_empty() {
+        "this machine"
+    } else {
+        by.machine_name
+    };
+    if !a.shown {
+        let why = if a.reason.is_empty() {
+            "not shown"
+        } else {
+            &a.reason
+        };
+        return (
+            format!("failed: {}", crate::truncate_str(why, 200)),
+            String::new(),
+        );
+    }
+    let via = if a.via.is_empty() { by.tool } else { &a.via };
+    let current = runner_api::at_least(by.runner_version, wire::CONFIRMED_NOTIFY_VERSION);
+    if wire::confirmed_via(via) && (current || !by.mac) {
+        return (DELIVERED.into(), String::new());
+    }
+    let fix = if by.mac && !current {
+        format!(
+            "Runner is out of date ({}): run coderhelm update on {target} for CoderHelm's own notifications. Until then macOS shows them as Script Editor, and hides them when Script Editor isn't allowed in System Settings > Notifications.",
+            if by.runner_version.is_empty() { "unknown version" } else { by.runner_version }
+        )
+    } else {
+        format!(
+            "{target} handed it to macOS through {via}, which can't tell whether it showed. Run coderhelm update there for CoderHelm's own notifications."
+        )
+    };
+    (
+        format!("{HANDED}{}", if via.is_empty() { "unknown" } else { via }),
+        fix,
+    )
 }
 
 fn notice_sk(person: &str, id: &str) -> String {
@@ -416,13 +477,13 @@ pub async fn offer(
     table: &str,
     team: &str,
     person: &str,
-    device: &str,
-    machine_name: &str,
+    by: &Answering<'_>,
     acks: &[NoticeAck],
     acks_supported: bool,
 ) -> Vec<Notice> {
+    let device = by.device;
     for a in acks.iter().take(100) {
-        ack(dynamo, table, team, person, device, machine_name, a).await;
+        ack(dynamo, table, team, person, by, a).await;
     }
     let t = now();
     let Ok(all) = all_kept(dynamo, table, team, person).await else {
@@ -437,8 +498,9 @@ pub async fn offer(
                     id: k.notice.id.clone(),
                     shown: true,
                     reason: String::new(),
+                    via: String::new(),
                 };
-                ack(dynamo, table, team, person, device, machine_name, &a).await;
+                ack(dynamo, table, team, person, by, &a).await;
             } else if !k.acks.contains_key(device) {
                 // Taken by a machine: a later moment of the run is its own
                 // notice, never folded into one a machine already showed.
@@ -456,55 +518,31 @@ async fn ack(
     table: &str,
     team: &str,
     person: &str,
-    device: &str,
-    machine_name: &str,
+    by: &Answering<'_>,
     a: &NoticeAck,
 ) {
-    let answer = if a.shown {
-        "delivered".to_string()
-    } else {
-        format!(
-            "failed: {}",
-            crate::truncate_str(
-                if a.reason.is_empty() {
-                    "not shown"
-                } else {
-                    &a.reason
-                },
-                200
-            )
-        )
-    };
+    let (answer, fix) = answer_of(a, by);
     for _ in 0..3 {
         let Some((mut k, v)) = get_kept_in(dynamo, table, team, person, &a.id).await else {
             return;
         };
-        if k.acks.get(device) == Some(&answer) {
+        if k.acks.get(by.device) == Some(&answer) {
             return;
         }
-        k.acks.insert(device.to_string(), answer.clone());
+        k.acks.insert(by.device.to_string(), answer.clone());
         match put_kept(dynamo, table, team, person, &k, v).await {
             Ok(true) => {
                 let what = k.notice.words().0;
-                let target = if machine_name.is_empty() {
+                let target = if by.machine_name.is_empty() {
                     "a machine".to_string()
                 } else {
-                    machine_name.to_string()
+                    by.machine_name.to_string()
                 };
-                if a.shown {
-                    health(
-                        dynamo,
-                        table,
-                        team,
-                        person,
-                        Channel::Desktop,
-                        Ok(&what),
-                        &target,
-                    )
-                    .await;
+                let result = if a.shown {
+                    Ok(what.as_str())
                 } else {
                     let why = format!("{target}: {}", answer.trim_start_matches("failed: "));
-                    health(
+                    record_health(
                         dynamo,
                         table,
                         team,
@@ -512,9 +550,36 @@ async fn ack(
                         Channel::Desktop,
                         Err(&why),
                         &target,
+                        &Delivery::default(),
                     )
                     .await;
-                }
+                    return;
+                };
+                let via = answer
+                    .strip_prefix(HANDED)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        if a.via.is_empty() {
+                            by.tool.to_string()
+                        } else {
+                            a.via.clone()
+                        }
+                    });
+                record_health(
+                    dynamo,
+                    table,
+                    team,
+                    person,
+                    Channel::Desktop,
+                    result,
+                    &target,
+                    &Delivery {
+                        via,
+                        confirmed: answer == DELIVERED,
+                        fix,
+                    },
+                )
+                .await;
                 return;
             }
             Ok(false) => continue,
@@ -1054,14 +1119,76 @@ async fn push_payload(
 
 /// A test notification on `channel`: a desktop notice for the person's
 /// machines, or an email. Never deduplicated, never batched.
+/// A machine of the person's, as a desktop test sees it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TestTarget {
+    pub device_id: String,
+    pub name: String,
+    /// Epoch seconds of its last poll (0: never).
+    pub last_seen: i64,
+    pub runner_version: String,
+    pub mac: bool,
+}
+
+/// A machine is offline when it hasn't polled for this long (the
+/// dashboard's own `OFFLINE_SECS`).
+pub const TEST_OFFLINE_SECS: i64 = 120;
+
+/// "4 minutes ago", "3 hours ago", "Dec 2".
+pub fn ago(then: i64, now: i64) -> String {
+    if then <= 0 {
+        return "never".into();
+    }
+    let d = (now - then).max(0);
+    match d {
+        0..=89 => "a minute ago".into(),
+        90..=3599 => format!("{} minutes ago", (d + 30) / 60),
+        3600..=5399 => "an hour ago".into(),
+        5400..=86_399 => format!("{} hours ago", (d + 1800) / 3600),
+        _ => chrono::DateTime::from_timestamp(then, 0)
+            .map(|t| t.format("%b %-d").to_string())
+            .unwrap_or_else(|| "a while ago".into()),
+    }
+}
+
+/// Whether a desktop test can go anywhere: the machines it goes to, or the
+/// one line saying why not (no machine, every machine offline). Never
+/// "sent" when nothing will take it.
+pub fn desktop_test_targets(machines: &[TestTarget], now: i64) -> Result<Vec<&TestTarget>, String> {
+    if machines.is_empty() {
+        return Err(
+            "No machine connected. Set up CoderHelm on your computer first: Your machine, Set up."
+                .into(),
+        );
+    }
+    let online: Vec<&TestTarget> = machines
+        .iter()
+        .filter(|m| m.last_seen > 0 && now - m.last_seen <= TEST_OFFLINE_SECS)
+        .collect();
+    if online.is_empty() {
+        let last = machines
+            .iter()
+            .max_by_key(|m| m.last_seen)
+            .expect("not empty");
+        return Err(format!(
+            "Machine offline: {} last checked in {}. Wake it, or run coderhelm status on it to see why CoderHelm isn't running, then send another test.",
+            last.name,
+            ago(last.last_seen, now)
+        ));
+    }
+    Ok(online)
+}
+
 pub async fn test(
     ctx: &Ctx<'_>,
     team: &str,
     person: &str,
     channel: Channel,
-) -> Result<String, String> {
+    machines: &[TestTarget],
+) -> Result<(String, String), String> {
     match channel {
         Channel::Desktop => {
+            let to = desktop_test_targets(machines, now())?;
             let k = Kept {
                 notice: Notice {
                     id: format!("test:{}", ulid::Ulid::new()),
@@ -1081,11 +1208,17 @@ pub async fn test(
                 ctx,
                 team,
                 person,
-                NoticeCheck::Offered { id: k.notice.id },
+                NoticeCheck::Offered {
+                    id: k.notice.id.clone(),
+                },
                 OFFER_AGAIN_SECS + 5,
             )
             .await;
-            Ok("Sent to your machines. It shows within a minute on each one that's on.".into())
+            let names: Vec<&str> = to.iter().map(|m| m.name.as_str()).collect();
+            Ok((
+                format!("Sent to {}. Waiting for it to show...", names.join(", ")),
+                k.notice.id,
+            ))
         }
         Channel::Email => {
             if ctx.jwt_secret.is_empty() {
@@ -1124,7 +1257,7 @@ pub async fn test(
                 "Test",
             )
             .await
-            .map(|_| format!("Sent to {to}."))
+            .map(|_| (format!("Sent to {to}."), String::new()))
             .map_err(|e| format!("Not sent: {e}"))
         }
         Channel::Push => {
@@ -1136,10 +1269,102 @@ pub async fn test(
             };
             push_payload(ctx, team, person, &p, false)
                 .await
-                .map(|to| format!("Sent to {to}."))
+                .map(|to| (format!("Sent to {to}."), String::new()))
         }
         Channel::Digest => Err("The digest has no test: it goes at its time.".into()),
     }
+}
+
+/// What each machine did with a desktop test (`id`), as of `now`.
+pub fn test_status_of(k: &Kept, machines: &[TestTarget], now: i64) -> wire::TestStatus {
+    let over = now - k.at > wire::TEST_WAIT_SECS;
+    let mut out = Vec::new();
+    for m in machines {
+        let online_then = m.last_seen > 0 && k.at - m.last_seen <= TEST_OFFLINE_SECS;
+        let a = k.acks.get(&m.device_id).map(String::as_str);
+        if a.is_none() && !online_then {
+            // Offline when the test was sent: not waited for.
+            continue;
+        }
+        let by = Answering {
+            device: &m.device_id,
+            machine_name: &m.name,
+            tool: "",
+            runner_version: &m.runner_version,
+            mac: m.mac,
+        };
+        let (state, line, via) = match a {
+            Some(DELIVERED) => ("delivered", String::new(), String::new()),
+            Some(h) if h.starts_with(HANDED) => {
+                let via = h.trim_start_matches(HANDED).to_string();
+                let (_, fix) = answer_of(
+                    &NoticeAck {
+                        id: k.notice.id.clone(),
+                        shown: true,
+                        reason: String::new(),
+                        via: via.clone(),
+                    },
+                    &by,
+                );
+                ("handed", fix, via)
+            }
+            Some(f) if f.starts_with("failed: ") => (
+                "failed",
+                f.trim_start_matches("failed: ").to_string(),
+                String::new(),
+            ),
+            Some(_) if over => (
+                "missed",
+                format!(
+                    "{} took it but never said whether it showed. Its CoderHelm may be out of date: run coderhelm update there.",
+                    m.name
+                ),
+                String::new(),
+            ),
+            Some(_) => ("taken", String::new(), String::new()),
+            None if over => (
+                "missed",
+                format!(
+                    "{} didn't pick it up within a minute. Check it's awake, and run coderhelm status there.",
+                    m.name
+                ),
+                String::new(),
+            ),
+            None => ("waiting", String::new(), String::new()),
+        };
+        out.push(wire::TestMachine {
+            name: m.name.clone(),
+            state: state.into(),
+            line,
+            via,
+        });
+    }
+    let done = over
+        || out
+            .iter()
+            .all(|m| !matches!(m.state.as_str(), "waiting" | "taken"));
+    wire::TestStatus {
+        id: k.notice.id.clone(),
+        done,
+        machines: out,
+    }
+}
+
+/// [`test_status_of`] for the kept test `id`; `None` when it isn't the
+/// person's test.
+pub async fn test_status(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    person: &str,
+    id: &str,
+    machines: &[TestTarget],
+) -> Option<wire::TestStatus> {
+    if !id.starts_with("test:") {
+        return None;
+    }
+    let (k, _) = get_kept_in(dynamo, table, team, person, id).await?;
+    Some(test_status_of(&k, machines, now()))
 }
 
 // ── Health ───────────────────────────────────────────────────────────────
@@ -1148,6 +1373,15 @@ pub async fn test(
 struct Health {
     #[serde(default)]
     channels: BTreeMap<String, ChannelHealth>,
+}
+
+/// How a delivery went, beyond its words: what showed it, whether the
+/// system confirmed it, and what to do.
+#[derive(Debug, Clone, Default)]
+struct Delivery {
+    via: String,
+    confirmed: bool,
+    fix: String,
 }
 
 /// Records a delivery (`Ok(what)`) or a failure (`Err(why)`) on a channel.
@@ -1159,6 +1393,34 @@ async fn health(
     channel: Channel,
     result: Result<&str, &str>,
     target: &str,
+) {
+    let confirmed = channel != Channel::Desktop;
+    record_health(
+        dynamo,
+        table,
+        team,
+        person,
+        channel,
+        result,
+        target,
+        &Delivery {
+            confirmed,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_health(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    person: &str,
+    channel: Channel,
+    result: Result<&str, &str>,
+    target: &str,
+    d: &Delivery,
 ) {
     let sk = format!("{HEALTH_PREFIX}{person}");
     let mut h = read_health_in(dynamo, table, team, person).await;
@@ -1173,9 +1435,13 @@ async fn health(
             c.state = "delivered".into();
             c.last_ok_what = crate::truncate_str(what, 120).to_string();
             c.last_ok_at = at;
+            c.last_ok_via = d.via.clone();
+            c.last_ok_confirmed = d.confirmed;
+            c.fix = crate::truncate_str(&d.fix, 300).to_string();
         }
         Err(why) => {
             c.state = "failed".into();
+            c.fix = String::new();
             c.last_fail_reason = crate::truncate_str(why, 200).to_string();
             c.last_fail_at = at;
         }
@@ -1318,5 +1584,151 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn mac(id: &str, name: &str, seen: i64, v: &str) -> TestTarget {
+        TestTarget {
+            device_id: id.into(),
+            name: name.into(),
+            last_seen: seen,
+            runner_version: v.into(),
+            mac: true,
+        }
+    }
+
+    #[test]
+    fn a_desktop_test_is_never_sent_to_nobody() {
+        let now = 1_800_000_000;
+        let e = desktop_test_targets(&[], now).unwrap_err();
+        assert!(e.starts_with("No machine connected"), "{e}");
+        let off = [mac("d1", "Priya's MacBook", now - 900, "0.1.3")];
+        let e = desktop_test_targets(&off, now).unwrap_err();
+        assert!(
+            e.starts_with("Machine offline: Priya's MacBook last checked in 15 minutes ago"),
+            "{e}"
+        );
+        let never = [mac("d1", "Priya's MacBook", 0, "")];
+        assert!(desktop_test_targets(&never, now)
+            .unwrap_err()
+            .contains("last checked in never"));
+        let both = [
+            off[0].clone(),
+            mac("d2", "Priya's Mac mini", now - 5, "0.1.3"),
+        ];
+        let to = desktop_test_targets(&both, now).unwrap();
+        assert_eq!(to.len(), 1);
+        assert_eq!(to[0].name, "Priya's Mac mini");
+    }
+
+    #[test]
+    fn only_a_confirmed_tool_on_a_current_runner_counts_as_delivered() {
+        let shown = |via: &str| NoticeAck {
+            id: "test:1".into(),
+            shown: true,
+            reason: String::new(),
+            via: via.into(),
+        };
+        let old = Answering {
+            device: "d1",
+            machine_name: "Priya's MacBook",
+            tool: "osascript",
+            runner_version: "0.1.1",
+            mac: true,
+        };
+        // 0.1.1 sends no `via`: the poll's tool says osascript.
+        let (a, fix) = answer_of(&shown(""), &old);
+        assert_eq!(a, "handed: osascript");
+        assert!(
+            fix.starts_with(
+                "Runner is out of date (0.1.1): run coderhelm update on Priya's MacBook"
+            ),
+            "{fix}"
+        );
+        assert!(fix.contains("Script Editor"));
+        // 0.1.2's helper exits as soon as `open` starts it: not confirmed.
+        let (a, _) = answer_of(
+            &shown("helper"),
+            &Answering {
+                runner_version: "0.1.2",
+                tool: "helper",
+                ..old
+            },
+        );
+        assert_eq!(a, "handed: helper");
+        let current = Answering {
+            runner_version: "0.1.3",
+            tool: "helper",
+            ..old
+        };
+        assert_eq!(
+            answer_of(&shown("helper"), &current),
+            ("delivered".to_string(), String::new())
+        );
+        let (a, fix) = answer_of(&shown("osascript"), &current);
+        assert_eq!(a, "handed: osascript");
+        assert!(fix.contains("through osascript"), "{fix}");
+        let linux = Answering {
+            mac: false,
+            runner_version: "0.1.1",
+            tool: "notify-send",
+            ..old
+        };
+        assert_eq!(answer_of(&shown(""), &linux).0, "delivered");
+        let denied = NoticeAck {
+            id: "test:1".into(),
+            shown: false,
+            reason: "Notifications are off for CoderHelm: open System Settings > Notifications > CoderHelm and turn on Allow notifications.".into(),
+            via: "helper".into(),
+        };
+        assert!(answer_of(&denied, &current)
+            .0
+            .starts_with("failed: Notifications are off for CoderHelm"));
+    }
+
+    #[test]
+    fn a_test_says_what_each_machine_did() {
+        let at = 1_800_000_000;
+        let mut k = Kept {
+            notice: Notice {
+                id: "test:1".into(),
+                kind: "test".into(),
+                ticket_key: String::new(),
+                run_id: String::new(),
+                link: "https://app.example/settings/notifications".into(),
+                moment: None,
+                also: vec![],
+            },
+            at,
+            acks: BTreeMap::new(),
+            state: "open".into(),
+        };
+        let ms = [
+            mac("d1", "Priya's MacBook", at - 3, "0.1.3"),
+            mac("d2", "Priya's Mac mini", at - 4, "0.1.1"),
+            mac("d3", "Old iMac", at - 9000, "0.1.0"),
+        ];
+        let st = test_status_of(&k, &ms, at + 1);
+        assert!(!st.done);
+        assert_eq!(st.machines.len(), 2, "the offline one isn't waited for");
+        assert!(st.machines.iter().all(|m| m.state == "waiting"));
+        k.acks.insert("d1".into(), "delivered".into());
+        k.acks.insert("d2".into(), "handed: osascript".into());
+        let st = test_status_of(&k, &ms, at + 3);
+        assert!(st.done);
+        assert_eq!(st.machines[0].state, "delivered");
+        assert_eq!(st.machines[1].state, "handed");
+        assert!(st.machines[1].line.contains("run coderhelm update"));
+        k.acks.insert(
+            "d1".into(),
+            "failed: Notifications are off for CoderHelm".into(),
+        );
+        k.acks.insert("d2".into(), OFFERED.into());
+        let st = test_status_of(&k, &ms, at + 5);
+        assert_eq!(st.machines[0].state, "failed");
+        assert_eq!(st.machines[1].state, "taken");
+        assert!(!st.done);
+        let st = test_status_of(&k, &ms, at + runner_api::notify::TEST_WAIT_SECS + 1);
+        assert!(st.done);
+        assert_eq!(st.machines[1].state, "missed");
     }
 }

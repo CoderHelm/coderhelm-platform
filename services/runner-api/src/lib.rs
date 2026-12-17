@@ -37,9 +37,12 @@
 //!   shows, one record on the server.
 //! - [`commands`]: the first words no allowed command may start with.
 //! - [`summary`]: the words a fix round's tasks may carry.
+//! - [`asks`]: permission asks: what a run may do that its rules don't
+//!   already allow, put to the person.
 //! - [`handed`]: taking a run over on the person's machine, and giving it
 //!   back.
 
+pub mod asks;
 pub mod brain;
 pub mod choices;
 pub mod commands;
