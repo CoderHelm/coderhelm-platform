@@ -647,7 +647,9 @@ pub fn settings_invalid(set: &PersonSettings) -> Option<&'static str> {
     // team may pick (their own Claude plan decides the rest on the machine).
     let model_ok = |m: &str| {
         let m = m.trim();
-        m.is_empty() || m == runner_api::plan_here::TEAM_MODEL || common::model_ids::is_selectable(m)
+        m.is_empty()
+            || m == runner_api::plan_here::TEAM_MODEL
+            || common::model_ids::is_selectable(m)
     };
     if !model_ok(&set.plan_model) || !model_ok(&set.code_model) {
         return Some("Pick the team's model or one from the list.");

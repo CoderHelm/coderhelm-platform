@@ -814,6 +814,30 @@ mod client_tests {
     }
 
     #[test]
+    fn a_ticket_triaged_small_still_plans_on_the_planning_model() {
+        // A small ticket codes on the primary model; its plan doesn't move.
+        let p = provider("claude-opus-5-5", false);
+        assert_eq!(p.implement_model_id("simple"), "claude-haiku-4-5");
+        assert_eq!(p.plan_model_id(), "claude-opus-5-5");
+        // Nor does the coder's earned model choice, whatever it is.
+        assert_eq!(
+            p.implement_model_for(Some("claude-sonnet-5-5"), "complex"),
+            "claude-sonnet-5-5"
+        );
+        assert_eq!(p.plan_model_id(), "claude-opus-5-5");
+        // The team's own planning model, with the next best behind it.
+        let fable = ModelProvider {
+            plan_model: "claude-fable-5-1".into(),
+            ..provider("claude-opus-5-5", false)
+        };
+        assert_eq!(fable.plan_model_id(), "claude-fable-5-1");
+        assert_eq!(
+            fable.plan_ladder(),
+            vec!["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"]
+        );
+    }
+
+    #[test]
     fn measured_routes_run_light_unless_the_team_chose_its_heavy_model() {
         let default = provider("claude-opus-5-5", false);
         // Judgment steps are on the strongest configured model always.

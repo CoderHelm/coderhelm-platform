@@ -112,6 +112,17 @@ Never sent to your machine: your team's model keys, CoderHelm's GitHub App key, 
 
 Claude sessions are not kept on your machine by default: the runner starts Claude without saving the session, and deletes what Claude leaves behind when the run ends. Your team can choose to keep them for up to 7 days.
 
+## Plans on your machine, and the models it uses
+
+With "Run my tickets on my machine" on, the plan is written on your machine too ("Plan on this Mac too", on by default). It runs with your own Claude account, read-only, in a copy of your plan folder: the ticket's repo as a fresh git worktree at the base commit, and each other repo in the folder as its own worktree at its default branch. Your working trees and index are never read or changed. The plan comes back to CoderHelm, which checks it the same way as a plan it wrote itself, so reviews, Navigator and Voyages see no difference.
+
+- The plan folder is picked for you: the nearest folder holding the clones of your picked repos (such as `~/code`), or the ticket's own clone. Your home folder, Documents, Desktop, Downloads and folders with more than 40 repos are never used. Change it on Your machine, with `coderhelm settings set plan-folder <path>` (or `auto`), or on the setup screen.
+- When your machine is offline or busy for more than two minutes, CoderHelm's cloud writes the plan and the run page says why.
+- Each run can choose: "Plan on: My Mac / CoderHelm" when you give a ticket, and "Plan on CoderHelm instead" or "Plan on my Mac instead" on the run page before the plan starts.
+- Models: a run on your machine uses your team's models, the planning model for the plan and the coding model for the code, passed to Claude Code. When your Claude plan can't use one, the run uses the best model it can and the run page says so. Choose your own with `coderhelm settings set plan-model <model|team>` and `code-model <model|team>`.
+
+Turn it off with `coderhelm settings set plan-here off`, or on Your machine.
+
 ## When your machine is away
 
 A closed lid or a lost connection does not lose the ticket. Your team decides what happens: by default CoderHelm waits 10 minutes for your machine, then runs the ticket in its cloud. A run saves its work to CoderHelm every 10 minutes and the moment the machine wakes, so a run that moves continues in the cloud from its last save, and a restart sends what was on disk before the round goes on.

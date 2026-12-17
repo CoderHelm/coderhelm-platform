@@ -551,6 +551,11 @@ pub fn person_state(
         low_priority: set.low_priority,
         // Filled in by the poll from the team's repositories.
         team_repos: Vec::new(),
+        plan_folder: set
+            .plan_folder
+            .get(&device.device_id)
+            .cloned()
+            .unwrap_or_default(),
     }
 }
 
@@ -1761,6 +1766,11 @@ pub async fn finish(
     let person = c.device.person_id.clone();
     let ticket = rec.ticket_key.clone();
     let (next, local_state, to_cloud): (&str, LocalState, Option<&str>) = match req.outcome {
+        // A plan round's plan was taken (`plan_on::plan`): CoderHelm checks
+        // it as any plan and the run goes on from it.
+        Outcome::Done if rec.kind == RoundKind::Plan => {
+            ("checking", LocalState::Checking, Some("plan_done"))
+        }
         Outcome::Done => match rec.state {
             Some(LocalState::HeldFiles) => ("waiting", LocalState::HeldFiles, None),
             Some(LocalState::Uploading) | Some(LocalState::Checking) => {
@@ -2081,7 +2091,8 @@ pub async fn settings(
             break;
         }
         let expect = set.version;
-        patch.apply(&mut set);
+        // The plan folder is this machine's own.
+        patch.apply_for(&mut set, &c.device.device_id);
         if let Some(why) = super::dash::settings_invalid(&set) {
             return bad(why);
         }
@@ -2131,7 +2142,7 @@ pub async fn settings(
         .trim_end_matches('/')
         .to_string();
     ok(runner_api::choices::RunnerSettings {
-        choices: runner_api::choices::Choices::of(&set, desktop_on(&n)),
+        choices: runner_api::choices::Choices::of_device(&set, desktop_on(&n), &c.device.device_id),
         version: set.version,
         team_repos: repos,
         link: format!(
