@@ -2275,6 +2275,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         )
         .route("/local-runs/kill", post(routes::local_runs::dash::kill))
         .route("/local-runs/foryou", get(routes::local_runs::dash::foryou))
+        .route("/local-runs/asks", get(routes::local_runs::asks::my_asks))
         .route(
             "/local-runs/learning",
             get(routes::local_runs::dash::learning),
@@ -2332,6 +2333,14 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/runs/:run_id/local/held",
             post(routes::local_runs::dash::run_held),
+        )
+        .route(
+            "/runs/:run_id/local/asks",
+            get(routes::local_runs::asks::run_asks),
+        )
+        .route(
+            "/runs/:run_id/local/asks/:ask_id",
+            post(routes::local_runs::asks::run_answer),
         )
         .route(
             "/runs/:run_id/local/start",
@@ -2525,6 +2534,16 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/runs/:run_id/events",
             post(routes::local_runs::runner::events),
         )
+        .route("/runs/:run_id/asks", post(routes::local_runs::asks::ask))
+        .route(
+            "/runs/:run_id/asks/:ask_id",
+            post(routes::local_runs::asks::ask_status),
+        )
+        .route(
+            "/runs/:run_id/asks/:ask_id/answer",
+            post(routes::local_runs::asks::machine_answer),
+        )
+        .route("/asks", post(routes::local_runs::asks::machine_asks))
         .route(
             "/runs/:run_id/upload",
             post(routes::local_runs::runner::upload)

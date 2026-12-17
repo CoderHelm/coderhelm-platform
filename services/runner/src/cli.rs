@@ -17,6 +17,8 @@ pub const HELP: &str =
   coderhelm status [--json] [--follow] [--repo owner/name]
   coderhelm pause | resume
   coderhelm start <ticket>      say yes to a ticket waiting to start here
+  coderhelm asks                what runs are asking you to allow
+  coderhelm allow <ask> once|always|deny   answer one
   coderhelm start <ticket> --from-here   start it from your branch and uncommitted changes here
   coderhelm takeover <ticket>   take your run over: its copy opens here, Claude resumes there
   coderhelm giveback <ticket>   give it back: your changes go back and CoderHelm goes on

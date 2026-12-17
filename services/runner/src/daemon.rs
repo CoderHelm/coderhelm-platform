@@ -193,6 +193,9 @@ pub fn daemon(once: bool) -> i32 {
     let mut person = PersonState::default();
     let mut held: HashMap<String, Held> = HashMap::new();
     let mut picture = preflight::check(&team, &cfg.repos);
+    // Rules to suggest for the picked repositories (`crate::suggest`),
+    // read again with the picture.
+    let mut suggestions = crate::suggest::all(&cfg.repos);
     let mut last_check = Instant::now();
     // "Use my setup": what the machine has, listed when the team allows it
     // and again every 10 minutes (names and descriptions only).
@@ -255,6 +258,7 @@ pub fn daemon(once: bool) -> i32 {
         }
         if last_check.elapsed() > Duration::from_secs(600) {
             picture = preflight::check(&team, &repos_for(&cfg, &person));
+            suggestions = crate::suggest::all(&repos_for(&cfg, &person));
             last_check = Instant::now();
             log::rotate();
         }
@@ -360,6 +364,7 @@ pub fn daemon(once: bool) -> i32 {
             desktop: Some(notify::health()),
             docker: docker_found.get(!person.services.is_empty()),
             setup: own_setup.clone(),
+            suggestions: suggestions.clone(),
             can: vec![runner_api::handed::CAN_HAND_OVER.to_string()],
             handed: crate::handover::all()
                 .into_iter()

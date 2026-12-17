@@ -4,6 +4,7 @@
 //! of Claude's reach.
 
 pub mod api;
+pub mod asks;
 pub mod awake;
 pub mod brain_prompt;
 pub mod checkpoint;
@@ -42,6 +43,7 @@ pub mod services;
 pub mod setup;
 pub mod sqlcheck;
 pub mod stream;
+pub mod suggest;
 pub mod term;
 pub mod unit;
 pub mod update;

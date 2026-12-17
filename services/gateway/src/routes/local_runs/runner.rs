@@ -517,6 +517,28 @@ pub fn person_state(
                     .collect()
             })
             .unwrap_or_default(),
+        removed_commands: set
+            .allowed_commands
+            .get(&device.device_id)
+            .map(|v| {
+                v.iter()
+                    .filter(|c| {
+                        !c.on && runner_api::commands::denied_first_word(&c.shape).is_none()
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default(),
+        allowed_domains: set
+            .allowed_domains
+            .get(&device.device_id)
+            .map(|v| {
+                v.iter()
+                    .filter(|d| d.on && runner_api::asks::domain_refusal(&d.host).is_none())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default(),
         // Filled in by the poll from the person's notification choices.
         notify: Default::default(),
         services: services_grants(set, device, team),
@@ -903,6 +925,11 @@ pub async fn poll(
     beat.toolchain.truncate(20);
     beat.repos.truncate(100);
     beat.held.truncate(10);
+    beat.suggestions.truncate(100);
+    for sug in beat.suggestions.iter_mut() {
+        sug.shape = sug.shape.chars().take(200).collect();
+        sug.from = sug.from.chars().take(60).collect();
+    }
     beat.notes.truncate(16);
     for n in beat.notes.iter_mut() {
         // Words are the server's; a machine sends kinds and short details.
