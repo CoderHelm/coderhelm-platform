@@ -35,12 +35,15 @@
 //! - [`repro`]: the brief a CI fix round reproduces the failing check from.
 //! - [`commands`]: the first words no allowed command may start with.
 //! - [`summary`]: the words a fix round's tasks may carry.
+//! - [`handed`]: taking a run over on the person's machine, and giving it
+//!   back.
 
 pub mod brain;
 pub mod commands;
 pub mod data;
 pub mod enrol;
 pub mod evidence;
+pub mod handed;
 pub mod machines;
 pub mod notify;
 pub mod paths;

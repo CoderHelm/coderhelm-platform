@@ -637,7 +637,16 @@ async fn renew_held(
             }
         };
         if !rec.lease.is(&holder, h.epoch) {
-            out.push(moved(h, "The run moved on."));
+            // The person took the run over: a runner that keeps the copy
+            // for them is told so (`runner_api::handed`).
+            if hands_over(&rec, &c.device.person_id, req) {
+                out.push(LeaseAnswer {
+                    verdict: LeaseVerdict::HandedOver,
+                    ..moved(h, "You took the run over; its copy stays on this machine.")
+                });
+            } else {
+                out.push(moved(h, "The run moved on."));
+            }
             continue;
         }
         if team.paused() || !team.on() {
@@ -676,6 +685,18 @@ async fn renew_held(
         }
     }
     out
+}
+
+/// Whether a held round the person took over is answered `handed_over`:
+/// the run is taken over by this machine's person, and the runner said it
+/// keeps the copy.
+pub fn hands_over(rec: &RunRecord, person: &str, req: &PollRequest) -> bool {
+    rec.state == Some(LocalState::TakenOver)
+        && rec.lease.holder == super::session::person_holder(person)
+        && req
+            .can
+            .iter()
+            .any(|c| c == runner_api::handed::CAN_HAND_OVER)
 }
 
 fn moved(h: &runner_api::poll::HeldRun, why: &str) -> LeaseAnswer {
@@ -947,8 +968,17 @@ pub async fn poll(
         first = false;
         let notices = take_notices(&state, &c, acks, req.desktop.is_some()).await;
         let command = team.paused().then_some(Command::StopAll);
-        let done =
-            !leases.is_empty() || !offers.is_empty() || !notices.is_empty() || command.is_some();
+        let give_back = if req.handed.is_empty() {
+            Vec::new()
+        } else {
+            super::handed::asked_back(&state, &c.device.team_id, &c.device.device_id, &req.handed)
+                .await
+        };
+        let done = !leases.is_empty()
+            || !offers.is_empty()
+            || !notices.is_empty()
+            || command.is_some()
+            || !give_back.is_empty();
         if done || started.elapsed().as_secs() >= wait {
             return ok(PollResponse {
                 offers,
@@ -957,6 +987,7 @@ pub async fn poll(
                 team: team.state(),
                 person: person.clone(),
                 notices,
+                give_back,
                 next_poll_ms: if req.held.is_empty() {
                     1000
                 } else {
@@ -1341,7 +1372,7 @@ pub async fn events(
 
 /// The text of the changed files at `base_sha`, from GitHub, for the secret
 /// scan's "new lines only".
-async fn before_texts(
+pub(super) async fn before_texts(
     state: &AppState,
     installation_id: u64,
     repo: &str,
@@ -1386,7 +1417,7 @@ async fn before_texts(
     Ok(out)
 }
 
-fn to_accepted(o: &gate::Outcome) -> Vec<AcceptedCommit> {
+pub(super) fn to_accepted(o: &gate::Outcome) -> Vec<AcceptedCommit> {
     o.commits
         .iter()
         .map(|(m, tree)| AcceptedCommit {

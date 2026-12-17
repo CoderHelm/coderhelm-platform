@@ -32,6 +32,8 @@ refresh token). Saves that carry a `version` take it back in `If-Match`. Errors 
         super::runner::upload,
         super::evidence::evidence,
         super::runner::finish,
+        super::handed::runner_takeover,
+        super::handed::handed,
         super::runner::signout,
         super::runner::report,
         super::runner::save_project,
@@ -69,6 +71,7 @@ refresh token). Saves that carry a `version` take it back in `If-Match`. Errors 
         super::session::send_evidence,
         super::session::review_note,
         super::session::takeover,
+        super::handed::give_back,
     ),
     components(schemas(
         runner_api::ErrorBody,
