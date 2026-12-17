@@ -12,7 +12,7 @@ name: Runner install (macOS)
 # A macOS job inside CI often waited 15 minutes or more for a machine, was
 # cancelled before it ran a step, or took 45 minutes, and CI's verdict waited
 # with it: every merge (the merge queue) and the deploy (deploy.yml reads
-# CI's push run on main, main_ci.py and deploy_gate.py). Here it is never
+# CI's merge-queue run, main_ci.py and deploy_gate.py). Here it is never
 # part of CI's conclusion and never a required check, so a missing or slow
 # macOS machine holds nothing. Its failures stay loud:
 #
@@ -25,7 +25,8 @@ name: Runner install (macOS)
 #
 # Starts its macOS job only when the change touches what the test covers
 # (.github/scripts/install_affected.py --leg macos): on pull requests, on
-# pushes to main (the pushed commits against the previous head) and by hand
+# pushes to main (main's head against the newest commit of main this test
+# passed on, so nothing is skipped when a newer push cancels a run) and by hand
 # (always). The merge queue's commits skip it (merge_group is here so the
 # check reports there under the same name, .github/scripts/check_workflows.py).
 on:
@@ -37,12 +38,14 @@ on:
     types: [checks_requested]
   workflow_dispatch:
 
-# A new push to a pull request cancels the run on its old head; every commit
-# on main keeps its own run, so a covered change is never skipped because a
-# later, uncovered commit replaced its run.
+# A new push to a pull request, or to main, cancels the run on the old head:
+# macOS machines are scarce, and runs for commits main already moved past
+# held them while release work queued. Main's run diffs from the newest
+# commit of main this test passed on, so a covered change in a cancelled
+# run is still tested by the run that replaced it.
 concurrency:
-  group: runner-install-mac-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: runner-install-mac-${{ (github.event_name == 'pull_request' || github.event_name == 'push') && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 permissions:
   contents: read
@@ -55,6 +58,9 @@ jobs:
     name: Changed files (macOS install)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # the newest main commit this test passed on
     outputs:
       run: ${{ steps.diff.outputs.run }}
     steps:
@@ -64,7 +70,9 @@ jobs:
           # The merge commit and its first parent (the base it merged onto).
           fetch-depth: 2
       # A pull request: the merge commit against its base. A push to main:
-      # the new head against the one before the push. By hand: always runs.
+      # the new head against the newest commit of main whose run of this
+      # workflow succeeded (a cancelled run's commits are included), or the
+      # head before the push when that can't be read. By hand: always runs.
       # Any diff that does not work lists no files, and no files runs it.
       - name: Does the change touch what the test covers?
         id: diff
@@ -72,6 +80,8 @@ jobs:
           EVENT: ${{ github.event_name }}
           SHA: ${{ github.sha }}
           BEFORE: ${{ github.event.before }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ "$EVENT" = merge_group ]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -81,9 +91,14 @@ jobs:
           files=""
           if [ "$EVENT" = pull_request ] && git rev-parse --verify -q HEAD^2 >/dev/null; then
             files=$(git diff --name-only HEAD^1 HEAD) || files=""
-          elif [ "$EVENT" = push ] && [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ] \
-            && git fetch --quiet --no-tags --depth=1 origin "$BEFORE"; then
-            files=$(git diff --name-only "$BEFORE" "$SHA") || files=""
+          elif [ "$EVENT" = push ]; then
+            base=$(gh api "repos/$REPO/actions/workflows/runner-install-mac.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // ""' 2>/dev/null) || base=""
+            [[ "$base" =~ ^[0-9a-f]{40}$ ]] || base="$BEFORE"
+            if [ -n "$base" ] && [ "$base" != 0000000000000000000000000000000000000000 ] \
+              && git fetch --quiet --no-tags --depth=1 origin "$base"; then
+              echo "Against $base"
+              files=$(git diff --name-only "$base" "$SHA") || files=""
+            fi
           fi
           run=$(printf '%s\n' "$files" | python3 .github/scripts/install_affected.py --leg macos) || run=true
           [ "$run" = false ] || run=true

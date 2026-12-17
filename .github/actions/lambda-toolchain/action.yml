@@ -1,0 +1,23 @@
+name: Lambda build toolchain
+description: >-
+  The one toolchain the Rust Lambdas (gateway, worker) are built with:
+  Rust (services/rust-toolchain.toml pins the version) with the
+  aarch64-unknown-linux-musl target, zig 0.17.0 and cargo-zigbuild 0.24.0,
+  for scripts/rust-build.sh. CI's merge-queue build (ci.yml, job "lambdas"),
+  the deploy's fallback build (deploy.yml) and the release's fallback build
+  (release.yml) all use it. This file is part of the Rust inputs digest
+  (scripts/rust-inputs.mjs): changing it makes every later commit build again.
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      with:
+        targets: aarch64-unknown-linux-musl
+    # A fixed version: "latest" reads ziglang.org's version index on every
+    # run, and a bad copy of that index fails the build.
+    - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      with:
+        version: 0.17.0
+    - name: Install cargo-zigbuild
+      shell: bash
+      run: pip3 install --retries 3 --timeout 60 cargo-zigbuild==0.24.0
