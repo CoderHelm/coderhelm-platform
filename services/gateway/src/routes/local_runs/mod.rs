@@ -27,6 +27,8 @@ pub mod follow;
 pub mod handed;
 #[cfg(test)]
 mod handed_tests;
+#[cfg(test)]
+mod jira_rows_tests;
 pub mod mcp;
 #[cfg(test)]
 mod notify_e2e;
@@ -520,22 +522,27 @@ pub async fn take_give_route(
     (ttl >= now()).then(|| (g("owner"), g("route"), g("plan_on")))
 }
 
-/// The ticket's assignee as a member, the give's one-off route (a
-/// `local` choice only when the giver is the assignee) and its one-off
-/// choice of where the plan is written (`plan_on_for`).
+/// The ticket's assignee (the member, or why their Jira link doesn't
+/// settle it), the give's one-off route (a `local` choice only when the
+/// giver is the assignee) and its one-off choice of where the plan is
+/// written (`plan_on_for`).
 pub async fn ticket_route(
     state: &AppState,
     team: &str,
     ticket: &str,
     assignee_account: &str,
-) -> (Option<String>, Option<String>, Option<String>) {
-    let assignee = crate::identity::member_of_jira_account(state, team, assignee_account).await;
+) -> (
+    common::foryou::AssigneeStanding,
+    Option<String>,
+    Option<String>,
+) {
+    let standing = crate::identity::assignee_of_jira_account(state, team, assignee_account).await;
     let Some((owner, route, plan_on)) = take_give_route(state, team, ticket).await else {
-        return (assignee, None, None);
+        return (standing, None, None);
     };
-    let over = route_override_for(&owner, &route, assignee.as_deref());
-    let plan = plan_on_for(&owner, &plan_on, assignee.as_deref());
-    (assignee, over, plan)
+    let over = route_override_for(&owner, &route, standing.member());
+    let plan = plan_on_for(&owner, &plan_on, standing.member());
+    (standing, over, plan)
 }
 
 /// A give's plan choice as the run takes it: `cloud` from anyone, `mac`

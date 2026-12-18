@@ -230,6 +230,7 @@ pub(crate) async fn assign(
     repo: &str,
     assignee_id: &str,
     assignee_name: &str,
+    assignee_link: Option<&str>,
     over: Option<route::Override>,
     override_by_assignee: bool,
 ) -> Assignment {
@@ -273,6 +274,7 @@ pub(crate) async fn assign(
         repo: &full,
         assignee_name: name,
         assignee: who,
+        unlinked: route::unlinked_reason(assignee_link),
         settings: Some(&settings),
         machines: &machines,
         over,
