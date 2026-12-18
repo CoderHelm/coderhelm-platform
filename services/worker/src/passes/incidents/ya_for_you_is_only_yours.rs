@@ -317,7 +317,8 @@ fn email_alone_never_links_an_identity() {
     assert!(link.contains("displace_weaker(state, team, account, user, method).await;"));
     // Only the signed code is proof: the actions read that link, never a
     // match or a pick.
-    assert!(link.contains("pub async fn proven_jira("));
+    let identity = code("gateway/src/identity.rs");
+    assert!(identity.contains("pub async fn proven_jira("));
     // Whose runs and questions a person owns is read from the proven account
     // too, never from a match or a pick.
     let page = read("gateway/src/routes/foryou.rs");
@@ -329,7 +330,7 @@ fn email_alone_never_links_an_identity() {
     ] {
         let src = read(rel);
         assert!(
-            src.contains("foryou_link::proven_jira("),
+            src.contains("identity::proven_jira(") || src.contains("identity::jira_proof("),
             "{rel} needs proof"
         );
         assert!(

@@ -33,6 +33,11 @@ pub struct Choices {
     /// moment on.
     pub notifications: bool,
     pub local_review: bool,
+    /// "Run team work here": the kinds of team work an admin may route to
+    /// this machine. Off (empty) unless the person turns it on: it uses
+    /// their own Claude plan.
+    #[serde(default)]
+    pub team_work: Vec<crate::team_work::WorkKind>,
 }
 
 impl Default for Choices {
@@ -56,6 +61,15 @@ impl Choices {
             pause_on_low_battery: set.pause_on_low_battery,
             notifications,
             local_review: set.local_review,
+            team_work: Vec::new(),
+        }
+    }
+
+    /// The choices as `device` sees them (its "Run team work here").
+    pub fn on_machine(set: &PersonSettings, notifications: bool, device: &str) -> Choices {
+        Choices {
+            team_work: set.team_work.get(device).cloned().unwrap_or_default(),
+            ..Choices::of(set, notifications)
         }
     }
 }
@@ -82,6 +96,10 @@ pub struct ChoicesPatch {
     pub notifications: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_review: Option<bool>,
+    /// "Run team work here" on the machine that sends the patch: the kinds
+    /// allowed there (empty: off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_work: Option<Vec<crate::team_work::WorkKind>>,
     /// Repositories to add to the picked list (kept in its order, no
     /// repeats).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -126,6 +144,13 @@ impl ChoicesPatch {
         if self.slots.is_some_and(|s| !(1..=3).contains(&s)) {
             return Some("Tickets at the same time is 1, 2 or 3.");
         }
+        if self
+            .team_work
+            .as_ref()
+            .is_some_and(|k| k.len() > crate::team_work::WorkKind::ALL.len())
+        {
+            return Some("One entry per kind of team work.");
+        }
         if self.add_repos.len() + self.remove_repos.len() > 100 {
             return Some("At most 100 repositories at once.");
         }
@@ -152,10 +177,20 @@ impl ChoicesPatch {
         None
     }
 
-    /// [`ChoicesPatch::apply`], and the MCP choices for the machine
-    /// `device` (the caller).
-    pub fn apply_for(&self, set: &mut PersonSettings, device: &str) {
+    /// Changes `set` as the machine `device` asked: its "Run team work
+    /// here" and its "Use my MCP servers" choices included.
+    pub fn apply_on(&self, set: &mut PersonSettings, device: &str) {
         self.apply(set);
+        if let Some(k) = &self.team_work {
+            let mut k = k.clone();
+            k.sort();
+            k.dedup();
+            if k.is_empty() {
+                set.team_work.remove(device);
+            } else {
+                set.team_work.insert(device.to_string(), k);
+            }
+        }
         if self.mcp.is_empty() && self.mcp_reset.is_empty() {
             return;
         }
@@ -173,7 +208,8 @@ impl ChoicesPatch {
     }
 
     /// Changes `set` (everything but notifications, which live in the
-    /// person's notification choices).
+    /// person's notification choices, and "Run team work here", which is
+    /// per machine: [`ChoicesPatch::apply_on`]).
     pub fn apply(&self, set: &mut PersonSettings) {
         if let Some(v) = self.on {
             set.on = v;
@@ -242,6 +278,8 @@ pub enum Kind {
     Count,
     /// `ask` or `accept`.
     Teammates,
+    /// `off`, `all`, or kinds of team work (`security,alert`).
+    Kinds,
 }
 
 /// One choice, with the name the CLI uses and the words the dashboard
@@ -313,6 +351,12 @@ pub const SETTINGS: &[Setting] = &[
         help: "Your Claude reviews the change with the team's rules before it uploads.",
         kind: Kind::Switch,
     },
+    Setting {
+        key: "team-work",
+        label: "Run team work here",
+        help: crate::team_work::NOTICE,
+        kind: Kind::Kinds,
+    },
 ];
 
 /// The setting called `key` (an underscore works as a dash).
@@ -339,6 +383,7 @@ pub fn value_words(c: &Choices, key: &str) -> String {
         "ask-first" => yes(c.ask_before_start),
         "battery-pause" => yes(c.pause_on_low_battery),
         "review" => yes(c.local_review),
+        "team-work" => crate::team_work::kinds_words(&c.team_work),
         _ => String::new(),
     }
 }
@@ -393,6 +438,7 @@ pub fn parse(key: &str, value: &str) -> Result<ChoicesPatch, String> {
             "accept" | "on" | "yes" => p.accept_voyage_items = Some(true),
             _ => return Err(bad("ask or accept")),
         },
+        Kind::Kinds => p.team_work = Some(crate::team_work::parse_kinds(value)?),
     }
     Ok(p)
 }
@@ -411,6 +457,7 @@ pub fn diff(from: &Choices, to: &Choices) -> ChoicesPatch {
         pause_on_low_battery: ch(from.pause_on_low_battery, to.pause_on_low_battery),
         notifications: ch(from.notifications, to.notifications),
         local_review: ch(from.local_review, to.local_review),
+        team_work: (from.team_work != to.team_work).then(|| to.team_work.clone()),
         add_repos: to
             .repos
             .iter()
@@ -439,6 +486,41 @@ mod tests {
         assert_eq!(c.slots, 1);
         assert!(!c.accept_voyage_items, "teammates' items ask by default");
         assert!(c.repos.is_empty());
+    }
+
+    #[test]
+    fn team_work_is_off_by_default_and_set_per_machine() {
+        assert!(
+            Choices::default().team_work.is_empty(),
+            "off: it uses their plan"
+        );
+        let p = parse("team-work", "security,alerts").unwrap();
+        assert_eq!(
+            p.team_work,
+            Some(vec![
+                crate::team_work::WorkKind::Security,
+                crate::team_work::WorkKind::Alert
+            ])
+        );
+        let mut set = PersonSettings::default();
+        p.apply_on(&mut set, "dev-desk");
+        let on_desk = Choices::on_machine(&set, true, "dev-desk");
+        assert_eq!(value_words(&on_desk, "team-work"), "security,alert");
+        assert!(Choices::on_machine(&set, true, "dev-laptop")
+            .team_work
+            .is_empty());
+        // A patch without it leaves it; off clears this machine only.
+        ChoicesPatch::default().apply_on(&mut set, "dev-desk");
+        assert_eq!(set.team_work.len(), 1);
+        parse("team-work", "off")
+            .unwrap()
+            .apply_on(&mut set, "dev-desk");
+        assert!(set.team_work.is_empty());
+        assert!(parse("team-work", "bogus").is_err());
+        // Setup's diff carries it.
+        let d = diff(&Choices::default(), &on_desk);
+        assert_eq!(d.team_work, Some(on_desk.team_work.clone()));
+        assert!(setting("team-work").unwrap().help.contains("Claude plan"));
     }
 
     #[test]

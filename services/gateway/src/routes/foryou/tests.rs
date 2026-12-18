@@ -96,7 +96,8 @@ pub fn dana() -> Viewer {
         github: Some("dana-ortiz".into()),
         jira: Some("557058:dana0001".into()),
         jira_name: "Dana Ortiz".into(),
-        jira_method: "code".into(),
+        jira_how: "code".into(),
+        jira_state: crate::identity::JiraState::Linked,
         jira_conflict: None,
         is_admin: false,
     }
@@ -1175,15 +1176,21 @@ mod signals {
 }
 
 #[test]
-fn only_a_code_link_makes_a_jira_account_the_viewers_for_ownership() {
+fn only_a_linked_identity_makes_a_jira_account_the_viewers_for_ownership() {
+    use crate::identity::JiraState;
     let mut v = dana();
     assert_eq!(v.proven_jira().map(String::as_str), Some("557058:dana0001"));
-    for method in ["email", "name", "manual"] {
-        v.jira_method = method.into();
-        assert_eq!(v.proven_jira(), None, "{method} is no proof");
+    for st in [
+        JiraState::Unconfirmed,
+        JiraState::Contested,
+        JiraState::NameMismatch,
+        JiraState::NotLinked,
+    ] {
+        v.jira_state = st;
+        assert_eq!(v.proven_jira(), None, "{st:?} doesn't act");
     }
     v.jira = None;
-    v.jira_method = "code".into();
+    v.jira_state = JiraState::Linked;
     assert_eq!(v.proven_jira(), None);
 }
 

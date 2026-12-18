@@ -595,7 +595,13 @@ pub fn daemon(once: bool) -> i32 {
         }
 
         // New work.
-        let mut free_now = if paused || team.paused || !team.local_runs_on || !person.on {
+        // Team work routed here comes with the person's own tickets off too
+        // (`Offer::allowed_by`): only the kinds they allow on this machine.
+        let mut free_now = if paused
+            || team.paused
+            || !team.local_runs_on
+            || (!person.on && person.team_work.is_empty())
+        {
             0
         } else {
             free
@@ -603,6 +609,9 @@ pub fn daemon(once: bool) -> i32 {
         for offer in &resp.offers {
             if free_now == 0 || held.contains_key(&offer.run_id) {
                 break;
+            }
+            if !offer.allowed_by(&person) {
+                continue;
             }
             let repos = repos_for(&cfg, &person);
             if !repos.is_empty() && !repos.contains(&offer.repo) {
@@ -874,6 +883,7 @@ mod tests {
             expires_at: "2026-12-14T10:02:00Z".into(),
             approved,
             link: String::new(),
+            team_kind: None,
         }
     }
 

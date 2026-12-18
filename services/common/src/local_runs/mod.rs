@@ -31,6 +31,7 @@ pub mod repro;
 pub mod route;
 pub mod send;
 pub mod store;
+pub mod team_route;
 
 pub use runner_api as api;
 

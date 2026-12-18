@@ -182,7 +182,29 @@ pub async fn ask(
         rec.lease.epoch,
     )
     .await;
+    // Team work: the admin who routed it hears it asked (its owner answers).
+    if let Some(admin) = team_admin_to_tell(&rec, &c.device.person_id) {
+        super::dash::notify(
+            &state,
+            &team,
+            admin,
+            Moment::NeedsAnswer,
+            "team_asked",
+            &rec.ticket_key,
+            &run_id,
+            req.round,
+            rec.lease.epoch,
+        )
+        .await;
+    }
     ok(a)
+}
+
+/// The admin to tell when team work asks: the one who routed it, unless
+/// they are the machine's owner (who is asked already).
+pub(crate) fn team_admin_to_tell<'a>(rec: &'a RunRecord, owner: &str) -> Option<&'a str> {
+    (rec.team_kind.is_some() && !rec.team_by_id.is_empty() && rec.team_by_id != owner)
+        .then_some(rec.team_by_id.as_str())
 }
 
 async fn held(

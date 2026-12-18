@@ -91,6 +91,8 @@ pub mod jira_app_status;
 pub mod jira_heal;
 #[cfg(test)]
 mod jira_match_flows;
+#[cfg(test)]
+mod jira_proof_flows;
 pub mod jira_webhook;
 pub mod knowledge;
 pub mod knowledge_ask;
