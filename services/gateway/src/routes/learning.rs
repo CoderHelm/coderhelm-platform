@@ -1855,13 +1855,12 @@ mod tests {
     }
 
     #[test]
-    fn a_reviewer_whose_route_is_the_lighter_model_only_tries_the_stronger_one() {
+    fn the_reviewer_tries_no_model_strategy_its_model_is_the_teams() {
         let t = models::TeamModels::default();
         let allowed = models::allowed_models("reviewer", &t);
         let route = models::route_model("reviewer", &t, "");
         let v = models::model_variants_beside("reviewer", &allowed, Some(route.as_str()));
-        assert_eq!(v.len(), 1);
-        assert_eq!(v[0].key, models::STRONGER);
+        assert!(v.is_empty());
     }
 
     #[test]

@@ -307,6 +307,7 @@ pub mod paged;
 pub mod placeholders;
 /// Which waiting plan tasks a merged run releases.
 pub mod plan_dependents;
+pub mod plan_model;
 /// A run's plan, repository by repository: what each part built and what
 /// the run still owes before it finishes.
 pub mod plan_repos;

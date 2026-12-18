@@ -166,6 +166,9 @@ pub struct Screen {
     pub choices: Choices,
     /// What changed the last time, for the line under the screen.
     pub said: String,
+    /// The person asked to change where plans run: setup asks for the
+    /// folder next.
+    pub folder_wanted: bool,
     /// "Use my MCP servers": each server, on or off now, and whether the
     /// team keeps it off.
     pub mcp: Vec<McpRow>,
@@ -192,6 +195,8 @@ pub const SCREEN_KEYS: &[(char, &str)] = &[
     ('e', "teammate-items"),
     ('f', "notifications"),
     ('g', "team-work"),
+    ('h', "plan-here"),
+    ('i', "plan-folder"),
 ];
 
 impl Screen {
@@ -226,6 +231,51 @@ impl Screen {
             choices,
             said: String::new(),
             mcp: Vec::new(),
+            folder_wanted: false,
+        }
+    }
+
+    /// Where plans run, as setup shows it: the person's folder, or the one
+    /// picked for the ticked clones (`runner_api::plan_here::pick_folder`).
+    pub fn plan_folder_words(&self) -> String {
+        if !self.choices.plan_folder.is_empty() {
+            return self.choices.plan_folder.clone();
+        }
+        let dirs: Vec<PathBuf> = self
+            .found
+            .iter()
+            .zip(&self.picked)
+            .filter(|(_, on)| **on)
+            .map(|(f, _)| f.dir.clone())
+            .collect();
+        let Some(first) = dirs.first() else {
+            return "CoderHelm's copy of each repo".into();
+        };
+        let picked = runner_api::plan_here::pick_folder(
+            first,
+            &dirs[1..],
+            &project::person_home(),
+            &crate::plan_space::repos_in,
+        );
+        format!("{} (picked)", project::label(&picked.folder))
+    }
+
+    /// The folder the person typed after `h`, checked against the ticked
+    /// clones; `auto` picks again.
+    pub fn take_folder(&mut self, typed: &str) {
+        self.folder_wanted = false;
+        let t = typed.trim();
+        if t.is_empty() {
+            return;
+        }
+        if t.eq_ignore_ascii_case("auto") {
+            self.choices.plan_folder.clear();
+            return;
+        }
+        let dirs: Vec<PathBuf> = self.found.iter().map(|f| f.dir.clone()).collect();
+        match crate::plan_space::typed_folder(t, &dirs) {
+            Ok(saved) => self.choices.plan_folder = saved,
+            Err(why) => self.said = why,
         }
     }
 
@@ -348,6 +398,8 @@ impl Screen {
                         Vec::new()
                     }
                 }
+                "plan-here" => ch.plan_here = !ch.plan_here,
+                "plan-folder" => self.folder_wanted = true,
                 _ => {}
             }
             changed = true;
@@ -405,10 +457,15 @@ impl Screen {
         ));
         for (k, key) in SCREEN_KEYS {
             let set = choices::setting(key).expect("every screen key is a setting");
+            let value = if *key == "plan-folder" {
+                self.plan_folder_words()
+            } else {
+                screen_value(&self.choices, key)
+            };
             s.push_str(&format!(
                 "   {k}  {:<44} {}\n",
                 screen_label(set.label, mac),
-                screen_value(&self.choices, key)
+                value
             ));
         }
         if !self.choices.team_work.is_empty() {
@@ -474,6 +531,7 @@ pub fn screen_value(c: &Choices, key: &str) -> String {
             "all" => "yes, every kind".into(),
             v => format!("yes: {v}"),
         },
+        "plan-here" => yes(c.plan_here).into(),
         k => choices::value_words(c, k),
     }
 }
@@ -541,6 +599,13 @@ pub fn summary(c: &Choices, link: &str, mac: &str) -> String {
     } else {
         "notifications off".into()
     });
+    if c.on {
+        bits.push(match (c.plan_here, c.plan_folder.is_empty()) {
+            (false, _) => "plans in CoderHelm's cloud".into(),
+            (true, true) => "plans here too".into(),
+            (true, false) => format!("plans here too, in {}", c.plan_folder),
+        });
+    }
     s.push_str(&format!("{}.\n", bits.join(" · ")));
     s.push_str("Change any of it: coderhelm settings");
     if !link.is_empty() {
@@ -608,6 +673,10 @@ pub fn setup_screen(
                 break;
             }
             screen.take(&line);
+            if screen.folder_wanted {
+                let typed = ask("Which folder do plans read? A path like ~/code, or auto: ");
+                screen.take_folder(&typed);
+            }
             println!();
             print!("{}", screen.render(mac));
         }
@@ -1074,7 +1143,7 @@ pub fn settings(args: &[String]) -> i32 {
                 eprintln!("coderhelm settings set <setting> <value>, for example: coderhelm settings set keep-awake off. See them all: coderhelm settings");
                 return 2;
             };
-            match choices::parse(k, v) {
+            match choices::parse(k, v).and_then(checked_folder) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("{e}");
@@ -1186,8 +1255,22 @@ pub fn settings(args: &[String]) -> i32 {
                 }
                 n
             }
+            Kind::Folder => {
+                let n = ask("Which folder do plans read? A path like ~/code, or auto: ");
+                if n.is_empty() {
+                    continue;
+                }
+                n
+            }
+            Kind::Model => {
+                let n = ask("Which model? team, or a model id like claude-opus-5-5: ");
+                if n.is_empty() {
+                    continue;
+                }
+                n
+            }
         };
-        let p = match choices::parse(set.key, &value) {
+        let p = match choices::parse(set.key, &value).and_then(checked_folder) {
             Ok(p) => p,
             Err(e) => {
                 println!("{e}");
@@ -1206,6 +1289,18 @@ pub fn settings(args: &[String]) -> i32 {
             Err(e) => println!("{}", said(&e, "coderhelm settings")),
         }
     }
+}
+
+/// A plan folder the person typed, checked on this machine: it must be
+/// there, readable, hold one of their clones and not be their home folder,
+/// Documents, Desktop, Downloads or a folder of too many repos. Saved as
+/// they read it (`~/code`).
+pub fn checked_folder(mut p: ChoicesPatch) -> Result<ChoicesPatch, String> {
+    if let Some(f) = p.plan_folder.as_deref().filter(|f| !f.is_empty()) {
+        let saved = crate::plan_space::typed_folder(f, &crate::plan_space::known_clones())?;
+        p.plan_folder = Some(saved);
+    }
+    Ok(p)
 }
 
 fn letter_index(c: char) -> Option<usize> {
@@ -1447,6 +1542,14 @@ mod tests {
         assert_eq!(s.choices.slots, 2);
         assert!(s.take("B,b"));
         assert_eq!(s.choices.slots, 1);
+        // Plans: on by default, a letter turns it off, another asks for
+        // the folder.
+        assert!(s.choices.plan_here);
+        assert!(s.take("h"));
+        assert!(!s.choices.plan_here);
+        assert!(s.take("i") && s.folder_wanted);
+        s.take_folder("auto");
+        assert!(!s.folder_wanted && s.choices.plan_folder.is_empty());
         assert!(!s.take("9 z"));
         assert!(
             s.said.contains("no repo 9") && s.said.contains("no choice z"),

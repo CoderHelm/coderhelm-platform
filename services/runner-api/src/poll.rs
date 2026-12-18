@@ -91,6 +91,11 @@ pub struct PollRequest {
     pub toolchain: Vec<(String, String)>,
     #[serde(default)]
     pub held: Vec<HeldRun>,
+    /// Where plans run on this machine, as the person reads it (`~/code`):
+    /// the folder they chose, or the one picked for their repositories
+    /// (`crate::plan_here`). Empty when none can be picked yet.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan_folder: String,
     /// Docker on this machine, when the person turned local services on
     /// for a repository here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -366,6 +371,10 @@ pub struct PersonState {
     /// picked or not, so the picker can start from what is on the machine.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub team_repos: Vec<String>,
+    /// This machine's plan folder as the person chose it (`~/code`);
+    /// empty: the runner picks it (`crate::plan_here::pick_folder`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan_folder: String,
     /// "Run team work here": the kinds of team work the person allows on
     /// this machine (`crate::team_work`). Empty: none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

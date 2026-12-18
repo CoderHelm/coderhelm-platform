@@ -176,7 +176,7 @@ pub async fn pick_with(
     let factor = earned::multiplier(&mine, &earned_store::rest_of(&cands, &chosen.key), frozen);
     let range = earned_store::similar_range(&rows, agent, repo, work);
     let observed = range.map(|(lo, hi)| (lo + hi) / 2);
-    let base = strategies::base_tokens(agent, observed);
+    let (base, factor) = planning_floor(agent, strategies::base_tokens(agent, observed), factor);
     let limits = super::run_ceiling::load_limits(state, team).await;
     // The model the chosen strategy runs on, only ever one the team allows;
     // a strategy that does not choose one runs on the step's own route.
@@ -211,6 +211,24 @@ pub async fn pick_with(
         model,
         model_chosen: chosen_model.is_some(),
     }
+}
+
+/// The planner's budget never shrinks below its standard one: a small
+/// ticket, or a strategy that earned less, still gets a whole plan. The
+/// earned budget may raise it (and the team's caps still bound it), and it
+/// never picks the planning model (`common::plan_model`). Other agents are
+/// unchanged.
+pub fn planning_floor(agent: &str, base: u64, factor: f64) -> (u64, f64) {
+    if agent != rev::AGENT_PLANNER {
+        return (base, factor);
+    }
+    let standard = strategies::base_tokens(agent, None);
+    let factor = if factor.is_finite() {
+        factor.max(1.0)
+    } else {
+        1.0
+    };
+    (base.max(standard), factor)
 }
 
 /// The caps a unit of `agent`'s `work` in `repo` can never be budgeted past:
@@ -1406,6 +1424,30 @@ fn first_json(text: &str) -> Option<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_earned_budget_never_shrinks_a_plan_or_picks_its_model() {
+        use common::rewards::{event as rev, models};
+        // A small ticket's observed plan was 20k tokens and the strategy
+        // earned half: the plan still gets the planner's standard budget.
+        let (base, factor) = super::planning_floor(rev::AGENT_PLANNER, 20_000, 0.5);
+        assert_eq!(base, 400_000);
+        assert_eq!(factor, 1.0);
+        // Earning more still raises it.
+        assert_eq!(
+            super::planning_floor(rev::AGENT_PLANNER, 600_000, 1.5),
+            (600_000, 1.5)
+        );
+        // Other agents are unchanged.
+        assert_eq!(
+            super::planning_floor(rev::AGENT_CODER, 20_000, 0.5),
+            (20_000, 0.5)
+        );
+        // The planner has no model strategies: nothing the allocator draws
+        // can move the plan off the planning model.
+        assert!(!models::has_model_choice(rev::AGENT_PLANNER));
+        assert!(models::allowed_models(rev::AGENT_PLANNER, &Default::default()).is_empty());
+    }
+
     #[test]
     fn the_weekly_check_is_not_mailed_when_nothing_was_checked_or_contradicted() {
         let d = |checked, contradicted| audit::Drift {

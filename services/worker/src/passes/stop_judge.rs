@@ -1221,12 +1221,6 @@ mod tests {
     /// effort below high. A cheaper model or a lower effort here is a
     /// downgrade the replay suite must clear first (`passes::replay`).
     const JUDGMENT_STEPS: &[(&str, &str, &str)] = &[
-        ("passes/plan.rs", "pub async fn run(", "the planner"),
-        (
-            "passes/plan.rs",
-            "async fn reask_decision(",
-            "the planner's fix-location decision",
-        ),
         (
             "passes/plan_judge.rs",
             "pub async fn judge(",
@@ -1333,6 +1327,18 @@ mod tests {
                     "{what} ({file}) uses {low}: a judgment step runs on the strongest model at high effort"
                 );
             }
+        }
+        // The planner and its decision block run on the team's planning model
+        // (`common::plan_model`: the strongest unless the team chose one),
+        // never a lighter route.
+        let plan = std::fs::read_to_string(root.join("passes/plan.rs")).unwrap();
+        for sig in ["pub async fn run(", "async fn reask_decision("] {
+            let body = fn_body(&plan, sig);
+            assert!(
+                body.contains("plan_ladder()") || body.contains("plan_model_id()"),
+                "the planner ({sig}) must run on the planning model"
+            );
+            assert!(!body.contains("primary_model_id()") && !body.contains("light_model_id"));
         }
         // Review writing and the reviewer's critic too.
         let provider = std::fs::read_to_string(root.join("agent/provider.rs")).unwrap();

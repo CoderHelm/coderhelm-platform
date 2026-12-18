@@ -510,6 +510,67 @@
         }
       }
     },
+    "/api/runner/runs/{run_id}/plan": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`POST /api/runner/runs/{run_id}/plan`: the plan a plan round wrote. The\nround's lease must still be this machine's; the text is scanned for\nsecrets and capped. The machine then finishes the round as `done`, and\nthe run goes on from this plan.",
+        "operationId": "plan",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlanSubmit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlanTaken"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/runner/runs/{run_id}/takeover": {
       "post": {
         "tags": [
@@ -1701,6 +1762,67 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RunLocal"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/local/plan-on": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/runs/{run_id}/local/plan-on`: \"Plan on CoderHelm instead\" or\n\"Plan on my Mac instead\", before the plan starts or while it waits for\nthe Mac. The Mac only for the run's assignee, and only while one of\ntheir machines is online: otherwise it says so and offers CoderHelm.",
+        "operationId": "run_plan_on",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlanOnBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlanOnAnswer"
                 }
               }
             }
@@ -3312,6 +3434,17 @@
                 "description": "The person's own dev database, when the team allows it and the\nperson turned it on for this machine: the hosts the runner may\nconnect to and the fields it hides. The connection itself never\nleaves the machine."
               }
             ]
+          },
+          "plan_prompt": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PlanPrompt",
+                "description": "A plan round's planner instructions (`RoundKind::Plan` only)."
+              }
+            ]
           }
         }
       },
@@ -3441,6 +3574,22 @@
               "$ref": "#/components/schemas/WorkKind"
             },
             "description": "\"Run team work here\": the kinds of team work an admin may route to\nthis machine. Off (empty) unless the person turns it on: it uses\ntheir own Claude plan."
+          },
+          "plan_here": {
+            "type": "boolean",
+            "description": "\"Plan on this Mac too\" (`crate::plan_here`)."
+          },
+          "plan_folder": {
+            "type": "string",
+            "description": "This machine's plan folder; empty: picked."
+          },
+          "plan_model": {
+            "type": "string",
+            "description": "The planning model on this machine; empty: the team's."
+          },
+          "code_model": {
+            "type": "string",
+            "description": "The coding model on this machine; empty: the team's."
           }
         }
       },
@@ -3501,6 +3650,32 @@
           "local_review": {
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "plan_here": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "plan_folder": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The calling machine's plan folder; `\"\"`: picked again."
+          },
+          "plan_model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A model id, or `\"\"` / `team` for the team's."
+          },
+          "code_model": {
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -5504,7 +5679,14 @@
           },
           "model": {
             "type": "string",
-            "description": "`--model`, when the team names one."
+            "description": "`--model`: the team's planning model for a plan round, its coding\nmodel for any other, or the person's own choice\n(`crate::plan_here::round_model`)."
+          },
+          "fallback_models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The models to try, in order, when the person's Claude plan can't\nuse `model`; after them, the plan's own default."
           },
           "commands": {
             "type": "array",
@@ -6115,6 +6297,10 @@
               "$ref": "#/components/schemas/MachineNote"
             },
             "description": "What the runner noticed about this machine that can stop an\nunattended run (a proxy, a custom CA, MDM, a dialog macOS may show),\neach with what to do. Shown to the machine's person only."
+          },
+          "plan_folder": {
+            "type": "string",
+            "description": "Where plans run on this machine, as the person reads it (`~/code`),\nfrom its last heartbeat (`poll::PollRequest::plan_folder`)."
           },
           "team_work": {
             "type": "array",
@@ -7017,6 +7203,28 @@
             "type": "boolean",
             "description": "\"Accept voyage items others give me\": a standing yes to items a\nteammate assigns them, so they don't answer each one. Their machine\nsettings still decide where and when. Off unless they turn it on."
           },
+          "plan_here": {
+            "type": "boolean",
+            "description": "\"Plan on this Mac too\": a run that comes to this person's machine\nis planned there as well (`crate::plan_here`). On unless they turn\nit off."
+          },
+          "plan_folder": {
+            "type": "object",
+            "description": "Each machine's plan folder (device id to path); absent: picked\n(`crate::plan_here::pick_folder`).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "plan_model": {
+            "type": "string",
+            "description": "The model a plan on this person's machine runs on; empty or `team`:\nthe team's planning model."
+          },
+          "code_model": {
+            "type": "string",
+            "description": "The model coding on this person's machine runs on; empty or `team`:\nthe team's coding model."
+          },
           "team_work": {
             "$ref": "#/components/schemas/BTreeMap",
             "description": "\"Run team work here\": per machine (device id), the kinds of team\nwork an admin may route to it (`crate::team_work`). It runs on the\nperson's own Claude plan, so it is off unless they turn it on."
@@ -7147,6 +7355,10 @@
             },
             "description": "The team's repositories the person may run on a machine\n(`owner/name`): the runner looks for the person's clones of these,\npicked or not, so the picker can start from what is on the machine."
           },
+          "plan_folder": {
+            "type": "string",
+            "description": "This machine's plan folder as the person chose it (`~/code`);\nempty: the runner picks it (`crate::plan_here::pick_folder`)."
+          },
           "team_work": {
             "type": "array",
             "items": {
@@ -7247,6 +7459,104 @@
           "after_plan",
           "decided"
         ]
+      },
+      "PlanOnAnswer": {
+        "type": "object",
+        "description": "What a choice did: where the plan is written now, and its state.",
+        "required": [
+          "on",
+          "state"
+        ],
+        "properties": {
+          "on": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        }
+      },
+      "PlanOnBody": {
+        "type": "object",
+        "description": "`{ \"on\": \"mac\" | \"cloud\" }`.",
+        "required": [
+          "on"
+        ],
+        "properties": {
+          "on": {
+            "type": "string"
+          }
+        }
+      },
+      "PlanPrompt": {
+        "type": "object",
+        "description": "What a plan round works from, besides the ticket: CoderHelm's planner\ninstructions (the same the cloud planner gets) and the repositories the\nplan may read. Content from CoderHelm, not from the ticket.",
+        "required": [
+          "system",
+          "ask"
+        ],
+        "properties": {
+          "system": {
+            "type": "string",
+            "description": "The planner's system instructions."
+          },
+          "ask": {
+            "type": "string",
+            "description": "The planner's request (the ticket, its history and context)."
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The repositories (`owner/name`) the plan may read, the ticket's own\nfirst."
+          }
+        }
+      },
+      "PlanSubmit": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/plan`: the plan a plan round wrote.",
+        "required": [
+          "round",
+          "epoch",
+          "text"
+        ],
+        "properties": {
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "text": {
+            "type": "string",
+            "description": "The plan document, in the planner's format."
+          },
+          "folder": {
+            "type": "string",
+            "description": "The plan folder as the person sees it (`~/code`)."
+          },
+          "model": {
+            "type": "string",
+            "description": "The model that wrote it (from Claude's own start line)."
+          }
+        }
+      },
+      "PlanTaken": {
+        "type": "object",
+        "description": "The answer to [`PlanSubmit`].",
+        "required": [
+          "taken"
+        ],
+        "properties": {
+          "taken": {
+            "type": "boolean"
+          }
+        }
       },
       "PlanTask": {
         "type": "object",
@@ -7360,6 +7670,10 @@
             "items": {
               "$ref": "#/components/schemas/HeldRun"
             }
+          },
+          "plan_folder": {
+            "type": "string",
+            "description": "Where plans run on this machine, as the person reads it (`~/code`):\nthe folder they chose, or the one picked for their repositories\n(`crate::plan_here`). Empty when none can be picked yet."
           },
           "docker": {
             "oneOf": [
@@ -8589,7 +8903,8 @@
           "human_review",
           "ci_fix",
           "answer",
-          "continue"
+          "continue",
+          "plan"
         ]
       },
       "RoundView": {
@@ -9715,10 +10030,19 @@
                 "type": "string"
               },
               "model": {
-                "type": "string"
+                "type": "string",
+                "description": "The model that runs the round, as Claude Code said it."
               },
               "only_coderhelm_mcp": {
                 "type": "boolean"
+              },
+              "requested_model": {
+                "type": "string",
+                "description": "The model CoderHelm asked for (`run::Limits::model`), when it\nasked for one."
+              },
+              "model_note": {
+                "type": "string",
+                "description": "Why `model` isn't the one asked (`plan_here::model_note`)."
               },
               "kind": {
                 "type": "string",
@@ -10186,6 +10510,14 @@
           "data": {
             "$ref": "#/components/schemas/DataSide",
             "description": "What the team allows for data from local runs."
+          },
+          "plan_model": {
+            "type": "string",
+            "description": "The team's planning model, what \"Team default\" plans on here."
+          },
+          "code_model": {
+            "type": "string",
+            "description": "The team's coding model, what \"Team default\" codes on here."
           }
         }
       },
