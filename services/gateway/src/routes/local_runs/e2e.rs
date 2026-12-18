@@ -510,6 +510,9 @@ enum Edit {
     /// server (its key in its own settings) and a database server. Claude
     /// calls a read tool three times and asks for one not marked read only.
     OwnMcp,
+    /// The team's data in the run: Claude lists the run's tools, reads a
+    /// team database and the team's logs, and tries a write.
+    Data,
 }
 
 /// The key in the stub MCP server's own settings: no known shape, so only
@@ -835,7 +838,7 @@ impl World {
             _ => "t1",
         };
         let workflow = match edit {
-            Edit::Plan | Edit::PlanRound | Edit::OwnMcp => "",
+            Edit::Plan | Edit::PlanRound | Edit::OwnMcp | Edit::Data => "",
             Edit::PlantedSecret => {
                 "tok=$(sed -n 's/^PAYMENTS_TOKEN=//p' .env.local)\nprintf '%s\\n' \"export const paymentsToken = '$tok';\" > src/address/payments.ts\n"
             }
@@ -858,6 +861,21 @@ impl World {
                 _ => "The postcode is kept".to_string(),
             }}}}),
         ];
+        if matches!(edit, Edit::Data) {
+            rpc.extend([
+                json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"}),
+                json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {
+                    "name": "db_query", "arguments": {"source": "orders_db",
+                    "sql": "SELECT id, total FROM orders WHERE postcode = 'EC1A 1BB' LIMIT 5"}}}),
+                json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+                    "name": "logs_search", "arguments": {"source": "app_logs",
+                    "query": "fields @message | filter @message like /postcode/",
+                    "log_groups": ["/aws/lambda/checkout"]}}}),
+                json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {
+                    "name": "db_query", "arguments": {"source": "orders_db",
+                    "sql": "DELETE FROM orders"}}}),
+            ]);
+        }
         if matches!(edit, Edit::OwnMcp) {
             // Claude Code puts a tool the rules don't allow to the prompt.
             rpc.push(
@@ -3625,4 +3643,161 @@ async fn a_security_fix_routed_as_team_work_runs_on_the_consenting_machine_end_t
     w.check_clone();
     w.check_claude_saw();
     w.check_no_secret_stored().await;
+}
+
+/// The team's data reaches a run on Priya's machine only through
+/// CoderHelm: the real runner relays Claude's `db_query` and `logs_search`
+/// to the server over the run's bridge, the server checks the team's
+/// switches, the source and the query, runs the read with the team's own
+/// connection (here it stops at the role's missing private ID, before any
+/// AWS call), keeps the lookup with the run and writes the audit line; a
+/// write is refused and never sent. No key of the team's reaches the
+/// machine: not in Claude's settings, its tool answers or the runner's files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_teams_database_and_logs_reach_the_run_only_through_coderhelm() {
+    require_runner();
+    let w = World::new("data", "run_416", Edit::Data).await;
+    // Priya may use the team's data sources, and the team opened them to
+    // local runs.
+    w.f.store.put(
+        "users",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!(USER)),
+            ("email", json!(EMAIL)),
+            ("name", json!("Priya Raman")),
+            ("role", json!("admin")),
+            ("status", json!("active")),
+            ("github_login", json!(LOGIN)),
+        ],
+    );
+    const KEY: &str = "sealed-key-cobalt-7731-stays-home";
+    let settings = w.state.config.settings_table_name.clone();
+    for (id, kind) in [
+        ("orders_db", common::live::store::Kind::Database),
+        ("app_logs", common::live::store::Kind::Logs),
+    ] {
+        let s = common::live::store::Source {
+            id: id.into(),
+            kind,
+            name: format!("Larkspur {id}"),
+            url: String::new(),
+            auth: common::live::api::AuthStyle::parse(""),
+            key_sealed: KEY.into(),
+            key_hint: String::new(),
+            enabled: true,
+            setup_complete: true,
+            status: "ready".into(),
+            status_message: String::new(),
+            has_mutations: false,
+            kinds: None,
+            schema_available: false,
+            samples: Vec::new(),
+            hidden_fields: vec!["email".into()],
+            repos: Vec::new(),
+            last_checked_at: String::new(),
+            created_at: String::new(),
+            created_by: String::new(),
+            aws: Some(common::live::aws::AwsTarget {
+                role_arn: "arn:aws:iam::210987654321:role/CoderHelmLogReader".into(),
+                external_id: String::new(),
+                region: "us-east-1".into(),
+                engine: "postgres".into(),
+                log_groups: vec!["/aws/lambda/checkout".into()],
+                ..Default::default()
+            }),
+            header_name: String::new(),
+            fixed_headers: Vec::new(),
+            paths: Vec::new(),
+            user: String::new(),
+            indexes: Vec::new(),
+            instructions: String::new(),
+            network: String::new(),
+        };
+        common::live::store::put_source(&w.state.dynamo, &settings, TEAM, &s)
+            .await
+            .unwrap();
+    }
+    let store = crate::routes::agent_policy::store(&w.state);
+    let mut p = store.load(TEAM).await.unwrap();
+    let before = p.version;
+    p.local_runs.data.team_sources = true;
+    p.version = before + 1;
+    store.save(TEAM, &p, before).await.unwrap();
+
+    w.setup().await;
+    let states = w.daemon_once().await;
+    assert!(
+        position(&states, "running").is_some(),
+        "the run ran: {states:?}\n{}",
+        w.dump()
+    );
+    let answers = std::fs::read_to_string(w.out().join("mcp_answers.txt"))
+        .unwrap_or_else(|_| panic!("no answers\n{}", w.dump()));
+    let by_id = |id: u64| -> Value {
+        answers
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v["id"] == id)
+            .unwrap_or_else(|| panic!("no answer {id}: {answers}"))
+    };
+    // Offered: the run's tool list, through the runner, has both.
+    let list = by_id(5).to_string();
+    assert!(
+        list.contains("\"db_query\"") && list.contains("\"logs_search\""),
+        "{list}"
+    );
+    // Proxied: each read ran in CoderHelm and came back as a tool result
+    // saying why it couldn't finish, not a refusal of the tool.
+    for id in [6, 7] {
+        let v = by_id(id);
+        let text = v["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("private ID"), "{id}: {v}");
+    }
+    // A write is refused on the server and never sent.
+    let v = by_id(8);
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    assert!(
+        !v.to_string().contains("private ID"),
+        "a write was taken toward the team's role: {v}"
+    );
+
+    // Audited: one line per call with the query's hash, never its text,
+    // and each lookup kept with the run.
+    let items: Vec<String> =
+        w.f.store
+            .items(&settings, TEAM)
+            .into_iter()
+            .map(|i| i.to_string())
+            .collect();
+    for t in ["db_query: source orders_db", "logs_search: source app_logs"] {
+        assert!(
+            items
+                .iter()
+                .any(|i| i.contains("run_token_call") && i.contains(t)),
+            "no audit line for {t}"
+        );
+    }
+    assert!(!items
+        .iter()
+        .any(|i| i.contains("run_token_call") && i.contains("EC1A 1BB")));
+    let kept: Vec<&String> = items
+        .iter()
+        .filter(|i| i.contains("data_source_lookup"))
+        .collect();
+    assert!(
+        kept.len() >= 2 && kept.iter().all(|i| i.contains(&w.run_id)),
+        "{kept:?}"
+    );
+
+    // No key reached the machine.
+    assert!(!answers.contains(KEY));
+    for f in files_under(&w.home()) {
+        let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap_or_default()).into_owned();
+        assert!(!text.contains(KEY), "{} holds the team's key", f.display());
+    }
+    for f in files_under(&w.out()) {
+        let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap_or_default()).into_owned();
+        assert!(!text.contains(KEY), "{} holds the team's key", f.display());
+    }
 }
