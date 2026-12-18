@@ -10,6 +10,7 @@ pub mod atlassian_link;
 #[cfg(test)]
 mod atlassian_link_flows;
 pub mod auth;
+pub mod aws_access;
 pub mod banners;
 pub mod billing;
 pub mod billing_admin;

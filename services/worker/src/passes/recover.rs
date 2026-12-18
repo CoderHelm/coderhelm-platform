@@ -1011,6 +1011,9 @@ pub async fn self_heal_sweep(state: &WorkerState) -> SweepReport {
     // Runs waiting on the usage limit: started again once it allows runs
     // (raised, cleared, or a new month).
     report.woken = super::run_wake::wake_limit_waits(state).await;
+    // Runs waiting for AWS access their question asked for: started again
+    // once the account's access stack (or the role) grants it.
+    report.woken += super::run_wake::wake_aws_access_waits(state).await;
     // Runs whose plan still owes a repository (and finished runs from
     // before the record kept the plan): each builds what it owes.
     report.plans = super::plan_continue::sweep(state).await;

@@ -912,6 +912,82 @@ async fn a_test_on_an_old_mac_runner_says_it_is_unconfirmed_and_to_update() {
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
+/// Every machine of Priya's says notifications are off for CoderHelm: what
+/// would show there is emailed at once, never after the desktop's ten
+/// minutes, the question before a start included (it is otherwise only
+/// ever the machine's own notification). One machine that can show them is
+/// enough for the desktop again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_notifications_off_on_every_machine_each_moment_is_emailed_at_once() {
+    let (f, state) = setup().await;
+    let state = with_mail(state);
+    let ask_first = runner_api::machines::PersonSettings {
+        on: true,
+        ask_before_start: true,
+        ..Default::default()
+    };
+    super::tables(&state)
+        .save_settings(TEAM, PRIYA, &ask_first, 1)
+        .await
+        .unwrap();
+    // Any hour: quiet hours would hold the moments for later.
+    let mut quiet_off = choices(&state).await;
+    quiet_off.quiet.on = false;
+    save(&state, &quiet_off).await;
+    let (token, _, _) = enrol(&state, "Priya's MacBook").await;
+    let off = |mut req: runner_api::poll::PollRequest| {
+        req.wait_secs = 0;
+        req.desktop = Some(DesktopHealth {
+            ok: false,
+            reason: "Notifications are off for CoderHelm".into(),
+            tool: "helper".into(),
+            clickable: true,
+            ..Default::default()
+        });
+        req
+    };
+    // A heartbeat first, so the server knows what this machine can show.
+    let (s, v) = poll(&state, &token, off(beat())).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // A round waits for her yes: the machine can't ask, so email does.
+    seed_run(&f, &state, "RUN9", "SHOP-412").await;
+    let (s, v) = poll(&state, &token, off(beat())).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["offers"][0]["approved"], false, "{v}");
+    let emails = f.store.emails();
+    assert_eq!(
+        emails.len(),
+        1,
+        "the start's question, by email: {emails:?}"
+    );
+    assert!(emails[0].to_string().contains("SHOP-412"));
+    // Asked once per round, however often the machine polls.
+    poll(&state, &token, off(beat())).await;
+    assert_eq!(f.store.emails().len(), 1);
+
+    // A moment only the desktop would show: emailed now, no notice kept.
+    let told = tell(&state, Moment::CiFailed, "ci_failed_local", "RUN8", 1).await;
+    assert!(told.email && !told.desktop, "{told:?}");
+    assert_eq!(f.store.emails().len(), 2);
+    let (_, v) = poll(&state, &token, off(beat())).await;
+    assert!(v["notices"].as_array().is_none_or(|n| n.is_empty()), "{v}");
+
+    // A second machine that can show them: the desktop again.
+    let mut other = Machine::new(&state, "Priya's Linux box").await;
+    other.poll(&state, 1).await;
+    let told = tell(
+        &state,
+        Moment::ReviewFindings,
+        "review_findings_local",
+        "RUN7",
+        1,
+    )
+    .await;
+    assert!(told.desktop && !told.email, "{told:?}");
+    assert_eq!(f.store.emails().len(), 2);
+}
+
 async fn open_settings(state: &Arc<AppState>, device_id: &str) -> Value {
     let (s, v) = read(
         dash::notify_open_settings(

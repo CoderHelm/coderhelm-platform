@@ -537,7 +537,13 @@ pub const CAPABILITIES: &[Capability] = &[
 
         short_label: "See integrations",
         min_role: "member",
-        handlers: &["integrations::list", "jira_app_status::get_status"],
+        handlers: &[
+            "integrations::list",
+            "jira_app_status::get_status",
+            "aws_access::get_access",
+            "aws_access::validate",
+            "aws_access::catalog",
+        ],
     },
     Capability {
         key: "plugins.run",
@@ -927,6 +933,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "integrations::check_aws",
             "integrations::check_aws_permissions",
             "integrations::set_aws_abilities",
+            "aws_access::put_access",
+            "aws_access::check_access",
         ],
     },
     Capability {

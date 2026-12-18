@@ -2035,6 +2035,39 @@ pub struct RunQuestion {
     /// plan is only questioned with evidence that contradicts it.
     #[schema(example = json!(["config/limits.yml:12"]))]
     pub evidence: Vec<String>,
+    /// Set when the run was refused AWS reads: what to grant and where.
+    /// The run carries on by itself once an AWS admin of the account
+    /// applies the update.
+    #[schema(example = json!(null))]
+    pub aws_grant: Option<RunAwsGrant>,
+}
+
+/// AWS access a run's question asks for.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct RunAwsGrant {
+    /// The AWS account.
+    #[schema(example = "123456789012")]
+    pub account: String,
+    /// What the grant reads, in plain words, one entry per grant.
+    #[schema(example = json!(["API Gateway"]))]
+    pub reads: Vec<String>,
+    /// The grant button's words.
+    #[schema(example = "Grant API Gateway read")]
+    pub button: String,
+    /// The account's AWS access page with the grant ticked.
+    #[schema(example = "/settings/integrations/aws/access/?account=123456789012&grant=apigateway")]
+    pub path: String,
+}
+
+impl RunAwsGrant {
+    pub fn of(g: &common::aws_access::Grant) -> Self {
+        RunAwsGrant {
+            account: g.account.clone(),
+            reads: g.needs.iter().map(|n| n.label()).collect(),
+            button: g.button(),
+            path: g.path(),
+        }
+    }
 }
 
 /// An answer given in CoderHelm to a run's question.
@@ -2414,6 +2447,7 @@ pub(crate) fn run_of(
                         suggestions: q.suggestions.clone(),
                         decision: (!q.decision.is_empty()).then(|| q.decision.clone()),
                         evidence: q.evidence.clone(),
+                        aws_grant: q.aws_grant.as_ref().map(RunAwsGrant::of),
                     })
                     .collect()
             })
@@ -8043,9 +8077,9 @@ mod tests {
                 {"id": "q1", "question": "Which environments get the new limit?",
                  "why": "Each environment has its own value.",
                  "suggestions": ["Production only", "Every environment"], "decision": null,
-                 "evidence": ["config/limits.yml:12"]},
+                 "evidence": ["config/limits.yml:12"], "aws_grant": null},
                 {"id": "q2", "question": "What is the new limit?", "why": null, "suggestions": [],
-                 "decision": null, "evidence": []}
+                 "decision": null, "evidence": [], "aws_grant": null}
             ])
         );
         assert_eq!(
