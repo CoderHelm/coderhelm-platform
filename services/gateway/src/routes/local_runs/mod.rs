@@ -488,64 +488,117 @@ pub async fn take_give_route(
     (ttl >= now()).then(|| (g("owner"), g("route")))
 }
 
-/// The member a tracker account is linked to (a proven link), as
-/// `USER#<id>`.
-pub async fn member_of_jira_account(state: &AppState, team: &str, account: &str) -> Option<String> {
+/// Whose the ticket's Jira assignee is (`foryou::assignee_standing`): the
+/// member, or why nobody's link settles it. `jira_name` is the name Jira
+/// shows for the account. Nobody's when it can't be read.
+pub async fn jira_assignee(
+    state: &AppState,
+    team: &str,
+    account: &str,
+    jira_name: &str,
+) -> common::foryou::AssigneeStanding {
     use aws_sdk_dynamodb::types::AttributeValue as A;
+    use common::foryou::{AssigneeStanding, Claim, LinkMethod, JIRA_LINK_PREFIX};
     if account.is_empty() {
-        return None;
+        return AssigneeStanding::Nobody;
     }
+    let text = |i: &std::collections::HashMap<String, A>, k: &str| {
+        i.get(k)
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_default()
+    };
+    // Every link that names the account: (user id, method).
+    let mut links: Vec<(String, LinkMethod)> = Vec::new();
     let mut start = None;
     loop {
-        let r = state
+        let Ok(r) = state
             .dynamo
             .query()
             .table_name(&state.config.settings_table_name)
             .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
             .expression_attribute_values(":pk", A::S(team.to_string()))
-            .expression_attribute_values(":p", A::S(common::foryou::JIRA_LINK_PREFIX.to_string()))
+            .expression_attribute_values(":p", A::S(JIRA_LINK_PREFIX.to_string()))
             .set_exclusive_start_key(start)
             .send()
             .await
-            .ok()?;
+        else {
+            return AssigneeStanding::Nobody;
+        };
         for i in r.items() {
-            let g = |k: &str| {
-                i.get(k)
-                    .and_then(|v| v.as_s().ok())
-                    .cloned()
-                    .unwrap_or_default()
-            };
-            if g("account_id") == account
-                && common::foryou::LinkMethod::parse(&g("method")).is_proof()
-            {
-                let user = g("sk");
-                let user = user
-                    .strip_prefix(common::foryou::JIRA_LINK_PREFIX)
-                    .unwrap_or(&user);
-                return Some(format!(
-                    "USER#{}",
-                    user.strip_prefix("USER#").unwrap_or(user)
-                ));
+            if text(i, "account_id") != account {
+                continue;
             }
+            let sk = text(i, "sk");
+            let user = sk.strip_prefix(JIRA_LINK_PREFIX).unwrap_or(&sk);
+            let user = format!("USER#{}", user.strip_prefix("USER#").unwrap_or(user));
+            links.push((user, LinkMethod::parse(&text(i, "method"))));
         }
         start = r.last_evaluated_key().cloned();
-        start.as_ref()?;
+        if start.is_none() {
+            break;
+        }
     }
+    if links.is_empty() {
+        return AssigneeStanding::Nobody;
+    }
+    // The account's own row names who holds it.
+    let holder = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", A::S(team.to_string()))
+        .key("sk", A::S(common::requester::jira_user_sk(account)))
+        .send()
+        .await
+        .ok()
+        .and_then(|r| r.item().map(|i| text(i, common::foryou::FIELD_LINKED_USER)))
+        .unwrap_or_default();
+    // Each claimant's own name, for a pick's name check.
+    let mut names = Vec::with_capacity(links.len());
+    for (user, _) in &links {
+        let name = state
+            .dynamo
+            .get_item()
+            .table_name(&state.config.users_table_name)
+            .key("pk", A::S(team.to_string()))
+            .key("sk", A::S(user.clone()))
+            .projection_expression("#n")
+            .expression_attribute_names("#n", "name")
+            .send()
+            .await
+            .ok()
+            .and_then(|r| r.item().map(|i| text(i, "name")))
+            .unwrap_or_default();
+        names.push(name);
+    }
+    let claims: Vec<Claim<'_>> = links
+        .iter()
+        .zip(&names)
+        .map(|((user, method), name)| Claim {
+            user,
+            method: *method,
+            name,
+        })
+        .collect();
+    common::foryou::assignee_standing(&claims, &holder, jira_name)
 }
 
-/// The ticket's assignee as a member, and the give's one-off route (a
-/// `local` choice only when the giver is the assignee).
+/// The ticket's assignee (the member, or why nobody's link settles it), and
+/// the give's one-off route (a `local` choice only when the giver is the
+/// assignee).
 pub async fn ticket_route(
     state: &AppState,
     team: &str,
     ticket: &str,
     assignee_account: &str,
-) -> (Option<String>, Option<String>) {
-    let assignee = member_of_jira_account(state, team, assignee_account).await;
+    assignee_name: &str,
+) -> (common::foryou::AssigneeStanding, Option<String>) {
+    let standing = jira_assignee(state, team, assignee_account, assignee_name).await;
     let route = take_give_route(state, team, ticket)
         .await
-        .and_then(|(owner, route)| route_override_for(&owner, &route, assignee.as_deref()));
-    (assignee, route)
+        .and_then(|(owner, route)| route_override_for(&owner, &route, standing.member()));
+    (standing, route)
 }
 
 /// A give's route as the run takes it: `cloud` from anyone who gave it,

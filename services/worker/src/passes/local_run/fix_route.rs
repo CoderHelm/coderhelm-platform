@@ -358,8 +358,10 @@ pub(crate) async fn route_round(
             return Routed::Cloud;
         }
         Step::AssigneeRule(reason) => {
-            let a =
-                super::assign(state, github, team, owner, repo, &assignee, "", None, false).await;
+            let a = super::assign(
+                state, github, team, owner, repo, &assignee, "", None, None, false,
+            )
+            .await;
             let (mut d, Some(m)) = (a.decision.clone(), a.member.clone()) else {
                 return Routed::Cloud;
             };

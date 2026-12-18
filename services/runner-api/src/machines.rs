@@ -30,6 +30,13 @@ pub enum RouteReason {
     PolicyDenied,
     /// Nobody is assigned, or the assignee isn't a linked member.
     Unassigned,
+    /// Two people claim the assignee's Jira account: it routes to neither
+    /// until one of them proves it is theirs with the Jira code.
+    JiraLinkContested,
+    /// The person who confirmed the assignee's Jira account has another
+    /// name than the one Jira shows: theirs once they prove it with the
+    /// Jira code.
+    JiraNameMismatch,
     /// Someone chose "Run in cloud".
     OverrideCloud,
     /// The assignee chose "Run on my machine".
@@ -73,6 +80,8 @@ impl RouteReason {
             RouteReason::RunnerNotReady => "runner_not_ready",
             RouteReason::PolicyDenied => "policy_denied",
             RouteReason::Unassigned => "unassigned",
+            RouteReason::JiraLinkContested => "jira_link_contested",
+            RouteReason::JiraNameMismatch => "jira_name_mismatch",
             RouteReason::OverrideCloud => "override_cloud",
             RouteReason::OverrideLocal => "override_local",
             RouteReason::CoderhelmAssignee => "coderhelm_assignee",

@@ -10285,6 +10285,12 @@ async fn create_run_record(
     if let Some(v) = msg.voyage_item.as_deref().filter(|v| !v.is_empty()) {
         put = put.item(common::voyage_run::FIELD_VOYAGE_ITEM, attr_s(v));
     }
+    // Who the ticket is assigned to and the give's one-off route, as the
+    // run started: an answer or a Retry starts its next run from this
+    // record, and that run routes from them as this one did.
+    for (k, v) in common::local_runs::route::carried_fields(msg) {
+        put = put.item(k, attr_s(&v));
+    }
     if let Some(ticket) = plan_ticket {
         if let Some((plan_id, title, by, task_id)) =
             plan_execute::plan_of_ticket(state, &msg.team_id, &ticket).await

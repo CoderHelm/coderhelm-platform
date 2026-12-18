@@ -575,3 +575,37 @@ fn the_tools_reach_only_their_routes_with_the_right_scope_and_role() {
         );
     }
 }
+
+/// A run whose own record names nobody yet (its round was offered before
+/// the hand-off wrote an assignee) is still its Jira assignee's to take
+/// over: the member their Jira account resolved to, through a confirmed
+/// link, when the run started (`route_assignee`).
+#[tokio::test]
+async fn the_jira_assignee_takes_over_a_run_that_names_nobody_yet() {
+    let (f, state) = setup().await;
+    seed_claimed(&f, &state, "RUNT9").await;
+    f.store.put(
+        "runs",
+        &[
+            ("team_id", json!(TEAM)),
+            ("run_id", json!("RUNT9")),
+            ("repo_owner", json!("larkspur")),
+            ("repo_name", json!("checkout")),
+            ("ticket_id", json!("SHOP-412")),
+            ("status", json!("running")),
+            ("branch", json!("coderhelm/SHOP-412-order-total")),
+            ("executor", json!("local")),
+            ("local_state", json!("offered")),
+            (common::local_runs::route::FIELD_ASSIGNEE, json!(PRIYA)),
+        ],
+    );
+    let (s, _) = take(&state, claims(SAM, "member", None), "RUNT9").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "nobody else");
+    let (s, v) = take(
+        &state,
+        claims(PRIYA, "member", Some("priya-raman")),
+        "RUNT9",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+}

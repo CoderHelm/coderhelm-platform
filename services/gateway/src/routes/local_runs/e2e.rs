@@ -529,6 +529,26 @@ impl World {
         w.serve().await
     }
 
+    /// The team, Priya and her machine's stand-ins, with no run yet: the
+    /// journey test starts the run from a Jira event and routes it itself.
+    async fn unrouted(name: &str, run_id: &str) -> World {
+        let gh = github();
+        let f = fake_aws::start().await;
+        let state = fake_aws::state_all_tables(&f.url);
+        let w = World {
+            f,
+            state,
+            server: String::new(),
+            wire: Arc::new(Mutex::new(Wire::default())),
+            gh,
+            run_id: run_id.to_string(),
+            scratch: Scratch::new(name),
+        };
+        w.seed_team().await;
+        w.machine(Edit::Plan);
+        w.serve().await
+    }
+
     fn tables(&self) -> Tables {
         super::tables(&self.state)
     }
@@ -536,6 +556,21 @@ impl World {
     /// The team, Priya, the policy, her settings, and a round
     /// waiting for her machine, as the worker's hand-off leaves them.
     async fn seed(&self) {
+        self.seed_team().await;
+        // A world with no run id has no waiting round (a new machine).
+        if self.run_id.is_empty() {
+            return;
+        }
+        self.seed_round(
+            &[("assignee_id", json!(USER))],
+            RoundKind::Initial,
+            Vec::new(),
+        )
+        .await;
+    }
+
+    /// The team, Priya, the policy and her settings.
+    async fn seed_team(&self) {
         let s = &self.f.store;
         s.put(
             "teams",
@@ -594,31 +629,35 @@ impl World {
         t.save_settings(TEAM, USER, &settings, 0)
             .await
             .expect("Priya's settings are saved");
+    }
 
-        // A world with no run id has no waiting round (a new machine).
-        if self.run_id.is_empty() {
-            return;
-        }
-        // The run record, routed to Priya's machine.
+    /// The run's record with `fields`, routed to Priya's machine, and its
+    /// waiting round of `kind` with `answers` in the brief, as the
+    /// worker's hand-off leaves them.
+    async fn seed_round(
+        &self,
+        fields: &[(&str, Value)],
+        kind: RoundKind,
+        answers: Vec<runner_api::run::Answered>,
+    ) {
+        let t = self.tables();
         let now = super::now();
         // Seeded as the stand-in's own item (a test fixture, not a run start).
-        self.f.store.put(
-            "runs",
-            &[
-                ("team_id", json!(TEAM)),
-                ("run_id", json!(self.run_id)),
-                ("status", json!("running")),
-                ("ticket_id", json!(TICKET)),
-                (
-                    "title",
-                    json!("Keep the postcode when the address form re-renders"),
-                ),
-                ("repo_owner", json!("larkspur")),
-                ("repo_name", json!("checkout")),
-                ("assignee_id", json!(USER)),
-                ("created_at", json!(super::rfc(now))),
-            ],
-        );
+        let mut item = vec![
+            ("team_id", json!(TEAM)),
+            ("run_id", json!(self.run_id)),
+            ("status", json!("running")),
+            ("ticket_id", json!(TICKET)),
+            (
+                "title",
+                json!("Keep the postcode when the address form re-renders"),
+            ),
+            ("repo_owner", json!("larkspur")),
+            ("repo_name", json!("checkout")),
+            ("created_at", json!(super::rfc(now))),
+        ];
+        item.extend(fields.iter().map(|(k, v)| (*k, v.clone())));
+        self.f.store.put("runs", &item);
         t.set_route(
             TEAM,
             &self.run_id,
@@ -633,7 +672,7 @@ impl World {
             person_id: USER.into(),
             run_id: self.run_id.clone(),
             round: 1,
-            kind: Some(RoundKind::Initial),
+            kind: Some(kind),
             repo: REPO.into(),
             ticket_key: TICKET.into(),
             installation_id: INSTALLATION,
@@ -647,7 +686,7 @@ impl World {
         let brief = Brief {
             run_id: self.run_id.clone(),
             round: 1,
-            kind: RoundKind::Initial,
+            kind,
             ticket_key: TICKET.into(),
             ticket_title: "Keep the postcode when the address form re-renders".into(),
             ticket_body: "The postcode field empties when the country changes.".into(),
@@ -666,7 +705,7 @@ impl World {
                 done: false,
             }],
             fix: None,
-            answers: Vec::new(),
+            answers,
             team_rules: Vec::new(),
             scope: Vec::new(),
             limits: Limits {
@@ -1028,6 +1067,7 @@ exit 0
     async fn daemon_once(&self) -> Vec<String> {
         let child = self.runner(&["daemon", "--once"]).spawn().unwrap();
         let t = self.tables();
+        let t2 = self.tables();
         let run = self.run_id.clone();
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let d2 = done.clone();
@@ -1053,10 +1093,23 @@ exit 0
         let code = wait(child, DAEMON_LIMIT).await;
         done.store(true, std::sync::atomic::Ordering::SeqCst);
         let states = watcher.await.unwrap();
+        let beats: Vec<String> = t2
+            .devices(TEAM)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|d| {
+                let b = d.beat.clone().unwrap_or_default();
+                format!(
+                    "free {} readiness {:?} repos {:?}",
+                    b.free_slots, b.readiness, b.repos
+                )
+            })
+            .collect();
         assert_eq!(
             code.status,
             Some(0),
-            "the daemon didn't end its one run (states {states:?}): {}\n{}\n{}",
+            "the daemon didn't end its one run (states {states:?}; machine {beats:?}): {}\n{}\n{}",
             code.stdout,
             code.stderr,
             self.dump()
@@ -2379,4 +2432,462 @@ async fn send_a_test_reaches_the_real_runner_and_says_what_macos_did() {
             .contains("turn on Allow notifications"),
         "{row}"
     );
+}
+
+// ── The journey: from a Jira event to Priya's machine, and back again ────
+
+/// Priya's Jira account, as the Jira app sends it.
+const PRIYA_JIRA: &str = "712020:priya-raman";
+
+impl World {
+    /// The claims of Priya's signed-in session.
+    fn priya(&self) -> crate::models::Claims {
+        let t = jwt::create_session_token(
+            USER,
+            TEAM,
+            EMAIL,
+            "member",
+            Some(LOGIN),
+            &SignInProof::new(false, "password"),
+            &self.state.secrets.jwt_secret,
+            SESSION_TTL_SECS,
+        )
+        .unwrap();
+        jwt::validate_token(&t, &self.state.secrets.jwt_secret).unwrap()
+    }
+
+    /// `user`'s link to Priya's Jira account, made with `method`, and the
+    /// account's own row naming `holder`.
+    fn link_jira(&self, user: &str, method: &str, holder: &str) {
+        self.f.store.put(
+            "settings",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!(common::foryou::jira_link_sk(user))),
+                ("account_id", json!(PRIYA_JIRA)),
+                ("method", json!(method)),
+            ],
+        );
+        self.f.store.put(
+            "settings",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!(common::requester::jira_user_sk(PRIYA_JIRA))),
+                (common::foryou::FIELD_LINKED_USER, json!(holder)),
+            ],
+        );
+    }
+
+    /// A Jira event for `key`, labelled for CoderHelm and assigned to the
+    /// Jira account shown as `shown`, as CoderHelm's relay hands it over;
+    /// returns the ticket it queued.
+    async fn jira_label_event(&self, key: &str, shown: &str) -> common::messages::TicketMessage {
+        let before = self.f.store.sent().len();
+        let payload = json!({
+            "webhookEvent": "jira:issue_updated",
+            "issue": {
+                "key": key,
+                "fields": {
+                    "summary": "Keep the postcode when the address form re-renders",
+                    "description": "The postcode field empties when the country changes.",
+                    "labels": ["coderhelm"],
+                    "project": {"key": "SHOP"},
+                    "assignee": {"accountId": PRIYA_JIRA, "displayName": shown},
+                },
+            },
+            "user": {"accountId": PRIYA_JIRA, "displayName": shown},
+            "coderhelm": {"repo_owner": "larkspur", "repo_name": "checkout"},
+        });
+        let r = crate::routes::jira_webhook::process_relayed(&self.state, TEAM, &payload).await;
+        assert!(r.is_ok(), "the event was taken: {r:?}");
+        if self.f.store.sent().len() == before {
+            // What the event log says became of it, for the failure.
+            let log = self
+                .state
+                .dynamo
+                .query()
+                .table_name(&self.state.config.jira_events_table_name)
+                .key_condition_expression("team_id = :t")
+                .expression_attribute_values(":t", s_attr(TEAM))
+                .send()
+                .await
+                .map(|o| {
+                    o.items()
+                        .iter()
+                        .map(|i| {
+                            let g = |k: &str| {
+                                i.get(k)
+                                    .and_then(|v| v.as_s().ok())
+                                    .cloned()
+                                    .unwrap_or_default()
+                            };
+                            format!("{} {}", g("ticket_key"), g("status"))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            panic!("{key} queued nothing; the event log: {log:?}");
+        }
+        self.queued_ticket(before)
+    }
+
+    /// The one ticket queued since `before` messages.
+    #[track_caller]
+    fn queued_ticket(&self, before: usize) -> common::messages::TicketMessage {
+        let sent = self.f.store.sent();
+        let tickets: Vec<_> = sent[before..]
+            .iter()
+            .filter_map(|b| match serde_json::from_str(b) {
+                Ok(WorkerMessage::Ticket(t)) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tickets.len(), 1, "one ticket queued: {:?}", &sent[before..]);
+        tickets.into_iter().next().unwrap()
+    }
+
+    /// Where the worker's hand-off sends `t` after its plan: the same
+    /// router, fed what the worker reads (the policy, the assignee as a
+    /// member, their settings and machines, the one-off route).
+    async fn hand_off(
+        &self,
+        t: &common::messages::TicketMessage,
+    ) -> common::local_runs::route::Decision {
+        use common::local_runs::route;
+        let store = common::agent_policy::store::DynamoStore::new(
+            self.state.dynamo.clone(),
+            self.state.config.settings_table_name.clone(),
+        );
+        let policy = store.load(TEAM).await.expect("the policy reads");
+        let tables = self.tables();
+        let person = t.assignee_id.clone().unwrap_or_default();
+        let settings = tables.settings_of(TEAM, &person).await.unwrap_or_default();
+        let devices = tables.devices(TEAM).await.unwrap_or_default();
+        let machines: Vec<route::Machine> = devices
+            .iter()
+            .filter(|d| d.person_id == person)
+            .map(|d| d.for_route(0))
+            .collect();
+        let over = route::override_of(t.route_override.as_deref());
+        route::decide(&route::Input {
+            policy: Some(&policy.local_runs),
+            repo: REPO,
+            assignee_name: "",
+            // Priya, as the users table has her: a member whose GitHub
+            // login can write the repository (the GitHub stand-in's answer).
+            assignee: t.assignee_id.as_ref().map(|id| route::Assignee {
+                user_id: id.clone(),
+                role: "member".into(),
+                github_linked: true,
+                can_read: true,
+            }),
+            unlinked: route::unlinked_reason(t.assignee_link.as_deref()),
+            settings: Some(&settings),
+            machines: &machines,
+            over,
+            override_by_assignee: over == Some(route::Override::Local)
+                && t.assignee_id.as_deref() == Some(USER),
+            now: super::now(),
+            ..Default::default()
+        })
+    }
+
+    /// The run's record and waiting round for `t`, as the worker writes
+    /// them (`create_run_record` keeps how it routes; the hand-off writes
+    /// the round), then the real runner takes the round.
+    async fn run_on_the_machine(&self, t: &common::messages::TicketMessage, kind: RoundKind) {
+        let mut fields: Vec<(&str, Value)> = common::local_runs::route::carried_fields(t)
+            .into_iter()
+            .map(|(k, v)| (k, json!(v)))
+            .collect();
+        fields.push(("assignee_id", json!(USER)));
+        fields.push(("ticket_source", json!("jira")));
+        fields.push(("repo", json!(REPO)));
+        fields.push(("installation_id", json!(INSTALLATION)));
+        let answers = t
+            .answers
+            .iter()
+            .map(|a| runner_api::run::Answered {
+                question: a.question.clone(),
+                answer: a.answer.clone(),
+            })
+            .collect();
+        self.seed_round(&fields, kind, answers).await;
+        // Each `daemon --once` here is a deliberate start, not a crash loop:
+        // the runner counts starts within ten minutes as one.
+        let _ = std::fs::remove_file(self.home().join(".coderhelm/state/starts"));
+        let states = self.daemon_once().await;
+        assert!(
+            position(&states, "running").is_some() && position(&states, "checking").is_some(),
+            "the round ran on Priya's machine: {states:?}\n{}",
+            self.dump()
+        );
+        // The server's check passed and the work is pushed, as the worker's
+        // landing leaves it: the machine lets the run go at its next poll.
+        self.tables()
+            .set_run(
+                TEAM,
+                &self.run_id,
+                &[
+                    ("lease_holder", s_attr("")),
+                    (
+                        "lease_until",
+                        aws_sdk_dynamodb::types::AttributeValue::N("0".into()),
+                    ),
+                    ("local_state", s_attr("pushed")),
+                ],
+            )
+            .await
+            .expect("the run is landed");
+    }
+
+    /// The run as the next step leaves it: `status`, with `extra`.
+    async fn end_run(&self, status: &str, extra: &[(&str, &str)]) {
+        let mut q = self
+            .state
+            .dynamo
+            .update_item()
+            .table_name(&self.state.config.runs_table_name)
+            .key("team_id", s_attr(TEAM))
+            .key("run_id", s_attr(&self.run_id));
+        let mut sets = vec!["#k0 = :v0".to_string()];
+        q = q
+            .expression_attribute_names("#k0", "status")
+            .expression_attribute_values(":v0", s_attr(status));
+        for (n, (k, v)) in extra.iter().enumerate() {
+            let n = n + 1;
+            sets.push(format!("#k{n} = :v{n}"));
+            q = q
+                .expression_attribute_names(format!("#k{n}"), *k)
+                .expression_attribute_values(format!(":v{n}"), s_attr(v));
+        }
+        q.update_expression(format!("SET {}", sets.join(", ")))
+            .send()
+            .await
+            .expect("the run's end is written");
+    }
+
+    /// One text field of the run's record.
+    async fn run_text(&self, field: &str) -> String {
+        self.state
+            .dynamo
+            .get_item()
+            .table_name(&self.state.config.runs_table_name)
+            .key("team_id", s_attr(TEAM))
+            .key("run_id", s_attr(&self.run_id))
+            .send()
+            .await
+            .ok()
+            .and_then(|r| {
+                r.item()
+                    .and_then(|i| i.get(field))
+                    .and_then(|v| v.as_s().ok())
+                    .cloned()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// The whole local-runs journey, the way a person meets it: a Jira event
+/// (the label, then Give to CoderHelm) is resolved to its assignee through
+/// their Jira link, routed after the plan by the hand-off's router, offered
+/// to the real runner binary against this gateway and run there; then the
+/// run's question is answered and a later run is retried, and both next
+/// runs still go to Priya's machine. Two links that don't settle the
+/// account (two claimants; a pick under another name) stay in the cloud
+/// with a reason the run page can act on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_jira_ticket_reaches_priyas_machine_and_answers_and_retries_stay_there() {
+    use common::local_runs::route::{FIELD_ASSIGNEE, FIELD_OVERRIDE};
+    require_runner();
+    let mut w = World::unrouted("journey", "run_journey_1").await;
+    w.setup().await;
+    // Priya proved her Jira account with the code.
+    w.link_jira(USER, "code", USER);
+
+    // 1. The label: the event names her account; the run is hers.
+    let t = w.jira_label_event(TICKET, "Priya Raman").await;
+    assert_eq!(
+        (
+            t.assignee_id.as_deref(),
+            t.assignee_link.as_deref(),
+            t.route_override.as_deref()
+        ),
+        (Some(USER), None, None),
+        "the label's run carries Priya as its assignee"
+    );
+    let d = w.hand_off(&t).await;
+    assert_eq!(
+        (d.executor, d.reason),
+        (Executor::Local, RouteReason::AssigneeRunner),
+        "after the plan her machine takes it: {d:?}"
+    );
+    w.run_on_the_machine(&t, RoundKind::Initial).await;
+
+    // 2. The run asked a question; Priya answers it. The next run keeps
+    //    her as its assignee and goes to her machine again.
+    let asked = common::run_questions::Asked {
+        questions: vec![common::run_questions::Question {
+            id: "q1".into(),
+            question: "Keep the postcode for every country, or only where it is required?".into(),
+            ..Default::default()
+        }],
+        asked_at: super::rfc(super::now()),
+        comment_url: None,
+    };
+    w.end_run(
+        "needs_input",
+        &[(
+            common::run_questions::FIELD_QUESTIONS,
+            &serde_json::to_string(&asked).unwrap(),
+        )],
+    )
+    .await;
+    let before = w.f.store.sent().len();
+    crate::routes::run_answer::answer(
+        &w.state,
+        &w.priya(),
+        &w.run_id,
+        crate::routes::run_answer::AnswerRun {
+            answers: vec![crate::routes::run_answer::GivenAnswer {
+                question_id: "q1".into(),
+                answer: "Every country.".into(),
+            }],
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the answer was taken: {e:?}"));
+    let answered = w.queued_ticket(before);
+    assert_eq!(
+        answered.assignee_id.as_deref(),
+        Some(USER),
+        "the answer's run keeps the assignee"
+    );
+    assert_eq!(answered.answers.len(), 1);
+    let d = w.hand_off(&answered).await;
+    assert_eq!(
+        (d.executor, d.reason),
+        (Executor::Local, RouteReason::AssigneeRunner),
+        "{d:?}"
+    );
+    w.run_id = answered
+        .new_run_id
+        .clone()
+        .expect("the answer names the next run");
+    w.run_on_the_machine(&answered, RoundKind::Answer).await;
+
+    // 3. That run failed later; Priya presses Retry. The retried run goes
+    //    to her machine too.
+    w.end_run("failed", &[("current_pass", "implement")]).await;
+    let before = w.f.store.sent().len();
+    let r = crate::routes::api::retry_run(
+        State(w.state.clone()),
+        axum::Extension(w.priya()),
+        axum::extract::Path(w.run_id.clone()),
+    )
+    .await;
+    assert!(r.is_ok(), "the retry was taken: {:?}", r.err());
+    let retried = w.queued_ticket(before);
+    assert_eq!(
+        retried.assignee_id.as_deref(),
+        Some(USER),
+        "the retried run keeps the assignee"
+    );
+    let d = w.hand_off(&retried).await;
+    assert_eq!(
+        (d.executor, d.reason),
+        (Executor::Local, RouteReason::AssigneeRunner),
+        "{d:?}"
+    );
+
+    // 4. Give to CoderHelm with "Run on my machine": the give's route
+    //    reaches the run, and a Retry of it keeps that route.
+    crate::routes::local_runs::remember_give_route(&w.state, TEAM, "SHOP-415", USER, "local").await;
+    let given = w.jira_label_event("SHOP-415", "Priya Raman").await;
+    assert_eq!(
+        (
+            given.assignee_id.as_deref(),
+            given.route_override.as_deref()
+        ),
+        (Some(USER), Some("local"))
+    );
+    let d = w.hand_off(&given).await;
+    assert_eq!(
+        (d.executor, d.reason),
+        (Executor::Local, RouteReason::OverrideLocal),
+        "{d:?}"
+    );
+    w.run_id = "run_journey_given".into();
+    w.run_on_the_machine(&given, RoundKind::Initial).await;
+    assert_eq!(
+        (
+            w.run_text(FIELD_ASSIGNEE).await,
+            w.run_text(FIELD_OVERRIDE).await
+        ),
+        (USER.to_string(), "local".to_string()),
+        "the run's record keeps how it routes"
+    );
+    w.end_run("failed", &[("current_pass", "implement")]).await;
+    let before = w.f.store.sent().len();
+    let r = crate::routes::api::retry_run(
+        State(w.state.clone()),
+        axum::Extension(w.priya()),
+        axum::extract::Path(w.run_id.clone()),
+    )
+    .await;
+    assert!(r.is_ok(), "the retry was taken: {:?}", r.err());
+    let again = w.queued_ticket(before);
+    assert_eq!(
+        (
+            again.assignee_id.as_deref(),
+            again.route_override.as_deref()
+        ),
+        (Some(USER), Some("local")),
+        "Retry keeps the give's choice"
+    );
+    assert_eq!(w.hand_off(&again).await.reason, RouteReason::OverrideLocal);
+
+    // 5. Priya confirmed the account by picking it, and nobody else claims
+    //    it, under the name Jira shows: hers.
+    w.link_jira(USER, "manual", USER);
+    let t = w.jira_label_event("SHOP-416", "Priya Raman").await;
+    assert_eq!(
+        (t.assignee_id.as_deref(), t.assignee_link.as_deref()),
+        (Some(USER), None)
+    );
+
+    // 6. Jira shows another name for the account she picked: nobody's yet,
+    //    and the run says why.
+    let t = w.jira_label_event("SHOP-417", "Theo Vance").await;
+    assert_eq!(
+        (t.assignee_id.as_deref(), t.assignee_link.as_deref()),
+        (None, Some(common::foryou::ASSIGNEE_NAME_MISMATCH))
+    );
+    let d = w.hand_off(&t).await;
+    assert_eq!(
+        (d.executor, d.reason),
+        (Executor::Cloud, RouteReason::JiraNameMismatch)
+    );
+
+    // 7. Sam picked the same account too: two claimants, nobody's.
+    w.link_jira("USER#sam", "manual", USER);
+    let t = w.jira_label_event("SHOP-418", "Priya Raman").await;
+    assert_eq!(
+        (t.assignee_id.as_deref(), t.assignee_link.as_deref()),
+        (None, Some(common::foryou::ASSIGNEE_CONTESTED))
+    );
+    let d = w.hand_off(&t).await;
+    assert_eq!(
+        (d.executor, d.reason),
+        (Executor::Cloud, RouteReason::JiraLinkContested)
+    );
+
+    // 8. Priya proves it with the code: hers again, whatever Sam picked.
+    w.link_jira(USER, "code", USER);
+    let t = w.jira_label_event("SHOP-419", "Priya Raman").await;
+    assert_eq!(
+        (t.assignee_id.as_deref(), t.assignee_link.as_deref()),
+        (Some(USER), None)
+    );
+    w.check_no_secret_stored().await;
 }

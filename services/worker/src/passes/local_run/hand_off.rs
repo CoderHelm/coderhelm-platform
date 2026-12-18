@@ -35,12 +35,7 @@ pub(crate) enum HandOff {
 /// The ticket's assignee and the one-off override the message carries.
 pub(crate) fn assignee_of(msg: &TicketMessage) -> (String, Option<Override>) {
     let id = msg.assignee_id.clone().unwrap_or_default();
-    let over = match msg.route_override.as_deref() {
-        Some("local") | Some("wait_for_machine") => Some(Override::Local),
-        Some("cloud") => Some(Override::Cloud),
-        Some(r) if common::local_runs::route::assigned_by(r).is_some() => Some(Override::Cloud),
-        _ => None,
-    };
+    let over = common::local_runs::route::override_of(msg.route_override.as_deref());
     (id, over)
 }
 
@@ -178,6 +173,7 @@ pub(crate) async fn at_plan(
         &msg.repo_name,
         &assignee_id,
         "",
+        msg.assignee_link.as_deref(),
         over,
         over == Some(Override::Local),
     )

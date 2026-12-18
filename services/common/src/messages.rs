@@ -1637,6 +1637,11 @@ pub struct TicketMessage {
     /// account is linked to one (local runs route to their machine).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee_id: Option<String>,
+    /// Why the ticket's Jira assignee isn't a member though somebody's link
+    /// names their account (`foryou::ASSIGNEE_CONTESTED` or
+    /// `foryou::ASSIGNEE_NAME_MISMATCH`): the run's route reason says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee_link: Option<String>,
     /// A one-off choice of where this ticket runs ("local" | "cloud" |
     /// "wait_for_machine"), made on Give to CoderHelm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1784,6 +1789,7 @@ impl Default for TicketMessage {
             related: Vec::new(),
             new_run_id: None,
             assignee_id: None,
+            assignee_link: None,
             route_override: None,
             followup_of: None,
             after_merge: false,
