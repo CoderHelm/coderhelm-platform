@@ -1,0 +1,610 @@
+# Rendered from services/common/src/aws_access.rs (a test keeps them equal).
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Read-only access CoderHelm may use in this account, chosen on CoderHelm's
+  AWS data source: one managed policy for the scopes switched on, one for
+  the statements added there, and one that is always there with the
+  denies on secret values. Every added statement may only list, get or
+  describe; the parameters refuse anything else. It adds policies to an
+  existing role and never changes the role itself, its trust policy or
+  its other policies.
+
+Parameters:
+  RoleName:
+    Type: String
+    Default: CoderHelmLogReader
+    Description: The role CoderHelm uses in this account (CoderHelmLogReader, or a CoderhelmReadOnly role you made by hand).
+    AllowedPattern: "^(CoderHelmLogReader|CoderhelmReadOnly[A-Za-z0-9+=,.@_-]{0,47})$"
+
+  ApiGateway:
+    Type: String
+    Default: "off"
+    AllowedValues: ["off", "on"]
+    Description: >
+      API Gateway (APIs and routes). With "on" CoderHelm reads rEST and HTTP APIs, their routes, resources, methods, integrations, stages and custom domains. Never aPI keys or usage plan keys, and nothing is changed.
+
+  SecurityHub:
+    Type: String
+    Default: "off"
+    AllowedValues: ["off", "on"]
+    Description: >
+      Security Hub findings. With "on" CoderHelm reads findings, their history, insights and which standards and controls are on. Never nothing is changed: no finding is updated, suppressed or archived.
+
+  CloudWatch:
+    Type: String
+    Default: "off"
+    AllowedValues: ["off", "on"]
+    Description: >
+      CloudWatch logs and metrics. With "on" CoderHelm reads log groups and their lines, Logs Insights queries, metrics, alarms and alarm history. Never nothing is changed: no log group, retention, metric or alarm.
+
+  Lambda:
+    Type: String
+    Default: "off"
+    AllowedValues: ["off", "on"]
+    Description: >
+      Lambda configuration. With "on" CoderHelm reads functions, their runtime, memory, timeout, triggers, aliases, versions and resource policy. Never function code. AWS returns environment variables with a function's settings; CoderHelm drops them before anything is kept, shown or sent to a model.
+
+  Ecs:
+    Type: String
+    Default: "off"
+    AllowedValues: ["off", "on"]
+    Description: >
+      ECS services. With "on" CoderHelm reads clusters, services, deployments, running tasks and task definitions. Never container environment variables: CoderHelm drops them from task definitions before anything is kept, shown or sent to a model.
+
+  Rds:
+    Type: String
+    Default: "off"
+    AllowedValues: ["off", "on"]
+    Description: >
+      RDS and Aurora metadata (not data). With "on" CoderHelm reads clusters, instances, parameter groups and their settings, subnet groups, proxies, events and pending maintenance. Never any row in a database, snapshots or log files. Querying a database is a named database data source.
+
+  S3Buckets:
+    Type: String
+    Default: "off"
+    AllowedValues: ["off", "on"]
+    Description: >
+      S3 bucket list and policies. With "on" CoderHelm reads the bucket list and each bucket's region, policy, public access, encryption, versioning, CORS, lifecycle, logging, tags, ownership, notifications and website settings. Never any object in a bucket, unless you name the bucket below.
+
+  CloudFrontWaf:
+    Type: String
+    Default: "off"
+    AllowedValues: ["off", "on"]
+    Description: >
+      CloudFront and WAF configuration. With "on" CoderHelm reads distributions and their behaviors, cache, origin request and response header policies, invalidations, and WAF web ACLs, rule groups, IP sets, regex sets, managed rules and logging settings. Never nothing is changed: no distribution, rule or web ACL.
+
+  IamRead:
+    Type: String
+    Default: "off"
+    AllowedValues: ["off", "on"]
+    Description: >
+      IAM read (policies and roles, no secrets). With "on" CoderHelm reads roles, users and groups, their attached and inline policies, managed policies and their versions. Never access keys, passwords, credential reports or SSH keys, and nothing is changed.
+
+  CostExplorer:
+    Type: String
+    Default: "off"
+    AllowedValues: ["off", "on"]
+    Description: >
+      Cost Explorer. With "on" CoderHelm reads costs and usage by service, usage type and tag, and the forecast. Never nothing is changed: no budget, anomaly monitor or report. Each Cost Explorer request is billed by AWS (about $0.01).
+
+  NamedBuckets:
+    Type: String
+    Default: ""
+    Description: >
+      Buckets whose objects CoderHelm may read (names separated by commas),
+      decrypting through S3 only. Empty: no object in any bucket.
+    AllowedPattern: "^(|[a-z0-9][a-z0-9.-]{1,61}[a-z0-9](,[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]){0,19})$"
+
+  Added1Actions:
+    Type: String
+    Default: ""
+    Description: Actions of added statement 1, separated by commas. Only List, Get, Describe, BatchGet, Search, Lookup and View actions; never S3.
+    AllowedPattern: "^(|(?:[a-rt-z0-9][a-z0-9-]*|s|s[a-z0-24-9-][a-z0-9-]*):(?:List|Get|Describe|BatchGet|BatchDescribe|Search|Lookup|View|GET)[A-Za-z0-9]*[*]?(,(?:[a-rt-z0-9][a-z0-9-]*|s|s[a-z0-24-9-][a-z0-9-]*):(?:List|Get|Describe|BatchGet|BatchDescribe|Search|Lookup|View|GET)[A-Za-z0-9]*[*]?){0,39})$"
+
+  Added1Resources:
+    Type: String
+    Default: ""
+    Description: Resources of added statement 1 (ARNs separated by commas). Empty or * for every resource.
+    AllowedPattern: "^(|[*]|arn:aws[^,'\"\\s]{1,1500}(,arn:aws[^,'\"\\s]{1,1500}){0,19})$"
+
+  Added2Actions:
+    Type: String
+    Default: ""
+    Description: Actions of added statement 2, separated by commas. Only List, Get, Describe, BatchGet, Search, Lookup and View actions; never S3.
+    AllowedPattern: "^(|(?:[a-rt-z0-9][a-z0-9-]*|s|s[a-z0-24-9-][a-z0-9-]*):(?:List|Get|Describe|BatchGet|BatchDescribe|Search|Lookup|View|GET)[A-Za-z0-9]*[*]?(,(?:[a-rt-z0-9][a-z0-9-]*|s|s[a-z0-24-9-][a-z0-9-]*):(?:List|Get|Describe|BatchGet|BatchDescribe|Search|Lookup|View|GET)[A-Za-z0-9]*[*]?){0,39})$"
+
+  Added2Resources:
+    Type: String
+    Default: ""
+    Description: Resources of added statement 2 (ARNs separated by commas). Empty or * for every resource.
+    AllowedPattern: "^(|[*]|arn:aws[^,'\"\\s]{1,1500}(,arn:aws[^,'\"\\s]{1,1500}){0,19})$"
+
+  Added3Actions:
+    Type: String
+    Default: ""
+    Description: Actions of added statement 3, separated by commas. Only List, Get, Describe, BatchGet, Search, Lookup and View actions; never S3.
+    AllowedPattern: "^(|(?:[a-rt-z0-9][a-z0-9-]*|s|s[a-z0-24-9-][a-z0-9-]*):(?:List|Get|Describe|BatchGet|BatchDescribe|Search|Lookup|View|GET)[A-Za-z0-9]*[*]?(,(?:[a-rt-z0-9][a-z0-9-]*|s|s[a-z0-24-9-][a-z0-9-]*):(?:List|Get|Describe|BatchGet|BatchDescribe|Search|Lookup|View|GET)[A-Za-z0-9]*[*]?){0,39})$"
+
+  Added3Resources:
+    Type: String
+    Default: ""
+    Description: Resources of added statement 3 (ARNs separated by commas). Empty or * for every resource.
+    AllowedPattern: "^(|[*]|arn:aws[^,'\"\\s]{1,1500}(,arn:aws[^,'\"\\s]{1,1500}){0,19})$"
+
+  Added4Actions:
+    Type: String
+    Default: ""
+    Description: Actions of added statement 4, separated by commas. Only List, Get, Describe, BatchGet, Search, Lookup and View actions; never S3.
+    AllowedPattern: "^(|(?:[a-rt-z0-9][a-z0-9-]*|s|s[a-z0-24-9-][a-z0-9-]*):(?:List|Get|Describe|BatchGet|BatchDescribe|Search|Lookup|View|GET)[A-Za-z0-9]*[*]?(,(?:[a-rt-z0-9][a-z0-9-]*|s|s[a-z0-24-9-][a-z0-9-]*):(?:List|Get|Describe|BatchGet|BatchDescribe|Search|Lookup|View|GET)[A-Za-z0-9]*[*]?){0,39})$"
+
+  Added4Resources:
+    Type: String
+    Default: ""
+    Description: Resources of added statement 4 (ARNs separated by commas). Empty or * for every resource.
+    AllowedPattern: "^(|[*]|arn:aws[^,'\"\\s]{1,1500}(,arn:aws[^,'\"\\s]{1,1500}){0,19})$"
+
+  Added5Actions:
+    Type: String
+    Default: ""
+    Description: Actions of added statement 5, separated by commas. Only List, Get, Describe, BatchGet, Search, Lookup and View actions; never S3.
+    AllowedPattern: "^(|(?:[a-rt-z0-9][a-z0-9-]*|s|s[a-z0-24-9-][a-z0-9-]*):(?:List|Get|Describe|BatchGet|BatchDescribe|Search|Lookup|View|GET)[A-Za-z0-9]*[*]?(,(?:[a-rt-z0-9][a-z0-9-]*|s|s[a-z0-24-9-][a-z0-9-]*):(?:List|Get|Describe|BatchGet|BatchDescribe|Search|Lookup|View|GET)[A-Za-z0-9]*[*]?){0,39})$"
+
+  Added5Resources:
+    Type: String
+    Default: ""
+    Description: Resources of added statement 5 (ARNs separated by commas). Empty or * for every resource.
+    AllowedPattern: "^(|[*]|arn:aws[^,'\"\\s]{1,1500}(,arn:aws[^,'\"\\s]{1,1500}){0,19})$"
+
+  Added6Actions:
+    Type: String
+    Default: ""
+    Description: Actions of added statement 6, separated by commas. Only List, Get, Describe, BatchGet, Search, Lookup and View actions; never S3.
+    AllowedPattern: "^(|(?:[a-rt-z0-9][a-z0-9-]*|s|s[a-z0-24-9-][a-z0-9-]*):(?:List|Get|Describe|BatchGet|BatchDescribe|Search|Lookup|View|GET)[A-Za-z0-9]*[*]?(,(?:[a-rt-z0-9][a-z0-9-]*|s|s[a-z0-24-9-][a-z0-9-]*):(?:List|Get|Describe|BatchGet|BatchDescribe|Search|Lookup|View|GET)[A-Za-z0-9]*[*]?){0,39})$"
+
+  Added6Resources:
+    Type: String
+    Default: ""
+    Description: Resources of added statement 6 (ARNs separated by commas). Empty or * for every resource.
+    AllowedPattern: "^(|[*]|arn:aws[^,'\"\\s]{1,1500}(,arn:aws[^,'\"\\s]{1,1500}){0,19})$"
+
+  Added7Actions:
+    Type: String
+    Default: ""
+    Description: Actions of added statement 7, separated by commas. Only List, Get, Describe, BatchGet, Search, Lookup and View actions; never S3.
+    AllowedPattern: "^(|(?:[a-rt-z0-9][a-z0-9-]*|s|s[a-z0-24-9-][a-z0-9-]*):(?:List|Get|Describe|BatchGet|BatchDescribe|Search|Lookup|View|GET)[A-Za-z0-9]*[*]?(,(?:[a-rt-z0-9][a-z0-9-]*|s|s[a-z0-24-9-][a-z0-9-]*):(?:List|Get|Describe|BatchGet|BatchDescribe|Search|Lookup|View|GET)[A-Za-z0-9]*[*]?){0,39})$"
+
+  Added7Resources:
+    Type: String
+    Default: ""
+    Description: Resources of added statement 7 (ARNs separated by commas). Empty or * for every resource.
+    AllowedPattern: "^(|[*]|arn:aws[^,'\"\\s]{1,1500}(,arn:aws[^,'\"\\s]{1,1500}){0,19})$"
+
+  Added8Actions:
+    Type: String
+    Default: ""
+    Description: Actions of added statement 8, separated by commas. Only List, Get, Describe, BatchGet, Search, Lookup and View actions; never S3.
+    AllowedPattern: "^(|(?:[a-rt-z0-9][a-z0-9-]*|s|s[a-z0-24-9-][a-z0-9-]*):(?:List|Get|Describe|BatchGet|BatchDescribe|Search|Lookup|View|GET)[A-Za-z0-9]*[*]?(,(?:[a-rt-z0-9][a-z0-9-]*|s|s[a-z0-24-9-][a-z0-9-]*):(?:List|Get|Describe|BatchGet|BatchDescribe|Search|Lookup|View|GET)[A-Za-z0-9]*[*]?){0,39})$"
+
+  Added8Resources:
+    Type: String
+    Default: ""
+    Description: Resources of added statement 8 (ARNs separated by commas). Empty or * for every resource.
+    AllowedPattern: "^(|[*]|arn:aws[^,'\"\\s]{1,1500}(,arn:aws[^,'\"\\s]{1,1500}){0,19})$"
+
+Conditions:
+  ApiGatewayOn: !Equals [!Ref ApiGateway, "on"]
+  SecurityHubOn: !Equals [!Ref SecurityHub, "on"]
+  CloudWatchOn: !Equals [!Ref CloudWatch, "on"]
+  LambdaOn: !Equals [!Ref Lambda, "on"]
+  EcsOn: !Equals [!Ref Ecs, "on"]
+  RdsOn: !Equals [!Ref Rds, "on"]
+  S3BucketsOn: !Equals [!Ref S3Buckets, "on"]
+  CloudFrontWafOn: !Equals [!Ref CloudFrontWaf, "on"]
+  IamReadOn: !Equals [!Ref IamRead, "on"]
+  CostExplorerOn: !Equals [!Ref CostExplorer, "on"]
+  AnyScope: !Or [!Condition ApiGatewayOn, !Condition SecurityHubOn, !Condition CloudWatchOn, !Condition LambdaOn, !Condition EcsOn, !Condition RdsOn, !Condition S3BucketsOn, !Condition CloudFrontWafOn, !Condition IamReadOn, !Condition CostExplorerOn]
+  ReadsNamedBuckets: !Not [!Equals [!Ref NamedBuckets, ""]]
+  Added1: !Not [!Equals [!Ref Added1Actions, ""]]
+  Added1EveryResource: !Or [!Equals [!Ref Added1Resources, ""], !Equals [!Ref Added1Resources, "*"]]
+  Added2: !Not [!Equals [!Ref Added2Actions, ""]]
+  Added2EveryResource: !Or [!Equals [!Ref Added2Resources, ""], !Equals [!Ref Added2Resources, "*"]]
+  Added3: !Not [!Equals [!Ref Added3Actions, ""]]
+  Added3EveryResource: !Or [!Equals [!Ref Added3Resources, ""], !Equals [!Ref Added3Resources, "*"]]
+  Added4: !Not [!Equals [!Ref Added4Actions, ""]]
+  Added4EveryResource: !Or [!Equals [!Ref Added4Resources, ""], !Equals [!Ref Added4Resources, "*"]]
+  Added5: !Not [!Equals [!Ref Added5Actions, ""]]
+  Added5EveryResource: !Or [!Equals [!Ref Added5Resources, ""], !Equals [!Ref Added5Resources, "*"]]
+  Added6: !Not [!Equals [!Ref Added6Actions, ""]]
+  Added6EveryResource: !Or [!Equals [!Ref Added6Resources, ""], !Equals [!Ref Added6Resources, "*"]]
+  Added7: !Not [!Equals [!Ref Added7Actions, ""]]
+  Added7EveryResource: !Or [!Equals [!Ref Added7Resources, ""], !Equals [!Ref Added7Resources, "*"]]
+  Added8: !Not [!Equals [!Ref Added8Actions, ""]]
+  Added8EveryResource: !Or [!Equals [!Ref Added8Resources, ""], !Equals [!Ref Added8Resources, "*"]]
+  AnyAdded: !Or [!Condition Added1, !Condition Added2, !Condition Added3, !Condition Added4, !Condition Added5, !Condition Added6, !Condition Added7, !Condition Added8]
+
+Resources:
+  ScopesPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: AnyScope
+    Properties:
+      ManagedPolicyName: !Sub "CoderHelmAwsAccess-${RoleName}"
+      Description: The read-only scopes chosen on CoderHelm's AWS data source.
+      Roles: [!Ref RoleName]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - !If
+            - ApiGatewayOn
+            - Sid: ReadApiGateway
+              Effect: Allow
+              Action:
+                - "apigateway:GET"
+              Resource:
+                - "arn:aws:apigateway:*::/restapis"
+                - "arn:aws:apigateway:*::/restapis/*"
+                - "arn:aws:apigateway:*::/apis"
+                - "arn:aws:apigateway:*::/apis/*"
+                - "arn:aws:apigateway:*::/domainnames"
+                - "arn:aws:apigateway:*::/domainnames/*"
+                - "arn:aws:apigateway:*::/vpclinks"
+                - "arn:aws:apigateway:*::/vpclinks/*"
+            - !Ref AWS::NoValue
+          - !If
+            - SecurityHubOn
+            - Sid: ReadSecurityHubFindings
+              Effect: Allow
+              Action:
+                - "securityhub:GetFindings"
+                - "securityhub:GetFindingHistory"
+                - "securityhub:GetInsights"
+                - "securityhub:GetInsightResults"
+                - "securityhub:DescribeHub"
+                - "securityhub:GetEnabledStandards"
+                - "securityhub:DescribeStandards"
+                - "securityhub:DescribeStandardsControls"
+                - "securityhub:ListFindingAggregators"
+              Resource:
+                - "*"
+            - !Ref AWS::NoValue
+          - !If
+            - CloudWatchOn
+            - Sid: ReadLogsAndMetrics
+              Effect: Allow
+              Action:
+                - "logs:DescribeLogGroups"
+                - "logs:DescribeLogStreams"
+                - "logs:StartQuery"
+                - "logs:GetQueryResults"
+                - "logs:StopQuery"
+                - "logs:FilterLogEvents"
+                - "logs:GetLogEvents"
+                - "cloudwatch:GetMetricData"
+                - "cloudwatch:GetMetricStatistics"
+                - "cloudwatch:ListMetrics"
+                - "cloudwatch:DescribeAlarms"
+                - "cloudwatch:DescribeAlarmHistory"
+              Resource:
+                - "*"
+            - !Ref AWS::NoValue
+          - !If
+            - LambdaOn
+            - Sid: ReadLambdaConfiguration
+              Effect: Allow
+              Action:
+                - "lambda:ListFunctions"
+                - "lambda:GetFunctionConfiguration"
+                - "lambda:ListEventSourceMappings"
+                - "lambda:GetEventSourceMapping"
+                - "lambda:ListAliases"
+                - "lambda:ListVersionsByFunction"
+                - "lambda:GetFunctionConcurrency"
+                - "lambda:GetFunctionUrlConfig"
+                - "lambda:ListFunctionUrlConfigs"
+                - "lambda:GetPolicy"
+                - "lambda:GetAccountSettings"
+              Resource:
+                - "*"
+            - !Ref AWS::NoValue
+          - !If
+            - EcsOn
+            - Sid: ReadEcsServices
+              Effect: Allow
+              Action:
+                - "ecs:ListClusters"
+                - "ecs:DescribeClusters"
+                - "ecs:ListServices"
+                - "ecs:DescribeServices"
+                - "ecs:ListTasks"
+                - "ecs:DescribeTasks"
+                - "ecs:ListTaskDefinitions"
+                - "ecs:DescribeTaskDefinition"
+              Resource:
+                - "*"
+            - !Ref AWS::NoValue
+          - !If
+            - RdsOn
+            - Sid: ReadRdsMetadata
+              Effect: Allow
+              Action:
+                - "rds:DescribeDBClusters"
+                - "rds:DescribeDBInstances"
+                - "rds:DescribeDBClusterParameterGroups"
+                - "rds:DescribeDBClusterParameters"
+                - "rds:DescribeDBParameterGroups"
+                - "rds:DescribeDBParameters"
+                - "rds:DescribeDBSubnetGroups"
+                - "rds:DescribeDBProxies"
+                - "rds:DescribeEvents"
+                - "rds:DescribePendingMaintenanceActions"
+              Resource:
+                - "*"
+            - !Ref AWS::NoValue
+          - !If
+            - S3BucketsOn
+            - Sid: ReadBucketSettings
+              Effect: Allow
+              Action:
+                - "s3:ListAllMyBuckets"
+                - "s3:GetBucketLocation"
+                - "s3:GetBucketPolicy"
+                - "s3:GetBucketPolicyStatus"
+                - "s3:GetBucketPublicAccessBlock"
+                - "s3:GetEncryptionConfiguration"
+                - "s3:GetBucketVersioning"
+                - "s3:GetBucketCORS"
+                - "s3:GetLifecycleConfiguration"
+                - "s3:GetBucketLogging"
+                - "s3:GetBucketTagging"
+                - "s3:GetBucketOwnershipControls"
+                - "s3:GetBucketNotification"
+                - "s3:GetBucketWebsite"
+              Resource:
+                - "*"
+            - !Ref AWS::NoValue
+          - !If
+            - CloudFrontWafOn
+            - Sid: ReadCloudFrontAndWaf
+              Effect: Allow
+              Action:
+                - "cloudfront:ListDistributions"
+                - "cloudfront:GetDistribution"
+                - "cloudfront:GetDistributionConfig"
+                - "cloudfront:ListCachePolicies"
+                - "cloudfront:GetCachePolicy"
+                - "cloudfront:ListOriginRequestPolicies"
+                - "cloudfront:GetOriginRequestPolicy"
+                - "cloudfront:ListResponseHeadersPolicies"
+                - "cloudfront:GetResponseHeadersPolicy"
+                - "cloudfront:ListInvalidations"
+                - "wafv2:ListWebACLs"
+                - "wafv2:GetWebACL"
+                - "wafv2:ListRuleGroups"
+                - "wafv2:GetRuleGroup"
+                - "wafv2:ListIPSets"
+                - "wafv2:GetIPSet"
+                - "wafv2:ListRegexPatternSets"
+                - "wafv2:GetRegexPatternSet"
+                - "wafv2:GetLoggingConfiguration"
+                - "wafv2:ListResourcesForWebACL"
+                - "wafv2:GetWebACLForResource"
+                - "wafv2:ListAvailableManagedRuleGroups"
+                - "wafv2:DescribeManagedRuleGroup"
+              Resource:
+                - "*"
+            - !Ref AWS::NoValue
+          - !If
+            - IamReadOn
+            - Sid: ReadIamPolicies
+              Effect: Allow
+              Action:
+                - "iam:ListRoles"
+                - "iam:GetRole"
+                - "iam:ListRolePolicies"
+                - "iam:GetRolePolicy"
+                - "iam:ListAttachedRolePolicies"
+                - "iam:ListInstanceProfilesForRole"
+                - "iam:ListPolicies"
+                - "iam:GetPolicy"
+                - "iam:GetPolicyVersion"
+                - "iam:ListPolicyVersions"
+                - "iam:ListUsers"
+                - "iam:ListGroups"
+                - "iam:ListAttachedUserPolicies"
+                - "iam:ListAttachedGroupPolicies"
+              Resource:
+                - "*"
+            - !Ref AWS::NoValue
+          - !If
+            - CostExplorerOn
+            - Sid: ReadCosts
+              Effect: Allow
+              Action:
+                - "ce:GetCostAndUsage"
+                - "ce:GetCostForecast"
+                - "ce:GetDimensionValues"
+                - "ce:GetTags"
+              Resource:
+                - "*"
+            - !Ref AWS::NoValue
+
+  AddedPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: AnyAdded
+    Properties:
+      ManagedPolicyName: !Sub "CoderHelmAwsAccessAdded-${RoleName}"
+      Description: Read-only statements added on CoderHelm's AWS data source.
+      Roles: [!Ref RoleName]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - !If
+            - Added1
+            - Sid: AddedAccess1
+              Effect: Allow
+              Action: !Split [",", !Ref Added1Actions]
+              Resource: !If [Added1EveryResource, "*", !Split [",", !Ref Added1Resources]]
+            - !Ref AWS::NoValue
+          - !If
+            - Added2
+            - Sid: AddedAccess2
+              Effect: Allow
+              Action: !Split [",", !Ref Added2Actions]
+              Resource: !If [Added2EveryResource, "*", !Split [",", !Ref Added2Resources]]
+            - !Ref AWS::NoValue
+          - !If
+            - Added3
+            - Sid: AddedAccess3
+              Effect: Allow
+              Action: !Split [",", !Ref Added3Actions]
+              Resource: !If [Added3EveryResource, "*", !Split [",", !Ref Added3Resources]]
+            - !Ref AWS::NoValue
+          - !If
+            - Added4
+            - Sid: AddedAccess4
+              Effect: Allow
+              Action: !Split [",", !Ref Added4Actions]
+              Resource: !If [Added4EveryResource, "*", !Split [",", !Ref Added4Resources]]
+            - !Ref AWS::NoValue
+          - !If
+            - Added5
+            - Sid: AddedAccess5
+              Effect: Allow
+              Action: !Split [",", !Ref Added5Actions]
+              Resource: !If [Added5EveryResource, "*", !Split [",", !Ref Added5Resources]]
+            - !Ref AWS::NoValue
+          - !If
+            - Added6
+            - Sid: AddedAccess6
+              Effect: Allow
+              Action: !Split [",", !Ref Added6Actions]
+              Resource: !If [Added6EveryResource, "*", !Split [",", !Ref Added6Resources]]
+            - !Ref AWS::NoValue
+          - !If
+            - Added7
+            - Sid: AddedAccess7
+              Effect: Allow
+              Action: !Split [",", !Ref Added7Actions]
+              Resource: !If [Added7EveryResource, "*", !Split [",", !Ref Added7Resources]]
+            - !Ref AWS::NoValue
+          - !If
+            - Added8
+            - Sid: AddedAccess8
+              Effect: Allow
+              Action: !Split [",", !Ref Added8Actions]
+              Resource: !If [Added8EveryResource, "*", !Split [",", !Ref Added8Resources]]
+            - !Ref AWS::NoValue
+
+  GuardPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "CoderHelmAwsAccessGuard-${RoleName}"
+      Description: Always there with CoderHelm's access - reads through Cloud Control, checks of its own access, the named buckets, and denies on secret values.
+      Roles: [!Ref RoleName]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # Reads of any resource type through Cloud Control: each needs the
+          # service's own read above as well.
+          - Sid: ReadThroughCloudControl
+            Effect: Allow
+            Action:
+              - "cloudformation:ListResources"
+              - "cloudformation:GetResource"
+            Resource: "*"
+          - Sid: CheckOwnAccess
+            Effect: Allow
+            Action:
+              - "iam:SimulatePrincipalPolicy"
+            Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/${RoleName}"
+          - Sid: CheckOwnAccessStack
+            Effect: Allow
+            Action:
+              - "cloudformation:DescribeStacks"
+            Resource: !Sub "arn:aws:cloudformation:*:${AWS::AccountId}:stack/CoderHelmLogReaderUpdate-*/*"
+          - !If
+            - ReadsNamedBuckets
+            - Sid: ListNamedBuckets
+              Effect: Allow
+              Action:
+                - "s3:ListBucket"
+                - "s3:GetBucketLocation"
+              Resource: !Split [",", !Sub ["arn:aws:s3:::${Names}", {Names: !Join [",arn:aws:s3:::", !Split [",", !Ref NamedBuckets]]}]]
+            - !Ref AWS::NoValue
+          - !If
+            - ReadsNamedBuckets
+            - Sid: ReadNamedBucketObjects
+              Effect: Allow
+              Action:
+                - "s3:GetObject"
+              Resource: !Split [",", !Sub ["arn:aws:s3:::${Names}/*", {Names: !Join ["/*,arn:aws:s3:::", !Split [",", !Ref NamedBuckets]]}]]
+            - !Ref AWS::NoValue
+          - !If
+            - ReadsNamedBuckets
+            - Sid: DecryptNamedBucketsThroughS3
+              Effect: Allow
+              Action:
+                - "kms:Decrypt"
+              Resource: "*"
+              Condition:
+                StringLike:
+                  kms:ViaService: "s3.*.amazonaws.com"
+            - !Ref AWS::NoValue
+          # Whatever else allows it: never a secret value, a credential or
+          # stored rows and messages.
+          - Sid: NeverReadSecretValues
+            Effect: Deny
+            Action:
+              - "appsync:ListApiKeys"
+              - "bedrock-agentcore:GetWorkloadAccessToken*"
+              - "codeartifact:GetAuthorizationToken"
+              - "cognito-idp:DescribeUserPoolClient"
+              - "dynamodb:BatchGetItem"
+              - "dynamodb:GetItem"
+              - "dynamodb:GetRecords"
+              - "dynamodb:PartiQLSelect"
+              - "dynamodb:Query"
+              - "dynamodb:Scan"
+              - "ec2:DescribeInstanceAttribute"
+              - "ec2:DescribeLaunchTemplateVersions"
+              - "ec2:GetLaunchTemplateData"
+              - "ec2:GetPasswordData"
+              - "ecr-public:GetAuthorizationToken"
+              - "ecr:GetAuthorizationToken"
+              - "glue:GetConnection"
+              - "glue:GetConnections"
+              - "kinesis:GetRecords"
+              - "lightsail:GetInstanceAccessDetails"
+              - "lightsail:GetRelationalDatabaseMasterUserPassword"
+              - "redshift-serverless:GetCredentials"
+              - "sqs:ReceiveMessage"
+              - "sts:GetFederationToken"
+              - "sts:GetServiceBearerToken"
+              - "sts:GetSessionToken"
+            Resource: "*"
+          - Sid: NeverReadSecretsButTheReadOnlyUsers
+            Effect: Deny
+            Action:
+              - "secretsmanager:GetSecretValue"
+              - "secretsmanager:BatchGetSecretValue"
+            NotResource: "arn:aws:secretsmanager:*:*:secret:coderhelm-readonly-*"
+          - Sid: NeverReadParametersButAwsPublicOnes
+            Effect: Deny
+            Action:
+              - "ssm:GetParameter"
+              - "ssm:GetParameters"
+              - "ssm:GetParametersByPath"
+              - "ssm:GetParameterHistory"
+            NotResource: "arn:aws:ssm:*::parameter/aws/service/*"
+          - Sid: NeverReadApiKeys
+            Effect: Deny
+            Action:
+              - "apigateway:GET"
+            Resource:
+              - "arn:aws:apigateway:*::/apikeys"
+              - "arn:aws:apigateway:*::/apikeys/*"
+              - "arn:aws:apigateway:*::/usageplans/*/keys"
+              - "arn:aws:apigateway:*::/usageplans/*/keys/*"
+
+Outputs:
+  RoleName:
+    Description: The role these policies are on.
+    Value: !Ref RoleName

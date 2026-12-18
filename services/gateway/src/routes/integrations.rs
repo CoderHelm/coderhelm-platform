@@ -1430,7 +1430,7 @@ pub async fn list(
     })))
 }
 
-fn account_of(raw: &str) -> Result<&str, (StatusCode, Json<Value>)> {
+pub(crate) fn account_of(raw: &str) -> Result<&str, (StatusCode, Json<Value>)> {
     if raw.len() == 12 && raw.chars().all(|c| c.is_ascii_digit()) {
         Ok(raw)
     } else {
@@ -1438,7 +1438,7 @@ fn account_of(raw: &str) -> Result<&str, (StatusCode, Json<Value>)> {
     }
 }
 
-async fn load_account(
+pub(crate) async fn load_account(
     state: &AppState,
     team_id: &str,
     account: &str,

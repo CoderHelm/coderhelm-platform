@@ -63,6 +63,12 @@ pub struct Question {
     /// this run. A field's meaning is read from its writer, not its name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub written_at: Vec<String>,
+    /// AWS access the run was refused: the run page shows a grant button
+    /// that opens the account's access page with it ticked
+    /// (`aws_access::Grant::path`), and the run carries on by itself once
+    /// it is granted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_grant: Option<crate::aws_access::Grant>,
 }
 
 /// What a run asked when it stopped, and where it asked it.
@@ -284,6 +290,7 @@ fn tidy(questions: Vec<Question>) -> Vec<Question> {
                 .take(MAX_SUGGESTIONS)
                 .collect(),
             decision: q.decision,
+            aws_grant: q.aws_grant,
             evidence: q
                 .evidence
                 .iter()

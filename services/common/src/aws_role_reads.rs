@@ -252,6 +252,12 @@ const AWS_SERVICES: &[&str] = &[
     "redshift-data",
     "secretsmanager",
     "lambda",
+    "apigateway",
+    "securityhub",
+    "ce",
+    "cloudfront",
+    "cloudformation",
+    "cloudcontrolapi",
     "ec2",
     "ssm",
     "sts",
@@ -267,6 +273,13 @@ const AWS_WORDS: &[&str] = &[
     "aws-waf-logs",
     "s3",
     "iam",
+    "apigateway",
+    "lambda",
+    "securityhub",
+    "cloudfront",
+    "ecs",
+    "rds",
+    "aurora",
 ];
 
 /// Words that name the team's connected AWS role.
@@ -309,6 +322,22 @@ fn has_aws_action(t: &str) -> bool {
         })
 }
 
+/// Pure: whether the text names AWS at all: the word, a service the role
+/// reads, an IAM action, or one of `labels` (what a run was refused, as
+/// `aws_access::Need::label` says it: "API Gateway").
+pub fn names_aws(text: &str, labels: &[String]) -> bool {
+    let t = text.to_lowercase();
+    let words: Vec<&str> = t
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    has_aws_action(&t)
+        || words.iter().any(|w| *w == "aws" || AWS_WORDS.contains(w))
+        || labels
+            .iter()
+            .any(|l| !l.trim().is_empty() && t.contains(&l.to_lowercase()))
+}
+
 /// The AWS services a CoderHelm tool reads with the team's connected role
 /// today: the WAF and its logs (Athena, Glue, S3), CloudWatch logs and
 /// metrics, the infrastructure inventory (EC2, Auto Scaling, load
@@ -344,6 +373,21 @@ pub const TOOL_SERVICES: &[&str] = &[
     "sts",
 ];
 
+/// Whether a CoderHelm tool reads `svc`: [`TOOL_SERVICES`], and the
+/// services the AWS access page grants (`aws_access::SCOPES`, read by
+/// `aws_resources`, `aws_security_findings` and `aws_costs`, through AWS
+/// Cloud Control for any type).
+fn tool_reads(svc: &str) -> bool {
+    TOOL_SERVICES.contains(&svc)
+        || svc == "cloudformation"
+        || svc == "cloudcontrolapi"
+        || crate::aws_access::SCOPES.iter().any(|s| {
+            s.statements
+                .iter()
+                .any(|st| st.actions.iter().any(|a| a.split(':').next() == Some(svc)))
+        })
+}
+
 /// Pure: the AWS IAM actions `text` names (`service:Action`, as
 /// `apigateway:GET` or `securityhub:GetFindings`) whose service no CoderHelm
 /// tool reads ([`TOOL_SERVICES`]), lower case, in order: a grant of them
@@ -364,7 +408,7 @@ pub fn grants_no_tool_uses(text: &str) -> Vec<String> {
             && act
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '*' || c == '/');
-        if !(svc_ok && act_ok) || TOOL_SERVICES.contains(&svc) {
+        if !(svc_ok && act_ok) || tool_reads(svc) {
             continue;
         }
         let a = format!("{svc}:{act}").to_lowercase();
@@ -504,14 +548,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn aws_is_named_by_word_service_action_or_what_was_refused() {
+        let none: Vec<String> = vec![];
+        assert!(names_aws("we need AWS access to the APIs", &none));
+        assert!(names_aws("list the securityhub findings", &none));
+        assert!(names_aws("refused apigateway:GET", &none));
+        assert!(names_aws(
+            "let us read Cost Explorer",
+            &["Cost Explorer".to_string()]
+        ));
+        assert!(!names_aws("Add the staging API key to the sandbox", &none));
+        assert!(is_install_grant(
+            "grant CoderHelm's role apigateway:GET on the APIs"
+        ));
+    }
+
+    /// Every read the AWS access page grants is read by a tool
+    /// (`aws_resources`, `aws_security_findings`, `aws_costs`), so asking for
+    /// any of them is a grant a run uses.
+    #[test]
+    fn every_aws_access_scope_is_askable() {
+        for scope in crate::aws_access::SCOPES {
+            for st in scope.statements {
+                for a in st.actions {
+                    assert!(
+                        grants_no_tool_uses(&format!("grant CoderhelmReadOnly {a}")).is_empty(),
+                        "{}: {a}",
+                        scope.key
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_grant_of_a_service_no_tool_reads_is_named_and_one_a_tool_reads_is_not() {
-        let q = "Both roles are denied apigateway:GET and securityhub:GetFindings. Will you \
-                 grant CoderhelmReadOnly apigateway:GET on /apis* and securityhub:GetFindings, \
-                 or attach an export of the findings instead?";
+        let q = "Both roles are denied sagemaker:ListModels and bedrock:ListFoundationModels. \
+                 Will you grant CoderhelmReadOnly sagemaker:ListModels and \
+                 bedrock:ListFoundationModels, or attach an export instead?";
         assert_eq!(
             grants_no_tool_uses(q),
-            vec!["apigateway:get", "securityhub:getfindings"]
+            vec!["sagemaker:listmodels", "bedrock:listfoundationmodels"]
         );
+        // What the AWS access page grants, a tool reads.
+        assert!(grants_no_tool_uses(
+            "grant CoderhelmReadOnly apigateway:GET on /apis* and securityhub:GetFindings"
+        )
+        .is_empty());
         // A read a tool makes is the install's setup item, never this.
         assert!(
             grants_no_tool_uses("grant wafv2:GetSampledRequests and logs:FilterLogEvents")

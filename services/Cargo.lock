@@ -387,6 +387,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-cloudcontrol"
+version = "1.122.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5bc9e846f11e8cb73cdbd87fce10c0f245475114921b15d2f2c4a314cabf69fd"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-cloudformation"
 version = "1.139.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -533,6 +556,31 @@ dependencies = [
  "aws-smithy-types",
  "aws-types",
  "fastrand",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
+name = "aws-sdk-costexplorer"
+version = "1.140.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6df61e15f0e02536223920c11e6dc61e2983ff2b8f2858dd7892e1c8327bcd46"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "bytes",
+ "fastrand",
+ "http",
  "regex-lite",
  "tracing",
 ]
@@ -1093,6 +1141,31 @@ dependencies = [
  "aws-smithy-types",
  "aws-types",
  "fastrand",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
+name = "aws-sdk-securityhub"
+version = "1.141.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a24d1b111e5e415f6b553128dfd2e1df0c68eb3adb682a47b6b755c1fb23ad1e"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "bytes",
+ "fastrand",
+ "http",
  "regex-lite",
  "tracing",
 ]
@@ -1957,9 +2030,11 @@ dependencies = [
  "aws-sdk-bedrockagent",
  "aws-sdk-bedrockagentruntime",
  "aws-sdk-bedrockruntime",
+ "aws-sdk-cloudcontrol",
  "aws-sdk-cloudformation",
  "aws-sdk-cloudwatch",
  "aws-sdk-cloudwatchlogs",
+ "aws-sdk-costexplorer",
  "aws-sdk-dynamodb",
  "aws-sdk-ec2",
  "aws-sdk-ecr",
@@ -1975,6 +2050,7 @@ dependencies = [
  "aws-sdk-s3",
  "aws-sdk-scheduler",
  "aws-sdk-secretsmanager",
+ "aws-sdk-securityhub",
  "aws-sdk-sesv2",
  "aws-sdk-sqs",
  "aws-sdk-ssm",
