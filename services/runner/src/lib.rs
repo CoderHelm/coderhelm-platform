@@ -28,6 +28,7 @@ pub mod notify;
 pub mod onpath;
 pub mod outbox;
 pub mod own_evidence;
+pub mod own_mcp;
 pub mod permission;
 pub mod preflight;
 pub mod prodguard;

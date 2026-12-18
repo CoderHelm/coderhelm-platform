@@ -219,3 +219,82 @@ async fn a_round_asks_its_person_and_always_writes_their_lists() {
     .await;
     assert_eq!(prod["can_always"], false);
 }
+
+#[tokio::test]
+async fn a_tool_of_the_persons_own_mcp_server_is_asked_and_always_allows_it_here() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    seed_run(&f, &state, "RUN9", "SHOP-420").await;
+    let (_, v) = poll(&state, &tok, beat()).await;
+    let offer = v["offers"][0].clone();
+    let (s, claimed) = read(
+        runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN9".into()),
+            Json(ClaimRequest {
+                offer_id: offer["offer_id"].as_str().unwrap().into(),
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{claimed}");
+    let epoch = claimed["epoch"].as_u64().unwrap();
+    let post = |subject: &str| AskPost {
+        round: 1,
+        epoch,
+        kind: AskKind::Tool,
+        subject: subject.into(),
+        learned: false,
+    };
+    // Not a server and a tool: refused.
+    let (s, _) = read(
+        asks::ask(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN9".into()),
+            Json(post("delete everything")),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, a) = read(
+        asks::ask(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN9".into()),
+            Json(post("aws-admin/delete_stack {\"StackName\":\"web-dev\"}")),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    assert_eq!(a["kind"], "tool");
+    assert_eq!(a["can_always"], true);
+    let id = a["ask_id"].as_str().unwrap().to_string();
+    let (s, a) = read(
+        asks::run_answer(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+            Path(("RUN9".into(), id)),
+            Json(AskAnswerBody {
+                answer: AskAnswer::Always,
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    assert_eq!(a["answer"], "always");
+    // The next poll carries the tool for this machine and repository; the
+    // arguments of that one call are not part of it.
+    let (_, v) = poll(&state, &tok, beat()).await;
+    let t = &v["person"]["allowed_tools"][0];
+    assert_eq!(t["server"], "aws-admin", "{v}");
+    assert_eq!(t["tool"], "delete_stack");
+    assert_eq!(t["on"], true);
+    assert!(t["note"].as_str().unwrap().contains("SHOP-420"), "{t}");
+    assert!(!v.to_string().contains("web-dev"));
+}
