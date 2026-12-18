@@ -146,7 +146,7 @@ Two settings on Your machine, both on by default, keep a run going while you wor
 
 ## Team work on a machine
 
-An admin can route a kind of work that has no assignee (security fixes, AWS vulnerabilities, alerts, flaky tests, maintenance) to one machine of the team, in Settings, Local runs, **Where work runs**. Only kinds the machine's owner allows can go there, because they run on that person's Claude plan: `coderhelm settings set team-work security,alert`, letter `g` in setup, or **Run team work here** on Your machine. It is off by default. Team work runs with the same sandbox and checks as the owner's own tickets. When the machine is offline, busy, paused or doesn't have the repo, the run goes to CoderHelm's cloud and the run page says why.
+An admin can route a kind of work that has no assignee (security fixes, AWS vulnerabilities, alerts, flaky tests, maintenance) to one machine of the team, in Settings, Local runs, **Where work runs**. Only kinds the machine's owner allows can go there, because they run on that person's Claude plan: `coderhelm settings set team-work security,alert`, the team work question in setup, or **Run team work here** on Your machine. Setup starts a new machine on **Yes, every kind**; its owner can pick some kinds or No, and a machine set up before keeps what it saved. A machine with nothing saved takes none. Team work runs with the same sandbox and checks as the owner's own tickets. When the machine is offline, busy, paused or doesn't have the repo, the run goes to CoderHelm's cloud and the run page says why.
 
 ### Run on, from the action
 
