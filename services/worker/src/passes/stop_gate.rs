@@ -269,7 +269,7 @@ pub async fn screen_questions(
             tooling = s.tooling.len(),
             "Stop rules held questions back"
         );
-        for n in s.notes() {
+        for n in s.person_notes() {
             super::add_progress_note(state, &msg.team_id, run_id, &n).await;
         }
     }

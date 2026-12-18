@@ -10659,7 +10659,7 @@ async fn finish_without_code(
                 return NoCodeEnd::PlanAgain(format!(
                     "the plan stopped on a change outside the code that leaves nothing for a \
                      person and waits for nothing ({})",
-                    common::truncate_str(decision.cause.trim(), 300)
+                    decision.cause.trim()
                 ));
             }
         }
