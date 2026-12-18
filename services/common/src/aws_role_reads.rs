@@ -563,6 +563,24 @@ mod tests {
         ));
     }
 
+    /// Every read the AWS access page grants is read by a tool
+    /// (`aws_resources`, `aws_security_findings`, `aws_costs`), so asking for
+    /// any of them is a grant a run uses.
+    #[test]
+    fn every_aws_access_scope_is_askable() {
+        for scope in crate::aws_access::SCOPES {
+            for st in scope.statements {
+                for a in st.actions {
+                    assert!(
+                        grants_no_tool_uses(&format!("grant CoderhelmReadOnly {a}")).is_empty(),
+                        "{}: {a}",
+                        scope.key
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_grant_of_a_service_no_tool_reads_is_named_and_one_a_tool_reads_is_not() {
         let q = "Both roles are denied sagemaker:ListModels and bedrock:ListFoundationModels. \
