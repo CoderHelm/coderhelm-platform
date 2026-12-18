@@ -221,6 +221,32 @@ pub struct PlanResult {
     pub fix: Option<super::fix_location::FixDecision>,
 }
 
+/// Records which model wrote the run's plan, and why when it isn't the
+/// planning model the team chose.
+pub async fn record_plan_model(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    model: &str,
+    note: &str,
+) {
+    if run_id.is_empty() {
+        return;
+    }
+    let _ = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", super::attr_s(team))
+        .key("run_id", super::attr_s(run_id))
+        .condition_expression("attribute_exists(run_id)")
+        .update_expression("SET planned_with = :m, plan_model_note = :n")
+        .expression_attribute_values(":m", super::attr_s(model))
+        .expression_attribute_values(":n", super::attr_s(note))
+        .send()
+        .await;
+}
+
 /// Tasks scoped to a specific repo for multi-repo orchestration.
 #[derive(Clone, Debug)]
 pub struct RepoTasks {
@@ -1030,7 +1056,6 @@ Then the ```fix_location.json block described above."#,
         effort: None,
     };
 
-    let model_id = provider.judgment_model_id();
     let can_look_up = live.as_ref().is_some_and(|l| !l.tools().is_empty());
     // Every lookup the planner made counts: the data sources' and the
     // monitoring tools' (metrics, New Relic, AWS WAF, Airflow). A decision
@@ -1042,19 +1067,94 @@ Then the ```fix_location.json block described above."#,
             ops.as_ref().map_or(0, |o| o.lookups().len()),
         )
     };
-    let response = provider::converse_document(
+    // Where the plan is written: the person's own machine first when it
+    // takes plans (`local_run::plan_here`), else here. A machine's plan is
+    // the first answer, and everything after it (the checks, a send-back)
+    // is the same as for a plan written here.
+    let ask_text = prompt.clone();
+    let from_mac = match super::local_run::plan_here::before_plan(
         state,
+        msg,
+        run_id,
+        github,
         provider,
-        common::agent_policy::Agent::Planner,
-        model_id,
         &full_system,
-        &mut messages,
-        &tools,
-        &executor,
-        usage,
-        plan_opts,
+        &ask_text,
+        &team_repos,
     )
-    .await?;
+    .await
+    {
+        super::local_run::plan_here::Before::Offered => {
+            return Err(Box::new(super::local_run::plan_here::OfferedToMac))
+        }
+        super::local_run::plan_here::Before::Draft(d) => Some(d),
+        super::local_run::plan_here::Before::Cloud => None,
+    };
+    // The planning model (Settings, AI models, Planning), whatever the run
+    // was triaged as and whatever the earned budget chose for other steps.
+    // A model the key refuses moves the plan to the next one, said on the
+    // run (`common::plan_model`).
+    let (response, plan_model) = match from_mac {
+        Some(d) => {
+            messages.push((
+                "assistant".to_string(),
+                vec![serde_json::json!({"type": "text", "text": d.text})],
+            ));
+            (d.text, provider.plan_model_id().to_string())
+        }
+        None => {
+            let ladder = provider.plan_ladder();
+            let mut last: Option<Box<dyn std::error::Error + Send + Sync>> = None;
+            let mut answered: Option<(String, String)> = None;
+            for m in &ladder {
+                let before = messages.clone();
+                match provider::converse_document(
+                    state,
+                    provider,
+                    common::agent_policy::Agent::Planner,
+                    m,
+                    &full_system,
+                    &mut messages,
+                    &tools,
+                    &executor,
+                    usage,
+                    plan_opts,
+                )
+                .await
+                {
+                    Ok(r) => {
+                        answered = Some((r, m.clone()));
+                        break;
+                    }
+                    Err(e) if common::plan_model::refuses_model(&e.to_string()) => {
+                        warn!(run_id, model = %m, error = %e, "The key refused the planning model; the next one plans");
+                        messages = before;
+                        last = Some(e);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            match answered {
+                Some((r, used)) => {
+                    let note = if used != ladder[0] {
+                        common::plan_model::refused_note(&ladder[0], &used)
+                    } else {
+                        String::new()
+                    };
+                    record_plan_model(state, &msg.team_id, run_id, &used, &note).await;
+                    if !note.is_empty() {
+                        super::add_progress_note(state, &msg.team_id, run_id, &note).await;
+                    }
+                    (r, used)
+                }
+                None => {
+                    return Err(last
+                        .unwrap_or_else(|| "No planning model the key can use".to_string().into()))
+                }
+            }
+        }
+    };
+    let model_id: &str = &plan_model;
     // A decision about data that skipped part of the trace (no lookups, no
     // producer, a producer it never opened, no scope) goes back once.
     let read = || {
@@ -1409,7 +1509,7 @@ Then the ```fix_location.json block described above."#,
                             return Err(format!(
                                 "The planner stopped only on questions the stop rules refuse, \
                                  even after it was sent back to plan: {}",
-                                s.notes().join(" ")
+                                s.person_notes().join(" ")
                             )
                             .into());
                         }
@@ -2126,7 +2226,7 @@ async fn reask_decision(
         state,
         provider,
         common::agent_policy::Agent::Planner,
-        provider.judgment_model_id(),
+        provider.plan_model_id(),
         "You write one JSON block for a plan that already exists. Return only the block.",
         &mut messages,
         &[],
@@ -2271,7 +2371,7 @@ fn stop_on_findings(files: &mut PlanResult, s: &common::stop_rules::screen::Scre
     files.tasks = format!(
         "{} {}",
         super::fix_location::NO_CODE_CHANGE,
-        s.notes().join(" ")
+        s.person_notes().join(" ")
     );
     true
 }

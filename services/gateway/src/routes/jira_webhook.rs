@@ -997,7 +997,7 @@ async fn process_jira_payload(
     // Who it's assigned to decides where it runs (local runs); a give may
     // choose once. Assigning alone never reaches here: only the label or a
     // give starts a run.
-    let (assignee, route_override) =
+    let (assignee, route_override, plan_on) =
         super::local_runs::ticket_route(state, team_id, ticket_key, assignee_account_of(issue))
             .await;
     let message = WorkerMessage::Ticket(TicketMessage {
@@ -1011,6 +1011,7 @@ async fn process_jira_payload(
         assignee_link: assignee.problem().map(str::to_string),
         assignee_account: Some(assignee_account_of(issue).to_string()).filter(|a| !a.is_empty()),
         route_override,
+        plan_on,
         repo_owner: repo_owner.clone(),
         repo_name: repo_name.clone(),
         issue_number: 0,

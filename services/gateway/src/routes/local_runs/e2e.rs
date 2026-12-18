@@ -499,6 +499,8 @@ struct World {
 enum Edit {
     /// The plan's files only.
     Plan,
+    /// A plan round: the checklist step is the plan's own.
+    PlanRound,
     /// The plan's files and a CI workflow, a path the gate refuses.
     Workflow,
     /// A gitignored `.env.local` in the run's copy (as the person's setup
@@ -735,10 +737,12 @@ impl World {
                 wall_minutes: 10,
                 stall_minutes: 5,
                 model: String::new(),
+                fallback_models: Vec::new(),
                 commands: vec!["npx jest".into(), "npm run lint".into()],
             },
             brain: Default::default(),
             my_db: None,
+            plan_prompt: None,
         };
         t.put_blob(&Tables::blob_key(TEAM, &self.run_id, 1, "brief"), &brief)
             .await
@@ -826,8 +830,12 @@ impl World {
             }});
             std::fs::write(self.home().join(".claude.json"), cj.to_string()).unwrap();
         }
+        let task = match edit {
+            Edit::PlanRound => "plan",
+            _ => "t1",
+        };
         let workflow = match edit {
-            Edit::Plan | Edit::OwnMcp => "",
+            Edit::Plan | Edit::PlanRound | Edit::OwnMcp => "",
             Edit::PlantedSecret => {
                 "tok=$(sed -n 's/^PAYMENTS_TOKEN=//p' .env.local)\nprintf '%s\\n' \"export const paymentsToken = '$tok';\" > src/address/payments.ts\n"
             }
@@ -841,10 +849,10 @@ impl World {
                 "clientInfo": {"name": "claude-code", "version": "2.1.400"}}}),
             json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-                "name": "report_step", "arguments": {"task_id": "t1", "status": "started",
+                "name": "report_step", "arguments": {"task_id": task, "status": "started",
                 "note": format!("Reading the form; the old key was {}", FIXTURE_SECRETS[2])}}}),
             json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
-            "name": "report_step", "arguments": {"task_id": "t1", "status": "done",
+            "name": "report_step", "arguments": {"task_id": task, "status": "done",
             "note": match edit {
                 Edit::PlantedSecret => format!("The postcode is kept; payments use {PLANTED}"),
                 _ => "The postcode is kept".to_string(),
@@ -3004,7 +3012,8 @@ async fn a_jira_ticket_reaches_priyas_machine_and_answers_and_retries_stay_there
 
     // 4. Give to CoderHelm with "Run on my machine": the give's route
     //    reaches the run, and a Retry of it keeps that route.
-    crate::routes::local_runs::remember_give_route(&w.state, TEAM, "SHOP-415", USER, "local").await;
+    crate::routes::local_runs::remember_give_route(&w.state, TEAM, "SHOP-415", USER, "local", None)
+        .await;
     let given = w.jira_label_event("SHOP-415", "Priya Raman").await;
     assert_eq!(
         (
@@ -3095,6 +3104,396 @@ async fn a_jira_ticket_reaches_priyas_machine_and_answers_and_retries_stay_there
         (Some(USER), None)
     );
     w.check_no_secret_stored().await;
+}
+
+// ── Plans on Priya's machine (`runner_api::plan_here`) ─────────────────────
+
+impl World {
+    /// The run's plan waits for Priya's machine instead of its code, as the
+    /// worker's `plan_here::before_plan` leaves it, and the team plans on
+    /// Fable.
+    async fn seed_plan_round(&self) {
+        use runner_api::plan_here::{PlanPrompt, PLAN_ROUND};
+        let t = self.tables();
+        let now = super::now();
+        t.delete_work(TEAM, USER, &self.run_id).await.unwrap();
+        t.put_work(&Work {
+            team_id: TEAM.into(),
+            person_id: USER.into(),
+            run_id: self.run_id.clone(),
+            round: PLAN_ROUND,
+            kind: Some(RoundKind::Plan),
+            repo: REPO.into(),
+            ticket_key: TICKET.into(),
+            installation_id: INSTALLATION,
+            state: "queued".into(),
+            created_at: super::rfc(now),
+            fallback_at: now + 120,
+            ..Default::default()
+        })
+        .await
+        .expect("the plan round is written");
+        let brief = Brief {
+            run_id: self.run_id.clone(),
+            round: PLAN_ROUND,
+            kind: RoundKind::Plan,
+            ticket_key: TICKET.into(),
+            ticket_title: "Keep the postcode when the address form re-renders".into(),
+            ticket_body: "The postcode field empties when the country changes.".into(),
+            repo: REPO.into(),
+            base_branch: "main".into(),
+            base_sha: self.gh.base_sha.clone(),
+            plan_summary: String::new(),
+            plan: Vec::new(),
+            fix: None,
+            answers: Vec::new(),
+            team_rules: Vec::new(),
+            scope: Vec::new(),
+            limits: Limits {
+                max_turns: 40,
+                wall_minutes: 10,
+                stall_minutes: 5,
+                model: String::new(),
+                fallback_models: Vec::new(),
+                commands: Vec::new(),
+            },
+            brain: Default::default(),
+            my_db: None,
+            plan_prompt: Some(PlanPrompt {
+                system: "You are the planning engineer for the larkspur/checkout repository."
+                    .into(),
+                ask: "Plan the change: keep the postcode when the country changes.".into(),
+                repos: vec![REPO.into()],
+            }),
+        };
+        t.put_blob(
+            &Tables::blob_key(TEAM, &self.run_id, PLAN_ROUND, "brief"),
+            &brief,
+        )
+        .await
+        .expect("the plan brief is kept");
+        t.set_run(
+            TEAM,
+            &self.run_id,
+            &[
+                ("plan_on", s_attr("mac")),
+                ("plan_reason", s_attr("mac_setting")),
+                ("plan_state", s_attr("waiting")),
+            ],
+        )
+        .await
+        .unwrap();
+        self.f.store.put(
+            "settings",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!("SETTINGS#MODEL_PROVIDER")),
+                ("heavy_model", json!("claude-opus-5-5")),
+                ("plan_model", json!("claude-fable-5-1")),
+            ],
+        );
+    }
+
+    /// The run's record as the run page reads it.
+    async fn run_item(
+        &self,
+    ) -> std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue> {
+        self.state
+            .dynamo
+            .get_item()
+            .table_name(&self.state.config.runs_table_name)
+            .key("team_id", s_attr(TEAM))
+            .key("run_id", s_attr(&self.run_id))
+            .send()
+            .await
+            .unwrap()
+            .item()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Priya's machine was last heard from an hour ago.
+    async fn machine_goes_offline(&self) {
+        let t = self.tables();
+        for d in t.devices(TEAM).await.unwrap() {
+            if d.person_id == USER {
+                self.state
+                    .dynamo
+                    .update_item()
+                    .table_name(&self.state.config.settings_table_name)
+                    .key("pk", s_attr(TEAM))
+                    .key(
+                        "sk",
+                        s_attr(&format!(
+                            "{}{}",
+                            common::local_runs::store::RUNNER_PREFIX,
+                            d.device_id
+                        )),
+                    )
+                    .update_expression("SET last_seen = :t")
+                    .expression_attribute_values(
+                        ":t",
+                        aws_sdk_dynamodb::types::AttributeValue::N(
+                            (super::now() - 3600).to_string(),
+                        ),
+                    )
+                    .send()
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    async fn plan_on(&self, on: &str) -> (u16, Value) {
+        let r = reqwest::Client::new()
+            .post(format!(
+                "{}/api/runs/{}/local/plan-on",
+                self.server, self.run_id
+            ))
+            .header(header::COOKIE, self.session_cookie())
+            .header("x-forwarded-for", "203.0.113.9")
+            .json(&json!({ "on": on }))
+            .send()
+            .await
+            .unwrap();
+        let code = r.status().as_u16();
+        (code, r.json().await.unwrap_or(Value::Null))
+    }
+}
+
+/// The plan round on Priya's machine, end to end with the real runner: it
+/// claims the plan round, runs Claude read-only on the team's planning
+/// model, streams its progress like any round, sends the plan back (secrets
+/// left out) and finishes; the server keeps the plan, says on the run where
+/// and with which model it was written, and hands the run back to the
+/// worker to go on from it. Nothing uploads and nothing lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plan_is_written_on_priyas_machine_end_to_end() {
+    use runner_api::plan_here::PLAN_ROUND;
+    require_runner();
+    let w = World::new("plan", "run_430", Edit::PlanRound).await;
+    w.seed_plan_round().await;
+    w.setup().await;
+    let states = w.daemon_once().await;
+    let running = position(&states, "running");
+    let checking = position(&states, "checking");
+    assert!(
+        running.is_some() && checking.is_some() && running < checking,
+        "the plan went running, then checking: {states:?}\n{}",
+        w.dump()
+    );
+
+    // The plan is kept for the worker, with no secret from the stream.
+    let plan: Value = w
+        .tables()
+        .blob(&Tables::blob_key(TEAM, &w.run_id, PLAN_ROUND, "plan"))
+        .await
+        .unwrap()
+        .expect("the plan is kept");
+    let text = plan["text"].as_str().unwrap_or("");
+    assert!(!text.trim().is_empty(), "{plan}");
+    for s in FIXTURE_SECRETS {
+        assert!(!text.contains(s), "the plan carries {s}");
+    }
+    assert!(!plan["folder"].as_str().unwrap_or("").is_empty(), "{plan}");
+
+    // The run page: where, with which model, and done.
+    let item = w.run_item().await;
+    let (models, place) = super::plan_on::run_facts(&item);
+    assert_eq!(place.on, "mac");
+    assert_eq!(place.state, "done");
+    assert!(!place.folder.is_empty());
+    assert_eq!(
+        models.planned_with, "claude-sonnet-4-5",
+        "the model Claude said it ran"
+    );
+    assert!(models.coded_with.is_empty(), "nothing was coded");
+
+    // Progress came on the same stream as a coding round: the start (with
+    // the team's planning model asked for), the checklist, the usage.
+    let events = w
+        .tables()
+        .events(TEAM, &w.run_id, PLAN_ROUND)
+        .await
+        .unwrap();
+    let got = kinds(&events);
+    for k in ["started", "plan_task", "usage"] {
+        assert!(
+            got.contains(k),
+            "no {k} summary: {got:?}\nmcp: {}\nargs: {}\n{}",
+            std::fs::read_to_string(w.out().join("mcp_answers.txt")).unwrap_or_default(),
+            std::fs::read_to_string(w.out().join("args.txt")).unwrap_or_default(),
+            w.dump()
+        );
+    }
+    let started = events
+        .iter()
+        .filter_map(|e| serde_json::to_value(e).ok())
+        .find(|v| v["kind"] == "started")
+        .unwrap();
+    assert_eq!(started["requested_model"], "claude-fable-5-1", "{started}");
+
+    // Claude ran read-only on the team's planning model.
+    let args = std::fs::read_to_string(w.out().join("args.txt")).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    let at = |flag: &str| args.iter().position(|a| *a == flag).map(|i| args[i + 1]);
+    assert_eq!(at("--model"), Some("claude-fable-5-1"), "{args:?}");
+    assert_eq!(at("--permission-mode"), Some("plan"), "{args:?}");
+
+    // The worker goes on from the plan; nothing uploads or lands, and a
+    // plan written here is not where the run's code started.
+    let sent = w.sent();
+    assert!(
+        sent.iter().any(|m| matches!(m, WorkerMessage::LocalTick(t)
+            if t.run_id == w.run_id
+                && t.tick == common::local_runs::Tick::ToCloud { reason: "plan_done".into() })),
+        "the worker is told to go on from the plan\n{}",
+        w.dump()
+    );
+    assert!(!sent
+        .iter()
+        .any(|m| matches!(m, WorkerMessage::LocalLand(_))));
+    assert!(!w.dump().contains("/upload"), "a plan uploads nothing");
+    assert!(w.record().await.origin_executor.is_empty());
+    w.check_no_secret_stored().await;
+}
+
+/// The Mac chosen for a run while it is offline: the server says so and
+/// offers CoderHelm instead of switching on its own; choosing CoderHelm
+/// then moves a plan that waited for the Mac to the cloud, for that reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offline_mac_is_said_and_the_cloud_offered_never_switched_silently() {
+    require_runner();
+    let w = World::new("planoff", "run_431", Edit::Plan).await;
+    w.setup().await;
+    w.machine_goes_offline().await;
+    // Before the plan: "Plan on my Mac instead" with the Mac offline.
+    let (code, body) = w.plan_on("mac").await;
+    assert_eq!(code, 409, "{body}");
+    assert_eq!(body["message"], "Your Mac is offline.");
+    assert_eq!(body["offer"], "cloud");
+    assert!(
+        !w.run_item().await.contains_key("plan_choice"),
+        "nothing switched"
+    );
+    // The plan round waiting for the offline Mac; "Plan on CoderHelm
+    // instead" sends it to the cloud with that reason.
+    w.seed_plan_round().await;
+    let (code, body) = w.plan_on("cloud").await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["on"], "cloud");
+    assert!(
+        w.sent().iter().any(|m| matches!(m, WorkerMessage::LocalTick(t)
+            if t.run_id == w.run_id
+                && t.tick == common::local_runs::Tick::ToCloud { reason: "override_cloud".into() })),
+        "{}",
+        w.dump()
+    );
+    // Once the plan is under way it doesn't move.
+    w.tables()
+        .set_run(TEAM, &w.run_id, &[("plan_state", s_attr("running"))])
+        .await
+        .unwrap();
+    let (code, body) = w.plan_on("cloud").await;
+    assert_eq!(code, 409, "{body}");
+    assert_eq!(body["message"], "The plan has started.");
+}
+
+/// "Plan on this Mac too" off, the plan folder and the models from the
+/// terminal land on the record the dashboard and the worker read, and the
+/// machine reports where its plans run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plan_choices_from_the_terminal_reach_the_record() {
+    require_runner();
+    let w = World::new("planset", "run_432", Edit::Plan).await;
+    w.f.store.put(
+        "repos",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!(format!("REPO#{REPO}"))),
+            ("repo_name", json!(REPO)),
+            ("enabled", json!(true)),
+        ],
+    );
+    {
+        let t = w.tables();
+        let before = t.settings_of(TEAM, USER).await.unwrap();
+        let fresh = PersonSettings {
+            repos: Vec::new(),
+            ..before.clone()
+        };
+        t.save_settings(TEAM, USER, &fresh, before.version)
+            .await
+            .unwrap();
+    }
+    let clone = w.home().join("code/checkout");
+    std::fs::create_dir_all(&clone).unwrap();
+    git(&clone, &["init", "-q"]);
+    git(
+        &clone,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/larkspur/checkout.git",
+        ],
+    );
+    w.setup().await;
+    let t = w.tables();
+    // On by default once the machine is set up with its runs here.
+    assert!(t.settings_of(TEAM, USER).await.unwrap().plan_here);
+    let run = |args: &[&str]| w.runner(args).spawn().unwrap();
+    // The clone, linked from its own folder.
+    let mut add = w.runner(&["add"]);
+    add.current_dir(&clone);
+    let out = wait(add.spawn().unwrap(), Duration::from_secs(30)).await;
+    assert_eq!(out.status, Some(0), "{} {}", out.stdout, out.stderr);
+    for args in [
+        &["settings", "set", "plan-here", "off"][..],
+        &["settings", "set", "plan-model", "claude-fable-5-1"][..],
+        &["settings", "set", "code-model", "team"][..],
+    ] {
+        let out = wait(run(args), Duration::from_secs(30)).await;
+        assert_eq!(
+            out.status,
+            Some(0),
+            "{args:?}: {} {}",
+            out.stdout,
+            out.stderr
+        );
+    }
+    let folder = w.home().join("code");
+    let out = wait(
+        run(&["settings", "set", "plan-folder", &folder.to_string_lossy()]),
+        Duration::from_secs(30),
+    )
+    .await;
+    assert_eq!(out.status, Some(0), "{} {}", out.stdout, out.stderr);
+    // The home folder is refused, never saved.
+    let home = w.home();
+    let out = wait(
+        run(&["settings", "set", "plan-folder", &home.to_string_lossy()]),
+        Duration::from_secs(30),
+    )
+    .await;
+    assert_ne!(out.status, Some(0), "{} {}", out.stdout, out.stderr);
+
+    let set = t.settings_of(TEAM, USER).await.unwrap();
+    assert!(!set.plan_here, "plan-here off reached the record");
+    assert_eq!(set.plan_model, "claude-fable-5-1");
+    assert!(set.code_model.is_empty() || set.code_model == "team");
+    let dev = t
+        .devices(TEAM)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|d| d.person_id == USER)
+        .unwrap()
+        .device_id;
+    assert_eq!(
+        set.plan_folder.get(&dev).map(String::as_str),
+        Some("~/code")
+    );
 }
 
 /// "Where work runs" end to end with the real runner: Larkspur routes

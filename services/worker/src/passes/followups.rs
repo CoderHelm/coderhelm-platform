@@ -732,6 +732,10 @@ pub async fn file(
     let line = settled_line(&drafts, &filed, &tracker);
     post_comment(state, github, msg, &comment).await;
     super::add_progress_note(state, &msg.team_id, run_id, &line).await;
+    // Each new ticket on its own line, with why and its link.
+    for n in ft::filed_notes(&drafts, &filed) {
+        super::add_progress_note(state, &msg.team_id, run_id, &n).await;
+    }
     let new = filed.iter().filter(|f| f.is_new()).count();
     let settled = Settled {
         drafts,

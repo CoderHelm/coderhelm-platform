@@ -348,6 +348,7 @@ mod tests {
             assignee_link: None,
             assignee_account: None,
             route_override: None,
+            plan_on: None,
             followup_of: None,
             after_merge: false,
             merged_note: None,

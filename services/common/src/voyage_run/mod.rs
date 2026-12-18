@@ -920,6 +920,7 @@ pub fn item_ticket(
         new_run_id: Some(run_id.to_string()),
         assignee_id,
         route_override: route_override.map(str::to_string),
+        plan_on: None,
         voyage_item: Some(voyage_item_ref(&v.id, &it.id)),
         ..Default::default()
     }

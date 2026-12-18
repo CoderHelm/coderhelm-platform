@@ -178,22 +178,30 @@ pub(crate) async fn to_cloud(
         reason.as_str(),
     )
     .await;
-    super::notice(
-        state,
-        team,
-        &rec.person,
-        Moment::MovedToCloud,
-        "moved_to_cloud",
-        &rec.ticket_key,
-        run_id,
-        rec.round,
-        // The machine's epoch: the runner's own "moved" notice, on the
-        // lease it lost, has the same key.
-        rec.lease.epoch,
-    )
-    .await;
     let kind = work.as_ref().map(Work::kind).unwrap_or(rec.kind);
+    // A plan round that ends is not a move: its plan goes on in the run.
+    if kind != RoundKind::Plan {
+        super::notice(
+            state,
+            team,
+            &rec.person,
+            Moment::MovedToCloud,
+            "moved_to_cloud",
+            &rec.ticket_key,
+            run_id,
+            rec.round,
+            // The machine's epoch: the runner's own "moved" notice, on the
+            // lease it lost, has the same key.
+            rec.lease.epoch,
+        )
+        .await;
+    }
     match kind {
+        // A plan round: the run goes on from the machine's plan, or the
+        // cloud plans it (`plan_here`).
+        RoundKind::Plan => {
+            super::plan_here::after_round(state, &t, team, run_id, &rec, reason).await;
+        }
         RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix => {
             super::fix_route::to_cloud(state, team, run_id, reason).await;
         }

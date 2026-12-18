@@ -1649,6 +1649,11 @@ pub struct Run {
     /// request or GitHub can't be read.
     #[schema(example = 2)]
     pub pr_review_comments: Option<u32>,
+    /// Which models planned and coded the run.
+    pub models: super::local_runs::plan_on::RunModels,
+    /// Where the run's plan is written (CoderHelm's cloud or the
+    /// assignee's own machine), and why.
+    pub plan_where: super::local_runs::plan_on::PlanWhere,
 }
 
 /// The public values a run's code generator was missing, as the API shows them.
@@ -2303,6 +2308,7 @@ pub(crate) fn run_of(
         codegen_env_missing,
         own_review,
     } = super::run_facts::of_item(item);
+    let (models, plan_where) = super::local_runs::plan_on::run_facts(item);
     Run {
         trigger: run_trigger::trigger(item, lookups),
         run_id: run_id.to_string(),
@@ -2436,6 +2442,8 @@ pub(crate) fn run_of(
         checks: None,
         pr_review: None,
         pr_review_comments: None,
+        models,
+        plan_where,
     }
 }
 
@@ -6950,6 +6958,8 @@ pub async fn get_model_provider(
             "api_key_masked": null,
             "primary_model": null,
             "heavy_model": null,
+            "plan_model": null,
+            "plan_model_default": common::plan_model::BEST,
             "deployment_provider": deployment_provider(),
         })));
     };
@@ -6988,6 +6998,10 @@ pub async fn get_model_provider(
         "primary_model": current(&primary_saved),
         "heavy_model": current(&heavy_saved),
         "review_model_route": review_model_route(saved("review_model_route").as_deref()),
+        // The planning model: null when the team hasn't chosen (the plan then
+        // runs on `plan_model_default`, the strongest model).
+        "plan_model": saved("plan_model").filter(|m| !m.trim().is_empty()).map(|m| common::model_ids::current(&m).to_string()),
+        "plan_model_default": common::plan_model::BEST,
         "retired_models": retired,
         "deployment_provider": deployment_provider(),
     })))
@@ -7103,6 +7117,7 @@ pub async fn update_model_provider(
             .cloned()
     };
     let review_route = review_route_to_save(&body, saved("review_model_route").as_deref())?;
+    let plan_model = plan_model_to_save(&body, saved("plan_model").as_deref())?;
 
     // On Bedrock the install's own role calls the model: only the model
     // choices are saved, with no key to check.
@@ -7118,6 +7133,7 @@ pub async fn update_model_provider(
             .item("primary_model", attr_s(primary_model))
             .item("heavy_model", attr_s(heavy_model))
             .item("review_model_route", attr_s(review_route))
+            .item("plan_model", attr_s(&plan_model))
             .item("updated_at", attr_s(&now))
             .send()
             .await
@@ -7141,7 +7157,10 @@ pub async fn update_model_provider(
     // 408, 429, 529) is retried and, if it lasts, reported as the service
     // being unavailable, not as a bad key.
     let client = reqwest::Client::new();
-    let models = models_in_use(primary_model, heavy_model, review_route);
+    let models = with_planning(
+        models_in_use(primary_model, heavy_model, review_route),
+        &plan_model,
+    );
     let checked = check_key(&models, |model: String| {
         let client = client.clone();
         let api_key = api_key.clone();
@@ -7196,6 +7215,7 @@ pub async fn update_model_provider(
         .item("primary_model", attr_s(primary_model))
         .item("heavy_model", attr_s(heavy_model))
         .item("review_model_route", attr_s(review_route))
+        .item("plan_model", attr_s(&plan_model))
         .item("updated_at", attr_s(&now));
     for (k, v) in common::model_key_seal::fields_for_save(&claims.team_id, &api_key, &now).await {
         put = put.item(k, attr_s(&v));
@@ -7229,7 +7249,9 @@ struct ModelUse {
 }
 
 /// The settings page's names for what each model does.
-const PRIMARY_USE: &str = "Planning & reviews";
+const PRIMARY_USE: &str = "Simple tickets & light steps";
+/// The planning model (`plan_model`; the strongest model when unset).
+const PLAN_USE: &str = "Planning";
 const HEAVY_USE: &str = "Writing code";
 /// Reviews on the route they were measured on (no setting of their own).
 const REVIEWS_USE: &str = "Reviews";
@@ -7252,6 +7274,85 @@ fn models_in_use(primary: &str, heavy: &str, review_route: &str) -> Vec<ModelUse
         add(common::rewards::models::MEASURED_LIGHT_MODEL, REVIEWS_USE);
     }
     out
+}
+
+/// The models a team's settings call with the planning model too: the
+/// one it chose, else the strongest (what plans run on).
+fn with_planning(mut models: Vec<ModelUse>, plan_model: &str) -> Vec<ModelUse> {
+    let m = common::plan_model::chosen(Some(plan_model));
+    if !models.iter().any(|u| u.model == m) {
+        models.push(ModelUse {
+            model: m,
+            used_by: PLAN_USE,
+        });
+    }
+    models
+}
+
+/// The planning model a save keeps: the one in the request (`""` for the
+/// default, an id a team may pick; anything else is refused), else the one
+/// saved before, so a client that doesn't know the field never resets it.
+fn plan_model_to_save(body: &Value, saved: Option<&str>) -> Result<String, StatusCode> {
+    match body.get("plan_model") {
+        None => Ok(saved.unwrap_or("").to_string()),
+        Some(Value::Null) => Ok(String::new()),
+        Some(v) => {
+            let m = v.as_str().ok_or(StatusCode::BAD_REQUEST)?.trim();
+            if m.is_empty() || common::model_ids::is_selectable(m) {
+                Ok(m.to_string())
+            } else {
+                Err(StatusCode::BAD_REQUEST)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod plan_model_setting_tests {
+    use super::*;
+
+    #[test]
+    fn the_planning_model_is_its_own_setting_and_kept_when_a_save_leaves_it_out() {
+        let none = json!({"primary_model": "claude-sonnet-5-5", "heavy_model": "claude-opus-5-5"});
+        assert_eq!(plan_model_to_save(&none, None), Ok(String::new()));
+        assert_eq!(
+            plan_model_to_save(&none, Some("claude-fable-5-1")),
+            Ok("claude-fable-5-1".to_string())
+        );
+        let fable = json!({"plan_model": "claude-fable-5-1"});
+        assert_eq!(
+            plan_model_to_save(&fable, None),
+            Ok("claude-fable-5-1".to_string())
+        );
+        let back = json!({"plan_model": ""});
+        assert_eq!(
+            plan_model_to_save(&back, Some("claude-fable-5-1")),
+            Ok(String::new())
+        );
+        let bad = json!({"plan_model": "gpt-9"});
+        assert_eq!(plan_model_to_save(&bad, None), Err(StatusCode::BAD_REQUEST));
+    }
+
+    #[test]
+    fn the_key_is_checked_against_the_planning_model_too() {
+        let m = with_planning(
+            models_in_use("claude-sonnet-5-5", "claude-opus-5-5", "strongest"),
+            "claude-fable-5-1",
+        );
+        assert_eq!(
+            m.last(),
+            Some(&ModelUse {
+                model: "claude-fable-5-1".into(),
+                used_by: PLAN_USE
+            })
+        );
+        // Unset: plans run on the strongest, already checked as the heavy.
+        let m = with_planning(
+            models_in_use("claude-sonnet-5-5", "claude-opus-5-5", "strongest"),
+            "",
+        );
+        assert_eq!(m.len(), 2);
+    }
 }
 
 /// A model other than the primary that didn't answer for the key: the

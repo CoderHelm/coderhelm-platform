@@ -136,7 +136,8 @@ fn the_careful_plan_passes_and_the_test_comes_first() {
     assert_eq!(d.questions.len(), 1);
     assert!(d.questions[0]
         .starts_with("Should rounding be half up or half even? Proposed default: half up"));
-    assert!(d.questions[0].contains("I am building the default now"));
+    assert!(d.questions[0].contains("Without an answer CoderHelm builds the default"));
+    assert!(!d.questions[0].contains("I am building"));
 
     // The reproducing test is the first task, so it is the first commit.
     let test = d.habits.repro.test.clone();
