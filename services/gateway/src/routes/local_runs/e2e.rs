@@ -2802,3 +2802,132 @@ async fn plan_choices_from_the_terminal_reach_the_record() {
         Some("~/code")
     );
 }
+
+/// "Where work runs" end to end with the real runner: Larkspur routes
+/// security fixes to Priya's machine. Priya runs none of her own tickets
+/// there, and allows security fixes as team work from the terminal
+/// (`coderhelm settings set team-work security`). The security fix's round,
+/// written as the worker's team hand-off writes it, is offered to that
+/// machine only, claimed and run with the same sandbox, profile and checks
+/// as her own tickets, and the run says it is team work and who routed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_security_fix_routed_as_team_work_runs_on_the_consenting_machine_end_to_end() {
+    use runner_api::team_work::WorkKind;
+    require_runner();
+    let w = World::new("teamwork", "run_sec_7", Edit::Plan).await;
+    w.setup().await;
+    let t = w.tables();
+    let device = t
+        .devices(TEAM)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|d| d.person_id == USER && d.active())
+        .expect("Priya's machine is enrolled")
+        .device_id;
+
+    // Her own tickets off: only team work may come here now.
+    let mut set = t.settings_of(TEAM, USER).await.unwrap();
+    let v = set.version;
+    set.on = false;
+    t.save_settings(TEAM, USER, &set, v).await.unwrap();
+    // Consent from the terminal, for this machine only.
+    let out = wait(
+        w.runner(&["settings", "set", "team-work", "security"])
+            .spawn()
+            .unwrap(),
+        Duration::from_secs(30),
+    )
+    .await;
+    assert_eq!(out.status, Some(0), "{} {}", out.stdout, out.stderr);
+    let set = t.settings_of(TEAM, USER).await.unwrap();
+    assert!(!set.on);
+    assert_eq!(
+        set.team_work.get(&device),
+        Some(&vec![WorkKind::Security]),
+        "{:?}",
+        set.team_work
+    );
+    let out = wait(
+        w.runner(&["settings", "--json"]).spawn().unwrap(),
+        Duration::from_secs(30),
+    )
+    .await;
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["choices"]["team_work"], json!(["security"]));
+
+    // The admin who routed it, and the round as the team hand-off writes it.
+    w.f.store.put(
+        "users",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!("USER#alex")),
+            ("email", json!("alex.kim@larkspur.example")),
+            ("name", json!("Alex Kim")),
+            ("role", json!("admin")),
+            ("status", json!("active")),
+        ],
+    );
+    let what = "Bump lodash to 4.17.21 [SECURITY]";
+    let line = runner_api::team_work::line(WorkKind::Security, what, "Alex Kim");
+    let mut round = t.work(TEAM, USER, &w.run_id).await.unwrap().unwrap();
+    round.team_kind = Some(WorkKind::Security);
+    round.team_line = line.clone();
+    round.target_device = device.clone();
+    round.late_reason = Some(common::local_runs::team_route::LATE_REASON);
+    t.put_work(&round).await.unwrap();
+    t.set_route(
+        TEAM,
+        &w.run_id,
+        Executor::Local,
+        RouteReason::TeamMachine,
+        Some(LocalState::Queued),
+    )
+    .await
+    .unwrap();
+    t.set_run(
+        TEAM,
+        &w.run_id,
+        &[
+            ("team_kind", s_attr("security")),
+            ("team_what", s_attr(what)),
+            ("team_by", s_attr("Alex Kim")),
+            ("team_by_id", s_attr("USER#alex")),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let states = w.daemon_once().await;
+    let offered = position(&states, "offered");
+    let running = position(&states, "running");
+    let checking = position(&states, "checking");
+    assert!(
+        offered.is_some() && running.is_some() && checking.is_some(),
+        "team work went offered, running, checking with her own tickets off: {states:?}\n{}",
+        w.dump()
+    );
+    let rec = w.record().await;
+    assert_eq!(rec.executor, Executor::Local);
+    assert_eq!(rec.route_reason, Some(RouteReason::TeamMachine));
+    assert_eq!(rec.device, device, "the routed machine took it");
+    assert_eq!(rec.person, USER, "it runs as its owner's, on her plan");
+    assert_eq!(rec.team_kind, Some(WorkKind::Security));
+    assert_eq!(rec.team_line().as_deref(), Some(line.as_str()));
+    // Its asks go to Priya, and the admin who routed it hears of them.
+    assert_eq!(
+        super::asks::team_admin_to_tell(&rec, USER),
+        Some("USER#alex")
+    );
+    // The same landing as her own tickets: checked on the server first.
+    assert!(
+        w.sent()
+            .iter()
+            .any(|m| matches!(m, WorkerMessage::LocalLand(l) if l.run_id == w.run_id)),
+        "the landing is queued\n{}",
+        w.dump()
+    );
+    w.check_clone();
+    w.check_claude_saw();
+    w.check_no_secret_stored().await;
+}

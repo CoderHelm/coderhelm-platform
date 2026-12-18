@@ -33,6 +33,11 @@ pub struct Choices {
     /// moment on.
     pub notifications: bool,
     pub local_review: bool,
+    /// "Run team work here": the kinds of team work an admin may route to
+    /// this machine. Off (empty) unless the person turns it on: it uses
+    /// their own Claude plan.
+    #[serde(default)]
+    pub team_work: Vec<crate::team_work::WorkKind>,
     /// "Plan on this Mac too" (`crate::plan_here`).
     #[serde(default = "yes")]
     pub plan_here: bool,
@@ -72,6 +77,7 @@ impl Choices {
             pause_on_low_battery: set.pause_on_low_battery,
             notifications,
             local_review: set.local_review,
+            team_work: Vec::new(),
             plan_here: set.plan_here,
             plan_folder: String::new(),
             plan_model: set.plan_model.clone(),
@@ -81,8 +87,15 @@ impl Choices {
 
     /// The choices as `device_id` sees them: its own plan folder too.
     pub fn of_device(set: &PersonSettings, notifications: bool, device_id: &str) -> Choices {
+        Choices::on_machine(set, notifications, device_id)
+    }
+
+    /// The choices as `device` sees them: its "Run team work here" and its
+    /// plan folder.
+    pub fn on_machine(set: &PersonSettings, notifications: bool, device: &str) -> Choices {
         Choices {
-            plan_folder: set.plan_folder.get(device_id).cloned().unwrap_or_default(),
+            team_work: set.team_work.get(device).cloned().unwrap_or_default(),
+            plan_folder: set.plan_folder.get(device).cloned().unwrap_or_default(),
             ..Choices::of(set, notifications)
         }
     }
@@ -120,6 +133,10 @@ pub struct ChoicesPatch {
     pub plan_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_model: Option<String>,
+    /// "Run team work here" on the machine that sends the patch: the kinds
+    /// allowed there (empty: off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_work: Option<Vec<crate::team_work::WorkKind>>,
     /// Repositories to add to the picked list (kept in its order, no
     /// repeats).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -169,6 +186,13 @@ impl ChoicesPatch {
         {
             return Some("That folder can't be used.");
         }
+        if self
+            .team_work
+            .as_ref()
+            .is_some_and(|k| k.len() > crate::team_work::WorkKind::ALL.len())
+        {
+            return Some("One entry per kind of team work.");
+        }
         if self.add_repos.len() + self.remove_repos.len() > 100 {
             return Some("At most 100 repositories at once.");
         }
@@ -183,8 +207,26 @@ impl ChoicesPatch {
         None
     }
 
+    /// Changes `set` as the machine `device` asked (its "Run team work
+    /// here" included).
+    pub fn apply_on(&self, set: &mut PersonSettings, device: &str) {
+        // The plan folder is this machine's own too.
+        self.apply_for(set, device);
+        if let Some(k) = &self.team_work {
+            let mut k = k.clone();
+            k.sort();
+            k.dedup();
+            if k.is_empty() {
+                set.team_work.remove(device);
+            } else {
+                set.team_work.insert(device.to_string(), k);
+            }
+        }
+    }
+
     /// Changes `set` (everything but notifications, which live in the
-    /// person's notification choices).
+    /// person's notification choices, and "Run team work here", which is
+    /// per machine: [`ChoicesPatch::apply_on`]).
     pub fn apply(&self, set: &mut PersonSettings) {
         if let Some(v) = self.on {
             set.on = v;
@@ -298,6 +340,8 @@ pub enum Kind {
     Folder,
     /// A model id, or `team`.
     Model,
+    /// `off`, `all`, or kinds of team work (`security,alert`).
+    Kinds,
 }
 
 /// One choice, with the name the CLI uses and the words the dashboard
@@ -393,6 +437,12 @@ pub const SETTINGS: &[Setting] = &[
         help: "The model coding here uses: team (your team's coding model) or a model id like claude-opus-5-5.",
         kind: Kind::Model,
     },
+    Setting {
+        key: "team-work",
+        label: "Run team work here",
+        help: crate::team_work::NOTICE,
+        kind: Kind::Kinds,
+    },
 ];
 
 /// The setting called `key` (an underscore works as a dash).
@@ -429,6 +479,7 @@ pub fn value_words(c: &Choices, key: &str) -> String {
         }
         "plan-model" => model_words(&c.plan_model),
         "code-model" => model_words(&c.code_model),
+        "team-work" => crate::team_work::kinds_words(&c.team_work),
         _ => String::new(),
     }
 }
@@ -513,6 +564,7 @@ pub fn parse(key: &str, value: &str) -> Result<ChoicesPatch, String> {
                 _ => p.code_model = m,
             }
         }
+        Kind::Kinds => p.team_work = Some(crate::team_work::parse_kinds(value)?),
     }
     Ok(p)
 }
@@ -535,6 +587,7 @@ pub fn diff(from: &Choices, to: &Choices) -> ChoicesPatch {
         plan_folder: (from.plan_folder != to.plan_folder).then(|| to.plan_folder.clone()),
         plan_model: (from.plan_model != to.plan_model).then(|| to.plan_model.clone()),
         code_model: (from.code_model != to.code_model).then(|| to.code_model.clone()),
+        team_work: (from.team_work != to.team_work).then(|| to.team_work.clone()),
         add_repos: to
             .repos
             .iter()
@@ -561,6 +614,41 @@ mod tests {
         assert_eq!(c.slots, 1);
         assert!(!c.accept_voyage_items, "teammates' items ask by default");
         assert!(c.repos.is_empty());
+    }
+
+    #[test]
+    fn team_work_is_off_by_default_and_set_per_machine() {
+        assert!(
+            Choices::default().team_work.is_empty(),
+            "off: it uses their plan"
+        );
+        let p = parse("team-work", "security,alerts").unwrap();
+        assert_eq!(
+            p.team_work,
+            Some(vec![
+                crate::team_work::WorkKind::Security,
+                crate::team_work::WorkKind::Alert
+            ])
+        );
+        let mut set = PersonSettings::default();
+        p.apply_on(&mut set, "dev-desk");
+        let on_desk = Choices::on_machine(&set, true, "dev-desk");
+        assert_eq!(value_words(&on_desk, "team-work"), "security,alert");
+        assert!(Choices::on_machine(&set, true, "dev-laptop")
+            .team_work
+            .is_empty());
+        // A patch without it leaves it; off clears this machine only.
+        ChoicesPatch::default().apply_on(&mut set, "dev-desk");
+        assert_eq!(set.team_work.len(), 1);
+        parse("team-work", "off")
+            .unwrap()
+            .apply_on(&mut set, "dev-desk");
+        assert!(set.team_work.is_empty());
+        assert!(parse("team-work", "bogus").is_err());
+        // Setup's diff carries it.
+        let d = diff(&Choices::default(), &on_desk);
+        assert_eq!(d.team_work, Some(on_desk.team_work.clone()));
+        assert!(setting("team-work").unwrap().help.contains("Claude plan"));
     }
 
     #[test]

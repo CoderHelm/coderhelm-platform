@@ -836,7 +836,12 @@ pub const CAPABILITIES: &[Capability] = &[
 
         short_label: "Manage local runs",
         min_role: "admin",
-        handlers: &["local_runs::dash::save_policy", "local_runs::dash::kill"],
+        handlers: &[
+            "local_runs::dash::save_policy",
+            "local_runs::dash::kill",
+            "local_runs::dash::work_routes_get",
+            "local_runs::dash::work_routes_save",
+        ],
     },
     Capability {
         key: "learning",

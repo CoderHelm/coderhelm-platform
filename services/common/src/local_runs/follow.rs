@@ -351,6 +351,18 @@ pub fn cloud_why(reason: RouteReason, person: &str) -> Option<String> {
         RouteReason::AssignedByOther => {
             format!("someone else assigned it, and {person} hasn't taken it yet")
         }
+        RouteReason::KindCloud => "the team runs this kind of work in the cloud".to_string(),
+        RouteReason::TeamMachineOffline => format!("{person}'s machine was offline"),
+        RouteReason::TeamMachineBusy => format!("{person}'s machine was busy"),
+        RouteReason::TeamMachinePaused => format!("{person} paused their machine"),
+        RouteReason::TeamMachineNoRepo => {
+            format!("{person}'s machine doesn't have the repository ready")
+        }
+        RouteReason::TeamMachineNotReady => format!("{person}'s machine wasn't ready"),
+        RouteReason::TeamMachineNoConsent => {
+            format!("{person} doesn't run this kind of team work")
+        }
+        RouteReason::TeamMachineGone => "the team's machine was removed".to_string(),
         _ => return None,
     })
 }

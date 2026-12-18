@@ -132,6 +132,10 @@ Two settings on Your machine, both on by default, keep a run going while you wor
 - `coderhelm pause` stops taking tickets; new ones run in CoderHelm's cloud. `coderhelm resume` takes them again.
 - `coderhelm status` shows what is running and whether each repository is ready.
 
+## Team work on a machine
+
+An admin can route a kind of work that has no assignee (security fixes, AWS vulnerabilities, alerts, flaky tests, maintenance) to one machine of the team, in Settings, Local runs, **Where work runs**. Only kinds the machine's owner allows can go there, because they run on that person's Claude plan: `coderhelm settings set team-work security,alert`, letter `g` in setup, or **Run team work here** on Your machine. It is off by default. Team work runs with the same sandbox and checks as the owner's own tickets. When the machine is offline, busy, paused or doesn't have the repo, the run goes to CoderHelm's cloud and the run page says why.
+
 ## Take a run over, and give it back
 
 On a running run, **Take over on my machine** on the run page, or `coderhelm takeover <ticket>`, stops Claude at its next check-in and keeps the run's copy on your machine with the work so far, opens it in your editor and shows the command that resumes Claude there. CoderHelm writes nothing for the run while you have it. **Give it back**, or `coderhelm giveback <ticket>`, sends everything in the copy, committed or not, through the same secret check as any upload, and CoderHelm goes on from your changes.

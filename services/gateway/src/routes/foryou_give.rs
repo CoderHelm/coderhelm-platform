@@ -63,10 +63,13 @@ async fn own_ticket(
         return Err(refuse(StatusCode::BAD_REQUEST, "That isn't a Jira key."));
     }
     let user = user_of(claims);
-    let Some(account) = super::foryou_link::proven_jira(state, &claims.team_id, &user).await else {
-        return Err(refuse(
+    let proof = crate::identity::jira_proof(state, &claims.team_id, &user).await;
+    let Some(account) = proof.proven().map(str::to_string) else {
+        // Only the ticket's own assignee gives it: the answer says how to
+        // prove it, and the sheet does that in place.
+        return Err((
             StatusCode::CONFLICT,
-            "Link your Jira account first (Connect Jira on the For you page).",
+            Json(crate::identity::needs_proof_for(state, &claims.team_id, &proof).await),
         ));
     };
     let r = reads(state, claims, Some(&account), false).await;
@@ -219,7 +222,9 @@ pub struct GiveBody {
     #[serde(default)]
     pub start_now: bool,
     /// Where this one ticket runs: `local` (its assignee's machine, only
-    /// the assignee may pick it) or `cloud`. Absent: the usual rule.
+    /// the assignee may pick it), `cloud`, or `machine:<device id>` (one
+    /// machine of the team: an admin's pick, or the machine's owner's, with
+    /// its owner's consent). Absent: the team's "Where work runs".
     #[serde(default, rename = "where")]
     pub run_where: Option<String>,
     /// Where this ticket's plan is written: `mac` (its assignee's machine,
@@ -241,10 +246,28 @@ pub async fn give(
     if body
         .run_where
         .as_deref()
-        .is_some_and(|w| !matches!(w, "local" | "cloud"))
+        .is_some_and(|w| !matches!(w, "local" | "cloud") && !w.starts_with("machine:"))
     {
-        return Err(refuse(StatusCode::BAD_REQUEST, "Where is local or cloud."));
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "Where is local, cloud, or machine:<machine id>.",
+        ));
     }
+    // One machine for this run: checked now (the giver's own ticket is
+    // assigned work).
+    let run_where = match body.run_where.as_deref() {
+        Some(w) => Some(
+            super::local_runs::where_for(
+                &state,
+                &claims,
+                w,
+                runner_api::team_work::WorkKind::Assigned,
+            )
+            .await
+            .map_err(|why| refuse(StatusCode::BAD_REQUEST, &why))?,
+        ),
+        None => None,
+    };
     if body
         .plan_on
         .as_deref()
@@ -361,13 +384,13 @@ pub async fn give(
     };
     // The one-off choice of where it runs, read when its Jira event starts
     // the run (the ticket is the giver's own: they are its assignee).
-    if body.run_where.is_some() || body.plan_on.is_some() {
+    if run_where.is_some() || body.plan_on.is_some() {
         super::local_runs::remember_give_route(
             &state,
             team,
             &key,
             &claims.sub,
-            body.run_where.as_deref().unwrap_or(""),
+            run_where.as_deref().unwrap_or(""),
             body.plan_on.as_deref(),
         )
         .await;

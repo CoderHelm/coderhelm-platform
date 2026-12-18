@@ -6,6 +6,7 @@ pub mod aws_error;
 pub mod call_clock;
 /// DynamoDB's reserved words, and a check that no expression names one bare.
 pub mod dynamo_names;
+pub mod identity;
 
 /// A repository's generated agent file: which files shape it, when a push
 /// makes it stale, and when the sweep writes it again by itself.

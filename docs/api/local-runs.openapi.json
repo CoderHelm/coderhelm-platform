@@ -1566,6 +1566,86 @@
         }
       }
     },
+    "/api/local-runs/work-routes": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/local-runs/work-routes` (admins): \"Where work runs\", one row\nper kind of work, and the machines whose owners allow team work.",
+        "operationId": "work_routes_get",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkRoutes"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`PUT /api/local-runs/work-routes` (admins): save \"Where work runs\". A\nmachine is refused unless its owner allows that kind of team work on it.",
+        "operationId": "work_routes_save",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkRoutesSave"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkRoutes"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/local-runs/kill": {
       "post": {
         "tags": [
@@ -3460,6 +3540,13 @@
           "local_review": {
             "type": "boolean"
           },
+          "team_work": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkKind"
+            },
+            "description": "\"Run team work here\": the kinds of team work an admin may route to\nthis machine. Off (empty) unless the person turns it on: it uses\ntheir own Claude plan."
+          },
           "plan_here": {
             "type": "boolean",
             "description": "\"Plan on this Mac too\" (`crate::plan_here`)."
@@ -3563,6 +3650,16 @@
               "string",
               "null"
             ]
+          },
+          "team_work": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/WorkKind"
+            },
+            "description": "\"Run team work here\" on the machine that sends the patch: the kinds\nallowed there (empty: off)."
           },
           "add_repos": {
             "type": "array",
@@ -5406,6 +5503,44 @@
           "setup_used"
         ]
       },
+      "KindRoute": {
+        "type": "object",
+        "description": "One row of the table: where `kind` runs.",
+        "properties": {
+          "kind": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WorkKind"
+              }
+            ]
+          },
+          "place": {
+            "$ref": "#/components/schemas/Place"
+          },
+          "device_id": {
+            "type": "string",
+            "description": "The machine, when `place` is `machine`."
+          },
+          "person_id": {
+            "type": "string",
+            "description": "The machine's owner (filled in by the server on save)."
+          },
+          "set_by": {
+            "type": "string",
+            "description": "The admin who chose it, as the run page names them (filled in by\nthe server on save)."
+          },
+          "set_by_id": {
+            "type": "string",
+            "description": "Their user id, for the notification when a run asks."
+          },
+          "set_at": {
+            "type": "string"
+          }
+        }
+      },
       "LearningFinding": {
         "type": "object",
         "required": [
@@ -5927,6 +6062,13 @@
             "format": "int32",
             "description": "The most a round's evidence may weigh, in MB (0 to 20; 0 takes\nnone).",
             "minimum": 0
+          },
+          "work_routes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/KindRoute"
+            },
+            "description": "\"Where work runs\": for each kind of work, CoderHelm's cloud, the\nassignee's machine or one machine of the team\n(`crate::team_work`). A kind with no row runs where it did before."
           }
         }
       },
@@ -6102,6 +6244,46 @@
           "plan_folder": {
             "type": "string",
             "description": "Where plans run on this machine, as the person reads it (`~/code`),\nfrom its last heartbeat (`poll::PollRequest::plan_folder`)."
+          },
+          "team_work": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkKind"
+            },
+            "description": "\"Run team work here\": the kinds of team work its owner allows on\nit. Empty: none, and it can't be picked in \"Where work runs\"."
+          }
+        }
+      },
+      "MachineChoice": {
+        "type": "object",
+        "description": "A machine of the team, as the picker lists it.",
+        "required": [
+          "device_id",
+          "machine_name",
+          "person_name",
+          "state",
+          "team_work"
+        ],
+        "properties": {
+          "device_id": {
+            "type": "string"
+          },
+          "machine_name": {
+            "type": "string"
+          },
+          "person_name": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "description": "`ready`, `offline`, `paused`, `not_ready`."
+          },
+          "team_work": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkKind"
+            },
+            "description": "The kinds its owner allows here: only these can be picked."
           }
         }
       },
@@ -6543,6 +6725,17 @@
           "link": {
             "type": "string",
             "description": "The run's signed-in page (an \"ask before starting\" notification\nopens it)."
+          },
+          "team_kind": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WorkKind",
+                "description": "Team work an admin routed to this machine (\"Where work runs\"): its\nkind. Claimed only while the person allows that kind here\n([`PersonState::team_work`]), even with their own tickets off."
+              }
+            ]
           }
         }
       },
@@ -6821,6 +7014,10 @@
           "code_model": {
             "type": "string",
             "description": "The model coding on this person's machine runs on; empty or `team`:\nthe team's coding model."
+          },
+          "team_work": {
+            "$ref": "#/components/schemas/BTreeMap",
+            "description": "\"Run team work here\": per machine (device id), the kinds of team\nwork an admin may route to it (`crate::team_work`). It runs on the\nperson's own Claude plan, so it is off unless they turn it on."
           }
         }
       },
@@ -6937,8 +7134,24 @@
           "plan_folder": {
             "type": "string",
             "description": "This machine's plan folder as the person chose it (`~/code`);\nempty: the runner picks it (`crate::plan_here::pick_folder`)."
+          },
+          "team_work": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkKind"
+            },
+            "description": "\"Run team work here\": the kinds of team work the person allows on\nthis machine (`crate::team_work`). Empty: none."
           }
         }
+      },
+      "Place": {
+        "type": "string",
+        "description": "Where a kind of work runs.",
+        "enum": [
+          "cloud",
+          "assignee",
+          "machine"
+        ]
       },
       "Placement": {
         "type": "object",
@@ -8514,8 +8727,72 @@
           "origin_machine_busy_cloud",
           "reassigned",
           "assigned_by_other",
-          "handed_back"
+          "handed_back",
+          "kind_cloud",
+          "team_machine",
+          "team_machine_offline",
+          "team_machine_busy",
+          "team_machine_paused",
+          "team_machine_no_repo",
+          "team_machine_not_ready",
+          "team_machine_no_consent",
+          "team_machine_gone"
         ]
+      },
+      "RowView": {
+        "type": "object",
+        "description": "One kind's row, as the table shows it.",
+        "required": [
+          "label",
+          "place",
+          "has_assignee",
+          "default"
+        ],
+        "properties": {
+          "kind": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WorkKind"
+              }
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "place": {
+            "$ref": "#/components/schemas/Place"
+          },
+          "has_assignee": {
+            "type": "boolean",
+            "description": "The kind has an assignee (\"The assignee's machine\" is a choice)."
+          },
+          "default": {
+            "type": "boolean",
+            "description": "The team never chose: the default."
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "machine_name": {
+            "type": "string"
+          },
+          "person_name": {
+            "type": "string"
+          },
+          "set_by": {
+            "type": "string"
+          },
+          "set_at": {
+            "type": "string"
+          },
+          "problem": {
+            "type": "string",
+            "description": "Why runs of this kind go to the cloud now instead of the machine\n(its owner turned the kind off, it was removed); empty when fine."
+          }
+        }
       },
       "RunLocal": {
         "type": "object",
@@ -8662,6 +8939,17 @@
                 "description": "Where the run codes and why, for the top of the run page."
               }
             ]
+          },
+          "team": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TeamRun",
+                "description": "Team work an admin routed (\"Where work runs\"): its kind, and the\nline \"Team work: Security fix for ..., routed by Alex Kim\"."
+              }
+            ]
           }
         }
       },
@@ -8710,6 +8998,10 @@
           },
           "ticket_key": {
             "type": "string"
+          },
+          "team": {
+            "type": "string",
+            "description": "Team work an admin routed here: \"Team work: Security fix for ...,\nrouted by ...\". Empty for the person's own tickets."
           }
         }
       },
@@ -9922,6 +10214,25 @@
           }
         }
       },
+      "TeamRun": {
+        "type": "object",
+        "description": "A run that is team work, as its run page says it.",
+        "required": [
+          "kind",
+          "line"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/WorkKind"
+          },
+          "line": {
+            "type": "string"
+          },
+          "routed_by": {
+            "type": "string"
+          }
+        }
+      },
       "TeamSide": {
         "type": "object",
         "description": "The team's side, as the person's card needs it.",
@@ -10431,6 +10742,58 @@
           "member_removed",
           "local_runs_off"
         ]
+      },
+      "WorkKind": {
+        "type": "string",
+        "description": "A kind of work CoderHelm starts.",
+        "enum": [
+          "assigned",
+          "unassigned",
+          "security",
+          "aws_vulnerability",
+          "alert",
+          "flaky_test",
+          "ci_and_review",
+          "maintenance",
+          "voyage"
+        ]
+      },
+      "WorkRoutes": {
+        "type": "object",
+        "description": "`GET /api/local-runs/work-routes`: every kind's row as it stands, and\nthe machines an admin may pick.",
+        "required": [
+          "rows",
+          "machines"
+        ],
+        "properties": {
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RowView"
+            }
+          },
+          "machines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MachineChoice"
+            }
+          }
+        }
+      },
+      "WorkRoutesSave": {
+        "type": "object",
+        "description": "`PUT /api/local-runs/work-routes`: the rows to save (kinds left out run\nwhere they run by default).",
+        "required": [
+          "rows"
+        ],
+        "properties": {
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/KindRoute"
+            }
+          }
+        }
       }
     }
   },

@@ -160,6 +160,22 @@ pub struct Offer {
     /// opens it).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub link: String,
+    /// Team work an admin routed to this machine ("Where work runs"): its
+    /// kind. Claimed only while the person allows that kind here
+    /// ([`PersonState::team_work`]), even with their own tickets off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_kind: Option<crate::team_work::WorkKind>,
+}
+
+impl Offer {
+    /// The machine may claim it under the person's choices: their own
+    /// tickets with "Run my tickets" on, team work with its kind allowed.
+    pub fn allowed_by(&self, person: &PersonState) -> bool {
+        match self.team_kind {
+            Some(k) => person.team_work.contains(&k),
+            None => person.on,
+        }
+    }
 }
 
 /// What the server says about one held run.
@@ -343,4 +359,8 @@ pub struct PersonState {
     /// empty: the runner picks it (`crate::plan_here::pick_folder`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub plan_folder: String,
+    /// "Run team work here": the kinds of team work the person allows on
+    /// this machine (`crate::team_work`). Empty: none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub team_work: Vec<crate::team_work::WorkKind>,
 }

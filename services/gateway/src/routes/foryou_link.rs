@@ -126,44 +126,6 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// The Jira account this user is linked to, if any, by any method: enough to
-/// show their sprint, never to act (see [`proven_jira`]).
-pub async fn linked_jira(state: &AppState, team: &str, user: &str) -> Option<String> {
-    link_of(state, team, user).await.map(|(a, _)| a)
-}
-
-/// The Jira account this user proved is theirs with the signed code. Only
-/// this one opens actions (starting runs, the needs list); a match or a pick
-/// is enough to show a sprint and nothing more.
-pub async fn proven_jira(state: &AppState, team: &str, user: &str) -> Option<String> {
-    link_of(state, team, user)
-        .await
-        .filter(|(_, m)| m.is_proof())
-        .map(|(a, _)| a)
-}
-
-/// The Jira account this user is linked to and how it was linked.
-pub async fn link_of(
-    state: &AppState,
-    team: &str,
-    user: &str,
-) -> Option<(String, foryou::LinkMethod)> {
-    let user = user.strip_prefix("USER#").unwrap_or(user);
-    let item = state
-        .dynamo
-        .get_item()
-        .table_name(&state.config.settings_table_name)
-        .key("pk", s(team))
-        .key("sk", s(&foryou::jira_link_sk(user)))
-        .consistent_read(true)
-        .send()
-        .await
-        .ok()?
-        .item?;
-    let account = Some(get_s(&item, "account_id")).filter(|a| foryou::valid_account_id(a))?;
-    Some((account, foryou::LinkMethod::parse(&get_s(&item, "method"))))
-}
-
 /// The person's link, made automatically when they have none and exactly one
 /// Jira user fits. Answers the account, how it was linked, and a Jira user
 /// that fits them and someone else (nobody is linked then).
@@ -172,7 +134,7 @@ pub async fn linked_or_matched(
     claims: &Claims,
     user: &str,
 ) -> (Option<String>, String, Option<(String, String)>) {
-    if let Some((a, m)) = link_of(state, &claims.team_id, user).await {
+    if let Some((a, m)) = crate::identity::link_of(state, &claims.team_id, user).await {
         return (Some(a), m.as_str().to_string(), None);
     }
     let seen = seen_jira_users(state, &claims.team_id).await;
@@ -303,7 +265,7 @@ pub async fn unlink(
     Extension(claims): Extension<Claims>,
 ) -> Result<Json<Value>, StatusCode> {
     let user = user_of(&claims);
-    let account = linked_jira(&state, &claims.team_id, &user).await;
+    let account = crate::identity::linked_jira(&state, &claims.team_id, &user).await;
     let table = &state.config.settings_table_name;
     state
         .dynamo
@@ -326,7 +288,7 @@ pub async fn unlink(
 }
 
 /// Takes `linked_user` off an account's row, only when it is this user's.
-async fn release_account(state: &AppState, team: &str, account: &str, user: &str) {
+pub(crate) async fn release_account(state: &AppState, team: &str, account: &str, user: &str) {
     let r = state
         .dynamo
         .update_item()
@@ -369,7 +331,7 @@ pub async fn not_me(
     // themselves (a code or a pick) is removed with Unlink.
     let user = user_of(&claims);
     let mut removed = false;
-    if let Some((linked, method)) = link_of(&state, &claims.team_id, &user).await {
+    if let Some((linked, method)) = crate::identity::link_of(&state, &claims.team_id, &user).await {
         if linked == account && method.is_auto() {
             state
                 .dynamo
@@ -467,7 +429,7 @@ pub async fn ranked_for(
     limit: usize,
 ) -> Ranked {
     let user = user_of(claims);
-    let own = linked_jira(state, &claims.team_id, &user).await;
+    let own = crate::identity::linked_jira(state, &claims.team_id, &user).await;
     let seen = seen_jira_users(state, &claims.team_id).await;
     let (prefs, _) = super::foryou::read_prefs(state, &claims.team_id, &user).await;
     let name = super::run_close::profile_name(state, claims)
@@ -555,10 +517,16 @@ pub async fn pick(
                 .find(|u| u.account_id == account)
                 .map(|u| u.name.clone())
                 .unwrap_or_default();
+            // What the pick is worth, from the one answer: "Linked" only
+            // when it is enough to give and route; else why, and the code.
+            let proof = crate::identity::jira_proof(&state, &claims.team_id, &user).await;
+            let identity = proof.identity().state;
+            let confirm = (identity != crate::identity::JiraState::Linked)
+                .then(|| crate::identity::needs_proof(&proof, Some(&name), false)["error"].clone());
             (
                 StatusCode::OK,
                 Json(
-                    json!({"linked": true, "account_id": account, "name": name, "method": "manual"}),
+                    json!({"linked": true, "account_id": account, "name": name, "method": "manual", "identity": identity.as_str(), "confirm": confirm}),
                 ),
             )
         }
@@ -836,7 +804,7 @@ pub(crate) async fn link(
 ) -> Result<(), LinkError> {
     // A weaker method never overwrites the person's own stronger one on the
     // same account (a pick of the account a code linked keeps the code).
-    if let Some((held, kept)) = link_of(state, team, user).await {
+    if let Some((held, kept)) = crate::identity::link_of(state, team, user).await {
         if held == account && kept.rank() > method.rank() {
             return Ok(());
         }
@@ -866,7 +834,7 @@ pub(crate) async fn link(
         warn!(error = %e, "Jira link: account row not written");
         return Err(LinkError::Store);
     }
-    let before = linked_jira(state, team, user).await;
+    let before = crate::identity::linked_jira(state, team, user).await;
     state
         .dynamo
         .put_item()
@@ -887,6 +855,42 @@ pub(crate) async fn link(
     }
     info!(team_id = %team, method = method.as_str(), "Jira link made");
     Ok(())
+}
+
+/// Claims an account row that names nobody for this user.
+pub(crate) async fn reclaim(
+    state: &AppState,
+    team: &str,
+    account: &str,
+    user: &str,
+    method: foryou::LinkMethod,
+) -> bool {
+    state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", s(team))
+        .key("sk", s(&common::requester::jira_user_sk(account)))
+        .update_expression("SET #l = :u, linked_at = :t, link_method = :m")
+        .condition_expression("attribute_not_exists(#l) OR #l = :u OR #l = :e")
+        .expression_attribute_names("#l", foryou::FIELD_LINKED_USER)
+        .expression_attribute_values(":u", s(user))
+        .expression_attribute_values(":e", s(""))
+        .expression_attribute_values(":t", s(&chrono::Utc::now().to_rfc3339()))
+        .expression_attribute_values(":m", s(method.as_str()))
+        .send()
+        .await
+        .is_ok()
+}
+
+/// Records a link Atlassian sign-in proved (`routes::atlassian_link`).
+pub(crate) async fn link_atlassian(
+    state: &AppState,
+    team: &str,
+    user: &str,
+    account: &str,
+) -> Result<(), LinkError> {
+    link(state, team, user, account, foryou::LinkMethod::Atlassian).await
 }
 
 /// Gives the account's own row the name Atlassian gave, when it has none.

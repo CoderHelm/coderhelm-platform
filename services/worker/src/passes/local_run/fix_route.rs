@@ -197,6 +197,16 @@ pub(crate) async fn route_round(
     let Ok(Some(rec)) = t.run_local(team, run_id).await else {
         return Routed::Cloud;
     };
+    // "Where work runs": a run that started in the cloud goes by the
+    // team's row for CI fixes and review rounds when it names a machine.
+    let ci_row = if rec.team_kind.is_none()
+        && rec.origin_executor != "local"
+        && rec.follow_choice.is_empty()
+    {
+        super::team::ci_review_row(state, team).await
+    } else {
+        None
+    };
     let assignee = {
         let a = super::land::rec_text(state, team, run_id, "assignee_id").await;
         if a.is_empty() {
@@ -205,11 +215,43 @@ pub(crate) async fn route_round(
             a
         }
     };
-    // The run's person: whose machine it started on, else its assignee.
-    let person_id = if rec.person.is_empty() {
+    // The run's person: whose machine it started on, else its assignee;
+    // for the team's CI and review machine, that machine's owner.
+    let ci_owner = match &ci_row {
+        Some(row) => super::team::owner_of(state, team, &row.device).await,
+        None => None,
+    };
+    let person_id = if let Some(o) = &ci_owner {
+        o.clone()
+    } else if rec.person.is_empty() {
         assignee.clone()
     } else {
         rec.person.clone()
+    };
+    // Team work goes back to the machine that did it, as the same kind:
+    // the owner's consent for the kind covers its follow-ups, and it is
+    // never "reassigned" (its owner is not its assignee).
+    let team_work = match (rec.team_kind, &ci_row) {
+        (Some(k), _) => Some(super::team::TeamTag {
+            kind: k,
+            what: rec.team_what.clone(),
+            by: rec.team_by.clone(),
+            by_id: rec.team_by_id.clone(),
+            device: rec.origin_device.clone(),
+        }),
+        (None, Some(row)) if ci_owner.is_some() => Some(super::team::TeamTag {
+            kind: common::local_runs::api::team_work::WorkKind::CiAndReview,
+            what: ticket.title.clone(),
+            by: row.by.clone(),
+            by_id: row.by_id.clone(),
+            device: row.device.clone(),
+        }),
+        _ => None,
+    };
+    let assignee = if team_work.is_some() {
+        person_id.clone()
+    } else {
+        assignee
     };
     if person_id.is_empty() {
         return Routed::Cloud;
@@ -318,11 +360,18 @@ pub(crate) async fn route_round(
                 .unwrap_or(0);
             d.for_route(busy)
         });
+    let (fixes, follow_ups) = match &team_work {
+        Some(_) => (
+            common::local_runs::api::machines::FixChoice::Always,
+            common::local_runs::api::machines::FollowUps::default(),
+        ),
+        None => (settings.fixes, settings.follow_ups),
+    };
     let input = FollowInput {
         round: Round::Code(kind),
         policy: &policy.local_runs,
-        fixes: settings.fixes,
-        follow_ups: settings.follow_ups,
+        fixes,
+        follow_ups,
         offline_choice: settings.machine_offline.get(&rec.origin_device).copied(),
         counts: FixInput {
             pr_rounds_today: pr_today,
@@ -342,6 +391,30 @@ pub(crate) async fn route_round(
         now: super::now(),
     };
     let step = follow::decide(&input);
+    // A run that started in the cloud stays there, unless the team routes
+    // CI fixes and review rounds to a machine: that machine, if it can now.
+    let step = match (&ci_row, &team_work, &step) {
+        (Some(row), Some(tw), Step::Cloud(RouteReason::OriginMachine)) => {
+            let r =
+                super::team::for_machine(state, github, team, owner, repo, tw.kind, &row.device)
+                    .await;
+            if r.decision.executor == Executor::Local {
+                Step::Offer {
+                    device: row.device.clone(),
+                }
+            } else {
+                super::team::note_cloud(state, team, run_id, tw, r.decision.reason).await;
+                count_cloud_round(state, team, run_id, kind, cloud_today).await;
+                return Routed::Cloud;
+            }
+        }
+        (Some(_), None, Step::Cloud(RouteReason::OriginMachine)) => {
+            // The row's machine is gone (or its owner left): the cloud.
+            count_cloud_round(state, team, run_id, kind, cloud_today).await;
+            return Routed::Cloud;
+        }
+        _ => step,
+    };
     let started_local = rec.origin_executor == "local";
     let (d, person, target, late) = match &step {
         Step::Cloud(reason) => {
@@ -394,6 +467,15 @@ pub(crate) async fn route_round(
             };
             (d, m, device.clone(), step.late_reason())
         }
+    };
+    // A round the team's CI and review row sent says so.
+    let d = if ci_row.is_some() && team_work.is_some() && rec.team_kind.is_none() {
+        Decision {
+            reason: RouteReason::TeamMachine,
+            ..d
+        }
+    } else {
+        d
     };
     if rec.follow_choice == RunChoice::LocalOnce.as_str() {
         let _ = t
@@ -455,6 +537,7 @@ pub(crate) async fn route_round(
         &person,
         kind,
         Some(&follow_work),
+        team_work.as_ref(),
     )
     .await
     {

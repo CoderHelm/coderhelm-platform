@@ -5056,15 +5056,26 @@ async fn run_passes(
     // Decided once, after the plan and before any code (`local_run`). A
     // machine takes the run from here: this step ends, and the cloud goes
     // on only if the machine doesn't.
-    let routable = !can_skip_implement
-        && plan_result.repo_tasks.is_empty()
-        && dep_run.is_none()
-        && !common::security_fixes::is_ticket(&msg.ticket_id);
+    // Security fixes and dependency bumps go to a machine only when the
+    // team routes their kind to one ("Where work runs"); a bump the rules
+    // planned stays on the server, as mechanical rounds do.
+    let routable = !can_skip_implement && plan_result.repo_tasks.is_empty();
     if !routable {
         // The run page says this coding step never goes to a machine.
         local_run::hand_off::record_cloud_only(state, &msg.team_id, run_id).await;
-    } else if local_run::hand_off::at_plan(state, msg, run_id, &github, &plan_result, &branch_name)
-        .await
+    } else if local_run::hand_off::at_plan(
+        state,
+        msg,
+        run_id,
+        &github,
+        &plan_result,
+        &branch_name,
+        local_run::hand_off::Only {
+            team_rows_only: dep_run.is_some() || common::security_fixes::is_ticket(&msg.ticket_id),
+            mechanical: dep_run.is_some(),
+        },
+    )
+    .await
         == local_run::hand_off::HandOff::Local
     {
         close_memory(state, agent_memory.take()).await;

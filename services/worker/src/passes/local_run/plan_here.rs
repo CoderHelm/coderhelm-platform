@@ -255,6 +255,21 @@ pub(crate) async fn before_plan(
         .await;
         return Before::Cloud;
     }
+    // "Where work runs" decides this run's code (a team row for its kind,
+    // or one machine chosen for it): its plan is written in the cloud, and
+    // the team's route goes on deciding at the hand-off, first, as always.
+    if super::team::decides(state, msg).await {
+        record(
+            &t,
+            &msg.team_id,
+            run_id,
+            PlanOn::Cloud,
+            PlanReason::NotLocal,
+            "",
+        )
+        .await;
+        return Before::Cloud;
+    }
     let (assignee_id, mut over) = super::hand_off::assignee_of(msg);
     if choice == Some(PlanOn::Mac) {
         over = Some(Override::Local);
@@ -364,6 +379,7 @@ pub(crate) async fn before_plan(
         policy,
         person,
         RoundKind::Plan,
+        None,
         None,
     )
     .await

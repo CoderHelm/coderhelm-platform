@@ -62,6 +62,28 @@ pub enum RouteReason {
     /// The person took the run over and gave it back: it goes on from
     /// their changes (`crate::handed`).
     HandedBack,
+    /// The team runs this kind of work in CoderHelm's cloud ("Where work
+    /// runs").
+    KindCloud,
+    /// The team routes this kind of work to one machine, and it was ready.
+    TeamMachine,
+    /// The team's machine for this kind was offline: the cloud.
+    TeamMachineOffline,
+    /// The team's machine was busy past its at-once limit: the cloud.
+    TeamMachineBusy,
+    /// Its owner paused the team's machine: the cloud.
+    TeamMachinePaused,
+    /// The team's machine doesn't have the repository ready: the cloud.
+    TeamMachineNoRepo,
+    /// The team's machine reported a problem (signed out, too old): the
+    /// cloud.
+    TeamMachineNotReady,
+    /// The machine's owner doesn't allow this kind of team work on it
+    /// (any more): the cloud.
+    TeamMachineNoConsent,
+    /// The team's machine was removed, or its owner left the team: the
+    /// cloud.
+    TeamMachineGone,
 }
 
 impl RouteReason {
@@ -85,6 +107,15 @@ impl RouteReason {
             RouteReason::Reassigned => "reassigned",
             RouteReason::AssignedByOther => "assigned_by_other",
             RouteReason::HandedBack => "handed_back",
+            RouteReason::KindCloud => "kind_cloud",
+            RouteReason::TeamMachine => "team_machine",
+            RouteReason::TeamMachineOffline => "team_machine_offline",
+            RouteReason::TeamMachineBusy => "team_machine_busy",
+            RouteReason::TeamMachinePaused => "team_machine_paused",
+            RouteReason::TeamMachineNoRepo => "team_machine_no_repo",
+            RouteReason::TeamMachineNotReady => "team_machine_not_ready",
+            RouteReason::TeamMachineNoConsent => "team_machine_no_consent",
+            RouteReason::TeamMachineGone => "team_machine_gone",
         }
     }
 
@@ -208,6 +239,18 @@ impl WhereWhy {
             RouteReason::AssignedByOther => WhereWhy::AssignedByOther,
             RouteReason::RoundCap => WhereWhy::TooManyWaiting,
             RouteReason::RoundCloudOnly => WhereWhy::CloudOnlyWork,
+            // Team work ("Where work runs"): the nearest words; the run
+            // page's team line says the rest.
+            RouteReason::TeamMachine => WhereWhy::MachineReady,
+            RouteReason::TeamMachineOffline => WhereWhy::MachineOffline,
+            RouteReason::TeamMachineBusy => WhereWhy::MachineBusy,
+            RouteReason::TeamMachinePaused => WhereWhy::MachinePaused,
+            RouteReason::TeamMachineNotReady | RouteReason::TeamMachineNoRepo => {
+                WhereWhy::MachineNotReady
+            }
+            RouteReason::TeamMachineNoConsent => WhereWhy::SwitchedOff,
+            RouteReason::TeamMachineGone => WhereWhy::NotSetUp,
+            RouteReason::KindCloud => WhereWhy::Other,
             RouteReason::NoRunner
             | RouteReason::PolicyDenied
             | RouteReason::OriginMachine
@@ -387,6 +430,10 @@ pub struct Machine {
     /// from its last heartbeat (`poll::PollRequest::plan_folder`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub plan_folder: String,
+    /// "Run team work here": the kinds of team work its owner allows on
+    /// it. Empty: none, and it can't be picked in "Where work runs".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub team_work: Vec<crate::team_work::WorkKind>,
 }
 
 /// One thing the runner noticed about its machine, as a kind and a short
@@ -527,6 +574,10 @@ fn at(detail: &str) -> String {
 pub struct RunRef {
     pub run_id: String,
     pub ticket_key: String,
+    /// Team work an admin routed here: "Team work: Security fix for ...,
+    /// routed by ...". Empty for the person's own tickets.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub team: String,
 }
 
 /// How fix rounds use the person's machine.
@@ -670,6 +721,11 @@ pub struct PersonSettings {
     /// the team's coding model.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub code_model: String,
+    /// "Run team work here": per machine (device id), the kinds of team
+    /// work an admin may route to it (`crate::team_work`). It runs on the
+    /// person's own Claude plan, so it is off unless they turn it on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub team_work: crate::team_work::Consent,
 }
 
 /// A command shape a person allows on one machine, for one repository.
@@ -1067,6 +1123,20 @@ pub struct RunLocal {
     /// Where the run codes and why, for the top of the run page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<Placement>,
+    /// Team work an admin routed ("Where work runs"): its kind, and the
+    /// line "Team work: Security fix for ..., routed by Alex Kim".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<TeamRun>,
+}
+
+/// A run that is team work, as its run page says it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct TeamRun {
+    pub kind: crate::team_work::WorkKind,
+    pub line: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub routed_by: String,
 }
 
 /// The run page's "Where follow-ups run" card.
