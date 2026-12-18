@@ -103,6 +103,7 @@ def fake_id(kind, lid):
         "cert": "f1e2d3c4-b5a6-4789-a012-345678901234",
         "route": "abc1234",
         "integ": "def5678",
+        "authz": "gh9ijk0",
         "client": "4example5client6id7",
         "ced": f"events-{h:012d}",
     }[kind]
@@ -175,6 +176,8 @@ class Stack:
             api = self.resolve(p["ApiId"]); s = p["StageName"]; return s, f"arn:aws:apigateway:{REG}::/apis/{api}/stages/{s}"
         if ty == "AWS::ApiGatewayV2::Route":
             api = self.resolve(p["ApiId"]); return fake_id("route", lid), f"arn:aws:apigateway:{REG}::/apis/{api}/routes/{fake_id('route', lid)}"
+        if ty == "AWS::ApiGatewayV2::Authorizer":
+            api = self.resolve(p["ApiId"]); return fake_id("authz", lid), f"arn:aws:apigateway:{REG}::/apis/{api}/authorizers/{fake_id('authz', lid)}"
         if ty == "AWS::ApiGatewayV2::Integration":
             api = self.resolve(p["ApiId"]); return fake_id("integ", lid), f"arn:aws:apigateway:{REG}::/apis/{api}/integrations/{fake_id('integ', lid)}"
         if ty == "AWS::CertificateManager::Certificate":
@@ -398,6 +401,10 @@ def targets(st, lid, r, action):
     if svc == "cloudfront" and ty == "AWS::Cognito::UserPoolDomain":
         if "CustomDomainConfig" not in p: return [("UNUSED:prefix domain, no custom domain", {})]
         return [("*", {})]
+    if svc == "secretsmanager" and ty == "AWS::Cognito::UserPoolClient":
+        # The registry lists Secrets Manager for clients whose secret Cognito
+        # keeps there; the install's client secret is Cognito's own.
+        return [("UNUSED:client secret not in Secrets Manager", {})]
     if svc == "cognito-idp" and ty in ("AWS::Cognito::UserPoolClient", "AWS::Cognito::UserPoolDomain", "AWS::Cognito::UserPoolIdentityProvider"):
         pool = st.resolve(p["UserPoolId"])
         return [(f"{at('cognito-idp')}:userpool/{pool}", {"tagged": True})]
@@ -418,8 +425,9 @@ def targets(st, lid, r, action):
         if action in ("apigateway:PUT", "apigateway:DELETE", "apigateway:GET", "apigateway:PATCH"):
             outs.append((f"arn:aws:apigateway:{REG}::/tags/{urllib.parse.quote(api, safe='')}", {}))
         return outs
-    if ty in ("AWS::ApiGatewayV2::Route", "AWS::ApiGatewayV2::Integration", "AWS::ApiGatewayV2::Stage") and svc == "apigateway":
-        coll = {"AWS::ApiGatewayV2::Route": "routes", "AWS::ApiGatewayV2::Integration": "integrations", "AWS::ApiGatewayV2::Stage": "stages"}[ty]
+    if ty in ("AWS::ApiGatewayV2::Route", "AWS::ApiGatewayV2::Integration", "AWS::ApiGatewayV2::Stage", "AWS::ApiGatewayV2::Authorizer") and svc == "apigateway":
+        coll = {"AWS::ApiGatewayV2::Route": "routes", "AWS::ApiGatewayV2::Integration": "integrations", "AWS::ApiGatewayV2::Stage": "stages",
+                "AWS::ApiGatewayV2::Authorizer": "authorizers"}[ty]
         api = st.resolve(p["ApiId"])
         if action == "apigateway:POST": return [(f"arn:aws:apigateway:{REG}::/apis/{api}/{coll}", {}), (arn, {})]
         return [(arn, {})]
