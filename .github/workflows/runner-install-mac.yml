@@ -16,22 +16,23 @@ name: Runner install (macOS)
 # part of CI's conclusion and never a required check, so a missing or slow
 # macOS machine holds nothing. Its failures stay loud:
 #
-# - a pull request shows this check red;
 # - a red run on main opens (or comments on) one issue, "Runner install
 #   (macOS) is failing on main", and the next green run on main closes it;
 # - the runner release (runner-release.yml) runs the same test against the
 #   macOS binary it built and signed, and publishes nothing unless it
 #   passes, so nothing this test has not passed on reaches a Mac.
 #
+# Runs after merge, not on pull requests: every pull request that touched the
+# runner took one of the few hosted macOS machines, and the runner release's
+# own macOS build then waited until GitHub cancelled it. Pull requests keep
+# the same test on Linux (ci.yml), and the release still runs it on macOS
+# against the binary it ships before publishing anything.
 # Starts its macOS job only when the change touches what the test covers
-# (.github/scripts/install_affected.py --leg macos): on pull requests, on
-# pushes to main (main's head against the newest commit of main this test
+# (.github/scripts/install_affected.py --leg macos): on pushes to main (main's head against the newest commit of main this test
 # passed on, so nothing is skipped when a newer push cancels a run) and by hand
 # (always). The merge queue's commits skip it (merge_group is here so the
 # check reports there under the same name, .github/scripts/check_workflows.py).
 on:
-  pull_request:
-    branches: [main]
   push:
     branches: [main]
   merge_group:
