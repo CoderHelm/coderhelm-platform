@@ -913,6 +913,46 @@ async fn take_notices(
     .await
 }
 
+/// An offer waits for the person's yes, and none of their machines can
+/// show the question (notifications are off on every one): it is emailed
+/// now, as every other moment those machines would show
+/// (`common::local_runs::send::tell`). Once per offer round.
+async fn ask_start_by_email(
+    state: &AppState,
+    c: &Caller,
+    req: &PollRequest,
+    person: &runner_api::poll::PersonState,
+    offers: &[runner_api::poll::Offer],
+) {
+    if !person.ask_before_start
+        || !req.desktop.as_ref().is_some_and(|d| !d.ok)
+        || offers.iter().all(|o| o.approved)
+    {
+        return;
+    }
+    let devices = tables(state)
+        .devices(&c.device.team_id)
+        .await
+        .unwrap_or_default();
+    if !common::local_runs::send::desktop_off(&devices, &c.device.person_id) {
+        return;
+    }
+    for o in offers.iter().filter(|o| !o.approved) {
+        super::dash::notify(
+            state,
+            &c.device.team_id,
+            &c.device.person_id,
+            runner_api::notify::Moment::AskStart,
+            "ask_start",
+            &o.ticket_key,
+            &o.run_id,
+            o.round,
+            0,
+        )
+        .await;
+    }
+}
+
 /// The long poll and heartbeat.
 #[utoipa::path(post, path = "/api/runner/poll", tag = "Runner", request_body = PollRequest,
     responses((status = 200, body = PollResponse), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody)))]
@@ -999,6 +1039,7 @@ pub async fn poll(
     loop {
         let leases = renew_held(&state, &c, &team, &req).await;
         let offers = make_offers(&state, &c, &team, &req, &person).await;
+        ask_start_by_email(&state, &c, &req, &person, &offers).await;
         // Acknowledgements are recorded once, on the first pass.
         let acks: &[runner_api::notify::NoticeAck] = if first { &req.acks } else { &[] };
         first = false;

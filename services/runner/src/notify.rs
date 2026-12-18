@@ -458,11 +458,15 @@ pub fn first_run() -> String {
     let t = tool();
     match show(&title, &body, "") {
         Ok(()) => first_run_line(&t, cfg!(target_os = "macos")).to_string(),
-        Err(why) => format!(
-            "Desktop notifications can't show here ({why}). They still reach you in CoderHelm's bell and by email."
-        ),
+        Err(why) => format!("Desktop notifications can't show here ({why}). {OFF_LINE}"),
     }
 }
+
+/// What reaches the person while none of their machines can show
+/// notifications: the server emails each moment it would have shown at
+/// once, a run waiting for their yes included
+/// (`common::local_runs::send::desktop_off`), and keeps every one in the bell.
+pub const OFF_LINE: &str = "While none of your machines can show them, CoderHelm emails you each one at once instead, a ticket waiting for your yes to start included, and every one is in CoderHelm's bell.";
 
 /// Pure: the setup line for a notification that showed with `t`.
 pub fn first_run_line(t: &Tool, mac: bool) -> &'static str {

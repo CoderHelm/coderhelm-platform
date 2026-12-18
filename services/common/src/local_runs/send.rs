@@ -177,8 +177,25 @@ pub async fn tell(ctx: &Ctx<'_>, t: &Tell<'_>) -> Told {
     }
     let choices = nt::choices(ctx.dynamo, ctx.table, t.team, t.person).await;
     let r = nt::route(&choices, t.moment, Utc::now());
+    // Every machine of the person says it can't show notifications: what
+    // would show there is emailed now, not after the desktop's wait.
+    let off = r.now.contains(&Channel::Desktop) && desktop_off_for(ctx, t.team, t.person).await;
     for c in &r.now {
         match c {
+            Channel::Desktop if off => {
+                told.email = email(
+                    ctx,
+                    t.team,
+                    t.person,
+                    &key,
+                    t.moment,
+                    t.kind,
+                    t.ticket_key,
+                    t.run_id,
+                )
+                .await
+                .is_ok();
+            }
             Channel::Desktop => match put_notice(ctx, t, &key).await {
                 Ok(()) => told.desktop = true,
                 Err(e) => warn!(run_id = t.run_id, error = %e, "Local runs: a notice wasn't kept"),
@@ -245,6 +262,42 @@ pub async fn tell(ctx: &Ctx<'_>, t: &Tell<'_>) -> Told {
         }
     }
     told
+}
+
+/// Pure: the person has machines, and every one still on the team says
+/// it can't show notifications (its last heartbeat's `desktop` is not ok).
+/// A machine that never said is taken as able to.
+pub fn desktop_off(devices: &[super::store::Device], person: &str) -> bool {
+    let mine: Vec<&super::store::Device> = devices
+        .iter()
+        .filter(|d| d.person_id == person && d.active())
+        .collect();
+    !mine.is_empty()
+        && mine.iter().all(|d| {
+            d.beat
+                .as_ref()
+                .and_then(|b| b.desktop.as_ref())
+                .is_some_and(|h| !h.ok)
+        })
+}
+
+async fn desktop_off_for(ctx: &Ctx<'_>, team: &str, person: &str) -> bool {
+    let Ok(items) = nt::query_all(
+        ctx.dynamo,
+        ctx.table,
+        team,
+        super::store::RUNNER_PREFIX,
+        None,
+    )
+    .await
+    else {
+        return false;
+    };
+    let devices: Vec<super::store::Device> = items
+        .iter()
+        .filter_map(super::store::Device::from_item)
+        .collect();
+    desktop_off(&devices, person)
 }
 
 // ── Desktop: notices offered until acknowledged ──────────────────────────
@@ -1517,6 +1570,58 @@ pub async fn kept(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn machine(person: &str, state: &str, ok: Option<bool>) -> super::super::store::Device {
+        super::super::store::Device {
+            device_id: format!("{person}-{state}-{ok:?}"),
+            person_id: person.into(),
+            state: state.into(),
+            beat: Some(runner_api::poll::PollRequest {
+                desktop: ok.map(|ok| DesktopHealth {
+                    ok,
+                    reason: if ok {
+                        String::new()
+                    } else {
+                        "Notifications are off for CoderHelm".into()
+                    },
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn desktop_is_off_only_when_every_machine_of_the_person_says_so() {
+        let p = "USER#dana";
+        assert!(!desktop_off(&[], p), "no machine: nothing to say");
+        assert!(desktop_off(&[machine(p, "active", Some(false))], p));
+        // A removed machine, or someone else's, says nothing for Dana.
+        assert!(desktop_off(
+            &[
+                machine(p, "active", Some(false)),
+                machine(p, "removed", Some(true)),
+                machine("USER#sam", "active", Some(true)),
+            ],
+            p
+        ));
+        // One machine that can show them, or one that never said: not off.
+        assert!(!desktop_off(
+            &[
+                machine(p, "active", Some(false)),
+                machine(p, "active", Some(true))
+            ],
+            p
+        ));
+        assert!(!desktop_off(
+            &[
+                machine(p, "active", Some(false)),
+                machine(p, "active", None)
+            ],
+            p
+        ));
+    }
 
     #[test]
     fn a_moment_email_names_the_ticket_its_words_and_a_real_page() {

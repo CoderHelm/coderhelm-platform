@@ -142,7 +142,7 @@ impl Device {
         self.state == "active"
     }
 
-    fn from_item(i: &Item) -> Option<Self> {
+    pub(crate) fn from_item(i: &Item) -> Option<Self> {
         let mut d: Device = serde_json::from_str(&gs(i, "data")).ok()?;
         d.state = gs(i, "state");
         d.paused = i
