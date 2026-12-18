@@ -430,6 +430,10 @@ pub struct Machine {
     /// each with what to do. Shown to the machine's person only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<MachineNote>,
+    /// Where plans run on this machine, as the person reads it (`~/code`),
+    /// from its last heartbeat (`poll::PollRequest::plan_folder`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan_folder: String,
     /// "Run team work here": the kinds of team work its owner allows on
     /// it. Empty: none, and it can't be picked in "Where work runs".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -713,6 +717,23 @@ pub struct PersonSettings {
     /// settings still decide where and when. Off unless they turn it on.
     #[serde(default)]
     pub accept_voyage_items: bool,
+    /// "Plan on this Mac too": a run that comes to this person's machine
+    /// is planned there as well (`crate::plan_here`). On unless they turn
+    /// it off.
+    #[serde(default = "yes")]
+    pub plan_here: bool,
+    /// Each machine's plan folder (device id to path); absent: picked
+    /// (`crate::plan_here::pick_folder`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plan_folder: BTreeMap<String, String>,
+    /// The model a plan on this person's machine runs on; empty or `team`:
+    /// the team's planning model.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan_model: String,
+    /// The model coding on this person's machine runs on; empty or `team`:
+    /// the team's coding model.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code_model: String,
     /// "Run team work here": per machine (device id), the kinds of team
     /// work an admin may route to it (`crate::team_work`). It runs on the
     /// person's own Claude plan, so it is off unless they turn it on.
@@ -778,6 +799,12 @@ pub struct TeamSide {
     /// What the team allows for data from local runs.
     #[serde(default)]
     pub data: DataSide,
+    /// The team's planning model, what "Team default" plans on here.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan_model: String,
+    /// The team's coding model, what "Team default" codes on here.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code_model: String,
 }
 
 /// The team's data rules, as the person's settings show them.

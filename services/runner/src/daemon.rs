@@ -203,6 +203,10 @@ pub fn daemon(once: bool) -> i32 {
 
     let mut team = TeamState::default();
     let mut person = PersonState::default();
+    // Where plans run here, as the person reads it: worked out again when
+    // their choices change (`crate::plan_space::folder_label`).
+    let mut plan_folder = String::new();
+    let mut plan_folder_read = false;
     let mut held: HashMap<String, Held> = HashMap::new();
     let mut picture = preflight::check(&team, &cfg.repos);
     // Rules to suggest for the picked repositories (`crate::suggest`),
@@ -387,6 +391,7 @@ pub fn daemon(once: bool) -> i32 {
             user_active: None,
             disk_free_mb: picture.disk_free_mb,
             toolchain: picture.toolchain.clone(),
+            plan_folder: plan_folder.clone(),
             held: held
                 .values()
                 .map(|h| HeldRun {
@@ -485,6 +490,14 @@ pub fn daemon(once: bool) -> i32 {
             projects_at = None;
         }
         let repos_changed = resp.person.repos != person.repos;
+        if resp.person.projects != person.projects
+            || resp.person.plan_folder != person.plan_folder
+            || !plan_folder_read
+        {
+            plan_folder_read = true;
+            plan_folder =
+                crate::plan_space::folder_label(&resp.person.plan_folder, &resp.person.projects);
+        }
         person = resp.person.clone();
         if repos_changed && cfg.repos.is_empty() {
             // The picked repos come from the server: say at once whether

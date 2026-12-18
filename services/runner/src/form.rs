@@ -197,6 +197,25 @@ pub struct Ui<'a> {
     drawn: usize,
 }
 
+/// `text` in lines of at most `w` characters, broken between words.
+pub fn wrap(text: &str, w: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for para in text.lines() {
+        let mut line = String::new();
+        for word in para.split(' ') {
+            if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > w {
+                out.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        out.push(line);
+    }
+    out
+}
+
 /// Cut `s` to `w` columns (characters), with an ellipsis.
 pub fn fit(s: &str, w: usize) -> String {
     if s.chars().count() <= w {
@@ -233,22 +252,7 @@ impl<'a> Ui<'a> {
 
     /// Lines under the bar, wrapped at the width (for notes).
     fn wrapped(&self, text: &str) -> Vec<String> {
-        let w = self.look.width.saturating_sub(4).max(16);
-        let mut out = Vec::new();
-        for para in text.lines() {
-            let mut line = String::new();
-            for word in para.split(' ') {
-                if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > w {
-                    out.push(std::mem::take(&mut line));
-                }
-                if !line.is_empty() {
-                    line.push(' ');
-                }
-                line.push_str(word);
-            }
-            out.push(line);
-        }
-        out
+        wrap(text, self.look.width.saturating_sub(4).max(16))
     }
 
     /// The first line of a flow.
@@ -282,6 +286,12 @@ impl<'a> Ui<'a> {
 
     /// Text under the bar (wrapped), for what a step should know.
     pub fn note(&mut self, text: &str) {
+        if text.is_empty() {
+            let s = format!("{}\n", self.look.bar());
+            self.put(&s);
+            self.flush();
+            return;
+        }
         let mut s = String::new();
         for l in self.wrapped(text) {
             s.push_str(&format!("{}  {}\n", self.look.bar(), l));
@@ -438,20 +448,27 @@ impl<'a> Ui<'a> {
             return self.select_plain(question, help, opts, default);
         }
         let mut at = default;
+        let w = label_width(opts);
         self.keys.begin();
         self.put("\x1b[?25l");
         let r = loop {
             let mut lines = self.head(question, help);
             for (i, o) in opts.iter().enumerate() {
+                let padded = format!("{:<w$}", o.label);
                 let mark = if i == at {
                     self.look.paint("36", self.look.sym("●", ">"))
                 } else {
                     self.look.dim(self.look.sym("○", " "))
                 };
-                let label = if i == at {
+                let label = if o.hint.is_empty() {
                     o.label.clone()
                 } else {
-                    self.look.dim(&o.label)
+                    padded
+                };
+                let label = if i == at {
+                    label
+                } else {
+                    self.look.dim(&label)
                 };
                 let hint = if o.hint.is_empty() {
                     String::new()
@@ -562,6 +579,7 @@ impl<'a> Ui<'a> {
         }
         let mut at = 0usize;
         let mut said = String::new();
+        let w = label_width(opts);
         self.keys.begin();
         self.put("\x1b[?25l");
         let r = loop {
@@ -585,7 +603,12 @@ impl<'a> Ui<'a> {
                     (None, false) => format!("  {}", self.look.dim(&o.hint)),
                     (None, true) => String::new(),
                 };
-                lines.push(self.row(&format!("{pointer} {bx} {}{hint}", o.label)));
+                let label = if hint.is_empty() {
+                    o.label.clone()
+                } else {
+                    format!("{:<w$}", o.label)
+                };
+                lines.push(self.row(&format!("{pointer} {bx} {label}{hint}")));
             }
             if !said.is_empty() {
                 lines.push(format!(
@@ -779,6 +802,14 @@ impl<'a> Ui<'a> {
     }
 }
 
+/// The widest label, so hints line up.
+fn label_width(opts: &[Opt]) -> usize {
+    opts.iter()
+        .map(|o| o.label.chars().count())
+        .max()
+        .unwrap_or(0)
+}
+
 /// The ticked labels, for the folded answer.
 fn ticked_words(opts: &[Opt], on: &[bool]) -> String {
     let t: Vec<&str> = opts
@@ -817,7 +848,9 @@ impl Write for Barred<'_> {
         for b in buf {
             if *b == b'\n' {
                 let text = String::from_utf8_lossy(&self.line).into_owned();
-                writeln!(self.out, "{}  {text}", self.look.bar())?;
+                for l in wrap(&text, self.look.width.saturating_sub(4).max(16)) {
+                    writeln!(self.out, "{}  {l}", self.look.bar())?;
+                }
                 self.line.clear();
             } else {
                 self.line.push(*b);
@@ -1085,7 +1118,10 @@ mod tests {
             ui.select("Run your tickets here?", "", &opts(), 0)
         });
         assert_eq!(r, Ok(0));
-        assert!(out.contains("> Yes, on this Mac  recommended"), "{out}");
+        assert!(
+            out.contains("> Yes, on this Mac          recommended"),
+            "{out}"
+        );
         assert!(
             out.ends_with("o  Run your tickets here?\n|  Yes, on this Mac\n|\n\x1b[?25h"),
             "{out:?}"

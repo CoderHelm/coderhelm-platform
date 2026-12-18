@@ -27,6 +27,9 @@ pub struct ModelProvider {
     /// what the team allows (`common::rewards::models`). Set once the
     /// review's strategy is picked; never outside the allowed set.
     pub review_override: Option<String>,
+    /// The team's planning model (Settings, AI models, Planning): every pass
+    /// that writes or revises a plan runs on it (`common::plan_model`).
+    pub plan_model: String,
     /// Counts this team's model calls (set by `load_for_team`). Required:
     /// there is no provider, so no client, whose calls go uncounted.
     pub meter: common::usage::UsageMeter,
@@ -132,6 +135,11 @@ impl ModelProvider {
             .filter(|m| !m.trim().is_empty())
             .map(|m| common::model_ids::current(m).to_string())
             .unwrap_or_else(|| "claude-opus-5-5".to_string());
+        let plan_model = common::plan_model::chosen(
+            item.get("plan_model")
+                .and_then(|v| v.as_s().ok())
+                .map(String::as_str),
+        );
         let review_route = ReviewRoute::parse(
             item.get("review_model_route")
                 .and_then(|v| v.as_s().ok())
@@ -153,6 +161,7 @@ impl ModelProvider {
             heavy_model_chosen,
             review_route,
             review_override: None,
+            plan_model,
             meter: common::usage::UsageMeter::dynamo(dynamo.clone(), &analytics_table, team_id),
             scope: super::policy::PolicyScope {
                 team: team_id.to_string(),
@@ -201,9 +210,12 @@ impl ModelProvider {
     /// chose the measured route. The critic that decides which findings are
     /// kept, and so what blocks, stays on the judgment model either way.
     pub fn review_model_id(&self) -> &str {
+        // A strategy never picks the review's model
+        // (`rewards::models::MODEL_STRATEGIES_OFF`).
         if let Some(m) = self
             .review_override
             .as_deref()
+            .filter(|_| !common::rewards::models::MODEL_STRATEGIES_OFF)
             .filter(|m| self.allows(m, true))
         {
             return m;
@@ -222,6 +234,18 @@ impl ModelProvider {
     /// (`passes::replay`) gates any change here.
     pub fn judgment_model_id(&self) -> &str {
         self.heavy_model_id()
+    }
+
+    /// The planning model: the team's own choice, else the best model
+    /// (`common::plan_model`). Never chosen by the earned budget.
+    pub fn plan_model_id(&self) -> &str {
+        &self.plan_model
+    }
+
+    /// The models a plan tries in order when the key refuses one: the
+    /// planning model first, never a model the team can't pick.
+    pub fn plan_ladder(&self) -> Vec<String> {
+        common::plan_model::ladder(&self.plan_model, &self.heavy_model)
     }
 
     /// What the team's settings say, for the allocator's model choice.
@@ -250,6 +274,9 @@ impl ModelProvider {
     /// The coder's model when the allocator's strategy chose one: only a
     /// model the team allows runs; anything else falls back to the route.
     pub fn implement_model_for<'a>(&'a self, chosen: Option<&'a str>, complexity: &str) -> &'a str {
+        // Never a strategy's model, not even one a run recorded before model
+        // strategies were turned off (`rewards::models::MODEL_STRATEGIES_OFF`).
+        let chosen = chosen.filter(|_| !common::rewards::models::MODEL_STRATEGIES_OFF);
         match chosen.filter(|m| self.allows(m, false)) {
             Some(m) => m,
             None => self.implement_model_id(complexity),
@@ -786,9 +813,35 @@ mod client_tests {
             heavy_model_chosen: chosen,
             review_route: ReviewRoute::Strongest,
             review_override: None,
+            plan_model: common::plan_model::BEST.into(),
             meter: common::usage::UsageMeter::memory("t").0,
             scope: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_ticket_triaged_small_still_plans_on_the_planning_model() {
+        // A small ticket codes on the primary model; its plan doesn't move.
+        let p = provider("claude-opus-5-5", false);
+        assert_eq!(p.implement_model_id("simple"), "claude-haiku-4-5");
+        assert_eq!(p.plan_model_id(), "claude-opus-5-5");
+        // Nor does a model an earned-budget strategy recorded: the code
+        // runs on the team's own route, the plan on the planning model.
+        assert_eq!(
+            p.implement_model_for(Some("claude-sonnet-5-5"), "complex"),
+            "claude-opus-5-5"
+        );
+        assert_eq!(p.plan_model_id(), "claude-opus-5-5");
+        // The team's own planning model, with the next best behind it.
+        let fable = ModelProvider {
+            plan_model: "claude-fable-5-1".into(),
+            ..provider("claude-opus-5-5", false)
+        };
+        assert_eq!(fable.plan_model_id(), "claude-fable-5-1");
+        assert_eq!(
+            fable.plan_ladder(),
+            vec!["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"]
+        );
     }
 
     #[test]

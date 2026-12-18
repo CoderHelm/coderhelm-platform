@@ -2250,6 +2250,7 @@ mod tests {
             heavy_model_chosen: true,
             review_route: Default::default(),
             review_override: None,
+            plan_model: common::plan_model::BEST.into(),
             meter: common::usage::UsageMeter::memory("t").0,
             scope: Default::default(),
         };

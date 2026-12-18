@@ -2345,6 +2345,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::local_runs::dash::run_where),
         )
         .route(
+            "/runs/:run_id/local/plan-on",
+            post(routes::local_runs::plan_on::run_plan_on),
+        )
+        .route(
             "/runs/:run_id/local/follow-up",
             post(routes::local_runs::follow::run_follow_up),
         )
@@ -2575,6 +2579,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/runs/:run_id/finish",
             post(routes::local_runs::runner::finish),
+        )
+        .route(
+            "/runs/:run_id/plan",
+            post(routes::local_runs::plan_on::plan),
         )
         .route(
             "/runs/:run_id/takeover",

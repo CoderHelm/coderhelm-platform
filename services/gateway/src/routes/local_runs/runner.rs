@@ -26,7 +26,9 @@ use runner_api::poll::{
     Command, LeaseAnswer, LeaseVerdict, Offer, PersonState, PollRequest, PollResponse, WipeReason,
 };
 use runner_api::progress::{EventsAck, EventsPost, Summary};
-use runner_api::run::{Brief, ClaimRequest, Claimed, CloneGrant, FinishRequest, Finished, Outcome};
+use runner_api::run::{
+    Brief, ClaimRequest, Claimed, CloneGrant, FinishRequest, Finished, Outcome, RoundKind,
+};
 use runner_api::upload::{UploadAnswer, UploadKind, UploadRequest, Verdict};
 use runner_api::{ErrorBody, ErrorCode};
 use serde_json::json;
@@ -574,6 +576,11 @@ pub fn person_state(
         low_priority: set.low_priority,
         // Filled in by the poll from the team's repositories.
         team_repos: Vec::new(),
+        plan_folder: set
+            .plan_folder
+            .get(&device.device_id)
+            .cloned()
+            .unwrap_or_default(),
     }
 }
 
@@ -1183,10 +1190,23 @@ pub async fn claim(
     // person turned it on for this machine.
     let (data, hidden) =
         super::data::scope(&state, &team.policy.local_runs.data, &w.repo, &c.member).await;
-    let my_db_on = t
+    let person_set = t
         .settings_of(&team_id, &c.device.person_id)
         .await
-        .is_ok_and(|set| set.my_db_on(&c.device.device_id));
+        .unwrap_or_default();
+    let my_db_on = person_set.my_db_on(&c.device.device_id);
+    // The models the round runs on: the team's (its planning model for a
+    // plan, its coding model otherwise) unless the person chose their own,
+    // with what to try when their Claude plan can't use it
+    // (`runner_api::plan_here`).
+    let (team_plan, team_code) = super::plan_on::team_models(&state, &team_id).await;
+    let (team_model, mine) = if w.kind() == RoundKind::Plan {
+        (team_plan, person_set.plan_model.as_str())
+    } else {
+        (team_code, person_set.code_model.as_str())
+    };
+    brief.limits.model = runner_api::plan_here::round_model(&team_model, mine);
+    brief.limits.fallback_models = common::plan_model::local_fallbacks(&brief.limits.model);
     brief.my_db = if my_db_on {
         team.policy.local_runs.data.my_db_rules(hidden)
     } else {
@@ -1217,18 +1237,34 @@ pub async fn claim(
         }
         Err(e) => return unavailable("Lease not claimed", e),
     };
+    // A plan round: the run page says where the plan is being written.
+    if w.kind() == RoundKind::Plan {
+        let _ = t
+            .set_run(
+                &team_id,
+                &run_id,
+                &[
+                    ("plan_state", s("running")),
+                    ("plan_machine", s(&c.device.machine_name)),
+                ],
+            )
+            .await;
+    }
     // The run started here unless it started somewhere before: follow-ups
-    // come back to this machine (sticky follow-through).
-    if let Err(e) = t
-        .set_origin(
-            &team_id,
-            &run_id,
-            common::local_runs::api::machines::Executor::Local,
-            &c.device.device_id,
-        )
-        .await
-    {
-        warn!(error = %e, "Where the run started wasn't kept");
+    // come back to this machine (sticky follow-through). A plan written
+    // here is not where the run's code started.
+    if w.kind() != RoundKind::Plan {
+        if let Err(e) = t
+            .set_origin(
+                &team_id,
+                &run_id,
+                common::local_runs::api::machines::Executor::Local,
+                &c.device.device_id,
+            )
+            .await
+        {
+            warn!(error = %e, "Where the run started wasn't kept");
+        }
     }
     // A repo-scoped, read-only token for the runner's own git.
     let (owner, name) = w.repo.split_once('/').unwrap_or(("", &w.repo));
@@ -1370,7 +1406,7 @@ pub async fn schedule_check(state: &AppState, team: &str, run: &str, round: u32,
 
 // ── Progress ───────────────────────────────────────────────────────────
 
-async fn held_run(
+pub(crate) async fn held_run(
     state: &AppState,
     c: &Caller,
     run_id: &str,
@@ -1424,6 +1460,7 @@ pub async fn events(
     let mut sets: Vec<(&str, AttributeValue)> = vec![("local_seq", n(last))];
     let mut diff = None;
     let mut limit = None;
+    let mut started = None;
     let mut taken = 0u32;
     for e in req.events.iter().filter(|e| keep.contains(&e.seq)) {
         if let Err(err) = t.put_event(&c.device.team_id, &run_id, req.round, e).await {
@@ -1435,8 +1472,17 @@ pub async fn events(
             Summary::Limit { status, resets_at } if status == "rejected" => {
                 limit = Some(resets_at.clone())
             }
+            Summary::Started {
+                model, model_note, ..
+            } => started = Some((model.clone(), model_note.clone())),
             _ => {}
         }
+    }
+    // Which model the round runs on, as the plan's or the code's, for the
+    // run page ("Planned with", "Coded with").
+    if let Some((model, note)) = &started {
+        super::plan_on::record_round_model(&t, &c.device.team_id, &run_id, rec.kind, model, note)
+            .await;
     }
     if let Some(h) = &diff {
         sets.push(("local_diff_hash", s(h)));
@@ -1783,6 +1829,11 @@ pub async fn finish(
     let person = c.device.person_id.clone();
     let ticket = rec.ticket_key.clone();
     let (next, local_state, to_cloud): (&str, LocalState, Option<&str>) = match req.outcome {
+        // A plan round's plan was taken (`plan_on::plan`): CoderHelm checks
+        // it as any plan and the run goes on from it.
+        Outcome::Done if rec.kind == RoundKind::Plan => {
+            ("checking", LocalState::Checking, Some("plan_done"))
+        }
         Outcome::Done => match rec.state {
             Some(LocalState::HeldFiles) => ("waiting", LocalState::HeldFiles, None),
             Some(LocalState::Uploading) | Some(LocalState::Checking) => {
@@ -2103,6 +2154,7 @@ pub async fn settings(
             break;
         }
         let expect = set.version;
+        // The plan folder and "Run team work here" are this machine's own.
         patch.apply_on(&mut set, &c.device.device_id);
         if let Some(why) = super::dash::settings_invalid(&set) {
             return bad(why);

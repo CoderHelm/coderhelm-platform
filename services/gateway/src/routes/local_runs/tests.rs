@@ -144,10 +144,12 @@ pub(super) async fn seed_run(f: &fake_aws::Fake, state: &Arc<AppState>, run: &st
             wall_minutes: 30,
             stall_minutes: 10,
             model: String::new(),
+            fallback_models: Vec::new(),
             commands: vec![],
         },
         brain: Default::default(),
         my_db: None,
+        plan_prompt: None,
     };
     t.put_blob(&Tables::blob_key(TEAM, run, 1, "brief"), &brief)
         .await
@@ -460,6 +462,8 @@ async fn a_runner_connects_claims_reports_uploads_and_finishes() {
             claude_version: "2.1.345".into(),
             model: "opus".into(),
             only_coderhelm_mcp: true,
+            requested_model: String::new(),
+            model_note: String::new(),
         },
     };
     let (s, ack) = post_events(&state, &tok, "RUN1", 1, vec![start, diff_event(2, &good)]).await;

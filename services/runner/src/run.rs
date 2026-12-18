@@ -528,8 +528,14 @@ fn post_all(ctx: &Ctx, c: &Claimed, ob: &mut Outbox) -> Result<(), ApiError> {
 
 fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     let b = &c.brief;
-    let worktree = home::work_dir().join(&c.run_id);
+    // A plan round reads the plan folder's mirror and writes nothing
+    // (`crate::plan_space`); everything else is the coding round's.
+    let plan_round = b.kind == runner_api::run::RoundKind::Plan;
+    let run_root = home::work_dir().join(&c.run_id);
+    let mut worktree = run_root.clone();
     let run_dir = home::run_dir().join(&c.run_id);
+    let siblings: std::cell::RefCell<Vec<(PathBuf, PathBuf, crate::plan_space::Made)>> =
+        std::cell::RefCell::new(Vec::new());
     let key = match keystore::buffer_key() {
         Ok(k) => k,
         Err(_) => {
@@ -546,6 +552,8 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
 
     // The clone and the worktree.
     let cleanup = |worktree: &Path| {
+        // A plan's other repositories' worktrees first, then the ticket's.
+        crate::plan_space::remove_siblings(&siblings.borrow());
         // The worktree goes from the clone it belongs to (the person's or
         // CoderHelm's); the person's clone itself is never removed.
         let owner =
@@ -556,6 +564,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         home::remove(&home::runs_state_dir().join(&c.run_id));
         if !ctx.team.keep_clones {
             home::remove(&home::clone_dir(&b.repo));
+        }
+        if plan_round {
+            home::remove(&run_root);
         }
     };
     if !git::url_ok(&c.clone.url, &b.repo)
@@ -591,6 +602,33 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     let theirs_ok = theirs
         .as_ref()
         .is_some_and(|t| crate::project::clone_ok(t, &b.repo));
+    // A plan round: its folder, and where each repository's worktree goes
+    // under the run's own folder.
+    let plan_layout = if plan_round {
+        let own = theirs.clone().filter(|_| theirs_ok);
+        let repos = b
+            .plan_prompt
+            .as_ref()
+            .map(|p| p.repos.clone())
+            .unwrap_or_default();
+        let clones: Vec<PathBuf> = crate::plan_space::clones_of(&ctx.person.projects)
+            .into_iter()
+            .filter(|(r, _)| !r.eq_ignore_ascii_case(&b.repo))
+            .filter(|(r, _)| repos.is_empty() || repos.iter().any(|x| x.eq_ignore_ascii_case(r)))
+            .map(|(_, p)| p)
+            .collect();
+        let (picked, note) =
+            crate::plan_space::choose(&ctx.person.plan_folder, own.as_deref(), &run_root, &clones);
+        if let Some(n) = note {
+            crate::runlog::write(&c.run_id, "plan", &n);
+            ready.used.notes.push(n);
+        }
+        let l = crate::plan_space::layout(&picked, own.as_deref(), &clones, &run_root);
+        worktree = l.ticket.clone();
+        Some(l)
+    } else {
+        None
+    };
     if let (Some(p), Some(t)) = (&choice, &theirs) {
         if !theirs_ok {
             ready.used.notes.push(format!(
@@ -625,7 +663,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     }
     let mut from_clone = false;
     if let (Some(p), Some(t), true) = (&choice, &theirs, theirs_ok) {
-        if p.copy == runner_api::project::CopyFrom::YourClone {
+        // A plan always reads a worktree of the person's clone: it is
+        // theirs to read, at the run's base.
+        if p.copy == runner_api::project::CopyFrom::YourClone || plan_round {
             match crate::project::worktree_from_clone(
                 t,
                 &worktree,
@@ -680,9 +720,31 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         finish(ctx, c, shared, &e);
         return e;
     }
+    // A plan's other repositories, each in its own worktree beside it.
+    if let Some(l) = &plan_layout {
+        *siblings.borrow_mut() = crate::plan_space::make_siblings(l);
+        let missed: Vec<String> = siblings
+            .borrow()
+            .iter()
+            .filter(|(_, _, m)| *m == crate::plan_space::Made::Not)
+            .map(|(c, _, _)| crate::project::label(c))
+            .collect();
+        if !missed.is_empty() {
+            crate::runlog::write(
+                &c.run_id,
+                "plan",
+                &format!(
+                    "Not read in this plan (no commit to read): {}",
+                    missed.join(", ")
+                ),
+            );
+        }
+    }
     // "Continue from my current work": the person's snapshot, when they
     // asked for this ticket to start from it here.
-    if let Some(n) = crate::handover::apply_from_here(&b.ticket_key, &worktree) {
+    if plan_round {
+        // A plan reads the main line, never anyone's current work.
+    } else if let Some(n) = crate::handover::apply_from_here(&b.ticket_key, &worktree) {
         crate::runlog::write(
             &c.run_id,
             "start",
@@ -692,7 +754,15 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
 
     // The profile, written fresh.
     let mut limits = b.limits.clone();
-    for a in ctx.allowed.iter().filter(|a| a.on && a.repo == b.repo) {
+    if plan_round {
+        // A plan runs no repository commands.
+        limits.commands.clear();
+    }
+    for a in ctx
+        .allowed
+        .iter()
+        .filter(|a| a.on && a.repo == b.repo && !plan_round)
+    {
         let shape = a.shape.trim_end_matches(" *");
         match profile::hard_denied(shape) {
             None => limits.commands.push(shape.to_string()),
@@ -703,7 +773,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             ),
         }
     }
-    if let Some(p) = &choice {
+    if let (Some(p), false) = (&choice, plan_round) {
         ready.used.base = b.base_sha.chars().take(12).collect();
         // Submodules, LFS and encrypted files, with the person's git.
         let env_for_git = if ready.full_env.is_empty() {
@@ -812,7 +882,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         finish(ctx, c, shared, &e);
         return e;
     }
-    if let Some(p) = &choice {
+    if let (Some(p), false) = (&choice, plan_round) {
         let env_for_git = if ready.full_env.is_empty() {
             profile::claude_env(&ctx.cfg)
         } else {
@@ -848,27 +918,38 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         true,
     );
     let prof = profile::RunProfile {
-        worktree: worktree.clone(),
+        // A plan's working folder is the mirror's root.
+        worktree: plan_layout
+            .as_ref()
+            .map(|l| l.root.clone())
+            .unwrap_or_else(|| worktree.clone()),
         root: home::root(),
         user_home: home::user_home(),
         limits,
         keep_sessions: ctx.team.keep_sessions,
     };
     // Local services, when the team and the person allow them here.
-    let services = services_for(ctx, c, &worktree, &run_dir);
+    let services = if plan_round {
+        None
+    } else {
+        services_for(ctx, c, &worktree, &run_dir)
+    };
     // "Use my setup": the person's picks for this repository on this
     // machine, mirrored into the run's own files (never an overlay).
     // MCP servers come through "Use my MCP servers" (`mine`), never twice.
-    let own_pick = ctx
-        .person
-        .setup
-        .get(&b.repo)
-        .cloned()
-        .map(|mut p| {
-            p.mcp.clear();
-            p
-        })
-        .unwrap_or_default();
+    let own_pick = if plan_round {
+        Default::default()
+    } else {
+        ctx.person
+            .setup
+            .get(&b.repo)
+            .cloned()
+            .map(|mut p| {
+                p.mcp.clear();
+                p
+            })
+            .unwrap_or_default()
+    };
     let own = if own_pick.is_empty() {
         setup::Mirrored::default()
     } else {
@@ -881,7 +962,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             &run_allow,
         )
     };
-    let run_settings = {
+    let run_settings = if plan_round {
+        profile::with_asks(prof.plan_settings(), &[])
+    } else {
         let mut s = match &services {
             Some(_) => crate::services::with_local_binding(prof.settings()),
             None => prof.settings(),
@@ -943,7 +1026,11 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     // round with a repro brief) and the round's commands, run by the
     // runner in its sandbox and recorded as evidence.
     let scratch = home::work_dir().join(".scratch").join(&c.run_id);
-    let local = local_tools(b, &prof.limits.commands, &worktree, &scratch);
+    let local = if plan_round {
+        None
+    } else {
+        local_tools(b, &prof.limits.commands, &worktree, &scratch)
+    };
     if let Some(l) = &local {
         let mut l = l.lock().unwrap_or_else(|e| e.into_inner());
         l.extra_env = ready.env.clone();
@@ -999,33 +1086,99 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     // Toolchains the person allowed the runner to install, before Claude
     // starts (outside Claude's sandbox, run by the runner).
     let toolchains_installed = own.toolchain_install && setup::mise_install(&worktree, &ctx.cfg);
-    let mut cmd = Command::new(&bin);
-    cmd.args(profile::ask_args(prof.args(
-        &settings_file,
-        &mcp_file,
-        prompt::PROMPT_LINE,
-    )))
-    .args(own.args())
-    .args(mine.args())
-    .current_dir(&worktree)
-    .env_clear()
-    .envs(claude_env.clone())
-    .envs(ready.env.iter().cloned())
-    .envs(crate::project::git_env(true))
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .process_group(0);
-    crate::awake::lower_priority(&mut cmd, ctx.person.low_priority);
-    let mut child = match cmd.spawn() {
-        Ok(ch) => ch,
-        Err(_) => {
-            cleanup(&worktree);
-            let mut e = End::new(Outcome::NotReady, "R-CLAUDE-MISSING", None);
-            e.readiness = Some(Readiness::ClaudeMissing);
-            finish(ctx, c, shared, &e);
-            return e;
+    // The models to try: the one asked, its fall backs, then the plan's
+    // own default (`crate::models`).
+    let ladder = crate::models::ladder(&b.limits.model, &b.limits.fallback_models);
+    let asked_model = b.limits.model.trim().to_string();
+    let mut rung = 0usize;
+    let cwd = prof.worktree.clone();
+    let prompt_text = if plan_round {
+        let ticket = plan_layout
+            .as_ref()
+            .and_then(|l| l.ticket.strip_prefix(&l.root).ok())
+            .map(|r| r.to_string_lossy().to_string())
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| ".".into());
+        let label = plan_layout
+            .as_ref()
+            .map(|l| l.label.clone())
+            .unwrap_or_default();
+        prompt::build_plan(b, &label, &ticket)
+    } else {
+        let mut text = prompt::build(b) + &own.prompt_tail(&b.team_rules);
+        if choice.is_some() {
+            text.push_str(&ready.prompt_tail());
         }
+        text
+    };
+    type Started = (Child, mpsc::Receiver<String>, Arc<Mutex<String>>);
+    let start = |model: &str| -> Option<Started> {
+        let mut p = prof.clone();
+        p.limits.model = model.to_string();
+        let args = if plan_round {
+            profile::plan_args(p.args(&settings_file, &mcp_file, prompt::PLAN_LINE))
+        } else {
+            profile::ask_args(p.args(&settings_file, &mcp_file, prompt::PROMPT_LINE))
+        };
+        let mut cmd = Command::new(&bin);
+        cmd.args(args);
+        if !plan_round {
+            cmd.args(own.args()).args(mine.args());
+        }
+        cmd.current_dir(&cwd)
+            .env_clear()
+            .envs(claude_env.clone())
+            .envs(ready.env.iter().cloned())
+            .envs(crate::project::git_env(true))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        crate::awake::lower_priority(&mut cmd, ctx.person.low_priority);
+        let mut child = cmd.spawn().ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let text = prompt_text.clone();
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(text.as_bytes());
+            });
+        }
+        let (line_tx, line_rx) = mpsc::channel::<String>();
+        if let Some(out) = child.stdout.take() {
+            std::thread::spawn(move || {
+                for line in BufReader::new(out).lines() {
+                    let Ok(l) = line else { break };
+                    if line_tx.send(l).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        // Only the first 4 KB of stderr, in memory, to tell a sandbox or
+        // sign-in failure apart.
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        if let Some(mut err) = child.stderr.take() {
+            let buf = stderr_buf.clone();
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 1024];
+                while let Ok(n) = err.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut b = buf.lock().unwrap_or_else(|e| e.into_inner());
+                    if b.len() < 4096 {
+                        b.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    }
+                }
+            });
+        }
+        Some((child, line_rx, stderr_buf))
+    };
+    let Some((mut child, mut line_rx, mut stderr_buf)) = start(&ladder[rung]) else {
+        cleanup(&worktree);
+        let mut e = End::new(Outcome::NotReady, "R-CLAUDE-MISSING", None);
+        e.readiness = Some(Readiness::ClaudeMissing);
+        finish(ctx, c, shared, &e);
+        return e;
     };
     shared.alive.store(true, Ordering::SeqCst);
     let mut journal = Journal {
@@ -1042,46 +1195,8 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         pending: None,
     };
     write_journal(&journal);
-    if let Some(mut stdin) = child.stdin.take() {
-        let mut text = prompt::build(b) + &own.prompt_tail(&b.team_rules);
-        if choice.is_some() {
-            text.push_str(&ready.prompt_tail());
-        }
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(text.as_bytes());
-        });
-    }
-    let (line_tx, line_rx) = mpsc::channel::<String>();
-    if let Some(out) = child.stdout.take() {
-        std::thread::spawn(move || {
-            for line in BufReader::new(out).lines() {
-                let Ok(l) = line else { break };
-                if line_tx.send(l).is_err() {
-                    break;
-                }
-            }
-        });
-    }
-    // Only the first 4 KB of stderr, in memory, to tell a sandbox or
-    // sign-in failure apart.
-    let stderr_buf = Arc::new(Mutex::new(String::new()));
-    if let Some(mut err) = child.stderr.take() {
-        let buf = stderr_buf.clone();
-        std::thread::spawn(move || {
-            let mut chunk = [0u8; 1024];
-            while let Ok(n) = err.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                let mut b = buf.lock().unwrap_or_else(|e| e.into_inner());
-                if b.len() < 4096 {
-                    b.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                }
-            }
-        });
-    }
 
-    let mut parser = stream::Parser::new(&worktree, &home::user_home());
+    let mut parser = stream::Parser::new(&cwd, &home::user_home());
     let mut own_usage = setup::Usage::default();
     let started = Instant::now();
     let mut last_progress = Instant::now();
@@ -1106,9 +1221,20 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 for host in crate::asks::refused_hosts(&line) {
                     asker.learned_domain(&host, &refused_seen);
                 }
-                for item in parser.feed(&line, minutes) {
+                for mut item in parser.feed(&line, minutes) {
                     if item.progress {
                         last_progress = Instant::now();
+                    }
+                    // What ran, against what CoderHelm asked for.
+                    if let Summary::Started {
+                        model,
+                        requested_model,
+                        model_note,
+                        ..
+                    } = &mut item.summary
+                    {
+                        requested_model.clone_from(&asked_model);
+                        *model_note = crate::models::note(&asked_model, model);
                     }
                     crate::runs::seen(&c.run_id, &item.summary);
                     ob.push(item.summary, item.urgent);
@@ -1227,7 +1353,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
         // A checkpoint every ten minutes, and at once after a wake.
         let woke = shared.checkpoint_now.load(Ordering::SeqCst);
-        if checkpoints.due(Instant::now(), woke) && !asked {
+        if checkpoints.due(Instant::now(), woke) && !asked && !plan_round {
             let r = crate::checkpoint::send(
                 &ctx.api,
                 &ctx.device_id,
@@ -1266,6 +1392,50 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
         if eof {
             if let Ok(Some(_)) = child.try_wait() {
+                // The person's plan can't use this model: the next one.
+                let stderr_now = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let refused = parser.model_refused
+                    || (parser.result.as_ref().is_none_or(|r| r.is_error)
+                        && crate::models::refused(&stderr_now));
+                if refused && !asked && rung + 1 < ladder.len() {
+                    rung += 1;
+                    let next = if ladder[rung].is_empty() {
+                        "your Claude plan's own default".to_string()
+                    } else {
+                        ladder[rung].clone()
+                    };
+                    crate::runlog::write(
+                        &c.run_id,
+                        "model",
+                        &format!(
+                            "{} isn't available on your Claude plan; trying {next}",
+                            if ladder[rung - 1].is_empty() {
+                                "That model"
+                            } else {
+                                &ladder[rung - 1]
+                            }
+                        ),
+                    );
+                    log::event(
+                        "model_fallback",
+                        &[("run", &c.run_id), ("to", &ladder[rung])],
+                    );
+                    match start(&ladder[rung]) {
+                        Some((ch, rx, eb)) => {
+                            child = ch;
+                            line_rx = rx;
+                            stderr_buf = eb;
+                            journal.pgid = child.id() as i32;
+                            journal.session_id.clear();
+                            write_journal(&journal);
+                            parser = stream::Parser::new(&cwd, &home::user_home());
+                            eof = false;
+                            last_progress = Instant::now();
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
                 break;
             }
             if asked {
@@ -1337,6 +1507,65 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
     }
     if matches!(end.code, "R-EPOCH-MOVED" | "R-WIPE") {
+        ob.buffer.delete();
+        cleanup(&worktree);
+        return end;
+    }
+    // A plan round: the plan goes back, nothing uploads, nothing is
+    // reviewed; the round finishes and its worktrees go.
+    if plan_round {
+        end.upload = None;
+        if end.outcome == Outcome::Done {
+            let text = crate::plan_space::plan_text(&parser.result_text);
+            if text.trim().is_empty() {
+                end = End::new(Outcome::Failed, "R-NO-PLAN", None);
+            } else {
+                let sub = runner_api::plan_here::PlanSubmit {
+                    round: c.round,
+                    epoch: shared.epoch.load(Ordering::SeqCst),
+                    text,
+                    folder: plan_layout
+                        .as_ref()
+                        .map(|l| l.label.clone())
+                        .unwrap_or_default(),
+                    model: parser.model.clone(),
+                };
+                let mut sent = Err(ApiError::Net(String::new()));
+                for i in 0..3 {
+                    sent = ctx.api.plan(&ctx.device_id, &c.run_id, &sub);
+                    match &sent {
+                        Err(e) if e.transient() => {
+                            std::thread::sleep(Duration::from_secs(5 * (i + 1)))
+                        }
+                        _ => break,
+                    }
+                }
+                match sent {
+                    Ok(t) if t.taken => {
+                        crate::runlog::write(&c.run_id, "plan", "The plan went back to CoderHelm");
+                    }
+                    Ok(_) => end = End::new(Outcome::Failed, "R-PLAN-REFUSED", None),
+                    Err(ApiError::EpochMoved) | Err(ApiError::Wipe(_)) => {
+                        ob.buffer.delete();
+                        cleanup(&worktree);
+                        return End::new(Outcome::Stopped, "R-EPOCH-MOVED", None);
+                    }
+                    Err(e) => {
+                        log::event("plan_not_sent", &[("run", &c.run_id), ("error", &e.code())]);
+                        end = End::new(Outcome::Failed, "R-PLAN-NOT-SENT", None);
+                    }
+                }
+            }
+        }
+        if let Err(ApiError::EpochMoved) = post_all(ctx, c, &mut ob) {
+            cleanup(&worktree);
+            home::remove(&scratch);
+            return End::new(Outcome::Stopped, "R-EPOCH-MOVED", None);
+        }
+        home::remove(&scratch);
+        // No network for the finish: the lease lapses and CoderHelm's cloud
+        // plans it; nothing is kept here.
+        let _ = finish(ctx, c, shared, &end);
         ob.buffer.delete();
         cleanup(&worktree);
         return end;

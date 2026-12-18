@@ -79,6 +79,16 @@ pub fn first_run(ui: &mut Ui, s: &mut Screen, m: &mut Machine, given: &[String])
             &s.picked,
         )?;
         s.picked = picked;
+        // What each picked clone's runs bring and run: names only.
+        let lines: Vec<String> = s
+            .found
+            .iter()
+            .zip(&s.picked)
+            .filter(|(_, on)| **on)
+            .map(|(f, _)| format!("{}: {}", f.repo, crate::repos_cli::detail_line(&f.project)))
+            .collect();
+        ui.note(&lines.join("\n"));
+        ui.note("");
     }
     let mut more = Vec::new();
     if !s.kept.is_empty() {
@@ -112,7 +122,8 @@ pub fn first_run(ui: &mut Ui, s: &mut Screen, m: &mut Machine, given: &[String])
 
     // Plans.
     if s.choices.on && !asked("plan-here") && !asked("plan-folder") {
-        plan_step(ui, &mut s.choices, &s.plan_folder_words(), m.folder, mac)?;
+        let words = s.plan_folder_words();
+        plan_step(ui, &mut s.choices, &words, m.folder, mac)?;
     }
 
     // Team work.
@@ -161,7 +172,14 @@ pub fn first_run(ui: &mut Ui, s: &mut Screen, m: &mut Machine, given: &[String])
                 let words = s.plan_folder_words();
                 let mut mcp = std::mem::take(&mut s.mcp);
                 // Escape in the editor comes back here.
-                let _ = editor(ui, &mut s.choices, &mut mcp, m, &words, "Back to the summary");
+                let _ = editor(
+                    ui,
+                    &mut s.choices,
+                    &mut mcp,
+                    m,
+                    &words,
+                    "Back to the summary",
+                );
                 s.mcp = mcp;
             }
             _ => return Err(Cancelled),
@@ -195,7 +213,11 @@ pub fn review(s: &Screen, mac: &str) -> String {
 }
 
 fn mcp_words(rows: &[McpRow]) -> String {
-    let on: Vec<&str> = rows.iter().filter(|r| r.on).map(|r| r.name.as_str()).collect();
+    let on: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.on)
+        .map(|r| r.name.as_str())
+        .collect();
     if on.is_empty() {
         "none on".into()
     } else {
@@ -207,7 +229,11 @@ fn mcp_words(rows: &[McpRow]) -> String {
 pub fn shown(c: &Choices, set: &Setting, folder_words: &str) -> String {
     match set.key {
         "plan-folder" if c.plan_folder.is_empty() => folder_words.to_string(),
-        k => crate::repos_cli::screen_value(c, k),
+        k => match crate::repos_cli::screen_value(c, k).as_str() {
+            "on" => "yes".into(),
+            "off" => "no".into(),
+            v => v.to_string(),
+        },
     }
 }
 
@@ -461,7 +487,12 @@ fn edit_one(ui: &mut Ui, set: &Setting, c: &mut Choices, m: &mut Machine) -> Ans
     let value: String = match set.kind {
         Kind::Switch => {
             let on = choices::value_words(c, set.key) == "on";
-            let pick = ui.select(&q, set.help, &[Opt::new("On"), Opt::new("Off")], if on { 0 } else { 1 })?;
+            let pick = ui.select(
+                &q,
+                set.help,
+                &[Opt::new("On"), Opt::new("Off")],
+                if on { 0 } else { 1 },
+            )?;
             if pick == 0 { "on" } else { "off" }.into()
         }
         Kind::Count => {
@@ -470,8 +501,16 @@ fn edit_one(ui: &mut Ui, set: &Setting, c: &mut Choices, m: &mut Machine) -> Ans
             (ui.select(&q, set.help, &opts, now)? + 1).to_string()
         }
         Kind::Teammates => {
-            let opts = [Opt::new("Ask me each time"), Opt::new("Accept without asking")];
-            let pick = ui.select(&q, set.help, &opts, if c.accept_voyage_items { 1 } else { 0 })?;
+            let opts = [
+                Opt::new("Ask me each time"),
+                Opt::new("Accept without asking"),
+            ];
+            let pick = ui.select(
+                &q,
+                set.help,
+                &opts,
+                if c.accept_voyage_items { 1 } else { 0 },
+            )?;
             if pick == 0 { "ask" } else { "accept" }.into()
         }
         Kind::Folder => {
@@ -486,14 +525,22 @@ fn edit_one(ui: &mut Ui, set: &Setting, c: &mut Choices, m: &mut Machine) -> Ans
             let now = choices::value_words(c, set.key);
             let opts = [
                 Opt::new("Your team's model").hint("team"),
-                Opt::new("Another model").hint(if now == "team" { String::new() } else { now.clone() }),
+                Opt::new("Another model").hint(if now == "team" {
+                    String::new()
+                } else {
+                    now.clone()
+                }),
             ];
             match ui.select(&q, set.help, &opts, if now == "team" { 0 } else { 1 })? {
                 0 => "team".into(),
                 _ => ui.text(
                     "Which model?",
                     "A model id, like claude-opus-5-5.",
-                    if now == "team" { "claude-opus-5-5" } else { &now },
+                    if now == "team" {
+                        "claude-opus-5-5"
+                    } else {
+                        &now
+                    },
                     &|t: &str| {
                         if choices::model_ok(t) {
                             Ok(t.to_string())
@@ -608,7 +655,10 @@ mod tests {
         assert!(at("Let your team send its work") < at("Notifications on this Mac?"));
         assert!(at("Notifications on this Mac?") < at("|  Notifications: allowed"));
         assert!(at("|  Notifications: allowed") < at("Save these choices?"));
-        assert!(o.contains("1 more of your team's repos run in CoderHelm's cloud"), "{o}");
+        assert!(
+            o.contains("1 more of your team's repos run in CoderHelm's cloud"),
+            "{o}"
+        );
         assert!(o.contains("Repos: larkspur/checkout, larkspur/api"), "{o}");
     }
 
@@ -616,14 +666,32 @@ mod tests {
     fn each_step_changes_its_own_choice() {
         let mut s = screen(&["larkspur/checkout", "larkspur/api"]);
         let keys = [
-            Down, Space, Enter, // untick api
+            Down,
+            Space,
+            Enter, // untick api
             Enter, // tickets here
-            Down, Enter, // choose the plan folder
-            Backspace, Backspace, Backspace, Backspace, // clear nothing typed
-            Char('~'), Char('/'), Char('s'), Char('r'), Char('c'), Enter,
-            Down, Down, Enter, // some kinds
-            Space, Down, Down, Space, Enter, // assigned, security
-            Down, Enter, // notifications off
+            Down,
+            Enter, // choose the plan folder
+            Backspace,
+            Backspace,
+            Backspace,
+            Backspace, // clear nothing typed
+            Char('~'),
+            Char('/'),
+            Char('s'),
+            Char('r'),
+            Char('c'),
+            Enter,
+            Down,
+            Down,
+            Enter, // some kinds
+            Space,
+            Down,
+            Down,
+            Space,
+            Enter, // assigned, security
+            Down,
+            Enter, // notifications off
             Enter, // save
         ];
         let ran = setup(&mut s, &keys, &[]);
@@ -645,7 +713,9 @@ mod tests {
         assert_eq!(ran.r, Ok(Ending::SaveAsked), "{}", ran.out);
         assert!(!s.choices.on);
         assert!(!ran.out.contains("Plan your tickets"), "{}", ran.out);
-        assert!(ran.out.contains("No clones of your team's repos found on this Mac"));
+        assert!(ran
+            .out
+            .contains("No clones of your team's repos found on this Mac"));
     }
 
     #[test]
@@ -663,7 +733,11 @@ mod tests {
         }
         // Leave without saving, on the summary.
         let mut s = screen(&[]);
-        let ran = setup(&mut s, &[Enter, Enter, Enter, Enter, Down, Down, Enter], &[]);
+        let ran = setup(
+            &mut s,
+            &[Enter, Enter, Enter, Enter, Down, Down, Enter],
+            &[],
+        );
         assert_eq!(ran.r, Err(Cancelled), "{}", ran.out);
     }
 
@@ -684,7 +758,11 @@ mod tests {
         let ran = setup(&mut s, &[Enter, Enter, Enter], &g);
         assert_eq!(ran.r, Ok(Ending::Save), "{}", ran.out);
         assert!(!ran.out.contains("Let your team send"), "{}", ran.out);
-        assert!(!ran.out.contains("Notifications on this Mac?"), "{}", ran.out);
+        assert!(
+            !ran.out.contains("Notifications on this Mac?"),
+            "{}",
+            ran.out
+        );
         assert_eq!(s.choices.team_work, vec![WorkKind::Security]);
         assert!(take_flags(&["--set".into(), "keep-awake".into()], &mut s.choices).is_err());
         assert!(take_flags(&["--set".into(), "nope=1".into()], &mut s.choices).is_err());
@@ -719,7 +797,14 @@ mod tests {
         };
         let r = {
             let mut ui = Ui::new(&mut script, &mut out, Look::test());
-            editor(&mut ui, &mut c, &mut [], &mut m, "~/code (picked)", "Save and leave")
+            editor(
+                &mut ui,
+                &mut c,
+                &mut [],
+                &mut m,
+                "~/code (picked)",
+                "Save and leave",
+            )
         };
         assert_eq!(r, Err(Cancelled));
         // The caller keeps its own copy: `c` changed, the saved one didn't.
@@ -754,7 +839,10 @@ mod tests {
         assert!(!rows[0].on && rows[0].why == "you turned it off");
         assert!(!rows[1].on);
         let out = String::from_utf8_lossy(&out);
-        assert!(out.contains("orders-db: your team allows only aws-readonly."), "{out}");
+        assert!(
+            out.contains("orders-db: your team allows only aws-readonly."),
+            "{out}"
+        );
     }
 
     #[test]
@@ -867,6 +955,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = screen(&["larkspur/checkout", "larkspur/api"]);
         s.found[0].here = true;
+        s.choices.plan_folder = "~/code".into();
         s.mcp = vec![
             McpRow {
                 name: "aws-readonly".into(),
@@ -896,7 +985,10 @@ mod tests {
         let mut w = Shared(&buf);
         let mut asked = |w: &mut dyn Write| {
             let _ = writeln!(w, "Notifications: macOS is asking: choose Allow on the CoderHelm prompt (top right of your screen).");
-            let _ = writeln!(w, "Notifications: allowed. Sending one now: \"CoderHelm is set up\".");
+            let _ = writeln!(
+                w,
+                "Notifications: allowed. Sending one now: \"CoderHelm is set up\"."
+            );
             let _ = writeln!(w, "Shown. A click on one opens its run in CoderHelm.");
         };
         let mut m = Machine {
@@ -921,7 +1013,11 @@ mod tests {
         assert!(r.is_ok());
         let mut fin = screen_of(&String::from_utf8_lossy(&buf.borrow()));
         fin.push_str("\n");
-        fin.push_str(&crate::repos_cli::summary(&s.result(), "https://app.coderhelm.example/machine/settings?id=dev_1", "Mac"));
+        fin.push_str(&crate::repos_cli::summary(
+            &s.result(),
+            "https://app.coderhelm.example/machine/settings?id=dev_1",
+            "Mac",
+        ));
         keys.frames.push(fin);
         for (i, f) in keys.frames.iter().enumerate() {
             std::fs::write(dir.join(format!("setup-{:02}.txt", i + 1)), f).unwrap();
