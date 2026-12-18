@@ -1090,20 +1090,9 @@ pub async fn run(
         None => None,
     };
     let model_id = provider.implement_model_for(chosen_model.as_deref(), complexity);
-    // The run page says which model coded, and when it isn't the route's
-    // own model for this kind of ticket, why.
+    // The run page says which model coded.
     if let Some(rid) = run_id {
-        let route = provider.implement_model_id(complexity);
-        let note = if model_id != route {
-            format!(
-                "Coded with {} instead of {}: a model strategy CoderHelm is measuring on this kind of work",
-                common::local_runs::api::plan_here::short_name(model_id),
-                common::local_runs::api::plan_here::short_name(route)
-            )
-        } else {
-            String::new()
-        };
-        record_coded_with(state, &msg.team_id, rid, model_id, &note).await;
+        record_coded_with(state, &msg.team_id, rid, model_id, "").await;
     }
     let opts = llm::ConverseOptions {
         max_turns: match complexity {

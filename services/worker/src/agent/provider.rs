@@ -210,9 +210,12 @@ impl ModelProvider {
     /// chose the measured route. The critic that decides which findings are
     /// kept, and so what blocks, stays on the judgment model either way.
     pub fn review_model_id(&self) -> &str {
+        // A strategy never picks the review's model
+        // (`rewards::models::MODEL_STRATEGIES_OFF`).
         if let Some(m) = self
             .review_override
             .as_deref()
+            .filter(|_| !common::rewards::models::MODEL_STRATEGIES_OFF)
             .filter(|m| self.allows(m, true))
         {
             return m;
@@ -271,6 +274,9 @@ impl ModelProvider {
     /// The coder's model when the allocator's strategy chose one: only a
     /// model the team allows runs; anything else falls back to the route.
     pub fn implement_model_for<'a>(&'a self, chosen: Option<&'a str>, complexity: &str) -> &'a str {
+        // Never a strategy's model, not even one a run recorded before model
+        // strategies were turned off (`rewards::models::MODEL_STRATEGIES_OFF`).
+        let chosen = chosen.filter(|_| !common::rewards::models::MODEL_STRATEGIES_OFF);
         match chosen.filter(|m| self.allows(m, false)) {
             Some(m) => m,
             None => self.implement_model_id(complexity),
@@ -819,10 +825,11 @@ mod client_tests {
         let p = provider("claude-opus-5-5", false);
         assert_eq!(p.implement_model_id("simple"), "claude-haiku-4-5");
         assert_eq!(p.plan_model_id(), "claude-opus-5-5");
-        // Nor does the coder's earned model choice, whatever it is.
+        // Nor does a model an earned-budget strategy recorded: the code
+        // runs on the team's own route, the plan on the planning model.
         assert_eq!(
             p.implement_model_for(Some("claude-sonnet-5-5"), "complex"),
-            "claude-sonnet-5-5"
+            "claude-opus-5-5"
         );
         assert_eq!(p.plan_model_id(), "claude-opus-5-5");
         // The team's own planning model, with the next best behind it.
