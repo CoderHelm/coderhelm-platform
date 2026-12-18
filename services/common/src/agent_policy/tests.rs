@@ -696,9 +696,9 @@ fn a_run_raises_a_sign_in_only_for_a_connection_its_ticket_refers_to() {
         "https://mcp.sentry.dev/mcp"
     ));
     assert!(signin::ticket_refers_to(
-        "Match the Figma file for the cart",
-        "Design files",
-        "figma",
+        "Match the layout in the drawboard",
+        "Layouts",
+        "drawboard",
         ""
     ));
     // A word inside another word is not a mention; generic words never are.
