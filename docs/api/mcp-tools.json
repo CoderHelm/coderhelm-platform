@@ -1550,10 +1550,10 @@
       "capabilities": [
         "plans"
       ],
-      "description": "Starts a voyage from an idea or a spec. Give text (a one-line idea, notes from a call, or a whole spec pasted in), and optionally a title, links (Figma, Google Docs, Jira or GitHub links) and repos (owner/name). CoderHelm reads the code and the app map first, then answers with what it found and its questions (at most four at a time, each with options), or with a draft breakdown when it has enough. Answer with voyage_answer, add files with voyage_add_file. Nothing is made in Jira or GitHub until voyage_create.",
+      "description": "Starts a voyage from an idea or a spec. Give text (a one-line idea, notes from a call, or a whole spec pasted in), and optionally a title, links (a design, a document, a Jira ticket or a GitHub page) and repos (owner/name). CoderHelm reads the code and the app map first, then answers with what it found and its questions (at most four at a time, each with options), or with a draft breakdown when it has enough. Answer with voyage_answer, add files with voyage_add_file. Nothing is made in Jira or GitHub until voyage_create.",
       "inputs": [
         {
-          "description": "Links to read with it: Figma, Google Docs, Confluence, Jira or GitHub.",
+          "description": "Links to read with it: a design, a document, a wiki page, a Jira ticket or a GitHub page, read through the team's connected services.",
           "name": "links",
           "required": false,
           "type": "array"

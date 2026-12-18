@@ -773,7 +773,7 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "voyage_new",
         title: "Voyages: start one",
-        description: "Starts a voyage from an idea or a spec. Give text (a one-line idea, notes from a call, or a whole spec pasted in), and optionally a title, links (Figma, Google Docs, Jira or GitHub links) and repos (owner/name). CoderHelm reads the code and the app map first, then answers with what it found and its questions (at most four at a time, each with options), or with a draft breakdown when it has enough. Answer with voyage_answer, add files with voyage_add_file. Nothing is made in Jira or GitHub until voyage_create.",
+        description: "Starts a voyage from an idea or a spec. Give text (a one-line idea, notes from a call, or a whole spec pasted in), and optionally a title, links (a design, a document, a Jira ticket or a GitHub page) and repos (owner/name). CoderHelm reads the code and the app map first, then answers with what it found and its questions (at most four at a time, each with options), or with a draft breakdown when it has enough. Answer with voyage_answer, add files with voyage_add_file. Nothing is made in Jira or GitHub until voyage_create.",
         write: true,
         handlers: &["voyages::create_voyage"],
         schema: || {
@@ -781,7 +781,7 @@ pub const TOOLS: &[Tool] = &[
                 json!({
                     "title": { "type": "string", "description": "A short title. Default: CoderHelm names it from the text." },
                     "text": { "type": "string", "description": "The idea or the spec, in the person's words." },
-                    "links": { "type": "array", "items": { "type": "string" }, "description": "Links to read with it: Figma, Google Docs, Confluence, Jira or GitHub." },
+                    "links": { "type": "array", "items": { "type": "string" }, "description": "Links to read with it: a design, a document, a wiki page, a Jira ticket or a GitHub page, read through the team's connected services." },
                     "repos": { "type": "array", "items": { "type": "string" }, "description": "Repositories it is for, owner/name. Default: CoderHelm picks them from the code." }
                 }),
                 &[],
