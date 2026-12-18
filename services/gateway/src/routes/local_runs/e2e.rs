@@ -2803,6 +2803,7 @@ async fn the_teams_database_and_logs_reach_the_run_only_through_coderhelm() {
                 external_id: String::new(),
                 region: "us-east-1".into(),
                 engine: "postgres".into(),
+                log_groups: vec!["/aws/lambda/checkout".into()],
                 ..Default::default()
             }),
             header_name: String::new(),

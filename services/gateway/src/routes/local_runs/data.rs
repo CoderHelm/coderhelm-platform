@@ -959,10 +959,11 @@ async fn ops_call(
     {
         Budget::Taken => {}
         Budget::Spent => {
+            audit(state, c, &audit_line(name, name, &query, 0, "budget spent")).await;
             return text_error(
                 id,
                 "All the lookups of this round are used. Finish with what you have.",
-            )
+            );
         }
         Budget::Moved(r) => return r,
     }

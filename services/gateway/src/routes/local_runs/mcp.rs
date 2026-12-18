@@ -1005,10 +1005,7 @@ pub fn aws_grant_questions(
         aws_grant: q.aws_grant.clone(),
         ..Default::default()
     }];
-    for mut o in own.into_iter().filter(|o| {
-        let t = o.question.to_ascii_lowercase();
-        !(t.contains("aws") || t.contains("access") || t.contains("permission"))
-    }) {
+    for mut o in own.into_iter().filter(|o| !about_access(&o.question)) {
         o.id = format!("q{}", out.len() + 1);
         out.push(o);
         if out.len() >= runner_api::run::QUESTIONS_MAX {
@@ -1016,6 +1013,22 @@ pub fn aws_grant_questions(
         }
     }
     out
+}
+
+/// The agent's own question asks for access (the grant question replaces
+/// it): its words, or an IAM action (`service:Action`) in it.
+fn about_access(q: &str) -> bool {
+    let t = q.to_ascii_lowercase();
+    ["aws", "access", "permission", "grant", "iam", "role"]
+        .iter()
+        .any(|w| t.contains(w))
+        || q.split_whitespace().any(|w| {
+            w.split_once(':').is_some_and(|(svc, act)| {
+                !svc.is_empty()
+                    && svc.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+                    && act.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            })
+        })
 }
 
 /// The run waits for the AWS access its question asks for, as a cloud run
