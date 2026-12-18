@@ -66,7 +66,8 @@ INTEG=$(aws apigatewayv2 create-integration --api-id "$API" --integration-type A
 URI="arn:aws:apigateway:$AWS_REGION:lambda:path/2015-03-31/functions/$AUTH_ARN/invocations"
 # As infra/lib/api-stack.ts synthesizes them (infra/test/security-hub.test.ts checks those).
 CRED=$(aws apigatewayv2 create-authorizer --api-id "$API" --name "$P-credential" --authorizer-type REQUEST --authorizer-uri "$URI" \
-  --authorizer-payload-format-version 2.0 --enable-simple-responses --authorizer-result-ttl-in-seconds 0 --query AuthorizerId --output text)
+  --authorizer-payload-format-version 2.0 --enable-simple-responses --authorizer-result-ttl-in-seconds 0 \
+  --cli-input-json '{"IdentitySource":[]}' --query AuthorizerId --output text)  # no identity source: the CLI takes the empty list only as JSON
 SIG=$(aws apigatewayv2 create-authorizer --api-id "$API" --name "$P-signature-github" --authorizer-type REQUEST --authorizer-uri "$URI" \
   --authorizer-payload-format-version 2.0 --enable-simple-responses --authorizer-result-ttl-in-seconds 0 \
   --identity-source '$request.header.X-Hub-Signature-256' --query AuthorizerId --output text)
