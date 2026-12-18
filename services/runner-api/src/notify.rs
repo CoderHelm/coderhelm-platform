@@ -624,6 +624,7 @@ pub fn phrase(kind: &str) -> &'static str {
     match kind {
         "plan_ready" => "the plan is ready",
         "needs_answer" => "needs your answer",
+        "team_asked" => "team work you routed asks its machine's owner",
         "ask_start" => "asks to start on this machine",
         "started" => "started on your machine",
         "finished" | "pr_ready" => "pull request open",
@@ -647,6 +648,7 @@ pub fn phrase(kind: &str) -> &'static str {
 pub const KINDS: &[&str] = &[
     "plan_ready",
     "needs_answer",
+    "team_asked",
     "ask_start",
     "started",
     "finished",
@@ -671,7 +673,7 @@ pub const KINDS: &[&str] = &[
 pub fn moment_of(kind: &str) -> Option<Moment> {
     Some(match kind {
         "plan_ready" => Moment::PlanReady,
-        "needs_answer" => Moment::NeedsAnswer,
+        "needs_answer" | "team_asked" => Moment::NeedsAnswer,
         "ask_start" => Moment::AskStart,
         "started" => Moment::Started,
         "finished" | "pr_ready" => Moment::PrReady,
@@ -698,6 +700,10 @@ pub fn words(kind: &str, ticket_key: &str) -> (String, String) {
         "needs_answer" => (
             format!("{k} needs your answer"),
             "CoderHelm asked a question.",
+        ),
+        "team_asked" => (
+            format!("{k}: team work you routed asks a question"),
+            "Its machine's owner answers it. See it on the run page.",
         ),
         "ask_start" => (
             format!("Start {k} on this machine?"),

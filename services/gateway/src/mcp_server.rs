@@ -71,10 +71,12 @@ pub const READ_HANDLERS: &[&str] = &[
     "local_runs::session::ci_repro",
     "local_runs::dash::run_local",
     "sprint_plan_live::plan",
+    "local_runs::dash::work_routes_get",
 ];
 
 /// The routes the acting tools call, reached with `runs:write`.
 pub const WRITE_HANDLERS: &[&str] = &[
+    "local_runs::dash::work_routes_save",
     "voyages::create_voyage",
     "voyages::turn_plan_into_voyage",
     "voyages::add_source",
@@ -287,6 +289,34 @@ fn obj(props: Value, required: &[&str]) -> Value {
 
 pub const TOOLS: &[Tool] = &[
     Tool {
+        name: "where_work_runs",
+        title: "Where work runs",
+        description: "The team's choice of where each kind of work runs (tickets assigned to someone, unassigned tickets, security fixes, AWS vulnerabilities, alerts, flaky tests, CI fixes and review rounds, maintenance, Voyages items): CoderHelm's cloud, the assignee's machine, or one machine of the team. Lists the machines whose owners allow team work, with the kinds each allows. Admins only.",
+        write: false,
+        handlers: &["local_runs::dash::work_routes_get"],
+        schema: || obj(json!({}), &[]),
+    },
+    Tool {
+        name: "set_where_work_runs",
+        title: "Set where a kind of work runs",
+        description: "Sets where one kind of work runs: cloud, assignee (only for assigned tickets, Voyages items, and CI fixes and review rounds) or machine. A machine is named by its id, its name, or \"<person>'s <machine name>\", and must be one whose owner allows that kind of team work on it (it runs on their Claude plan). Admins only.",
+        write: true,
+        handlers: &[
+            "local_runs::dash::work_routes_get",
+            "local_runs::dash::work_routes_save",
+        ],
+        schema: || {
+            obj(
+                json!({
+                    "kind": { "type": "string", "enum": ["assigned", "unassigned", "security", "aws_vulnerability", "alert", "flaky_test", "ci_and_review", "maintenance", "voyage"], "description": "The kind of work." },
+                    "place": { "type": "string", "enum": ["cloud", "assignee", "machine"], "description": "Where it runs." },
+                    "machine": { "type": "string", "description": "For place machine: the machine's id or name, or \"Robin's Mac Studio\"." }
+                }),
+                &["kind", "place"],
+            )
+        },
+    },
+    Tool {
         name: "list_runs",
         title: "List runs",
         description: "Lists the team's CoderHelm runs, newest first: status, ticket, repository, pull request and a link to each in the dashboard. Filter by status, repository and start time.",
@@ -334,7 +364,8 @@ pub const TOOLS: &[Tool] = &[
                     "ticket": { "type": "string", "description": "A GitHub issue URL, owner/name#number, or a Jira key." },
                     "task": { "type": "string", "description": "What to do, in plain words. Needs repo." },
                     "repo": { "type": "string", "description": "The repository for task, owner/name." },
-                    "title": { "type": "string", "description": "A short title for task. Default: its first line." }
+                    "title": { "type": "string", "description": "A short title for task. Default: its first line." },
+                    "where": { "type": "string", "description": "For a ticket: cloud, or machine:<id> (a team machine from where_work_runs; admins, or the machine's owner, and only where its owner allows that kind of team work). Leave out for the team's Where work runs." }
                 }),
                 &[],
             )
@@ -348,7 +379,10 @@ pub const TOOLS: &[Tool] = &[
         handlers: &["api::retry_run"],
         schema: || {
             obj(
-                json!({ "run_id": { "type": "string", "description": "The run's id, from list_runs." } }),
+                json!({
+                    "run_id": { "type": "string", "description": "The run's id, from list_runs." },
+                    "where": { "type": "string", "description": "Where the retry runs: cloud, local (the assignee only), or machine:<id> (a team machine from where_work_runs). Leave out to go where the run's kind goes." }
+                }),
                 &["run_id"],
             )
         },
@@ -984,7 +1018,7 @@ pub const TOOLS: &[Tool] = &[
                     "start_after": { "type": "string", "description": "Start only after this ticket, such as ACME-9." },
                     "condition": { "type": "string", "enum": ["merged", "on_staging", "in_production"], "description": "How far start_after must get first: merged (default), on_staging or in_production." },
                     "start_now": { "type": "boolean", "description": "Start now, removing the order rules that hold it. Not with start_after." },
-                    "where": { "type": "string", "enum": ["local", "cloud"], "description": "Where this one ticket runs: local (the person's own machine, when its runner is on) or cloud. Leave out for the person's usual choice." }
+                    "where": { "type": "string", "description": "Where this one ticket runs: local (the person's own machine, when its runner is on), cloud, or machine:<id> (a team machine from where_work_runs; admins, or the machine's owner, and only where its owner allows team work). Leave out for the usual choice." }
                 }),
                 &["key"],
             )
@@ -1677,7 +1711,10 @@ async fn start_run(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
             c,
             Method::POST,
             "/api/runs/start",
-            Some(json!({ "ticket": ticket })),
+            Some(match arg(args, "where") {
+                Some(w) => json!({ "ticket": ticket, "where": w }),
+                None => json!({ "ticket": ticket }),
+            }),
         )
         .await
         .map_err(from_call)?;
@@ -1733,6 +1770,75 @@ async fn start_run(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
     }))
 }
 
+/// The rows `set_where_work_runs` saves: the team's rows now with `kind`
+/// set to `place` (and `device`).
+pub fn work_rows_with(now: &Value, kind: &str, place: &str, device: &str) -> Value {
+    let mut rows: Vec<Value> = now["rows"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|r| !r["default"].as_bool().unwrap_or(false) && r["kind"] != json!(kind))
+                .map(|r| json!({ "kind": r["kind"], "place": r["place"], "device_id": r["device_id"].as_str().unwrap_or("") }))
+                .collect()
+        })
+        .unwrap_or_default();
+    rows.push(json!({ "kind": kind, "place": place, "device_id": device }));
+    json!({ "rows": rows })
+}
+
+/// The machine `name` names among the team's: its id, its name, or
+/// "<person>'s <name>".
+pub fn machine_named<'a>(machines: &'a [Value], name: &str) -> Option<&'a Value> {
+    let n = name.trim().to_lowercase();
+    machines.iter().find(|m| {
+        let id = m["device_id"].as_str().unwrap_or("").to_lowercase();
+        let mn = m["machine_name"].as_str().unwrap_or("").to_lowercase();
+        let person = m["person_name"].as_str().unwrap_or("").to_lowercase();
+        let first = person.split(' ').next().unwrap_or("").to_string();
+        n == id || n == mn || n == format!("{person}'s {mn}") || n == format!("{first}'s {mn}")
+    })
+}
+
+async fn set_where_work_runs(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
+    let kind = arg(args, "kind").ok_or("Give kind.")?;
+    if runner_api::team_work::WorkKind::parse(kind).is_none() {
+        return Err(format!("There is no kind of work called {kind}."));
+    }
+    let kind = runner_api::team_work::WorkKind::parse(kind)
+        .map(|k| k.as_str())
+        .unwrap_or(kind);
+    let place = arg(args, "place").ok_or("Give place: cloud, assignee or machine.")?;
+    if !matches!(place, "cloud" | "assignee" | "machine") {
+        return Err("place is cloud, assignee or machine.".into());
+    }
+    let now = call(api, c, Method::GET, "/api/local-runs/work-routes", None)
+        .await
+        .map_err(from_call)?;
+    let device = if place == "machine" {
+        let name = arg(args, "machine").ok_or("Give machine: its id or name.")?;
+        let ms = now["machines"].as_array().cloned().unwrap_or_default();
+        machine_named(&ms, name)
+            .and_then(|m| m["device_id"].as_str())
+            .map(str::to_string)
+            .ok_or_else(|| format!("No machine of the team is called {name}, or its owner hasn't allowed team work on it."))?
+    } else {
+        String::new()
+    };
+    call(
+        api,
+        c,
+        Method::PUT,
+        "/api/local-runs/work-routes",
+        Some(work_rows_with(&now, kind, place, &device)),
+    )
+    .await
+    .map(|mut v| {
+        v["page"] = json!(link("/settings/local-runs#where-work-runs"));
+        v
+    })
+    .map_err(from_call)
+}
+
 async fn retry_run(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
     let id = arg(args, "run_id").ok_or("Give run_id.")?;
     if id.len() > 64 {
@@ -1742,7 +1848,10 @@ async fn retry_run(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
         api,
         c,
         Method::POST,
-        &format!("/api/runs/{}/retry", q(id)),
+        &match arg(args, "where") {
+            Some(w) => format!("/api/runs/{}/retry?where={}", q(id), q(w)),
+            None => format!("/api/runs/{}/retry", q(id)),
+        },
         None,
     )
     .await
@@ -2561,6 +2670,14 @@ pub(crate) async fn run_tool(api: &McpApi, c: &McpCaller, name: &str, args: &Val
         "list_runs" => list_runs(api, c, args).await,
         "get_run" => get_run(api, c, args).await,
         "start_run" => start_run(api, c, args).await,
+        "where_work_runs" => call(api, c, Method::GET, "/api/local-runs/work-routes", None)
+            .await
+            .map(|mut v| {
+                v["page"] = json!(link("/settings/local-runs#where-work-runs"));
+                v
+            })
+            .map_err(from_call),
+        "set_where_work_runs" => set_where_work_runs(api, c, args).await,
         "retry_run" => retry_run(api, c, args).await,
         "list_reviews" => list_reviews(api, c, args).await,
         "get_review" => get_review(api, c, args).await,
@@ -3456,6 +3573,36 @@ mod tests {
     }
 
     #[test]
+    fn set_where_work_runs_keeps_the_other_rows_and_names_machines_three_ways() {
+        let now = json!({
+            "rows": [
+                { "kind": "assigned", "place": "assignee", "default": true },
+                { "kind": "alert", "place": "cloud", "default": false },
+                { "kind": "security", "place": "machine", "device_id": "dev-old", "default": false }
+            ],
+            "machines": [{ "device_id": "dev-desk", "machine_name": "Mac Studio", "person_name": "Robin Ortiz" }]
+        });
+        let body = work_rows_with(&now, "security", "machine", "dev-desk");
+        assert_eq!(
+            body,
+            json!({ "rows": [
+                { "kind": "alert", "place": "cloud", "device_id": "" },
+                { "kind": "security", "place": "machine", "device_id": "dev-desk" }
+            ] })
+        );
+        let ms = now["machines"].as_array().unwrap();
+        for n in [
+            "dev-desk",
+            "Mac Studio",
+            "robin's mac studio",
+            "Robin Ortiz's Mac Studio",
+        ] {
+            assert!(machine_named(ms, n).is_some(), "{n}");
+        }
+        assert!(machine_named(ms, "Sam's Mac").is_none());
+    }
+
+    #[test]
     fn every_tool_calls_only_routed_handlers_its_scope_reaches() {
         let routed: BTreeSet<&str> = permissions::api_route_handlers()
             .values()
@@ -3589,7 +3736,8 @@ mod tests {
         // And the plugin's five session tools (get_pr_review_brief,
         // ci_repro_brief, send_evidence, person_review_note, takeover).
         // And the thirteen voyage tools, and ticket readiness and attaching a plan.
-        assert_eq!(tools.len(), 33 + 4 + 6 + 5 + 13 + 2);
+        // And where work runs: reading and setting it.
+        assert_eq!(tools.len(), 33 + 4 + 6 + 5 + 13 + 2 + 2);
         // A knowledge key sees the knowledge tools only.
         let keys = tools_for(true, &BTreeSet::new(), false);
         let names: Vec<&str> = keys["tools"]
@@ -3633,6 +3781,7 @@ mod tests {
                     | "get_decisions"
                     | "list_skills"
                     | "get_skill"
+                    | "where_work_runs"
             );
             assert_eq!(read_only, want, "{name}");
             assert_eq!(t["annotations"]["destructiveHint"], false, "{name}");
@@ -4094,7 +4243,7 @@ mod tests {
         let all = tools_for(false, &scopes, false);
         assert_eq!(
             all["tools"].as_array().unwrap().len(),
-            26 + 3 + 4 + 7 + 4 + 4 + 4 + 6 + 5 + 13 + 2
+            26 + 3 + 4 + 7 + 4 + 4 + 4 + 6 + 5 + 13 + 2 + 2
         );
         assert!(all["tools"]
             .as_array()

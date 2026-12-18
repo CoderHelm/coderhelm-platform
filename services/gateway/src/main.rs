@@ -2277,6 +2277,11 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/local-runs/policy",
             get(routes::local_runs::dash::policy).put(routes::local_runs::dash::save_policy),
         )
+        .route(
+            "/local-runs/work-routes",
+            get(routes::local_runs::dash::work_routes_get)
+                .put(routes::local_runs::dash::work_routes_save),
+        )
         .route("/local-runs/kill", post(routes::local_runs::dash::kill))
         .route("/local-runs/foryou", get(routes::local_runs::dash::foryou))
         .route("/local-runs/asks", get(routes::local_runs::asks::my_asks))

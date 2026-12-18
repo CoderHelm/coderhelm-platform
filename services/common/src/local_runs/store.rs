@@ -1231,6 +1231,14 @@ pub struct Work {
     /// words ("2 review findings").
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub what: Vec<String>,
+    /// Team work routed to this machine ("Where work runs"): its kind. Only
+    /// offered while the owner still allows that kind on the machine, and
+    /// even when they don't run their own tickets there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_kind: Option<runner_api::team_work::WorkKind>,
+    /// Its line on Your machine ("Team work: ..., routed by ...").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub team_line: String,
 }
 
 impl Work {
@@ -1302,6 +1310,21 @@ pub struct RunRecord {
     /// The run's own choice for its follow-ups: `cloud`, `local_once` or
     /// empty.
     pub follow_choice: String,
+    /// Team work ("Where work runs"): its kind (`team_kind`), what it is
+    /// for (`team_what`), and the admin who routed it (`team_by`,
+    /// `team_by_id`). Empty for a person's own run.
+    pub team_kind: Option<runner_api::team_work::WorkKind>,
+    pub team_what: String,
+    pub team_by: String,
+    pub team_by_id: String,
+}
+
+impl RunRecord {
+    /// "Team work: Security fix for ..., routed by ...", for team work.
+    pub fn team_line(&self) -> Option<String> {
+        self.team_kind
+            .map(|k| runner_api::team_work::line(k, &self.team_what, &self.team_by))
+    }
 }
 
 impl RunRecord {
@@ -1354,6 +1377,10 @@ impl RunRecord {
             origin_executor: gs(i, "origin_executor"),
             origin_device: gs(i, "origin_device"),
             follow_choice: gs(i, "local_follow_choice"),
+            team_kind: runner_api::team_work::WorkKind::parse(&gs(i, "team_kind")),
+            team_what: gs(i, "team_what"),
+            team_by: gs(i, "team_by"),
+            team_by_id: gs(i, "team_by_id"),
         }
     }
 }

@@ -2466,6 +2466,7 @@ pub async fn accept_value(
                 State(state.clone()),
                 Extension(claims.clone()),
                 axum::extract::Path(run_id.clone()),
+                axum::extract::Query(super::api::RetryWhere::default()),
             )
             .await
             {
