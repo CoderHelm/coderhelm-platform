@@ -796,7 +796,11 @@ async fn report_step(state: &AppState, call: &RunCall, id: &Value, args: &Value)
         ))
         .await
         .unwrap_or(None);
-    if !brief.is_some_and(|b| b.plan.iter().any(|p| p.id == task_id)) {
+    // A plan round's one step is the plan itself (task `plan`).
+    if !brief.is_some_and(|b| {
+        b.plan.iter().any(|p| p.id == task_id)
+            || (b.kind == runner_api::run::RoundKind::Plan && task_id == "plan")
+    }) {
         return text_error(id, "That task isn't in this round's plan.");
     }
     // Server-side summaries sit far above the machine's own numbers.

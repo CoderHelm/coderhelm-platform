@@ -19,7 +19,12 @@ use std::collections::HashMap;
 /// provider calls `MEASURED_LIGHT_MODEL`.
 pub const MEASURED_LIGHT_MODEL: &str = "claude-sonnet-5-5";
 
-/// The strategy that runs a step on the cheapest model the team allows.
+/// No strategy picks a model: the team's settings do. Kept as one switch
+/// so the rule is read in one place and its test names it.
+pub const MODEL_STRATEGIES_OFF: bool = true;
+
+/// The strategy that ran a step on the cheapest model the team allows
+/// (retired: [`MODEL_STRATEGIES_OFF`]).
 pub const LIGHTER: &str = "model_lighter";
 /// The strategy that runs a step on the strongest model the team allows.
 pub const STRONGER: &str = "model_stronger";
@@ -112,9 +117,14 @@ pub fn allowed_models(agent: &str, t: &TeamModels) -> Vec<String> {
     v
 }
 
-/// The model strategies a team has for `agent`: none unless two or more
-/// models are allowed.
+/// The model strategies a team has for `agent`: none. The team's model
+/// settings decide which model every step runs on; the earned budget may
+/// change a step's tokens and passes, never its model (the coder, the
+/// reviewer and the fix rounds stay on the models the team set).
 pub fn model_variants(agent: &str, allowed: &[String]) -> Vec<Strategy> {
+    if MODEL_STRATEGIES_OFF {
+        return vec![];
+    }
     if !has_model_choice(agent) || allowed.len() < 2 {
         return vec![];
     }
@@ -191,10 +201,11 @@ pub fn model_name(id: &str) -> String {
     format!("{f} {}", nums.join("."))
 }
 
-/// The model a strategy runs on, within `allowed`; `None` for a strategy
-/// that does not choose the model (the step's own route runs).
+/// The model a strategy runs on: none, ever (see [`model_variants`]); a
+/// strategy recorded before model strategies were turned off runs on the
+/// step's own route too.
 pub fn resolve(strategy: &str, allowed: &[String]) -> Option<String> {
-    if allowed.len() < 2 {
+    if MODEL_STRATEGIES_OFF || allowed.len() < 2 {
         return None;
     }
     match strategy {
@@ -212,18 +223,6 @@ pub fn guard(model: &str, allowed: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_default_team_may_choose_for_the_coder_and_the_reviewer() {
-        let t = TeamModels::default();
-        let c = allowed_models(AGENT_CODER, &t);
-        assert_eq!(c.first().map(String::as_str), Some("claude-sonnet-5-5"));
-        assert_eq!(c.last().map(String::as_str), Some("claude-opus-5-5"));
-        let r = allowed_models(AGENT_REVIEWER, &t);
-        assert_eq!(r, vec!["claude-sonnet-5-5", "claude-opus-5-5"]);
-        assert_eq!(model_variants(AGENT_CODER, &c).len(), 2);
-        assert_eq!(model_variants(AGENT_REVIEWER, &r).len(), 2);
-    }
 
     #[test]
     fn a_team_with_one_allowed_model_gets_no_model_strategies() {
@@ -247,34 +246,6 @@ mod tests {
     }
 
     #[test]
-    fn a_model_the_team_did_not_allow_is_never_picked() {
-        // The team chose its heavy model: the measured lighter model is not
-        // allowed for the coder, whatever the strategy says.
-        let t = TeamModels {
-            primary: "claude-haiku-4-5".into(),
-            heavy: "claude-opus-4-8".into(),
-            heavy_chosen: true,
-            review_strongest: false,
-        };
-        let a = allowed_models(AGENT_CODER, &t);
-        assert!(!a.contains(&MEASURED_LIGHT_MODEL.to_string()));
-        for key in [LIGHTER, STRONGER, "standard", "smallest_change"] {
-            if let Some(m) = resolve(key, &a) {
-                assert!(guard(&m, &a), "{key}: {m}");
-            }
-        }
-        assert_eq!(resolve(LIGHTER, &a).as_deref(), Some("claude-haiku-4-5"));
-        assert_eq!(resolve(STRONGER, &a).as_deref(), Some("claude-opus-4-8"));
-        assert!(!guard("claude-sonnet-5-5", &a));
-        // A model that is not selectable in this release is dropped.
-        let odd = TeamModels {
-            primary: "mystery-9".into(),
-            ..Default::default()
-        };
-        assert!(!allowed_models(AGENT_CODER, &odd).contains(&"mystery-9".to_string()));
-    }
-
-    #[test]
     fn agents_with_no_model_step_have_no_choice() {
         let t = TeamModels::default();
         for a in ["planner", "chat"] {
@@ -294,38 +265,28 @@ mod tests {
     }
 
     #[test]
-    fn a_model_strategy_that_is_the_route_again_is_not_tried() {
+    fn no_strategy_ever_picks_a_model_for_coding_reviews_or_fixes() {
+        const { assert!(MODEL_STRATEGIES_OFF) };
         let t = TeamModels::default();
-        // The reviewer's own route is the measured lighter model: trying
-        // "the lighter model" would be the standard reviewer again.
-        let r = allowed_models(AGENT_REVIEWER, &t);
-        let route = route_model(AGENT_REVIEWER, &t, "");
-        assert_eq!(route, MEASURED_LIGHT_MODEL);
-        let v = model_variants_beside(AGENT_REVIEWER, &r, Some(route.as_str()));
-        assert_eq!(
-            v.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(),
-            vec![STRONGER]
-        );
-        // The coder: small work runs on the primary model, complex on the
-        // heavy one; each keeps only the other model as its experiment.
-        let c = allowed_models(AGENT_CODER, &t);
-        let small = route_model(AGENT_CODER, &t, "small");
-        let big = route_model(AGENT_CODER, &t, "complex");
-        assert_eq!(
-            model_variants_beside(AGENT_CODER, &c, Some(small.as_str()))[0].key,
-            STRONGER
-        );
-        assert_eq!(
-            model_variants_beside(AGENT_CODER, &c, Some(big.as_str()))[0].key,
-            LIGHTER
-        );
-        // No route known: both stay.
-        assert_eq!(model_variants_beside(AGENT_CODER, &c, None).len(), 2);
-        // A team on the strongest review route has one model: nothing.
-        let strongest = TeamModels {
-            review_strongest: true,
-            ..Default::default()
-        };
-        assert_eq!(route_model(AGENT_REVIEWER, &strongest, ""), strongest.heavy);
+        for agent in [
+            AGENT_CODER,
+            AGENT_REVIEWER,
+            AGENT_FEEDBACK,
+            AGENT_ALERT_FIX,
+            AGENT_SECURITY_FIX,
+        ] {
+            let allowed = allowed_models(agent, &t);
+            assert!(model_variants(agent, &allowed).is_empty(), "{agent}");
+            for work in WORK_KINDS {
+                let route = route_model(agent, &t, work);
+                assert!(
+                    model_variants_beside(agent, &allowed, Some(route.as_str())).is_empty(),
+                    "{agent} {work}"
+                );
+            }
+            for key in [LIGHTER, STRONGER] {
+                assert_eq!(resolve(key, &allowed), None, "{agent} {key}");
+            }
+        }
     }
 }

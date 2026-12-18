@@ -330,6 +330,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "local_runs::dash::send_link",
             "local_runs::dash::ask_admin",
             "local_runs::dash::run_where",
+            "local_runs::plan_on::run_plan_on",
             "memory_proposals::propose",
             "local_runs::follow::run_follow_up",
             "local_runs::dash::run_held",
@@ -535,7 +536,13 @@ pub const CAPABILITIES: &[Capability] = &[
 
         short_label: "See integrations",
         min_role: "member",
-        handlers: &["integrations::list", "jira_app_status::get_status"],
+        handlers: &[
+            "integrations::list",
+            "jira_app_status::get_status",
+            "aws_access::get_access",
+            "aws_access::validate",
+            "aws_access::catalog",
+        ],
     },
     Capability {
         key: "plugins.run",
@@ -925,6 +932,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "integrations::check_aws",
             "integrations::check_aws_permissions",
             "integrations::set_aws_abilities",
+            "aws_access::put_access",
+            "aws_access::check_access",
         ],
     },
     Capability {

@@ -1410,6 +1410,7 @@ pub mod app_map_flows;
 /// The app map's journeys, traced through the code by the light model with read-only tools.
 pub mod app_map_trace;
 pub mod await_merge;
+pub mod aws_access;
 pub mod aws_permissions;
 /// Whether a base that moved past an approved head can change what it builds.
 pub mod base_change;
@@ -3791,6 +3792,8 @@ async fn run_passes(
         None
     };
     let mut plan_was_reused = false;
+    // AWS reads refused from here on are the plan's (`plan_aws_ask`).
+    let plan_started_ms = chrono::Utc::now().timestamp_millis();
     let mut plan_result = if let Some(run) = dep_run.as_ref() {
         // The bump list is the plan: one task per lockfile, kept as this
         // run's own so a continuation reads the same one. It comes first: a
@@ -3839,7 +3842,7 @@ async fn run_passes(
             plan::mark_plan_run(state, msg, run_id).await;
             plan
         } else {
-            plan::run(
+            match plan::run(
                 state,
                 msg,
                 &github,
@@ -3851,10 +3854,19 @@ async fn run_passes(
                 &history,
                 settled_repo,
             )
-            .await?
+            .await
+            {
+                Ok(p) => p,
+                // The person's machine writes the plan: this step ends here.
+                Err(e) if local_run::plan_here::offered(e.as_ref()) => {
+                    close_memory(state, agent_memory.take()).await;
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
         }
     } else {
-        plan::run(
+        match plan::run(
             state,
             msg,
             &github,
@@ -3866,8 +3878,21 @@ async fn run_passes(
             &history,
             settled_repo,
         )
-        .await?
+        .await
+        {
+            Ok(p) => p,
+            // The person's machine writes the plan: this step ends here.
+            Err(e) if local_run::plan_here::offered(e.as_ref()) => {
+                close_memory(state, agent_memory.take()).await;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
     };
+    // Planned for this run: a plan written again in this step (a switch
+    // of repository, a file mismatch) is written here, never offered to a
+    // machine again (`local_run::plan_here`).
+    msg.plan_on = Some(local_run::plan_here::PLANNED.to_string());
     if !resumed_plan {
         write_pass_trace(
             state,
@@ -4609,6 +4634,28 @@ async fn run_passes(
         .await;
         close_memory(state, agent_memory.take()).await;
         return Ok(());
+    }
+
+    // An AWS read the planner was refused is asked up front, before any
+    // code: the run waits on one plain question with a grant button
+    // (`stop_judge::plan_needs_aws` settles it), never the coder hitting the
+    // same refusal halfway.
+    if !plan_result.tasks.starts_with("CLARIFICATION_NEEDED:") && !run_id.is_empty() {
+        let needs = common::aws_access::store::needs_since(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            &msg.team_id,
+            run_id,
+            plan_started_ms,
+        )
+        .await;
+        if let Some(ask) = plan_aws_ask(&needs, &msg.answers) {
+            info!(
+                run_id,
+                "The plan needs an AWS read the role lacks: asking first"
+            );
+            plan_result.tasks = ask;
+        }
     }
 
     // --- Check: clarification needed? ---
@@ -13348,6 +13395,26 @@ async fn record_questions(
 /// The questions a plan's `CLARIFICATION_NEEDED:` text asks, less those
 /// people answered already. When it asks only answered ones, one question
 /// says the answers didn't settle it.
+/// The plan's `CLARIFICATION_NEEDED:` for the AWS reads it was refused,
+/// unless a person already answered that question (the export instead).
+fn plan_aws_ask(
+    needs: &[common::aws_access::Need],
+    answers: &[common::run_questions::Answer],
+) -> Option<String> {
+    let g = common::aws_access::Grant::of(needs)?;
+    let question = g.question();
+    if answers
+        .iter()
+        .any(|a| a.question.trim() == question.trim() && !a.answer.trim().is_empty())
+    {
+        return None;
+    }
+    Some(format!(
+        "CLARIFICATION_NEEDED:\n- question: {question}\n- why: {}",
+        g.refused().join("; ")
+    ))
+}
+
 fn clarification_questions(
     detail: &str,
     answers: &[common::run_questions::Answer],
@@ -16332,9 +16399,10 @@ mod ticket_notice_tests {
 
 #[cfg(test)]
 mod asking_tests {
-    use super::{clarification_questions, unknown_fix_questions};
+    use super::{clarification_questions, plan_aws_ask, unknown_fix_questions};
     use crate::passes::fix_location::{FixDecision, FixLocation, TicketIntent};
     use common::run_questions::Answer;
+    use serde_json::Value;
 
     fn answered(q: &str, a: &str) -> Answer {
         Answer {
@@ -16345,6 +16413,53 @@ mod asking_tests {
             answered_at: "2026-10-27T10:00:00Z".into(),
             decision: String::new(),
         }
+    }
+
+    /// An AWS read the planner was refused becomes the plan's one question
+    /// (the judge settles it as the grant), until a person answers it.
+    #[test]
+    fn a_refused_aws_read_in_planning_is_asked_before_any_code() {
+        assert!(plan_aws_ask(&[], &[]).is_none());
+        let needs =
+            vec![
+                common::aws_access::need_for("123456789012", "securityhub:GetFindings", "")
+                    .unwrap(),
+            ];
+        let ask = plan_aws_ask(&needs, &[]).unwrap();
+        assert!(ask.starts_with("CLARIFICATION_NEEDED:"));
+        let qs = clarification_questions(ask.strip_prefix("CLARIFICATION_NEEDED:").unwrap(), &[]);
+        assert_eq!(qs.len(), 1);
+        let g = common::aws_access::Grant::of(&needs).unwrap();
+        assert_eq!(qs[0].question, g.question());
+        // The judge settles that question as the grant, before the coder.
+        let mut p = common::stop_judge::Picture::new(
+            common::stop_judge::Kind::Ask,
+            "plan",
+            "the planner asks before it can plan",
+        );
+        p.question = Some(common::stop_judge::ProposedQuestion {
+            question: qs[0].question.clone(),
+            tried: vec![],
+            options: vec![],
+        });
+        p.aws_needs = needs.clone();
+        struct NoModel;
+        impl common::stop_judge::JudgeModel for NoModel {
+            async fn answer(&self, _: &str, _: &str, _: &Value) -> Result<Value, String> {
+                panic!("settled by rule");
+            }
+        }
+        let j = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(common::stop_judge::judge(&NoModel, p));
+        assert!(j.question().unwrap().aws_grant.is_some());
+        // Answered (the export instead): never asked again.
+        assert!(plan_aws_ask(
+            &needs,
+            &[answered(&g.question(), "I'll attach an export instead")]
+        )
+        .is_none());
     }
 
     /// The plan's questions are kept one by one, with why and options.

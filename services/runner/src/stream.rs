@@ -65,6 +65,12 @@ pub struct Parser {
     /// Claude's credential failed mid-run.
     pub auth_failed: bool,
     pub result: Option<ResultInfo>,
+    /// The result's own text, as Claude wrote it (a plan round's plan).
+    pub result_text: String,
+    /// The model Claude Code started on (its `init` line).
+    pub model: String,
+    /// Claude Code refused the model before any work (`crate::models`).
+    pub model_refused: bool,
     pub input_tokens: u64,
     pub output_tokens: u64,
 }
@@ -427,6 +433,7 @@ impl Parser {
             ("system", "init") => {
                 self.session_id = v["session_id"].as_str().unwrap_or("").to_string();
                 self.claude_version = v["claude_code_version"].as_str().unwrap_or("").to_string();
+                self.model = v["model"].as_str().unwrap_or("").to_string();
                 let servers = v["mcp_servers"].as_array().cloned().unwrap_or_default();
                 let only = !servers.is_empty()
                     && servers.iter().all(|s| s["name"] == "coderhelm")
@@ -436,6 +443,8 @@ impl Parser {
                         claude_version: self.claude_version.clone(),
                         model: v["model"].as_str().unwrap_or("").to_string(),
                         only_coderhelm_mcp: only,
+                        requested_model: String::new(),
+                        model_note: String::new(),
                     },
                     urgent: true,
                     progress: true,
@@ -663,6 +672,10 @@ impl Parser {
                     .unwrap_or_default();
                 let is_error = v["is_error"].as_bool().unwrap_or(false);
                 let all = format!("{text} {errors}");
+                self.result_text = v["result"].as_str().unwrap_or("").to_string();
+                if is_error && crate::models::refused(&all) {
+                    self.model_refused = true;
+                }
                 // `api_error` names the failure class (`no_credential` when
                 // the CoderHelm folder is signed out).
                 let api_error = v["api_error"].as_str().unwrap_or("");

@@ -73,7 +73,7 @@ pub fn hash(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 
-fn hash_matches(token: &str, stored: &str) -> bool {
+pub fn hash_matches(token: &str, stored: &str) -> bool {
     let got = hash(token);
     !stored.is_empty()
         && got.len() == stored.len()

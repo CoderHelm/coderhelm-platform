@@ -12,6 +12,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 
 mod api_keys;
 mod auth;
+mod authorizer;
 mod bases;
 mod bedrock_setup;
 mod clients;
@@ -20,6 +21,7 @@ mod fake_aws;
 mod identity;
 mod knowledge_keys;
 mod lookups;
+mod mcp_data;
 mod mcp_knowledge;
 mod mcp_lookups;
 mod mcp_oauth;
@@ -66,6 +68,12 @@ async fn main() -> Result<(), Error> {
         .with(EnvFilter::from_default_env())
         .with(tracing_subscriber::fmt::layer().json().flatten_event(true))
         .init();
+
+    // API Gateway's authorizer (authorizer.rs): the same binary, which then
+    // reads only the signing secret and the key records.
+    if std::env::var(authorizer::MODE_ENV).is_ok() {
+        return authorizer::run().await;
+    }
 
     // Initialize AWS SDK
     let aws_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
@@ -1670,6 +1678,17 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/aws-connections/:id/permissions/check",
             post(routes::integrations::check_aws_permissions),
         )
+        // AWS access: read-only scopes chosen on the AWS data source
+        .route(
+            "/aws-connections/:id/access",
+            get(routes::aws_access::get_access).put(routes::aws_access::put_access),
+        )
+        .route(
+            "/aws-connections/:id/access/check",
+            post(routes::aws_access::check_access),
+        )
+        .route("/aws-access/validate", post(routes::aws_access::validate))
+        .route("/aws-access/catalog", get(routes::aws_access::catalog))
         .route("/integrations", get(routes::integrations::list))
         // Recommendations
         .route(
@@ -2347,6 +2366,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::local_runs::dash::run_where),
         )
         .route(
+            "/runs/:run_id/local/plan-on",
+            post(routes::local_runs::plan_on::run_plan_on),
+        )
+        .route(
             "/runs/:run_id/local/follow-up",
             post(routes::local_runs::follow::run_follow_up),
         )
@@ -2577,6 +2600,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/runs/:run_id/finish",
             post(routes::local_runs::runner::finish),
+        )
+        .route(
+            "/runs/:run_id/plan",
+            post(routes::local_runs::plan_on::plan),
         )
         .route(
             "/runs/:run_id/takeover",

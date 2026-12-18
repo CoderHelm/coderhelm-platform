@@ -2713,6 +2713,8 @@ async fn run_once(
                 &super::skill_run::standard_caps(),
             )
         );
+        // Reviewing CoderHelm's own pull request: a refused AWS read is the
+        // run's, asked with a grant button like the other steps'.
         let ops = super::ops_tools::OpsTools::load(
             state,
             &msg.team_id,
@@ -2720,7 +2722,14 @@ async fn run_once(
             "reviewer",
             msg.pr_number,
         )
-        .await;
+        .await
+        .map(|o| match &own_run {
+            Some(run_id) => o.with_run(
+                run_id,
+                format!("{}/{}#{}", msg.repo_owner, msg.repo_name, msg.pr_number),
+            ),
+            None => o,
+        });
         let system = match &ops {
             Some(o) => format!("{system}{}", o.prompt_section()),
             None => system,
@@ -3815,7 +3824,14 @@ async fn run_once(
         "reviewer",
         msg.pr_number,
     )
-    .await;
+    .await
+    .map(|o| match &own_run {
+        Some(run_id) => o.with_run(
+            run_id,
+            format!("{}/{}#{}", msg.repo_owner, msg.repo_name, msg.pr_number),
+        ),
+        None => o,
+    });
     // Live systems the team connected for this repo, if any.
     let live = super::live_sources::LiveSources::load(
         state,

@@ -120,10 +120,12 @@ async fn seed_claimed(f: &fake_aws::Fake, state: &Arc<AppState>, run: &str) -> T
             wall_minutes: 30,
             stall_minutes: 10,
             model: String::new(),
+            fallback_models: Vec::new(),
             commands: vec![],
         },
         brain: Default::default(),
         my_db: None,
+        plan_prompt: None,
     };
     t.put_blob(&Tables::blob_key(TEAM, run, 1, "brief"), &brief)
         .await

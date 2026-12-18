@@ -102,6 +102,10 @@ pub fn woken<'a>(runs: &'a [Item], wake: Wake, added: &[String]) -> Vec<&'a Item
             // superseded by a new run here.
             run_wake::wakes_run(text(i, "status"), &wait.handback, wake)
                 && !(wake == Wake::Limit && common::token_room::waits_on_limit(i))
+                // A run waiting for AWS access goes on only when that
+                // access is granted (`wake_aws_access`), never on GitHub's.
+                && !(wake == Wake::Access && run_wake::aws_grant_of(i).is_some())
+                && wake != Wake::AwsAccess
                 && (wake != Wake::Access
                     || run_wake::access_reaches(
                         text(i, "repo"),
@@ -169,6 +173,44 @@ pub async fn wake_team(
     }
     if started > 0 {
         info!(team_id, wake = ?wake, started, what, "Waiting runs started again by themselves");
+    }
+    started
+}
+
+/// Starts the team's runs waiting for AWS access in `account` that what
+/// the account's access stack now holds (`applied`) grants. Returns how
+/// many started.
+pub async fn wake_aws_access(
+    state: &AppState,
+    team_id: &str,
+    account: &str,
+    applied: &common::aws_access::Access,
+) -> usize {
+    let runs = waiting_runs(state, team_id).await;
+    let what = format!("AWS access was granted in account {account}");
+    let mut started = 0;
+    for item in runs.iter().filter(|i| {
+        let wait = WaitingOn::of_item(i).unwrap_or_default();
+        run_wake::aws_access_wakes(
+            text(i, "status"),
+            &wait.handback,
+            run_wake::aws_grant_of(i).as_ref(),
+            account,
+            |n| common::aws_access::covers(applied, n),
+        )
+    }) {
+        if started >= MAX_WOKEN {
+            break;
+        }
+        if wake_one(state, team_id, item, &what).await {
+            started += 1;
+        }
+    }
+    if started > 0 {
+        info!(
+            team_id,
+            account, started, "Runs waiting for AWS access started again"
+        );
     }
     started
 }
