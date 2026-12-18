@@ -439,12 +439,9 @@ fn a_refused_read_is_the_scope_that_grants_it() {
     assert!(q.scope.is_empty());
     let c = q.custom.clone().unwrap();
     assert_eq!(c.actions, vec!["sqs:ListQueues"]);
-    assert!(
-        q.question()
-            .contains(": list queues in account 123456789012."),
-        "{}",
-        q.question()
-    );
+    assert!(q
+        .question()
+        .contains(": list queues in account 123456789012."));
     assert!(q.grant_path().contains("&add="));
     // What CoderHelm never reads is never asked for.
     assert!(need_for(ACCOUNT, "secretsmanager:GetSecretValue", "").is_none());

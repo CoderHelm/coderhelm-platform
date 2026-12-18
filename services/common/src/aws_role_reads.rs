@@ -252,6 +252,12 @@ const AWS_SERVICES: &[&str] = &[
     "redshift-data",
     "secretsmanager",
     "lambda",
+    "apigateway",
+    "securityhub",
+    "ce",
+    "cloudfront",
+    "cloudformation",
+    "cloudcontrolapi",
     "ec2",
     "ssm",
     "sts",
@@ -267,6 +273,13 @@ const AWS_WORDS: &[&str] = &[
     "aws-waf-logs",
     "s3",
     "iam",
+    "apigateway",
+    "lambda",
+    "securityhub",
+    "cloudfront",
+    "ecs",
+    "rds",
+    "aurora",
 ];
 
 /// Words that name the team's connected AWS role.
@@ -307,6 +320,22 @@ fn has_aws_action(t: &str) -> bool {
                     .next()
                     .is_some_and(|c| c.is_ascii_alphabetic() || c == '*')
         })
+}
+
+/// Pure: whether the text names AWS at all: the word, a service the role
+/// reads, an IAM action, or one of `labels` (what a run was refused, as
+/// `aws_access::Need::label` says it: "API Gateway").
+pub fn names_aws(text: &str, labels: &[String]) -> bool {
+    let t = text.to_lowercase();
+    let words: Vec<&str> = t
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    has_aws_action(&t)
+        || words.iter().any(|w| *w == "aws" || AWS_WORDS.contains(w))
+        || labels
+            .iter()
+            .any(|l| !l.trim().is_empty() && t.contains(&l.to_lowercase()))
 }
 
 /// Pure: whether a question, a blocker or a step asks a person for a read
@@ -436,6 +465,22 @@ pub async fn list(dynamo: &DynamoClient, table: &str, team_id: &str) -> Vec<Gap>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aws_is_named_by_word_service_action_or_what_was_refused() {
+        let none: Vec<String> = vec![];
+        assert!(names_aws("we need AWS access to the APIs", &none));
+        assert!(names_aws("list the securityhub findings", &none));
+        assert!(names_aws("refused apigateway:GET", &none));
+        assert!(names_aws(
+            "let us read Cost Explorer",
+            &["Cost Explorer".to_string()]
+        ));
+        assert!(!names_aws("Add the staging API key to the sandbox", &none));
+        assert!(is_install_grant(
+            "grant CoderHelm's role apigateway:GET on the APIs"
+        ));
+    }
 
     /// The question the alarm run asked, in its own words.
     const ASKED: &str = "Can someone grant the team's read-only role WAF and Athena access? \

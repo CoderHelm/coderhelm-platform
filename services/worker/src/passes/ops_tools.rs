@@ -949,7 +949,7 @@ impl OpsTools {
         }
         if !self.aws.accounts.is_empty() {
             s.push_str("- `waf_sampled_requests` and `waf_log_objects`: what an AWS WAF rule matched, from WAF's sampled requests and from the web ACL's log objects in its bucket (JA4, user agent, Accept-Language, path, cookie presence), with no Athena. For a WAF alarm, read these before deciding what changed, and read the rule's metrics (`metrics_query`, namespace AWS/WAFV2) for the counts. A read the role lacks comes back as the install's setup item; say what was read and go on.\n");
-            s.push_str("- `aws_resources`, `aws_security_findings` and `aws_costs`: read the team's AWS account (API Gateway APIs and routes, Lambda, ECS, RDS, S3, CloudFront, WAF, IAM, any resource type, Security Hub findings, costs) as far as the team granted on the AWS data source. Read the facts the fix depends on before deciding. When a read is refused, the result says what grant it needs: if the fix depends on it, stop and ask for that AWS access (CoderHelm puts it to the person as one plain question with a grant button, and the run carries on by itself once it is granted); otherwise go on with what you have. Never list IAM actions to a person.\n");
+            s.push_str(&format!("- `aws_resources`, `aws_security_findings` and `aws_costs`: read the team's AWS account (API Gateway APIs and routes, Lambda, ECS, RDS, S3, CloudFront, WAF, IAM, any resource type, Security Hub findings, costs) as far as the team granted on the AWS data source. Read the facts the work depends on before deciding. {} Never list IAM actions to a person.\n", aws_refusal_guide(!self.run.run_id.is_empty())));
             s.push_str("- `aws_bucket_settings` and `aws_kms_key`: an S3 bucket's encryption, bucket policy and public status, and a KMS key's manager, state and key policy. When a finding or an answer hinges on such a setting (is the bucket encrypted with a customer-managed key, does the key policy let a role decrypt, is the bucket public), look it up FIRST and state what came back, citing the lookup; never ask a person for something these can read. Ask a person only when the lookup can't be made, and then say exactly why, quoting the missing permission the result names.\n");
         }
         for l in &self.loaded {
@@ -1348,7 +1348,13 @@ impl OpsTools {
                         warn!(error = %e, "Could not record what the run needs granted");
                     }
                 }
-                let line = refused_line(&account.account, &action, need.as_ref(), &message);
+                let line = refused_line(
+                    &account.account,
+                    &action,
+                    need.as_ref(),
+                    &message,
+                    !self.run.run_id.is_empty(),
+                );
                 let mut e = StepError::new("read", line, "");
                 if !action.is_empty() {
                     e.role_refused = vec![action];
@@ -1661,19 +1667,33 @@ impl OpsTools {
     }
 }
 
-/// Pure: what a refused AWS read says to the agent: what it needs, that
-/// the person is asked in plain words with a grant button, and what to do.
+/// Pure: what a refused AWS read can lead to. In a run, an ask the person
+/// answers with a grant button, after which the run carries on; elsewhere
+/// (Chat, a review of someone's pull request) there is no run to wait, so
+/// the answer names the access page.
+fn aws_refusal_guide(in_run: bool) -> &'static str {
+    if in_run {
+        "When a read is refused, the result says what grant it needs: if the work depends on it, ask for that AWS access (CoderHelm puts it to the person as one plain question with a grant button, and the run carries on by itself once it is granted); otherwise go on with what you have."
+    } else {
+        "When a read is refused, the result says what grant it needs: if the answer depends on it, say in plain words what CoderHelm couldn't read and that a team admin can grant it on the AWS data source's access page (Settings, Integrations, AWS, Choose what CoderHelm may read), and go on with what you have."
+    }
+}
+
+/// Pure: what a refused AWS read says to the agent: what it needs, how it
+/// is granted (`aws_refusal_guide`), and what to do.
 pub fn refused_line(
     account: &str,
     action: &str,
     need: Option<&common::aws_access::Need>,
     message: &str,
+    in_run: bool,
 ) -> String {
     match need {
         Some(n) => format!(
-            "CoderHelm's role isn't granted {} in account {account} yet (AWS refused {}). It is granted on the AWS data source's access page. If the fix depends on it, stop and ask for that AWS access: CoderHelm asks the person in one plain line with a grant button, and the run carries on by itself once it is granted. Otherwise go on with what you have.",
+            "CoderHelm's role isn't granted {} in account {account} yet (AWS refused {}). {}",
             n.label(),
             if action.is_empty() { "the read" } else { action },
+            aws_refusal_guide(in_run),
         ),
         None if !action.is_empty() => format!(
             "AWS refused {action}. CoderHelm never takes that read (it returns secret values, credentials or stored data), so don't ask for it: go on with what you have."
@@ -2072,20 +2092,23 @@ mod tests {
             "arn:aws:apigateway:us-east-1::/apis",
         )
         .unwrap();
-        let l = refused_line("123456789012", "apigateway:GET", Some(&n), "");
-        assert!(
-            l.contains("isn't granted API Gateway in account 123456789012"),
-            "{l}"
+        let l = refused_line("123456789012", "apigateway:GET", Some(&n), "", true);
+        assert!(l.contains("isn't granted API Gateway in account 123456789012"));
+        assert!(l.contains("grant button") && l.contains("carries on by itself"));
+        // Chat and a review of someone's pull request have no run to wait:
+        // the answer names the access page, never a grant button.
+        let chat = refused_line("123456789012", "apigateway:GET", Some(&n), "", false);
+        assert!(chat.contains("isn't granted API Gateway"));
+        assert!(chat.contains("Choose what CoderHelm may read"));
+        assert!(!chat.contains("grant button") && !chat.contains("carries on by itself"));
+        let never = refused_line(
+            "123456789012",
+            "secretsmanager:GetSecretValue",
+            None,
+            "",
+            true,
         );
-        assert!(
-            l.contains("grant button") && l.contains("carries on by itself"),
-            "{l}"
-        );
-        let never = refused_line("123456789012", "secretsmanager:GetSecretValue", None, "");
-        assert!(
-            never.contains("never takes that read") && never.contains("don't ask"),
-            "{never}"
-        );
+        assert!(never.contains("never takes that read") && never.contains("don't ask"));
         assert_eq!(
             aws_read_line("metrics_query", "2 metrics over 3h"),
             "Read CloudWatch metrics (2 metrics over 3h)"
@@ -2099,6 +2122,32 @@ mod tests {
                 && is_aws_tool("metrics_list")
                 && !is_aws_tool("newrelic_nrql")
         );
+    }
+
+    /// Every step offers the tools as capabilities; how a refusal is
+    /// granted follows whether there is a run to wait (planner, coder,
+    /// reviewer of its own pull request, fix rounds) or not (Chat).
+    #[test]
+    fn the_access_tools_say_how_a_refusal_is_granted_in_a_run_and_in_chat() {
+        let a = AwsAccount {
+            account: "123456789012".into(),
+            role_arn: "arn:aws:iam::123456789012:role/CoderHelmLogReader".into(),
+            external_id: "x".into(),
+            region: "us-east-1".into(),
+            ..Default::default()
+        };
+        let chat = with_aws(AwsAbilities::from_parts(vec![a.clone()], &[]));
+        let p = chat.prompt_section();
+        assert!(p.contains("`aws_resources`, `aws_security_findings` and `aws_costs`"));
+        assert!(p.contains("Choose what CoderHelm may read"));
+        assert!(!p.contains("grant button"));
+        let run = with_aws(AwsAbilities::from_parts(vec![a], &[])).with_run("r-1", String::new());
+        let p = run.prompt_section();
+        assert!(p.contains("grant button") && p.contains("carries on by itself"));
+        for t in [chat.prompt_section(), p] {
+            let l = t.to_lowercase();
+            assert!(!l.contains("must") && !l.contains("never guess") && !l.contains("or else"));
+        }
     }
 
     #[test]
