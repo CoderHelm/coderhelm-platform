@@ -5041,6 +5041,7 @@ async fn fix_context(
         related: Vec::new(),
         new_run_id: None,
         assignee_id: None,
+        assignee_account: None,
         route_override: None,
         plan_on: None,
         followup_of: None,

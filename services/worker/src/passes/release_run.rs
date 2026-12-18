@@ -964,6 +964,7 @@ pub fn ticket_of_run(
         related: Vec::new(),
         new_run_id: Some(run_id.to_string()),
         assignee_id: None,
+        assignee_account: None,
         route_override: None,
         plan_on: None,
         followup_of: None,

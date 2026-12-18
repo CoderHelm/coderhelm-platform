@@ -1008,6 +1008,7 @@ async fn process_jira_payload(
         title: title.clone(),
         body: body_text,
         assignee_id,
+        assignee_account: Some(assignee_account_of(issue).to_string()).filter(|a| !a.is_empty()),
         route_override,
         plan_on,
         repo_owner: repo_owner.clone(),
@@ -1558,6 +1559,8 @@ async fn handle_jira_comment(
                 assignee_account_of(issue),
             )
             .await,
+            assignee_account: Some(assignee_account_of(issue).to_string())
+                .filter(|a| !a.is_empty()),
             resume_from: if resumes {
                 super::run_wake::resumed_from(run_item)
             } else {

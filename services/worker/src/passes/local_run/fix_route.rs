@@ -390,6 +390,7 @@ pub(crate) async fn route_round(
                 reason: step.reason(),
                 device: matches!(step, Step::Offer { .. }).then(|| device.clone()),
                 wait_minutes: wait,
+                why: common::local_runs::api::machines::WhereWhy::of_reason(step.reason()),
             };
             (d, m, device.clone(), step.late_reason())
         }

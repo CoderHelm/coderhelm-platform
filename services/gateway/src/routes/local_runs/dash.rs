@@ -26,8 +26,8 @@ use runner_api::enrol::{ConsentAnswer, ConsentView};
 use runner_api::machines::{
     Channel, Executor, KillSwitch, LearningFinding, LocalForYou, LocalForYouRun, LocalLearning,
     LocalNotify, LocalState, Machine, MachinePool, Me, Moment, PersonSettings, PoolStats,
-    PoolStatus, QueueItem, RecentOutcome, RecentRun, RouteReason, RunLocal, RunRef, Stats,
-    TeamSide, Where, WhereRequest,
+    PoolStatus, QueueItem, RecentOutcome, RecentRun, RouteReason, RunLocal, RunNotLocal, RunRef,
+    Stats, TeamSide, Where, WhereRequest,
 };
 use runner_api::policy::LocalRunsPolicy;
 use runner_api::{ErrorBody, ErrorCode};
@@ -1173,9 +1173,7 @@ pub(crate) async fn run_view(
 ) -> Result<RunLocal, Response> {
     let item = run_item(state, team, run_id).await?;
     let rec = RunRecord::from_item(&item);
-    let local_ever =
-        rec.executor == Executor::Local || rec.route_reason.is_some() || rec.state.is_some();
-    if !local_ever {
+    if !local_ever(&rec) {
         return Err(not_found("Local runs don't apply to this run."));
     }
     let progress = if rec.round > 0 {
@@ -1241,22 +1239,60 @@ pub(crate) async fn run_view(
             String::new()
         },
         follow: super::follow::for_run(state, claims, team, &rec, &item, is_admin(claims)).await,
+        placement: Some(super::placement::of_run(state, claims, &item, &rec).await),
     })
 }
 
-/// `GET /api/runs/{run_id}/local`: 404 when local runs never applied.
+/// Local runs touched the run: it went to (or waited for) a machine, or
+/// its hand-off recorded a route.
+fn local_ever(rec: &RunRecord) -> bool {
+    rec.executor == Executor::Local || rec.route_reason.is_some() || rec.state.is_some()
+}
+
+/// `GET /api/runs/{run_id}/local`'s answer: the run's local side, or, for a
+/// run local runs never touched, that it isn't local and where it codes.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+pub enum RunLocalAnswer {
+    Local(Box<RunLocal>),
+    NotLocal(RunNotLocal),
+}
+
+/// `GET /api/runs/{run_id}/local`: the run's local side; for a run local
+/// runs never touched, `{local: false}` with where it codes and why (a run
+/// still planning: where its coding step goes after the plan). 404 only for
+/// a run that isn't on the team.
 #[utoipa::path(get, path = "/api/runs/{run_id}/local", tag = "Local runs",
     params(("run_id" = String, Path)),
-    responses((status = 200, body = RunLocal), (status = 404, body = ErrorBody)))]
+    responses((status = 200, body = RunLocalAnswer), (status = 404, body = ErrorBody)))]
 pub async fn run_local(
     State(state): State<Shared>,
     Extension(claims): Extension<Claims>,
     Path(run_id): Path<String>,
 ) -> Response {
-    match run_view(&state, &claims, &claims.team_id, &run_id).await {
+    match run_answer(&state, &claims, &run_id).await {
         Ok(v) => ok(v),
         Err(r) => r,
     }
+}
+
+async fn run_answer(
+    state: &AppState,
+    claims: &Claims,
+    run_id: &str,
+) -> Result<RunLocalAnswer, Response> {
+    let item = run_item(state, &claims.team_id, run_id).await?;
+    let rec = RunRecord::from_item(&item);
+    if local_ever(&rec) {
+        return run_view(state, claims, &claims.team_id, run_id)
+            .await
+            .map(|v| RunLocalAnswer::Local(Box::new(v)));
+    }
+    Ok(RunLocalAnswer::NotLocal(RunNotLocal {
+        run_id: run_id.to_string(),
+        local: false,
+        placement: super::placement::of_run(state, claims, &item, &rec).await,
+    }))
 }
 
 /// `POST /api/runs/{run_id}/local/where`: "Run in cloud" (anyone with run
@@ -1280,6 +1316,10 @@ pub async fn run_where(
     };
     let rec = RunRecord::from_item(&item);
     let t = tables(&state);
+    // Still planning: the choice is kept for the hand-off after the plan.
+    if !local_ever(&rec) && super::placement::still_planning(&rec, &gs(&item, "status")) {
+        return choose_while_planning(&state, &claims, &item, &rec, body.to).await;
+    }
     let assignee = assignee_of(&rec).to_string();
     match body.to {
         Where::Cloud => {
@@ -1346,6 +1386,62 @@ pub async fn run_where(
         Ok(v) => ok(v),
         Err(r) => r,
     }
+}
+
+/// "Run it on my machine instead" (the assignee, when the router would
+/// take it there) or "Run it in the cloud instead" (anyone with run rights)
+/// on a run still planning: kept on the run for its hand-off.
+async fn choose_while_planning(
+    state: &AppState,
+    claims: &Claims,
+    item: &Item,
+    rec: &RunRecord,
+    to: Where,
+) -> Response {
+    let now_at = super::placement::of_run(state, claims, item, rec).await;
+    let choice = match to {
+        Where::Cloud if now_at.can_cloud => "cloud",
+        Where::Cloud => return conflict("It already runs in CoderHelm's cloud."),
+        Where::Local | Where::WaitForMachine if now_at.can_local => "local",
+        Where::Local | Where::WaitForMachine if !now_at.mine => {
+            return forbidden("Only the person it's assigned to can run it on their machine.")
+        }
+        Where::Local | Where::WaitForMachine => {
+            return conflict("Your machine can't take this run now.")
+        }
+    };
+    let t = tables(state);
+    if let Err(e) = t
+        .set_run(
+            &claims.team_id,
+            &rec.run_id,
+            &[
+                ("route_choice", s(choice)),
+                ("route_choice_by", s(&claims.sub)),
+            ],
+        )
+        .await
+    {
+        return unavailable("Choice not saved", e);
+    }
+    t.audit(
+        &claims.team_id,
+        &claims.email,
+        action::WHERE_CHOSEN,
+        &rec.run_id,
+        &format!("{to:?} after the plan"),
+    )
+    .await;
+    let rec = RunRecord {
+        route_choice: choice.into(),
+        route_choice_by: claims.sub.clone(),
+        ..rec.clone()
+    };
+    ok(RunNotLocal {
+        run_id: rec.run_id.clone(),
+        local: false,
+        placement: super::placement::of_run(state, claims, item, &rec).await,
+    })
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]

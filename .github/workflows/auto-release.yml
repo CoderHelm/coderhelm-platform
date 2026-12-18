@@ -161,6 +161,10 @@ env:
   # The least time between two betas cut after deploys (mode
   # beta-after-deploy): twice the beta channel's default time between
   # installs, so each beta can be installed and watched before the next.
+  # The repository variable BETA_GAP_HOURS (Settings, Secrets and
+  # variables, Actions, Variables) replaces it when set to a number of
+  # hours; 0 cuts a beta after every deploy that shipped something. A
+  # person's beta never waits for the gap either way.
   BETA_GAP_HOURS: "4"
 
 # One release at a time; a queued run plans again and finds the new tags.
@@ -346,8 +350,19 @@ jobs:
           CI_RED: ${{ steps.ci.outputs.red }}
           VERSION: ${{ inputs.version }}
           REPORTS: ${{ needs.evidence.outputs.reports }}
+          GAP_SETTING: ${{ vars.BETA_GAP_HOURS }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          # The repository's own gap, when it set one (a number of hours, 0
+          # included); anything else keeps the default and says so.
+          if [ -n "$GAP_SETTING" ]; then
+            if [[ "$GAP_SETTING" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+              BETA_GAP_HOURS="$GAP_SETTING"
+            else
+              echo "::warning::The variable BETA_GAP_HOURS is \"$GAP_SETTING\", not a number of hours: the gap stays $BETA_GAP_HOURS"
+            fi
+          fi
+          echo "Gap between betas after deploys: $BETA_GAP_HOURS hours"
           gap=0
           if [ "$MODE" = nightly ] || [ "$MODE" = beta-after-deploy ]; then
             # A beta of main's head, once it is deployed and CI passed on
