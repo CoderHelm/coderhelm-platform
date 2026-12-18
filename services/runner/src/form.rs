@@ -139,21 +139,21 @@ impl Look {
         }
     }
 
-    fn sym(&self, fancy: &'static str, ascii: &'static str) -> &'static str {
+    pub fn sym(&self, fancy: &'static str, ascii: &'static str) -> &'static str {
         if self.unicode {
             fancy
         } else {
             ascii
         }
     }
-    fn paint(&self, code: &str, s: &str) -> String {
+    pub fn paint(&self, code: &str, s: &str) -> String {
         if self.color && !s.is_empty() {
             format!("\x1b[{code}m{s}\x1b[0m")
         } else {
             s.to_string()
         }
     }
-    fn bar(&self) -> String {
+    pub fn bar(&self) -> String {
         self.paint("90", self.sym("│", "|"))
     }
     fn dim(&self, s: &str) -> String {

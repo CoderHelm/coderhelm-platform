@@ -258,6 +258,30 @@ impl Api {
         }
     }
 
+    /// A runner route read with GET and the access token; refreshes once
+    /// on 401.
+    pub fn get<T: DeserializeOwned>(&self, device_id: &str, path: &str) -> Result<T, ApiError> {
+        let mut fresh = false;
+        loop {
+            let tok = self.token(device_id, fresh)?;
+            let r = self
+                .http
+                .get(self.url(path))
+                .bearer_auth(&tok)
+                .header(VERSION_HEADER, home::VERSION)
+                .send()
+                .map_err(|e| ApiError::Net(e.without_url().to_string()))?;
+            match Self::read::<T>(r) {
+                Err(ApiError::Refused { status: 401, body })
+                    if body.code == ErrorCode::Unauthorized && !fresh =>
+                {
+                    fresh = true;
+                }
+                other => return other,
+            }
+        }
+    }
+
     pub fn poll(&self, dev: &str, b: &PollRequest) -> Result<PollResponse, ApiError> {
         self.call(dev, "/api/runner/poll", b)
     }
