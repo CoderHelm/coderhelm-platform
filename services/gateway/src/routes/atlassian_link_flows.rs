@@ -414,7 +414,7 @@ async fn the_callback_records_a_proven_link_and_touches_nothing_of_the_team() {
     assert_eq!(acct["name"], "Dana Ortiz");
     // It is proof: it unlocks Jira actions the way the code does.
     assert_eq!(
-        super::foryou_link::proven_jira(&w.state, TEAM, "dana")
+        crate::identity::proven_jira(&w.state, TEAM, "dana")
             .await
             .as_deref(),
         Some(DANA_ACCOUNT)

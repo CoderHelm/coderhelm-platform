@@ -4,10 +4,11 @@
 // Cargo.lock, rust-toolchain.toml), every file outside it that the code pulls
 // in with include_str!/include_bytes! or that a build script reads and embeds
 // (worker/build.rs: vendor/floorplan), scripts/rust-build.sh (the build
-// command) and .github/workflows/deploy.yml (its toolchain). Two commits with
-// the same digest build the same Lambdas, so the deploy reuses an earlier
-// build and the release reuses the deploy's (.github/workflows/deploy.yml,
-// .github/workflows/release.yml).
+// command) and .github/actions/lambda-toolchain/action.yml (its toolchain,
+// the one CI's merge-queue build, the deploy and the release all set up).
+// Two commits with the same digest build the same Lambdas, so the deploy
+// takes the merge queue's build (or an earlier deploy's) and the release
+// takes the same build (.github/workflows/ci.yml, deploy.yml, release.yml).
 //
 // Reads git objects only (not the working tree). Anything it can't follow
 // (an include whose path is built at compile time outside services/, a path
@@ -50,9 +51,9 @@ for (let i = 0; i < rs.length; i++) {
   at = nl + 1 + size + 1;
 }
 
-// How they're built: the build command, and the deploy workflow that sets up
-// its toolchain (Rust, zig, cargo-zigbuild) and runs it.
-const BUILD_FILES = ["scripts/rust-build.sh", ".github/workflows/deploy.yml"];
+// How they're built: the build command, and the toolchain every builder
+// sets up for it (Rust, zig, cargo-zigbuild).
+const BUILD_FILES = ["scripts/rust-build.sh", ".github/actions/lambda-toolchain/action.yml"];
 
 const unknown = () => {
   console.log("unknown");
@@ -130,7 +131,7 @@ for (const p of [...outside, ...BUILD_FILES].sort()) {
 }
 
 const h = createHash("sha256");
-h.update("coderhelm-rust-inputs v2\n");
+h.update("coderhelm-rust-inputs v3\n");
 for (const e of [...tree, ...extra].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))) {
   h.update(`${e.mode} ${e.type} ${e.sha}\t${e.path}\n`);
 }

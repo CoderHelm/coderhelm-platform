@@ -18,7 +18,7 @@
 //!
 //! Nothing is guessed: what couldn't be read is said (`unknowns`), a deploy
 //! nobody reported stays unknown, and a Jira write needs the person's proven
-//! link (`foryou_link::proven_jira`), like For you's Give.
+//! link (`identity::proven_jira`), like For you's Give.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -964,9 +964,7 @@ pub async fn gather(
         async {
             // A link, else the match For you makes on its own (a unique email
             // or name); never a guess.
-            super::foryou_link::linked_or_matched(state, claims, &user_of(claims))
-                .await
-                .0
+            crate::identity::shown_jira(state, claims, &user_of(claims)).await
         },
     );
     let (jira, projects, (board_read_early, team_read), jira_ms, pace) = jira_projects_board;
@@ -1479,8 +1477,7 @@ async fn ticket_infos(
 async fn viewer_of(state: &AppState, claims: &Claims) -> Viewer {
     Viewer {
         login: claims.github_login.clone().unwrap_or_default(),
-        jira_account: super::foryou_link::proven_jira(state, &claims.team_id, &user_of(claims))
-            .await,
+        jira_account: crate::identity::proven_jira(state, &claims.team_id, &user_of(claims)).await,
     }
 }
 
@@ -2040,7 +2037,7 @@ pub(super) async fn jira_link(
         return (String::new(), String::new());
     };
     let team = claims.team_id.as_str();
-    if super::foryou_link::proven_jira(state, team, &user_of(claims))
+    if crate::identity::proven_jira(state, team, &user_of(claims))
         .await
         .is_none()
     {
@@ -2466,6 +2463,7 @@ pub async fn accept_value(
                 State(state.clone()),
                 Extension(claims.clone()),
                 axum::extract::Path(run_id.clone()),
+                axum::extract::Query(super::api::RetryWhere::default()),
             )
             .await
             {

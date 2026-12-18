@@ -73,6 +73,11 @@ pub fn parse_ticket(raw: &str) -> Option<TicketRef> {
 #[derive(Deserialize)]
 pub struct StartBody {
     ticket: String,
+    /// Where this run goes: `cloud`, or `machine:<device id>` (an admin's
+    /// pick, or the machine's owner's, with its owner's consent). Absent:
+    /// the team's "Where work runs".
+    #[serde(default, rename = "where")]
+    run_where: Option<String>,
 }
 
 /// What the gate's answer means for a person asking.
@@ -119,10 +124,33 @@ pub async fn start_run(
     if let Some(reason) = super::github_webhook::check_run_budget(&state, &claims.team_id).await {
         return Err(fail(StatusCode::TOO_MANY_REQUESTS, &reason));
     }
-    let (message, ticket_id) = match ticket {
+    let (mut message, ticket_id) = match ticket {
         TicketRef::Github { repo, number } => github_ticket(&state, &claims, &repo, number).await?,
         TicketRef::Jira(key) => jira_ticket(&state, &claims, &key).await?,
     };
+    match body.run_where.as_deref().map(str::trim) {
+        None | Some("") => {}
+        Some("cloud") => message.route_override = Some("cloud".into()),
+        Some(w) if w.starts_with("machine:") => {
+            let kind = common::local_runs::team_route::kind_of_fields(
+                &message.source,
+                message.voyage_item.is_some(),
+                message.assignee_id.as_deref().unwrap_or(""),
+                &message.ticket_id,
+                &message.title,
+            );
+            let route = super::local_runs::where_for(&state, &claims, w, kind)
+                .await
+                .map_err(|why| fail(StatusCode::BAD_REQUEST, &why))?;
+            message.route_override = Some(route);
+        }
+        Some(_) => {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "Where is cloud, or machine:<machine id>.",
+            ))
+        }
+    }
     super::github_webhook::send_to_queue(
         &state,
         &state.config.ticket_queue_url,

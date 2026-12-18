@@ -787,7 +787,12 @@ impl SetupUsed {
             out.push(format!("the {} helper agent", a.name));
         }
         for m in &self.mcp {
-            out.push(format!("the {} MCP server, read only", m.server));
+            let calls: u32 = m.tools.iter().map(|t| t.calls).sum();
+            out.push(match calls {
+                0 => format!("the {} MCP server (not called)", m.server),
+                1 => format!("the {} MCP server (1 call)", m.server),
+                n => format!("the {} MCP server ({n} calls)", m.server),
+            });
         }
         if self.claude_md {
             out.push("a personal CLAUDE.md".into());
@@ -808,7 +813,7 @@ impl SetupUsed {
     }
 
     /// The run page's line: "This run used: your skill acme-migrations;
-    /// your postgres-dev MCP, query 6 times, read only".
+    /// your postgres-dev MCP, 6 calls (query 6 times)".
     pub fn run_page_line(&self) -> String {
         let mut parts = Vec::new();
         for s in &self.skills {
@@ -830,12 +835,18 @@ impl SetupUsed {
                     }
                 })
                 .collect();
+            let n: u32 = m.tools.iter().map(|t| t.calls).sum();
             if calls.is_empty() {
-                parts.push(format!("your {} MCP, not called, read only", m.server));
+                parts.push(format!("your {} MCP, not called", m.server));
             } else {
                 parts.push(format!(
-                    "your {} MCP, {}, read only",
+                    "your {} MCP, {} ({})",
                     m.server,
+                    if n == 1 {
+                        "1 call".to_string()
+                    } else {
+                        format!("{n} calls")
+                    },
                     calls.join(", ")
                 ));
             }
@@ -1326,11 +1337,11 @@ mod tests {
         assert_eq!(check(&u), Ok(()));
         assert_eq!(
             u.run_page_line(),
-            "This run used: your skill acme-migrations; your postgres-dev MCP, query 6 times, read only"
+            "This run used: your skill acme-migrations; your postgres-dev MCP, 6 calls (query 6 times)"
         );
         assert_eq!(
             u.unverified_line("Dana Ortiz").unwrap(),
-            "Used from Dana's setup: the acme-migrations skill and the postgres-dev MCP server, read only. The cloud and the reviewer don't have these."
+            "Used from Dana's setup: the acme-migrations skill and the postgres-dev MCP server (6 calls). The cloud and the reviewer don't have these."
         );
         assert!(u.reviewer_line().contains("can't reproduce"));
         assert!(u

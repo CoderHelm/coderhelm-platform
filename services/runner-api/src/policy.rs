@@ -192,6 +192,10 @@ pub struct LocalRunsPolicy {
     /// may let runs use. Off until an admin turns it on.
     #[serde(default)]
     pub own_setup: crate::setup::SetupPolicy,
+    /// "People's own MCP servers": people's own MCP servers in their runs.
+    /// On unless an admin turns it off or names the only servers allowed.
+    #[serde(default)]
+    pub own_mcp: crate::own_mcp::OwnMcpPolicy,
     /// CI fix rounds on a machine reproduce the failing check first (the
     /// runner reads the failing job at the pull request's commit and runs
     /// its test step; secrets and cloud sign-ins never reach it).
@@ -201,6 +205,11 @@ pub struct LocalRunsPolicy {
     /// none).
     #[serde(default = "default_evidence_mb")]
     pub evidence_max_mb: u32,
+    /// "Where work runs": for each kind of work, CoderHelm's cloud, the
+    /// assignee's machine or one machine of the team
+    /// (`crate::team_work`). A kind with no row runs where it did before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work_routes: Vec<crate::team_work::KindRoute>,
 }
 
 fn default_evidence_mb() -> u32 {
@@ -322,6 +331,9 @@ impl LocalRunsPolicy {
             return Some(why);
         }
         if let Some(why) = self.own_setup.invalid() {
+            return Some(why);
+        }
+        if let Some(why) = self.own_mcp.invalid() {
             return Some(why);
         }
         if self.evidence_max_mb > 20 {

@@ -502,6 +502,11 @@ pub fn person_state(
     let allowable = &team.policy.local_runs.allowable_commands;
     PersonState {
         on: set.on,
+        team_work: set
+            .team_work
+            .get(&device.device_id)
+            .cloned()
+            .unwrap_or_default(),
         paused: set.paused || device.paused,
         repos: set.repos.clone(),
         slots: set.slots.clamp(1, 3),
@@ -544,6 +549,26 @@ pub fn person_state(
         services: services_grants(set, device, team),
         local_review: set.local_review && team.policy.local_runs.local_review,
         setup: own_setup_for(set, device, team),
+        mcp: if team.policy.local_runs.own_mcp.on {
+            set.mcp.get(&device.device_id).cloned().unwrap_or_default()
+        } else {
+            Vec::new()
+        },
+        allowed_tools: if team.policy.local_runs.own_mcp.on {
+            set.allowed_tools
+                .get(&device.device_id)
+                .map(|v| {
+                    v.iter()
+                        .filter(|t| {
+                            t.on && team.policy.local_runs.own_mcp.refuses(&t.server).is_none()
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        },
         projects: projects_for(set, device, team),
         keep_awake: set.keep_awake,
         low_priority: set.low_priority,
@@ -797,7 +822,12 @@ async fn make_offers(
     }) {
         offers.push(offer_of(w));
     }
-    if person.paused || !person.on || req.paused || team.paused() || !team.on() {
+    // Team work routed here still comes with the person's own tickets off;
+    // only the kinds they allow on this machine (`Offer::allowed_by`).
+    if person.paused || req.paused || team.paused() || !team.on() {
+        return offers;
+    }
+    if !person.on && person.team_work.is_empty() {
         return offers;
     }
     // As this poll says it is now (the record holds the previous beat).
@@ -814,6 +844,9 @@ async fn make_offers(
             break;
         }
         if w.hold_until > t_now {
+            continue;
+        }
+        if !offer_of(w).allowed_by(person) {
             continue;
         }
         // A follow-up goes only to the machine its run started on.
@@ -881,6 +914,7 @@ fn offer_of(w: &Work) -> Offer {
         expires_at: rfc(w.offer_until),
         approved: w.start_approved,
         link: common::local_runs::links::Page::Run(&w.run_id).url(),
+        team_kind: w.team_kind,
     }
 }
 
@@ -952,6 +986,10 @@ pub async fn poll(
     if let Some(inv) = beat.setup.as_mut() {
         trim_inventory(inv);
     }
+    beat.own_mcp = beat
+        .own_mcp
+        .take()
+        .map(runner_api::own_mcp::OwnMcpInventory::fit);
     beat.projects = beat.projects.take().map(|p| p.fit());
     if let Ok(Write::Refused) = t
         .beat(&c.device.team_id, &c.device.device_id, &beat, now())
@@ -1105,6 +1143,31 @@ pub async fn claim(
         }
         Err(e) => return unavailable("Run brief not read", e),
     };
+    // Team work: its owner still allows the kind on this machine (they may
+    // have turned it off since the offer).
+    if let Some(kind) = w.team_kind {
+        let allowed = t
+            .settings_of(&team_id, &c.device.person_id)
+            .await
+            .is_ok_and(|set| {
+                runner_api::team_work::allows(&set.team_work, &c.device.device_id, kind)
+            });
+        if !allowed {
+            let _ = super::send_to_cloud(
+                &state,
+                &team_id,
+                &run_id,
+                w.round,
+                runner_api::machines::RouteReason::TeamMachineNoConsent.as_str(),
+            )
+            .await;
+            return fail(
+                StatusCode::FORBIDDEN,
+                ErrorCode::NotYours,
+                "You don't run this kind of team work on this machine any more, so it runs in CoderHelm's cloud.",
+            );
+        }
+    }
     // The person still reads the repository (their GitHub access now).
     let login = c.member.github_login.clone().unwrap_or_default();
     match super::github_permission(&state, w.installation_id, &w.repo, &login).await {
@@ -2040,7 +2103,7 @@ pub async fn settings(
             break;
         }
         let expect = set.version;
-        patch.apply(&mut set);
+        patch.apply_on(&mut set, &c.device.device_id);
         if let Some(why) = super::dash::settings_invalid(&set) {
             return bad(why);
         }
@@ -2090,13 +2153,23 @@ pub async fn settings(
         .trim_end_matches('/')
         .to_string();
     ok(runner_api::choices::RunnerSettings {
-        choices: runner_api::choices::Choices::of(&set, desktop_on(&n)),
+        choices: runner_api::choices::Choices::on_machine(
+            &set,
+            desktop_on(&n),
+            &c.device.device_id,
+        ),
         version: set.version,
         team_repos: repos,
         link: format!(
             "{app}/machine/settings?id={}",
             urlencoding::encode(&c.device.device_id)
         ),
+        mcp: set
+            .mcp
+            .get(&c.device.device_id)
+            .cloned()
+            .unwrap_or_default(),
+        own_mcp: team.policy.local_runs.own_mcp.clone(),
     })
 }
 

@@ -9,7 +9,7 @@
 //!   sign-in reaches (`GET /oauth/token/accessible-resources`), and throws the
 //!   token away. The account id must belong to the Jira site the team is
 //!   connected to; the link is then recorded as a proven link (the same
-//!   strength as the code from Jira, `common::foryou::LinkMethod::Atlassian`).
+//!   strength as the code from Jira, a proven link in `crate::identity`).
 //!
 //! This is strictly personal:
 //!
@@ -410,15 +410,7 @@ pub async fn finish(state: &Arc<AppState>, headers: &HeaderMap, who: &Identity) 
         return Outcome::WrongSite;
     }
     let user = super::foryou_link::user_of(&claims);
-    match super::foryou_link::link(
-        state,
-        &claims.team_id,
-        &user,
-        &who.account_id,
-        foryou::LinkMethod::Atlassian,
-    )
-    .await
-    {
+    match super::foryou_link::link_atlassian(state, &claims.team_id, &user, &who.account_id).await {
         Ok(()) => {
             super::foryou_link::name_account(state, &claims.team_id, &who.account_id, &who.name)
                 .await;

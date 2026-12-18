@@ -1008,6 +1008,7 @@ async fn process_jira_payload(
         title: title.clone(),
         body: body_text,
         assignee_id,
+        assignee_account: Some(assignee_account_of(issue).to_string()).filter(|a| !a.is_empty()),
         route_override,
         repo_owner: repo_owner.clone(),
         repo_name: repo_name.clone(),
@@ -1551,12 +1552,14 @@ async fn handle_jira_comment(
                     .unwrap_or_default()
             },
             ticket_type: common::messages::ticket_type_of_jira(issue),
-            assignee_id: super::local_runs::member_of_jira_account(
+            assignee_id: crate::identity::member_of_jira_account(
                 state,
                 team_id,
                 assignee_account_of(issue),
             )
             .await,
+            assignee_account: Some(assignee_account_of(issue).to_string())
+                .filter(|a| !a.is_empty()),
             resume_from: if resumes {
                 super::run_wake::resumed_from(run_item)
             } else {
@@ -1655,7 +1658,7 @@ fn named_jira_users(payload: &Value) -> Vec<common::requester::Requester> {
 /// Keeps the name and email of every Jira user a payload names, by account
 /// id, so runs that recorded only the account id can show the person's name.
 /// An update, never a put: the row also holds who linked the account
-/// (`common::foryou::FIELD_LINKED_USER`), which an event must not erase. The
+/// (kept by `crate::identity`), which an event must not erase. The
 /// email kept here is only ever a suggestion on For you, never a link.
 async fn remember_jira_users(state: &AppState, team_id: &str, payload: &Value) {
     let now = chrono::Utc::now().to_rfc3339();

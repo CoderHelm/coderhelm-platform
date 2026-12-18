@@ -33,9 +33,12 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request, or to main, cancels the analysis of the old
+# head: the next push's analysis covers the same code and more, and runs for
+# commits main already moved past held runners release work waited for.
 concurrency:
-  group: codeql-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: codeql-${{ github.event_name }}-${{ (github.event_name == 'pull_request' || github.event_name == 'push') && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
   analyze:

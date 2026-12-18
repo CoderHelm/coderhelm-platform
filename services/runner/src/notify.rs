@@ -277,6 +277,11 @@ pub fn health() -> DesktopHealth {
             h.reason = DENIED.into();
         }
     }
+    if matches!(t, Tool::Helper(_)) {
+        h.permission = crate::permission::stored()
+            .map(|p| p.code().to_string())
+            .unwrap_or_default();
+    }
     h.tool = t.name().into();
     h.clickable = t.clickable();
     h
@@ -289,6 +294,7 @@ fn record(r: &Result<(), String>) {
         reason: r.clone().err().unwrap_or_default(),
         tool: t.name().into(),
         clickable: t.clickable(),
+        permission: String::new(),
     });
 }
 

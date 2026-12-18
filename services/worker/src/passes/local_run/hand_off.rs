@@ -7,7 +7,7 @@
 //! the person's machines and ends the step: the machine takes it, or the
 //! cloud does when the wait is over (`super::tick`).
 
-use common::local_runs::api::machines::{Executor, LocalState, RouteReason};
+use common::local_runs::api::machines::{Executor, LocalState, RouteReason, WhereWhy};
 use common::local_runs::api::run::{Brief, Limits, PlanTask, RoundKind};
 use common::local_runs::route::{Decision, Override};
 use common::local_runs::store::{action, Tables, Work};
@@ -123,6 +123,17 @@ pub(crate) fn due_at(w: &Work) -> i64 {
     }
 }
 
+/// What else the hand-off knows about the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Only {
+    /// Only the team's "Where work runs" row may send it to a machine (a
+    /// security fix, a dependency bump): never the assignee rule.
+    pub team_rows_only: bool,
+    /// The rules planned it (a dependency bump): it stays on the server,
+    /// with the reason, even when its kind is routed to a machine.
+    pub mechanical: bool,
+}
+
 /// The hand-off: decides, records the route, and for a local run writes
 /// the brief, the ticket and the waiting round. `Cloud` on anything that
 /// can't be written (the cloud goes on).
@@ -134,18 +145,19 @@ pub(crate) async fn at_plan(
     github: &GitHubClient,
     plan: &PlanResult,
     branch: &str,
+    only: Only,
 ) -> HandOff {
     let t = tables(state);
     // Decided once per run: a continuation (the cloud after a machine, or
     // a later step) never routes again.
-    match t.run_local(&msg.team_id, run_id).await {
+    let rec = match t.run_local(&msg.team_id, run_id).await {
         Ok(Some(r)) if r.route_reason.is_some() => return HandOff::Cloud,
-        Ok(_) => {}
+        Ok(r) => r.unwrap_or_default(),
         Err(e) => {
             warn!(run_id, error = %e, "Local runs: the run wasn't read; the cloud goes on");
             return HandOff::Cloud;
         }
-    }
+    };
     // Work someone else gave to CoderHelm for the assignee runs in the
     // cloud until the assignee takes it: never on their machine unasked.
     if let Some(by) = msg
@@ -162,6 +174,7 @@ pub(crate) async fn at_plan(
             None,
         )
         .await;
+        record_why(&t, &msg.team_id, run_id, WhereWhy::AssignedByOther).await;
         if !by.is_empty() {
             let _ = t
                 .set_run(&msg.team_id, run_id, &[("assigned_by", s(by))])
@@ -169,7 +182,46 @@ pub(crate) async fn at_plan(
         }
         return HandOff::Cloud;
     }
-    let (assignee_id, over) = assignee_of(msg);
+    let (mut assignee_id, _) = assignee_of(msg);
+    // The tracker's assignee linked their Jira account after the run
+    // started: they are the assignee now.
+    if assignee_id.is_empty() && !rec.route_assignee_account.is_empty() {
+        if let Some(m) = t
+            .member_of_jira_account(&msg.team_id, &rec.route_assignee_account)
+            .await
+        {
+            assignee_id = m;
+        }
+    }
+    // A choice made on the run page while it planned goes before the
+    // give's: the cloud from anyone, the machine only from the assignee.
+    let over = common::local_runs::route::run_override(
+        &rec.route_choice,
+        &rec.route_choice_by,
+        msg.route_override.as_deref().unwrap_or(""),
+        &assignee_id,
+    );
+    // "Where work runs": the team's row for this kind of work, or a
+    // person's choice of one machine for this run. `None`: the assignee
+    // rule below, as before.
+    if let Some(h) = super::team::at_plan(
+        state,
+        msg,
+        run_id,
+        github,
+        plan,
+        branch,
+        only.mechanical,
+        over,
+    )
+    .await
+    {
+        return h;
+    }
+    if only.team_rows_only {
+        record_cloud_only(state, &msg.team_id, run_id).await;
+        return HandOff::Cloud;
+    }
     let a = super::assign(
         state,
         github,
@@ -190,6 +242,7 @@ pub(crate) async fn at_plan(
     let mut d = a.decision.clone();
     let (Some(policy), Some(person)) = (a.policy.as_ref(), a.member.as_ref()) else {
         super::record_route(state, &msg.team_id, run_id, Executor::Cloud, d.reason, None).await;
+        record_why(&t, &msg.team_id, run_id, d.why).await;
         return HandOff::Cloud;
     };
     if d.executor == Executor::Local {
@@ -204,19 +257,19 @@ pub(crate) async fn at_plan(
             .sum();
         let p = &policy.local_runs;
         if super::queue_spill(p.queue, p.queue_cap, waiting, free) {
-            d = Decision {
-                executor: Executor::Cloud,
-                reason: RouteReason::RoundCap,
-                device: None,
-                wait_minutes: None,
-            };
+            d = Decision::cloud(RouteReason::RoundCap, WhereWhy::TooManyWaiting);
         }
     }
+    record_why(&t, &msg.team_id, run_id, d.why).await;
     if d.executor == Executor::Cloud {
         super::record_route(state, &msg.team_id, run_id, Executor::Cloud, d.reason, None).await;
         return HandOff::Cloud;
     }
-    match offer(state, msg, run_id, github, plan, branch, &d, policy, person).await {
+    match offer(
+        state, msg, run_id, github, plan, branch, &d, policy, person, None,
+    )
+    .await
+    {
         Ok(()) => HandOff::Local,
         Err(e) => {
             warn!(run_id, error = %e, "Local runs: the round couldn't be offered; the cloud goes on");
@@ -229,13 +282,47 @@ pub(crate) async fn at_plan(
                 None,
             )
             .await;
+            record_why(&t, &msg.team_id, run_id, WhereWhy::MachineNotReady).await;
             HandOff::Cloud
         }
     }
 }
 
+/// Keep why the run codes where it does, for the run page.
+pub(crate) async fn record_why(t: &Tables, team: &str, run_id: &str, why: WhereWhy) {
+    if let Err(e) = t
+        .set_run(team, run_id, &[("route_why", s(why.as_str()))])
+        .await
+    {
+        warn!(run_id, error = %e, "Local runs: why it codes where it does wasn't recorded");
+    }
+}
+
+/// A run whose coding step never goes to a machine (more than one
+/// repository, a dependency run, a security fix, nothing to change): the
+/// run page says so. Kept only before any route was recorded.
+pub(crate) async fn record_cloud_only(state: &WorkerState, team: &str, run_id: &str) {
+    let r = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", s(team))
+        .key("run_id", s(run_id))
+        .update_expression("SET route_why = :w")
+        .condition_expression("attribute_exists(run_id) AND attribute_not_exists(route_reason)")
+        .expression_attribute_values(":w", s(WhereWhy::CloudOnlyWork.as_str()))
+        .send()
+        .await;
+    if let Err(e) = r {
+        let e = aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string();
+        if !e.contains("ConditionalCheckFailed") {
+            warn!(run_id, error = %e, "Local runs: the cloud-only note wasn't recorded");
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn offer(
+pub(crate) async fn offer(
     state: &WorkerState,
     msg: &TicketMessage,
     run_id: &str,
@@ -245,6 +332,7 @@ async fn offer(
     d: &Decision,
     policy: &common::agent_policy::TeamPolicy,
     person: &super::Member,
+    team_work: Option<&super::team::TeamTag>,
 ) -> Result<(), String> {
     let t = tables(state);
     let (owner, repo) = (&msg.repo_owner, &msg.repo_name);
@@ -306,7 +394,7 @@ async fn offer(
     )
     .await;
     write_round(
-        state, &t, msg, run_id, &brief, d, policy, person, kind, None,
+        state, &t, msg, run_id, &brief, d, policy, person, kind, None, team_work,
     )
     .await?;
     let _ = t
@@ -332,16 +420,18 @@ async fn offer(
         0,
     )
     .await;
-    crate::passes::add_progress_note(
-        state,
-        &msg.team_id,
-        run_id,
-        &format!(
+    let note = match team_work {
+        Some(tw) => format!(
+            "Planned. {}. {}'s machine writes the code with their Claude account; CoderHelm checks it again before anything is pushed.",
+            tw.line(),
+            super::person_label(person)
+        ),
+        None => format!(
             "Planned. {}'s machine writes the code with their Claude account; CoderHelm checks it again before anything is pushed.",
             super::person_label(person)
         ),
-    )
-    .await;
+    };
+    crate::passes::add_progress_note(state, &msg.team_id, run_id, &note).await;
     Ok(())
 }
 
@@ -370,6 +460,7 @@ pub(crate) async fn write_round(
     person: &super::Member,
     kind: RoundKind,
     follow: Option<&FollowWork>,
+    team_work: Option<&super::team::TeamTag>,
 ) -> Result<(), String> {
     let team = &msg.team_id;
     // A round written without the brain (a follow-up round) gets it here:
@@ -416,6 +507,11 @@ pub(crate) async fn write_round(
         what: follow.map(|f| f.what.clone()).unwrap_or_default(),
         ..Default::default()
     };
+    // Team work goes only to the machine it was routed to, as that kind.
+    let w = match team_work {
+        Some(tw) => super::team::tag_work(w, tw),
+        None => w,
+    };
     t.put_work(&w).await?;
     let st = if d.device.is_some() {
         LocalState::Queued
@@ -424,6 +520,9 @@ pub(crate) async fn write_round(
     };
     t.set_route(team, run_id, Executor::Local, d.reason, Some(st))
         .await?;
+    if let Some(tw) = team_work {
+        super::team::record(t, team, run_id, tw).await;
+    }
     t.set_run(
         team,
         run_id,
@@ -534,6 +633,7 @@ mod tests {
             reason: RouteReason::AssigneeRunner,
             device: None,
             wait_minutes: w,
+            why: WhereWhy::MachineOffline,
         };
         assert_eq!(wait_until(&d(Some(Some(10))), 16, 1000), (1600, 0));
         assert_eq!(wait_until(&d(Some(None)), 16, 1000), (0, 1000 + 16 * 3600));

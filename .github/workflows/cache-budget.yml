@@ -1,0 +1,38 @@
+name: Cache budget
+
+# GitHub keeps 10 GB of Actions caches per repository and evicts the least
+# recently used entries past that, which is how a needed Rust cache went
+# missing between runs. Every few hours this deletes superseded saves on
+# main (an older entry of a cache family with a newer one) and the retired
+# keys no job reads, lists every entry by size, and warns, failing the run,
+# when the total passes 9 GB. The rules: .github/scripts/cache_budget.py.
+
+on:
+  schedule:
+    - cron: "23 */3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cache-budget
+  cancel-in-progress: false
+
+jobs:
+  budget:
+    name: Cache budget
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write # list and delete caches
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Prune and check the total
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/cache_budget.py
