@@ -1138,10 +1138,13 @@ pub async fn work_routes_save(
 /// `GET /api/local-runs/run-on` query: the kind of work an action starts,
 /// and the repository it is for (left out for a bulk selection).
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct RunOnQuery {
+    /// The kind of work, as in Where work runs.
     pub kind: String,
+    /// `owner/name`; left out for a selection across repositories.
     #[serde(default)]
-    pub repo: String,
+    pub repo: Option<String>,
 }
 
 /// The team's live machines, as the "Run on" menu reads them.
@@ -1186,7 +1189,7 @@ pub async fn run_on(
     let Some(kind) = runner_api::team_work::WorkKind::parse(&q.kind) else {
         return invalid("kind is one of the kinds of work in Where work runs.");
     };
-    let repo = q.repo.trim();
+    let repo = q.repo.as_deref().unwrap_or("").trim();
     if repo.len() > 200 || repo.chars().any(char::is_control) {
         return invalid("repo is owner/name.");
     }

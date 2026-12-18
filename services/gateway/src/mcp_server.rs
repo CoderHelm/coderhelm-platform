@@ -3846,8 +3846,9 @@ mod tests {
         // And the plugin's five session tools (get_pr_review_brief,
         // ci_repro_brief, send_evidence, person_review_note, takeover).
         // And the thirteen voyage tools, and ticket readiness and attaching a plan.
-        // And where work runs: reading and setting it.
-        assert_eq!(tools.len(), 33 + 4 + 6 + 5 + 13 + 2 + 2);
+        // And where work runs: reading and setting it; and "Run on": its
+        // menu and starting a fix with it.
+        assert_eq!(tools.len(), 33 + 4 + 6 + 5 + 13 + 2 + 2 + 2);
         // A knowledge key sees the knowledge tools only.
         let keys = tools_for(true, &BTreeSet::new(), false);
         let names: Vec<&str> = keys["tools"]
@@ -4353,7 +4354,7 @@ mod tests {
         let all = tools_for(false, &scopes, false);
         assert_eq!(
             all["tools"].as_array().unwrap().len(),
-            26 + 3 + 4 + 7 + 4 + 4 + 4 + 6 + 5 + 13 + 2 + 2
+            26 + 3 + 4 + 7 + 4 + 4 + 4 + 6 + 5 + 13 + 2 + 2 + 2
         );
         assert!(all["tools"]
             .as_array()

@@ -123,6 +123,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("PUT", "/local-runs/policy", "dash::save_policy"),
     ("GET", "/local-runs/work-routes", "dash::work_routes_get"),
     ("PUT", "/local-runs/work-routes", "dash::work_routes_save"),
+    ("GET", "/local-runs/run-on", "dash::run_on"),
     ("POST", "/local-runs/kill", "dash::kill"),
     ("GET", "/runs/:run_id/local", "dash::run_local"),
     ("POST", "/runs/:run_id/local/where", "dash::run_where"),
