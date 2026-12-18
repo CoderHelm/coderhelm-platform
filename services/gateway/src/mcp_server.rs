@@ -52,6 +52,7 @@ pub const READ_HANDLERS: &[&str] = &[
     "voyages::get_voyage",
     "api::list_runs",
     "api::get_run",
+    "run_messages::get_messages",
     "reviewer::list_reviews",
     "reviewer::get_review",
     "course::overview",
@@ -103,6 +104,8 @@ pub const WRITE_HANDLERS: &[&str] = &[
     "voyages::answer_assignment",
     "run_start::start_run",
     "api::retry_run",
+    "run_messages::post_message",
+    "run_answer::answer_run",
     "plans::create_plan",
     "plans::approve_all_and_execute",
     "reviewer::re_review",
@@ -435,14 +438,66 @@ pub const TOOLS: &[Tool] = &[
         title: "Retry a run",
         description: "Starts a run's ticket again, the same as Retry in the dashboard. Works on runs that failed, need input, were cancelled or closed; a run whose last fix round didn't finish resumes that round.",
         write: true,
-        handlers: &["api::retry_run"],
+        handlers: &["api::retry_run", "run_messages::post_message"],
         schema: || {
             obj(
                 json!({
                     "run_id": { "type": "string", "description": "The run's id, from list_runs." },
-                    "where": { "type": "string", "description": "Where the retry runs: cloud, local (the assignee only), or machine:<id> (a team machine from where_work_runs). Leave out to go where the run's kind goes." }
+                    "where": { "type": "string", "description": "Where the retry runs: cloud, local (the assignee only), or machine:<id> (a team machine from where_work_runs). Leave out to go where the run's kind goes." },
+                    "instructions": { "type": "string", "description": "What to do differently, in plain words. The run goes on with it as message_run does: a round on its open pull request, or the ticket again taking up its plan and branch." }
                 }),
                 &["run_id"],
+            )
+        },
+    },
+    Tool {
+        name: "answer_run",
+        title: "Answer a run's questions",
+        description: "Answers the questions a run that needs input asked (get_run lists them with their ids), the same as answering on the run page: the answers are posted on the ticket as yours and the work goes on in a new run that reads them word for word.",
+        write: true,
+        handlers: &["run_answer::answer_run"],
+        schema: || {
+            obj(
+                json!({
+                    "run_id": { "type": "string", "description": "The run's id, from list_runs." },
+                    "answers": { "type": "array", "description": "One per question answered.", "items": { "type": "object", "properties": {
+                        "question_id": { "type": "string", "description": "The question's id, such as q1." },
+                        "answer": { "type": "string", "description": "The answer, in plain words." }
+                    }, "required": ["question_id", "answer"] } }
+                }),
+                &["run_id", "answers"],
+            )
+        },
+    },
+    Tool {
+        name: "run_progress",
+        title: "Read a run's progress",
+        description: "A run's live progress and conversation: its status and step, what it did since a time (give after, the cursor from the last answer, to follow it), and every message people sent it with whether it read each one and its reply.",
+        write: false,
+        handlers: &["run_messages::get_messages"],
+        schema: || {
+            obj(
+                json!({
+                    "run_id": { "type": "string", "description": "The run's id, from list_runs." },
+                    "after": { "type": "string", "description": "Only progress after this time: the cursor from the last answer." }
+                }),
+                &["run_id"],
+            )
+        },
+    },
+    Tool {
+        name: "message_run",
+        title: "Send a run a message",
+        description: "Tells a run what to do differently, in plain words (\"don't touch the migration, use the existing helper\"). A working run reads it at its next step and goes on from there without starting again; a finished run with an open pull request starts a round on that pull request with it; a run that ended with nothing to work on starts its ticket again with it. It never changes the run's permissions, rules or checks. Read the reply with run_progress.",
+        write: true,
+        handlers: &["run_messages::post_message"],
+        schema: || {
+            obj(
+                json!({
+                    "run_id": { "type": "string", "description": "The run's id, from list_runs." },
+                    "text": { "type": "string", "description": "What the run should do, in plain words. At most 4000 characters." }
+                }),
+                &["run_id", "text"],
             )
         },
     },
@@ -2034,6 +2089,12 @@ async fn retry_run(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
     if id.len() > 64 {
         return Err("That isn't a run id.".into());
     }
+    // Retry with instructions is a message to the run: one path.
+    if let Some(text) = arg(args, "instructions") {
+        let mut a = args.clone();
+        a["text"] = json!(text);
+        return message_run(api, c, &a).await;
+    }
     let r = call(
         api,
         c,
@@ -2055,6 +2116,81 @@ async fn retry_run(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
     Ok(
         json!({ "status": r["status"], "run_id": id, "url": link(&format!("/runs/detail?id={}", q(id))) }),
     )
+}
+
+async fn answer_run(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
+    let id = arg(args, "run_id").ok_or("Give run_id.")?;
+    if id.len() > 64 {
+        return Err("That isn't a run id.".into());
+    }
+    let answers: Vec<Value> = args["answers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .take(common::run_questions::MAX_QUESTIONS)
+        .map(|a| json!({ "question_id": a["question_id"], "answer": a["answer"] }))
+        .collect();
+    if answers.is_empty() {
+        return Err("Give answers: one per question, with its question_id.".into());
+    }
+    let r = call(
+        api,
+        c,
+        Method::POST,
+        &format!("/api/runs/{}/answer", q(id)),
+        Some(json!({ "answers": answers })),
+    )
+    .await
+    .map_err(from_call)?;
+    let run = r["run_id"].as_str().unwrap_or(id).to_string();
+    Ok(json!({
+        "status": r["status"],
+        "run_id": run,
+        "posted": r["posted"],
+        "url": link(&format!("/runs/detail?id={}", q(&run))),
+    }))
+}
+
+async fn run_progress(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
+    let id = arg(args, "run_id").ok_or("Give run_id.")?;
+    if id.len() > 64 {
+        return Err("That isn't a run id.".into());
+    }
+    let uri = match arg(args, "after") {
+        Some(a) => format!("/api/runs/{}/messages?after={}", q(id), q(a)),
+        None => format!("/api/runs/{}/messages", q(id)),
+    };
+    let mut r = call(api, c, Method::GET, &uri, None)
+        .await
+        .map_err(from_call)?;
+    r["url"] = json!(link(&format!("/runs/detail?id={}", q(id))));
+    Ok(r)
+}
+
+async fn message_run(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
+    let id = arg(args, "run_id").ok_or("Give run_id.")?;
+    if id.len() > 64 {
+        return Err("That isn't a run id.".into());
+    }
+    let text = arg(args, "text").ok_or("Give text: what the run should do.")?;
+    let r = call(
+        api,
+        c,
+        Method::POST,
+        &format!("/api/runs/{}/messages", q(id)),
+        Some(json!({ "text": text, "source": "mcp" })),
+    )
+    .await
+    .map_err(from_call)?;
+    let run = r["run_id"].as_str().unwrap_or(id).to_string();
+    Ok(json!({
+        "run_id": run,
+        "route": r["route"],
+        "followup_run_id": r["followup_run_id"],
+        "said": r["said"],
+        "url": link(&format!("/runs/detail?id={}", q(&run))),
+    }))
 }
 
 async fn list_reviews(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
@@ -2883,6 +3019,9 @@ pub(crate) async fn run_tool(api: &McpApi, c: &McpCaller, name: &str, args: &Val
         }
         "start_fix" => start_fix(api, c, args).await,
         "retry_run" => retry_run(api, c, args).await,
+        "run_progress" => run_progress(api, c, args).await,
+        "answer_run" => answer_run(api, c, args).await,
+        "message_run" => message_run(api, c, args).await,
         "list_reviews" => list_reviews(api, c, args).await,
         "get_review" => get_review(api, c, args).await,
         "request_review" => request_review(api, c, args).await,
@@ -3946,7 +4085,8 @@ mod tests {
         // And what the agents read and the planner (team_instructions,
         // review_lessons, learned_lessons, ask_planner).
         // And "Run on": its menu and starting a fix with it.
-        assert_eq!(tools.len(), 33 + 4 + 6 + 5 + 14 + 2 + 2 + 4 + 2);
+        // And talking to a run (run_progress, message_run, answer_run).
+        assert_eq!(tools.len(), 33 + 4 + 6 + 5 + 14 + 2 + 2 + 4 + 2 + 3);
         // A knowledge key sees the knowledge tools only.
         let keys = tools_for(true, &BTreeSet::new(), false);
         let names: Vec<&str> = keys["tools"]
@@ -3963,6 +4103,7 @@ mod tests {
                 name,
                 "list_runs"
                     | "get_run"
+                    | "run_progress"
                     | "list_reviews"
                     | "get_review"
                     | "knowledge_search"
@@ -4138,6 +4279,9 @@ mod tests {
     const ALL: &[&str] = &[
         "api::list_runs",
         "api::get_run",
+        "run_messages::get_messages",
+        "run_messages::post_message",
+        "run_answer::answer_run",
         "reviewer::list_reviews",
         "reviewer::get_review",
         "run_start::start_run",
@@ -4563,7 +4707,7 @@ mod tests {
         let all = tools_for(false, &scopes, false);
         assert_eq!(
             all["tools"].as_array().unwrap().len(),
-            26 + 3 + 4 + 7 + 4 + 4 + 4 + 6 + 5 + 14 + 2 + 2 + 4 + 2
+            26 + 3 + 4 + 7 + 4 + 4 + 4 + 6 + 5 + 14 + 2 + 2 + 4 + 2 + 3
         );
         assert!(all["tools"]
             .as_array()
