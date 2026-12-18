@@ -63,6 +63,22 @@ pub async fn worker(
     Box::pin(plan_chat_tools::call(state, scope, used, name, input)).await
 }
 
+/// [`worker`] for a run on a person's machine: the same tools, checks,
+/// limits and logging, kept with the run (`run_id`).
+pub async fn worker_in_run(
+    state: &AppState,
+    scope: &plan_chat_tools::ChatScope,
+    run_id: &str,
+    used: &mut plan_chat_tools::Used,
+    name: &str,
+    input: &Value,
+) -> (String, Option<Value>) {
+    Box::pin(plan_chat_tools::call_in_run(
+        state, scope, run_id, used, name, input,
+    ))
+    .await
+}
+
 /// The worker's tools for `scope` (its data sources, connections, skills
 /// and code graph), as Chat and the plan chat are offered them.
 pub async fn worker_tools(

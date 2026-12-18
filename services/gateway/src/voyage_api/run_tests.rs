@@ -405,3 +405,31 @@ async fn a_persons_look_at_an_end_check_goes_to_the_worker() {
         StatusCode::NOT_FOUND
     );
 }
+
+#[tokio::test]
+async fn starting_a_voyage_brought_in_from_jira_makes_the_starter_its_owner() {
+    let mut v = sample("breakdown");
+    v.owner = String::new();
+    v.owner_name = String::new();
+    for it in v.items.iter_mut() {
+        it.state = ItemState::Waiting;
+    }
+    let (_f, st) = seeded(v).await;
+    let v = start(&st, &dana(), "V1", Note::default()).await.unwrap().0;
+    assert_eq!(v.state, VoyageState::Running);
+    assert_eq!(
+        (v.owner.as_str(), v.owner_name.as_str()),
+        ("USER#dana", "dana-ortiz")
+    );
+
+    // A voyage with an owner keeps them, whoever presses Start.
+    let mut theirs = sample("breakdown");
+    theirs.owner = "USER#sam".into();
+    theirs.owner_name = "Sam Lee".into();
+    for it in theirs.items.iter_mut() {
+        it.state = ItemState::Waiting;
+    }
+    let (_f, st) = seeded(theirs).await;
+    let v = start(&st, &dana(), "V1", Note::default()).await.unwrap().0;
+    assert_eq!(v.owner, "USER#sam");
+}

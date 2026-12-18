@@ -3333,6 +3333,13 @@
                 "description": "Ticket choice for this item when it differs from the voyage's."
               }
             ]
+          },
+          "tracker_in_progress": {
+            "description": "The ticket's status while someone works on it by hand in Jira (its\nstatus is in progress there and CoderHelm isn't running it): \"In\nProgress\", \"QA\". CoderHelm doesn't start it on its own; a person can\nstill start the item. Empty otherwise.",
+            "examples": [
+              "In Progress"
+            ],
+            "type": "string"
           }
         },
         "required": [

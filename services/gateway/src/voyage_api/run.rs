@@ -78,12 +78,22 @@ async fn commit(
 ) -> Result<(), StatusCode> {
     let s = run_store(state);
     let team = &claims.team_id;
-    if before.state != after.state || before.started_at != after.started_at {
+    if before.state != after.state
+        || before.started_at != after.started_at
+        || before.owner != after.owner
+    {
         let st = after.state;
         let started = after.started_at.clone();
+        let (owner, owner_name) = (after.owner.clone(), after.owner_name.clone());
         store::patch(&s, team, &after.id, |v| {
             v.state = st;
             v.started_at = started.clone();
+            // Only fills an owner a voyage had none of (one brought in from
+            // a Jira epic); never takes a voyage from its owner.
+            if v.owner.is_empty() {
+                v.owner = owner.clone();
+                v.owner_name = owner_name.clone();
+            }
         })
         .await
         .map_err(store_err)?;
@@ -558,7 +568,19 @@ pub async fn start(
 ) -> Res<Voyage> {
     let n = note.note.unwrap_or_default();
     let now = now_iso();
-    press(state, claims, voyage_id, |v| replan::start(v, &n, &now)).await
+    let (me, my_name) = (claims.sub.clone(), super::name_of(claims));
+    press(state, claims, voyage_id, |v| {
+        let a = replan::start(v, &n, &now)?;
+        // A voyage CoderHelm brought in from a Jira epic has no owner: the
+        // person who starts it owns it (plan yeses, stuck notes and the
+        // digest go to them).
+        if v.owner.is_empty() {
+            v.owner = me;
+            v.owner_name = my_name;
+        }
+        Ok(a)
+    })
+    .await
 }
 
 /// "Start next": the worker starts the next ready item (order, gates, the

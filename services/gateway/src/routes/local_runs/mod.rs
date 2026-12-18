@@ -19,6 +19,8 @@ pub mod dash;
 pub mod dash_brain;
 pub mod data;
 #[cfg(test)]
+mod data_tests;
+#[cfg(test)]
 mod e2e;
 pub mod evidence;
 #[cfg(test)]
@@ -34,6 +36,7 @@ pub mod mcp;
 mod notify_e2e;
 #[cfg(test)]
 pub mod openapi;
+pub mod ops;
 pub mod placement;
 pub mod plan_on;
 pub mod review_rules;

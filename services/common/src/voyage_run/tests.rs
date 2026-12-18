@@ -1274,3 +1274,54 @@ fn run_on_a_chosen_machine_goes_with_the_run_and_an_item_choice_wins() {
     );
     assert_eq!(p.route_override(&v.items[0]).as_deref(), Some("cloud"));
 }
+
+#[test]
+fn an_item_someone_works_on_in_jira_waits_for_them_unless_started_by_hand() {
+    let mut busy = item("a", "ACME-1", "m1", 1);
+    busy.tracker_in_progress = "In Progress".into();
+    let mut v = voyage(vec![busy, item("b", "ACME-2", "m1", 2)]);
+    let a = World::new().auto(&[&v]);
+    assert_eq!(
+        started(&a),
+        ["ACME-2"],
+        "the sweep leaves a person's work alone"
+    );
+    assert_eq!(
+        hold_of(&a, "a"),
+        Some(&Hold::InTracker("In Progress".into()))
+    );
+    assert_eq!(
+        Hold::InTracker("In Progress".into()).words(),
+        "In Progress in Jira: someone works on it there"
+    );
+    v.settings.auto_run = false;
+    let a = World::new().run(
+        &[&v],
+        &Trigger::StartNext {
+            voyage_id: "v1".into(),
+        },
+        &unknown,
+    );
+    assert_eq!(started(&a), ["ACME-2"], "Start next skips it too");
+    let a = World::new().run(
+        &[&v],
+        &Trigger::Start {
+            voyage_id: "v1".into(),
+            item_id: "a".into(),
+        },
+        &unknown,
+    );
+    assert_eq!(
+        started(&a),
+        ["ACME-1"],
+        "a person starting that item takes it"
+    );
+}
+
+#[test]
+fn an_item_held_for_a_question_starts_once_the_question_is_answered() {
+    let mut a1 = item("a", "ACME-1", "m1", 1);
+    a1.state = ItemState::NeedsAnswer;
+    let a = World::new().auto(&[&voyage(vec![a1])]);
+    assert_eq!(started(&a), ["ACME-1"], "nothing open holds it any more");
+}
