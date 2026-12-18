@@ -216,6 +216,9 @@ fn args_for(name: &str) -> Value {
         "newrelic_deployment_impact" => json!({"app": "checkout", "at": "2026-12-17T10:00:00Z"}),
         "newrelic_golden_metrics" => json!({"app": "checkout"}),
         "confluence_search" => json!({"query": "checkout runbook"}),
+        "aws_resources" => json!({"type": "AWS::ApiGatewayV2::Api"}),
+        "aws_security_findings" => json!({"severity": "HIGH"}),
+        "aws_costs" => json!({"since": "2026-11-01", "until": "2026-12-01"}),
         "confluence_page" | "confluence_children" => json!({"page_id": "12345"}),
         _ => json!({}),
     }
@@ -304,8 +307,26 @@ async fn every_cloud_data_tool_is_offered_proxied_audited_and_never_hands_out_a_
     assert!(!items
         .iter()
         .any(|i| i.contains("run_token_call") && i.contains("SELECT id, total")));
+    // Every AWS read is a line on the run's Activity tab, as a cloud run's.
+    let reads =
+        common::aws_access::store::reads_for_run(&state.dynamo, &settings, TEAM, "RUN1").await;
+    let aws_tools = INFRA_TOOLS
+        .iter()
+        .filter(|t| super::ops::is_aws_tool(t))
+        .count();
+    assert!(
+        reads.len() >= aws_tools,
+        "{} AWS reads on the run page",
+        reads.len()
+    );
     // A write never runs from a laptop, whatever the claim.
-    let v = call(&state, &c, "db_query", json!({"source": "orders_db", "sql": "DELETE FROM orders"})).await;
+    let v = call(
+        &state,
+        &c,
+        "db_query",
+        json!({"source": "orders_db", "sql": "DELETE FROM orders"}),
+    )
+    .await;
     assert_eq!(v["result"]["isError"], true, "{v}");
 }
 
@@ -370,6 +391,118 @@ async fn only_what_the_team_connected_is_offered() {
         .iter()
         .chain(INFRA_TOOLS.iter().filter(|t| super::ops::is_aws_tool(t)))
     {
-        assert!(!c.tools.iter().any(|x| x == t), "{t} with nothing connected");
+        assert!(
+            !c.tools.iter().any(|x| x == t),
+            "{t} with nothing connected"
+        );
     }
+}
+
+/// A local run's AWS read refused for a scope the team hasn't granted asks
+/// for it as a cloud run does: the one plain question with a grant button,
+/// written by code from what was recorded, and the run waits so the grant
+/// starts it again (`run_wake::Wake::AwsAccess`).
+#[tokio::test]
+async fn an_ask_for_aws_access_is_the_grant_question_and_the_run_waits_for_the_grant() {
+    let (f, state) = setup().await;
+    member(&f, PRIYA, "admin", Some("priya-raman"), "active");
+    connect_everything(&f, &state).await;
+    switches(&state, true, true).await;
+    let c = claimed(&state, &f).await;
+    let settings = state.config.settings_table_name.clone();
+    // What the refused read recorded (`ops::read_access`).
+    let need = common::aws_access::need_for(
+        ACCOUNT,
+        "apigateway:GET",
+        "arn:aws:apigateway:us-east-1::/apis",
+    )
+    .unwrap();
+    common::aws_access::store::record_need(&state.dynamo, &settings, TEAM, "RUN1", &need)
+        .await
+        .unwrap();
+    let v = call(
+        &state,
+        &c,
+        "ask",
+        json!({"kind": "access", "questions": [
+            {"question": "Can you give CoderHelm apigateway:GET on every API?"},
+            {"question": "Should the old route keep working for a week?"}
+        ]}),
+    )
+    .await;
+    assert_ne!(v["result"]["isError"], true, "{v}");
+    assert!(v.to_string().contains("goes on by itself"), "{v}");
+
+    let item = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key(
+            "team_id",
+            aws_sdk_dynamodb::types::AttributeValue::S(TEAM.into()),
+        )
+        .key(
+            "run_id",
+            aws_sdk_dynamodb::types::AttributeValue::S("RUN1".into()),
+        )
+        .send()
+        .await
+        .unwrap()
+        .item
+        .unwrap();
+    let text = |k: &str| {
+        item.get(k)
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_default()
+    };
+    assert_eq!(text("status"), common::run_wake::WAITING);
+    let asked: common::run_questions::Asked = serde_json::from_str(&text("questions")).unwrap();
+    let g = asked.questions[0]
+        .aws_grant
+        .clone()
+        .expect("the grant question");
+    assert_eq!(g.account, ACCOUNT);
+    assert!(asked.questions[0]
+        .question
+        .starts_with("To fix this, CoderHelm needs to read"));
+    assert!(
+        !asked.questions[0].question.contains("apigateway:GET"),
+        "no IAM words for a person"
+    );
+    // The agent's own access question is replaced; its other one is kept.
+    assert_eq!(asked.questions.len(), 2, "{:?}", asked.questions);
+    assert!(asked.questions[1].question.contains("old route"));
+    let wait: common::run_wait::WaitingOn = serde_json::from_str(&text("waiting_on")).unwrap();
+    assert_eq!(
+        wait.handback,
+        common::handback::HumanOnly::MissingAccess.code()
+    );
+
+    // The grant wakes it; nothing else does.
+    let granted = common::aws_access::Access {
+        scopes: vec![need.scope.clone()],
+        ..Default::default()
+    };
+    let wakes = |a: &common::aws_access::Access, account: &str| {
+        common::run_wake::aws_access_wakes(
+            &text("status"),
+            &wait.handback,
+            Some(&g),
+            account,
+            |n| common::aws_access::covers(a, n),
+        )
+    };
+    assert!(!wakes(&common::aws_access::Access::default(), ACCOUNT));
+    assert!(!wakes(&granted, "123456789012"));
+    assert!(wakes(&granted, ACCOUNT));
+}
+
+#[test]
+fn a_refused_aws_read_says_what_grants_it_and_to_ask() {
+    let n = common::aws_access::need_for(ACCOUNT, "securityhub:GetFindings", "").unwrap();
+    let line = super::ops::refused_line(ACCOUNT, "securityhub:GetFindings", Some(&n), "denied");
+    assert!(line.contains("ask with kind access"), "{line}");
+    let never = super::ops::refused_line(ACCOUNT, "secretsmanager:GetSecretValue", None, "denied");
+    assert!(never.contains("don't ask"), "{never}");
 }

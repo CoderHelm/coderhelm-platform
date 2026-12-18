@@ -48,10 +48,15 @@ pub const CONNECTOR_TOOLS: &[&str] = &[
 /// Read-only infra tools a run token may get, through the server: the
 /// infra inventory and findings, and the reads of the team's connected AWS
 /// accounts a cloud agent gets (identity, CloudWatch metrics, Airflow on
-/// MWAA, AWS WAF, bucket and key settings), by the same names.
+/// MWAA, AWS WAF, bucket and key settings, and the reads a team grants on
+/// its AWS access page: resources, Security Hub findings, costs), by the
+/// same names.
 pub const INFRA_TOOLS: &[&str] = &[
     "infra_resources",
     "find_findings",
+    "aws_resources",
+    "aws_security_findings",
+    "aws_costs",
     "aws_identity",
     "aws_bucket_settings",
     "aws_kms_key",
@@ -760,6 +765,9 @@ mod tests {
             "metrics_query",
             "airflow_dags",
             "airflow_task_log",
+            "aws_resources",
+            "aws_security_findings",
+            "aws_costs",
             "team_tool",
         ] {
             assert!(opt_in_tool(t), "{t}");

@@ -2863,13 +2863,12 @@ async fn the_teams_database_and_logs_reach_the_run_only_through_coderhelm() {
 
     // Audited: one line per call with the query's hash, never its text,
     // and each lookup kept with the run.
-    let items: Vec<String> = w
-        .f
-        .store
-        .items(&settings, TEAM)
-        .into_iter()
-        .map(|i| i.to_string())
-        .collect();
+    let items: Vec<String> =
+        w.f.store
+            .items(&settings, TEAM)
+            .into_iter()
+            .map(|i| i.to_string())
+            .collect();
     for t in ["db_query: source orders_db", "logs_search: source app_logs"] {
         assert!(
             items

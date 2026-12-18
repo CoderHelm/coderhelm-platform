@@ -389,7 +389,7 @@ pub fn tools_list() -> Value {
                         "required": ["question"]
                     }
                 },
-                "kind": { "type": "string", "enum": ["product_decision", "ambiguous_ticket"] }
+                "kind": { "type": "string", "enum": ["product_decision", "ambiguous_ticket", "access"], "description": "access: the work needs access this run lacks (an AWS read was refused); CoderHelm asks for it in plain words with a grant button, and the run goes on by itself once it is granted" }
             },
             "required": ["questions"]
         }
@@ -895,10 +895,32 @@ async fn ask(state: &AppState, call: &RunCall, id: &Value, args: &Value) -> Resp
     if questions.is_empty() {
         return text_error(id, "Each question needs its words.");
     }
+    let mut questions = questions;
     let kind = match args["kind"].as_str() {
         Some("product_decision") => common::handback::HumanOnly::ProductDecision,
+        Some("access") => common::handback::HumanOnly::MissingAccess,
         _ => common::handback::HumanOnly::AmbiguousTicket,
     };
+    // AWS access the run's reads were refused: the one plain question with
+    // a grant button, written by code from what was recorded, never the
+    // agent's words, and the run waits as a cloud run does so the grant
+    // wakes it (`common::run_wake::Wake::AwsAccess`).
+    let grant = if kind == common::handback::HumanOnly::MissingAccess {
+        common::aws_access::Grant::of(
+            &common::aws_access::store::needs_for_run(
+                &state.dynamo,
+                &state.config.settings_table_name,
+                &c.team_id,
+                &c.run,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    if let Some(g) = &grant {
+        questions = aws_grant_questions(g, questions);
+    }
     let asked = Asked {
         questions: questions.clone(),
         asked_at: chrono::Utc::now().to_rfc3339(),
@@ -941,6 +963,11 @@ async fn ask(state: &AppState, call: &RunCall, id: &Value, args: &Value) -> Resp
             );
         }
     }
+    if let Some(g) = &grant {
+        if let Err(e) = wait_for_grant(state, c, g).await {
+            warn!(error = %e, "A local run's AWS access wait not written");
+        }
+    }
     super::dash::notify(
         state,
         &c.team_id,
@@ -953,10 +980,80 @@ async fn ask(state: &AppState, call: &RunCall, id: &Value, args: &Value) -> Resp
         c.epoch,
     )
     .await;
-    text_ok(
-        id,
-        json!({ "asked": questions.len(), "next": "End the round now: the run goes on once the person answers." }),
-    )
+    let next = if grant.is_some() {
+        "End the round now: the run goes on by itself once the AWS access is granted."
+    } else {
+        "End the round now: the run goes on once the person answers."
+    };
+    text_ok(id, json!({ "asked": questions.len(), "next": next }))
+}
+
+/// The questions of an ask for AWS access: the code-written grant question
+/// first (`stop_judge::aws_access_ask`), then the run's own questions that
+/// aren't about access, renumbered.
+pub fn aws_grant_questions(
+    g: &common::aws_access::Grant,
+    own: Vec<common::run_questions::Question>,
+) -> Vec<common::run_questions::Question> {
+    let q = common::stop_judge::aws_access_ask(g.clone());
+    let mut out = vec![common::run_questions::Question {
+        id: "q1".into(),
+        question: q.question.clone(),
+        why: q.unanswered(),
+        suggestions: q.options.clone(),
+        checked: q.tried.clone(),
+        aws_grant: q.aws_grant.clone(),
+        ..Default::default()
+    }];
+    for mut o in own.into_iter().filter(|o| {
+        let t = o.question.to_ascii_lowercase();
+        !(t.contains("aws") || t.contains("access") || t.contains("permission"))
+    }) {
+        o.id = format!("q{}", out.len() + 1);
+        out.push(o);
+        if out.len() >= runner_api::run::QUESTIONS_MAX {
+            break;
+        }
+    }
+    out
+}
+
+/// The run waits for the AWS access its question asks for, as a cloud run
+/// does (`needs_input`, missing access, through the one status gate), only
+/// while this machine still holds its lease: the access page's check and
+/// the worker's sweep start it again once the account grants it.
+async fn wait_for_grant(
+    state: &AppState,
+    c: &RunClaims,
+    g: &common::aws_access::Grant,
+) -> Result<(), String> {
+    use common::run_wait::{NeedsInput, WaitingOn};
+    let question = g.question();
+    let wait = WaitingOn::fixed(
+        "Grant CoderHelm's AWS read",
+        &question,
+        &format!("/runs/detail/?id={}", c.run),
+    );
+    let why = common::handback::HandBack::aws_access(&question);
+    let holder = local_holder(&c.device);
+    let mut q = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", AttributeValue::S(c.team_id.clone()))
+        .key("run_id", AttributeValue::S(c.run.clone()))
+        .update_expression("SET #s = :s, status_run_id = :sri, waiting_on = :wo, updated_at = :t")
+        .condition_expression(FENCE_CONDITION)
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_values(":t", AttributeValue::S(chrono::Utc::now().to_rfc3339()));
+    for (k, v) in fence_condition(&holder, c.epoch) {
+        q = q.expression_attribute_values(k, v);
+    }
+    q.needs_input(&c.run, &wait, &why)
+        .send()
+        .await
+        .map(|_| ())
+        .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())
 }
 
 #[cfg(test)]

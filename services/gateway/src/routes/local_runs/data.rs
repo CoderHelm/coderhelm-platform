@@ -1024,7 +1024,11 @@ async fn ops_call(
     }
     let actor = format!("local-run:{}", call.member.email);
     let started = std::time::Instant::now();
-    let out = super::ops::run(state, &c.team_id, &c.repo, name, args, &actor).await;
+    let out = super::ops::run(state, &c.team_id, &c.run, &c.repo, name, args, &actor).await;
+    if super::ops::is_aws_tool(name) {
+        // A line on the run's Activity tab, as a cloud run's AWS reads.
+        super::ops::record_aws_read(state, &c.team_id, &c.run, name, args, &out).await;
+    }
     let (label, detail) = match &out {
         Ok((_, note)) => ("ok", note.clone()),
         Err(e) if e.is_refusal() => ("refused", e.message.clone()),

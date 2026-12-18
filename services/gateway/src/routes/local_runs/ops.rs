@@ -2,7 +2,16 @@
 //! names a cloud agent's tools have (`worker::passes::ops_tools`): New
 //! Relic, Confluence (reads only), and through the team's connected AWS
 //! accounts the role check (`aws_identity`), CloudWatch metrics, Airflow on
-//! MWAA, AWS WAF requests and bucket and key settings.
+//! MWAA, AWS WAF requests and bucket and key settings, and the reads a
+//! team grants on its AWS access page (`aws_resources`,
+//! `aws_security_findings`, `aws_costs`, `common::aws_access`).
+//!
+//! A read AWS refused is recorded as what the run needs granted
+//! (`aws_access::store::record_need`), exactly as a cloud run's: the run's
+//! `ask` then puts it to the person as the one plain question with a grant
+//! button, and the run waits and goes on by itself once it is granted
+//! (`super::mcp`, `common::run_wake::Wake::AwsAccess`). Every AWS read is a
+//! line on the run's Activity tab (`aws_access::store::record_read`).
 //!
 //! - **Server-side**: the server opens the connection's key or takes on the
 //!   team's AWS role, exactly as for a cloud agent; the laptop gets only the
@@ -37,6 +46,14 @@ use crate::AppState;
 /// [`INFRA_TOOLS`] are the infra inventory's lookups).
 pub fn is_aws_tool(name: &str) -> bool {
     INFRA_TOOLS.contains(&name) && !matches!(name, "infra_resources" | "find_findings")
+}
+
+/// The reads a team grants on its AWS access page.
+pub fn is_access_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "aws_resources" | "aws_security_findings" | "aws_costs"
+    )
 }
 
 /// A tool this module answers.
@@ -239,7 +256,10 @@ pub fn have(conns: &[Connector], aws: &Aws) -> Have {
     }
     if !aws.accounts.is_empty() {
         out.aws.extend(aws_names(&|t| {
-            t.starts_with("aws_bucket") || t == "aws_kms_key" || t.starts_with("waf_")
+            t.starts_with("aws_bucket")
+                || t == "aws_kms_key"
+                || t.starts_with("waf_")
+                || is_access_tool(t)
         }));
     }
     if !aws.metrics.is_empty() {
@@ -372,6 +392,22 @@ pub fn listing(name: &str) -> Option<Value> {
             p["until"] = until();
             listed(name, "Read AWS WAF log records", &format!("A web ACL's log records from its aws-waf-logs-* bucket, one rule's matches grouped by JA4, user agent, language, path and cookie presence. Default the last 3 hours, at most 24; at most {} objects. Client addresses, cookies and other header values are never kept.", common::waf_logs::MAX_OBJECTS), obj(p, &["web_acl", "rule"]))
         }
+        "aws_resources" => listed(name, "Read the team's AWS resources", "List the resources of one type in the team's AWS account, or read one, through AWS Cloud Control (read-only): APIs and their routes, functions, services, clusters, buckets, distributions, web ACLs, roles and any other type. Fields named like secrets are never returned. What may be read is what the team granted on the AWS data source; a refusal says what to grant, and if the fix depends on it, ask for that AWS access with ask (kind access).", obj(json!({
+            "type": { "type": "string", "description": "the resource type, AWS::Service::Thing: AWS::ApiGatewayV2::Api, AWS::ApiGatewayV2::Route (parent {\"ApiId\": ...}), AWS::Lambda::Function, AWS::ECS::Service (parent {\"Cluster\": ...}), AWS::RDS::DBCluster, AWS::S3::Bucket, AWS::CloudFront::Distribution, AWS::WAFv2::WebACL, AWS::IAM::Role ..." },
+            "identifier": { "type": "string", "description": "one resource's identifier, to read it instead of listing" },
+            "parent": { "type": "object", "description": "for a child type, its parent's properties" },
+            "region": { "type": "string" }, "account": account }), &["type"])),
+        "aws_security_findings" => listed(name, "Read Security Hub findings", "Security Hub's active findings, newest first, by severity, resource or title words (read-only). A refusal says what to grant.", obj(json!({
+            "severity": { "type": "string", "description": "CRITICAL, HIGH, MEDIUM, LOW or INFORMATIONAL" },
+            "resource": { "type": "string" }, "title": { "type": "string" },
+            "limit": { "type": "integer", "description": "at most 50" },
+            "region": { "type": "string" }, "account": account }), &[])),
+        "aws_costs" => listed(name, "Read AWS costs", "Unblended costs by service or usage type, per month or day, from Cost Explorer (read-only). A refusal says what to grant.", obj(json!({
+            "since": { "type": "string", "description": "first day, 2026-11-01" },
+            "until": { "type": "string", "description": "day after the last, 2026-12-01" },
+            "daily": { "type": "boolean" },
+            "by": { "type": "string", "description": "service (default) or usage_type" },
+            "account": account }), &["since", "until"])),
         "metrics_list" => listed(name, "List CloudWatch metrics", "List CloudWatch metrics in a namespace with their dimension values, to find what to query.", obj(json!({ "namespace": { "type": "string" }, "metric": { "type": "string" }, "dimensions": { "type": "object" }, "region": { "type": "string" }, "account": account }), &["namespace"])),
         "metrics_query" => listed(name, "Read CloudWatch metrics", "Read up to 5 CloudWatch metrics over a window (at most 14 days). Each metric is {namespace, metric, dimensions, stat} with stat Average, Sum, Minimum, Maximum, SampleCount, p50, p90, p95 or p99.", obj(json!({
             "metrics": { "type": "array", "items": { "type": "object", "properties": { "namespace": { "type": "string" }, "metric": { "type": "string" }, "dimensions": { "type": "object" }, "stat": { "type": "string" } }, "required": ["namespace", "metric"] } },
@@ -416,6 +452,7 @@ pub fn activity_source(name: &str) -> (String, String) {
     match k {
         Some(k) => (k.activity_id(), k.label().to_string()),
         None if name.starts_with("waf_") => ("connector-aws".into(), "AWS WAF".into()),
+        None if is_access_tool(name) => ("connector-aws".into(), "AWS".into()),
         None if name == "aws_identity" => ("connector-aws".into(), "AWS identity".into()),
         None => ("connector-aws".into(), "AWS settings".into()),
     }
@@ -425,6 +462,7 @@ pub fn activity_source(name: &str) -> (String, String) {
 pub async fn run(
     state: &AppState,
     team_id: &str,
+    run_id: &str,
     repo: &str,
     name: &str,
     input: &Value,
@@ -520,6 +558,9 @@ pub async fn run(
     }
     if name.starts_with("waf_") {
         return read_waf(state, team_id, &aws, name, input, actor).await;
+    }
+    if is_access_tool(name) {
+        return read_access(state, team_id, run_id, &aws, name, input, actor).await;
     }
     let kind = if name.starts_with("newrelic_") {
         ConnKind::NewRelic
@@ -778,6 +819,193 @@ async fn read_waf(
         return Ok(("Nothing came back.".into(), note));
     }
     Ok((got.lines.join("\n"), note))
+}
+
+/// A read the team grants on its AWS access page, through the role its
+/// granted reads go through (`aws_access::target_for`). A refusal is
+/// recorded as what the run needs, and says so in plain words.
+async fn read_access(
+    state: &AppState,
+    team_id: &str,
+    run_id: &str,
+    aws: &Aws,
+    name: &str,
+    input: &Value,
+    actor: &str,
+) -> Result<(String, String), StepError> {
+    use common::aws_access::reader::{self, Failed};
+    let account = aws.account_of(s_in(input, "account"), None)?;
+    let sources: Vec<AwsTarget> =
+        store::list_sources(&state.dynamo, &state.config.settings_table_name, team_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|s| s.aws)
+            .collect();
+    let target = common::aws_access::target_for(account, &sources);
+    let session = assume(&state.sts, &target, actor).await?;
+    let region = s_in(input, "region").unwrap_or(&account.region).to_string();
+    let got = match name {
+        "aws_resources" => {
+            reader::resources(
+                &session,
+                &region,
+                s_in(input, "type").unwrap_or(""),
+                s_in(input, "identifier"),
+                input.get("parent"),
+            )
+            .await
+        }
+        "aws_security_findings" => {
+            reader::findings(
+                &session,
+                &region,
+                s_in(input, "severity"),
+                s_in(input, "resource"),
+                s_in(input, "title"),
+                input["limit"].as_i64().unwrap_or(20) as i32,
+            )
+            .await
+        }
+        _ => {
+            reader::costs(
+                &session,
+                s_in(input, "since").unwrap_or(""),
+                s_in(input, "until").unwrap_or(""),
+                input["daily"].as_bool().unwrap_or(false),
+                s_in(input, "by") == Some("usage_type"),
+            )
+            .await
+        }
+    };
+    match got {
+        Ok(g) => Ok((g.text, g.summary)),
+        Err(Failed::Other(m)) => Err(StepError::new("read", m, "")),
+        Err(Failed::Refused {
+            action,
+            resource,
+            message,
+        }) => {
+            let need = common::aws_access::need_for(&account.account, &action, &resource);
+            if let Some(n) = &need {
+                if let Err(e) = common::aws_access::store::record_need(
+                    &state.dynamo,
+                    &state.config.settings_table_name,
+                    team_id,
+                    run_id,
+                    n,
+                )
+                .await
+                {
+                    warn!(error = %e, "What a local run needs granted wasn't recorded");
+                }
+            }
+            let mut e = StepError::new(
+                "read",
+                refused_line(&account.account, &action, need.as_ref(), &message),
+                "",
+            );
+            if !action.is_empty() {
+                e.role_refused = vec![action];
+            }
+            Err(e)
+        }
+    }
+}
+
+/// What a refused AWS read tells a run on a person's machine: what it
+/// needs, and to ask for it with `ask` (kind `access`) when the fix depends
+/// on it. Never a list of IAM actions for a person.
+pub fn refused_line(
+    account: &str,
+    action: &str,
+    need: Option<&common::aws_access::Need>,
+    message: &str,
+) -> String {
+    match need {
+        Some(n) => format!(
+            "CoderHelm's role isn't granted {} in account {account} yet (AWS refused {}). It is granted on the AWS data source's access page. If the fix depends on it, call ask with kind access: CoderHelm asks the person in one plain line with a grant button, and the run carries on by itself once it is granted. Otherwise go on with what you have.",
+            n.label(),
+            if action.is_empty() { "the read" } else { action },
+        ),
+        None if !action.is_empty() => format!(
+            "AWS refused {action}. CoderHelm never takes that read (it returns secret values, credentials or stored data), so don't ask for it: go on with what you have."
+        ),
+        None => format!(
+            "AWS refused the read: {}. Go on with what you have.",
+            common::truncate_str(message, 200)
+        ),
+    }
+}
+
+/// The run page's line for an AWS read (the access tools say their own:
+/// "Read 29 routes from API Gateway"), as a cloud run's.
+pub fn aws_read_line(name: &str, note: &str) -> String {
+    if is_access_tool(name) {
+        return note.to_string();
+    }
+    let what = match name {
+        "aws_identity" => return "Checked which AWS roles CoderHelm uses".into(),
+        "aws_bucket_settings" => "an S3 bucket's settings",
+        "aws_kms_key" => "a KMS key's settings",
+        "waf_sampled_requests" => "AWS WAF's sampled requests",
+        "waf_log_objects" => "AWS WAF log records",
+        "metrics_list" => "the list of CloudWatch metrics",
+        "metrics_query" => "CloudWatch metrics",
+        n if n.starts_with("airflow_") => "Airflow",
+        _ => "AWS",
+    };
+    let note = note.trim();
+    if note.is_empty() {
+        format!("Read {what}")
+    } else {
+        format!("Read {what} ({})", common::truncate_str(note, 120))
+    }
+}
+
+/// Keeps one AWS read for the run's Activity tab (best effort).
+pub async fn record_aws_read(
+    state: &AppState,
+    team_id: &str,
+    run_id: &str,
+    name: &str,
+    input: &Value,
+    outcome: &Result<(String, String), StepError>,
+) {
+    let account = s_in(input, "account").unwrap_or("").to_string();
+    let (summary, label, refused) = match outcome {
+        Ok((_, note)) => (aws_read_line(name, note), "ok", String::new()),
+        Err(e) if !e.role_refused.is_empty() => {
+            let action = e.role_refused[0].clone();
+            let what = common::aws_access::need_for(&account, &action, "")
+                .map(|n| n.label())
+                .unwrap_or_else(|| action.clone());
+            (
+                format!("Couldn't read {what}: the role isn't granted it yet"),
+                "refused",
+                action,
+            )
+        }
+        Err(e) => (
+            format!("Couldn't read: {}", common::truncate_str(&e.message, 160)),
+            "failed",
+            String::new(),
+        ),
+    };
+    common::aws_access::store::record_read(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        team_id,
+        run_id,
+        &common::aws_access::store::Read {
+            at: chrono::Utc::now().to_rfc3339(),
+            account,
+            summary,
+            outcome: label.into(),
+            refused,
+        },
+    )
+    .await;
 }
 
 /// Keeps one read in the team's data-source activity, with the run's id.
