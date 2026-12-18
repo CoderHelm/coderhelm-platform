@@ -256,7 +256,9 @@ pub fn tracker_text(s: &Settings) -> String {
     }
 }
 
-/// One voyage as the list shows it, from the whole voyage.
+/// One voyage as the list shows it, from the whole voyage (the list itself
+/// reads [`summary_with`] from its rows).
+#[cfg(test)]
 pub fn summary(v: &Voyage) -> VoyageSummary {
     let mut s = summary_with(v, &store::index::progress_of(&v.items));
     if v.needs_you.is_empty() {
@@ -266,6 +268,7 @@ pub fn summary(v: &Voyage) -> VoyageSummary {
 }
 
 /// The items that need someone, by name ("ACME-12 needs an answer").
+#[cfg(test)]
 fn needs_of_items(items: &[Item]) -> Vec<String> {
     let label = |i: &Item| {
         if i.key.is_empty() {
