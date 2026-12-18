@@ -715,15 +715,15 @@ mod tests {
     fn a_grant_no_tool_of_the_run_reads_is_never_asked() {
         let ask = Question {
             checked: vec!["the team repositories".into()],
-            changes: "with the grant CoderHelm maps the routes; with the export it reads them"
+            changes: "with the grant CoderHelm lists the models; with the export it reads them"
                 .into(),
             suggestions: vec![
-                "Grant CoderhelmReadOnly apigateway:GET on /apis*".into(),
-                "Attach an export of the routes to the ticket".into(),
+                "Grant CoderhelmReadOnly sagemaker:ListModels".into(),
+                "Attach an export of the models to the ticket".into(),
             ],
             ..bare(
                 "q1",
-                "Will you grant the read-only role apigateway:GET, or attach an export?",
+                "Will you grant the read-only role sagemaker:ListModels, or attach an export?",
                 &[],
             )
         };
