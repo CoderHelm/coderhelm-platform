@@ -794,6 +794,52 @@ fn ticked_words(opts: &[Opt], on: &[bool]) -> String {
     }
 }
 
+/// Lines written through it show under the bar, as they come: for what
+/// another part of the runner says in the middle of a step.
+pub struct Barred<'w> {
+    out: &'w mut dyn Write,
+    look: Look,
+    line: Vec<u8>,
+}
+
+impl<'w> Barred<'w> {
+    pub fn new(out: &'w mut dyn Write, look: Look) -> Barred<'w> {
+        Barred {
+            out,
+            look,
+            line: Vec::new(),
+        }
+    }
+}
+
+impl Write for Barred<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        for b in buf {
+            if *b == b'\n' {
+                let text = String::from_utf8_lossy(&self.line).into_owned();
+                writeln!(self.out, "{}  {text}", self.look.bar())?;
+                self.line.clear();
+            } else {
+                self.line.push(*b);
+            }
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+impl Drop for Barred<'_> {
+    fn drop(&mut self) {
+        if !self.line.is_empty() {
+            let text = String::from_utf8_lossy(&self.line).into_owned();
+            let _ = writeln!(self.out, "{}  {text}", self.look.bar());
+        }
+        let _ = self.out.flush();
+    }
+}
+
 // ── The real terminal ──────────────────────────────────────────────────
 
 /// The person's terminal: stdin when it is one, else the terminal device
