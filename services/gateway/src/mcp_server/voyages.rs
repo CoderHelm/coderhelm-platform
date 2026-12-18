@@ -50,6 +50,7 @@ pub(super) async fn run(api: &McpApi, c: &McpCaller, name: &str, args: &Value) -
         "voyage_approve" => approve(api, c, args).await,
         "voyage_pause" => steer(api, c, args, "pause").await,
         "voyage_resume" => steer(api, c, args, "resume").await,
+        "voyage_start" => steer(api, c, args, "start").await,
         "voyage_replan" => replan(api, c, args).await,
         "voyage_accept" => accept(api, c, args).await,
         _ => Err(format!("There is no tool called {name}.")),
@@ -200,7 +201,37 @@ fn summary_line(v: &Value) -> Value {
         "forecast": data(&[s(v, "forecast_text"), s(v, "forecast_sub")].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join(", "), 160),
         "needs": strings(&v["needs"], 160, 5),
         "waits_on": strings(&v["waits_on"], 160, 5),
+        "epic": epic_line(&v["epic"]),
         "page": page(id),
+    })
+}
+
+/// The Jira epic a voyage is synced with, for a list line; null when none.
+fn epic_line(e: &Value) -> Value {
+    if !e.is_object() {
+        return Value::Null;
+    }
+    json!({
+        "key": data(s(e, "key"), 40),
+        "status": data(s(e, "status"), 60),
+        "children": e["children"],
+        "last_synced_at": s(e, "last_synced_at"),
+        "sync": s(e, "sync"),
+        "from_jira": e["from_jira"],
+        "url": s(e, "url"),
+    })
+}
+
+/// What the list says about bringing the team's Jira epics in.
+fn epics_line(d: &Value) -> Value {
+    if !d.is_object() || matches!(s(d, "state"), "" | "none") {
+        return Value::Null;
+    }
+    json!({
+        "state": s(d, "state"),
+        "text": data(s(d, "text"), 300),
+        "found": d["found"],
+        "read_at": s(d, "read_at"),
     })
 }
 
@@ -239,6 +270,7 @@ pub fn list_compact(v: &Value) -> Value {
         "voyages": lines("voyages"),
         "done_recently": lines("done_recently"),
         "counts": v["counts"],
+        "jira_epics": epics_line(&v["jira_epics"]),
         "page": link("/voyages"),
         "note": DATA_NOTE,
     })
@@ -1038,10 +1070,10 @@ async fn steer(api: &McpApi, c: &McpCaller, args: &Value, verb: &str) -> ToolRes
     .await?;
     Ok(steered(
         &v,
-        if verb == "pause" {
-            "Paused: running items finish their round, nothing new starts."
-        } else {
-            "Resumed: items whose order is met start again."
+        match verb {
+            "pause" => "Paused: running items finish their round, nothing new starts.",
+            "start" => "Started: items whose order is met start now, in order.",
+            _ => "Resumed: items whose order is met start again.",
         },
     ))
 }

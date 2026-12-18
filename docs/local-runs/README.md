@@ -83,9 +83,20 @@ In that copy, Claude Code runs with a fixed safety profile built into the runner
 - It can't push, open pull requests, use `gh`, `curl` or `wget`, or publish packages.
 - It can't read your SSH keys, cloud credentials, `.env` files or anything else outside the repository copy. A `.env` file brought into the copy is for the app's own commands; Claude can't open it.
 - It reaches only the hosts the profile allows (package registries, GitHub for reading, and any your team or you add), through Claude Code's sandbox.
-- It loads no personal MCP servers or plugins, and no hooks or settings, yours or the repository's.
+- It loads no plugins, hooks or settings, yours or the repository's. **Your own MCP servers** are the exception you control: see below.
 - **It asks you instead of failing quietly.** A command its rules don't allow becomes a question on the run page, in a notification and in `coderhelm asks`: **Allow once**, **Always in this repo** or **Deny**. Nobody keeps a command list first: **Always** saves the command for later runs, with the day and the ticket it came from. A team's list of commands people may allow only narrows that; then the ask says what the team allows, and anything else is allowed once. The run waits up to 10 minutes, then denies and goes on. A host the sandbox refused becomes a question for the next runs: **Allow in this repo** or **Keep blocked**; a host that looks like production is never allowed for good. The hard denials above, reads of credentials and anything outside the copy are never asked about. `coderhelm allow <ask> once|always|deny` answers from the terminal.
 - **Production settings stop a run before it starts.** If a setting your setup brought, or the run's environment, looks like production (a database or service on a host named for production, a live Stripe key, a cloud profile named for production, `NODE_ENV=production` and the like), the run goes to CoderHelm's cloud before anything runs. `coderhelm safe <repo> <SETTING>` marks a setting as safe for runs of that repository on this machine.
+
+### Use my MCP servers
+
+Runs on your machine can use the MCP servers you set up in Claude Code, so a ticket that needs, say, your read-only cloud or docs server can use it there. The runner finds them where Claude Code keeps them: user scope and local scope in `~/.claude.json`, and project scope in your clone's `.mcp.json` (only the ones you approved in Claude Code for that repo). Each one is on or off, with the reason shown on Your machine, in `coderhelm settings mcp` and in the setup screen:
+
+- **On by default:** a server whose every tool is marked read only, a project server you approved for the repo, a server whose name says it only reads (such as `aws-readonly`), and any other server, since its tools that aren't marked read only ask you first.
+- **Off by default:** a server with a tool marked destructive; one that looks like it writes to live systems (a database, cloud administration, payments, email or chat) when nothing says it only reads; one whose settings look like production; a project server you haven't approved or turned off in Claude Code; and a remote server that signs in through Claude Code, since runs keep their own sign-ins.
+
+Turn any one on or off on Your machine or with `coderhelm settings mcp on <server>` and `coderhelm settings mcp off <server>` (`reset` puts it back to its default). Your team can turn the feature off, or allow only named servers.
+
+In a run, a tool its server marks read only runs. **Every other tool asks you first** (Allow once, Always in this repo, Deny), with its arguments, so nothing writes without a yes. The server starts with your own settings and sign-ins on this machine; its command, address, headers and keys never reach CoderHelm, every value in its settings is hidden from what the runner sends and logs, and a setting that looks like production stops the run as above. The run page lists the servers a run used and how many calls ("Used your aws-readonly MCP: 3 calls"), and the pull request and CoderHelm's reviewer are told the cloud can't repeat them.
 
 The runner never listens on a network port. CoderHelm can narrow the safety profile for your team, never widen it.
 
@@ -98,7 +109,8 @@ Sent to CoderHelm while a ticket runs:
 - short progress summaries: which plan task, which files (paths in the repository), what kind of command ran and test counts, with anything that looks like a secret hidden, and every value from your local files and the run's environment that could be a secret replaced with `[hidden]`, whatever it looks like;
 - your answers to questions the run asks;
 - the finished change, for CoderHelm to check and push;
-- the machine's name, its readiness and the runner's version.
+- the machine's name, its readiness and the runner's version;
+- the names of your own MCP servers, where Claude Code keeps them, their tools' names and read-only marks, and which you turned on.
 
 Never sent:
 

@@ -176,6 +176,7 @@ pub const PUBLIC_ROUTES: &[PublicRoute] = &[
     ),
     key("POST", "/api/voyages/:voyage_id/pause", "voyages::pause"),
     key("POST", "/api/voyages/:voyage_id/resume", "voyages::resume"),
+    key("POST", "/api/voyages/:voyage_id/start", "voyages::start"),
     key(
         "POST",
         "/api/voyages/:voyage_id/start-next",
@@ -442,6 +443,7 @@ are verified by their signatures.";
         crate::routes::voyages::approve,
         crate::routes::voyages::pause,
         crate::routes::voyages::resume,
+        crate::routes::voyages::start,
         crate::routes::voyages::start_next,
         crate::routes::voyages::archive,
         crate::routes::voyages::abandon,
