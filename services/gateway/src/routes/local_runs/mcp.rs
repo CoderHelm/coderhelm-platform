@@ -1048,21 +1048,21 @@ async fn wait_for_grant(
         &format!("/runs/detail/?id={}", c.run),
     );
     let why = common::handback::HandBack::aws_access(&question);
-    let holder = local_holder(&c.device);
-    let mut q = state
+    // The lease fence (`lease::FENCE_CONDITION`), written out so the status
+    // gate's check reads every value the expressions use.
+    state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
         .key("team_id", AttributeValue::S(c.team_id.clone()))
         .key("run_id", AttributeValue::S(c.run.clone()))
         .update_expression("SET #s = :s, status_run_id = :sri, waiting_on = :wo, updated_at = :t")
-        .condition_expression(FENCE_CONDITION)
+        .condition_expression("lease_epoch = :lease_e AND lease_holder = :lease_h")
         .expression_attribute_names("#s", "status")
-        .expression_attribute_values(":t", AttributeValue::S(chrono::Utc::now().to_rfc3339()));
-    for (k, v) in fence_condition(&holder, c.epoch) {
-        q = q.expression_attribute_values(k, v);
-    }
-    q.needs_input(&c.run, &wait, &why)
+        .expression_attribute_values(":t", AttributeValue::S(chrono::Utc::now().to_rfc3339()))
+        .expression_attribute_values(":lease_e", AttributeValue::N(c.epoch.to_string()))
+        .expression_attribute_values(":lease_h", AttributeValue::S(local_holder(&c.device)))
+        .needs_input(&c.run, &wait, &why)
         .send()
         .await
         .map(|_| ())
