@@ -4141,6 +4141,17 @@ async fn run_once(
     let live_evidence =
         live.as_ref().map(|l| l.evidence()).unwrap_or_default() + &web.evidence() + &plan_context;
     let drafted = output.findings.len();
+    // The code outside the diff each finding cites, read at the head, so the
+    // critic judges a cross-file break against that code (`review_evidence`).
+    let evidence = super::review_evidence::gather(
+        &github,
+        &msg.repo_owner,
+        &msg.repo_name,
+        &head_sha,
+        &output.findings,
+        &changed_files(&compare).into_iter().collect::<Vec<_>>(),
+    )
+    .await;
     let mut findings = review_agent::critique_findings(
         state,
         &provider,
@@ -4152,6 +4163,7 @@ async fn run_once(
             live_evidence: &live_evidence,
             team_instructions: &team_instructions,
             lessons: &critic_lessons,
+            evidence: &evidence,
         },
         &mut usage,
     )
