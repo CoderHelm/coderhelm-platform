@@ -1167,7 +1167,7 @@ pub struct OverviewFile {
 
 /// One group of the overview's reading order.
 #[derive(serde::Serialize, utoipa::ToSchema)]
-pub struct OverviewGroup {
+pub struct ReviewReadingGroup {
     /// What the group is, a few words.
     #[schema(example = "Sorting")]
     pub title: String,
@@ -1181,7 +1181,7 @@ pub struct OverviewGroup {
 
 /// Code the pull request moved from one file to another unchanged.
 #[derive(serde::Serialize, utoipa::ToSchema)]
-pub struct OverviewMove {
+pub struct ReviewMovedCode {
     /// The file the lines were removed from.
     #[schema(example = "src/orders/list.ts")]
     pub from: String,
@@ -1207,14 +1207,14 @@ pub struct ReviewOverview {
     /// How many files the pull request changed.
     #[schema(example = 3)]
     pub files_total: u64,
-    /// The files in the order a person should read them: the core of the
+    /// The files in reading order: the core of the
     /// change first, then what it touches, then tests and configuration.
     /// Every file in `files` is in one group. Empty on reviews written
     /// before the reading order, or when the reviewer gave none.
-    pub groups: Vec<OverviewGroup>,
+    pub groups: Vec<ReviewReadingGroup>,
     /// Code moved between files without changes, largest first, found by a
     /// scan of the diff. Empty when nothing moved.
-    pub moves: Vec<OverviewMove>,
+    pub moves: Vec<ReviewMovedCode>,
 }
 
 fn rfc3339_ms(ms: i64) -> String {
@@ -1264,7 +1264,7 @@ fn overview_of(item: &HashMap<String, AttributeValue>) -> Option<ReviewOverview>
         groups: o
             .groups
             .into_iter()
-            .map(|g| OverviewGroup {
+            .map(|g| ReviewReadingGroup {
                 title: g.title,
                 why: g.why,
                 files: g.files,
@@ -1273,7 +1273,7 @@ fn overview_of(item: &HashMap<String, AttributeValue>) -> Option<ReviewOverview>
         moves: o
             .moves
             .into_iter()
-            .map(|m| OverviewMove {
+            .map(|m| ReviewMovedCode {
                 from: m.from,
                 to: m.to,
                 lines: m.lines as u64,
