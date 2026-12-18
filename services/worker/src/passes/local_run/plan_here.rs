@@ -497,7 +497,7 @@ async fn clear_route(state: &WorkerState, team: &str, run_id: &str) -> Result<()
         .key("team_id", s(team))
         .key("run_id", s(run_id))
         .condition_expression("attribute_exists(run_id)")
-        .update_expression("REMOVE route_reason, local_state, executor")
+        .update_expression("REMOVE route_reason, route_why, local_state, executor")
         .send()
         .await
         .map(|_| ())
@@ -514,6 +514,7 @@ mod tests {
             reason: RouteReason::AssigneeRunner,
             device: device.map(str::to_string),
             wait_minutes: None,
+            why: common::local_runs::api::machines::WhereWhy::MachineReady,
         }
     }
 
@@ -523,6 +524,7 @@ mod tests {
             reason,
             device: None,
             wait_minutes: None,
+            why: common::local_runs::api::machines::WhereWhy::MachineNotReady,
         }
     }
 

@@ -6849,6 +6849,89 @@
           }
         }
       },
+      "Placement": {
+        "type": "object",
+        "description": "Where a run codes, and why, for the top of the run page. Always the\nserver's own routing: decided, or as the router would decide now.",
+        "required": [
+          "stage",
+          "executor",
+          "why",
+          "mine",
+          "can_local",
+          "can_cloud"
+        ],
+        "properties": {
+          "stage": {
+            "$ref": "#/components/schemas/PlacementStage"
+          },
+          "executor": {
+            "$ref": "#/components/schemas/Executor"
+          },
+          "why": {
+            "$ref": "#/components/schemas/WhereWhy"
+          },
+          "person_name": {
+            "type": "string",
+            "description": "The assignee's name, when there is one."
+          },
+          "machine_name": {
+            "type": "string",
+            "description": "The machine's own name, to its person and admins only."
+          },
+          "machine_os": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Os",
+                "description": "The machine's system (a Mac is \"your Mac\")."
+              }
+            ]
+          },
+          "mine": {
+            "type": "boolean",
+            "description": "The person viewing is the assignee."
+          },
+          "wait_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "While it waits for a machine: minutes before the cloud takes it\n(`None` with `waits`: up to the team's longest hold).",
+            "minimum": 0
+          },
+          "waits": {
+            "type": "boolean",
+            "description": "The run waits for a machine that isn't ready now."
+          },
+          "viewer_jira_unlinked": {
+            "type": "boolean",
+            "description": "The Jira step is the viewer's own: they haven't linked their Jira\naccount (`jira_not_linked`: Connect), or theirs is the unconfirmed\nlink (`jira_link_unconfirmed`: Confirm)."
+          },
+          "chosen_by_viewer": {
+            "type": "boolean",
+            "description": "The person viewing made the run page's choice (`chose_cloud`,\n`chose_local`)."
+          },
+          "can_local": {
+            "type": "boolean",
+            "description": "\"Run it on my machine instead\" would take: the viewer is the\nassignee and the router would send it to their machine."
+          },
+          "can_cloud": {
+            "type": "boolean",
+            "description": "\"Run it in the cloud instead\" is open to the viewer."
+          }
+        }
+      },
+      "PlacementStage": {
+        "type": "string",
+        "description": "Whether the run's coding step has been routed yet.",
+        "enum": [
+          "after_plan",
+          "decided"
+        ]
+      },
       "PlanOnAnswer": {
         "type": "object",
         "description": "What a choice did: where the plan is written now, and its state.",
@@ -6946,89 +7029,6 @@
             "type": "boolean"
           }
         }
-      },
-      "Placement": {
-        "type": "object",
-        "description": "Where a run codes, and why, for the top of the run page. Always the\nserver's own routing: decided, or as the router would decide now.",
-        "required": [
-          "stage",
-          "executor",
-          "why",
-          "mine",
-          "can_local",
-          "can_cloud"
-        ],
-        "properties": {
-          "stage": {
-            "$ref": "#/components/schemas/PlacementStage"
-          },
-          "executor": {
-            "$ref": "#/components/schemas/Executor"
-          },
-          "why": {
-            "$ref": "#/components/schemas/WhereWhy"
-          },
-          "person_name": {
-            "type": "string",
-            "description": "The assignee's name, when there is one."
-          },
-          "machine_name": {
-            "type": "string",
-            "description": "The machine's own name, to its person and admins only."
-          },
-          "machine_os": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/Os",
-                "description": "The machine's system (a Mac is \"your Mac\")."
-              }
-            ]
-          },
-          "mine": {
-            "type": "boolean",
-            "description": "The person viewing is the assignee."
-          },
-          "wait_minutes": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int32",
-            "description": "While it waits for a machine: minutes before the cloud takes it\n(`None` with `waits`: up to the team's longest hold).",
-            "minimum": 0
-          },
-          "waits": {
-            "type": "boolean",
-            "description": "The run waits for a machine that isn't ready now."
-          },
-          "viewer_jira_unlinked": {
-            "type": "boolean",
-            "description": "The Jira step is the viewer's own: they haven't linked their Jira\naccount (`jira_not_linked`: Connect), or theirs is the unconfirmed\nlink (`jira_link_unconfirmed`: Confirm)."
-          },
-          "chosen_by_viewer": {
-            "type": "boolean",
-            "description": "The person viewing made the run page's choice (`chose_cloud`,\n`chose_local`)."
-          },
-          "can_local": {
-            "type": "boolean",
-            "description": "\"Run it on my machine instead\" would take: the viewer is the\nassignee and the router would send it to their machine."
-          },
-          "can_cloud": {
-            "type": "boolean",
-            "description": "\"Run it in the cloud instead\" is open to the viewer."
-          }
-        }
-      },
-      "PlacementStage": {
-        "type": "string",
-        "description": "Whether the run's coding step has been routed yet.",
-        "enum": [
-          "after_plan",
-          "decided"
-        ]
       },
       "PlanTask": {
         "type": "object",
