@@ -341,16 +341,21 @@ jobs:
           echo "Rust steps run: $run"
       - if: steps.changes.outputs.run == 'true'
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      # One cache per leg: each leg compiles a different set of dependencies.
       # Only main saves (caches.yml, after each landing: CI no longer runs
       # on main), so pull requests and the merge queue restore main's caches
-      # and four legs' worth of pull request caches never push main's out
-      # of the repository's cache space.
+      # and never push them out of the repository's cache space.
       - if: steps.changes.outputs.run == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: services
-          shared-key: test-${{ matrix.leg }}
+          # Two caches for the four legs: the gateway leg's dependencies
+          # (with the runner it builds for the end-to-end test), and the
+          # worker leg's. Every leg builds with --workspace, so the common
+          # legs' dependencies are the gateway leg's but for a few small
+          # crates; the install end-to-end job and the scheduled jobs
+          # restore the same caches. One cache per leg held the same
+          # dependencies four times.
+          shared-key: ${{ matrix.leg == 'worker' && 'rust-worker' || 'rust-gateway' }}
           cache-on-failure: true
           save-if: false
       # Each test in its own process, ended and failed under its own name
@@ -493,8 +498,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: services
-          shared-key: install-e2e
-          cache-on-failure: true
+          # The gateway test leg's cache (caches.yml): the same gateway test
+          # binary (--workspace) and runner.
+          shared-key: rust-gateway
           save-if: false
       - name: The runner's terminal tests and the install script's tests
         if: steps.changes.outputs.run == 'true'
@@ -510,7 +516,9 @@ jobs:
           # The gateway's test build is large; two at a time fits the
           # runner's memory.
           CARGO_BUILD_JOBS: "2"
-        run: cargo test -p gateway --bin gateway -- routes::local_runs::e2e::the_install_command_works_in_a_new_terminal --exact
+        # --workspace: the gateway test binary the gateway leg builds, so
+        # its cache matches.
+        run: cargo test --workspace --bin gateway -- routes::local_runs::e2e::the_install_command_works_in_a_new_terminal --exact
 
   # Every page the server, the runner and the installer link to is in
   # services/common/src/local_runs/dashboard_routes.txt (the link tests in

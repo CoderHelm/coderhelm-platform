@@ -5,6 +5,7 @@
 
 pub mod assign;
 pub mod edits;
+pub mod epic_discover;
 pub mod epic_sync;
 pub mod from_plan;
 pub mod intake;
@@ -366,7 +367,31 @@ pub fn summary(v: &Voyage) -> VoyageSummary {
         },
         done_note,
         done_at: v.done_at.clone(),
+        epic: epic_line(v),
     }
+}
+
+/// The Jira epic a voyage is synced with, for its line in the list.
+pub fn epic_line(v: &Voyage) -> Option<EpicLine> {
+    let t = &v.settings.tracker;
+    let key = t.jira_epic.clone().filter(|_| t.jira)?;
+    Some(EpicLine {
+        url: if v.sync.parent_url.is_empty() {
+            String::new()
+        } else {
+            v.sync.parent_url.clone()
+        },
+        status: v.sync.epic_status.clone(),
+        children: v.sync.children,
+        last_synced_at: v.sync.last_synced_at.clone(),
+        sync: if v.sync.status.is_empty() {
+            "in_sync".into()
+        } else {
+            v.sync.status.clone()
+        },
+        from_jira: v.from_jira_epic.eq_ignore_ascii_case(&key),
+        key,
+    })
 }
 
 /// Priority order: set priorities first (1 is first), then the oldest.
@@ -396,6 +421,7 @@ pub async fn list(state: &Arc<AppState>, claims: &Claims, q: ListQuery) -> Res<V
     }
     let s = voyages(state);
     let heads = store::list(&s, &claims.team_id).await.map_err(internal)?;
+    let all = heads.clone();
     let mut counts_by_tab = ListCounts::default();
     for v in &heads {
         match tab_of(v.state) {
@@ -427,7 +453,9 @@ pub async fn list(state: &Arc<AppState>, claims: &Claims, q: ListQuery) -> Res<V
     }
     shown.sort_by(by_priority);
     recent.sort_by(|a, b| b.done_at.cmp(&a.done_at));
+    let jira_epics = epic_discover::discovery_for(state, &claims.team_id, &all).await;
     Ok(Json(VoyageList {
+        jira_epics,
         voyages: shown.iter().map(summary).collect(),
         done_recently: recent.iter().map(summary).collect(),
         capacity: run::capacity(state, claims).await,

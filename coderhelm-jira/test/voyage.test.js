@@ -267,3 +267,55 @@ test("transitions carry their screen's fields and a transition can set a resolut
   await v.voyageOp({ op: "transition", key: "ACME-512", id: "31", resolution: "Done" }, deps);
   assert.deepEqual(calls[2].body, { transition: { id: "31" }, fields: { resolution: { name: "Done" } } });
 });
+
+test("epics lists the open epics of the team's projects, a page at a time, oldest first", async () => {
+  const { deps, calls } = jira({
+    "POST /rest/api/3/search/jql": [200, { issues: [
+      { key: "ACME-511", fields: { summary: "Saved addresses", status: { name: "In Progress", statusCategory: { key: "indeterminate" } }, issuetype: { name: "Epic", hierarchyLevel: 1 }, project: { key: "ACME" } } },
+      { key: "ACME-512", fields: { summary: "Not an epic", status: { name: "To Do", statusCategory: { key: "new" } }, issuetype: { name: "Story", hierarchyLevel: 0 }, project: { key: "ACME" } } },
+    ], nextPageToken: "abc=", isLast: false }],
+  });
+  const a = await v.voyageOp({ op: "epics", projects: ["acme", "OPS", "bad key", "ACME"], page: "tok" }, deps);
+  assert.equal(a.ok, true);
+  assert.deepEqual(a.epics, [{ key: "ACME-511", summary: "Saved addresses", status: "In Progress", category: "indeterminate", project: "ACME", hierarchy: 1 }]);
+  assert.equal(a.next, "abc=");
+  assert.equal(calls[0].body.jql, 'project in ("ACME","OPS") AND issuetype = Epic AND statusCategory != Done ORDER BY created ASC');
+  assert.equal(calls[0].body.nextPageToken, "tok");
+  assert.deepEqual(calls[0].body.fields, ["summary", "status", "issuetype", "project"]);
+});
+
+test("epics says when there are no more, refuses no project, and passes Jira's refusal on", async () => {
+  const { deps } = jira({ "POST /rest/api/3/search/jql": [200, { issues: [], isLast: true }] });
+  const a = await v.voyageOp({ op: "epics", projects: ["ACME"] }, deps);
+  assert.deepEqual(a, { voyage: 1, ok: true, epics: [], next: null });
+  assert.equal((await v.voyageOp({ op: "epics", projects: ["not a key"] }, deps)).status, 400);
+  const { deps: d2 } = jira({ "POST /rest/api/3/search/jql": [429, { errorMessages: ["Rate limited"] }, { "retry-after": "30" }] });
+  const b = await v.voyageOp({ op: "epics", projects: ["ACME"] }, d2);
+  assert.equal(b.ok, false);
+  assert.equal(b.status, 429);
+  assert.equal(b.retry_after, 30);
+});
+
+test("the app calls no Jira endpoint that needs a scope it doesn't have (Forge's lint stops the release)", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const dir = path.join(__dirname, "..", "src");
+  // Endpoints that need read:jira-user, which the manifest doesn't ask for.
+  const needUser = ["/rest/api/3/user/permission/search", "/rest/api/3/user/search", "/rest/api/3/user/assignable/search"];
+  for (const f of fs.readdirSync(dir).filter((n) => n.endsWith(".js"))) {
+    const code = fs.readFileSync(path.join(dir, f), "utf8");
+    for (const e of needUser) assert.ok(!code.includes(e), `${f} calls ${e}`);
+  }
+});
+
+test("check says the person's own permissions aren't read, and why", async () => {
+  const { deps, calls } = jira({
+    "GET /rest/api/3/project/ACME": [200, { id: "10000", key: "ACME", name: "Checkout" }],
+    "GET /rest/api/3/issue/createmeta/ACME/issuetypes/10001": [200, { fields: [], total: 0 }],
+    "GET /rest/api/3/issue/createmeta/ACME/issuetypes": [200, { issueTypes: [{ id: "10001", name: "Story" }] }],
+    "GET /rest/api/3/mypermissions": [200, { permissions: {} }],
+  });
+  const a = await v.voyageOp({ op: "check", project: "ACME", account_id: "557058:a1b2c3d4", person_permissions: ["CREATE_ISSUES"] }, deps);
+  assert.deepEqual(a.person, { checked: false, why: "Jira doesn't let the app read other people's permissions." });
+  assert.ok(calls.every((c) => !c.path.includes("/user/")));
+});

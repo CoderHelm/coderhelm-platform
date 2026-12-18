@@ -242,11 +242,12 @@ async fn github_for(state: &AppState, team: &str) -> (Option<Github>, String) {
 /// Everything a request needs, read for the caller.
 pub async fn ctx_for(state: &Arc<AppState>, claims: &Claims) -> Ctx {
     let team = claims.team_id.clone();
-    let ((jira, jira_off, trigger_label), (github, github_off), account) = tokio::join!(
-        jira_for(state, &team),
-        github_for(state, &team),
-        crate::routes::foryou_link::linked_jira(state, &team, &claims.sub),
-    );
+    let ((jira, jira_off, trigger_label), (github, github_off), account) =
+        tokio::join!(jira_for(state, &team), github_for(state, &team), async {
+            crate::identity::jira(state, &team, &claims.sub)
+                .await
+                .account
+        },);
     Ctx {
         user: claims.sub.clone(),
         user_name: claims.email.clone(),
@@ -315,8 +316,7 @@ pub async fn push_assignees(
             let account = if it.assignee_id.is_empty() {
                 None
             } else {
-                crate::routes::foryou_link::proven_jira(state, &claims.team_id, &it.assignee_id)
-                    .await
+                crate::identity::proven_jira(state, &claims.team_id, &it.assignee_id).await
             };
             if !it.assignee.is_empty() && account.is_none() {
                 notes.push(format!(
@@ -365,10 +365,14 @@ pub async fn create_tickets(
                 .extend(push_assignees(state, claims, &given, &logins).await);
         }
     }
-    if start && !r.made.is_empty() {
+    // "Create and start": the voyage runs from now (a voyage that never
+    // left its breakdown never ran, since nothing else starts it).
+    if start && r.not_made.is_empty() {
         let note = Note { note: None };
-        if let Err(code) = super::run::start_next(state, claims, voyage_id, note).await {
-            info!(voyage_id, %code, "voyage made; start left to the run engine");
+        if let Err(code) = super::run::start(state, claims, voyage_id, note).await {
+            info!(voyage_id, %code, "voyage made; not started");
+        } else if let Ok(v) = load(&ctx, voyage_id).await {
+            r.voyage = v;
         }
     }
     Ok(Json(r))
@@ -2005,6 +2009,9 @@ pub async fn on_jira_event(state: &AppState, team: &str, payload: &Value) -> Hoo
     let Some(key) = payload["issue"]["key"].as_str() else {
         return Hook::NotVoyage;
     };
+    // A new epic: its voyage now (the team's "Bring Jira epics into
+    // Voyages"). The event goes on as before.
+    super::epic_discover::on_jira_event(state, team, payload).await;
     let rows = rows_for(state);
     let mine = matches!(rows.find_by_ticket(team, key).await, Ok(Some(_)))
         || rows
@@ -2038,7 +2045,7 @@ pub async fn on_github_issue(state: &AppState, team: &str, payload: &Value) -> H
     on_change(&ctx, &c).await
 }
 
-async fn hook_ctx(state: &AppState, team: &str, rows: Arc<dyn VoyageRows>) -> Ctx {
+pub(super) async fn hook_ctx(state: &AppState, team: &str, rows: Arc<dyn VoyageRows>) -> Ctx {
     let ((jira, jira_off, trigger_label), (github, github_off)) =
         tokio::join!(jira_for(state, team), github_for(state, team));
     Ctx {

@@ -222,6 +222,12 @@ pub async fn on_message(state: &crate::WorkerState, msg: common::messages::Voyag
     let trigger = trigger_of(&msg);
     let now = chrono::Utc::now().timestamp();
     let ports = super::voyage_run_live::Live::new(state);
+    // The gateway asks for a read of the team's Jira epics (the first look
+    // at Voyages, or the setting just turned on).
+    if msg.trigger == "discover_epics" {
+        super::voyage_epic_sync::discover_team(state, &msg.team_id, true).await;
+        return;
+    }
     // A revert of a voyage item's merged pull request merged.
     if msg.trigger == "reverted" {
         if let Some((repo, n)) = msg
@@ -310,11 +316,24 @@ pub async fn sweep(state: &crate::WorkerState) {
     };
     let now = chrono::Utc::now().timestamp();
     let ports = super::voyage_run_live::Live::new(state);
-    for team in teams {
-        advance(&ports, &team, &Trigger::Auto, now).await;
+    for team in &teams {
+        advance(&ports, team, &Trigger::Auto, now).await;
         // Voyages synced with a Jira epic: what no webhook brought, and the
         // moves the tickets owe.
-        super::voyage_epic_sync::sweep_team(state, &team).await;
+        super::voyage_epic_sync::sweep_team(state, team).await;
+    }
+    // Teams with Jira: their open epics brought into Voyages, and the
+    // voyages not started yet that follow an epic.
+    match super::voyage_epic_sync::teams_with_jira(state).await {
+        Ok(jira_teams) => {
+            for team in jira_teams {
+                super::voyage_epic_sync::discover_team(state, &team, false).await;
+                if !teams.contains(&team) {
+                    super::voyage_epic_sync::sweep_team(state, &team).await;
+                }
+            }
+        }
+        Err(e) => warn!(error = %e, "Voyage sweep: Jira teams not read"),
     }
 }
 

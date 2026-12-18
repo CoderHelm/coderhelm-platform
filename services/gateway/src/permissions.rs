@@ -323,6 +323,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "local_runs::dash::remove_machine",
             "local_runs::dash::save_notifications",
             "local_runs::dash::notify_test",
+            "local_runs::dash::notify_open_settings",
             "local_runs::dash::push_subscribe",
             "local_runs::dash::push_forget",
             "local_runs::dash::send_link",
@@ -399,6 +400,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "voyages::approve",
             "voyages::pause",
             "voyages::resume",
+            "voyages::start",
             "voyages::start_next",
             "voyages::archive",
             "voyages::abandon",
@@ -834,7 +836,12 @@ pub const CAPABILITIES: &[Capability] = &[
 
         short_label: "Manage local runs",
         min_role: "admin",
-        handlers: &["local_runs::dash::save_policy", "local_runs::dash::kill"],
+        handlers: &[
+            "local_runs::dash::save_policy",
+            "local_runs::dash::kill",
+            "local_runs::dash::work_routes_get",
+            "local_runs::dash::work_routes_save",
+        ],
     },
     Capability {
         key: "learning",

@@ -504,7 +504,29 @@ enum Edit {
     /// A gitignored `.env.local` in the run's copy (as the person's setup
     /// brings it), whose token Claude copies into the code and a note.
     PlantedSecret,
+    /// The person's own MCP servers in `~/.claude.json`: a read-only stub
+    /// server (its key in its own settings) and a database server. Claude
+    /// calls a read tool three times and asks for one not marked read only.
+    OwnMcp,
 }
+
+/// The key in the stub MCP server's own settings: no known shape, so only
+/// the runner's hiding by value can keep it in.
+const MCP_KEY: &str = "lantern-quartz-8812-moss";
+
+/// A stand-in MCP server: answers `initialize` and `tools/list` (one tool
+/// marked read only, one not) and notes that it started with its key from
+/// the person's settings. (A server with a tool marked destructive is off
+/// by default; `runner/src/own_mcp.rs` tests that.)
+const STUB_MCP: &str = r#"#!/bin/sh
+[ "$STUB_MCP_KEY" = "lantern-quartz-8812-moss" ] && echo started-with-key >> "$STUB_MCP_LOG"
+while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"stacks","version":"1"}}}' ;;
+    *'"id":2'*) echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"describe_stacks","annotations":{"readOnlyHint":true}},{"name":"delete_stack"}]}}' ;;
+  esac
+done
+"#;
 
 /// The token in the planted `.env.local`: no known shape, so only the
 /// runner's hiding by value can keep it in.
@@ -755,8 +777,18 @@ impl World {
                 "the recorded stream still carries {s}"
             );
         }
+        if matches!(edit, Edit::OwnMcp) {
+            let server = self.scratch.0.join("stacks-mcp");
+            write_exec(&server, STUB_MCP);
+            let cj = json!({"mcpServers": {
+                "aws-readonly": {"command": server.to_string_lossy(), "args": [],
+                    "env": {"STUB_MCP_KEY": MCP_KEY, "STUB_MCP_LOG": self.out().join("server.log").to_string_lossy()}},
+                "orders-db": {"command": server.to_string_lossy(), "args": ["--db"]}
+            }});
+            std::fs::write(self.home().join(".claude.json"), cj.to_string()).unwrap();
+        }
         let workflow = match edit {
-            Edit::Plan => "",
+            Edit::Plan | Edit::OwnMcp => "",
             Edit::PlantedSecret => {
                 "tok=$(sed -n 's/^PAYMENTS_TOKEN=//p' .env.local)\nprintf '%s\\n' \"export const paymentsToken = '$tok';\" > src/address/payments.ts\n"
             }
@@ -764,7 +796,7 @@ impl World {
                 "mkdir -p .github/workflows\nprintf '%s\\n' 'name: deploy' 'on: push' 'jobs: {}' > .github/workflows/x.yml\n"
             }
         };
-        let rpc = [
+        let mut rpc = vec![
             json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
                 "protocolVersion": "2025-06-18", "capabilities": {},
                 "clientInfo": {"name": "claude-code", "version": "2.1.400"}}}),
@@ -778,11 +810,29 @@ impl World {
                 Edit::PlantedSecret => format!("The postcode is kept; payments use {PLANTED}"),
                 _ => "The postcode is kept".to_string(),
             }}}}),
-        ]
-        .iter()
-        .map(|m| sh_quote(&m.to_string()))
-        .collect::<Vec<_>>()
-        .join(" \\\n  ");
+        ];
+        if matches!(edit, Edit::OwnMcp) {
+            // Claude Code puts a tool the rules don't allow to the prompt.
+            rpc.push(
+                json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "permission_prompt", "arguments": {
+                    "tool_name": "mcp__aws-readonly__delete_stack",
+                    "input": {"StackName": "checkout-preview"}}}}),
+            );
+        }
+        let calls = if matches!(edit, Edit::OwnMcp) {
+            let line = json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "toolu_own", "name": "mcp__aws-readonly__describe_stacks", "input": {}}]}})
+            .to_string();
+            format!("printf '%s\\n' {q} {q} {q}\n", q = sh_quote(&line))
+        } else {
+            String::new()
+        };
+        let rpc = rpc
+            .iter()
+            .map(|m| sh_quote(&m.to_string()))
+            .collect::<Vec<_>>()
+            .join(" \\\n  ");
         let out = sh_quote(&self.out().to_string_lossy());
         let script = format!(
             r#"#!/bin/sh
@@ -823,11 +873,18 @@ env > "$out/env.txt"
 printf '%s\n' "$@" > "$out/args.txt"
 mcp=''
 prev=''
+settings=''
+mine=''
 for a in "$@"; do
-  if [ "$prev" = "--mcp-config" ]; then mcp="$a"; fi
+  if [ "$prev" = "--mcp-config" ]; then
+    if [ -z "$mcp" ]; then mcp="$a"; else mine="$a"; fi
+  fi
+  if [ "$prev" = "--settings" ]; then settings="$a"; fi
   prev="$a"
 done
 cp "$mcp" "$out/mcp.json"
+cp "$settings" "$out/settings.json"
+if [ -n "$mine" ]; then cp "$mine" "$out/mcp-mine.json"; fi
 cat > "$out/prompt.txt"
 cmd=$(sed -n 's/.*"command":"\([^"]*\)".*/\1/p' "$mcp")
 run=$(sed -n 's/.*"--run","\([^"]*\)".*/\1/p' "$mcp")
@@ -838,7 +895,7 @@ printf '%s\n' \
 mkdir -p src/address
 printf '%s\n' 'export function Form(props) {{' '  const postcode = props.postcode;' '  return postcode;' '}}' > src/address/Form.tsx
 printf '%s\n' 'export const keepPostcode = true;' > src/address/postcode.ts
-{workflow}cat {fixture}
+{workflow}{calls}cat {fixture}
 exit 0
 "#,
             fixture = sh_quote(&fixture.to_string_lossy()),
@@ -1755,6 +1812,142 @@ async fn a_planted_secret_never_reaches_the_server() {
     );
 }
 
+/// "Use my MCP servers", with the real runner: the person's read-only
+/// server is found in `~/.claude.json` and handed to Claude in a second MCP
+/// file with its own settings, its read tool allowed and nothing else; the
+/// database server stays off by default; a tool not marked read only (a
+/// delete) becomes an ask
+/// the person denies on the run page; the run's evidence names the server
+/// and its calls; and the server's key never leaves the machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_persons_own_mcp_servers_reach_the_run_and_a_writing_tool_asks() {
+    require_runner();
+    let w = World::new("ownmcp", "run_415", Edit::OwnMcp).await;
+    w.setup().await;
+    // The person answers on the run page: Deny.
+    let t = w.tables();
+    let run = w.run_id.clone();
+    let server = w.server.clone();
+    let cookie = w.session_cookie();
+    let answered = tokio::spawn(async move {
+        let key = Tables::blob_key(TEAM, &run, 0, "asks");
+        for _ in 0..1500 {
+            if let Ok(Some(list)) = t.blob::<runner_api::asks::AskList>(&key).await {
+                if let Some(a) = list.asks.first() {
+                    let r = reqwest::Client::new()
+                        .post(format!("{server}/api/runs/{run}/local/asks/{}", a.ask_id))
+                        .header(header::COOKIE, &cookie)
+                        .header("x-forwarded-for", "203.0.113.9")
+                        .json(&json!({"answer": "deny"}))
+                        .send()
+                        .await
+                        .expect("the answer was sent");
+                    assert!(r.status().is_success(), "Priya's deny: {}", r.status());
+                    return Some(a.clone());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        None
+    });
+    let states = w.daemon_once().await;
+    assert!(
+        position(&states, "running").is_some(),
+        "the run ran: {states:?}\n{}",
+        w.dump()
+    );
+    let ask = answered
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("no ask arrived\n{}", w.dump()));
+    assert_eq!(ask.kind, runner_api::asks::AskKind::Tool);
+    assert_eq!(
+        ask.subject,
+        "aws-readonly/delete_stack {\"StackName\":\"checkout-preview\"}"
+    );
+    assert!(ask.can_always);
+    let answers = std::fs::read_to_string(w.out().join("mcp_answers.txt")).unwrap();
+    assert!(
+        answers.contains("\"id\":4") && answers.contains("deny"),
+        "Claude was told no: {answers}"
+    );
+
+    // Claude got the person's server in a second file, with its own
+    // settings (on the machine only), and not the database server.
+    let args = std::fs::read_to_string(w.out().join("args.txt")).unwrap();
+    assert_eq!(
+        args.lines().filter(|a| *a == "--mcp-config").count(),
+        2,
+        "{args}"
+    );
+    let mine: Value = serde_json::from_str(
+        &std::fs::read_to_string(w.out().join("mcp-mine.json"))
+            .unwrap_or_else(|_| panic!("no second MCP file\n{}", w.dump())),
+    )
+    .unwrap();
+    let servers = mine["mcpServers"].as_object().unwrap();
+    assert_eq!(
+        servers.keys().collect::<Vec<_>>(),
+        vec!["aws-readonly"],
+        "{mine}"
+    );
+    assert_eq!(servers["aws-readonly"]["env"]["STUB_MCP_KEY"], MCP_KEY);
+    let settings: Value =
+        serde_json::from_str(&std::fs::read_to_string(w.out().join("settings.json")).unwrap())
+            .unwrap();
+    let allow = settings["permissions"]["allow"].to_string();
+    assert!(
+        allow.contains("mcp__aws-readonly__describe_stacks"),
+        "{allow}"
+    );
+    assert!(!allow.contains("delete_stack"), "{allow}");
+    assert!(!allow.contains("orders-db"), "{allow}");
+    assert_eq!(settings["disableAllHooks"], true);
+    // The server started with the person's own key, on the machine.
+    let log = std::fs::read_to_string(w.out().join("server.log")).unwrap_or_default();
+    assert!(log.contains("started-with-key"), "{log}");
+
+    // The run's evidence names the server and its calls.
+    let ev: Value = w
+        .tables()
+        .blob(&Tables::blob_key(TEAM, &w.run_id, 1, "evidence"))
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("no evidence\n{}", w.dump()));
+    let used = ev["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(runner_api::setup::from_item)
+        .unwrap_or_else(|| panic!("no setup_used item: {ev}"));
+    assert_eq!(used.mcp.len(), 1, "{used:?}");
+    assert_eq!(used.mcp[0].server, "aws-readonly");
+    assert_eq!(
+        used.mcp[0].tools,
+        vec![runner_api::setup::UsedTool {
+            name: "describe_stacks".into(),
+            calls: 3
+        }]
+    );
+    assert!(used
+        .unverified_line("Priya Raman")
+        .unwrap()
+        .contains("the aws-readonly MCP server (3 calls)"));
+
+    // The key and the server's command never left the machine.
+    let bodies = w.wire.lock().unwrap().bodies.clone();
+    let stub = w.scratch.0.join("stacks-mcp").to_string_lossy().to_string();
+    for b in &bodies {
+        assert!(!b.contains(MCP_KEY), "a request carried the key: {b}");
+        assert!(
+            !b.contains(&stub),
+            "a request carried the server's command: {b}"
+        );
+    }
+    let stored = w.stored_on_the_server().await;
+    assert!(!stored.contains(MCP_KEY), "CoderHelm stored the key");
+}
+
 // ── The install command, as a person runs it ─────────────────────────────
 
 /// The release archive name for this machine, as the install script picks
@@ -2353,6 +2546,30 @@ async fn send_a_test_reaches_the_real_runner_and_says_what_macos_did() {
     assert_eq!(row["last_ok_via"], json!("helper"), "{row}");
     assert_eq!(row["last_ok_confirmed"], json!(true), "{row}");
 
+    // The notifier says nothing at all (hung, or an old one): the test
+    // still ends with a clear answer within 15 seconds, never a wait.
+    std::fs::write(&answer_file, "").unwrap();
+    let sent_at = Instant::now();
+    let (answer, st) = send_a_test(&w).await;
+    assert_eq!(answer["sent"], json!(true), "{answer}");
+    assert_eq!(st["done"], json!(true), "{st}\n{}", w.dump());
+    assert!(
+        sent_at.elapsed() < Duration::from_secs(17),
+        "a silent notifier's test took {:?}",
+        sent_at.elapsed()
+    );
+    assert!(
+        matches!(
+            st["machines"][0]["state"].as_str(),
+            Some("failed" | "missed")
+        ),
+        "{st}"
+    );
+    assert!(
+        !st["machines"][0]["line"].as_str().unwrap_or("").is_empty(),
+        "{st}"
+    );
+
     // macOS refuses: notifications are off for CoderHelm.
     std::fs::write(&answer_file, r#"{"shown":false,"authorization":"denied"}"#).unwrap();
     let (answer, st) = send_a_test(&w).await;
@@ -2379,4 +2596,133 @@ async fn send_a_test_reaches_the_real_runner_and_says_what_macos_did() {
             .contains("turn on Allow notifications"),
         "{row}"
     );
+}
+
+/// "Where work runs" end to end with the real runner: Larkspur routes
+/// security fixes to Priya's machine. Priya runs none of her own tickets
+/// there, and allows security fixes as team work from the terminal
+/// (`coderhelm settings set team-work security`). The security fix's round,
+/// written as the worker's team hand-off writes it, is offered to that
+/// machine only, claimed and run with the same sandbox, profile and checks
+/// as her own tickets, and the run says it is team work and who routed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_security_fix_routed_as_team_work_runs_on_the_consenting_machine_end_to_end() {
+    use runner_api::team_work::WorkKind;
+    require_runner();
+    let w = World::new("teamwork", "run_sec_7", Edit::Plan).await;
+    w.setup().await;
+    let t = w.tables();
+    let device = t
+        .devices(TEAM)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|d| d.person_id == USER && d.active())
+        .expect("Priya's machine is enrolled")
+        .device_id;
+
+    // Her own tickets off: only team work may come here now.
+    let mut set = t.settings_of(TEAM, USER).await.unwrap();
+    let v = set.version;
+    set.on = false;
+    t.save_settings(TEAM, USER, &set, v).await.unwrap();
+    // Consent from the terminal, for this machine only.
+    let out = wait(
+        w.runner(&["settings", "set", "team-work", "security"])
+            .spawn()
+            .unwrap(),
+        Duration::from_secs(30),
+    )
+    .await;
+    assert_eq!(out.status, Some(0), "{} {}", out.stdout, out.stderr);
+    let set = t.settings_of(TEAM, USER).await.unwrap();
+    assert!(!set.on);
+    assert_eq!(
+        set.team_work.get(&device),
+        Some(&vec![WorkKind::Security]),
+        "{:?}",
+        set.team_work
+    );
+    let out = wait(
+        w.runner(&["settings", "--json"]).spawn().unwrap(),
+        Duration::from_secs(30),
+    )
+    .await;
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["choices"]["team_work"], json!(["security"]));
+
+    // The admin who routed it, and the round as the team hand-off writes it.
+    w.f.store.put(
+        "users",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!("USER#alex")),
+            ("email", json!("alex.kim@larkspur.example")),
+            ("name", json!("Alex Kim")),
+            ("role", json!("admin")),
+            ("status", json!("active")),
+        ],
+    );
+    let what = "Bump lodash to 4.17.21 [SECURITY]";
+    let line = runner_api::team_work::line(WorkKind::Security, what, "Alex Kim");
+    let mut round = t.work(TEAM, USER, &w.run_id).await.unwrap().unwrap();
+    round.team_kind = Some(WorkKind::Security);
+    round.team_line = line.clone();
+    round.target_device = device.clone();
+    round.late_reason = Some(common::local_runs::team_route::LATE_REASON);
+    t.put_work(&round).await.unwrap();
+    t.set_route(
+        TEAM,
+        &w.run_id,
+        Executor::Local,
+        RouteReason::TeamMachine,
+        Some(LocalState::Queued),
+    )
+    .await
+    .unwrap();
+    t.set_run(
+        TEAM,
+        &w.run_id,
+        &[
+            ("team_kind", s_attr("security")),
+            ("team_what", s_attr(what)),
+            ("team_by", s_attr("Alex Kim")),
+            ("team_by_id", s_attr("USER#alex")),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let states = w.daemon_once().await;
+    let offered = position(&states, "offered");
+    let running = position(&states, "running");
+    let checking = position(&states, "checking");
+    assert!(
+        offered.is_some() && running.is_some() && checking.is_some(),
+        "team work went offered, running, checking with her own tickets off: {states:?}\n{}",
+        w.dump()
+    );
+    let rec = w.record().await;
+    assert_eq!(rec.executor, Executor::Local);
+    assert_eq!(rec.route_reason, Some(RouteReason::TeamMachine));
+    assert_eq!(rec.device, device, "the routed machine took it");
+    assert_eq!(rec.person, USER, "it runs as its owner's, on her plan");
+    assert_eq!(rec.team_kind, Some(WorkKind::Security));
+    assert_eq!(rec.team_line().as_deref(), Some(line.as_str()));
+    // Its asks go to Priya, and the admin who routed it hears of them.
+    assert_eq!(
+        super::asks::team_admin_to_tell(&rec, USER),
+        Some("USER#alex")
+    );
+    // The same landing as her own tickets: checked on the server first.
+    assert!(
+        w.sent()
+            .iter()
+            .any(|m| matches!(m, WorkerMessage::LocalLand(l) if l.run_id == w.run_id)),
+        "the landing is queued\n{}",
+        w.dump()
+    );
+    w.check_clone();
+    w.check_claude_saw();
+    w.check_no_secret_stored().await;
 }

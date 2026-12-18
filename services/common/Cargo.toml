@@ -5,6 +5,8 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
+# For you: Jira names compared without accents
+unicode-normalization = "0.1"
 # local_runs: the wire contract shared with the runner
 runner-api = { path = "../runner-api" }
 sha2 = "0.10"

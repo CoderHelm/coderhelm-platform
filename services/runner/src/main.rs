@@ -44,6 +44,7 @@ fn main() {
         "uninstall" => cli::uninstall(),
         "fix" => cli::fix(),
         "notify" => cli::notify_cmd(rest),
+        "notifications" => cli::notifications_cmd(rest),
         "claude-login" => cli::claude_login(),
         "update" => cli::update_cmd(rest),
         "data" => cli::data(rest),

@@ -2818,6 +2818,7 @@ pub async fn retry_run(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
     axum::extract::Path(run_id): axum::extract::Path<String>,
+    axum::extract::Query(retry_q): axum::extract::Query<RetryWhere>,
 ) -> Result<Json<RunActionResult>, StatusCode> {
     claims.require_role(1)?; // member+
                              // Block if token limit exceeded
@@ -2915,6 +2916,17 @@ pub async fn retry_run(
     }
 
     let mut ticket = retry_message(&state, &claims, item).await?;
+    // Where the new run goes: the run's assignee as before (the assignee
+    // rule and "Where work runs" read it), and the person's choice for
+    // this one retry, if they made one.
+    retry_route(
+        &state,
+        &claims,
+        item,
+        &mut ticket,
+        retry_q.run_where.as_deref(),
+    )
+    .await?;
     // The new run takes up this run's plan and the commits on its branch,
     // unless the plan was what failed (Start over always starts over).
     let text = |k: &str| {
@@ -2968,6 +2980,58 @@ pub async fn retry_run(
     Ok(Json(RunActionResult {
         status: "retrying".into(),
     }))
+}
+
+/// `POST /api/runs/{id}/retry?where=`: where this retry runs (`cloud`,
+/// `local` for the assignee, or `machine:<device id>`).
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct RetryWhere {
+    #[serde(default, rename = "where")]
+    pub run_where: Option<String>,
+}
+
+/// The retry's assignee (kept from the run) and one-off route.
+async fn retry_route(
+    state: &AppState,
+    claims: &Claims,
+    item: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>,
+    ticket: &mut TicketMessage,
+    run_where: Option<&str>,
+) -> Result<(), StatusCode> {
+    let assignee = item
+        .get("assignee_id")
+        .and_then(|v| v.as_s().ok())
+        .filter(|s| !s.is_empty())
+        .cloned();
+    if ticket.assignee_id.is_none() {
+        ticket.assignee_id = assignee;
+    }
+    let Some(w) = run_where.map(str::trim).filter(|w| !w.is_empty()) else {
+        return Ok(());
+    };
+    let route = match w {
+        "cloud" => "cloud".to_string(),
+        "local" if ticket.assignee_id.as_deref() == Some(claims.sub.as_str()) => "local".into(),
+        "local" => return Err(StatusCode::FORBIDDEN),
+        m if m.starts_with("machine:") => {
+            let kind = common::local_runs::team_route::kind_of_fields(
+                &ticket.source,
+                ticket.voyage_item.is_some(),
+                ticket.assignee_id.as_deref().unwrap_or(""),
+                &ticket.ticket_id,
+                &ticket.title,
+            );
+            super::local_runs::where_for(state, claims, m, kind)
+                .await
+                .map_err(|why| {
+                    warn!(why, "Retry: the machine wasn't a choice");
+                    StatusCode::BAD_REQUEST
+                })?
+        }
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    ticket.route_override = Some(route);
+    Ok(())
 }
 
 /// Marks a run as retried, so it can't be retried again.
@@ -4686,6 +4750,12 @@ pub async fn get_jira_config(
         })
         .collect();
 
+    // "Bring Jira epics into Voyages": on unless an admin turned it off.
+    let epics_to_voyages = config_item
+        .as_ref()
+        .map(crate::voyage_api::epic_discover::setting_on)
+        .unwrap_or(true);
+
     Ok(Json(json!({
         "default_project": default_project,
         "trigger_label": trigger_label,
@@ -4694,6 +4764,7 @@ pub async fn get_jira_config(
         "add_comment_url": add_comment_url,
         "site_url": site_url,
         "projects": projects,
+        "epics_to_voyages": epics_to_voyages,
     })))
 }
 
@@ -4739,6 +4810,29 @@ pub async fn update_jira_config(
         error!("Failed to update Jira config: {e}");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
+
+    // "Bring Jira epics into Voyages". Turning it on reads the epics now;
+    // turning it off makes nothing more and removes nothing.
+    if let Some(on) = body.get("epics_to_voyages").and_then(|v| v.as_bool()) {
+        state
+            .dynamo
+            .update_item()
+            .table_name(&state.config.jira_config_table_name)
+            .key("pk", attr_s(&claims.team_id))
+            .key("sk", attr_s("JIRA#config"))
+            .update_expression("SET epics_to_voyages = :on")
+            .expression_attribute_values(":on", AttributeValue::Bool(on))
+            .send()
+            .await
+            .map_err(|e| {
+                error!("Failed to update Jira epics setting: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+        if on {
+            crate::voyage_api::epic_discover::turned_on(&state, &claims.team_id).await;
+        }
+        info!(team_id = %claims.team_id, on, "Bring Jira epics into Voyages");
+    }
 
     info!(team_id = %claims.team_id, "Updated Jira config");
     Ok(StatusCode::NO_CONTENT)
