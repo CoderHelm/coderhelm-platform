@@ -1,13 +1,12 @@
 //! Giving a ticket needs the person's proven Jira link, through the real
 //! handlers against the AWS stand-in (`crate::fake_aws`).
 //!
-//! The rules: only a code from Jira or Atlassian sign-in proves the account
-//! (a pick or a match does not); a give without proof answers what the sheet
+//! The rules: a code from Jira or Atlassian sign-in proves the account, and
+//! so does the person's own pick when nobody else links or fits it and the
+//! Jira name is theirs (or an admin confirmed it); a match never does; a give without proof answers what the sheet
 //! needs to prove it in place; a proven link whose account row names nobody
 //! is claimed back, and one whose row names another person proves nothing;
-//! a proven link the same person made under another sign-in (the same
-//! email) moves to this one, and never to someone with another email or an
-//! open invitation.
+//! and an email alone never carries a link from one sign-in to another.
 
 use std::sync::Arc;
 
@@ -18,9 +17,9 @@ use axum::{
 };
 use serde_json::{json, Value};
 
-use super::foryou_link::{self as fl, Proof};
 use crate::auth::jwt::{self, SignInProof};
 use crate::fake_aws::{self, Fake};
+use crate::identity::{self as fl, Proof, Why};
 use crate::middleware::auth::SESSION_TTL_SECS;
 use crate::models::Claims;
 use crate::AppState;
@@ -109,6 +108,19 @@ impl World {
         self.f.store.put("settings", &item);
     }
 
+    /// The account row with extra fields (an admin's confirm or flag).
+    fn account_flags(&self, account: &str, name: &str, holder: &str, extra: &[(&str, Value)]) {
+        let mut item = vec![
+            ("pk", json!(TEAM)),
+            ("sk", json!(format!("JIRAUSER#{account}"))),
+            ("name", json!(name)),
+            ("linked_user", json!(holder)),
+            ("link_method", json!("manual")),
+        ];
+        item.extend(extra.iter().cloned());
+        self.f.store.put("settings", &item);
+    }
+
     fn link_row(&self, user: &str) -> Option<Value> {
         self.f
             .store
@@ -168,28 +180,155 @@ async fn no_link_proves_nothing_and_the_give_says_how_to_link_in_place() {
 }
 
 #[tokio::test]
-async fn a_pick_or_a_match_shows_the_sprint_but_the_give_asks_jira_to_confirm() {
+async fn an_unconfirmed_match_asks_for_the_code() {
     let w = world().await;
-    for method in ["manual", "email", "name"] {
+    for method in ["email", "name"] {
         w.linked("dana", DANA_ACCOUNT, method);
-        let p = w.proof("dana").await;
         assert_eq!(
-            p,
+            w.proof("dana").await,
             Proof::Unproven {
                 account: DANA_ACCOUNT.into(),
-                method: LinkMethod::parse(method)
+                method: LinkMethod::parse(method),
+                why: Why::Unconfirmed,
             }
         );
         let (code, body) = w.give_preview("USER#dana", "dana-ortiz@acme.example").await;
         assert_eq!(code, StatusCode::CONFLICT, "{method}");
         assert_eq!(body["needs"], "jira_proof");
         assert_eq!(body["jira"]["state"], "unproven");
+        assert_eq!(body["jira"]["why"], "unconfirmed");
         assert_eq!(body["jira"]["name"], "Dana Ortiz");
-        assert_eq!(body["jira"]["method"], method);
-        assert!(body["error"].as_str().unwrap().contains("Dana Ortiz"));
-        // The pick itself is left as it was.
         assert_eq!(w.link_row("dana").unwrap()["method"], method);
     }
+}
+
+#[tokio::test]
+async fn an_uncontested_confirmed_pick_with_matching_names_gives_and_routes() {
+    let w = world().await;
+    // "Yes, that's me": Dana's own pick. Her email's usual form is the
+    // Jira name, and nobody else links or fits the account.
+    w.linked("dana", DANA_ACCOUNT, "manual");
+    assert_eq!(w.proof("dana").await, Proof::Proven(DANA_ACCOUNT.into()));
+    assert_eq!(
+        fl::jira(&w.state, TEAM, "dana").await.state,
+        fl::JiraState::Linked
+    );
+    assert_eq!(
+        fl::proven_jira(&w.state, TEAM, "dana").await.as_deref(),
+        Some(DANA_ACCOUNT)
+    );
+    let (_, body) = w.give_preview("USER#dana", "dana-ortiz@acme.example").await;
+    assert_ne!(body["needs"], "jira_proof", "{body}");
+    // Routing: the ticket assigned to that account is Dana's, so a run for
+    // it goes to her machine.
+    assert_eq!(
+        crate::identity::member_of_jira_account(&w.state, TEAM, DANA_ACCOUNT)
+            .await
+            .as_deref(),
+        Some("USER#dana")
+    );
+    // Accents and case in the Jira name don't matter.
+    w.jira_user(DANA_ACCOUNT, "DANA ÓRTIZ");
+    w.hold(DANA_ACCOUNT, "dana", "manual");
+    assert_eq!(w.proof("dana").await, Proof::Proven(DANA_ACCOUNT.into()));
+}
+
+#[tokio::test]
+async fn a_contested_pick_asks_for_the_code_and_routes_nowhere() {
+    // Another member's row names the same account.
+    let w = world().await;
+    w.linked("dana", DANA_ACCOUNT, "manual");
+    w.f.store.put(
+        "settings",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!("FORYOU#JIRA#mara")),
+            ("account_id", json!(DANA_ACCOUNT)),
+            ("method", json!("name")),
+        ],
+    );
+    assert!(matches!(
+        w.proof("dana").await,
+        Proof::Unproven {
+            why: Why::Contested,
+            ..
+        }
+    ));
+    assert_eq!(
+        fl::jira(&w.state, TEAM, "dana").await.state,
+        fl::JiraState::Contested
+    );
+    assert_eq!(
+        crate::identity::member_of_jira_account(&w.state, TEAM, DANA_ACCOUNT).await,
+        None
+    );
+    let (code, body) = w.give_preview("USER#dana", "dana-ortiz@acme.example").await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(body["jira"]["why"], "contested");
+    assert!(body["error"].as_str().unwrap().contains("Another member"));
+    // Another member whose email fits the same Jira name.
+    let w = world().await;
+    w.linked("dana", DANA_ACCOUNT, "manual");
+    w.person("USER#dortiz", "d.ortiz@acme.example", "active");
+    assert!(matches!(
+        w.proof("dana").await,
+        Proof::Unproven {
+            why: Why::Contested,
+            ..
+        }
+    ));
+    // A code still proves it.
+    w.linked("dana", DANA_ACCOUNT, "code");
+    assert_eq!(w.proof("dana").await, Proof::Proven(DANA_ACCOUNT.into()));
+}
+
+#[tokio::test]
+async fn a_pick_whose_jira_name_isnt_theirs_asks_for_the_code_unless_an_admin_confirmed_it() {
+    let w = world().await;
+    w.jira_user("557058:sam0001", "Sam Reed");
+    w.linked("dana", "557058:sam0001", "manual");
+    assert!(matches!(
+        w.proof("dana").await,
+        Proof::Unproven {
+            why: Why::NamesDiffer,
+            ..
+        }
+    ));
+    assert_eq!(
+        fl::jira(&w.state, TEAM, "dana").await.state,
+        fl::JiraState::NameMismatch
+    );
+    let (code, body) = w.give_preview("USER#dana", "dana-ortiz@acme.example").await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(body["jira"]["why"], "names_differ");
+    assert!(body["error"].as_str().unwrap().contains("Sam Reed"));
+    // An admin confirmed it.
+    w.account_flags(
+        "557058:sam0001",
+        "Sam Reed",
+        "dana",
+        &[("admin_confirmed_by", json!("mara"))],
+    );
+    assert_eq!(
+        w.proof("dana").await,
+        Proof::Proven("557058:sam0001".into())
+    );
+    // An admin flagged it: the code, even with matching names.
+    let w = world().await;
+    w.linked("dana", DANA_ACCOUNT, "manual");
+    w.account_flags(
+        DANA_ACCOUNT,
+        "Dana Ortiz",
+        "dana",
+        &[("admin_flagged", json!(true))],
+    );
+    assert!(matches!(
+        w.proof("dana").await,
+        Proof::Unproven {
+            why: Why::Flagged,
+            ..
+        }
+    ));
 }
 
 #[tokio::test]
@@ -227,27 +366,27 @@ async fn a_stale_proof_is_claimed_back_when_nobody_holds_it_and_proves_nothing_w
 }
 
 #[tokio::test]
-async fn a_proof_made_under_the_same_persons_other_sign_in_moves_to_this_one() {
+async fn an_email_alone_never_carries_a_link_to_another_sign_in() {
     let w = world().await;
-    // Dana signed in another way before, with the same email, and proved her
-    // account there. Today's sign-in has only a pick of it.
-    w.person("USER#dana-old", "Dana-Ortiz@acme.example", "active");
+    // Another sign-in with Dana's email proved the account there. Today's
+    // sign-in has nothing: it proves again, nothing moves.
+    w.person("USER#dana-old", "dana-ortiz@acme.example", "active");
     w.linked("dana-old", DANA_ACCOUNT, "code");
+    assert_eq!(w.proof("dana").await, Proof::None);
+    assert!(w.link_row("dana").is_none());
+    assert_eq!(w.link_row("dana-old").unwrap()["method"], "code");
+    assert_eq!(
+        w.account_row(DANA_ACCOUNT).unwrap()["linked_user"],
+        "dana-old"
+    );
+    // Today's sign-in picking the same account: it's held, so it's no link.
     w.linked("dana", DANA_ACCOUNT, "manual");
     w.hold(DANA_ACCOUNT, "dana-old", "code");
-    assert_eq!(w.proof("dana").await, Proof::Proven(DANA_ACCOUNT.into()));
-    assert_eq!(w.link_row("dana").unwrap()["method"], "code");
-    assert!(
-        w.link_row("dana-old").is_none(),
-        "the old sign-in's row went"
+    assert_eq!(w.proof("dana").await, Proof::Held(DANA_ACCOUNT.into()));
+    assert_eq!(
+        fl::jira(&w.state, TEAM, "dana").await.state,
+        fl::JiraState::Contested
     );
-    assert_eq!(w.account_row(DANA_ACCOUNT).unwrap()["linked_user"], "dana");
-    // And with no row at all for today's sign-in, the same.
-    let w = world().await;
-    w.person("USER#dana-old", "dana-ortiz@acme.example", "active");
-    w.linked("dana-old", DANA_ACCOUNT, "atlassian");
-    assert_eq!(w.proof("dana").await, Proof::Proven(DANA_ACCOUNT.into()));
-    assert_eq!(w.link_row("dana").unwrap()["method"], "atlassian");
 }
 
 #[tokio::test]
@@ -276,10 +415,14 @@ fn the_pure_rules() {
     assert_eq!(fl::check_own("USER#dana", "dana"), fl::OwnLink::Proven);
     assert_eq!(fl::check_own("dana", ""), fl::OwnLink::Reclaim);
     assert_eq!(fl::check_own("dana", "mara"), fl::OwnLink::Held);
-    assert!(fl::same_person("a@x.example", "A@X.example", "active"));
-    assert!(!fl::same_person("", "", "active"));
-    assert!(!fl::same_person("a@x.example", "a@x.example", "invited"));
-    assert!(!fl::same_person("a@x.example", "b@x.example", "active"));
+    assert_eq!(fl::pick_holds(false, false, false, true), Ok(()));
+    assert_eq!(fl::pick_holds(false, true, false, false), Ok(()));
+    assert_eq!(fl::pick_holds(true, true, false, true), Err(Why::Flagged));
+    assert_eq!(fl::pick_holds(false, true, true, true), Err(Why::Contested));
+    assert_eq!(
+        fl::pick_holds(false, false, false, false),
+        Err(Why::NamesDiffer)
+    );
     let v = fl::needs_proof(&Proof::None, None, true);
     assert_eq!(v["atlassian"], true);
     assert_eq!(v["jira"]["state"], "not_linked");

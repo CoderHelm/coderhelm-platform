@@ -246,6 +246,61 @@ pub enum AutoMatch<'a> {
     Nothing,
 }
 
+/// A name folded for comparing: lowercase, accents dropped, letters only
+/// per word (`"José  Núñez-Ríos"` is `["jose", "nunez", "rios"]`).
+pub fn name_words(name: &str) -> Vec<String> {
+    use unicode_normalization::char::is_combining_mark;
+    use unicode_normalization::UnicodeNormalization;
+    name.nfd()
+        .filter(|c| !is_combining_mark(*c))
+        .collect::<String>()
+        .to_lowercase()
+        .split(|c: char| c.is_whitespace() || c == '-' || c == '.' || c == '_')
+        .map(|w| {
+            w.chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Whether a Jira display name is this CoderHelm person's: the same name
+/// (case, spaces, hyphens and accents aside), or, with two words or more,
+/// the sign-in email's usual forms of it (`dana.ortiz`, `danaortiz`,
+/// `dortiz`, `d-ortiz-lopez`). A one-word name is matched only by name.
+pub fn names_match(jira_name: &str, name: &str, email: &str) -> bool {
+    let jira = name_words(jira_name);
+    if jira.is_empty() {
+        return false;
+    }
+    let mine = name_words(name);
+    if !mine.is_empty() && mine.concat() == jira.concat() {
+        return true;
+    }
+    if jira.len() < 2 {
+        return false;
+    }
+    let Some((local, _)) = email.trim().split_once('@') else {
+        return false;
+    };
+    let local = name_words(local).concat();
+    if local.len() < 3 {
+        return false;
+    }
+    let first = &jira[0];
+    let last = &jira[jira.len() - 1];
+    let initial: String = first.chars().take(1).collect();
+    let rest = jira[1..].concat();
+    [
+        jira.concat(),
+        format!("{initial}{rest}"),
+        format!("{first}{last}"),
+        format!("{initial}{last}"),
+    ]
+    .contains(&local)
+}
+
 fn same(a: &str, b: &str) -> bool {
     let (a, b) = (a.trim(), b.trim());
     !a.is_empty() && a.eq_ignore_ascii_case(b)
@@ -3129,5 +3184,29 @@ mod tests {
         )]));
         assert!(!plan_approved(&[a("Which column?", "Approve")]));
         assert!(!plan_approved(&[]));
+    }
+
+    #[test]
+    fn a_jira_name_matches_the_name_or_the_emails_usual_forms_and_nothing_looser() {
+        assert!(names_match("Dana Ortiz", "dana  ORTIZ", ""));
+        assert!(names_match("José Núñez", "Jose Nunez", ""));
+        assert!(names_match(
+            "Dana Ortiz-Lopez",
+            "",
+            "dortiz-lopez@acme.example"
+        ));
+        assert!(names_match("Dana Ortiz", "", "dana.ortiz@acme.example"));
+        assert!(names_match("Dana Ortiz", "", "danaortiz@acme.example"));
+        assert!(names_match("Dana Ortiz", "", "dortiz@acme.example"));
+        assert!(names_match("Dana Ortiz", "", "Dana_Ortiz@acme.example"));
+        assert!(!names_match("Dana Ortiz", "Mara Lin", "mlin@acme.example"));
+        assert!(!names_match("Dana Ortiz", "", "ortiz@acme.example"));
+        assert!(!names_match("Dana Ortiz", "", "dana@acme.example"));
+        assert!(
+            !names_match("Dana", "", "dana@acme.example"),
+            "one word: by name only"
+        );
+        assert!(names_match("Dana", "Dana", ""));
+        assert!(!names_match("", "", "dana@acme.example"));
     }
 }

@@ -488,51 +488,6 @@ pub async fn take_give_route(
     (ttl >= now()).then(|| (g("owner"), g("route")))
 }
 
-/// The member a tracker account is linked to (a proven link), as
-/// `USER#<id>`.
-pub async fn member_of_jira_account(state: &AppState, team: &str, account: &str) -> Option<String> {
-    use aws_sdk_dynamodb::types::AttributeValue as A;
-    if account.is_empty() {
-        return None;
-    }
-    let mut start = None;
-    loop {
-        let r = state
-            .dynamo
-            .query()
-            .table_name(&state.config.settings_table_name)
-            .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
-            .expression_attribute_values(":pk", A::S(team.to_string()))
-            .expression_attribute_values(":p", A::S(common::foryou::JIRA_LINK_PREFIX.to_string()))
-            .set_exclusive_start_key(start)
-            .send()
-            .await
-            .ok()?;
-        for i in r.items() {
-            let g = |k: &str| {
-                i.get(k)
-                    .and_then(|v| v.as_s().ok())
-                    .cloned()
-                    .unwrap_or_default()
-            };
-            if g("account_id") == account
-                && common::foryou::LinkMethod::parse(&g("method")).is_proof()
-            {
-                let user = g("sk");
-                let user = user
-                    .strip_prefix(common::foryou::JIRA_LINK_PREFIX)
-                    .unwrap_or(&user);
-                return Some(format!(
-                    "USER#{}",
-                    user.strip_prefix("USER#").unwrap_or(user)
-                ));
-            }
-        }
-        start = r.last_evaluated_key().cloned();
-        start.as_ref()?;
-    }
-}
-
 /// The ticket's assignee as a member, and the give's one-off route (a
 /// `local` choice only when the giver is the assignee).
 pub async fn ticket_route(
@@ -541,7 +496,7 @@ pub async fn ticket_route(
     ticket: &str,
     assignee_account: &str,
 ) -> (Option<String>, Option<String>) {
-    let assignee = member_of_jira_account(state, team, assignee_account).await;
+    let assignee = crate::identity::member_of_jira_account(state, team, assignee_account).await;
     let route = take_give_route(state, team, ticket)
         .await
         .and_then(|(owner, route)| route_override_for(&owner, &route, assignee.as_deref()));

@@ -145,7 +145,7 @@ async fn rows_of(
     .await
     .map(|v| super::readiness::give_verdicts(&v))
     .unwrap_or_default();
-    let proof = super::foryou_link::jira_proof(state, team, &user_of(claims)).await;
+    let proof = crate::identity::jira_proof(state, team, &user_of(claims)).await;
     let account = proof.proven().map(str::to_string);
     let r = foryou::reads(state, claims, account.as_deref(), false).await;
     let mine: Vec<SprintTicket> = match (&account, &r.sprint) {
@@ -376,8 +376,8 @@ pub async fn preview(
     let proof = if linked {
         Value::Null
     } else {
-        let p = super::foryou_link::jira_proof(&state, &claims.team_id, &user_of(&claims)).await;
-        super::foryou_link::needs_proof_for(&state, &claims.team_id, &p).await
+        let p = crate::identity::jira_proof(&state, &claims.team_id, &user_of(&claims)).await;
+        crate::identity::needs_proof_for(&state, &claims.team_id, &p).await
     };
     Ok(Json(json!({
         "sprint": {"id": sprint, "name": name},
@@ -548,10 +548,10 @@ pub async fn start(
     }
     let (rows, linked) = rows_of(&state, &claims, &nav, &w).await?;
     if !linked {
-        let proof = super::foryou_link::jira_proof(&state, team, &user_of(&claims)).await;
+        let proof = crate::identity::jira_proof(&state, team, &user_of(&claims)).await;
         return Err((
             StatusCode::CONFLICT,
-            Json(super::foryou_link::needs_proof_for(&state, team, &proof).await),
+            Json(crate::identity::needs_proof_for(&state, team, &proof).await),
         ));
     }
     let chosen =

@@ -17,6 +17,7 @@ mod bedrock_setup;
 mod clients;
 #[cfg(test)]
 mod fake_aws;
+mod identity;
 mod knowledge_keys;
 mod lookups;
 mod mcp_knowledge;

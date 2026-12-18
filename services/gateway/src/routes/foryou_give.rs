@@ -63,13 +63,13 @@ async fn own_ticket(
         return Err(refuse(StatusCode::BAD_REQUEST, "That isn't a Jira key."));
     }
     let user = user_of(claims);
-    let proof = super::foryou_link::jira_proof(state, &claims.team_id, &user).await;
+    let proof = crate::identity::jira_proof(state, &claims.team_id, &user).await;
     let Some(account) = proof.proven().map(str::to_string) else {
         // Only the ticket's own assignee gives it: the answer says how to
         // prove it, and the sheet does that in place.
         return Err((
             StatusCode::CONFLICT,
-            Json(super::foryou_link::needs_proof_for(state, &claims.team_id, &proof).await),
+            Json(crate::identity::needs_proof_for(state, &claims.team_id, &proof).await),
         ));
     };
     let r = reads(state, claims, Some(&account), false).await;
