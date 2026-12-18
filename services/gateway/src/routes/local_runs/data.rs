@@ -707,6 +707,18 @@ async fn team_lookup(
         }
         Budget::Moved(r) => return r,
     }
+    if matches!(source.kind, Kind::Api | Kind::Search) {
+        // GraphQL and search sources run in the worker with the cloud
+        // agent's own reader (`LiveSources`), kept with the run.
+        let text = super::ops::run_in_worker(state, &c.team_id, &c.run, &c.repo, name, args).await;
+        let label = if text.starts_with("Lookup ") {
+            "ok"
+        } else {
+            "not answered"
+        };
+        audit(state, c, &audit_line(name, &source.id, &query, 0, label)).await;
+        return text_ok(id, fenced(json!({ "source": source.name, "result": text })));
+    }
     let outcome = run_lookup(state, &c.team_id, source, args, &call.member.email).await;
     let (label, rows, answer) = match outcome {
         Ok(l) => {
@@ -898,80 +910,12 @@ async fn run_lookup(
                 ms: started.elapsed().as_millis(),
             })
         }
-        Kind::Api => {
-            let key = open_key(state, team_id, source).await?;
-            let src = common::live::api::ApiSource {
-                url: source.url.clone(),
-                auth: source.auth,
-                key,
-            };
-            let r = common::live::api::run_lookup(
-                &src,
-                args["query"].as_str().unwrap_or(""),
-                args.get("variables"),
-                &source.hidden_fields,
-                ANSWER_MAX,
-            )
-            .await?;
-            Ok(Looked {
-                sent: r.query,
-                rows: usize::from(!r.result.trim().is_empty()),
-                result: r.result,
-                hidden: r.hidden_count,
-                ms: r.ms,
-            })
-        }
-        Kind::Search => {
-            let key = open_key(state, team_id, source).await?;
-            let conn = source.reader();
-            // Over the internet, or through the source's private network,
-            // as for a cloud agent.
-            let http = common::live::private_network::transport(&source.network).await?;
-            let os = common::live::opensearch::OpenSearch {
-                conn: &conn,
-                password: &key,
-                http: &*http,
-            };
-            let index = args["index"].as_str().unwrap_or("");
-            let started = std::time::Instant::now();
-            let a = match args["action"].as_str().unwrap_or("") {
-                "indexes" => os.indexes().await?,
-                "mapping" => os.mapping(index).await?,
-                "count" => {
-                    os.count(index, args.get("query").filter(|q| q.is_object()))
-                        .await?
-                }
-                "search" => os.search(index, &args["body"]).await?,
-                other => {
-                    return Err(StepError::new(
-                        "read_only",
-                        format!("{other:?} isn't something this cluster can be asked."),
-                        "Use action indexes, mapping, search or count.",
-                    ))
-                }
-            };
-            Ok(Looked {
-                sent: a.asked,
-                rows: usize::from(!a.text.trim().is_empty()),
-                result: a.text,
-                hidden: 0,
-                ms: started.elapsed().as_millis(),
-            })
-        }
+        _ => Err(StepError::new(
+            "read_only",
+            "Local runs can't read that kind of source here.",
+            "Use a database, logs or a REST API.",
+        )),
     }
-}
-
-/// A source's key, opened on the server; it never leaves it.
-async fn open_key(state: &AppState, team_id: &str, source: &Source) -> Result<String, StepError> {
-    common::live::secret::open(&state.kms, team_id, &source.key_sealed)
-        .await
-        .map_err(|_| {
-            StepError::new(
-                "sign_in",
-                "CoderHelm couldn't open this source's key.",
-                "Ask an admin to check the source.",
-            )
-        })
 }
 
 /// The run a lookup is kept with, so the run's own lookups can be told
@@ -1022,49 +966,16 @@ async fn ops_call(
         }
         Budget::Moved(r) => return r,
     }
-    let actor = format!("local-run:{}", call.member.email);
-    let started = std::time::Instant::now();
-    let out = super::ops::run(state, &c.team_id, &c.run, &c.repo, name, args, &actor).await;
-    if super::ops::is_aws_tool(name) {
-        // A line on the run's Activity tab, as a cloud run's AWS reads.
-        super::ops::record_aws_read(state, &c.team_id, &c.run, name, args, &out).await;
-    }
-    let (label, detail) = match &out {
-        Ok((_, note)) => ("ok", note.clone()),
-        Err(e) if e.is_refusal() => ("refused", e.message.clone()),
-        Err(e) => ("failed", e.message.clone()),
+    // The worker runs it with the cloud agent's own tools, kept with the
+    // run (its lookup, its AWS read, what AWS refused).
+    let text = super::ops::run_in_worker(state, &c.team_id, &c.run, &c.repo, name, args).await;
+    let label = if text.starts_with("Lookup ") && !text.contains("didn't work") {
+        "ok"
+    } else {
+        "not answered"
     };
     audit(state, c, &audit_line(name, name, &query, 0, label)).await;
-    let logged = super::ops::log(
-        state,
-        &c.team_id,
-        &run_ref(c),
-        &c.repo,
-        name,
-        args,
-        label,
-        format!(
-            "local run on {}: {}",
-            call.device.machine_name,
-            common::truncate_str(&detail, 300)
-        ),
-        started.elapsed().as_millis(),
-    )
-    .await;
-    if let Err(e) = logged {
-        warn!(error = %e, "A local run's lookup not recorded; withholding it");
-        return text_error(
-            id,
-            "The lookup couldn't be recorded, so its result is withheld. Continue without it.",
-        );
-    }
-    match out {
-        Ok((text, _)) => {
-            let (_, source) = super::ops::activity_source(name);
-            text_ok(id, fenced(json!({ "source": source, "result": text })))
-        }
-        Err(e) => text_error(id, &format!("{} {}", e.message, e.fix)),
-    }
+    text_ok(id, fenced(json!({ "tool": name, "result": text })))
 }
 
 async fn infra(

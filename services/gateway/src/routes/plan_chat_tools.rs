@@ -150,12 +150,27 @@ pub async fn call(
     name: &str,
     input: &Value,
 ) -> (String, Option<Value>) {
+    call_in_run(state, scope, "", used, name, input).await
+}
+
+/// [`call`] for a run on a person's machine (`run_id`): the worker keeps
+/// the lookup, the AWS read and what AWS refused with that run, as for a
+/// cloud run's own tools.
+pub async fn call_in_run(
+    state: &AppState,
+    scope: &ChatScope,
+    run_id: &str,
+    used: &mut Used,
+    name: &str,
+    input: &Value,
+) -> (String, Option<Value>) {
     let r = invoke(
         state,
         json!({
             "op": "call",
             "team_id": scope.team_id,
             "chat_id": scope.chat_id,
+            "run_id": run_id,
             "repo": scope.repo,
             "branch": scope.branch,
             "name": name,

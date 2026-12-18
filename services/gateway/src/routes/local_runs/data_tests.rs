@@ -7,8 +7,9 @@
 //!
 //! No call here reaches a real service: each source and account is set up
 //! so the server stops before the network (an AWS role without its private
-//! ID, a key that doesn't open), which is the server's own path for a
-//! lookup that can't run. Invented data only.
+//! ID, a key that doesn't open), and the tools that run in the worker find
+//! no worker here, which the gateway answers as a lookup that couldn't run.
+//! Invented data only.
 
 use std::sync::Arc;
 
@@ -293,12 +294,14 @@ async fn every_cloud_data_tool_is_offered_proxied_audited_and_never_hands_out_a_
             "{t} left no audit line"
         );
     }
-    // Each lookup is kept with the run, as a cloud run's are.
+    // The lookups the gateway runs itself (databases, logs, REST) are kept
+    // with the run; the rest run in the worker, which keeps them with the
+    // run (`worker::passes::plan_chat`, `run_id`).
     let lookups: Vec<&String> = items
         .iter()
         .filter(|i| i.contains("data_source_lookup"))
         .collect();
-    assert!(lookups.len() >= cloud_tools().len(), "{lookups:?}");
+    assert!(lookups.len() >= 3, "{lookups:?}");
     assert!(
         lookups.iter().all(|i| i.contains("RUN1")),
         "a lookup without its run: {lookups:?}"
@@ -307,18 +310,6 @@ async fn every_cloud_data_tool_is_offered_proxied_audited_and_never_hands_out_a_
     assert!(!items
         .iter()
         .any(|i| i.contains("run_token_call") && i.contains("SELECT id, total")));
-    // Every AWS read is a line on the run's Activity tab, as a cloud run's.
-    let reads =
-        common::aws_access::store::reads_for_run(&state.dynamo, &settings, TEAM, "RUN1").await;
-    let aws_tools = INFRA_TOOLS
-        .iter()
-        .filter(|t| super::ops::is_aws_tool(t))
-        .count();
-    assert!(
-        reads.len() >= aws_tools,
-        "{} AWS reads on the run page",
-        reads.len()
-    );
     // A write never runs from a laptop, whatever the claim.
     let v = call(
         &state,
@@ -410,7 +401,7 @@ async fn an_ask_for_aws_access_is_the_grant_question_and_the_run_waits_for_the_g
     switches(&state, true, true).await;
     let c = claimed(&state, &f).await;
     let settings = state.config.settings_table_name.clone();
-    // What the refused read recorded (`ops::read_access`).
+    // What the refused read recorded (the worker's `OpsTools::read_access`).
     let need = common::aws_access::need_for(
         ACCOUNT,
         "apigateway:GET",
@@ -496,13 +487,4 @@ async fn an_ask_for_aws_access_is_the_grant_question_and_the_run_waits_for_the_g
     assert!(!wakes(&common::aws_access::Access::default(), ACCOUNT));
     assert!(!wakes(&granted, "123456789012"));
     assert!(wakes(&granted, ACCOUNT));
-}
-
-#[test]
-fn a_refused_aws_read_says_what_grants_it_and_to_ask() {
-    let n = common::aws_access::need_for(ACCOUNT, "securityhub:GetFindings", "").unwrap();
-    let line = super::ops::refused_line(ACCOUNT, "securityhub:GetFindings", Some(&n), "denied");
-    assert!(line.contains("ask with kind access"), "{line}");
-    let never = super::ops::refused_line(ACCOUNT, "secretsmanager:GetSecretValue", None, "denied");
-    assert!(never.contains("don't ask"), "{never}");
 }
