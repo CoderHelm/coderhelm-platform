@@ -377,6 +377,14 @@ async fn read_once(
         &review_agent::PassOpts::default(),
     )
     .await?;
+    let changed: Vec<String> = diff
+        .lines()
+        .filter_map(|l| l.strip_prefix("### "))
+        .filter_map(|l| l.split(" (").next())
+        .map(str::to_string)
+        .collect();
+    let evidence =
+        super::review_evidence::gather(github, owner, name, head, &out.findings, &changed).await;
     Ok(review_agent::critique_findings(
         state,
         provider,
@@ -388,6 +396,7 @@ async fn read_once(
             live_evidence: "",
             team_instructions: "",
             lessons: "",
+            evidence: &evidence,
         },
         usage,
     )

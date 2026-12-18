@@ -514,6 +514,7 @@ pub fn place(v: &Voyage, it: &Item, team: &Team<'_>, machines: &[Machine]) -> Pl
             github_linked: p.github_linked,
             can_read: p.can_read(&it.repo),
         }),
+        unlinked: None,
         settings: who.map(|p| &p.settings),
         machines,
         over,

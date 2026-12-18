@@ -352,6 +352,11 @@ pub struct Care {
     /// When a person asked for it (the worker starts it moments later).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix_requested_at: Option<String>,
+    /// "Run on": where the person who asked for the next fix or removal
+    /// chose to run it (the run message's `route_override`); taken when
+    /// its run starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_where: Option<String>,
     /// The fix pull request as last read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix_pr: Option<PrSeen>,

@@ -365,6 +365,212 @@ pub fn stamp(
     Ok(out)
 }
 
+/// One of the team's live machines, as the "Run on" menu shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunOnMachine {
+    pub device_id: String,
+    pub machine_name: String,
+    pub person_id: String,
+    pub person_name: String,
+    /// The machine list's state: `ready`, `not_ready`, `offline`, `paused`.
+    pub state: String,
+    /// It holds a run now.
+    pub busy: bool,
+    /// The kinds of team work its owner allows on it.
+    pub consent: Vec<WorkKind>,
+    /// The repositories ready on it, `owner/name`.
+    pub ready_repos: Vec<String>,
+}
+
+/// Everything the "Run on" menu reads.
+#[derive(Debug, Clone)]
+pub struct RunOnInput<'a> {
+    pub kind: WorkKind,
+    /// `owner/name` the work is for; empty when it spans repositories (a
+    /// bulk selection).
+    pub repo: &'a str,
+    pub routes: &'a [KindRoute],
+    pub machines: &'a [RunOnMachine],
+    pub caller_id: &'a str,
+    pub caller_is_admin: bool,
+    /// The team allows runs on machines (policy on, not paused).
+    pub local_runs_on: bool,
+}
+
+/// The cloud's label on the menu.
+pub const CLOUD_LABEL: &str = "CoderHelm cloud";
+
+/// A person's first name as people say it: "Priya" from "Priya Raman", and
+/// from a login like "priya-raman" when no display name was given.
+pub fn first_name(person: &str) -> String {
+    let w = person
+        .split(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '.'))
+        .find(|w| !w.is_empty())
+        .unwrap_or("");
+    let mut c = w.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+/// "Sam's workstation"; a name that already says whose it is stays as it is.
+pub fn machine_words(person: &str, machine: &str) -> String {
+    let first = first_name(person);
+    let first = first.as_str();
+    if first.is_empty() || machine.to_lowercase().contains(&first.to_lowercase()) {
+        return machine.to_string();
+    }
+    format!("{first}'s {machine}")
+}
+
+fn status_of(m: &RunOnMachine) -> &'static str {
+    match m.state.as_str() {
+        "paused" => "paused",
+        "ready" if m.busy => "busy",
+        "ready" => "online",
+        _ => "offline",
+    }
+}
+
+/// The "Run on" menu for one action: the team's default for the kind, the
+/// cloud, the person's own machines, and (for an admin) the teammates'
+/// machines. Only an admin or a machine's owner may pick a machine
+/// ([`one_off`]); a machine whose owner hasn't allowed the kind, or that
+/// doesn't have the repository ready, is shown with why and can't be
+/// picked. Someone who may pick nothing sees the default only.
+pub fn run_on(i: &RunOnInput<'_>) -> team_work::RunOn {
+    use team_work::{RunOn, RunOnOption};
+    let kind_words = i.kind.label().to_lowercase();
+    let option = |m: &RunOnMachine| {
+        let mine = m.person_id == i.caller_id;
+        let first = first_name(&m.person_name);
+        let first = first.as_str();
+        // "this Mac Studio", or "Priya's MacBook" when its name says whose.
+        let this = if !first.is_empty()
+            && m.machine_name
+                .to_lowercase()
+                .contains(&first.to_lowercase())
+        {
+            m.machine_name.clone()
+        } else {
+            format!("this {}", m.machine_name)
+        };
+        let consent_missing = !m.consent.contains(&i.kind);
+        let why = if consent_missing {
+            if mine {
+                format!("You haven't allowed {kind_words} on {this}")
+            } else {
+                format!(
+                    "{} hasn't allowed {kind_words} on {this}",
+                    if first.is_empty() { "Its owner" } else { first }
+                )
+            }
+        } else if !i.repo.trim().is_empty()
+            && !m
+                .ready_repos
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(i.repo.trim()))
+        {
+            format!("No repo picked for {}", i.repo.trim())
+        } else {
+            String::new()
+        };
+        RunOnOption {
+            value: format!("machine:{}", m.device_id),
+            label: if mine {
+                m.machine_name.clone()
+            } else {
+                machine_words(&m.person_name, &m.machine_name)
+            },
+            group: if mine { "mine" } else { "team" }.into(),
+            machine_name: m.machine_name.clone(),
+            person_name: m.person_name.clone(),
+            status: status_of(m).into(),
+            default: false,
+            disabled: !why.is_empty(),
+            why,
+            // Their own machine, held back only by their own consent: the
+            // menu offers "Allow <kind> here" in place.
+            can_allow: mine && consent_missing,
+        }
+    };
+    let cloud = RunOnOption {
+        value: "cloud".into(),
+        label: CLOUD_LABEL.into(),
+        group: "cloud".into(),
+        ..Default::default()
+    };
+    // What the team's row picks with nothing chosen for this run.
+    let default = if !i.local_runs_on {
+        cloud.clone()
+    } else {
+        match pick(i.kind, i.routes, RunChoice::None) {
+            Pick::Machine { device, .. } => i
+                .machines
+                .iter()
+                .find(|m| m.device_id == device)
+                .map(|m| RunOnOption {
+                    disabled: false,
+                    why: String::new(),
+                    ..option(m)
+                })
+                .unwrap_or_else(|| cloud.clone()),
+            Pick::AssigneeRule if i.kind.has_assignee() => RunOnOption {
+                value: "assignee".into(),
+                label: "Where the run started".into(),
+                group: "cloud".into(),
+                ..Default::default()
+            },
+            _ => cloud.clone(),
+        }
+    };
+    let own = i.machines.iter().any(|m| m.person_id == i.caller_id);
+    let can_choose = i.local_runs_on && (i.caller_is_admin || own);
+    let mut options = Vec::new();
+    if can_choose {
+        options.push(cloud);
+        options.extend(
+            i.machines
+                .iter()
+                .filter(|m| m.person_id == i.caller_id)
+                .map(option),
+        );
+        if i.caller_is_admin {
+            options.extend(
+                i.machines
+                    .iter()
+                    .filter(|m| m.person_id != i.caller_id)
+                    .map(option),
+            );
+        }
+    }
+    match options.iter_mut().find(|o| o.value == default.value) {
+        Some(o) => {
+            o.default = true;
+            // The team's default is always pickable: it is what happens
+            // with nothing chosen.
+            o.disabled = false;
+            o.why.clear();
+            o.can_allow = false;
+        }
+        None => options.insert(
+            0,
+            RunOnOption {
+                default: true,
+                ..default.clone()
+            },
+        ),
+    }
+    RunOn {
+        kind: Some(i.kind),
+        can_choose,
+        default: default.value,
+        default_label: default.label,
+        options,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,5 +958,223 @@ mod tests {
         assert_eq!(machine_of("machine:"), None);
         assert_eq!(machine_of("machinery"), None);
         assert_eq!(machine_of("cloud"), None);
+    }
+
+    fn mac(id: &str, person: &str, name: &str, owner: &str, consent: &[WorkKind]) -> RunOnMachine {
+        RunOnMachine {
+            device_id: id.into(),
+            machine_name: name.into(),
+            person_id: person.into(),
+            person_name: owner.into(),
+            state: "ready".into(),
+            busy: false,
+            consent: consent.to_vec(),
+            ready_repos: vec!["acme/web".into()],
+        }
+    }
+
+    fn run_on_input<'a>(
+        machines: &'a [RunOnMachine],
+        routes: &'a [KindRoute],
+        caller: &'a str,
+        admin: bool,
+    ) -> RunOnInput<'a> {
+        RunOnInput {
+            kind: WorkKind::Security,
+            repo: "acme/web",
+            routes,
+            machines,
+            caller_id: caller,
+            caller_is_admin: admin,
+            local_runs_on: true,
+        }
+    }
+
+    #[test]
+    fn an_admin_sees_the_cloud_their_own_and_the_teams_machines_with_why_one_cant_be_picked() {
+        let mut busy = mac(
+            "dev-dana",
+            "USER#dana",
+            "MacBook Air",
+            "Dana Cruz",
+            &[WorkKind::Security],
+        );
+        busy.busy = true;
+        let mut other_repo = mac(
+            "dev-lee",
+            "USER#lee",
+            "Mac mini",
+            "Lee Park",
+            &[WorkKind::Security],
+        );
+        other_repo.ready_repos = vec!["acme/api".into()];
+        let ms = [
+            mac(
+                "dev-mine",
+                "USER#alex",
+                "MacBook Pro",
+                "Alex Kim",
+                &[WorkKind::Security],
+            ),
+            mac(
+                "dev-sam",
+                "USER#sam",
+                "Mac Studio",
+                "Sam Lee",
+                &[WorkKind::Alert],
+            ),
+            busy,
+            other_repo,
+        ];
+        let r = run_on(&run_on_input(&ms, &[], "USER#alex", true));
+        assert!(r.can_choose);
+        assert_eq!(r.default, "cloud");
+        assert_eq!(r.default_label, CLOUD_LABEL);
+        let v: Vec<(&str, &str, &str, bool)> = r
+            .options
+            .iter()
+            .map(|o| {
+                (
+                    o.value.as_str(),
+                    o.group.as_str(),
+                    o.status.as_str(),
+                    o.disabled,
+                )
+            })
+            .collect();
+        assert_eq!(
+            v,
+            vec![
+                ("cloud", "cloud", "", false),
+                ("machine:dev-mine", "mine", "online", false),
+                ("machine:dev-sam", "team", "online", true),
+                ("machine:dev-dana", "team", "busy", false),
+                ("machine:dev-lee", "team", "online", true),
+            ]
+        );
+        assert!(r.options[0].default);
+        assert_eq!(r.options[2].label, "Sam's Mac Studio");
+        assert_eq!(
+            r.options[2].why,
+            "Sam hasn't allowed security fixes on this Mac Studio"
+        );
+        assert_eq!(r.options[4].why, "No repo picked for acme/web");
+        // A bulk selection names no repository: only consent is checked.
+        let bulk = run_on(&RunOnInput {
+            repo: "",
+            ..run_on_input(&ms, &[], "USER#alex", true)
+        });
+        assert!(!bulk.options[4].disabled);
+    }
+
+    #[test]
+    fn a_member_sees_only_their_own_machines_and_without_one_the_default_only() {
+        let ms = [
+            mac("dev-mine", "USER#alex", "MacBook Pro", "Alex Kim", &[]),
+            mac(
+                "dev-sam",
+                "USER#sam",
+                "Mac Studio",
+                "Sam Lee",
+                &[WorkKind::Security],
+            ),
+        ];
+        let r = run_on(&run_on_input(&ms, &[], "USER#alex", false));
+        assert!(r.can_choose);
+        assert_eq!(
+            r.options
+                .iter()
+                .map(|o| o.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cloud", "machine:dev-mine"]
+        );
+        // Their own machine still needs the kind turned on there.
+        assert!(r.options[1].disabled);
+        assert_eq!(
+            r.options[1].why,
+            "You haven't allowed security fixes on this MacBook Pro"
+        );
+        // Their own machine, held back only by consent: allowed from the menu.
+        assert!(r.options[1].can_allow);
+        let none = run_on(&run_on_input(&ms, &[], "USER#robin", false));
+        assert!(!none.can_choose);
+        assert_eq!(none.options.len(), 1);
+        assert!(none.options[0].default);
+        // Runs on machines off for the team: the cloud only, for anyone.
+        let off = run_on(&RunOnInput {
+            local_runs_on: false,
+            ..run_on_input(&ms, &[], "USER#alex", true)
+        });
+        assert!(!off.can_choose);
+        assert_eq!(off.default, "cloud");
+    }
+
+    #[test]
+    fn the_default_is_what_the_teams_row_picks() {
+        let ms = [mac(
+            "dev-sam",
+            "USER#sam",
+            "Mac Studio",
+            "Sam Lee",
+            &[WorkKind::Security],
+        )];
+        let routes = [KindRoute {
+            kind: Some(WorkKind::Security),
+            place: Place::Machine,
+            device_id: "dev-sam".into(),
+            ..Default::default()
+        }];
+        let admin = run_on(&run_on_input(&ms, &routes, "USER#alex", true));
+        assert_eq!(admin.default, "machine:dev-sam");
+        assert_eq!(admin.default_label, "Sam's Mac Studio");
+        assert!(admin.options.iter().find(|o| o.default).unwrap().value == "machine:dev-sam");
+        // Someone who can't pick still sees where it goes.
+        let member = run_on(&run_on_input(&ms, &routes, "USER#robin", false));
+        assert_eq!(member.options.len(), 1);
+        assert_eq!(member.options[0].label, "Sam's Mac Studio");
+        // CI fixes go where the run started unless the row names a machine.
+        let ci = run_on(&RunOnInput {
+            kind: WorkKind::CiAndReview,
+            ..run_on_input(&ms, &[], "USER#alex", true)
+        });
+        assert_eq!(ci.default, "assignee");
+        assert_eq!(ci.options[0].label, "Where the run started");
+    }
+
+    #[test]
+    fn names_read_as_people_say_them() {
+        assert_eq!(first_name("Priya Raman"), "Priya");
+        assert_eq!(first_name("priya-raman"), "Priya");
+        assert_eq!(first_name(""), "");
+        assert_eq!(
+            machine_words("priya-raman", "Priya's MacBook"),
+            "Priya's MacBook"
+        );
+        assert_eq!(machine_words("Sam Lee", "Mac Studio"), "Sam's Mac Studio");
+        let ms = [
+            mac(
+                "dev-priya",
+                "USER#priya",
+                "Priya's MacBook",
+                "priya-raman",
+                &[],
+            ),
+            mac("dev-mine", "USER#alex", "Mac", "Alex Kim", &[]),
+        ];
+        let r = run_on(&RunOnInput {
+            kind: WorkKind::Alert,
+            ..run_on_input(&ms, &[], "USER#alex", true)
+        });
+        let why: Vec<(&str, bool)> = r.options[1..]
+            .iter()
+            .map(|o| (o.why.as_str(), o.can_allow))
+            .collect();
+        assert_eq!(
+            why,
+            vec![
+                ("You haven't allowed alerts on this Mac", true),
+                ("Priya hasn't allowed alerts on Priya's MacBook", false),
+            ]
+        );
     }
 }

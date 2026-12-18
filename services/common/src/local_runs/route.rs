@@ -77,6 +77,11 @@ pub struct Input<'a> {
     pub assignee_name: &'a str,
     /// The assignee as a linked member; `None` when unassigned or unlinked.
     pub assignee: Option<Assignee>,
+    /// Why the tracker's assignee isn't a member when somebody's link names
+    /// their account but it isn't settled
+    /// ([`RouteReason::JiraLinkContested`], [`RouteReason::JiraNameMismatch`]);
+    /// `None` reads as [`RouteReason::Unassigned`].
+    pub unlinked: Option<RouteReason>,
     pub settings: Option<&'a PersonSettings>,
     pub machines: &'a [Machine],
     pub over: Option<Override>,
@@ -169,6 +174,17 @@ pub fn assigned_by(route: &str) -> Option<&str> {
     rest.strip_prefix(':').map(str::trim)
 }
 
+/// The route reason a run carries for its assignee's unsettled Jira link
+/// (`TicketMessage::assignee_link`, as `foryou::AssigneeStanding::problem`
+/// words it).
+pub fn unlinked_reason(assignee_link: Option<&str>) -> Option<RouteReason> {
+    match assignee_link? {
+        crate::foryou::ASSIGNEE_CONTESTED => Some(RouteReason::JiraLinkContested),
+        crate::foryou::ASSIGNEE_NAME_MISMATCH => Some(RouteReason::JiraNameMismatch),
+        _ => None,
+    }
+}
+
 /// The one-off route of a run, as the hand-off after its plan takes it:
 /// a choice made on the run page while it planned (`choice`: the cloud from
 /// anyone, the machine only from the assignee), else the give's (`given`:
@@ -193,6 +209,46 @@ pub fn run_override(
     }
 }
 
+/// The run record's field for the ticket's assignee as a member, as the
+/// run started.
+pub const FIELD_ASSIGNEE: &str = "route_assignee";
+/// The run record's field for [`crate::messages::TicketMessage::assignee_link`].
+pub const FIELD_ASSIGNEE_LINK: &str = "route_assignee_link";
+/// The run record's field for the give's one-off route.
+pub const FIELD_OVERRIDE: &str = "route_override";
+/// The run record's field for the tracker's account the ticket is assigned
+/// to.
+pub const FIELD_ASSIGNEE_ACCOUNT: &str = "route_assignee_account";
+
+/// What a run's record keeps of how its ticket routes (the assignee, an
+/// unsettled link, the give's one-off route), so the run an answer or a
+/// Retry starts routes as this one did ([`carry_route`]).
+pub fn carried_fields(m: &crate::messages::TicketMessage) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    for (k, v) in [
+        (FIELD_ASSIGNEE, &m.assignee_id),
+        (FIELD_ASSIGNEE_ACCOUNT, &m.assignee_account),
+        (FIELD_ASSIGNEE_LINK, &m.assignee_link),
+        (FIELD_OVERRIDE, &m.route_override),
+    ] {
+        if let Some(v) = v.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            out.push((k, v.to_string()));
+        }
+    }
+    out
+}
+
+/// Puts back on `m` how the run whose record reads `field` routed: the
+/// assignee (the hand-off's `assignee_id` for runs from before the record
+/// kept it), an unsettled link, and the one-off route.
+pub fn carry_route(m: &mut crate::messages::TicketMessage, field: impl Fn(&str) -> String) {
+    let some = |v: String| Some(v.trim().to_string()).filter(|v| !v.is_empty());
+    m.assignee_id = some(field(FIELD_ASSIGNEE)).or_else(|| some(field("assignee_id")));
+    m.assignee_account = some(field(FIELD_ASSIGNEE_ACCOUNT));
+    m.assignee_link = some(field(FIELD_ASSIGNEE_LINK)).filter(|_| m.assignee_id.is_none());
+    m.route_override = some(field(FIELD_OVERRIDE));
+}
+
 /// The decision.
 pub fn decide(i: &Input<'_>) -> Decision {
     use WhereWhy as W;
@@ -211,7 +267,10 @@ pub fn decide(i: &Input<'_>) -> Decision {
         return Decision::cloud(RouteReason::PolicyDenied, W::LocalRunsOff);
     }
     let Some(who) = &i.assignee else {
-        return Decision::cloud(RouteReason::Unassigned, W::NotAssigned);
+        return match i.unlinked {
+            Some(r) => Decision::cloud(r, WhereWhy::of_reason(r)),
+            None => Decision::cloud(RouteReason::Unassigned, W::NotAssigned),
+        };
     };
     let denied = if !policy.repo_allowed(i.repo) {
         Some(W::TeamCloudRepo)
@@ -403,6 +462,60 @@ mod tests {
     }
 
     #[test]
+    fn a_runs_route_is_kept_on_its_record_and_put_back_on_the_next_run() {
+        let first = crate::messages::TicketMessage {
+            assignee_id: Some("USER#priya".into()),
+            route_override: Some("local".into()),
+            ..Default::default()
+        };
+        let kept: std::collections::HashMap<&str, String> =
+            carried_fields(&first).into_iter().collect();
+        assert_eq!(
+            kept,
+            [
+                (FIELD_ASSIGNEE, "USER#priya".to_string()),
+                (FIELD_OVERRIDE, "local".to_string())
+            ]
+            .into_iter()
+            .collect()
+        );
+        let mut next = crate::messages::TicketMessage::default();
+        carry_route(&mut next, |k| kept.get(k).cloned().unwrap_or_default());
+        assert_eq!(
+            (
+                next.assignee_id.as_deref(),
+                next.assignee_link.as_deref(),
+                next.route_override.as_deref()
+            ),
+            (Some("USER#priya"), None, Some("local"))
+        );
+        // A run from before the record kept it: the hand-off's assignee.
+        let mut old = crate::messages::TicketMessage::default();
+        carry_route(&mut old, |k| {
+            if k == "assignee_id" {
+                "USER#priya".into()
+            } else {
+                String::new()
+            }
+        });
+        assert_eq!(old.assignee_id.as_deref(), Some("USER#priya"));
+        // An unsettled link is carried while nobody is the member.
+        let contested = crate::messages::TicketMessage {
+            assignee_link: Some(crate::foryou::ASSIGNEE_CONTESTED.into()),
+            ..Default::default()
+        };
+        let kept: std::collections::HashMap<&str, String> =
+            carried_fields(&contested).into_iter().collect();
+        let mut next = crate::messages::TicketMessage::default();
+        carry_route(&mut next, |k| kept.get(k).cloned().unwrap_or_default());
+        assert_eq!(
+            next.assignee_link.as_deref(),
+            Some(crate::foryou::ASSIGNEE_CONTESTED)
+        );
+        assert_eq!(next.assignee_id, None);
+    }
+
+    #[test]
     fn everything_else_is_the_cloud_with_its_reason() {
         let (p, s) = (policy(), settings());
         let ms = [machine("d", 5)];
@@ -415,6 +528,14 @@ mod tests {
         let mut i = input(&p, &s, &ms);
         i.assignee = None;
         assert_eq!(decide(&i).reason, RouteReason::Unassigned);
+        // Somebody's link names the account but isn't settled: the run
+        // says which, so the run page can show what settles it.
+        i.unlinked = unlinked_reason(Some(crate::foryou::ASSIGNEE_CONTESTED));
+        assert_eq!(decide(&i).reason, RouteReason::JiraLinkContested);
+        i.unlinked = unlinked_reason(Some(crate::foryou::ASSIGNEE_NAME_MISMATCH));
+        assert_eq!(decide(&i).reason, RouteReason::JiraNameMismatch);
+        assert_eq!(unlinked_reason(Some("anything else")), None);
+        assert_eq!(unlinked_reason(None), None);
         let mut i = input(&p, &s, &ms);
         i.assignee_name = "CoderHelm";
         assert_eq!(decide(&i).reason, RouteReason::CoderhelmAssignee);
