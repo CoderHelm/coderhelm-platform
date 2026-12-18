@@ -814,10 +814,42 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     // round lasts, and a production-looking setting stops the round here
     // (`secrets`, `prodguard`).
     let claude_env = profile::claude_env(&ctx.cfg);
-    let pairs = crate::secrets::collect(
+    // "Use my MCP servers": the person's own servers on for this repo here,
+    // written to the run's own file. Their settings' values join the
+    // round's held secrets and its production check below.
+    let mine = {
+        let mut clones: Vec<(String, PathBuf)> = Vec::new();
+        if let (Some(t), true) = (&theirs, theirs_ok) {
+            clones.push((b.repo.clone(), t.clone()));
+        }
+        for c in crate::own_mcp::known_clones(&ctx.person.projects) {
+            if c.0.eq_ignore_ascii_case(&b.repo) && !clones.contains(&c) {
+                clones.push(c);
+            }
+        }
+        let full = ready.full_env.clone();
+        let env = move |k: &str| {
+            full.iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.clone())
+                .or_else(|| std::env::var(k).ok())
+        };
+        crate::own_mcp::for_run(&crate::own_mcp::RunInput {
+            run_dir: &run_dir,
+            repo: &b.repo,
+            clones,
+            choices: &ctx.person.mcp,
+            always: &ctx.person.allowed_tools,
+            policy: &ctx.team.own_mcp,
+            safe: &ctx.cfg.safe_env,
+            env: &env,
+        })
+    };
+    let mut pairs = crate::secrets::collect(
         &worktree,
         &crate::project::guarded_env(&claude_env, &ready.full_env),
     );
+    pairs.extend(mine.pairs.iter().cloned());
     let _held = crate::secrets::Held::new(&c.run_id, pairs.clone());
     let risks = crate::prodguard::risks(&pairs, &b.repo, &ctx.cfg.safe_env);
     if let Some(first) = risks.first() {
@@ -907,7 +939,15 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     let own_pick = if plan_round {
         Default::default()
     } else {
-        ctx.person.setup.get(&b.repo).cloned().unwrap_or_default()
+        ctx.person
+            .setup
+            .get(&b.repo)
+            .cloned()
+            .map(|mut p| {
+                p.mcp.clear();
+                p
+            })
+            .unwrap_or_default()
     };
     let own = if own_pick.is_empty() {
         setup::Mirrored::default()
@@ -931,6 +971,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         if !own_pick.is_empty() {
             own.apply(&mut s);
         }
+        mine.apply(&mut s);
         crate::project::apply_settings(&mut s, &worktree, &ready);
         // Permission asks: what the rules don't settle is put to the
         // person, with their own hosts for this repository allowed.
@@ -1081,7 +1122,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         let mut cmd = Command::new(&bin);
         cmd.args(args);
         if !plan_round {
-            cmd.args(own.args());
+            cmd.args(own.args()).args(mine.args());
         }
         cmd.current_dir(&cwd)
             .env_clear()
@@ -1586,10 +1627,15 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             review::ReviewEnd::Reviewed(r) => Some(r),
             review::ReviewEnd::Skipped(_) => None,
         },
-        Some(&own_usage.settle(runner_api::setup::SetupUsed {
-            toolchain_install: toolchains_installed,
-            project: Some(ready.used.clone()),
-            ..own.used.clone()
+        Some(&own_usage.settle({
+            let mut used = runner_api::setup::SetupUsed {
+                toolchain_install: toolchains_installed,
+                project: Some(ready.used.clone()),
+                ..own.used.clone()
+            };
+            used.mcp.extend(mine.used.iter().cloned());
+            used.dropped.extend(mine.dropped.iter().cloned());
+            used
         })),
     );
     let mut evidence_sent = false;

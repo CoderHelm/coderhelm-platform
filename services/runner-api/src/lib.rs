@@ -31,6 +31,8 @@
 //! - [`review`]: the local self-review before upload (advisory).
 //! - [`setup`]: "Use my setup", the parts of a person's own Claude setup
 //!   a run may use.
+//! - [`own_mcp`]: "Use my MCP servers", the person's own MCP servers in
+//!   runs on their machine.
 //! - [`evidence`]: typed evidence a machine sends back, never a pass.
 //! - [`repro`]: the brief a CI fix round reproduces the failing check from.
 //! - [`choices`]: the choices `coderhelm setup` asks and Your machine
@@ -54,6 +56,7 @@ pub mod evidence;
 pub mod handed;
 pub mod machines;
 pub mod notify;
+pub mod own_mcp;
 pub mod paths;
 pub mod plan_here;
 pub mod policy;

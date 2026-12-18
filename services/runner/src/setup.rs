@@ -928,6 +928,19 @@ impl Usage {
                     .copied()
                     .unwrap_or(0);
             }
+            // The person's own servers: every tool the round called.
+            let prefix = format!("mcp__{}__", m.server);
+            for (name, n) in &self.calls {
+                if let Some(tool) = name.strip_prefix(&prefix) {
+                    if su::server_name_ok(tool) && !m.tools.iter().any(|t| t.name == tool) {
+                        m.tools.push(UsedTool {
+                            name: tool.to_string(),
+                            calls: *n,
+                        });
+                    }
+                }
+            }
+            m.tools.truncate(50);
             keep.push(m);
         }
         used.mcp = keep;

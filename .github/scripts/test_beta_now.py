@@ -138,7 +138,8 @@ class Waiting(unittest.TestCase):
         self.assertNotIn("needs", jobs["lambdas"])
         self.assertEqual(jobs["rust-lint"]["needs"], "lambdas")
         self.assertEqual(jobs["rust-test"]["needs"], "rust-lint")
-        self.assertEqual(jobs["install-e2e"]["needs"], "rust-test")
+        # The Linux install test restores the gateway leg's cache: no job of its own.
+        self.assertNotIn("install-e2e", jobs)
         self.assertEqual(jobs["rust-test"]["strategy"]["max-parallel"], 2)
 
 

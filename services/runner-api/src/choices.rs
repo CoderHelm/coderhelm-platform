@@ -144,6 +144,13 @@ pub struct ChoicesPatch {
     /// Repositories to take off the picked list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remove_repos: Vec<String>,
+    /// "Use my MCP servers": servers to turn on or off on the calling
+    /// machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<crate::own_mcp::McpChoice>,
+    /// Servers to put back to their default on the calling machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_reset: Vec<String>,
 }
 
 /// A repository name as `owner/name`.
@@ -204,11 +211,23 @@ impl ChoicesPatch {
         {
             return Some("Repositories are written as owner/name.");
         }
+        if self.mcp.len() + self.mcp_reset.len() > 100
+            || self
+                .mcp
+                .iter()
+                .map(|c| &c.server)
+                .chain(&self.mcp_reset)
+                .any(|n| !crate::own_mcp::server_name_ok(n))
+        {
+            return Some(
+                "MCP server names are letters, digits, - and _, as Claude Code names them.",
+            );
+        }
         None
     }
 
-    /// Changes `set` as the machine `device` asked (its "Run team work
-    /// here" included).
+    /// Changes `set` as the machine `device` asked: its "Run team work
+    /// here" and its "Use my MCP servers" choices included.
     pub fn apply_on(&self, set: &mut PersonSettings, device: &str) {
         // The plan folder is this machine's own too.
         self.apply_for(set, device);
@@ -221,6 +240,20 @@ impl ChoicesPatch {
             } else {
                 set.team_work.insert(device.to_string(), k);
             }
+        }
+        if self.mcp.is_empty() && self.mcp_reset.is_empty() {
+            return;
+        }
+        let list = set.mcp.entry(device.to_string()).or_default();
+        for c in &self.mcp {
+            match list.iter_mut().find(|x| x.server == c.server) {
+                Some(x) => x.on = c.on,
+                None => list.push(c.clone()),
+            }
+        }
+        list.retain(|x| !self.mcp_reset.contains(&x.server));
+        if list.is_empty() {
+            set.mcp.remove(device);
         }
     }
 
@@ -311,7 +344,7 @@ pub fn model_ok(v: &str) -> bool {
 
 /// `POST /api/runner/settings`: the choices after the patch, and what the
 /// runner needs to suggest repositories.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RunnerSettings {
     pub choices: Choices,
@@ -325,6 +358,12 @@ pub struct RunnerSettings {
     /// The machine's settings page on the dashboard.
     #[serde(default)]
     pub link: String,
+    /// "Use my MCP servers": the person's on and off for this machine.
+    #[serde(default)]
+    pub mcp: Vec<crate::own_mcp::McpChoice>,
+    /// The team's bounds on them.
+    #[serde(default)]
+    pub own_mcp: crate::own_mcp::OwnMcpPolicy,
 }
 
 /// What kind of value a setting takes.
@@ -600,6 +639,8 @@ pub fn diff(from: &Choices, to: &Choices) -> ChoicesPatch {
             .filter(|r| !to.repos.iter().any(|x| x.eq_ignore_ascii_case(r)))
             .cloned()
             .collect(),
+        mcp: Vec::new(),
+        mcp_reset: Vec::new(),
     }
 }
 

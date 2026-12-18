@@ -506,7 +506,29 @@ enum Edit {
     /// A gitignored `.env.local` in the run's copy (as the person's setup
     /// brings it), whose token Claude copies into the code and a note.
     PlantedSecret,
+    /// The person's own MCP servers in `~/.claude.json`: a read-only stub
+    /// server (its key in its own settings) and a database server. Claude
+    /// calls a read tool three times and asks for one not marked read only.
+    OwnMcp,
 }
+
+/// The key in the stub MCP server's own settings: no known shape, so only
+/// the runner's hiding by value can keep it in.
+const MCP_KEY: &str = "lantern-quartz-8812-moss";
+
+/// A stand-in MCP server: answers `initialize` and `tools/list` (one tool
+/// marked read only, one not) and notes that it started with its key from
+/// the person's settings. (A server with a tool marked destructive is off
+/// by default; `runner/src/own_mcp.rs` tests that.)
+const STUB_MCP: &str = r#"#!/bin/sh
+[ "$STUB_MCP_KEY" = "lantern-quartz-8812-moss" ] && echo started-with-key >> "$STUB_MCP_LOG"
+while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"stacks","version":"1"}}}' ;;
+    *'"id":2'*) echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"describe_stacks","annotations":{"readOnlyHint":true}},{"name":"delete_stack"}]}}' ;;
+  esac
+done
+"#;
 
 /// The token in the planted `.env.local`: no known shape, so only the
 /// runner's hiding by value can keep it in.
@@ -759,12 +781,22 @@ impl World {
                 "the recorded stream still carries {s}"
             );
         }
+        if matches!(edit, Edit::OwnMcp) {
+            let server = self.scratch.0.join("stacks-mcp");
+            write_exec(&server, STUB_MCP);
+            let cj = json!({"mcpServers": {
+                "aws-readonly": {"command": server.to_string_lossy(), "args": [],
+                    "env": {"STUB_MCP_KEY": MCP_KEY, "STUB_MCP_LOG": self.out().join("server.log").to_string_lossy()}},
+                "orders-db": {"command": server.to_string_lossy(), "args": ["--db"]}
+            }});
+            std::fs::write(self.home().join(".claude.json"), cj.to_string()).unwrap();
+        }
         let task = match edit {
             Edit::PlanRound => "plan",
             _ => "t1",
         };
         let workflow = match edit {
-            Edit::Plan | Edit::PlanRound => "",
+            Edit::Plan | Edit::PlanRound | Edit::OwnMcp => "",
             Edit::PlantedSecret => {
                 "tok=$(sed -n 's/^PAYMENTS_TOKEN=//p' .env.local)\nprintf '%s\\n' \"export const paymentsToken = '$tok';\" > src/address/payments.ts\n"
             }
@@ -772,7 +804,7 @@ impl World {
                 "mkdir -p .github/workflows\nprintf '%s\\n' 'name: deploy' 'on: push' 'jobs: {}' > .github/workflows/x.yml\n"
             }
         };
-        let rpc = [
+        let mut rpc = vec![
             json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
                 "protocolVersion": "2025-06-18", "capabilities": {},
                 "clientInfo": {"name": "claude-code", "version": "2.1.400"}}}),
@@ -786,11 +818,29 @@ impl World {
                 Edit::PlantedSecret => format!("The postcode is kept; payments use {PLANTED}"),
                 _ => "The postcode is kept".to_string(),
             }}}}),
-        ]
-        .iter()
-        .map(|m| sh_quote(&m.to_string()))
-        .collect::<Vec<_>>()
-        .join(" \\\n  ");
+        ];
+        if matches!(edit, Edit::OwnMcp) {
+            // Claude Code puts a tool the rules don't allow to the prompt.
+            rpc.push(
+                json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "permission_prompt", "arguments": {
+                    "tool_name": "mcp__aws-readonly__delete_stack",
+                    "input": {"StackName": "checkout-preview"}}}}),
+            );
+        }
+        let calls = if matches!(edit, Edit::OwnMcp) {
+            let line = json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "toolu_own", "name": "mcp__aws-readonly__describe_stacks", "input": {}}]}})
+            .to_string();
+            format!("printf '%s\\n' {q} {q} {q}\n", q = sh_quote(&line))
+        } else {
+            String::new()
+        };
+        let rpc = rpc
+            .iter()
+            .map(|m| sh_quote(&m.to_string()))
+            .collect::<Vec<_>>()
+            .join(" \\\n  ");
         let out = sh_quote(&self.out().to_string_lossy());
         let script = format!(
             r#"#!/bin/sh
@@ -831,11 +881,18 @@ env > "$out/env.txt"
 printf '%s\n' "$@" > "$out/args.txt"
 mcp=''
 prev=''
+settings=''
+mine=''
 for a in "$@"; do
-  if [ "$prev" = "--mcp-config" ]; then mcp="$a"; fi
+  if [ "$prev" = "--mcp-config" ]; then
+    if [ -z "$mcp" ]; then mcp="$a"; else mine="$a"; fi
+  fi
+  if [ "$prev" = "--settings" ]; then settings="$a"; fi
   prev="$a"
 done
 cp "$mcp" "$out/mcp.json"
+cp "$settings" "$out/settings.json"
+if [ -n "$mine" ]; then cp "$mine" "$out/mcp-mine.json"; fi
 cat > "$out/prompt.txt"
 cmd=$(sed -n 's/.*"command":"\([^"]*\)".*/\1/p' "$mcp")
 run=$(sed -n 's/.*"--run","\([^"]*\)".*/\1/p' "$mcp")
@@ -846,7 +903,7 @@ printf '%s\n' \
 mkdir -p src/address
 printf '%s\n' 'export function Form(props) {{' '  const postcode = props.postcode;' '  return postcode;' '}}' > src/address/Form.tsx
 printf '%s\n' 'export const keepPostcode = true;' > src/address/postcode.ts
-{workflow}cat {fixture}
+{workflow}{calls}cat {fixture}
 exit 0
 "#,
             fixture = sh_quote(&fixture.to_string_lossy()),
@@ -1761,6 +1818,142 @@ async fn a_planted_secret_never_reaches_the_server() {
         copy.join("src/address/payments.ts").is_file(),
         "the copy stays on the machine"
     );
+}
+
+/// "Use my MCP servers", with the real runner: the person's read-only
+/// server is found in `~/.claude.json` and handed to Claude in a second MCP
+/// file with its own settings, its read tool allowed and nothing else; the
+/// database server stays off by default; a tool not marked read only (a
+/// delete) becomes an ask
+/// the person denies on the run page; the run's evidence names the server
+/// and its calls; and the server's key never leaves the machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_persons_own_mcp_servers_reach_the_run_and_a_writing_tool_asks() {
+    require_runner();
+    let w = World::new("ownmcp", "run_415", Edit::OwnMcp).await;
+    w.setup().await;
+    // The person answers on the run page: Deny.
+    let t = w.tables();
+    let run = w.run_id.clone();
+    let server = w.server.clone();
+    let cookie = w.session_cookie();
+    let answered = tokio::spawn(async move {
+        let key = Tables::blob_key(TEAM, &run, 0, "asks");
+        for _ in 0..1500 {
+            if let Ok(Some(list)) = t.blob::<runner_api::asks::AskList>(&key).await {
+                if let Some(a) = list.asks.first() {
+                    let r = reqwest::Client::new()
+                        .post(format!("{server}/api/runs/{run}/local/asks/{}", a.ask_id))
+                        .header(header::COOKIE, &cookie)
+                        .header("x-forwarded-for", "203.0.113.9")
+                        .json(&json!({"answer": "deny"}))
+                        .send()
+                        .await
+                        .expect("the answer was sent");
+                    assert!(r.status().is_success(), "Priya's deny: {}", r.status());
+                    return Some(a.clone());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        None
+    });
+    let states = w.daemon_once().await;
+    assert!(
+        position(&states, "running").is_some(),
+        "the run ran: {states:?}\n{}",
+        w.dump()
+    );
+    let ask = answered
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("no ask arrived\n{}", w.dump()));
+    assert_eq!(ask.kind, runner_api::asks::AskKind::Tool);
+    assert_eq!(
+        ask.subject,
+        "aws-readonly/delete_stack {\"StackName\":\"checkout-preview\"}"
+    );
+    assert!(ask.can_always);
+    let answers = std::fs::read_to_string(w.out().join("mcp_answers.txt")).unwrap();
+    assert!(
+        answers.contains("\"id\":4") && answers.contains("deny"),
+        "Claude was told no: {answers}"
+    );
+
+    // Claude got the person's server in a second file, with its own
+    // settings (on the machine only), and not the database server.
+    let args = std::fs::read_to_string(w.out().join("args.txt")).unwrap();
+    assert_eq!(
+        args.lines().filter(|a| *a == "--mcp-config").count(),
+        2,
+        "{args}"
+    );
+    let mine: Value = serde_json::from_str(
+        &std::fs::read_to_string(w.out().join("mcp-mine.json"))
+            .unwrap_or_else(|_| panic!("no second MCP file\n{}", w.dump())),
+    )
+    .unwrap();
+    let servers = mine["mcpServers"].as_object().unwrap();
+    assert_eq!(
+        servers.keys().collect::<Vec<_>>(),
+        vec!["aws-readonly"],
+        "{mine}"
+    );
+    assert_eq!(servers["aws-readonly"]["env"]["STUB_MCP_KEY"], MCP_KEY);
+    let settings: Value =
+        serde_json::from_str(&std::fs::read_to_string(w.out().join("settings.json")).unwrap())
+            .unwrap();
+    let allow = settings["permissions"]["allow"].to_string();
+    assert!(
+        allow.contains("mcp__aws-readonly__describe_stacks"),
+        "{allow}"
+    );
+    assert!(!allow.contains("delete_stack"), "{allow}");
+    assert!(!allow.contains("orders-db"), "{allow}");
+    assert_eq!(settings["disableAllHooks"], true);
+    // The server started with the person's own key, on the machine.
+    let log = std::fs::read_to_string(w.out().join("server.log")).unwrap_or_default();
+    assert!(log.contains("started-with-key"), "{log}");
+
+    // The run's evidence names the server and its calls.
+    let ev: Value = w
+        .tables()
+        .blob(&Tables::blob_key(TEAM, &w.run_id, 1, "evidence"))
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("no evidence\n{}", w.dump()));
+    let used = ev["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(runner_api::setup::from_item)
+        .unwrap_or_else(|| panic!("no setup_used item: {ev}"));
+    assert_eq!(used.mcp.len(), 1, "{used:?}");
+    assert_eq!(used.mcp[0].server, "aws-readonly");
+    assert_eq!(
+        used.mcp[0].tools,
+        vec![runner_api::setup::UsedTool {
+            name: "describe_stacks".into(),
+            calls: 3
+        }]
+    );
+    assert!(used
+        .unverified_line("Priya Raman")
+        .unwrap()
+        .contains("the aws-readonly MCP server (3 calls)"));
+
+    // The key and the server's command never left the machine.
+    let bodies = w.wire.lock().unwrap().bodies.clone();
+    let stub = w.scratch.0.join("stacks-mcp").to_string_lossy().to_string();
+    for b in &bodies {
+        assert!(!b.contains(MCP_KEY), "a request carried the key: {b}");
+        assert!(
+            !b.contains(&stub),
+            "a request carried the server's command: {b}"
+        );
+    }
+    let stored = w.stored_on_the_server().await;
+    assert!(!stored.contains(MCP_KEY), "CoderHelm stored the key");
 }
 
 // ── The install command, as a person runs it ─────────────────────────────

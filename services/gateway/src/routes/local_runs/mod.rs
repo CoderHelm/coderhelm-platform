@@ -280,6 +280,7 @@ impl Team {
             min_runner_version: p.min_runner_version.clone(),
             allowed_auth: p.allowed_auth.clone(),
             own_setup: p.own_setup.clone(),
+            own_mcp: p.own_mcp.clone(),
         }
     }
 }

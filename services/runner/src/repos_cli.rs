@@ -169,6 +169,21 @@ pub struct Screen {
     /// The person asked to change where plans run: setup asks for the
     /// folder next.
     pub folder_wanted: bool,
+    /// "Use my MCP servers": each server, on or off now, and whether the
+    /// team keeps it off.
+    pub mcp: Vec<McpRow>,
+}
+
+/// One of the person's MCP servers on the setup screen.
+#[derive(Debug, Clone)]
+pub struct McpRow {
+    pub name: String,
+    pub on: bool,
+    /// On or off before this screen.
+    pub was: bool,
+    pub why: String,
+    /// The team keeps it off; it can't be turned on here.
+    pub locked: bool,
 }
 
 /// The choices setup shows, with their letters.
@@ -215,6 +230,7 @@ impl Screen {
             others,
             choices,
             said: String::new(),
+            mcp: Vec::new(),
             folder_wanted: false,
         }
     }
@@ -263,6 +279,42 @@ impl Screen {
         }
     }
 
+    /// The person's MCP servers, each as it is now (their choice, else its
+    /// default; the team's bounds win).
+    pub fn with_mcp(
+        mut self,
+        inv: &runner_api::own_mcp::OwnMcpInventory,
+        chosen: &[runner_api::own_mcp::McpChoice],
+        policy: &runner_api::own_mcp::OwnMcpPolicy,
+    ) -> Screen {
+        for srv in &inv.servers {
+            if self.mcp.iter().any(|r| r.name == srv.name) {
+                continue;
+            }
+            let (on, why) = runner_api::own_mcp::decide(srv, chosen, policy);
+            self.mcp.push(McpRow {
+                name: srv.name.clone(),
+                on,
+                was: on,
+                why,
+                locked: policy.refuses(&srv.name).is_some(),
+            });
+        }
+        self
+    }
+
+    /// The servers whose switch this screen changed.
+    pub fn mcp_changes(&self) -> Vec<runner_api::own_mcp::McpChoice> {
+        self.mcp
+            .iter()
+            .filter(|r| r.on != r.was && !r.locked)
+            .map(|r| runner_api::own_mcp::McpChoice {
+                server: r.name.clone(),
+                on: r.on,
+            })
+            .collect()
+    }
+
     /// The repos picked after this screen (empty: every repo).
     pub fn repos(&self) -> Vec<String> {
         let mut out = self.kept.clone();
@@ -291,6 +343,25 @@ impl Screen {
             .split(|c: char| c == ',' || c.is_whitespace())
             .filter(|t| !t.is_empty())
         {
+            if let Some(n) = tok
+                .strip_prefix(['m', 'M'])
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                match self.mcp.get_mut(n.wrapping_sub(1)) {
+                    Some(r) if r.locked => said.push(format!("{}: {}.", r.name, r.why)),
+                    Some(r) => {
+                        r.on = !r.on;
+                        r.why = if r.on {
+                            "you turned it on".into()
+                        } else {
+                            "you turned it off".into()
+                        };
+                        changed = true;
+                    }
+                    None => said.push(format!("There's no MCP server m{n}.")),
+                }
+                continue;
+            }
             if let Ok(n) = tok.parse::<usize>() {
                 if (1..=self.picked.len()).contains(&n) {
                     self.picked[n - 1] = !self.picked[n - 1];
@@ -402,6 +473,27 @@ impl Screen {
                 "      Team work: {}\n",
                 runner_api::team_work::NOTICE
             ));
+        }
+        if !self.mcp.is_empty() {
+            s.push_str(&format!(
+                "\nYour MCP servers in runs on this {mac} (m and a number turns one on or off):\n"
+            ));
+            let w = self
+                .mcp
+                .iter()
+                .map(|r| r.name.chars().count())
+                .max()
+                .unwrap_or(0);
+            for (i, r) in self.mcp.iter().enumerate() {
+                s.push_str(&format!(
+                    "  {:>3} [{}] {:<w$}  {}\n",
+                    format!("m{}", i + 1),
+                    if r.on { "x" } else { " " },
+                    r.name,
+                    r.why,
+                ));
+            }
+            s.push_str("        Tools marked read only run; every other tool asks you first.\n");
         }
         s
     }
@@ -555,6 +647,20 @@ pub fn setup_screen(
         }
     }
     let mut screen = Screen::new(&rs, found, !cfg.choices_seen, this_machine_slots());
+    if rs.own_mcp.on {
+        let mut clones: Vec<(String, PathBuf)> = screen
+            .found
+            .iter()
+            .map(|f| (f.repo.clone(), f.dir.clone()))
+            .collect();
+        for c in crate::own_mcp::known_clones(confirmed) {
+            if !clones.contains(&c) {
+                clones.push(c);
+            }
+        }
+        let inv = crate::own_mcp::inventory(&clones, &cfg.safe_env, &rs.own_mcp);
+        screen = screen.with_mcp(&inv, &rs.mcp, &rs.own_mcp);
+    }
     println!();
     print!("{}", screen.render(mac));
     if asking {
@@ -576,7 +682,8 @@ pub fn setup_screen(
         }
     }
     let want = screen.result();
-    let patch = choices::diff(&rs.choices, &want);
+    let mut patch = choices::diff(&rs.choices, &want);
+    patch.mcp = screen.mcp_changes();
     let saved = if patch.is_empty() {
         rs.clone()
     } else {
@@ -653,7 +760,7 @@ pub fn said(e: &ApiError, again: &str) -> String {
 
 // ── Commands ───────────────────────────────────────────────────────────
 
-fn connected() -> Result<(home::Config, Api), i32> {
+pub(crate) fn connected() -> Result<(home::Config, Api), i32> {
     let cfg = home::Config::load();
     if !cfg.enrolled() {
         eprintln!("This machine isn't connected yet. Run: coderhelm setup");
@@ -676,7 +783,7 @@ fn words(args: &[String]) -> Vec<&String> {
     args.iter().filter(|a| !a.starts_with('-')).collect()
 }
 
-fn print_json<T: serde::Serialize>(v: &T) {
+pub(crate) fn print_json<T: serde::Serialize>(v: &T) {
     println!(
         "{}",
         serde_json::to_string_pretty(v).unwrap_or_else(|_| "{}".into())
@@ -1044,6 +1151,15 @@ pub fn settings(args: &[String]) -> i32 {
                 }
             }
         }
+        Some("mcp") => {
+            let rest: Vec<String> = args
+                .iter()
+                .skip_while(|a| a.as_str() != "mcp")
+                .skip(1)
+                .cloned()
+                .collect();
+            return crate::own_mcp::settings_cmd(&rest);
+        }
         Some("get") => {
             let Some(k) = w.get(1) else {
                 eprintln!("coderhelm settings get <setting>, for example: coderhelm settings get keep-awake");
@@ -1284,6 +1400,7 @@ mod tests {
             version: 3,
             team_repos: team.iter().map(|s| s.to_string()).collect(),
             link: "https://app.coderhelm.example/machine/settings?id=d1".into(),
+            ..Default::default()
         }
     }
 
@@ -1339,6 +1456,70 @@ mod tests {
         let out = s.result();
         assert!(out.on && out.keep_awake && out.low_priority && out.notifications);
         assert!(!out.accept_voyage_items);
+    }
+
+    #[test]
+    fn mcp_servers_show_on_the_screen_with_their_defaults_and_m_turns_one() {
+        use runner_api::own_mcp::{
+            McpScope, McpTransport, OwnMcpInventory, OwnMcpPolicy, OwnServer,
+        };
+        let srv = |name: &str, on: bool, why: &str| OwnServer {
+            name: name.into(),
+            scope: McpScope::User,
+            repo: String::new(),
+            transport: McpTransport::Stdio,
+            tools: vec![],
+            listed: true,
+            default_on: on,
+            why: why.into(),
+        };
+        let inv = OwnMcpInventory {
+            servers: vec![
+                srv("aws-readonly", true, "all 4 tools are marked read only"),
+                srv(
+                    "orders-db",
+                    false,
+                    "it looks like a database that can change live data",
+                ),
+            ],
+        };
+        let mut s = Screen::new(&rs(&[], &["larkspur/checkout"]), vec![], true, 1).with_mcp(
+            &inv,
+            &[],
+            &OwnMcpPolicy::default(),
+        );
+        let text = s.render("Mac");
+        assert!(
+            text.contains("m1 [x] aws-readonly  all 4 tools are marked read only"),
+            "{text}"
+        );
+        assert!(
+            text.contains("m2 [ ] orders-db     it looks like a database"),
+            "{text}"
+        );
+        assert!(s.mcp_changes().is_empty(), "Enter keeps the defaults");
+        assert!(s.take("m1"));
+        assert_eq!(
+            s.mcp_changes(),
+            vec![runner_api::own_mcp::McpChoice {
+                server: "aws-readonly".into(),
+                on: false
+            }]
+        );
+        assert!(!s.take("m9"));
+        assert!(s.said.contains("no MCP server m9"));
+        // The team's list keeps a server off, and says why.
+        let only = OwnMcpPolicy {
+            on: true,
+            only: vec!["aws-readonly".into()],
+        };
+        let mut s = Screen::new(&rs(&[], &[]), vec![], true, 1).with_mcp(&inv, &[], &only);
+        assert!(!s.take("m2"));
+        assert!(
+            s.said.contains("your team allows only aws-readonly"),
+            "{}",
+            s.said
+        );
     }
 
     #[test]
@@ -1525,6 +1706,7 @@ mod tests {
             version: 0,
             team_repos: vec![],
             link: String::new(),
+            ..Default::default()
         };
         let mut sc = Screen::new(&rs, Vec::new(), true, 1);
         let r = sc.render("Mac");
