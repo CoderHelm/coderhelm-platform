@@ -17,6 +17,9 @@
 //! - [`Wake::Approval`]: the approval the run's agent policy asked for was
 //!   answered: the same run goes on, so the one-time grant (kept for that
 //!   run) applies ([`approval_resumes`]);
+//! - [`Wake::AwsAccess`]: the AWS access a run's question asked for
+//!   (`aws_access::Grant`) is granted: the account's access stack holds it,
+//!   or IAM's simulator says the role may take it ([`aws_grant_of`]);
 //! - an alert run (no ticket thread): the alert firing again resumes it,
 //!   and the alert clearing closes it ([`alert_wake`], [`for_alert`]).
 //!
@@ -60,6 +63,8 @@ pub enum Wake {
     Limit,
     /// The approval the run waited for was answered.
     Approval,
+    /// The AWS access the run's question asked for was granted.
+    AwsAccess,
 }
 
 /// What a run waiting on its agent policy's approval asks. The answer
@@ -82,7 +87,9 @@ pub fn wakes(why: Option<HumanOnly>, wake: Wake) -> bool {
             why,
             Some(HumanOnly::UsageLimit | HumanOnly::Approval | HumanOnly::PersonAction)
         ),
-        Wake::Access => matches!(why, Some(HumanOnly::MissingAccess | HumanOnly::Credential)),
+        Wake::Access | Wake::AwsAccess => {
+            matches!(why, Some(HumanOnly::MissingAccess | HumanOnly::Credential))
+        }
         Wake::Limit => why == Some(HumanOnly::UsageLimit),
         Wake::Approval => why == Some(HumanOnly::Approval),
     }
@@ -141,6 +148,37 @@ pub fn for_alert(action: &str) -> String {
         "{what}. Once that is done, press Retry on the run page; the run also goes on by itself \
          when the alert fires again, and closes by itself when it clears"
     )
+}
+
+/// The AWS access a waiting run's question asked for, from its stored
+/// questions (`run_questions::Asked`).
+pub fn aws_grant_of(item: &HashMap<String, AttributeValue>) -> Option<crate::aws_access::Grant> {
+    item.get(crate::run_questions::FIELD_QUESTIONS)
+        .and_then(|v| v.as_s().ok())
+        .and_then(|s| serde_json::from_str::<crate::run_questions::Asked>(s).ok())?
+        .questions
+        .into_iter()
+        .find_map(|q| q.aws_grant)
+}
+
+/// Whether access granted in `account` wakes the run with `status`,
+/// waiting on `handback` for `grant`: it waits for that account, and
+/// `granted` says every read it asked for is granted now. A GitHub access
+/// event ([`Wake::Access`]) never wakes it.
+pub fn aws_access_wakes(
+    status: &str,
+    handback: &str,
+    grant: Option<&crate::aws_access::Grant>,
+    account: &str,
+    granted: impl Fn(&crate::aws_access::Need) -> bool,
+) -> bool {
+    let Some(g) = grant else {
+        return false;
+    };
+    wakes_run(status, handback, Wake::AwsAccess)
+        && g.account == account
+        && !g.needs.is_empty()
+        && g.needs.iter().all(granted)
 }
 
 /// [`wakes`] for a run with `status` whose wait recorded `handback` (its
@@ -547,5 +585,67 @@ mod tests {
              ticket; the run continues by itself when the comment arrives"
         );
         assert_eq!(crate::rendered::person_text(&a), None, "{a}");
+    }
+}
+
+#[cfg(test)]
+mod aws_access_tests {
+    use super::*;
+    use crate::aws_access::{need_for, Access, Grant};
+
+    fn waiting_item(grant: &Grant) -> HashMap<String, AttributeValue> {
+        let q = crate::stop_judge::aws_access_ask(grant.clone());
+        let asked = crate::run_questions::Asked {
+            questions: vec![crate::run_questions::Question {
+                id: "q1".into(),
+                question: q.question.clone(),
+                suggestions: q.options.clone(),
+                aws_grant: q.aws_grant.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        HashMap::from([
+            ("status".to_string(), AttributeValue::S(WAITING.into())),
+            (
+                crate::run_questions::FIELD_QUESTIONS.to_string(),
+                AttributeValue::S(serde_json::to_string(&asked).unwrap()),
+            ),
+        ])
+    }
+
+    #[test]
+    fn a_run_waiting_for_aws_access_goes_on_once_its_account_grants_it() {
+        let need = need_for(
+            "123456789012",
+            "apigateway:GET",
+            "arn:aws:apigateway:us-east-1::/apis",
+        )
+        .unwrap();
+        let grant = Grant::of(&[need]).unwrap();
+        let item = waiting_item(&grant);
+        let found = aws_grant_of(&item).expect("the question keeps what it asked for");
+        assert_eq!(found, grant);
+        let handback = HumanOnly::MissingAccess.code();
+        let none = Access::default();
+        let api = Access {
+            scopes: vec!["apigateway".into()],
+            ..Default::default()
+        };
+        let by = |a: &Access, status: &str, account: &str| {
+            aws_access_wakes(status, handback, Some(&found), account, |n| {
+                crate::aws_access::covers(a, n)
+            })
+        };
+        // Not granted yet: it keeps waiting.
+        assert!(!by(&none, WAITING, "123456789012"));
+        // Granted in another account: not this run.
+        assert!(!by(&api, WAITING, "210987654321"));
+        // Granted here: it goes on.
+        assert!(by(&api, WAITING, "123456789012"));
+        // A run no longer waiting is never woken twice.
+        assert!(!by(&api, "running", "123456789012"));
+        assert!(wakes(Some(HumanOnly::MissingAccess), Wake::AwsAccess));
+        assert!(!wakes(Some(HumanOnly::UsageLimit), Wake::AwsAccess));
     }
 }

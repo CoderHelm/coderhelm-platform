@@ -19,6 +19,7 @@ import { buildNative } from "../lib/native/build";
 import { HELPER_TABLE_KEY_ACTIONS, helperPolicy } from "../lib/native/parent";
 import { ACCESS_LOG_DAYS } from "../lib/storage-stack";
 import { CLOUDFRONT_LOG_REGIONS } from "../lib/web-stack";
+import { allApiRoutes, ApiRoute, GITHUB_OIDC_AUDIENCE, GITHUB_OIDC_ISSUER } from "../lib/api-routes";
 
 const INFRA = path.join(__dirname, "..", "..");
 const STUBS = fs.mkdtempSync(path.join(os.tmpdir(), "chsec-"));
@@ -275,4 +276,147 @@ test("KMS.2: the install helper decrypts with the table key by its ARN, never wi
       }
     }
   }
+});
+
+// ── APIGateway.8: every route names its authorization ──────────────────
+
+/** Each HTTP API route of a deployment, with its authorizer resolved. */
+function routeAuth(templates: Record<string, any>): Map<string, { type: string; authorizer?: any }> {
+  const out = new Map<string, { type: string; authorizer?: any }>();
+  for (const [where, t] of Object.entries<any>(templates)) {
+    for (const r of Object.values<any>(t.Resources ?? {})) {
+      if (r.Type !== "AWS::ApiGatewayV2::Route") continue;
+      const p = r.Properties;
+      const ref = p.AuthorizerId?.Ref;
+      const authorizer = ref ? t.Resources[ref] : undefined;
+      if (ref) assert.equal(authorizer?.Type, "AWS::ApiGatewayV2::Authorizer", `${where}: ${p.RouteKey}'s authorizer`);
+      assert.ok(!out.has(p.RouteKey), `${p.RouteKey} twice`);
+      out.set(p.RouteKey, { type: p.AuthorizationType ?? "NONE", authorizer: authorizer?.Properties });
+    }
+  }
+  return out;
+}
+
+/** The function an authorizer calls: the logical id inside its invocation ARN. */
+function authorizerFunction(a: any): string {
+  const m = JSON.stringify(a.AuthorizerUri).match(/"Fn::GetAtt":\["([A-Za-z0-9]+)","Arn"\]/);
+  assert.ok(m, JSON.stringify(a.AuthorizerUri));
+  return m![1];
+}
+
+const ROUTES = allApiRoutes();
+const layoutOf = (r: ApiRoute, layout: "self" | "hosted") =>
+  r.only === undefined || (layout === "hosted" ? r.only === "hosted" || r.only === "hybrid" : r.only === "self_hosted");
+
+test("APIGateway.8: every route has the authorization the route table gives it", () => {
+  const deployments: [string, Record<string, any>, "self" | "hosted"][] = [["self-host", selfHost, "self"], ["native", native, "self"], ["hosted", hosted, "hosted"]];
+  for (const [name, t, layout] of deployments) {
+    const got = routeAuth(t);
+    const want = new Map<string, ApiRoute>();
+    for (const r of ROUTES.filter((r) => layoutOf(r, layout))) for (const m of r.methods) want.set(`${m} ${r.path}`, r);
+    assert.deepEqual([...got.keys()].sort(), [...want.keys()].sort(), `${name}: the routes are the table's, no more and no fewer`);
+
+    const lambdaFns = new Set<string>();
+    for (const [key, r] of want) {
+      const g = got.get(key)!;
+      switch (r.auth) {
+        case "credential":
+        case "credential_or_none":
+        case "mcp":
+          assert.equal(g.type, "CUSTOM", `${name}: ${key}`);
+          assert.equal(g.authorizer.AuthorizerType, "REQUEST");
+          assert.equal(g.authorizer.AuthorizerPayloadFormatVersion, "2.0");
+          assert.equal(g.authorizer.EnableSimpleResponses, true);
+          assert.equal(g.authorizer.AuthorizerResultTtlInSeconds, 0, `${name}: ${key}: nothing cached by API Gateway`);
+          // No identity source: a session cookie, a bearer token or a key
+          // header each count, and identity sources must all be present.
+          assert.deepEqual(g.authorizer.IdentitySource ?? [], [], `${name}: ${key}`);
+          lambdaFns.add(authorizerFunction(g.authorizer));
+          break;
+        case "signature":
+          assert.equal(g.type, "CUSTOM", `${name}: ${key}`);
+          assert.deepEqual(g.authorizer.IdentitySource, [`$request.header.${r.header}`], `${name}: ${key}: API Gateway answers 401 without the header`);
+          assert.equal(g.authorizer.AuthorizerResultTtlInSeconds, 0, `${name}: ${key}: a signature is never cached`);
+          lambdaFns.add(authorizerFunction(g.authorizer));
+          break;
+        case "github_oidc":
+          assert.equal(g.type, "JWT", `${name}: ${key}`);
+          assert.equal(g.authorizer.JwtConfiguration.Issuer, GITHUB_OIDC_ISSUER);
+          assert.deepEqual(g.authorizer.JwtConfiguration.Audience, [GITHUB_OIDC_AUDIENCE]);
+          assert.deepEqual(g.authorizer.IdentitySource, ["$request.header.Authorization"]);
+          break;
+        case "public":
+          assert.equal(g.type, "NONE", `${name}: ${key}`);
+          break;
+      }
+    }
+    // One function behind every Lambda authorizer: the gateway's own binary in authorizer mode.
+    assert.equal(lambdaFns.size, 1, `${name}: ${[...lambdaFns].join(", ")}`);
+    const fn = Object.values<any>(t).map((x) => x.Resources?.[[...lambdaFns][0]]).find(Boolean);
+    assert.equal(fn.Type, "AWS::Lambda::Function");
+    assert.equal(fn.Properties.Environment.Variables.AUTHORIZER_MODE, "true");
+    assert.equal(fn.Properties.Handler, "bootstrap");
+    // The authorized routes this Security Hub control counts.
+    const flagged = [...got].filter(([, g]) => g.type === "NONE").map(([k]) => k);
+    assert.ok(flagged.every((k) => want.get(k)!.auth === "public"), name);
+  }
+});
+
+test("APIGateway.8: the /api and /mcp routes are authorized, and what stays public is listed", () => {
+  const got = routeAuth(selfHost);
+  for (const m of ["GET", "POST", "PUT", "DELETE"]) assert.equal(got.get(`${m} /api/{proxy+}`)!.type, "CUSTOM", m);
+  for (const m of ["GET", "POST", "DELETE"]) assert.equal(got.get(`${m} /mcp`)!.type, "CUSTOM", m);
+  assert.equal(got.get("GET /api/me")!.type, "CUSTOM");
+  for (const k of ["POST /webhooks/github", "POST /webhooks/stripe", "POST /webhooks/relay", "POST /webhooks/alerts/sns"]) assert.equal(got.get(k)!.type, "CUSTOM", k);
+  for (const k of ["GET /webhooks/ci/{proxy+}", "POST /webhooks/ci/{proxy+}"]) assert.equal(got.get(k)!.type, "JWT", k);
+
+  // Every route left public is in the security doc's table with its reason,
+  // and the doc lists no other.
+  const doc = fs.readFileSync(path.join(INFRA, "..", "docs", "self-host", "security.md"), "utf8");
+  const section = doc.slice(doc.indexOf("#### Routes that stay public"), doc.indexOf("## Reporting a problem"));
+  assert.ok(section.length > 100, "security.md lists the public routes");
+  const listed = new Set([...section.matchAll(/^\| `([A-Z]+(?:, [A-Z]+)*) ([^`]+)` \|/gm)].flatMap((m) => m[1].split(", ").map((x) => `${x} ${m[2]}`)));
+  const publicKeys = ROUTES.filter((r) => r.auth === "public").flatMap((r) => r.methods.map((m) => `${m} ${r.path}`));
+  assert.deepEqual([...listed].sort(), [...new Set(publicKeys)].sort(), "security.md's public routes are the table's");
+});
+
+test("APIGateway.8: the authorizer reads the secret and the key records, nothing else", () => {
+  const api = selfHost["coderhelm-prod-api"];
+  const [id, fn] = Object.entries<any>(api.Resources).find(([, r]) => r.Type === "AWS::Lambda::Function" && r.Properties.FunctionName === "coderhelm-prod-authorizer")!;
+  assert.equal(fn.Properties.MemorySize, 512);
+  assert.deepEqual(Object.keys(fn.Properties.Environment.Variables).sort(), ["AUTHORIZER_MODE", "RUST_LOG", "SECRETS_NAME", "SETTINGS_TABLE_NAME"]);
+  const gateway = Object.values<any>(api.Resources).find((r) => r.Properties?.FunctionName === "coderhelm-prod-gateway");
+  assert.deepEqual(fn.Properties.Code, gateway.Properties.Code, "the gateway's own binary");
+  const role = fn.Properties.Role["Fn::GetAtt"][0];
+  const actions = Object.values<any>(api.Resources)
+    .filter((r) => r.Type === "AWS::IAM::Policy" && r.Properties.Roles.some((x: any) => x.Ref === role))
+    .flatMap((r) => r.Properties.PolicyDocument.Statement)
+    .flatMap((s: any) => ([] as string[]).concat(s.Action));
+  assert.deepEqual([...new Set(actions)].sort(), ["dynamodb:GetItem", "kms:Decrypt", "secretsmanager:DescribeSecret", "secretsmanager:GetSecretValue"]);
+  // API Gateway may call it, from this API's authorizers only.
+  const perms = Object.values<any>(api.Resources).filter((r) => r.Type === "AWS::Lambda::Permission" && JSON.stringify(r.Properties.FunctionName).includes(id));
+  assert.ok(perms.length >= 1);
+  for (const p of perms) {
+    assert.equal(p.Properties.Principal, "apigateway.amazonaws.com");
+    assert.match(JSON.stringify(p.Properties.SourceArn), /authorizers\//);
+  }
+});
+
+test("APIGateway.8: every /api route the gateway serves without a session has its public route", () => {
+  const main = fs.readFileSync(path.join(INFRA, "..", "services", "gateway", "src", "main.rs"), "utf8");
+  const start = main.indexOf("    Router::new()\n        // Root health/info");
+  const top = main.slice(start, main.indexOf("\n}\n", start));
+  const noSession = [...top.matchAll(/\.route\(\s*"(\/api\/[^"]+)",\s*(get|post|put|delete)\(/g)].map((m) => [m[2].toUpperCase(), m[1].replace(/:([a-z_]+)/g, "{$1}")]);
+  assert.ok(noSession.length >= 10, "found the gateway's top-level /api routes");
+  // These carry a credential the authorizer checks: a stream token.
+  const carryToken = ["/api/plans/chat/stream", "/api/brain/stream"];
+  const publicKeys = new Set(ROUTES.filter((r) => r.auth === "public").flatMap((r) => r.methods.map((m) => `${m} ${r.path}`)));
+  const proxyCovered = (m: string, p: string) =>
+    ROUTES.some((r) => r.auth === "public" && r.methods.includes(m as any) && r.path.endsWith("/{proxy+}") && p.startsWith(r.path.slice(0, -"{proxy+}".length)));
+  for (const [m, p] of noSession) {
+    if (carryToken.includes(p)) continue;
+    assert.ok(publicKeys.has(`${m} ${p}`) || proxyCovered(m, p), `${m} ${p} is served without a session but has no public route: API Gateway would refuse it`);
+  }
+  // The runner's own sign-in and install script, before it has a token.
+  for (const k of ["POST /api/runner/enrol/start", "POST /api/runner/enrol/token", "POST /api/runner/token/refresh", "GET /api/runner/install.sh"]) assert.ok(publicKeys.has(k), k);
 });

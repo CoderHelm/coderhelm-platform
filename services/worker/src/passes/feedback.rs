@@ -1147,6 +1147,8 @@ Rules:
     } else {
         provider.primary_model_id()
     };
+    // AWS reads refused from here on are this round's.
+    let round_started_ms = chrono::Utc::now().timestamp_millis();
     let mut response = provider::converse(
         state,
         &provider,
@@ -1269,6 +1271,31 @@ Rules:
     let mut dismissed: Vec<String> = Vec::new();
     let mut commit_subject = String::new();
     let wrote = *executor.files_modified.lock().unwrap();
+    // A round that changed nothing because AWS refused a read it needs
+    // waits on the one plain question with a grant button, like the other
+    // steps; it starts again by itself once the read is granted.
+    if !wrote
+        && held_work.is_none()
+        && super::stop_judge::hold_for_aws_access(
+            state,
+            &provider,
+            &mut usage,
+            &msg.team_id,
+            &msg.run_id,
+            "feedback",
+            round_started_ms,
+            &common::run_ending::pr_url(&msg.repo_owner, &msg.repo_name, msg.pr_number),
+        )
+        .await
+    {
+        super::add_progress_note(
+            state,
+            &msg.team_id,
+            &msg.run_id,
+            "The fix round needs AWS access it was refused: the run asks for it and carries on once it is granted.",
+        )
+        .await;
+    }
     // Resumed work is checked and landed even when nothing was missing.
     if wrote || held_work.is_some() {
         let load = || {
@@ -3745,6 +3772,7 @@ async fn handle_wrong_repo(
         assignee_id: None,
         assignee_account: None,
         route_override: None,
+        plan_on: None,
         followup_of: None,
         after_merge: false,
         merged_note: None,
@@ -4368,6 +4396,7 @@ fn run_ticket_message(
         assignee_id: None,
         assignee_account: None,
         route_override: None,
+        plan_on: None,
         followup_of: None,
         after_merge: false,
         merged_note: None,

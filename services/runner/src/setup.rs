@@ -1420,6 +1420,7 @@ mod tests {
                 stall_minutes: 5,
                 model: String::new(),
                 commands: vec![],
+                fallback_models: Vec::new(),
             },
             keep_sessions: false,
         }

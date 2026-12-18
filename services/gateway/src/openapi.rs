@@ -629,11 +629,13 @@ impl Modify for Common {
                 }
                 responses.entry("401".into()).or_insert_with(|| {
                     error_response(
-                        "The key is missing, malformed, revoked or expired, or the person who made it left the team.",
+                        "The key is revoked or expired, or the person who made it left the team.",
                     )
                 });
                 responses.entry("403".into()).or_insert_with(|| {
-                    error_response("The key lacks the scope this endpoint needs (`missing_scope`).")
+                    error_response(
+                        "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued.",
+                    )
                 });
                 let mut limited = ResponseBuilder::new()
                     .description(
