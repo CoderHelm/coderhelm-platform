@@ -18,6 +18,7 @@ mod bedrock_setup;
 mod clients;
 #[cfg(test)]
 mod fake_aws;
+mod identity;
 mod knowledge_keys;
 mod lookups;
 mod mcp_knowledge;
@@ -2284,6 +2285,11 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/local-runs/policy",
             get(routes::local_runs::dash::policy).put(routes::local_runs::dash::save_policy),
         )
+        .route(
+            "/local-runs/work-routes",
+            get(routes::local_runs::dash::work_routes_get)
+                .put(routes::local_runs::dash::work_routes_save),
+        )
         .route("/local-runs/kill", post(routes::local_runs::dash::kill))
         .route("/local-runs/foryou", get(routes::local_runs::dash::foryou))
         .route("/local-runs/asks", get(routes::local_runs::asks::my_asks))
@@ -2307,6 +2313,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/local-runs/notifications/test/:id",
             get(routes::local_runs::dash::notify_test_status),
+        )
+        .route(
+            "/local-runs/notifications/open-settings",
+            post(routes::local_runs::dash::notify_open_settings),
         )
         .route("/local-runs/inbox", get(routes::local_runs::dash::inbox))
         .route(

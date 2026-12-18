@@ -264,6 +264,10 @@ pub struct Kept {
     pub acks: BTreeMap<String, String>,
     /// `open`, then `delivered`, `undelivered` or `fell_back: email`.
     pub state: String,
+    /// Offered to this machine only (a device id; empty: every machine of
+    /// the person's). "Open settings on my Mac" goes to the Mac it names.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device: String,
 }
 
 impl Kept {
@@ -454,6 +458,7 @@ async fn put_notice(ctx: &Ctx<'_>, t: &Tell<'_>, key: &str) -> Result<(), String
         at,
         acks: BTreeMap::new(),
         state: "open".into(),
+        device: String::new(),
     };
     put_kept(ctx.dynamo, ctx.table, t.team, t.person, &k, 0).await?;
     queue(
@@ -491,6 +496,9 @@ pub async fn offer(
     };
     let mut out = Vec::new();
     for (mut k, v) in all {
+        if !k.device.is_empty() && k.device != device {
+            continue;
+        }
         let answered = k.acks.get(device).is_some_and(|a| a != OFFERED);
         if k.state == "open" && t - k.at < OFFER_AGAIN_SECS && !answered {
             if !acks_supported {
@@ -531,6 +539,9 @@ async fn ack(
         }
         k.acks.insert(by.device.to_string(), answer.clone());
         match put_kept(dynamo, table, team, person, &k, v).await {
+            // Opening System Settings is no notification: it says nothing
+            // about the channel's health.
+            Ok(true) if k.notice.kind == wire::OPEN_SETTINGS_KIND => return,
             Ok(true) => {
                 let what = k.notice.words().0;
                 let target = if by.machine_name.is_empty() {
@@ -700,6 +711,11 @@ pub async fn offered(ctx: &Ctx<'_>, team: &str, person: &str, id: &str) {
     }
     if k.delivered() {
         k.state = "delivered".into();
+        let _ = put_kept(ctx.dynamo, ctx.table, team, person, &k, v).await;
+        return;
+    }
+    if k.notice.kind == wire::OPEN_SETTINGS_KIND {
+        k.state = "undelivered".into();
         let _ = put_kept(ctx.dynamo, ctx.table, team, person, &k, v).await;
         return;
     }
@@ -1128,6 +1144,19 @@ pub struct TestTarget {
     pub last_seen: i64,
     pub runner_version: String,
     pub mac: bool,
+    /// macOS keeps CoderHelm's notifications from showing there (its last
+    /// heartbeat's [`DesktopHealth::off_in_macos`]).
+    pub off_in_macos: bool,
+    /// Its runner opens System Settings when asked
+    /// ([`wire::CAN_OPEN_NOTIFY_SETTINGS`]).
+    pub can_open_settings: bool,
+}
+
+/// The line for a Mac whose notifications macOS keeps off.
+pub fn off_line(name: &str) -> String {
+    format!(
+        "Off in macOS on {name}: open settings on your Mac and turn on Allow notifications for CoderHelm, or run coderhelm notifications fix there."
+    )
 }
 
 /// A machine is offline when it hasn't polled for this long (the
@@ -1165,6 +1194,15 @@ pub fn desktop_test_targets(machines: &[TestTarget], now: i64) -> Result<Vec<&Te
         .iter()
         .filter(|m| m.last_seen > 0 && now - m.last_seen <= TEST_OFFLINE_SECS)
         .collect();
+    if !online.is_empty() && online.iter().all(|m| m.off_in_macos) {
+        return Err(off_line(
+            &online
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
     if online.is_empty() {
         let last = machines
             .iter()
@@ -1202,6 +1240,7 @@ pub async fn test(
                 at: now(),
                 acks: BTreeMap::new(),
                 state: "open".into(),
+                device: String::new(),
             };
             put_kept(ctx.dynamo, ctx.table, team, person, &k, 0).await?;
             queue(
@@ -1275,11 +1314,71 @@ pub async fn test(
     }
 }
 
+/// Asks one Mac to open System Settings at CoderHelm's notifications: a
+/// notice only that machine takes ([`Kept::device`]), followed like a
+/// test. Only a runner that can ([`TestTarget::can_open_settings`]) is
+/// asked; an older one would have nothing to do with it.
+pub async fn open_settings(
+    ctx: &Ctx<'_>,
+    team: &str,
+    person: &str,
+    target: &TestTarget,
+) -> Result<(String, String), String> {
+    open_settings_target(target, now())?;
+    let k = Kept {
+        notice: Notice {
+            id: format!("settings:{}", ulid::Ulid::new()),
+            kind: wire::OPEN_SETTINGS_KIND.into(),
+            ticket_key: String::new(),
+            run_id: String::new(),
+            link: Page::Notifications.url_on(ctx.app_url),
+            moment: None,
+            also: vec![],
+        },
+        at: now(),
+        acks: BTreeMap::new(),
+        state: "open".into(),
+        device: target.device_id.clone(),
+    };
+    put_kept(ctx.dynamo, ctx.table, team, person, &k, 0).await?;
+    Ok((
+        format!(
+            "Opening System Settings on {}: turn on Allow notifications for CoderHelm there.",
+            target.name
+        ),
+        k.notice.id,
+    ))
+}
+
+/// Whether "Open settings on my Mac" can go to `m`, or the one line why not.
+pub fn open_settings_target(m: &TestTarget, now: i64) -> Result<(), String> {
+    if !m.mac {
+        return Err(format!("{} isn't a Mac.", m.name));
+    }
+    if m.last_seen <= 0 || now - m.last_seen > TEST_OFFLINE_SECS {
+        return Err(format!(
+            "Machine offline: {} last checked in {}. Wake it, then press Open settings again, or run coderhelm notifications fix on it.",
+            m.name,
+            ago(m.last_seen, now)
+        ));
+    }
+    if !m.can_open_settings {
+        return Err(format!(
+            "{}'s CoderHelm can't open settings from here yet: run coderhelm update there, or open System Settings > Notifications > CoderHelm yourself.",
+            m.name
+        ));
+    }
+    Ok(())
+}
+
 /// What each machine did with a desktop test (`id`), as of `now`.
 pub fn test_status_of(k: &Kept, machines: &[TestTarget], now: i64) -> wire::TestStatus {
     let over = now - k.at > wire::TEST_WAIT_SECS;
     let mut out = Vec::new();
     for m in machines {
+        if !k.device.is_empty() && k.device != m.device_id {
+            continue;
+        }
         let online_then = m.last_seen > 0 && k.at - m.last_seen <= TEST_OFFLINE_SECS;
         let a = k.acks.get(&m.device_id).map(String::as_str);
         if a.is_none() && !online_then {
@@ -1325,8 +1424,9 @@ pub fn test_status_of(k: &Kept, machines: &[TestTarget], now: i64) -> wire::Test
             None if over => (
                 "missed",
                 format!(
-                    "{} didn't pick it up within a minute. Check it's awake, and run coderhelm status there.",
-                    m.name
+                    "{} didn't pick it up within {} seconds. Check it's awake, and run coderhelm status there.",
+                    m.name,
+                    wire::TEST_WAIT_SECS
                 ),
                 String::new(),
             ),
@@ -1360,7 +1460,7 @@ pub async fn test_status(
     id: &str,
     machines: &[TestTarget],
 ) -> Option<wire::TestStatus> {
-    if !id.starts_with("test:") {
+    if !(id.starts_with("test:") || id.starts_with("settings:")) {
         return None;
     }
     let (k, _) = get_kept_in(dynamo, table, team, person, id).await?;
@@ -1593,6 +1693,8 @@ mod tests {
             last_seen: seen,
             runner_version: v.into(),
             mac: true,
+            off_in_macos: false,
+            can_open_settings: true,
         }
     }
 
@@ -1701,6 +1803,7 @@ mod tests {
             at,
             acks: BTreeMap::new(),
             state: "open".into(),
+            device: String::new(),
         };
         let ms = [
             mac("d1", "Priya's MacBook", at - 3, "0.1.3"),
@@ -1730,5 +1833,127 @@ mod tests {
         let st = test_status_of(&k, &ms, at + runner_api::notify::TEST_WAIT_SECS + 1);
         assert!(st.done);
         assert_eq!(st.machines[1].state, "missed");
+    }
+
+    #[test]
+    fn a_test_says_off_in_macos_instead_of_sending_to_a_mac_that_wont_show_it() {
+        let now = 1_800_000_000;
+        let mut off = mac("d1", "Priya's MacBook", now - 5, "0.1.5");
+        off.off_in_macos = true;
+        let e = desktop_test_targets(std::slice::from_ref(&off), now).unwrap_err();
+        assert_eq!(e, off_line("Priya's MacBook"));
+        assert!(e.contains("coderhelm notifications fix"), "{e}");
+        // Another Mac that shows them still gets the test.
+        let on = mac("d2", "Priya's Mac mini", now - 5, "0.1.5");
+        let both = [off, on];
+        let to = desktop_test_targets(&both, now).unwrap();
+        assert_eq!(to.len(), 2);
+    }
+
+    #[test]
+    fn open_settings_goes_only_to_a_mac_that_can_and_is_on() {
+        let now = 1_800_000_000;
+        let m = mac("d1", "Priya's MacBook", now - 5, "0.1.5");
+        assert_eq!(open_settings_target(&m, now), Ok(()));
+        let mut old = m.clone();
+        old.can_open_settings = false;
+        assert!(open_settings_target(&old, now)
+            .unwrap_err()
+            .contains("run coderhelm update there"));
+        let mut asleep = m.clone();
+        asleep.last_seen = now - 900;
+        assert!(open_settings_target(&asleep, now)
+            .unwrap_err()
+            .starts_with("Machine offline: Priya's MacBook"));
+        let mut linux = m;
+        linux.mac = false;
+        assert!(open_settings_target(&linux, now)
+            .unwrap_err()
+            .contains("isn't a Mac"));
+    }
+
+    #[test]
+    fn an_open_settings_notice_is_followed_on_its_own_mac_only() {
+        let at = 1_800_000_000;
+        let mut k = Kept {
+            notice: Notice {
+                id: "settings:1".into(),
+                kind: wire::OPEN_SETTINGS_KIND.into(),
+                ticket_key: String::new(),
+                run_id: String::new(),
+                link: "https://app.example/settings/notifications".into(),
+                moment: None,
+                also: vec![],
+            },
+            at,
+            acks: BTreeMap::new(),
+            state: "open".into(),
+            device: "d2".into(),
+        };
+        let ms = [
+            mac("d1", "Priya's MacBook", at - 3, "0.1.5"),
+            mac("d2", "Priya's Mac mini", at - 4, "0.1.5"),
+        ];
+        let st = test_status_of(&k, &ms, at + 1);
+        assert_eq!(st.machines.len(), 1);
+        assert_eq!(st.machines[0].name, "Priya's Mac mini");
+        assert!(!st.done);
+        let by = Answering {
+            device: "d2",
+            machine_name: "Priya's Mac mini",
+            tool: "helper",
+            runner_version: "0.1.5",
+            mac: true,
+        };
+        let (a, _) = answer_of(
+            &NoticeAck {
+                id: "settings:1".into(),
+                shown: true,
+                reason: String::new(),
+                via: wire::VIA_SETTINGS.into(),
+            },
+            &by,
+        );
+        assert_eq!(a, DELIVERED);
+        k.acks.insert("d2".into(), a);
+        let st = test_status_of(&k, &ms, at + 2);
+        assert!(st.done);
+        assert_eq!(st.machines[0].state, "delivered");
+        // Kept records from before the field read as "every machine".
+        let old: Kept = serde_json::from_str(
+            r#"{"notice":{"id":"n","kind":"test","ticket_key":"","link":"x"},"at":1,"state":"open"}"#,
+        )
+        .unwrap();
+        assert!(old.device.is_empty());
+    }
+
+    #[test]
+    fn a_test_nobody_answers_ends_within_fifteen_seconds() {
+        let at = 1_800_000_000;
+        let k = Kept {
+            notice: Notice {
+                id: "test:2".into(),
+                kind: "test".into(),
+                ticket_key: String::new(),
+                run_id: String::new(),
+                link: "https://app.example/settings/notifications".into(),
+                moment: None,
+                also: vec![],
+            },
+            at,
+            acks: BTreeMap::new(),
+            state: "open".into(),
+            device: String::new(),
+        };
+        let ms = [mac("d1", "Priya's MacBook", at - 3, "0.1.5")];
+        assert!(!test_status_of(&k, &ms, at + 10).done);
+        let st = test_status_of(&k, &ms, at + 16);
+        assert!(st.done);
+        assert_eq!(st.machines[0].state, "missed");
+        assert!(
+            st.machines[0].line.contains("within 15 seconds"),
+            "{}",
+            st.machines[0].line
+        );
     }
 }

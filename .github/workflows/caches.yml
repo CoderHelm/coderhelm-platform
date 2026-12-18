@@ -1,0 +1,134 @@
+name: Caches
+
+# main's Rust build caches, which pull requests and the merge queue restore
+# (ci.yml). CI runs on pull requests and in the merge queue only, never on
+# main, and a cache saved there belongs to that branch alone: no later run
+# could restore it. So once a deploy of main finishes, this builds what each
+# CI job compiles (no tests: CI tested this commit in the merge queue) and
+# saves it under main, with the same keys (shared-key, and the same CARGO_*
+# variables, which are part of the key). Nothing reads this workflow's
+# verdict, and it holds nothing: it runs after the deploy, and a newer one
+# cancels it. Its jobs run one or two at a time, never all at once: the
+# organization's runners are shared, and a burst of cache builds right after
+# a deploy kept the deploy's own release jobs and a person's beta waiting
+# for a runner.
+on:
+  workflow_run:
+    workflows: [Deploy]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer landing's run cancels an older one. Deploy runs the schedule
+# started also end here, skip every job, and sit in a group of their own,
+# so they never cancel a run that is warming.
+concurrency:
+  group: caches-${{ github.event.workflow_run.event || github.event_name }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-lint:
+    name: Cache (clippy)
+    # Only the deploy run a push to main of this repository started (a
+    # fork's pull request from its own branch named main matches too).
+    needs: lambdas
+    if: >-
+      !cancelled() && (github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "2"
+    defaults:
+      run:
+        working-directory: services
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: services
+          shared-key: clippy
+          cache-on-failure: true
+      - run: cargo clippy --workspace --all-targets
+
+  rust-test:
+    name: Cache (tests, ${{ matrix.leg }})
+    needs: rust-lint
+    if: >-
+      !cancelled() && (github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      # Two caches serve CI's four test legs, the Linux install test and
+      # the scheduled Rust jobs (ci.yml, rust-test): the gateway leg's
+      # dependencies with the runner it builds (rust-gateway) and the worker
+      # leg's (rust-worker). Every leg builds with --workspace, so the
+      # common legs need only a few small crates more than rust-gateway.
+      matrix:
+        include:
+          - leg: gateway
+            key: rust-gateway
+            targets: "--bin gateway"
+          - leg: worker
+            key: rust-worker
+            targets: "--bin worker"
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      TARGETS: ${{ matrix.targets }}
+    defaults:
+      run:
+        working-directory: services
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: services
+          shared-key: ${{ matrix.key }}
+          cache-on-failure: true
+      - name: Build the leg's tests
+        run: |
+          set -f
+          # shellcheck disable=SC2086
+          cargo test --workspace --no-run $TARGETS
+      - name: The runner binary the end-to-end test drives
+        if: matrix.leg == 'gateway'
+        run: cargo build -p coderhelm-runner --bin coderhelm
+
+  lambdas:
+    name: Cache (Lambdas)
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/lambda-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: services
+          shared-key: lambdas
+          cache-on-failure: true
+      - run: bash scripts/rust-build.sh "$RUNNER_TEMP/lambdas"

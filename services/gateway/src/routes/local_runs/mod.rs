@@ -32,11 +32,14 @@ pub mod mcp;
 mod notify_e2e;
 #[cfg(test)]
 pub mod openapi;
+pub mod placement;
 pub mod review_rules;
 pub mod runner;
 pub mod session;
 #[cfg(test)]
 mod session_tests;
+#[cfg(test)]
+mod team_work_tests;
 #[cfg(test)]
 mod tests;
 pub mod token;
@@ -116,6 +119,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ),
     ("GET", "/local-runs/policy", "dash::policy"),
     ("PUT", "/local-runs/policy", "dash::save_policy"),
+    ("GET", "/local-runs/work-routes", "dash::work_routes_get"),
+    ("PUT", "/local-runs/work-routes", "dash::work_routes_save"),
     ("POST", "/local-runs/kill", "dash::kill"),
     ("GET", "/runs/:run_id/local", "dash::run_local"),
     ("POST", "/runs/:run_id/local/where", "dash::run_where"),
@@ -167,6 +172,11 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "/local-runs/notifications/test/:id",
         "dash::notify_test_status",
     ),
+    (
+        "POST",
+        "/local-runs/notifications/open-settings",
+        "dash::notify_open_settings",
+    ),
     ("GET", "/local-runs/inbox", "dash::inbox"),
     ("POST", "/local-runs/inbox/read", "dash::inbox_read"),
     ("GET", "/local-runs/push/key", "dash::push_key"),
@@ -190,6 +200,7 @@ pub fn tables(state: &AppState) -> Tables {
         dynamo: state.dynamo.clone(),
         s3: state.s3.clone(),
         settings: state.config.settings_table_name.clone(),
+        users: state.config.users_table_name.clone(),
         runs: state.config.runs_table_name.clone(),
         events: state.config.events_table_name.clone(),
         bucket: state.config.bucket_name.clone(),
@@ -262,6 +273,7 @@ impl Team {
             min_runner_version: p.min_runner_version.clone(),
             allowed_auth: p.allowed_auth.clone(),
             own_setup: p.own_setup.clone(),
+            own_mcp: p.own_mcp.clone(),
         }
     }
 }
@@ -488,51 +500,6 @@ pub async fn take_give_route(
     (ttl >= now()).then(|| (g("owner"), g("route")))
 }
 
-/// The member a tracker account is linked to (a proven link), as
-/// `USER#<id>`.
-pub async fn member_of_jira_account(state: &AppState, team: &str, account: &str) -> Option<String> {
-    use aws_sdk_dynamodb::types::AttributeValue as A;
-    if account.is_empty() {
-        return None;
-    }
-    let mut start = None;
-    loop {
-        let r = state
-            .dynamo
-            .query()
-            .table_name(&state.config.settings_table_name)
-            .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
-            .expression_attribute_values(":pk", A::S(team.to_string()))
-            .expression_attribute_values(":p", A::S(common::foryou::JIRA_LINK_PREFIX.to_string()))
-            .set_exclusive_start_key(start)
-            .send()
-            .await
-            .ok()?;
-        for i in r.items() {
-            let g = |k: &str| {
-                i.get(k)
-                    .and_then(|v| v.as_s().ok())
-                    .cloned()
-                    .unwrap_or_default()
-            };
-            if g("account_id") == account
-                && common::foryou::LinkMethod::parse(&g("method")).is_proof()
-            {
-                let user = g("sk");
-                let user = user
-                    .strip_prefix(common::foryou::JIRA_LINK_PREFIX)
-                    .unwrap_or(&user);
-                return Some(format!(
-                    "USER#{}",
-                    user.strip_prefix("USER#").unwrap_or(user)
-                ));
-            }
-        }
-        start = r.last_evaluated_key().cloned();
-        start.as_ref()?;
-    }
-}
-
 /// The ticket's assignee as a member, and the give's one-off route (a
 /// `local` choice only when the giver is the assignee).
 pub async fn ticket_route(
@@ -541,11 +508,68 @@ pub async fn ticket_route(
     ticket: &str,
     assignee_account: &str,
 ) -> (Option<String>, Option<String>) {
-    let assignee = member_of_jira_account(state, team, assignee_account).await;
+    let assignee = crate::identity::member_of_jira_account(state, team, assignee_account).await;
     let route = take_give_route(state, team, ticket)
         .await
         .and_then(|(owner, route)| route_override_for(&owner, &route, assignee.as_deref()));
     (assignee, route)
+}
+
+/// The member a GitHub issue is assigned to: the first of its assignees
+/// (CoderHelm itself aside) whose login a member linked.
+pub fn member_of_logins(people: &[dash::Person], logins: &[&str]) -> Option<String> {
+    logins
+        .iter()
+        .filter(|l| !common::local_runs::route::coderhelm_assignee(l))
+        .find_map(|l| {
+            people
+                .iter()
+                .find(|p| !p.github_login.is_empty() && p.github_login.eq_ignore_ascii_case(l))
+                .map(|p| p.id.clone())
+        })
+}
+
+/// The member a GitHub issue is assigned to, read now.
+pub async fn member_of_github_issue(
+    state: &AppState,
+    team: &str,
+    issue: &serde_json::Value,
+) -> Option<String> {
+    let logins: Vec<&str> = issue["assignees"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x["login"].as_str()).collect())
+        .unwrap_or_default();
+    if logins.is_empty() {
+        return None;
+    }
+    let people = dash::people(state, team).await.ok()?;
+    member_of_logins(&people, &logins)
+}
+
+/// `where` on a manual start (Give, Start, Retry): `machine:<device id>`
+/// becomes the run's one-off route to that machine, checked now
+/// (`team_route::one_off`); anything else is as it was.
+pub async fn where_for(
+    state: &AppState,
+    claims: &crate::models::Claims,
+    run_where: &str,
+    kind: runner_api::team_work::WorkKind,
+) -> Result<String, String> {
+    let Some(device) = run_where.strip_prefix("machine:") else {
+        return Ok(run_where.to_string());
+    };
+    let machines = dash::team_machines(state, &claims.team_id)
+        .await
+        .map_err(|_| "The team's machines weren't read. Try again.".to_string())?;
+    let name = dash::caller_name(state, claims).await;
+    common::local_runs::team_route::one_off(
+        &machines,
+        device.trim(),
+        kind,
+        &claims.sub,
+        &name,
+        dash::is_admin(claims),
+    )
 }
 
 /// A give's route as the run takes it: `cloud` from anyone who gave it,
@@ -555,6 +579,8 @@ pub fn route_override_for(owner: &str, route: &str, assignee: Option<&str>) -> O
     match route {
         "cloud" => Some("cloud".into()),
         "local" if assignee == Some(owner) => Some("local".into()),
+        // One machine, checked when it was given (`where_for`).
+        r if common::local_runs::team_route::machine_of(r).is_some() => Some(r.to_string()),
         // Work given for someone else: the cloud, with who gave it.
         r if common::local_runs::route::assigned_by(r).is_some() => Some(r.to_string()),
         _ => None,
@@ -572,6 +598,34 @@ mod give_route_tests {
 
     const NOW: i64 = 1_800_000_000;
     const PRIYA: &str = "USER#priya";
+
+    #[test]
+    fn a_github_issue_is_assigned_to_the_member_who_linked_its_login() {
+        let p = |id: &str, login: &str| super::dash::Person {
+            id: id.into(),
+            role: "member".into(),
+            email: String::new(),
+            name: String::new(),
+            github_login: login.into(),
+        };
+        let people = [p("USER#priya", "priya-raman"), p("USER#sam", "")];
+        assert_eq!(
+            super::member_of_logins(&people, &["coderhelm[bot]", "Priya-Raman"]),
+            Some("USER#priya".into())
+        );
+        assert_eq!(super::member_of_logins(&people, &["stranger"]), None);
+        assert_eq!(super::member_of_logins(&people, &[""]), None);
+    }
+
+    #[test]
+    fn a_machine_route_from_a_give_passes_through() {
+        let r = common::local_runs::team_route::machine_route("dev-desk", "Alex Kim");
+        assert_eq!(route_override_for("USER#alex", &r, None), Some(r.clone()));
+        assert_eq!(
+            route_override_for("USER#alex", "local", Some("USER#sam")),
+            None
+        );
+    }
 
     #[test]
     fn work_given_for_someone_else_keeps_its_cloud_route() {

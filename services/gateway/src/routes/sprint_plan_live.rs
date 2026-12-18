@@ -615,7 +615,7 @@ pub async fn plan(
         .iter()
         .filter_map(|i| Some((i["key"].as_str()?, i)))
         .collect();
-    let caller = super::foryou_link::proven_jira(&state, team, &user_of(&claims)).await;
+    let caller = crate::identity::proven_jira(&state, team, &user_of(&claims)).await;
     let ctx = ctx_of(
         &read,
         &seen_people(&state, team).await,
@@ -702,7 +702,7 @@ pub async fn propose(
     let read = ask_plan_read(&http, &app, &keys, &projects, false)
         .await
         .map_err(|e| refuse(StatusCode::BAD_GATEWAY, &e))?;
-    let caller = super::foryou_link::proven_jira(&state, team, &user_of(&claims)).await;
+    let caller = crate::identity::proven_jira(&state, team, &user_of(&claims)).await;
     let who = applier(&state, &claims, None).await;
     let mut ctx = ctx_of(
         &read,
@@ -848,7 +848,7 @@ pub async fn send(
         ));
     }
     let team = claims.team_id.as_str();
-    if super::foryou_link::proven_jira(&state, team, &user_of(&claims))
+    if crate::identity::proven_jira(&state, team, &user_of(&claims))
         .await
         .is_none()
     {

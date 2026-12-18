@@ -1,11 +1,18 @@
 name: CI
 
-# Pull requests, and the merged result: every push to main, and each group
-# GitHub's merge queue tests before it lands (merge_group). A pull request's
-# run tests its head against the base as it was then, so two pull requests
-# can each pass and still break main together; the push run says whether
-# main itself builds and passes, and the hosted deploy and the self-host
-# releases ship a commit only when it did (.github/scripts/main_ci.py).
+# Pull requests, and the merged result: each group GitHub's merge queue
+# tests before it lands (merge_group). A pull request's run tests its head
+# against the base as it was then, so two pull requests can each pass and
+# still break main together. The merge queue builds the exact commit that
+# will become main's head and runs everything here on it; main moves to
+# that very commit (same SHA) only when the required checks pass. That run
+# is the one full test of what ships, and it also builds and attests the
+# Lambdas the deploy ships (job "lambdas"). CI does not run again on the
+# push to main: the hosted deploy starts on that push and reads this run's
+# verdict and build for the same commit, and the self-host releases ship a
+# commit only when this run passed on it (.github/scripts/main_ci.py). A
+# commit that reached main any other way (an administrator's bypass) has no
+# such run, and nothing ships it.
 #
 # workflow_dispatch: the dashboard pin pull request (dashboard-pin.yml),
 # when the workflow's own token pushed it. GitHub starts no pull_request run
@@ -15,15 +22,13 @@ name: CI
 on:
   pull_request:
     branches: [main]
-  push:
-    branches: [main]
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
 
-# A new push to a pull request cancels the run on its old head. On main and
-# in the merge queue every commit keeps its own run to the end: the deploy
-# reads that commit's verdict, and a cancelled run never counts as green.
+# A new push to a pull request cancels the run on its old head. In the merge
+# queue every commit keeps its own run to the end: the deploy reads that
+# commit's verdict, and a cancelled run never counts as green.
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -116,13 +121,10 @@ jobs:
   # "The dashboard is pinned by commit" step of Workflow security above,
   # which always runs. The build and test jobs below then report skipped
   # (a skipped job counts as passed for a required check) instead of
-  # waiting for runners. A push to main skips them the same way when the
-  # pushed commit changes only that file and CI's push run on its parent,
-  # the same code, succeeded (the verdict the
-  # deploy reads, main_ci.py): the run still concludes success, so the
-  # deploy and the releases ship it as before. The merge queue and every
-  # other change run them all; so does a failure here (the jobs run on
-  # anything but an explicit "true").
+  # waiting for runners. The merge queue never skips: its run is the one
+  # full test of the commit that lands. Every other change runs them all;
+  # so does a failure here (the jobs run on anything but an explicit
+  # "true").
   # The rule: .github/scripts/pin_only.py.
   #
   # The same file list says whether the runner install end-to-end test
@@ -131,28 +133,16 @@ jobs:
   # one held CI's verdict, so every merge and the deploy. It is its own
   # workflow (runner-install-mac.yml), never part of CI's conclusion or a
   # required check; the runner release runs it before it publishes.
-  #
-  # A push to main that its pull request's CI run already tested, byte for
-  # byte, skips the same jobs: the pull request merged onto the very main
-  # its green run tested (refs/pull/N/merge), so the pushed commit has that
-  # run's tree, and CI passed on the parent. The run still concludes
-  # success, so the deploy and the releases ship it as before (main_ci.py).
-  # Never the merge queue, a tag or workflow_dispatch; anything uncertain
-  # runs everything. The rule: .github/scripts/tested_tree.py.
   changes:
     name: Changed files
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # Read-only: the parent's CI verdict on a push to main (pin_only.py
-    # --push), and the pull request for a pushed commit, its CI run, jobs and
-    # checkout log (tested_tree.py).
+    # Read-only: the pin workflow's branch against main (GitHub's API).
     permissions:
-      actions: read
       contents: read
-      pull-requests: read
     outputs:
       # The build and test jobs skip on an explicit "true" only.
-      skip: ${{ steps.diff.outputs.pin_only == 'true' || steps.tested.outputs.skip == 'true' }}
+      skip: ${{ steps.diff.outputs.pin_only == 'true' }}
       pin_only: ${{ steps.diff.outputs.pin_only }}
       install_e2e: ${{ steps.diff.outputs.install_e2e }}
     steps:
@@ -166,10 +156,6 @@ jobs:
       # the top of this file): the branch against main, from GitHub's API.
       # The merge queue: the group against the main it is tested on, for the
       # install test only (pin_only stays false there: everything runs).
-      # A push to main: the commit against its first parent, and only when
-      # the push is that one commit and CI passed on the parent
-      # (pin_only.py --push). The install test still gets no list there, so
-      # on main it runs whenever the build and test jobs do.
       - name: Only the dashboard pin changed?
         id: diff
         env:
@@ -179,7 +165,6 @@ jobs:
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
           QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
-          BEFORE: ${{ github.event.before }}
         run: |
           files=""
           if [ "$EVENT" = pull_request ] && git rev-parse --verify -q HEAD^2 >/dev/null; then
@@ -188,15 +173,7 @@ jobs:
             files=$(gh api "repos/$REPO/compare/main...$SHA" --jq '.files[].filename') || files=""
           fi
           pin_only=$(printf '%s\n' "$files" | python3 .github/scripts/pin_only.py) || pin_only=false
-          if [ "$EVENT" = push ] && [ "$REF" = refs/heads/main ]; then
-            pin_only=false
-            if parent=$(git rev-parse --verify -q HEAD^1) \
-              && pushed=$(git diff --name-only HEAD^1 HEAD); then
-              echo "Changed against $parent:"
-              printf '%s\n' "$pushed"
-              pin_only=$(printf '%s\n' "$pushed" | python3 .github/scripts/pin_only.py --push "$parent" "$BEFORE") || pin_only=false
-            fi
-          fi
+          [ "$EVENT" = merge_group ] && pin_only=false
           [ "$pin_only" = true ] || pin_only=false
           if [ "$EVENT" = merge_group ] && [ -n "$QUEUE_BASE" ] \
             && git fetch --quiet --no-tags --depth=1 origin "$QUEUE_BASE"; then
@@ -211,23 +188,6 @@ jobs:
           printf '%s\n' "$files"
           echo "Only the dashboard pin changed: $pin_only"
           echo "The runner install test is affected: $install_e2e"
-      # A push to main only, and only the one commit its pull request's
-      # green run tested (tested_tree.py); any error answers false.
-      - name: Already tested by its pull request?
-        id: tested
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        env:
-          SHA: ${{ github.sha }}
-          BEFORE: ${{ github.event.before }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          skip=false
-          if parent=$(git rev-parse --verify -q HEAD^1); then
-            skip=$(python3 .github/scripts/tested_tree.py "$SHA" "$parent" "$BEFORE") || skip=false
-          fi
-          [ "$skip" = true ] || skip=false
-          echo "skip=$skip" >> "$GITHUB_OUTPUT"
-          echo "Already tested by its pull request: $skip"
 
   # Lint and tests run side by side; "Rust (workspace)", the required check,
   # passes only when both did.
@@ -284,7 +244,10 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: services
+          # Shared with caches.yml, which writes main's copy after each landing.
+          shared-key: clippy
           cache-on-failure: true
+          save-if: false
       - if: steps.changes.outputs.run == 'true'
         run: cargo fmt --check --all
       # The incident cases are compiled through a generated include
@@ -378,18 +341,23 @@ jobs:
           echo "Rust steps run: $run"
       - if: steps.changes.outputs.run == 'true'
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      # One cache per leg: each leg compiles a different set of dependencies.
-      # Only main saves, so pull requests restore main's caches and four
-      # legs' worth of pull request caches never push main's out of the
-      # repository's cache space. A main run killed before its save step
-      # left every later run compiling the dependencies again.
+      # Only main saves (caches.yml, after each landing: CI no longer runs
+      # on main), so pull requests and the merge queue restore main's caches
+      # and never push them out of the repository's cache space.
       - if: steps.changes.outputs.run == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: services
-          key: ${{ matrix.leg }}
+          # Two caches for the four legs: the gateway leg's dependencies
+          # (with the runner it builds for the end-to-end test), and the
+          # worker leg's. Every leg builds with --workspace, so the common
+          # legs' dependencies are the gateway leg's but for a few small
+          # crates; the install end-to-end job and the scheduled jobs
+          # restore the same caches. One cache per leg held the same
+          # dependencies four times.
+          shared-key: ${{ matrix.leg == 'worker' && 'rust-worker' || 'rust-gateway' }}
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
       # Each test in its own process, ended and failed under its own name
       # after two minutes (services/.config/nextest.toml).
       - if: steps.changes.outputs.run == 'true'
@@ -530,9 +498,10 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: services
-          key: install-e2e
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # The gateway test leg's cache (caches.yml): the same gateway test
+          # binary (--workspace) and runner.
+          shared-key: rust-gateway
+          save-if: false
       - name: The runner's terminal tests and the install script's tests
         if: steps.changes.outputs.run == 'true'
         timeout-minutes: 20
@@ -547,7 +516,9 @@ jobs:
           # The gateway's test build is large; two at a time fits the
           # runner's memory.
           CARGO_BUILD_JOBS: "2"
-        run: cargo test -p gateway --bin gateway -- routes::local_runs::e2e::the_install_command_works_in_a_new_terminal --exact
+        # --workspace: the gateway test binary the gateway leg builds, so
+        # its cache matches.
+        run: cargo test --workspace --bin gateway -- routes::local_runs::e2e::the_install_command_works_in_a_new_terminal --exact
 
   # Every page the server, the runner and the installer link to is in
   # services/common/src/local_runs/dashboard_routes.txt (the link tests in
@@ -618,23 +589,123 @@ jobs:
           [ "$dead" = 0 ] && echo "Every page in dashboard_routes.txt answers 200."
           exit "$dead"
 
+  # The Lambdas the deploy ships (gateway, worker), built once, here, in the
+  # merge queue: the commit this run tests is exactly the commit that lands
+  # on main, and the deploy of that commit takes this build instead of
+  # compiling it again (deploy.yml, .github/scripts/rust-build-reuse.sh).
+  # The same build command (scripts/rust-build.sh) and toolchain
+  # (.github/actions/lambda-toolchain) as every other builder, so the
+  # manifest's Rust inputs digest (scripts/rust-inputs.mjs) says what it was
+  # built from. Each zip gets GitHub's build provenance attestation, which
+  # names this workflow, this commit and the queue branch; the deploy and
+  # the release check it before they use the zips. Part of "Rust
+  # (workspace)", the required check, so the queue lands nothing whose
+  # Lambdas didn't build. Pull requests skip it: their commit never ships.
+  # Each binary builds on its own machine ("lambda"); "lambdas" writes the
+  # manifest, attests both and uploads the build the deploy reads.
+  lambda:
+    name: Lambda (release build, ${{ matrix.bin }})
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # The two binaries build side by side, one per machine: built together
+    # on one 4-core runner they took 27 to 32 minutes; alone, 19 (gateway)
+    # and 21 (worker), from nothing (measured on GitHub's runners, 17 Dec).
+    strategy:
+      fail-fast: false
+      matrix:
+        bin: [gateway, worker]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/lambda-toolchain
+      # Restores main's cache of the dependencies (written by caches.yml
+      # after each landing); the queue's own branch is gone once it lands,
+      # so it saves nothing.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: services
+          shared-key: lambdas
+          save-if: false
+      - name: Build ${{ matrix.bin }}
+        timeout-minutes: 40
+        env:
+          BIN: ${{ matrix.bin }}
+        run: bash scripts/rust-build.sh rust-build "$BIN"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lambda-${{ matrix.bin }}
+          path: rust-build/
+          if-no-files-found: error
+          retention-days: 1
+
+  lambdas:
+    name: Lambdas (release build)
+    needs: lambda
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && needs.lambda.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # the attestation's signing certificate
+      attestations: write # store the attestation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: inputs
+        name: What the Lambdas are built from
+        run: echo "digest=$(node scripts/rust-inputs.mjs)" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lambda-*
+          merge-multiple: true
+          path: rust-build/
+      - name: The build's manifest
+        env:
+          INPUTS: ${{ steps.inputs.outputs.digest }}
+        run: |
+          ls -l rust-build/gateway.zip rust-build/worker.zip
+          jq -n --arg inputs "$INPUTS" --arg commit "$GITHUB_SHA" --arg built_at "$GITHUB_SHA" --arg build_run "$GITHUB_RUN_ID" \
+            --arg gw "$(sha256sum rust-build/gateway.zip | cut -d' ' -f1)" --arg wk "$(sha256sum rust-build/worker.zip | cut -d' ' -f1)" \
+            '{inputs: $inputs, commit: $commit, built_at: $built_at, build_run: $build_run, files: {"gateway.zip": $gw, "worker.zip": $wk}}' > rust-build/rust-build.json
+          cat rust-build/rust-build.json
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            rust-build/gateway.zip
+            rust-build/worker.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-build
+          path: rust-build/
+          if-no-files-found: error
+
   rust:
     name: Rust (workspace)
-    needs: [changes, rust-lint, rust-test]
+    needs: [changes, rust-lint, rust-test, lambda, lambdas]
     if: always()
     runs-on: ubuntu-latest
     steps:
       # Both skipped passes only when "Changed files" said to skip: the change
-      # is nothing but the dashboard pin (a pull request, or a push to main onto
-      # a commit CI passed), or the push to main is the tree its pull
-      # request's green run tested.
-      - name: Clippy and tests passed
+      # is nothing but the dashboard pin, on a pull request. In the merge
+      # queue the Lambdas' build must have passed too.
+      - name: Clippy, tests and the Lambdas passed
         env:
           LINT: ${{ needs.rust-lint.result }}
           TEST: ${{ needs.rust-test.result }}
+          LAMBDAS: ${{ needs.lambdas.result }}
           SKIP: ${{ needs.changes.outputs.skip }}
+          EVENT: ${{ github.event_name }}
         run: |
-          echo "clippy: $LINT, tests: $TEST, skipped as already passed: ${SKIP:-unknown}"
+          echo "clippy: $LINT, tests: $TEST, Lambdas: $LAMBDAS, skipped as only the pin changed: ${SKIP:-unknown}"
+          if [ "$EVENT" = merge_group ] && [ "$LAMBDAS" != success ]; then
+            echo "::error::The merge queue lands nothing whose Lambdas didn't build"
+            exit 1
+          fi
           if [ "$SKIP" = true ] && [ "$LINT" = skipped ] && [ "$TEST" = skipped ]; then
             exit 0
           fi
@@ -813,7 +884,7 @@ jobs:
   # Prints only pass or fail (.github/scripts/customer_guard_gate.py).
   customer-guard:
     name: Customer details guard (CI)
-    needs: [workflows, changes, rust-lint, rust-test, rust, lambda-tests, mcp-proxy, jira-app, infra, installer, native, install-e2e, dashboard-links]
+    needs: [workflows, changes, rust-lint, rust-test, lambda, lambdas, rust, lambda-tests, mcp-proxy, jira-app, infra, installer, native, install-e2e, dashboard-links]
     if: ${{ github.event_name == 'pull_request' && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10

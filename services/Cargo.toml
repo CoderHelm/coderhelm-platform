@@ -14,7 +14,13 @@ license = "FSL-1.1-ALv2"
 # Shared release profile — optimises binary size (Lambda cold start) and build speed.
 [profile.release]
 opt-level = 3
-lto = "thin"           # thin LTO: good balance of opt vs compile time
+# No cross-crate LTO (each crate still optimizes across its own codegen
+# units). Measured against thin LTO on the gateway and worker Lambdas
+# (arm64 musl, the Lambda runtime emulator, 10 cold starts and 300 warm
+# requests a route each): cold start and warm latency the same within
+# noise, binaries 9% larger, and the build several minutes shorter, most
+# of it in the worker crate, the longest step of the Lambda build.
+lto = false
 codegen-units = 4      # parallel codegen units (default=1 for release, this is faster)
 strip = true           # strip debug symbols → smaller Lambda binary
 panic = "abort"        # no unwinding → smaller + faster

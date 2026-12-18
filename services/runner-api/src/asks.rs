@@ -39,6 +39,9 @@ pub enum AskKind {
     Command,
     /// A network host a command wants to reach.
     Domain,
+    /// A tool of one of the person's own MCP servers not marked read only
+    /// (`server/tool` and its arguments, `crate::own_mcp::tool_subject`).
+    Tool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -142,6 +145,15 @@ impl Ask {
             (AskKind::Command, _) => format!("Claude wants to run `{}`", self.subject),
             (AskKind::Domain, false) => format!("Claude wants to reach {}", self.subject),
             (AskKind::Domain, true) => format!("Claude couldn't reach {}", self.subject),
+            (AskKind::Tool, _) => match crate::own_mcp::split_subject(&self.subject) {
+                Some((server, tool, "")) => {
+                    format!("Claude wants to use {tool} from your {server} MCP")
+                }
+                Some((server, tool, args)) => {
+                    format!("Claude wants to use {tool} from your {server} MCP: {args}")
+                }
+                None => format!("Claude wants to use {}", self.subject),
+            },
         }
     }
 }
@@ -335,6 +347,15 @@ mod tests {
         assert_eq!(a.answer_at("2026-12-16T10:05:00Z"), AskAnswer::Pending);
         assert_eq!(a.answer_at("2026-12-16T10:10:01Z"), AskAnswer::Expired);
         assert_eq!(a.line(), "Claude wants to reach registry.larkspur.example");
+        let t = Ask {
+            kind: AskKind::Tool,
+            subject: "aws-admin/delete_stack {\"StackName\":\"web-dev\"}".into(),
+            ..a.clone()
+        };
+        assert_eq!(
+            t.line(),
+            "Claude wants to use delete_stack from your aws-admin MCP: {\"StackName\":\"web-dev\"}"
+        );
         assert!(!AskAnswer::Expired.allows());
         assert!(AskAnswer::Always.allows());
     }
