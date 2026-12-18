@@ -76,6 +76,9 @@ jobs:
   live:
     name: Reviewer evals (live model)
     runs-on: ubuntu-latest
+    # The test legs' profile, so their cache (below) is this build's.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     defaults:
       run:
         working-directory: services
@@ -85,6 +88,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: services
+          # Restores the rust-worker cache CI saves on main (ci.yml, rust-test);
+          # saves nothing of its own.
+          shared-key: rust-worker
+          save-if: false
       - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/coderhelm-prod-reviewer-evals

@@ -62,8 +62,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: services
-          shared-key: billing-stripe
-          cache-on-failure: true
+          # Restores the rust-gateway cache CI saves on main (ci.yml, rust-test);
+          # saves nothing of its own.
+          shared-key: rust-gateway
+          save-if: false
       - name: Client against stripe-mock
         env:
           STRIPE_MOCK_URL: http://127.0.0.1:12111
@@ -100,8 +102,10 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: services
-          shared-key: billing-stripe
-          cache-on-failure: true
+          # Restores the rust-gateway cache CI saves on main (ci.yml, rust-test);
+          # saves nothing of its own.
+          shared-key: rust-gateway
+          save-if: false
       - name: Stripe CLI
         if: env.HAS_KEY == 'true'
         working-directory: ${{ runner.temp }}
