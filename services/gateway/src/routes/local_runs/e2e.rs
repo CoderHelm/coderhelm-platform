@@ -2406,6 +2406,30 @@ async fn send_a_test_reaches_the_real_runner_and_says_what_macos_did() {
     assert_eq!(row["last_ok_via"], json!("helper"), "{row}");
     assert_eq!(row["last_ok_confirmed"], json!(true), "{row}");
 
+    // The notifier says nothing at all (hung, or an old one): the test
+    // still ends with a clear answer within 15 seconds, never a wait.
+    std::fs::write(&answer_file, "").unwrap();
+    let sent_at = Instant::now();
+    let (answer, st) = send_a_test(&w).await;
+    assert_eq!(answer["sent"], json!(true), "{answer}");
+    assert_eq!(st["done"], json!(true), "{st}\n{}", w.dump());
+    assert!(
+        sent_at.elapsed() < Duration::from_secs(17),
+        "a silent notifier's test took {:?}",
+        sent_at.elapsed()
+    );
+    assert!(
+        matches!(
+            st["machines"][0]["state"].as_str(),
+            Some("failed" | "missed")
+        ),
+        "{st}"
+    );
+    assert!(
+        !st["machines"][0]["line"].as_str().unwrap_or("").is_empty(),
+        "{st}"
+    );
+
     // macOS refuses: notifications are off for CoderHelm.
     std::fs::write(&answer_file, r#"{"shown":false,"authorization":"denied"}"#).unwrap();
     let (answer, st) = send_a_test(&w).await;
@@ -2457,25 +2481,9 @@ impl World {
     }
 
     /// `user`'s link to Priya's Jira account, made with `method`, and the
-    /// account's own row naming `holder`.
-    fn link_jira(&self, user: &str, method: &str, holder: &str) {
-        self.f.store.put(
-            "settings",
-            &[
-                ("pk", json!(TEAM)),
-                ("sk", json!(common::foryou::jira_link_sk(user))),
-                ("account_id", json!(PRIYA_JIRA)),
-                ("method", json!(method)),
-            ],
-        );
-        self.f.store.put(
-            "settings",
-            &[
-                ("pk", json!(TEAM)),
-                ("sk", json!(common::requester::jira_user_sk(PRIYA_JIRA))),
-                (common::foryou::FIELD_LINKED_USER, json!(holder)),
-            ],
-        );
+    /// account's own row naming `holder`, with the name Jira shows for it.
+    fn link_jira(&self, user: &str, method: &str, holder: &str, jira_name: &str) {
+        super::jira_rows_tests::link(&self.f, TEAM, user, PRIYA_JIRA, method, holder, jira_name);
     }
 
     /// A Jira event for `key`, labelled for CoderHelm and assigned to the
@@ -2703,7 +2711,7 @@ async fn a_jira_ticket_reaches_priyas_machine_and_answers_and_retries_stay_there
     let mut w = World::unrouted("journey", "run_journey_1").await;
     w.setup().await;
     // Priya proved her Jira account with the code.
-    w.link_jira(USER, "code", USER);
+    w.link_jira(USER, "code", USER, "Priya Raman");
 
     // 1. The label: the event names her account; the run is hers.
     let t = w.jira_label_event(TICKET, "Priya Raman").await;
@@ -2784,6 +2792,7 @@ async fn a_jira_ticket_reaches_priyas_machine_and_answers_and_retries_stay_there
         State(w.state.clone()),
         axum::Extension(w.priya()),
         axum::extract::Path(w.run_id.clone()),
+        axum::extract::Query(crate::routes::api::RetryWhere { run_where: None }),
     )
     .await;
     assert!(r.is_ok(), "the retry was taken: {:?}", r.err());
@@ -2833,6 +2842,7 @@ async fn a_jira_ticket_reaches_priyas_machine_and_answers_and_retries_stay_there
         State(w.state.clone()),
         axum::Extension(w.priya()),
         axum::extract::Path(w.run_id.clone()),
+        axum::extract::Query(crate::routes::api::RetryWhere { run_where: None }),
     )
     .await;
     assert!(r.is_ok(), "the retry was taken: {:?}", r.err());
@@ -2849,7 +2859,7 @@ async fn a_jira_ticket_reaches_priyas_machine_and_answers_and_retries_stay_there
 
     // 5. Priya confirmed the account by picking it, and nobody else claims
     //    it, under the name Jira shows: hers.
-    w.link_jira(USER, "manual", USER);
+    w.link_jira(USER, "manual", USER, "Priya Raman");
     let t = w.jira_label_event("SHOP-416", "Priya Raman").await;
     assert_eq!(
         (t.assignee_id.as_deref(), t.assignee_link.as_deref()),
@@ -2858,6 +2868,7 @@ async fn a_jira_ticket_reaches_priyas_machine_and_answers_and_retries_stay_there
 
     // 6. Jira shows another name for the account she picked: nobody's yet,
     //    and the run says why.
+    w.link_jira(USER, "manual", USER, "Theo Vance");
     let t = w.jira_label_event("SHOP-417", "Theo Vance").await;
     assert_eq!(
         (t.assignee_id.as_deref(), t.assignee_link.as_deref()),
@@ -2870,7 +2881,8 @@ async fn a_jira_ticket_reaches_priyas_machine_and_answers_and_retries_stay_there
     );
 
     // 7. Sam picked the same account too: two claimants, nobody's.
-    w.link_jira("USER#sam", "manual", USER);
+    w.link_jira(USER, "manual", USER, "Priya Raman");
+    w.link_jira("USER#sam", "manual", USER, "Priya Raman");
     let t = w.jira_label_event("SHOP-418", "Priya Raman").await;
     assert_eq!(
         (t.assignee_id.as_deref(), t.assignee_link.as_deref()),
@@ -2883,11 +2895,140 @@ async fn a_jira_ticket_reaches_priyas_machine_and_answers_and_retries_stay_there
     );
 
     // 8. Priya proves it with the code: hers again, whatever Sam picked.
-    w.link_jira(USER, "code", USER);
+    w.link_jira(USER, "code", USER, "Priya Raman");
     let t = w.jira_label_event("SHOP-419", "Priya Raman").await;
     assert_eq!(
         (t.assignee_id.as_deref(), t.assignee_link.as_deref()),
         (Some(USER), None)
     );
+    w.check_no_secret_stored().await;
+}
+
+/// "Where work runs" end to end with the real runner: Larkspur routes
+/// security fixes to Priya's machine. Priya runs none of her own tickets
+/// there, and allows security fixes as team work from the terminal
+/// (`coderhelm settings set team-work security`). The security fix's round,
+/// written as the worker's team hand-off writes it, is offered to that
+/// machine only, claimed and run with the same sandbox, profile and checks
+/// as her own tickets, and the run says it is team work and who routed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_security_fix_routed_as_team_work_runs_on_the_consenting_machine_end_to_end() {
+    use runner_api::team_work::WorkKind;
+    require_runner();
+    let w = World::new("teamwork", "run_sec_7", Edit::Plan).await;
+    w.setup().await;
+    let t = w.tables();
+    let device = t
+        .devices(TEAM)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|d| d.person_id == USER && d.active())
+        .expect("Priya's machine is enrolled")
+        .device_id;
+
+    // Her own tickets off: only team work may come here now.
+    let mut set = t.settings_of(TEAM, USER).await.unwrap();
+    let v = set.version;
+    set.on = false;
+    t.save_settings(TEAM, USER, &set, v).await.unwrap();
+    // Consent from the terminal, for this machine only.
+    let out = wait(
+        w.runner(&["settings", "set", "team-work", "security"])
+            .spawn()
+            .unwrap(),
+        Duration::from_secs(30),
+    )
+    .await;
+    assert_eq!(out.status, Some(0), "{} {}", out.stdout, out.stderr);
+    let set = t.settings_of(TEAM, USER).await.unwrap();
+    assert!(!set.on);
+    assert_eq!(
+        set.team_work.get(&device),
+        Some(&vec![WorkKind::Security]),
+        "{:?}",
+        set.team_work
+    );
+    let out = wait(
+        w.runner(&["settings", "--json"]).spawn().unwrap(),
+        Duration::from_secs(30),
+    )
+    .await;
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["choices"]["team_work"], json!(["security"]));
+
+    // The admin who routed it, and the round as the team hand-off writes it.
+    w.f.store.put(
+        "users",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!("USER#alex")),
+            ("email", json!("alex.kim@larkspur.example")),
+            ("name", json!("Alex Kim")),
+            ("role", json!("admin")),
+            ("status", json!("active")),
+        ],
+    );
+    let what = "Bump lodash to 4.17.21 [SECURITY]";
+    let line = runner_api::team_work::line(WorkKind::Security, what, "Alex Kim");
+    let mut round = t.work(TEAM, USER, &w.run_id).await.unwrap().unwrap();
+    round.team_kind = Some(WorkKind::Security);
+    round.team_line = line.clone();
+    round.target_device = device.clone();
+    round.late_reason = Some(common::local_runs::team_route::LATE_REASON);
+    t.put_work(&round).await.unwrap();
+    t.set_route(
+        TEAM,
+        &w.run_id,
+        Executor::Local,
+        RouteReason::TeamMachine,
+        Some(LocalState::Queued),
+    )
+    .await
+    .unwrap();
+    t.set_run(
+        TEAM,
+        &w.run_id,
+        &[
+            ("team_kind", s_attr("security")),
+            ("team_what", s_attr(what)),
+            ("team_by", s_attr("Alex Kim")),
+            ("team_by_id", s_attr("USER#alex")),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let states = w.daemon_once().await;
+    let offered = position(&states, "offered");
+    let running = position(&states, "running");
+    let checking = position(&states, "checking");
+    assert!(
+        offered.is_some() && running.is_some() && checking.is_some(),
+        "team work went offered, running, checking with her own tickets off: {states:?}\n{}",
+        w.dump()
+    );
+    let rec = w.record().await;
+    assert_eq!(rec.executor, Executor::Local);
+    assert_eq!(rec.route_reason, Some(RouteReason::TeamMachine));
+    assert_eq!(rec.device, device, "the routed machine took it");
+    assert_eq!(rec.person, USER, "it runs as its owner's, on her plan");
+    assert_eq!(rec.team_kind, Some(WorkKind::Security));
+    assert_eq!(rec.team_line().as_deref(), Some(line.as_str()));
+    // Its asks go to Priya, and the admin who routed it hears of them.
+    assert_eq!(
+        super::asks::team_admin_to_tell(&rec, USER),
+        Some("USER#alex")
+    );
+    // The same landing as her own tickets: checked on the server first.
+    assert!(
+        w.sent()
+            .iter()
+            .any(|m| matches!(m, WorkerMessage::LocalLand(l) if l.run_id == w.run_id)),
+        "the landing is queued\n{}",
+        w.dump()
+    );
+    w.check_clone();
+    w.check_claude_saw();
     w.check_no_secret_stored().await;
 }

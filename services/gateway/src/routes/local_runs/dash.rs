@@ -67,7 +67,7 @@ fn role_refused(_: StatusCode) -> Response {
     forbidden("Your role can't do that.")
 }
 
-fn is_admin(c: &Claims) -> bool {
+pub(crate) fn is_admin(c: &Claims) -> bool {
     c.role_level() >= 3
 }
 
@@ -104,9 +104,10 @@ pub struct Person {
     pub role: String,
     pub email: String,
     pub name: String,
+    pub github_login: String,
 }
 
-async fn people(state: &AppState, team: &str) -> Result<Vec<Person>, String> {
+pub(crate) async fn people(state: &AppState, team: &str) -> Result<Vec<Person>, String> {
     let mut out = Vec::new();
     let mut start = None;
     loop {
@@ -138,6 +139,7 @@ async fn people(state: &AppState, team: &str) -> Result<Vec<Person>, String> {
                 },
                 email: gs(i, "email"),
                 name,
+                github_login: login,
             });
         }
         start = r.last_evaluated_key().cloned();
@@ -216,6 +218,7 @@ pub fn machine_view(d: &Device, member_live: bool, works: &[Work], t_now: i64) -
             .map(|w| RunRef {
                 run_id: w.run_id.clone(),
                 ticket_key: w.ticket_key.clone(),
+                team: w.team_line.clone(),
             })
             .collect(),
         created_at: d.created_at.clone(),
@@ -224,6 +227,7 @@ pub fn machine_view(d: &Device, member_live: bool, works: &[Work], t_now: i64) -
         suggestions: beat.suggestions.clone(),
         projects: beat.projects.clone(),
         notes: beat.notes.iter().cloned().map(|n| n.said()).collect(),
+        team_work: Vec::new(),
     }
 }
 
@@ -264,6 +268,16 @@ async fn machines_of(
             m
         })
         .collect();
+    // "Run team work here", as each owner set it for each machine.
+    let owners: BTreeSet<String> = out.iter().map(|m| m.person_id.clone()).collect();
+    for p in owners {
+        let Ok(set) = t.settings_of(team, &p).await else {
+            continue;
+        };
+        for m in out.iter_mut().filter(|m| m.person_id == p) {
+            m.team_work = set.team_work.get(&m.device_id).cloned().unwrap_or_default();
+        }
+    }
     out.sort_by(|a, b| {
         (a.state == "removed")
             .cmp(&(b.state == "removed"))
@@ -639,6 +653,14 @@ pub fn refused_shape<'a>(shapes: impl IntoIterator<Item = &'a str>) -> Option<St
 
 /// Why the person's settings can't be saved.
 pub fn settings_invalid(set: &PersonSettings) -> Option<&'static str> {
+    if set.team_work.len() > 20
+        || set
+            .team_work
+            .values()
+            .any(|k| k.len() > runner_api::team_work::WorkKind::ALL.len())
+    {
+        return Some("Too many machines in Run team work here.");
+    }
     if !(1..=3).contains(&set.slots) {
         return Some("Run 1 to 3 tickets at a time.");
     }
@@ -739,6 +761,7 @@ pub async fn save_settings(
         || !set.services.is_empty()
         || !set.my_dev_database.is_empty()
         || !set.projects.is_empty()
+        || !set.team_work.is_empty()
     {
         let mine: BTreeSet<String> = tables(&state)
             .devices(&claims.team_id)
@@ -754,6 +777,7 @@ pub async fn save_settings(
         set.services.retain(|k, _| mine.contains(k));
         set.my_dev_database.retain(|k, _| mine.contains(k));
         set.projects.retain(|k, _| mine.contains(k));
+        set.team_work.retain(|k, _| mine.contains(k));
     }
     let expect = if_match(&headers).unwrap_or(set.version);
     let t = tables(&state);
@@ -994,6 +1018,100 @@ pub async fn policy(State(state): State<Shared>, Extension(claims): Extension<Cl
     }
 }
 
+/// The machines the picker lists: live ones, each with its owner's consent.
+fn choices_of(ms: &[Machine]) -> Vec<runner_api::team_work::MachineChoice> {
+    ms.iter()
+        .filter(|m| m.state != "removed" && m.state != "left")
+        .map(|m| runner_api::team_work::MachineChoice {
+            device_id: m.device_id.clone(),
+            machine_name: m.machine_name.clone(),
+            person_name: m.person_name.clone(),
+            state: m.state.clone(),
+            team_work: m.team_work.clone(),
+        })
+        .collect()
+}
+
+async fn work_routes_view(
+    state: &AppState,
+    team: &str,
+) -> Result<runner_api::team_work::WorkRoutes, Response> {
+    let routes = super::team_policy(state, team)
+        .await
+        .map_err(|e| unavailable("Team policy not read", e))?
+        .local_runs
+        .work_routes;
+    let machines = choices_of(&machines_of(state, team, None).await?);
+    Ok(runner_api::team_work::WorkRoutes {
+        rows: runner_api::team_work::view(&routes, &machines),
+        machines,
+    })
+}
+
+/// `GET /api/local-runs/work-routes` (admins): "Where work runs", one row
+/// per kind of work, and the machines whose owners allow team work.
+#[utoipa::path(get, path = "/api/local-runs/work-routes", tag = "Local runs",
+    responses((status = 200, body = runner_api::team_work::WorkRoutes), (status = 403, body = ErrorBody)))]
+pub async fn work_routes_get(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+) -> Response {
+    if let Err(r) = claims.require_role(3).map_err(role_refused) {
+        return r;
+    }
+    match work_routes_view(&state, &claims.team_id).await {
+        Ok(v) => ok(v),
+        Err(r) => r,
+    }
+}
+
+/// `PUT /api/local-runs/work-routes` (admins): save "Where work runs". A
+/// machine is refused unless its owner allows that kind of team work on it.
+#[utoipa::path(put, path = "/api/local-runs/work-routes", tag = "Local runs",
+    request_body = runner_api::team_work::WorkRoutesSave,
+    responses((status = 200, body = runner_api::team_work::WorkRoutes), (status = 400, body = ErrorBody), (status = 403, body = ErrorBody)))]
+pub async fn work_routes_save(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<runner_api::team_work::WorkRoutesSave>,
+) -> Response {
+    if let Err(r) = claims.require_role(3).map_err(role_refused) {
+        return r;
+    }
+    let rows = match work_routes(&state, &claims, &body.rows).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let said = rows
+        .iter()
+        .filter_map(|r| {
+            r.kind
+                .map(|k| format!("{}={}", k.as_str(), r.place.as_str()))
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    if let Err(r) = change_policy(&state, &claims.team_id, &claims.email, move |tp| {
+        tp.local_runs.work_routes = rows.clone()
+    })
+    .await
+    {
+        return r;
+    }
+    tables(&state)
+        .audit(
+            &claims.team_id,
+            &claims.email,
+            action::POLICY_CHANGED,
+            "",
+            &format!("where work runs: {said}"),
+        )
+        .await;
+    match work_routes_view(&state, &claims.team_id).await {
+        Ok(v) => ok(v),
+        Err(r) => r,
+    }
+}
+
 /// Change the team policy once, from what is stored now.
 async fn change_policy(
     state: &AppState,
@@ -1021,6 +1139,77 @@ async fn change_policy(
     Err(conflict("The policy changed while saving. Try again."))
 }
 
+/// The team's machines as "Where work runs" may pick them: live, with
+/// their owners' consent.
+pub(crate) async fn team_machines(
+    state: &AppState,
+    team: &str,
+) -> Result<Vec<common::local_runs::team_route::TeamMachine>, Response> {
+    Ok(machines_of(state, team, None)
+        .await?
+        .into_iter()
+        .map(|m| common::local_runs::team_route::TeamMachine {
+            live: m.state != "removed" && m.state != "left",
+            device_id: m.device_id,
+            machine_name: m.machine_name,
+            person_id: m.person_id,
+            person_name: m.person_name,
+            consent: m.team_work,
+        })
+        .collect())
+}
+
+/// The name the run page shows for the person calling.
+pub(crate) async fn caller_name(state: &AppState, claims: &Claims) -> String {
+    people(state, &claims.team_id)
+        .await
+        .ok()
+        .and_then(|v| v.into_iter().find(|p| p.id == claims.sub))
+        .map(|p| p.name)
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| claims.email.clone())
+}
+
+/// The table as saved by this admin, against the team's machines now and
+/// the table before.
+pub(crate) async fn work_routes(
+    state: &AppState,
+    claims: &Claims,
+    rows: &[runner_api::team_work::KindRoute],
+) -> Result<Vec<runner_api::team_work::KindRoute>, Response> {
+    let before = super::team(state, &claims.team_id)
+        .await
+        .map(|t| t.policy.local_runs.work_routes)
+        .unwrap_or_default();
+    let machines = if rows
+        .iter()
+        .any(|r| r.place == runner_api::team_work::Place::Machine)
+    {
+        team_machines(state, &claims.team_id).await?
+    } else {
+        Vec::new()
+    };
+    let name = people(state, &claims.team_id)
+        .await
+        .ok()
+        .and_then(|v| v.into_iter().find(|p| p.id == claims.sub))
+        .map(|p| p.name)
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| claims.email.clone());
+    let at = Utc::now().to_rfc3339();
+    common::local_runs::team_route::stamp(
+        rows,
+        &before,
+        &machines,
+        common::local_runs::team_route::Saver {
+            name: &name,
+            id: &claims.sub,
+            at: &at,
+        },
+    )
+    .map_err(|why| invalid(&why))
+}
+
 /// `PUT /api/local-runs/policy` (admins).
 #[utoipa::path(put, path = "/api/local-runs/policy", tag = "Local runs",
     request_body = LocalRunsPolicy,
@@ -1043,6 +1232,13 @@ pub async fn save_policy(
         return invalid(
             "Containers on the machine aren't available yet; use Claude Code's sandbox.",
         );
+    }
+    // "Where work runs": each machine row needs its owner's consent for the
+    // kind; who chose each row is the server's to say.
+    let mut p = p;
+    match work_routes(&state, &claims, &p.work_routes).await {
+        Ok(rows) => p.work_routes = rows,
+        Err(r) => return r,
     }
     let saved = match change_policy(&state, &claims.team_id, &claims.email, |tp| {
         tp.local_runs = p.clone()
@@ -1214,6 +1410,11 @@ pub(crate) async fn run_view(
         },
         follow: super::follow::for_run(state, claims, team, &rec, &item, is_admin(claims)).await,
         placement: Some(super::placement::of_run(state, claims, &item, &rec).await),
+        team: rec.team_kind.map(|kind| runner_api::machines::TeamRun {
+            kind,
+            line: rec.team_line().unwrap_or_default(),
+            routed_by: rec.team_by.clone(),
+        }),
     })
 }
 
@@ -2285,6 +2486,7 @@ pub async fn notify_health(
             } else {
                 names.join(", ")
             };
+            c.off_in_macos = macs_off(&devices, &claims.sub, now_secs());
         } else if c.channel == "email" && c.target.is_empty() {
             c.target = me_member(&state, &claims)
                 .await
@@ -2360,15 +2562,121 @@ async fn test_targets(
         .filter(|d| d.person_id == claims.sub && d.active())
         .map(|d| {
             let beat = d.beat.clone().unwrap_or_default();
+            let off = beat.desktop.as_ref().is_some_and(|h| h.off_in_macos());
+            let can = beat
+                .can
+                .iter()
+                .any(|c| c == runner_api::notify::CAN_OPEN_NOTIFY_SETTINGS);
             common::local_runs::send::TestTarget {
                 device_id: d.device_id.clone(),
                 name: d.machine_name.clone(),
                 last_seen: d.last_seen,
                 runner_version: beat.runner_version,
                 mac: d.os == runner_api::Os::Macos,
+                off_in_macos: off,
+                can_open_settings: can,
             }
         })
         .collect()
+}
+
+fn now_secs() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// The person's active Macs whose last heartbeat says macOS keeps
+/// CoderHelm's notifications from showing.
+fn macs_off(
+    devices: &[common::local_runs::store::Device],
+    person: &str,
+    now: i64,
+) -> Vec<runner_api::notify::MacOff> {
+    devices
+        .iter()
+        .filter(|d| d.person_id == person && d.state == "active")
+        .filter_map(|d| {
+            let beat = d.beat.as_ref()?;
+            let h = beat.desktop.as_ref().filter(|h| h.off_in_macos())?;
+            Some(runner_api::notify::MacOff {
+                device_id: d.device_id.clone(),
+                name: d.machine_name.clone(),
+                permission: h.permission.clone(),
+                can_open: beat
+                    .can
+                    .iter()
+                    .any(|c| c == runner_api::notify::CAN_OPEN_NOTIFY_SETTINGS),
+                online: d.last_seen > 0
+                    && now - d.last_seen <= common::local_runs::send::TEST_OFFLINE_SECS,
+            })
+        })
+        .collect()
+}
+
+/// `POST /api/local-runs/notifications/open-settings`: asks one of the
+/// person's Macs to open System Settings at CoderHelm's notifications, so
+/// they can turn on Allow notifications there. Followed like a desktop
+/// test. Five an hour, with the tests.
+#[utoipa::path(post, path = "/api/local-runs/notifications/open-settings", tag = "Local runs",
+    request_body = runner_api::notify::OpenSettingsRequest,
+    responses((status = 200, body = runner_api::notify::TestAnswer), (status = 429, body = ErrorBody)))]
+pub async fn notify_open_settings(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Json(req): Json<runner_api::notify::OpenSettingsRequest>,
+) -> Response {
+    if let Err(r) = claims.require_role(1).map_err(role_refused) {
+        return r;
+    }
+    if crate::middleware::rate_limit::allow_shared(
+        &state,
+        "local_notify_test",
+        &claims.sub,
+        5,
+        3600,
+    )
+    .await
+    .is_err()
+    {
+        return fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RateLimited,
+            "A few were sent already. Try again in an hour, or open System Settings > Notifications > CoderHelm on your Mac.",
+        );
+    }
+    let machines = test_targets(&state, &claims).await;
+    let picked = if req.device_id.is_empty() {
+        let macs: Vec<_> = machines.iter().filter(|m| m.mac).collect();
+        macs.iter()
+            .find(|m| m.off_in_macos)
+            .or(macs.first())
+            .copied()
+    } else {
+        machines.iter().find(|m| m.device_id == req.device_id)
+    };
+    let r = match picked {
+        None => Err("No Mac of yours is connected.".to_string()),
+        Some(m) => {
+            common::local_runs::send::open_settings(
+                &send_ctx(&state),
+                &claims.team_id,
+                &claims.sub,
+                m,
+            )
+            .await
+        }
+    };
+    ok(match r {
+        Ok((line, id)) => runner_api::notify::TestAnswer {
+            sent: true,
+            line,
+            id,
+        },
+        Err(line) => runner_api::notify::TestAnswer {
+            sent: false,
+            line,
+            id: String::new(),
+        },
+    })
 }
 
 /// `GET /api/local-runs/notifications/test/{id}`: what each machine did

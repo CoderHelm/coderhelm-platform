@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use aws_sdk_dynamodb::types::AttributeValue;
 use common::local_runs::route::{self, Decision, Override};
 use common::local_runs::store::{Device, RunRecord};
+use common::local_runs::team_route;
 use runner_api::machines::{
     Executor, LocalState, Placement, PlacementStage, RouteReason, WhereWhy,
 };
@@ -109,7 +110,7 @@ async fn jira_now(
     let why = jira_refined(why, member, account, link.as_ref());
     let viewers = match (&why, &link) {
         (WhereWhy::JiraLinkUnconfirmed, Some((user, _))) => user == &claims.sub,
-        _ => crate::routes::foryou_link::proven_jira(state, &claims.team_id, &claims.sub)
+        _ => crate::identity::proven_jira(state, &claims.team_id, &claims.sub)
             .await
             .is_none(),
     };
@@ -289,6 +290,77 @@ async fn after_plan(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
     if assigned_by_other && rec.route_choice.is_empty() {
         d = Decision::cloud(RouteReason::AssignedByOther, WhereWhy::AssignedByOther);
     }
+    // "Where work runs": the team's row for this run's kind, or one machine
+    // chosen for it, goes before the assignee rule (as at the hand-off).
+    let team_device = if assigned_by_other {
+        None
+    } else {
+        let routes = policy
+            .as_ref()
+            .map(|p| p.policy.local_runs.work_routes.clone())
+            .unwrap_or_default();
+        let source = match gs(item, "ticket_source").as_str() {
+            "jira" => common::messages::TicketSource::Jira,
+            "alert" => common::messages::TicketSource::Alert,
+            _ => common::messages::TicketSource::Github,
+        };
+        let kind = team_route::kind_of_fields(
+            &source,
+            !gs(item, "voyage_item").is_empty(),
+            &assignee,
+            &rec.ticket_key,
+            &gs(item, "title"),
+        );
+        let choice = match over {
+            Some(Override::Cloud) => team_route::RunChoice::Cloud,
+            Some(Override::Local) => team_route::RunChoice::Assignee,
+            None => team_route::machine_of(&rec.route_override)
+                .map(|(device, by)| team_route::RunChoice::Machine { device, by })
+                .unwrap_or_default(),
+        };
+        match team_route::pick(kind, &routes, choice) {
+            team_route::Pick::Cloud(r) => {
+                d = Decision::cloud(r, WhereWhy::of_reason(r));
+                None
+            }
+            team_route::Pick::Machine { device, .. } => {
+                let dev = devices.iter().find(|x| x.device_id == device).cloned();
+                let owner_settings = match &dev {
+                    Some(x) => t.settings_of(team, &x.person_id).await.unwrap_or_default(),
+                    None => Default::default(),
+                };
+                let machine = dev.as_ref().map(|x| {
+                    let busy = works
+                        .iter()
+                        .filter(|w| {
+                            (w.state == "claimed" && w.device == x.device_id)
+                                || (w.state == "offered" && w.offer_device == x.device_id)
+                        })
+                        .count() as u32;
+                    x.for_route(busy)
+                });
+                // A preview: the owner's access is checked again at the
+                // hand-off.
+                d = team_route::decide(&team_route::TeamInput {
+                    kill_switch: policy.as_ref().is_some_and(|p| p.paused()),
+                    policy: policy.as_ref().map(|p| &p.policy.local_runs),
+                    repo: &repo,
+                    kind,
+                    machine,
+                    owner: dev.as_ref().map(|x| route::Assignee {
+                        user_id: x.person_id.clone(),
+                        role: "member".into(),
+                        github_linked: true,
+                        can_read: true,
+                    }),
+                    owner_settings: Some(&owner_settings),
+                    now: super::now(),
+                });
+                dev
+            }
+            team_route::Pick::AssigneeRule => None,
+        }
+    };
     let (why, viewer_jira_unlinked) = jira_now(
         state,
         claims,
@@ -297,10 +369,20 @@ async fn after_plan(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
         &rec.route_assignee_account,
     )
     .await;
-    let mine = member.as_ref().is_some_and(|m| m.sub == claims.sub);
-    let device = member
-        .as_ref()
-        .and_then(|m| named_machine(&devices, &m.sub, d.device.as_deref().unwrap_or("")));
+    let mine = match &team_device {
+        Some(x) => x.person_id == claims.sub,
+        None => member.as_ref().is_some_and(|m| m.sub == claims.sub),
+    };
+    let device = match &team_device {
+        Some(x) => Some(x),
+        None => member
+            .as_ref()
+            .and_then(|m| named_machine(&devices, &m.sub, d.device.as_deref().unwrap_or(""))),
+    };
+    let name = match &team_device {
+        Some(x) => x.person_name.clone(),
+        None => name.clone(),
+    };
     let acts = claims.role_level() >= 1;
     Placement {
         stage: PlacementStage::AfterPlan,
@@ -319,6 +401,7 @@ async fn after_plan(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
         chosen_by_viewer: !rec.route_choice.is_empty() && rec.route_choice_by == claims.sub,
         can_local: acts
             && mine
+            && team_device.is_none()
             && d.executor == Executor::Cloud
             && decide(Some(Override::Local)).executor == Executor::Local,
         can_cloud: acts && d.executor == Executor::Local,

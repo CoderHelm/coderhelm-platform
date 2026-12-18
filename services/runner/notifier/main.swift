@@ -7,14 +7,24 @@
 //       Notification Center answered to F, so the runner acknowledges only
 //       what macOS took ({"shown":true,"alert_style":"banner"}, or
 //       {"shown":false,"authorization":"denied"}, or an "error");
-//   coderhelm-notifier --check
-//       prints the notification permission and quits, without asking.
+//   coderhelm-notifier --check [--result F]
+//       prints the notification permission and quits, without asking;
+//       with --result, writes it to F as well
+//       ({"authorization":"denied","alert_style":"banner"});
+//   coderhelm-notifier --ask [--result F]
+//       asks macOS for permission (alert, sound and badge): the first time,
+//       macOS shows its prompt and the answer waits for the person; once
+//       they answered, it returns at once. Writes the permission as --check
+//       does. `coderhelm setup` and `coderhelm notifications fix` run it
+//       from the person's own terminal, so the prompt shows while they
+//       look.
 //
 // macOS launches the app again when a notification is clicked after it
 // quit; the delegate, set before launch finishes, gets the click and opens
 // the link. The permission is written to ~/.coderhelm/state/notifier.json
-// ("authorized", "denied", "not_determined") for `coderhelm status` and the
-// settings page's "Notifications are off for CoderHelm" line.
+// ("authorized", "denied", "not_determined", with the alert style) for
+// `coderhelm notifications`, the heartbeat and the settings page's "Off in
+// macOS" line.
 
 import AppKit
 import UserNotifications
@@ -25,21 +35,24 @@ func arg(_ name: String) -> String? {
     return a[i + 1]
 }
 
-func writeStatus(_ s: UNAuthorizationStatus) {
-    let word: String
-    switch s {
-    case .authorized, .provisional: word = "authorized"
-    case .denied: word = "denied"
-    default: word = "not_determined"
-    }
+/// Asked for: alert, sound and badge, the same every time.
+let asked: UNAuthorizationOptions = [.alert, .sound, .badge]
+
+func writeStatus(_ s: UNNotificationSettings) {
+    let word = statusWord(s.authorizationStatus)
+    let style = styleWord(s.alertStyle)
     let home = ProcessInfo.processInfo.environment["CODERHELM_HOME"]
         ?? (NSHomeDirectory() as NSString).appendingPathComponent(".coderhelm")
     let dir = (home as NSString).appendingPathComponent("state")
     try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-    let body = "{\"authorization\":\"\(word)\"}\n"
+    let at = Int(Date().timeIntervalSince1970)
+    let body = "{\"authorization\":\"\(word)\",\"alert_style\":\"\(style)\",\"at\":\(at)}\n"
     try? body.write(toFile: (dir as NSString).appendingPathComponent("notifier.json"),
                     atomically: true, encoding: .utf8)
-    if CommandLine.arguments.contains("--check") { print(word) }
+    if CommandLine.arguments.contains("--check") || CommandLine.arguments.contains("--ask") {
+        print(word)
+        writeResult(["authorization": word, "alert_style": style, "at": at])
+    }
 }
 
 func statusWord(_ s: UNAuthorizationStatus) -> String {
@@ -87,8 +100,19 @@ final class Notifier: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
     func applicationDidFinishLaunching(_ n: Notification) {
         if CommandLine.arguments.contains("--check") {
             center.getNotificationSettings { s in
-                writeStatus(s.authorizationStatus)
+                writeStatus(s)
                 DispatchQueue.main.async { NSApp.terminate(nil) }
+            }
+            return
+        }
+        if CommandLine.arguments.contains("--ask") {
+            // macOS's own prompt, the first time; the callback waits for
+            // the person's answer.
+            center.requestAuthorization(options: asked) { _, _ in
+                self.center.getNotificationSettings { s in
+                    writeStatus(s)
+                    DispatchQueue.main.async { NSApp.terminate(nil) }
+                }
             }
             return
         }
@@ -97,9 +121,9 @@ final class Notifier: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
             DispatchQueue.main.asyncAfter(deadline: .now() + 10) { NSApp.terminate(nil) }
             return
         }
-        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+        center.requestAuthorization(options: asked) { granted, _ in
             self.center.getNotificationSettings { s in
-                writeStatus(s.authorizationStatus)
+                writeStatus(s)
                 if !granted {
                     writeResult(["shown": false, "authorization": statusWord(s.authorizationStatus)])
                     DispatchQueue.main.async { NSApp.terminate(nil) }

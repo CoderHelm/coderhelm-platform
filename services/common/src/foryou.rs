@@ -228,28 +228,19 @@ impl LinkMethod {
     }
 }
 
-/// One person's link to a Jira account, as the router reads it.
-#[derive(Debug, Clone, Copy)]
-pub struct Claim<'a> {
-    /// The member's user id (`USER#<id>` or bare).
-    pub user: &'a str,
-    pub method: LinkMethod,
-    /// The member's own name in CoderHelm.
-    pub name: &'a str,
-}
-
 /// Whose a ticket's Jira assignee is, for where its run goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssigneeStanding {
     /// This member (`USER#<id>`).
     Member(String),
-    /// Two people's links name the account, or the account's own row names
-    /// someone else: nobody's until one of them proves it with a code.
+    /// Another member links or fits the account, or its own row names
+    /// someone else (`identity::JiraState::Contested`): nobody's until one
+    /// of them proves it with the code.
     Contested,
-    /// One person confirmed the account but their name isn't the name Jira
-    /// shows for it: theirs once they prove it with a code.
+    /// The person who confirmed it has another name than Jira shows for it
+    /// (`identity::JiraState::NameMismatch`): theirs once they prove it.
     NameMismatch,
-    /// Nobody linked it (or only an automatic match did).
+    /// Nobody links it, or only a match nobody confirmed.
     Nobody,
 }
 
@@ -277,50 +268,6 @@ pub const ASSIGNEE_CONTESTED: &str = "contested";
 /// [`AssigneeStanding::NameMismatch`] as a run carries it.
 pub const ASSIGNEE_NAME_MISMATCH: &str = "name_mismatch";
 
-fn bare_user(u: &str) -> &str {
-    u.trim().trim_start_matches("USER#")
-}
-
-/// Whose a Jira account is, from every link that names it (`claims`), the
-/// member its own account row names (`holder`, empty for nobody) and the
-/// name Jira shows for it (`jira_name`):
-///
-/// 1. a code or Atlassian proof is the member's, unless the account row
-///    names someone else;
-/// 2. a person's own confirmation (a pick) is theirs when nobody else
-///    claims the account and their name is the one Jira shows;
-/// 3. a second claimant, or an account row naming another person, is
-///    [`AssigneeStanding::Contested`]; a pick under another name is
-///    [`AssigneeStanding::NameMismatch`];
-/// 4. an automatic match alone is nobody's.
-pub fn assignee_standing(claims: &[Claim<'_>], holder: &str, jira_name: &str) -> AssigneeStanding {
-    let holder = bare_user(holder);
-    let held_by_other = |user: &str| !holder.is_empty() && holder != bare_user(user);
-    let mut people: Vec<&Claim<'_>> = Vec::new();
-    for c in claims.iter().filter(|c| !c.method.is_auto()) {
-        if !people
-            .iter()
-            .any(|p| bare_user(p.user) == bare_user(c.user))
-        {
-            people.push(c);
-        }
-    }
-    let member = |c: &Claim<'_>| AssigneeStanding::Member(format!("USER#{}", bare_user(c.user)));
-    if let Some(c) = people
-        .iter()
-        .find(|c| c.method.is_proof() && !held_by_other(c.user))
-    {
-        return member(c);
-    }
-    match people.as_slice() {
-        [] => AssigneeStanding::Nobody,
-        [c] if c.method.is_proof() || held_by_other(c.user) => AssigneeStanding::Contested,
-        [c] if same(c.name, jira_name) => member(c),
-        [_] => AssigneeStanding::NameMismatch,
-        _ => AssigneeStanding::Contested,
-    }
-}
-
 /// The person being matched, from their own CoderHelm user.
 #[derive(Debug, Clone, Copy)]
 pub struct Person<'a> {
@@ -337,6 +284,61 @@ pub enum AutoMatch<'a> {
     /// nobody; both are asked "Is this you?".
     Conflict(&'a SeenJiraUser),
     Nothing,
+}
+
+/// A name folded for comparing: lowercase, accents dropped, letters only
+/// per word (`"José  Núñez-Ríos"` is `["jose", "nunez", "rios"]`).
+pub fn name_words(name: &str) -> Vec<String> {
+    use unicode_normalization::char::is_combining_mark;
+    use unicode_normalization::UnicodeNormalization;
+    name.nfd()
+        .filter(|c| !is_combining_mark(*c))
+        .collect::<String>()
+        .to_lowercase()
+        .split(|c: char| c.is_whitespace() || c == '-' || c == '.' || c == '_')
+        .map(|w| {
+            w.chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Whether a Jira display name is this CoderHelm person's: the same name
+/// (case, spaces, hyphens and accents aside), or, with two words or more,
+/// the sign-in email's usual forms of it (`dana.ortiz`, `danaortiz`,
+/// `dortiz`, `d-ortiz-lopez`). A one-word name is matched only by name.
+pub fn names_match(jira_name: &str, name: &str, email: &str) -> bool {
+    let jira = name_words(jira_name);
+    if jira.is_empty() {
+        return false;
+    }
+    let mine = name_words(name);
+    if !mine.is_empty() && mine.concat() == jira.concat() {
+        return true;
+    }
+    if jira.len() < 2 {
+        return false;
+    }
+    let Some((local, _)) = email.trim().split_once('@') else {
+        return false;
+    };
+    let local = name_words(local).concat();
+    if local.len() < 3 {
+        return false;
+    }
+    let first = &jira[0];
+    let last = &jira[jira.len() - 1];
+    let initial: String = first.chars().take(1).collect();
+    let rest = jira[1..].concat();
+    [
+        jira.concat(),
+        format!("{initial}{rest}"),
+        format!("{first}{last}"),
+        format!("{initial}{last}"),
+    ]
+    .contains(&local)
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -3224,69 +3226,27 @@ mod tests {
         assert!(!plan_approved(&[]));
     }
 
-    fn claim<'a>(user: &'a str, method: LinkMethod, name: &'a str) -> Claim<'a> {
-        Claim { user, method, name }
-    }
-
     #[test]
-    fn a_proof_makes_the_assignee_a_member_and_a_lone_matching_pick_does_too() {
-        let code = [claim("USER#priya", LinkMethod::Code, "Priya Raman")];
-        assert_eq!(
-            assignee_standing(&code, "USER#priya", "Someone Else"),
-            AssigneeStanding::Member("USER#priya".into())
+    fn a_jira_name_matches_the_name_or_the_emails_usual_forms_and_nothing_looser() {
+        assert!(names_match("Dana Ortiz", "dana  ORTIZ", ""));
+        assert!(names_match("José Núñez", "Jose Nunez", ""));
+        assert!(names_match(
+            "Dana Ortiz-Lopez",
+            "",
+            "dortiz-lopez@acme.example"
+        ));
+        assert!(names_match("Dana Ortiz", "", "dana.ortiz@acme.example"));
+        assert!(names_match("Dana Ortiz", "", "danaortiz@acme.example"));
+        assert!(names_match("Dana Ortiz", "", "dortiz@acme.example"));
+        assert!(names_match("Dana Ortiz", "", "Dana_Ortiz@acme.example"));
+        assert!(!names_match("Dana Ortiz", "Mara Lin", "mlin@acme.example"));
+        assert!(!names_match("Dana Ortiz", "", "ortiz@acme.example"));
+        assert!(!names_match("Dana Ortiz", "", "dana@acme.example"));
+        assert!(
+            !names_match("Dana", "", "dana@acme.example"),
+            "one word: by name only"
         );
-        let pick = [claim("priya", LinkMethod::Manual, "Priya Raman")];
-        assert_eq!(
-            assignee_standing(&pick, "USER#priya", " priya raman "),
-            AssigneeStanding::Member("USER#priya".into())
-        );
-        assert_eq!(
-            assignee_standing(&pick, "", "Priya Raman").member(),
-            Some("USER#priya")
-        );
-    }
-
-    #[test]
-    fn a_pick_under_another_name_is_a_mismatch_and_two_claimants_are_contested() {
-        let pick = [claim("USER#priya", LinkMethod::Manual, "Priya Raman")];
-        let s = assignee_standing(&pick, "USER#priya", "Theo Vance");
-        assert_eq!(s, AssigneeStanding::NameMismatch);
-        assert_eq!(s.problem(), Some(ASSIGNEE_NAME_MISMATCH));
-        let two = [
-            claim("USER#priya", LinkMethod::Manual, "Priya Raman"),
-            claim("USER#theo", LinkMethod::Manual, "Priya Raman"),
-        ];
-        let s = assignee_standing(&two, "USER#priya", "Priya Raman");
-        assert_eq!(s, AssigneeStanding::Contested);
-        assert_eq!(s.problem(), Some(ASSIGNEE_CONTESTED));
-        // The account's own row names someone else.
-        assert_eq!(
-            assignee_standing(&pick, "USER#theo", "Priya Raman"),
-            AssigneeStanding::Contested
-        );
-        // A proof held by someone else proves nothing.
-        let code = [claim("USER#priya", LinkMethod::Code, "Priya Raman")];
-        assert_eq!(
-            assignee_standing(&code, "USER#theo", "Priya Raman"),
-            AssigneeStanding::Contested
-        );
-    }
-
-    #[test]
-    fn a_proof_settles_a_second_claim_and_an_automatic_match_is_nobodys() {
-        let both = [
-            claim("USER#theo", LinkMethod::Manual, "Theo Vance"),
-            claim("USER#priya", LinkMethod::Atlassian, "Priya Raman"),
-        ];
-        assert_eq!(
-            assignee_standing(&both, "USER#priya", "Priya Raman").member(),
-            Some("USER#priya")
-        );
-        let auto = [claim("USER#priya", LinkMethod::Name, "Priya Raman")];
-        assert_eq!(
-            assignee_standing(&auto, "", "Priya Raman"),
-            AssigneeStanding::Nobody
-        );
-        assert_eq!(assignee_standing(&[], "", "Priya Raman").problem(), None);
+        assert!(names_match("Dana", "Dana", ""));
+        assert!(!names_match("", "", "dana@acme.example"));
     }
 }

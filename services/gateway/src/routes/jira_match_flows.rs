@@ -249,7 +249,7 @@ impl World {
     }
 
     async fn proven(&self, id: &str) -> Option<String> {
-        super::foryou_link::proven_jira(&self.state, TEAM, id.trim_start_matches("USER#")).await
+        crate::identity::proven_jira(&self.state, TEAM, id.trim_start_matches("USER#")).await
     }
 }
 
@@ -293,7 +293,7 @@ async fn only_a_code_link_opens_actions_a_match_or_a_pick_only_shows_the_sprint(
     let (a, _, _) = w.matched("USER#dana").await;
     assert_eq!(a.as_deref(), Some(DANA));
     assert_eq!(
-        super::foryou_link::linked_jira(&w.state, TEAM, "dana")
+        crate::identity::linked_jira(&w.state, TEAM, "dana")
             .await
             .as_deref(),
         Some(DANA)

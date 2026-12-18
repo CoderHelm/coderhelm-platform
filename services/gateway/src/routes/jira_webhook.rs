@@ -997,14 +997,9 @@ async fn process_jira_payload(
     // Who it's assigned to decides where it runs (local runs); a give may
     // choose once. Assigning alone never reaches here: only the label or a
     // give starts a run.
-    let (assignee, route_override) = super::local_runs::ticket_route(
-        state,
-        team_id,
-        ticket_key,
-        assignee_account_of(issue),
-        assignee_of(issue),
-    )
-    .await;
+    let (assignee, route_override) =
+        super::local_runs::ticket_route(state, team_id, ticket_key, assignee_account_of(issue))
+            .await;
     let message = WorkerMessage::Ticket(TicketMessage {
         team_id: team_id.to_string(),
         installation_id,
@@ -1536,13 +1531,9 @@ async fn handle_jira_comment(
         } else {
             format!("{fresh_body}\n\n---\n\n**Additional context (from Jira comment by {comment_author}):**\n\n{comment_body}")
         };
-        let assignee = super::local_runs::jira_assignee(
-            state,
-            team_id,
-            assignee_account_of(issue),
-            assignee_of(issue),
-        )
-        .await;
+        let assignee =
+            crate::identity::assignee_of_jira_account(state, team_id, assignee_account_of(issue))
+                .await;
         WorkerMessage::Ticket(TicketMessage {
             team_id: team_id.to_string(),
             installation_id,
@@ -1673,7 +1664,7 @@ fn named_jira_users(payload: &Value) -> Vec<common::requester::Requester> {
 /// Keeps the name and email of every Jira user a payload names, by account
 /// id, so runs that recorded only the account id can show the person's name.
 /// An update, never a put: the row also holds who linked the account
-/// (`common::foryou::FIELD_LINKED_USER`), which an event must not erase. The
+/// (kept by `crate::identity`), which an event must not erase. The
 /// email kept here is only ever a suggestion on For you, never a link.
 async fn remember_jira_users(state: &AppState, team_id: &str, payload: &Value) {
     let now = chrono::Utc::now().to_rfc3339();

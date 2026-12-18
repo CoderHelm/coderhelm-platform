@@ -615,7 +615,11 @@ pub struct Viewer {
     pub jira: Option<String>,
     pub jira_name: String,
     /// How the Jira link was made (`code`, `manual`, `email`, `name`).
-    pub jira_method: String,
+    /// How the shown account was found (`code`, `manual`, `email`…), for
+    /// the words only; whether it is enough to act is `jira_state`.
+    pub jira_how: String,
+    /// The person's Jira identity (`crate::identity`): only Linked acts.
+    pub jira_state: crate::identity::JiraState,
     /// A Jira user that fits this person and another one: both are asked
     /// "Is this you?" and nobody is linked.
     pub jira_conflict: Option<(String, String)>,
@@ -631,7 +635,7 @@ impl Viewer {
     pub fn proven_jira(&self) -> Option<&String> {
         self.jira
             .as_ref()
-            .filter(|_| foryou::LinkMethod::parse(&self.jira_method).is_proof())
+            .filter(|_| self.jira_state == crate::identity::JiraState::Linked)
     }
 }
 
@@ -1947,7 +1951,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
         })).collect::<Vec<_>>(),
         "accounts": {
             "github": {"state": if v.github.is_some() { "linked" } else { "not_linked" }, "login": v.github},
-            "jira": {"state": jira_state, "name": if v.jira.is_some() && !v.jira_name.is_empty() { json!(v.jira_name) } else { Value::Null }, "account_id": v.jira, "email_hint": v.jira.as_ref().and_then(|a| reads.seen_users.iter().find(|u| &u.account_id == a)).map(|u| u.email.clone()).filter(|e| !e.is_empty()).map_or(Value::Null, |e| json!(e)), "method": if v.jira.is_some() { json!(v.jira_method) } else { Value::Null }, "suggestion": suggestion},
+            "jira": {"state": jira_state, "name": if v.jira.is_some() && !v.jira_name.is_empty() { json!(v.jira_name) } else { Value::Null }, "account_id": v.jira, "email_hint": v.jira.as_ref().and_then(|a| reads.seen_users.iter().find(|u| &u.account_id == a)).map(|u| u.email.clone()).filter(|e| !e.is_empty()).map_or(Value::Null, |e| json!(e)), "method": if v.jira.is_some() { json!(v.jira_how) } else { Value::Null }, "identity": v.jira_state.as_str(), "suggestion": suggestion},
         },
         "prefs": {
             "layout": input.layout,
@@ -2274,12 +2278,29 @@ async fn compute_page(
     let whole = Instant::now();
     // A person with no link is matched by their email, then by a name only
     // one Jira user has (stored with how); a person's own link always wins.
-    let (jira, jira_method, jira_conflict) = steps
+    let (jira, jira_how, jira_conflict) = steps
         .time(
             "link",
             super::foryou_link::linked_or_matched(&state, &claims, &user),
         )
         .await;
+    // The one answer for whether the shown account is enough to act.
+    let jira_state = match &jira {
+        Some(a) => {
+            let id = steps
+                .time(
+                    "identity",
+                    crate::identity::jira(&state, &claims.team_id, &user),
+                )
+                .await;
+            if id.account.as_deref() == Some(a.as_str()) {
+                id.state
+            } else {
+                crate::identity::JiraState::Unconfirmed
+            }
+        }
+        None => crate::identity::JiraState::NotLinked,
+    };
     let (reads, (prs, gathered), name, jira_name, repos, nudges, decisions) = tokio::join!(
         steps.time("reads", reads(&state, &claims, jira.as_deref(), fresh)),
         // The signals read the team's own records, so they follow the
@@ -2355,7 +2376,8 @@ async fn compute_page(
         github: claims.github_login.clone().filter(|g| !g.trim().is_empty()),
         jira,
         jira_name,
-        jira_method,
+        jira_how,
+        jira_state,
         jira_conflict,
         is_admin: matches!(claims.role.as_str(), "admin" | "owner"),
     };
@@ -2763,7 +2785,9 @@ pub async fn suggestion_act(
     }
     let t = now();
     let user = user_of(&claims);
-    let jira = super::foryou_link::linked_jira(&state, &claims.team_id, &user).await;
+    let jira = crate::identity::jira(&state, &claims.team_id, &user)
+        .await
+        .account;
     let (prefs, _) = read_prefs(&state, &claims.team_id, &user).await;
     let shown = prefs.shown.get(&body.key).cloned();
     let target = body.key.split_once(':').map(|(k, rest)| {

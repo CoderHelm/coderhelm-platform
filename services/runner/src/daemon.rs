@@ -137,6 +137,18 @@ pub fn may_claim(offer: &Offer, ask_before_start: bool) -> bool {
     false
 }
 
+/// How often the daemon reads macOS's notification setting again.
+const PERMISSION_EVERY: Duration = Duration::from_secs(300);
+
+/// What this runner can do beyond the protocol's base, for the poll.
+pub fn can() -> Vec<String> {
+    let mut v = vec![runner_api::handed::CAN_HAND_OVER.to_string()];
+    if cfg!(target_os = "macos") || std::env::var_os("CODERHELM_SETTINGS_OPENER").is_some() {
+        v.push(runner_api::notify::CAN_OPEN_NOTIFY_SETTINGS.to_string());
+    }
+    v
+}
+
 pub fn daemon(once: bool) -> i32 {
     if preflight::is_root() {
         eprintln!("{}", Readiness::RunningAsRoot.line());
@@ -362,11 +374,16 @@ pub fn daemon(once: bool) -> i32 {
                 .collect(),
             wait_secs: if held.is_empty() { LONG_POLL_SECS } else { 0 },
             acks: std::mem::take(&mut acks),
-            desktop: Some(notify::health()),
+            desktop: {
+                // What macOS says now, read again every few minutes (and
+                // at start, so after an update that replaced the helper).
+                crate::permission::refresh_every(PERMISSION_EVERY);
+                Some(notify::health())
+            },
             docker: docker_found.get(!person.services.is_empty()),
             setup: own_setup.clone(),
             suggestions: suggestions.clone(),
-            can: vec![runner_api::handed::CAN_HAND_OVER.to_string()],
+            can: can(),
             handed: crate::handover::all()
                 .into_iter()
                 .take(10)
@@ -508,6 +525,29 @@ pub fn daemon(once: bool) -> i32 {
         }
         let mut cfg_changed = false;
         for n in &resp.notices {
+            if n.kind == runner_api::notify::OPEN_SETTINGS_KIND {
+                // "Open settings on my Mac" on the dashboard: System
+                // Settings opens at CoderHelm's notifications; nothing is
+                // shown. The status is read again while the person
+                // switches it on.
+                let opened = if cfg.first_showing(&n.id) {
+                    cfg_changed = true;
+                    let r = crate::permission::open_settings();
+                    if r.is_ok() {
+                        crate::permission::watch_after_settings();
+                    }
+                    r
+                } else {
+                    Ok(())
+                };
+                acks.push(NoticeAck {
+                    id: n.id.clone(),
+                    shown: opened.is_ok(),
+                    via: runner_api::notify::VIA_SETTINGS.into(),
+                    reason: opened.err().unwrap_or_default(),
+                });
+                continue;
+            }
             // Every notice is acknowledged: shown now, shown before (this
             // machine's own, with the same key), or why not.
             let shown = if cfg.first_showing(&n.id) {
@@ -529,7 +569,13 @@ pub fn daemon(once: bool) -> i32 {
         }
 
         // New work.
-        let mut free_now = if paused || team.paused || !team.local_runs_on || !person.on {
+        // Team work routed here comes with the person's own tickets off too
+        // (`Offer::allowed_by`): only the kinds they allow on this machine.
+        let mut free_now = if paused
+            || team.paused
+            || !team.local_runs_on
+            || (!person.on && person.team_work.is_empty())
+        {
             0
         } else {
             free
@@ -537,6 +583,9 @@ pub fn daemon(once: bool) -> i32 {
         for offer in &resp.offers {
             if free_now == 0 || held.contains_key(&offer.run_id) {
                 break;
+            }
+            if !offer.allowed_by(&person) {
+                continue;
             }
             let repos = repos_for(&cfg, &person);
             if !repos.is_empty() && !repos.contains(&offer.repo) {
@@ -808,6 +857,7 @@ mod tests {
             expires_at: "2026-12-14T10:02:00Z".into(),
             approved,
             link: String::new(),
+            team_kind: None,
         }
     }
 
