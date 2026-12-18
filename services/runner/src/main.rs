@@ -32,6 +32,10 @@ fn main() {
         "start" => cli::start(rest),
         "takeover" => coderhelm_runner::handover::cmd_takeover(rest),
         "giveback" | "give-back" => coderhelm_runner::handover::cmd_giveback(rest),
+        "move" => coderhelm_runner::moves::cmd_move(rest),
+        "run" if rest.first().map(String::as_str) == Some("move") => {
+            coderhelm_runner::moves::cmd_move(&rest[1..])
+        }
         "logs" => match rest.first().filter(|a| !a.starts_with('-')) {
             Some(key) => runs::cmd_logs(key, &rest[1..]),
             None => cli::logs(),

@@ -25,6 +25,7 @@ pub mod keystore;
 pub mod log;
 pub mod mcp;
 pub mod models;
+pub mod moves;
 pub mod mydb;
 pub mod notify;
 pub mod onpath;

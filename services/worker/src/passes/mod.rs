@@ -163,7 +163,8 @@ pub(crate) fn github_pause_of(
         || e.downcast_ref::<run_guard::LoopStopped>().is_some()
         || e.downcast_ref::<stack::Refused>().is_some()
         || is_budget_exhausted(&e.to_string())
-        || e.to_string().contains("cancelled by user");
+        || e.to_string().contains("cancelled by user")
+        || common::local_runs::move_run::is_moved(&e.to_string());
     if stopped {
         return None;
     }
@@ -1515,6 +1516,7 @@ pub mod mode_repair;
 pub mod model_check;
 #[cfg(test)]
 mod model_route_eval;
+pub(crate) mod move_gate;
 pub mod no_change;
 pub mod onboard;
 pub mod one_run;
@@ -1909,8 +1911,12 @@ pub async fn orchestrate_ticket(
         Ok(Err(e)) => {
             let duration = start.elapsed().as_secs();
             let err_msg = e.to_string();
-            if err_msg.contains("cancelled by user") {
-                info!(run_id, duration, "Run cancelled — preserving tokens");
+            let moved = common::local_runs::move_run::is_moved(&err_msg);
+            if err_msg.contains("cancelled by user") || moved {
+                info!(
+                    run_id,
+                    duration, moved, "Run cancelled or moved to a machine — preserving tokens"
+                );
                 // Update token counts but keep status as cancelled
                 let delta = usage.unrecorded();
                 let res = state
@@ -1932,6 +1938,9 @@ pub async fn orchestrate_ticket(
                 }
                 // The team's counters already have these tokens: each model
                 // call is counted as it happens (common::usage).
+                if moved {
+                    local_run::move_run::cloud_stopped(state, &msg, &run_id).await;
+                }
             } else {
                 let checkpoint = load_checkpoint(state, &msg.team_id, &run_id).await;
                 // The run guard fired: one ending, always (see `run_guard`).
@@ -5085,6 +5094,11 @@ async fn run_passes(
     // team routes their kind to one ("Where work runs"); a bump the rules
     // planned stays on the server, as mechanical rounds do.
     let routable = !can_skip_implement && plan_result.repo_tasks.is_empty();
+    let only = local_run::hand_off::Only {
+        team_rows_only: dep_run.is_some() || common::security_fixes::is_ticket(&msg.ticket_id),
+        mechanical: dep_run.is_some(),
+        moving: false,
+    };
     if !routable {
         // The run page says this coding step never goes to a machine.
         local_run::hand_off::record_cloud_only(state, &msg.team_id, run_id).await;
@@ -5095,16 +5109,17 @@ async fn run_passes(
         &github,
         &plan_result,
         &branch_name,
-        local_run::hand_off::Only {
-            team_rows_only: dep_run.is_some() || common::security_fixes::is_ticket(&msg.ticket_id),
-            mechanical: dep_run.is_some(),
-        },
+        only,
     )
     .await
         == local_run::hand_off::HandOff::Local
     {
         close_memory(state, agent_memory.take()).await;
         return Ok(());
+    } else {
+        // In the cloud: a person may still move it to a machine until the
+        // cloud's coder first writes (`local_run::move_run`).
+        local_run::hand_off::keep_for_move(state, msg, run_id, &branch_name, only).await;
     }
     record_coder_memory_use(state, msg, run_id, &coder_memory_ids).await;
 
@@ -12068,7 +12083,9 @@ async fn write_conversation_log(
 }
 
 /// Check if a person ended the run from the dashboard (cancelled or closed
-/// it). The error text is the one `cancelled by user` checks for.
+/// it). The error text is the one `cancelled by user` checks for. A run a
+/// person moved to a machine before its coding started stops the same way
+/// (`common::local_runs::move_run::MOVED`): the machine codes it.
 async fn check_cancelled(
     state: &WorkerState,
     team_id: &str,
@@ -12080,7 +12097,7 @@ async fn check_cancelled(
         .table_name(&state.config.runs_table_name)
         .key("team_id", attr_s(team_id))
         .key("run_id", attr_s(run_id))
-        .projection_expression("#s")
+        .projection_expression("#s, move_ask, cloud_code_started_at")
         .expression_attribute_names("#s", "status")
         .send()
         .await?;
@@ -12091,8 +12108,16 @@ async fn check_cancelled(
                 return Err("Run cancelled by user".into());
             }
         }
+        if moved_before_coding(item) {
+            return Err(common::local_runs::move_run::MOVED.into());
+        }
     }
     Ok(())
+}
+
+/// A move to a machine was asked and the cloud hasn't written any code.
+fn moved_before_coding(item: &HashMap<String, AttributeValue>) -> bool {
+    item.contains_key("move_ask") && !item.contains_key("cloud_code_started_at")
 }
 
 /// Check if the team has reached any of its monthly token limits (new
@@ -15617,10 +15642,10 @@ struct RunTriage {
 }
 
 /// A run's own triage and plan, for its continuation.
-struct OwnPlan {
+pub(crate) struct OwnPlan {
     triage: triage::TriageResult,
     used_mcp_ids: Vec<String>,
-    plan: plan::PlanResult,
+    pub(crate) plan: plan::PlanResult,
 }
 
 /// Where a run's triage is kept: per run, so another run of the ticket
@@ -15682,7 +15707,11 @@ async fn load_run_triage(
 /// This run's own triage and plan, when the cached plan files in the run's
 /// repo were written (or taken up) by this very run. None otherwise: the
 /// continuation then triages and plans as a fresh run would.
-async fn load_run_plan(state: &WorkerState, msg: &TicketMessage, run_id: &str) -> Option<OwnPlan> {
+pub(crate) async fn load_run_plan(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+) -> Option<OwnPlan> {
     let saved = load_run_triage(state, msg, run_id).await?;
     let prefix = openspec_prefix(
         &msg.team_id,

@@ -103,6 +103,7 @@ pub const WRITE_HANDLERS: &[&str] = &[
     "voyages::answer_assignment",
     "run_start::start_run",
     "api::retry_run",
+    "local_runs::dash::run_where",
     "plans::create_plan",
     "plans::approve_all_and_execute",
     "reviewer::re_review",
@@ -443,6 +444,22 @@ pub const TOOLS: &[Tool] = &[
                     "where": { "type": "string", "description": "Where the retry runs: cloud, local (the assignee only), or machine:<id> (a team machine from where_work_runs). Leave out to go where the run's kind goes." }
                 }),
                 &["run_id"],
+            )
+        },
+    },
+    Tool {
+        name: "move_run",
+        title: "Move a run before coding starts",
+        description: "Moves a run CoderHelm's cloud is about to code to a machine, until the cloud writes its first change, or a run waiting for a machine to CoderHelm's cloud. to: mine (the assignee's own machines, the assignee only), machine:<id or name> (a team machine; admins, or the machine's owner where it allows that kind of work, the same check as run_on), or cloud. The run's Activity says who moved it where; a run whose coding already started stays where it is, with why.",
+        write: true,
+        handlers: &["local_runs::dash::run_where"],
+        schema: || {
+            obj(
+                json!({
+                    "run_id": { "type": "string", "description": "The run's id, from list_runs." },
+                    "to": { "type": "string", "description": "mine, machine:<id or name>, or cloud." }
+                }),
+                &["run_id", "to"],
             )
         },
     },
@@ -2057,6 +2074,44 @@ async fn retry_run(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
     )
 }
 
+/// The body `move_run` sends for `to`.
+pub(crate) fn move_body(to: &str) -> Result<Value, String> {
+    let to = to.trim();
+    if to.len() > 200 || to.chars().any(char::is_control) {
+        return Err("to is mine, machine:<id or name>, or cloud.".into());
+    }
+    match to {
+        "mine" | "local" | "my_machine" => Ok(json!({ "where": "local" })),
+        "cloud" => Ok(json!({ "where": "cloud" })),
+        t => match t.strip_prefix("machine:").map(str::trim) {
+            Some(m) if !m.is_empty() => Ok(json!({ "where": "machine", "machine": m })),
+            _ => Err("to is mine, machine:<id or name>, or cloud.".into()),
+        },
+    }
+}
+
+async fn move_run(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
+    let id = arg(args, "run_id").ok_or("Give run_id.")?;
+    if id.len() > 64 {
+        return Err("That isn't a run id.".into());
+    }
+    let body = move_body(arg(args, "to").ok_or("Give to.")?)?;
+    let r = call(
+        api,
+        c,
+        Method::POST,
+        &format!("/api/runs/{}/local/where", q(id)),
+        Some(body),
+    )
+    .await
+    .map_err(from_call)?;
+    Ok(json!({
+        "run_id": id,
+        "placement": r["placement"],
+        "url": link(&format!("/runs/detail?id={}", q(id))),
+    }))
+}
+
 async fn list_reviews(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
     let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 100);
     let mut uri = format!("/api/reviewer/reviews?limit={limit}");
@@ -2883,6 +2938,7 @@ pub(crate) async fn run_tool(api: &McpApi, c: &McpCaller, name: &str, args: &Val
         }
         "start_fix" => start_fix(api, c, args).await,
         "retry_run" => retry_run(api, c, args).await,
+        "move_run" => move_run(api, c, args).await,
         "list_reviews" => list_reviews(api, c, args).await,
         "get_review" => get_review(api, c, args).await,
         "request_review" => request_review(api, c, args).await,
@@ -3946,7 +4002,8 @@ mod tests {
         // And what the agents read and the planner (team_instructions,
         // review_lessons, learned_lessons, ask_planner).
         // And "Run on": its menu and starting a fix with it.
-        assert_eq!(tools.len(), 33 + 4 + 6 + 5 + 14 + 2 + 2 + 4 + 2);
+        // And moving a run before its coding starts.
+        assert_eq!(tools.len(), 33 + 4 + 6 + 5 + 14 + 2 + 2 + 4 + 2 + 1);
         // A knowledge key sees the knowledge tools only.
         let keys = tools_for(true, &BTreeSet::new(), false);
         let names: Vec<&str> = keys["tools"]
@@ -4563,7 +4620,7 @@ mod tests {
         let all = tools_for(false, &scopes, false);
         assert_eq!(
             all["tools"].as_array().unwrap().len(),
-            26 + 3 + 4 + 7 + 4 + 4 + 4 + 6 + 5 + 14 + 2 + 2 + 4 + 2
+            26 + 3 + 4 + 7 + 4 + 4 + 4 + 6 + 5 + 14 + 2 + 2 + 4 + 2 + 1
         );
         assert!(all["tools"]
             .as_array()

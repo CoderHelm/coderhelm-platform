@@ -632,6 +632,87 @@
         }
       }
     },
+    "/api/runner/runs/{run_id}/move": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`POST /api/runner/runs/{run_id}/move`: `coderhelm move` from the\nterminal, as the machine's person (\"here\" is this machine). The same\npath as the run page's choice.",
+        "operationId": "runner_move",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WhereRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunLocal"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/runner/runs/{run_id}/handed": {
       "post": {
         "tags": [
@@ -6681,6 +6762,24 @@
           "failed"
         ]
       },
+      "Moving": {
+        "type": "object",
+        "description": "A move to a machine asked for a run in CoderHelm's cloud, on its way\n(the run page's line until the machine has it or the cloud goes on).",
+        "required": [
+          "label",
+          "by_name"
+        ],
+        "properties": {
+          "label": {
+            "type": "string",
+            "description": "The place in words: \"your machine\", \"Priya's Mac Studio\"."
+          },
+          "by_name": {
+            "type": "string",
+            "description": "Who asked."
+          }
+        }
+      },
       "MyDbRules": {
         "type": "object",
         "description": "What the brief tells the runner about the person's own dev database:\npresent only when the team allows it and the person turned it on for\nthis machine.",
@@ -7500,6 +7599,32 @@
           "can_cloud": {
             "type": "boolean",
             "description": "\"Run it in the cloud instead\" is open to the viewer."
+          },
+          "can_move": {
+            "type": "boolean",
+            "description": "A run in CoderHelm's cloud whose coding hasn't started: the viewer\nmay move it to one machine they can pick (\"Run on\", for `kind`)."
+          },
+          "kind": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WorkKind",
+                "description": "The kind of work, for the machines the viewer may pick."
+              }
+            ]
+          },
+          "moving": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Moving",
+                "description": "A move to a machine asked and on its way."
+              }
+            ]
           }
         }
       },
@@ -11079,7 +11204,8 @@
         "enum": [
           "local",
           "cloud",
-          "wait_for_machine"
+          "wait_for_machine",
+          "machine"
         ]
       },
       "WhereRequest": {
@@ -11091,6 +11217,13 @@
         "properties": {
           "where": {
             "$ref": "#/components/schemas/Where"
+          },
+          "machine": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "With `machine`: the machine's id (its name works too when it is the\nonly one of that name the person may pick)."
           }
         }
       },

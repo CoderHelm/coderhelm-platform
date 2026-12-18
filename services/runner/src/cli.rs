@@ -46,6 +46,7 @@ Runs
   coderhelm start <ticket> --from-here   start it from your branch and uncommitted changes here
   coderhelm takeover <ticket>   take your run over: its copy opens here, Claude resumes there
   coderhelm giveback <ticket>   give it back: your changes go back and CoderHelm goes on
+  coderhelm move <ticket> [--to here|mine|cloud|<machine>]   move a run before its coding starts
   coderhelm logs <ticket> [-f] [--full]   one run's log (followed while it runs)
   coderhelm watch               every run here, live
   coderhelm logs                the runner's own log

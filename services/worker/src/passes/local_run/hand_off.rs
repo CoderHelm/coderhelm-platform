@@ -133,6 +133,9 @@ pub(crate) struct Only {
     /// The rules planned it (a dependency bump): it stays on the server,
     /// with the reason, even when its kind is routed to a machine.
     pub mechanical: bool,
+    /// A person moved the run, routed to the cloud, to a machine before
+    /// its coding started (`super::move_run`): it routes again, once more.
+    pub moving: bool,
 }
 
 /// The hand-off: decides, records the route, and for a local run writes
@@ -152,7 +155,7 @@ pub(crate) async fn at_plan(
     // Decided once per run: a continuation (the cloud after a machine, or
     // a later step) never routes again.
     let rec = match t.run_local(&msg.team_id, run_id).await {
-        Ok(Some(r)) if r.route_reason.is_some() => return HandOff::Cloud,
+        Ok(Some(r)) if r.route_reason.is_some() && !only.moving => return HandOff::Cloud,
         Ok(r) => r.unwrap_or_default(),
         Err(e) => {
             warn!(run_id, error = %e, "Local runs: the run wasn't read; the cloud goes on");
@@ -287,6 +290,41 @@ pub(crate) async fn at_plan(
             HandOff::Cloud
         }
     }
+}
+
+/// A run the hand-off sent to the cloud keeps what a move to a machine
+/// before coding needs (`super::move_run`): its ticket message, its branch,
+/// and where it may still go (`can_move`).
+pub(crate) async fn keep_for_move(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    branch: &str,
+    only: Only,
+) {
+    if only.mechanical {
+        return;
+    }
+    let t = tables(state);
+    let can = if only.team_rows_only {
+        common::local_runs::move_run::CAN_MACHINE
+    } else {
+        common::local_runs::move_run::CAN_ANY
+    };
+    if let Err(e) = t
+        .put_blob(&Tables::blob_key(&msg.team_id, run_id, 0, "ticket"), msg)
+        .await
+    {
+        warn!(run_id, error = %e, "Local runs: the run can't move to a machine (its ticket wasn't kept)");
+        return;
+    }
+    let _ = t
+        .set_run(
+            &msg.team_id,
+            run_id,
+            &[("local_branch", s(branch)), ("can_move", s(can))],
+        )
+        .await;
 }
 
 /// Keep why the run codes where it does, for the run page.

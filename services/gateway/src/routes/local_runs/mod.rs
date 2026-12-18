@@ -28,6 +28,9 @@ pub mod handed;
 #[cfg(test)]
 mod handed_tests;
 pub mod mcp;
+pub mod move_run;
+#[cfg(test)]
+mod move_run_tests;
 #[cfg(test)]
 mod notify_e2e;
 #[cfg(test)]
@@ -85,6 +88,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "/runner/runs/:run_id/takeover",
         "handed::runner_takeover",
     ),
+    ("POST", "/runner/runs/:run_id/move", "move_run::runner_move"),
     ("POST", "/runner/runs/:run_id/handed", "handed::handed"),
     ("POST", "/runner/signout", "runner::signout"),
     ("POST", "/runner/report", "runner::report"),
