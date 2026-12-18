@@ -323,6 +323,7 @@ pub const WHY_FIELD_UNREAD: &str = "it rests on what a field means, but the run 
 pub const WHY_CONFLICT: &str = "the run's own findings about the same record disagree (different ids or values): resolve which one is right before asking";
 pub const WHY_DECIDE: &str = "a careful engineer decides this without asking: it is reversible or nothing outside the pull request depends on it, so take the option the codebase's patterns, the safest reversible choice and the ticket's intent point to, do the work that way, and note the decision in one line with the alternative and why (`person_gate`)";
 pub const WHY_SAME: &str = "it asks the same thing as another question in other words: ask it once";
+pub const WHY_GRANT_UNUSED: &str = "it asks a person to grant AWS reads no CoderHelm tool in this run reads (a grant would change nothing for the run): ask only for what the run can use, such as an export attached to the ticket, or plan without it";
 
 /// Whether the gate finds the question one only a person can settle.
 pub fn gate_says_person(q: &Question) -> bool {
@@ -360,6 +361,16 @@ pub fn admit(
         StopKind::Tooling => return Admission::Tooling(None),
         StopKind::EnvironmentDifference => return Admission::Drop(WHY_ENVIRONMENT.to_string()),
         StopKind::NeedsPerson => {}
+    }
+    // A grant no tool of the run would use is a dead end, whatever else.
+    if !crate::aws_role_reads::grants_no_tool_uses(&format!(
+        "{} {}",
+        q.question,
+        q.suggestions.join(" ")
+    ))
+    .is_empty()
+    {
+        return Admission::Drop(WHY_GRANT_UNUSED.to_string());
     }
     if let Some(why) = asking_rule(q, read, form, checks_out) {
         return Admission::Drop(why.to_string());
@@ -463,7 +474,25 @@ impl Screened {
         self.tooling.iter().find_map(|(_, f)| f.as_ref())
     }
 
-    /// One line per question held back, for the run's notes.
+    /// One line per question held back, as the run's Activity shows it to
+    /// a person: what was decided, or why it wasn't asked, in plain words.
+    /// No rule's wording or name: those are the planner's ([`Self::notes`]).
+    pub fn person_notes(&self) -> Vec<String> {
+        self.dropped
+            .iter()
+            .map(|(q, why)| person_note(q, why))
+            .chain(self.tooling.iter().map(|(q, _)| {
+                format!(
+                    "Not asked (\"{}\"): it was about CoderHelm's own tools, which CoderHelm \
+                     sorts out itself.",
+                    asked_part(&q.question)
+                )
+            }))
+            .collect()
+    }
+
+    /// One line per question held back, for the planner: each with the
+    /// rule that held it back.
     pub fn notes(&self) -> Vec<String> {
         self.dropped
             .iter()
@@ -512,6 +541,65 @@ pub fn screen(
         }
     }
     out
+}
+
+/// The question as a person reads it: only what it asks, without a default
+/// it proposed or what the planner said it was doing meanwhile.
+fn asked_part(question: &str) -> String {
+    let q = one_line(question);
+    match q.find(" Proposed default:") {
+        Some(i) => q[..i].trim().to_string(),
+        None => q,
+    }
+}
+
+/// The choice a question proposed: its default, or its first suggestion.
+fn proposed_choice(q: &Question) -> Option<String> {
+    let line = one_line(&q.question);
+    if let Some(i) = line.find("Proposed default:") {
+        let rest = line[i + "Proposed default:".len()..].trim();
+        let end = rest
+            .find(". ")
+            .or_else(|| rest.find("; "))
+            .unwrap_or(rest.len());
+        let choice = rest[..end].trim().trim_end_matches('.');
+        if !choice.is_empty() {
+            return Some(choice.to_string());
+        }
+    }
+    q.suggestions
+        .iter()
+        .map(|s| one_line(s))
+        .find(|s| !s.is_empty())
+}
+
+/// A held-back question as a person reads it in the run's Activity.
+fn person_note(q: &Question, why: &str) -> String {
+    let asked = asked_part(&q.question);
+    match why {
+        WHY_DECIDE => match proposed_choice(q) {
+            Some(choice) => format!("Decided without asking: {choice}."),
+            None => format!(
+                "Decided without asking (\"{asked}\"): the choice the code and the ticket \
+                 point to, which a later answer can still change."
+            ),
+        },
+        WHY_SAME => format!("Not asked twice (\"{asked}\"): another question asks the same."),
+        WHY_ENVIRONMENT => format!(
+            "Not asked (\"{asked}\"): the difference between environments is expected; the \
+             tests use their own."
+        ),
+        WHY_GRANT_UNUSED => format!(
+            "Not asked (\"{asked}\"): no CoderHelm tool reads that part of AWS, so access to it \
+             would change nothing."
+        ),
+        WHY_NO_EVIDENCE => {
+            format!("Not asked (\"{asked}\"): the ticket already says what to do.")
+        }
+        _ => format!(
+            "Not asked yet (\"{asked}\"): CoderHelm looks it up in the code and the data first."
+        ),
+    }
 }
 
 fn one_line(s: &str) -> String {
@@ -621,6 +709,86 @@ mod tests {
             evidence: evidence.iter().map(|s| s.to_string()).collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_grant_no_tool_of_the_run_reads_is_never_asked() {
+        let ask = Question {
+            checked: vec!["the team repositories".into()],
+            changes: "with the grant CoderHelm lists the models; with the export it reads them"
+                .into(),
+            suggestions: vec![
+                "Grant CoderhelmReadOnly sagemaker:ListModels".into(),
+                "Attach an export of the models to the ticket".into(),
+            ],
+            ..bare(
+                "q1",
+                "Will you grant the read-only role sagemaker:ListModels, or attach an export?",
+                &[],
+            )
+        };
+        let read = read("q1", StopKind::NeedsPerson, false, &[]);
+        assert_eq!(
+            admit(&ask, &read, false, Form::Stop, &|_| true),
+            Admission::Drop(WHY_GRANT_UNUSED.to_string())
+        );
+        let s = Screened {
+            dropped: vec![(ask, WHY_GRANT_UNUSED.to_string())],
+            ..Default::default()
+        };
+        assert!(s.person_notes()[0].contains("no CoderHelm tool reads that part of AWS"));
+    }
+
+    #[test]
+    fn activity_says_what_was_decided_in_plain_words_never_the_rule() {
+        let s = Screened {
+            dropped: vec![
+                (
+                    bare(
+                        "q1",
+                        "Suppress the finding by exact route, rather than importing the API? \
+                         Proposed default: Suppress by exact route in envs/prod/security.tf. I am \
+                         building the default now; a different answer changes it.",
+                        &[],
+                    ),
+                    WHY_DECIDE.to_string(),
+                ),
+                (
+                    Question {
+                        suggestions: vec!["Keep the old column".into(), "Drop it".into()],
+                        ..bare("q2", "Keep the old column or drop it?", &[])
+                    },
+                    WHY_DECIDE.to_string(),
+                ),
+                (
+                    bare("q3", "Which table holds the totals?", &[]),
+                    WHY_ANSWERABLE.to_string(),
+                ),
+                (
+                    bare("q4", "Keep the old column or drop it?", &[]),
+                    WHY_SAME.to_string(),
+                ),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            s.person_notes(),
+            vec![
+                "Decided without asking: Suppress by exact route in envs/prod/security.tf.",
+                "Decided without asking: Keep the old column.",
+                "Not asked yet (\"Which table holds the totals?\"): CoderHelm looks it up in the \
+                 code and the data first.",
+                "Not asked twice (\"Keep the old column or drop it?\"): another question asks the \
+                 same.",
+            ]
+        );
+        for n in s.person_notes() {
+            for internal in ["person_gate", "careful engineer", "I am building", "`"] {
+                assert!(!n.contains(internal), "{n}");
+            }
+        }
+        // The planner still reads each rule.
+        assert!(s.notes()[0].contains("(`person_gate`)"));
     }
 
     fn diagnosis() -> TicketDiagnosis {

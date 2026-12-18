@@ -79,6 +79,10 @@ pub async fn record_need(
         )
         .item("record_type", attr("aws_access_need"))
         .item("need", attr(&j))
+        .item(
+            "at",
+            AttributeValue::N(chrono::Utc::now().timestamp_millis().to_string()),
+        )
         .item("ttl", ttl())
         .send()
         .await
@@ -102,6 +106,40 @@ pub async fn needs_for_run(
     )
     .await
     .into_iter()
+    .filter_map(|i| {
+        i.get("need")
+            .and_then(|v| v.as_s().ok())
+            .and_then(|j| serde_json::from_str(j).ok())
+    })
+    .collect()
+}
+
+/// What run `run_id` was refused at or after `since_ms` (Unix
+/// milliseconds), oldest first: what one step of the run was refused, not a
+/// read an earlier step was refused and has since been granted. Records
+/// written before refusals carried their time count as older.
+pub async fn needs_since(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    run_id: &str,
+    since_ms: i64,
+) -> Vec<Need> {
+    query(
+        dynamo,
+        table,
+        team_id,
+        &format!("{NEED_PREFIX}{run_id}#"),
+        50,
+    )
+    .await
+    .into_iter()
+    .filter(|i| {
+        i.get("at")
+            .and_then(|v| v.as_n().ok())
+            .and_then(|n| n.parse::<i64>().ok())
+            .is_some_and(|at| at >= since_ms)
+    })
     .filter_map(|i| {
         i.get("need")
             .and_then(|v| v.as_s().ok())

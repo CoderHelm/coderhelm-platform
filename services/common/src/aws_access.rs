@@ -1805,7 +1805,7 @@ impl Grant {
         })
     }
 
-    fn labels(&self) -> Vec<String> {
+    pub fn labels(&self) -> Vec<String> {
         self.needs.iter().map(Need::label).collect()
     }
 

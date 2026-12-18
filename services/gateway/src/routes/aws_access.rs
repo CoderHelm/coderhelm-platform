@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{rejection::JsonRejection, Path, Query, State},
     http::StatusCode,
     Extension, Json,
 };
@@ -84,7 +84,7 @@ pub async fn put_access(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
     Path(id): Path<String>,
-    Json(body): Json<Value>,
+    body: Result<Json<Access>, JsonRejection>,
 ) -> Reply {
     if let Err(code) = claims.require_role(3) {
         return Err(fail(
@@ -93,10 +93,10 @@ pub async fn put_access(
         ));
     }
     let account = super::integrations::account_of(&id)?;
-    let wanted: Access = serde_json::from_value(body).map_err(|e| {
+    let Json(wanted) = body.map_err(|e| {
         fail(
             StatusCode::BAD_REQUEST,
-            &format!("That isn't an access choice: {e}"),
+            &format!("That isn't an access choice: {}", e.body_text()),
         )
     })?;
     let mut a = super::integrations::load_account(&state, &claims.team_id, account).await?;
