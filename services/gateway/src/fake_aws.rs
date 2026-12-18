@@ -275,7 +275,9 @@ fn key_names(o: &Obj) -> Vec<&'static str> {
     if o.contains_key("pk") {
         vec!["pk", "sk"]
     } else {
-        vec!["team_id", "sk"]
+        // The runs table's sort key is `run_id`: two runs of a team are
+        // two items.
+        vec!["team_id", "sk", "run_id"]
     }
 }
 

@@ -1,0 +1,399 @@
+//! A person's message to a run, through the real handler against the AWS
+//! stand-in (`crate::fake_aws`): a working run's cloud worker reads it at
+//! its next turn and its reply is kept; a finished run with an open pull
+//! request starts a feedback round on it; a run that ended with nothing
+//! open starts its ticket again with the message as direction; a viewer is
+//! refused; every message is a line in the audit log (never its words).
+//! Invented data only.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use aws_sdk_dynamodb::types::AttributeValue;
+use axum::http::StatusCode;
+use common::steer::{self, Source};
+use serde_json::{json, Value};
+
+use crate::auth::jwt::{self, SignInProof};
+use crate::fake_aws::{self, Fake};
+use crate::middleware::auth::SESSION_TTL_SECS;
+use crate::models::Claims;
+use crate::AppState;
+
+const TEAM: &str = "TEAM#larkspur";
+const RUN: &str = "01JSTEERRUN0000000000000AA";
+const SAID: &str = "Don't touch the migration; use the existing parse_postcode helper.";
+
+struct World {
+    f: Fake,
+    state: Arc<AppState>,
+}
+
+impl World {
+    async fn with_run(fields: &[(&str, Value)]) -> World {
+        let f = fake_aws::start().await;
+        let state = fake_aws::state_all_tables(&f.url);
+        let mut row: Vec<(&str, Value)> = vec![
+            ("team_id", json!(TEAM)),
+            ("run_id", json!(RUN)),
+            ("ticket_id", json!("GH-77")),
+            ("ticket_source", json!("github")),
+            ("title", json!("Keep the postcode on the address form")),
+            ("repo", json!("larkspur/checkout")),
+            ("installation_id", json!(4242)),
+            ("issue_number", json!(77)),
+            ("current_pass", json!("implement")),
+        ];
+        row.extend(fields.iter().cloned());
+        f.store.put("runs", &row);
+        World { f, state }
+    }
+
+    fn claims_as(&self, role: &str) -> Claims {
+        let t = jwt::create_session_token(
+            "USER#priya",
+            TEAM,
+            "priya-raman@larkspur.example",
+            role,
+            Some("priya-raman"),
+            &SignInProof::new(false, "password"),
+            &self.state.secrets.jwt_secret,
+            SESSION_TTL_SECS,
+        )
+        .unwrap();
+        jwt::validate_token(&t, &self.state.secrets.jwt_secret).unwrap()
+    }
+
+    async fn say(&self, role: &str, text: &str) -> Result<super::run_messages::Said, StatusCode> {
+        super::run_messages::say(&self.state, &self.claims_as(role), RUN, text, Source::Page)
+            .await
+            .map_err(|(c, _)| c)
+    }
+
+    async fn messages(&self, run: &str) -> Vec<steer::Message> {
+        steer::read(
+            &self.state.dynamo,
+            &self.state.config.runs_table_name,
+            TEAM,
+            run,
+        )
+        .await
+        .unwrap()
+        .unwrap_or_default()
+    }
+
+    async fn field(&self, run: &str, k: &str) -> String {
+        self.state
+            .dynamo
+            .get_item()
+            .table_name(&self.state.config.runs_table_name)
+            .key("team_id", AttributeValue::S(TEAM.to_string()))
+            .key("run_id", AttributeValue::S(run.to_string()))
+            .send()
+            .await
+            .unwrap()
+            .item()
+            .and_then(|i| i.get(k))
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn audit(&self) -> Vec<Value> {
+        self.f
+            .store
+            .items("settings", TEAM)
+            .into_iter()
+            .filter(|i| i["action"] == super::run_messages::AUDIT_ACTION)
+            .collect()
+    }
+
+    fn sent(&self) -> Vec<common::messages::WorkerMessage> {
+        self.f
+            .store
+            .sent()
+            .iter()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_working_runs_cloud_worker_reads_the_message_at_its_next_turn_and_its_reply_is_kept() {
+    let w = World::with_run(&[("status", json!("running"))]).await;
+    let said = w.say("member", SAID).await.unwrap();
+    assert_eq!(said.route, "live");
+    assert!(said.said.contains("next step"));
+    assert!(w.sent().is_empty(), "a working run starts nothing new");
+    let msgs = w.messages(RUN).await;
+    assert_eq!(msgs.len(), 1);
+    assert!(msgs[0].waiting());
+    assert_eq!(msgs[0].by_name, "priya-raman");
+
+    // The worker's tool loop, as `run_ceiling::worked` scopes it.
+    let watch = Arc::new(steer::Watch::every(
+        Arc::new(steer::RunInbox {
+            dynamo: w.state.dynamo.clone(),
+            table: w.state.config.runs_table_name.clone(),
+            team: TEAM.to_string(),
+        }),
+        Duration::ZERO,
+    ));
+    let allowance = Arc::new(common::usage::RunAllowance::new(10.0).for_run(RUN));
+    let note = common::usage::with_run_allowance(allowance, async {
+        steer::with_watch(watch, async {
+            let note = steer::check().await;
+            assert!(steer::check().await.is_none(), "read once");
+            steer::replied(
+                "I'll leave the migration alone and use parse_postcode. Next, the form.",
+            )
+            .await;
+            note
+        })
+        .await
+    })
+    .await
+    .expect("the message reaches the loop");
+    assert!(note.contains(SAID));
+    assert!(note.contains("do not lift"));
+
+    let m = &w.messages(RUN).await[0];
+    assert_eq!(m.picked_by, "cloud");
+    assert!(!m.picked_at.is_empty());
+    assert_eq!(
+        m.reply,
+        "I'll leave the migration alone and use parse_postcode."
+    );
+
+    // The conversation is on the run's Activity, in order.
+    let item = w
+        .state
+        .dynamo
+        .get_item()
+        .table_name(&w.state.config.runs_table_name)
+        .key("team_id", AttributeValue::S(TEAM.into()))
+        .key("run_id", AttributeValue::S(RUN.into()))
+        .send()
+        .await
+        .unwrap()
+        .item
+        .unwrap();
+    let trigger = super::run_trigger::trigger(&item, &Default::default());
+    let kinds: Vec<&str> = super::run_activity::from_run(&item, &trigger, RUN)
+        .iter()
+        .map(|e| e.kind)
+        .filter(|k| matches!(*k, "said" | "heard" | "replied"))
+        .collect();
+    assert_eq!(kinds, vec!["said", "heard", "replied"]);
+
+    // And in the conversation the CLI and the MCP read.
+    let c = super::run_messages::conversation(&w.state, TEAM, RUN, None)
+        .await
+        .unwrap();
+    assert!(c.working);
+    assert_eq!(c.messages[0].reply, m.reply);
+}
+
+#[tokio::test]
+async fn a_finished_run_with_its_pull_request_open_starts_a_round_on_it() {
+    let w = World::with_run(&[
+        ("status", json!("completed")),
+        ("pr_number", json!(318)),
+        (
+            "pr_url",
+            json!("https://github.com/larkspur/checkout/pull/318"),
+        ),
+    ])
+    .await;
+    let said = w.say("member", SAID).await.unwrap();
+    assert_eq!(said.route, "fix_round");
+    assert_eq!(said.run_id, RUN, "the same run");
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    match &sent[0] {
+        common::messages::WorkerMessage::Feedback(m) => {
+            assert_eq!(m.run_id, RUN);
+            assert_eq!(m.pr_number, 318);
+            assert_eq!(
+                (m.repo_owner.as_str(), m.repo_name.as_str()),
+                ("larkspur", "checkout")
+            );
+            assert!(m.review_body.contains(SAID), "{}", m.review_body);
+        }
+        other => panic!("not a feedback round: {other:?}"),
+    }
+    assert_eq!(w.field(RUN, "status").await, "running");
+    let m = &w.messages(RUN).await[0];
+    assert_eq!(
+        m.picked_by, "fix_round",
+        "the round carries it, so no loop reads it again"
+    );
+}
+
+#[tokio::test]
+async fn a_run_that_ended_with_nothing_open_goes_on_in_a_new_run_with_the_message() {
+    let w = World::with_run(&[
+        ("status", json!("failed")),
+        ("current_pass", json!("implement")),
+        ("error_message", json!("The build broke on a type error.")),
+    ])
+    .await;
+    let said = w.say("member", SAID).await.unwrap();
+    assert_eq!(said.route, "retry");
+    assert!(!said.followup_run_id.is_empty());
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1);
+    let ticket = match &sent[0] {
+        common::messages::WorkerMessage::Ticket(t) => t.clone(),
+        other => panic!("not a ticket: {other:?}"),
+    };
+    assert_eq!(
+        ticket.new_run_id.as_deref(),
+        Some(said.followup_run_id.as_str())
+    );
+    assert!(ticket
+        .person_direction
+        .as_deref()
+        .unwrap_or("")
+        .ends_with(SAID));
+    assert_eq!(w.field(RUN, "status").await, "retried");
+    assert_eq!(w.field(RUN, "continued_run_id").await, said.followup_run_id);
+    let m = &w.messages(RUN).await[0];
+    assert_eq!(
+        (m.picked_by.as_str(), m.followup_run.as_str()),
+        ("retry", said.followup_run_id.as_str())
+    );
+
+    // A second message to the old run goes on to the run that continued it.
+    w.state
+        .dynamo
+        .put_item()
+        .table_name(&w.state.config.runs_table_name)
+        .item("team_id", AttributeValue::S(TEAM.into()))
+        .item("run_id", AttributeValue::S(said.followup_run_id.clone()))
+        .item("status", AttributeValue::S("running".into()))
+        .item("ticket_id", AttributeValue::S("GH-77".into()))
+        .send()
+        .await
+        .unwrap();
+    let was = (
+        w.field(RUN, "status").await,
+        w.field(RUN, "continued_run_id").await,
+    );
+    let again = w.say("member", "Also keep the old label").await.unwrap();
+    assert_eq!(
+        again.run_id, said.followup_run_id,
+        "old run {was:?}, route {}",
+        again.route
+    );
+    assert_eq!(again.route, "live");
+    assert_eq!(w.messages(&said.followup_run_id).await.len(), 1);
+    assert_eq!(w.sent().len(), 1, "nothing more queued");
+}
+
+#[tokio::test]
+async fn a_viewer_is_refused_and_nothing_is_kept_or_logged() {
+    let w = World::with_run(&[("status", json!("running"))]).await;
+    assert_eq!(
+        w.say("viewer", SAID).await.err(),
+        Some(StatusCode::FORBIDDEN)
+    );
+    assert!(w.messages(RUN).await.is_empty());
+    assert!(w.audit().is_empty());
+    assert_eq!(
+        w.say("member", "   ").await.err(),
+        Some(StatusCode::BAD_REQUEST)
+    );
+    let long = "x".repeat(steer::MAX_CHARS + 1);
+    assert_eq!(
+        w.say("member", &long).await.err(),
+        Some(StatusCode::BAD_REQUEST)
+    );
+    assert!(w.messages(RUN).await.is_empty());
+}
+
+#[tokio::test]
+async fn every_message_is_one_audit_line_without_its_words() {
+    let w = World::with_run(&[("status", json!("running"))]).await;
+    w.say("member", SAID).await.unwrap();
+    let a = w.audit();
+    assert_eq!(a.len(), 1, "{a:?}");
+    let detail = a[0]["detail"].as_str().unwrap();
+    assert!(detail.contains(RUN), "{detail}");
+    assert!(detail.contains("on the run page"), "{detail}");
+    assert!(
+        !detail.contains("migration"),
+        "the words stay on the run: {detail}"
+    );
+    assert_eq!(a[0]["actor_id"], "USER#priya");
+}
+
+#[tokio::test]
+async fn an_archived_run_says_why_it_takes_no_message() {
+    let w = World::with_run(&[("status", json!("archived"))]).await;
+    assert_eq!(
+        w.say("member", SAID).await.err(),
+        Some(StatusCode::CONFLICT)
+    );
+}
+
+/// The MCP tools reach only the conversation routes: `run_progress` reads
+/// with a read grant (viewers too), `message_run` needs the write grant and
+/// a member, and neither reaches any other route.
+#[test]
+fn the_mcp_tools_read_and_steer_a_run_with_the_right_scope_and_role() {
+    use crate::mcp_oauth::{READ_SCOPE, WRITE_SCOPE};
+    use crate::mcp_server::{decide, find_tool, Refusal};
+    use crate::permissions::Holder;
+    use std::collections::BTreeSet;
+    let read_only = BTreeSet::from([READ_SCOPE]);
+    let both = BTreeSet::from([READ_SCOPE, WRITE_SCOPE]);
+    let member = Holder::builtin("member");
+    let viewer = Holder::builtin("viewer");
+
+    let read = find_tool("run_progress").unwrap();
+    assert!(!read.write);
+    let route = "run_messages::get_messages";
+    assert!(decide(&read_only, read.handlers, &viewer, Some(route)).is_ok());
+
+    let say = find_tool("message_run").unwrap();
+    assert!(say.write);
+    let route = "run_messages::post_message";
+    assert!(decide(&both, say.handlers, &member, Some(route)).is_ok());
+    assert_eq!(
+        decide(&read_only, say.handlers, &member, Some(route)),
+        Err(Refusal::Scope(WRITE_SCOPE))
+    );
+    assert!(matches!(
+        decide(&both, say.handlers, &viewer, Some(route)),
+        Err(Refusal::Role(_))
+    ));
+    assert_eq!(
+        decide(&both, say.handlers, &member, Some("api::retry_run")),
+        Err(Refusal::NotForApps)
+    );
+    let answer = find_tool("answer_run").unwrap();
+    assert!(answer.write);
+    assert!(decide(
+        &both,
+        answer.handlers,
+        &member,
+        Some("run_answer::answer_run")
+    )
+    .is_ok());
+    assert!(matches!(
+        decide(
+            &both,
+            answer.handlers,
+            &viewer,
+            Some("run_answer::answer_run")
+        ),
+        Err(Refusal::Role(_))
+    ));
+    // What each tool takes.
+    let schema = (say.schema)();
+    assert_eq!(schema["required"], json!(["run_id", "text"]));
+    assert!(say
+        .description
+        .contains("never changes the run's permissions"));
+}

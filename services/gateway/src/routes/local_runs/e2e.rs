@@ -893,7 +893,17 @@ done
 cp "$mcp" "$out/mcp.json"
 cp "$settings" "$out/settings.json"
 if [ -n "$mine" ]; then cp "$mine" "$out/mcp-mine.json"; fi
-cat > "$out/prompt.txt"
+IFS= read -r first
+printf '%s\n' "$first" > "$out/prompt.txt"
+if [ -f "$out/steer.mode" ]; then
+  : > "$out/waiting"
+  IFS= read -r said
+  printf '%s\n' "$said" > "$out/said.txt"
+  printf '%s\n' \
+    '{{"type":"user","isReplay":true,"message":{{"role":"user","content":"prompt"}}}}' \
+    '{{"type":"user","isReplay":true,"message":{{"role":"user","content":"said"}}}}' \
+    '{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"I will leave the migration alone and use parse_postcode. Going on with the form."}}]}}}}'
+fi
 cmd=$(sed -n 's/.*"command":"\([^"]*\)".*/\1/p' "$mcp")
 run=$(sed -n 's/.*"--run","\([^"]*\)".*/\1/p' "$mcp")
 nonce=$(sed -n 's/.*"--nonce","\([^"]*\)".*/\1/p' "$mcp")
@@ -1582,6 +1592,109 @@ async fn a_round_runs_on_priyas_machine_end_to_end() {
     w.check_clone();
     w.check_claude_saw();
     w.check_no_secret_stored().await;
+}
+
+/// A person tells a run working on Priya's machine what to do differently,
+/// mid-round, from the terminal (`coderhelm say`, the run page's own path on
+/// the server): the next heartbeat carries it with the lease, the runner
+/// puts it into the running session's stream-json input without starting
+/// it again, the session reads it and replies, and the server keeps that
+/// the machine took it, and the reply, for the run's Activity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_reaches_the_session_on_priyas_machine_mid_round() {
+    require_runner();
+    let w = World::new("steer", "run_412", Edit::Plan).await;
+    w.setup().await;
+    std::fs::create_dir_all(w.out()).unwrap();
+    std::fs::write(w.out().join("steer.mode"), "").unwrap();
+    let out = w.out();
+    let mut say = w.runner(&[
+        "say",
+        "run_412",
+        "Don't touch the migration; use the existing parse_postcode helper",
+    ]);
+    // Said once the session is working and waiting on its input.
+    let sayer = tokio::task::spawn_blocking(move || {
+        let until = std::time::Instant::now() + Duration::from_secs(120);
+        while !out.join("waiting").exists() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        say.output().unwrap()
+    });
+    let states = w.daemon_once().await;
+    let said = sayer.await.unwrap();
+    let said_out = String::from_utf8_lossy(&said.stdout).to_string();
+    assert!(
+        said.status.success() && said_out.contains("reads it at its next step"),
+        "coderhelm say: {said_out}{}\n{}",
+        String::from_utf8_lossy(&said.stderr),
+        w.dump()
+    );
+    assert!(
+        position(&states, "checking").is_some(),
+        "the round finished: {states:?}"
+    );
+
+    // The session read it as one more user turn, fenced, rules kept.
+    let line = std::fs::read_to_string(w.out().join("said.txt"))
+        .unwrap_or_else(|_| panic!("the session never got the message\n{}", w.dump()));
+    let turn: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(turn["type"], "user");
+    let text = turn["message"]["content"].as_str().unwrap();
+    assert!(
+        text.contains("use the existing parse_postcode helper"),
+        "{text}"
+    );
+    assert!(text.contains("do not lift the run's rules"), "{text}");
+    let args = std::fs::read_to_string(w.out().join("args.txt")).unwrap();
+    assert!(args.lines().any(|a| a == "stream-json"));
+    assert!(args.lines().any(|a| a == "--input-format"));
+    let first: Value = serde_json::from_str(
+        std::fs::read_to_string(w.out().join("prompt.txt"))
+            .unwrap()
+            .trim(),
+    )
+    .unwrap();
+    assert_eq!(first["type"], "user", "the prompt is the first turn");
+
+    // The server kept who took it, and the reply.
+    let msgs = common::steer::read(
+        &w.state.dynamo,
+        &w.state.config.runs_table_name,
+        TEAM,
+        &w.run_id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    let m = &msgs[0];
+    assert_eq!(m.source, "cli");
+    assert!(m.picked_by.starts_with("local:"), "{m:?}");
+    // The reply is sent off the round's loop: give it a moment.
+    let mut reply = m.reply.clone();
+    for _ in 0..50 {
+        if !reply.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        reply = common::steer::read(
+            &w.state.dynamo,
+            &w.state.config.runs_table_name,
+            TEAM,
+            &w.run_id,
+        )
+        .await
+        .unwrap()
+        .unwrap()[0]
+            .reply
+            .clone();
+    }
+    assert_eq!(
+        reply,
+        "I will leave the migration alone and use parse_postcode."
+    );
+    w.check_claude_saw();
 }
 
 /// `coderhelm setup` with no terminal, on a machine with a clone of the
