@@ -1,0 +1,44 @@
+{
+  "about": "Every route of the HTTP API and how API Gateway authorizes it. infra/lib/api-stack.ts builds the routes from this file and the gateway's authorizer (src/authorizer.rs) reads its rules from it, so the two can't drift. auth: credential (a credential this install issued, or refused at API Gateway), credential_or_none (the same, but a request with no credential at all goes on to the gateway's own 401), mcp (an MCP credential, or none for the MCP sign-in challenge), signature (the sender's signature header, present and well formed; the gateway checks the signature itself), github_oidc (a GitHub Actions OIDC token, checked by API Gateway's JWT authorizer), public (no authorizer; why says why). only: hosted (the split layout), self_hosted (single-origin), hybrid (the hosted side of hybrid).",
+  "routes": [
+    { "path": "/api/{proxy+}", "methods": ["GET", "POST", "PUT", "DELETE"], "auth": "credential" },
+    { "path": "/api/me", "methods": ["GET"], "auth": "credential_or_none", "why": "The dashboard's first read and every health check (the updater after an update, coderhelm-selfhost health) read the gateway's 401 when no one is signed in." },
+
+    { "path": "/api/runner/enrol/start", "methods": ["POST"], "auth": "public", "why": "The runner's device sign-in starts here, before it has any credential (OAuth device authorization)." },
+    { "path": "/api/runner/enrol/token", "methods": ["POST"], "auth": "public", "why": "The runner trades its device code, in the body, for its first token." },
+    { "path": "/api/runner/token/refresh", "methods": ["POST"], "auth": "public", "why": "The runner trades its refresh token, in the body, for a new token once the old one has expired." },
+    { "path": "/api/runner/install.sh", "methods": ["GET"], "auth": "public", "why": "The runner's install script, fetched by curl before anything is installed." },
+    { "path": "/api/knowledge/bedrock-setup/report", "methods": ["POST"], "auth": "public", "why": "The Bedrock export stack reports back with the one-time token Set up in AWS made, in the body; the gateway checks it." },
+    { "path": "/api/setup/status", "methods": ["GET"], "auth": "public", "only": "self_hosted", "why": "The install guide reads setup progress before anyone has an account (ids and statuses only, and only until the first person signs up)." },
+    { "path": "/api/setup/github/callback", "methods": ["GET"], "auth": "public", "only": "self_hosted", "why": "Where GitHub's app manifest flow returns during setup, before anyone has an account; the gateway checks the setup state." },
+    { "path": "/api/setup/hybrid", "methods": ["GET"], "auth": "public", "only": "self_hosted", "why": "The install guide's hybrid step, only until the first person signs up." },
+    { "path": "/api/setup/hybrid/{proxy+}", "methods": ["POST"], "auth": "public", "only": "self_hosted", "why": "The install guide's hybrid steps, with the install's one-time setup token, only until the first person signs up." },
+    { "path": "/api/install-progress", "methods": ["POST"], "auth": "public", "only": "hosted", "why": "The hosted install guide starts a progress record before any install exists." },
+    { "path": "/api/install-progress/{id}", "methods": ["PUT"], "auth": "public", "only": "hosted", "why": "A new install's stack reports its progress with the record's key, in the body." },
+    { "path": "/api/install-progress/{id}/read", "methods": ["POST"], "auth": "public", "only": "hosted", "why": "The install guide reads its progress with the record's key, in the body." },
+    { "path": "/api/telemetry/ping", "methods": ["POST"], "auth": "public", "only": "hosted", "why": "Opt-in pings from self-hosted installers: no account and no credential by design, a fixed set of non-identifying fields." },
+
+    { "path": "/mcp", "methods": ["GET", "POST", "DELETE"], "auth": "mcp" },
+    { "path": "/mcp", "methods": ["OPTIONS"], "auth": "public", "why": "CORS preflight for browser-based MCP clients: browsers send preflights without credentials." },
+    { "path": "/.well-known/{proxy+}", "methods": ["GET", "OPTIONS"], "auth": "public", "why": "OAuth discovery documents (RFC 8414, RFC 9728): MCP clients read them before they have a token." },
+    { "path": "/oauth/{proxy+}", "methods": ["GET", "POST", "OPTIONS"], "auth": "public", "why": "OAuth's own endpoints (register, authorize, token, revoke): the client's credentials travel in the request as the protocol defines, and the gateway checks them." },
+    { "path": "/auth/{proxy+}", "methods": ["GET", "POST"], "auth": "public", "why": "Signing in: these routes are how a person gets a session." },
+    { "path": "/email/{proxy+}", "methods": ["GET", "POST"], "auth": "public", "why": "Links in emails, opened in a browser: the signed token in the link is the credential, and a bad or expired link must answer with a page, not an API refusal." },
+    { "path": "/openapi.json", "methods": ["GET"], "auth": "public", "why": "The public API's OpenAPI document." },
+    { "path": "/integrations/mcp-client.json", "methods": ["GET"], "auth": "public", "why": "This install's OAuth client metadata document, fetched by MCP servers' sign-in." },
+    { "path": "/integrations/jira/forge-register", "methods": ["POST"], "auth": "public", "why": "The Jira app registers its links; its secret is in the body and the gateway checks it against the team's Jira setup." },
+
+    { "path": "/webhooks/github", "methods": ["POST"], "auth": "signature", "signature": "github", "header": "X-Hub-Signature-256" },
+    { "path": "/webhooks/stripe", "methods": ["POST"], "auth": "signature", "signature": "stripe", "header": "Stripe-Signature" },
+    { "path": "/webhooks/relay", "methods": ["POST"], "auth": "signature", "signature": "relay", "header": "X-CoderHelm-Relay-Signature" },
+    { "path": "/webhooks/alerts/sns", "methods": ["POST"], "auth": "signature", "signature": "sns", "header": "x-amz-sns-message-type" },
+    { "path": "/webhooks/ci/{proxy+}", "methods": ["GET", "POST"], "auth": "github_oidc" },
+    { "path": "/webhooks/jira/{proxy+}", "methods": ["POST"], "auth": "public", "why": "Jira's webhooks: the secret token in the address is the credential, and a signature is sent only when the team set a webhook secret, so no header can be required." },
+    { "path": "/webhooks/jira", "methods": ["POST"], "auth": "public", "why": "The Jira app's events: what identifies the team is in the body, checked against the team's Jira setup." },
+    { "path": "/webhooks/knowledge/{proxy+}", "methods": ["POST"], "auth": "public", "why": "Knowledge sources: the secret token in the address is the credential; Notion's first verification request carries no signature, so no header can be required." },
+    { "path": "/webhooks/relay/proof", "methods": ["GET"], "auth": "public", "why": "CoderHelm's hosted side asks the install to prove it holds its relay key; the answer is the proof, so the question needs no credential." },
+
+    { "path": "/hybrid/{proxy+}", "methods": ["GET", "POST", "PUT", "DELETE"], "auth": "public", "only": "hybrid", "why": "Hosted only: what self-hosted installs call, each request signed with the install's registration secret (checked over the full path and body by the gateway), and the fallback page for unclaimed names." },
+    { "path": "/{proxy+}", "methods": ["OPTIONS"], "auth": "public", "only": "hosted", "why": "Hosted only: CORS preflights for the separately served dashboard; browsers send preflights without credentials." }
+  ]
+}
