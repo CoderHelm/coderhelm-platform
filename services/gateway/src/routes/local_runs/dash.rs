@@ -221,6 +221,7 @@ pub fn machine_view(d: &Device, member_live: bool, works: &[Work], t_now: i64) -
         created_at: d.created_at.clone(),
         docker: beat.docker.clone(),
         setup: beat.setup.clone(),
+        own_mcp: beat.own_mcp.clone(),
         suggestions: beat.suggestions.clone(),
         projects: beat.projects.clone(),
         notes: beat.notes.iter().cloned().map(|n| n.said()).collect(),
@@ -257,6 +258,7 @@ async fn machines_of(
         .map(|mut m| {
             if only.is_none() {
                 m.setup = None;
+                m.own_mcp = None;
                 m.suggestions.clear();
                 m.projects = None;
                 m.notes.clear();
@@ -670,6 +672,27 @@ pub fn settings_invalid(set: &PersonSettings) -> Option<&'static str> {
         .find_map(runner_api::setup::RepoSetup::invalid)
     {
         return Some(why);
+    }
+    if set.mcp.len() > 10
+        || set.mcp.values().any(|v| v.len() > 100)
+        || set
+            .mcp
+            .values()
+            .flatten()
+            .any(|c| !runner_api::own_mcp::server_name_ok(&c.server))
+    {
+        return Some("MCP server names are letters, digits, - and _, at most 100 a machine.");
+    }
+    if set.allowed_tools.len() > 10
+        || set.allowed_tools.values().any(|v| v.len() > 200)
+        || set.allowed_tools.values().flatten().any(|t| {
+            !runner_api::own_mcp::server_name_ok(&t.server)
+                || !runner_api::own_mcp::server_name_ok(&t.tool)
+                || t.repo.len() > 200
+                || t.note.len() > 200
+        })
+    {
+        return Some("Too many allowed MCP tools, or a name MCP doesn't use.");
     }
     if set.projects.len() > 10 || set.projects.values().any(|r| r.len() > 200) {
         return Some("Too many machines or repos in How this repo runs.");

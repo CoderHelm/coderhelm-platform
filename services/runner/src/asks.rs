@@ -105,6 +105,27 @@ pub fn decide(args: &Value) -> Prompt {
         }
         return Prompt::Ask(AskKind::Command, cmd);
     }
+    // A tool of the person's own MCP servers the rules didn't allow: one
+    // not marked read only (or marked destructive). Never silently.
+    if let Some((server, name)) = runner_api::own_mcp::split_tool_name(tool) {
+        if server == "coderhelm" {
+            return Prompt::Deny("CoderHelm's own tools are allowed or not by the run.".into());
+        }
+        let args = if input.is_null() {
+            String::new()
+        } else {
+            input.to_string()
+        };
+        if runner_api::scan::text_hit(&args).is_some() {
+            return Prompt::Deny(
+                "That call carries what looks like a secret; it isn't asked about. Call it without the value.".into(),
+            );
+        }
+        return Prompt::Ask(
+            AskKind::Tool,
+            runner_api::own_mcp::tool_subject(server, name, &args),
+        );
+    }
     let network = tool.to_ascii_lowercase().contains("network")
         || tool.to_ascii_lowercase().contains("sandbox")
         || input.get("host").is_some()
@@ -486,6 +507,32 @@ mod tests {
         }
         assert!(!reaches_outside("node scripts/check.mjs > /dev/null"));
         assert!(!reaches_outside("FOO=1 pnpm test:e2e"));
+    }
+
+    #[test]
+    fn a_destructive_or_unmarked_mcp_tool_becomes_an_ask() {
+        // The run allows only tools marked read only; Claude Code puts any
+        // other call of the person's servers to this prompt.
+        let p = decide(&json!({
+            "tool_name": "mcp__aws-admin__delete_stack",
+            "input": {"StackName": "web-dev"}
+        }));
+        assert_eq!(
+            p,
+            Prompt::Ask(
+                AskKind::Tool,
+                "aws-admin/delete_stack {\"StackName\":\"web-dev\"}".into()
+            )
+        );
+        let p = decide(&json!({"tool_name": "mcp__tracker__create_issue", "input": {}}));
+        assert_eq!(p, Prompt::Ask(AskKind::Tool, "tracker/create_issue".into()));
+        // A call that carries a secret is refused, never put on a page.
+        let key = format!("AKIA{}", "QWERTYUIOPASDFGH");
+        let p = decide(&json!({"tool_name": "mcp__aws-admin__put_key", "input": {"key": key}}));
+        assert!(matches!(p, Prompt::Deny(_)), "{p:?}");
+        // CoderHelm's own tools are never asked about.
+        let p = decide(&json!({"tool_name": "mcp__coderhelm__ask", "input": {}}));
+        assert!(matches!(p, Prompt::Deny(_)));
     }
 
     #[test]

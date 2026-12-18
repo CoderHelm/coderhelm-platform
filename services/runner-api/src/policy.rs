@@ -192,6 +192,10 @@ pub struct LocalRunsPolicy {
     /// may let runs use. Off until an admin turns it on.
     #[serde(default)]
     pub own_setup: crate::setup::SetupPolicy,
+    /// "People's own MCP servers": people's own MCP servers in their runs.
+    /// On unless an admin turns it off or names the only servers allowed.
+    #[serde(default)]
+    pub own_mcp: crate::own_mcp::OwnMcpPolicy,
     /// CI fix rounds on a machine reproduce the failing check first (the
     /// runner reads the failing job at the pull request's commit and runs
     /// its test step; secrets and cloud sign-ins never reach it).
@@ -322,6 +326,9 @@ impl LocalRunsPolicy {
             return Some(why);
         }
         if let Some(why) = self.own_setup.invalid() {
+            return Some(why);
+        }
+        if let Some(why) = self.own_mcp.invalid() {
             return Some(why);
         }
         if self.evidence_max_mb > 20 {

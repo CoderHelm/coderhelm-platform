@@ -544,6 +544,26 @@ pub fn person_state(
         services: services_grants(set, device, team),
         local_review: set.local_review && team.policy.local_runs.local_review,
         setup: own_setup_for(set, device, team),
+        mcp: if team.policy.local_runs.own_mcp.on {
+            set.mcp.get(&device.device_id).cloned().unwrap_or_default()
+        } else {
+            Vec::new()
+        },
+        allowed_tools: if team.policy.local_runs.own_mcp.on {
+            set.allowed_tools
+                .get(&device.device_id)
+                .map(|v| {
+                    v.iter()
+                        .filter(|t| {
+                            t.on && team.policy.local_runs.own_mcp.refuses(&t.server).is_none()
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        },
         projects: projects_for(set, device, team),
         keep_awake: set.keep_awake,
         low_priority: set.low_priority,
@@ -952,6 +972,10 @@ pub async fn poll(
     if let Some(inv) = beat.setup.as_mut() {
         trim_inventory(inv);
     }
+    beat.own_mcp = beat
+        .own_mcp
+        .take()
+        .map(runner_api::own_mcp::OwnMcpInventory::fit);
     beat.projects = beat.projects.take().map(|p| p.fit());
     if let Ok(Write::Refused) = t
         .beat(&c.device.team_id, &c.device.device_id, &beat, now())
@@ -2040,7 +2064,7 @@ pub async fn settings(
             break;
         }
         let expect = set.version;
-        patch.apply(&mut set);
+        patch.apply_for(&mut set, &c.device.device_id);
         if let Some(why) = super::dash::settings_invalid(&set) {
             return bad(why);
         }
@@ -2097,6 +2121,12 @@ pub async fn settings(
             "{app}/machine/settings?id={}",
             urlencoding::encode(&c.device.device_id)
         ),
+        mcp: set
+            .mcp
+            .get(&c.device.device_id)
+            .cloned()
+            .unwrap_or_default(),
+        own_mcp: team.policy.local_runs.own_mcp.clone(),
     })
 }
 

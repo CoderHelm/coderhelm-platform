@@ -48,7 +48,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
 ];
 
 const PROJECT: &[&str] = &["show", "scan", "link", "use", "clean"];
-const SETTINGS_SUB: &[&str] = &["set", "get"];
+const SETTINGS_SUB: &[&str] = &["set", "get", "mcp"];
 const DATA: &[&str] = &["add", "show", "test", "remove"];
 const SHELLS: &[&str] = &["zsh", "bash", "fish"];
 const ALLOW: &[&str] = &["once", "always", "deny"];

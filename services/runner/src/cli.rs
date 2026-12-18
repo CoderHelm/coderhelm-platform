@@ -33,6 +33,7 @@ Repos
 Settings
   coderhelm settings [--json]   how runs use this machine; with a terminal, a letter changes one
   coderhelm settings set <setting> <value>   e.g. coderhelm settings set keep-awake off
+  coderhelm settings mcp [on|off|reset <server>]   your own MCP servers in runs here, on or off
   coderhelm pause | resume
   coderhelm safe [owner/name VARIABLE] [--remove]   mark a production-looking setting safe for runs here
   coderhelm data add | show | test | remove   your own dev database, if your team allows it
