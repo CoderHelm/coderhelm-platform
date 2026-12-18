@@ -302,6 +302,8 @@ async fn after_plan(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
             repo: &repo,
             assignee_name: &name,
             assignee: who.clone(),
+            // Somebody's link names the account but doesn't settle it.
+            unlinked: route::unlinked_reason(Some(gs(item, route::FIELD_ASSIGNEE_LINK).as_str())),
             settings: Some(&settings),
             machines: &machines,
             over,

@@ -222,9 +222,9 @@ async fn an_uncontested_confirmed_pick_with_matching_names_gives_and_routes() {
     // Routing: the ticket assigned to that account is Dana's, so a run for
     // it goes to her machine.
     assert_eq!(
-        crate::identity::member_of_jira_account(&w.state, TEAM, DANA_ACCOUNT)
+        crate::identity::assignee_of_jira_account(&w.state, TEAM, DANA_ACCOUNT)
             .await
-            .as_deref(),
+            .member(),
         Some("USER#dana")
     );
     // Accents and case in the Jira name don't matter.
@@ -259,8 +259,9 @@ async fn a_contested_pick_asks_for_the_code_and_routes_nowhere() {
         fl::JiraState::Contested
     );
     assert_eq!(
-        crate::identity::member_of_jira_account(&w.state, TEAM, DANA_ACCOUNT).await,
-        None
+        crate::identity::assignee_of_jira_account(&w.state, TEAM, DANA_ACCOUNT).await,
+        common::foryou::AssigneeStanding::Contested,
+        "the run says two people claim the account"
     );
     let (code, body) = w.give_preview("USER#dana", "dana-ortiz@acme.example").await;
     assert_eq!(code, StatusCode::CONFLICT);

@@ -10377,6 +10377,9 @@ async fn create_run_record(
     if let Some(r) = msg.route_override.as_deref().filter(|r| !r.is_empty()) {
         put = put.item("route_override", attr_s(r));
     }
+    if let Some(l) = msg.assignee_link.as_deref().filter(|l| !l.is_empty()) {
+        put = put.item(common::local_runs::route::FIELD_ASSIGNEE_LINK, attr_s(l));
+    }
     if let Some(ticket) = plan_ticket {
         if let Some((plan_id, title, by, task_id)) =
             plan_execute::plan_of_ticket(state, &msg.team_id, &ticket).await
