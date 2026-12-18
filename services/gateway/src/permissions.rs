@@ -323,6 +323,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "local_runs::dash::remove_machine",
             "local_runs::dash::save_notifications",
             "local_runs::dash::notify_test",
+            "local_runs::dash::notify_open_settings",
             "local_runs::dash::push_subscribe",
             "local_runs::dash::push_forget",
             "local_runs::dash::send_link",

@@ -54,6 +54,7 @@ Help
   coderhelm diagnose [--save-only]
   coderhelm claude-login        sign in Claude for CoderHelm runs again
   coderhelm update [--rollback] check and apply a verified update now
+  coderhelm notifications [test | fix]   whether macOS shows CoderHelm's notifications; send one; turn them on
   coderhelm notify test         show one notification of each kind here
   coderhelm completion zsh | bash | fish | --install   tab completion
   coderhelm uninstall           take CoderHelm off this machine
@@ -454,7 +455,14 @@ pub fn setup(args: &[String]) -> i32 {
     // allow them now rather than when a run needs them.
     let notify = done.as_ref().is_none_or(|d| d.choices.notifications);
     if notify && std::env::var("CODERHELM_NOTIFY").as_deref() != Ok("off") {
-        println!("{}", crate::notify::first_run());
+        if matches!(crate::notify::tool(), crate::notify::Tool::Helper(_)) {
+            // macOS's own prompt, asked from this terminal while the
+            // person looks, and its answer read back.
+            let mut out = std::io::stdout();
+            crate::permission::walk(&mut crate::permission::Real, interactive, &mut out);
+        } else {
+            println!("{}", crate::notify::first_run());
+        }
     }
     match &done {
         Some(d) => {
@@ -778,6 +786,55 @@ pub fn diagnose(args: &[String]) -> i32 {
 /// `coderhelm notify test`: one notification of each kind, as this machine
 /// shows them, and what shows them (before a release: check each one
 /// appears, then use Send a test in Settings, Notifications for a click).
+/// `coderhelm notifications [test | fix]`: whether macOS shows CoderHelm's
+/// notifications; one sent now; the prompt-or-settings steps.
+pub fn notifications_cmd(rest: &[String]) -> i32 {
+    use crate::permission::{self, Permission};
+    let sub = rest.first().map(String::as_str).unwrap_or("");
+    match sub {
+        "" | "status" => {
+            let p = permission::check();
+            for l in permission::status_lines(p, &crate::notify::tool()) {
+                println!("{l}");
+            }
+            i32::from(matches!(p, Some(Permission::Denied | Permission::NotAsked)))
+        }
+        "test" => {
+            let (title, body) = runner_api::notify::words("test", "");
+            match crate::notify::deliver(&title, &body, "") {
+                Ok(via) => {
+                    println!("Shown: {title} (through {via}).");
+                    0
+                }
+                Err(why) => {
+                    println!("Not shown: {why}");
+                    if matches!(crate::notify::tool(), crate::notify::Tool::Helper(_)) {
+                        println!("Turn them on: coderhelm notifications fix");
+                    }
+                    1
+                }
+            }
+        }
+        "fix" => {
+            if !matches!(crate::notify::tool(), crate::notify::Tool::Helper(_)) {
+                for l in permission::status_lines(None, &crate::notify::tool()) {
+                    println!("{l}");
+                }
+                return 0;
+            }
+            let mut out = std::io::stdout();
+            let p = permission::walk(&mut permission::Real, interactive(rest), &mut out);
+            i32::from(p != Some(Permission::Allowed))
+        }
+        other => {
+            eprintln!(
+                "coderhelm notifications: no {other}. Use: coderhelm notifications [test | fix]"
+            );
+            2
+        }
+    }
+}
+
 pub fn notify_cmd(rest: &[String]) -> i32 {
     if rest.first().map(String::as_str) != Some("test") {
         println!("Run: coderhelm notify test");
