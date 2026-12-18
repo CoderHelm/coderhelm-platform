@@ -1410,6 +1410,7 @@ pub mod app_map_flows;
 /// The app map's journeys, traced through the code by the light model with read-only tools.
 pub mod app_map_trace;
 pub mod await_merge;
+pub mod aws_access;
 pub mod aws_permissions;
 /// Whether a base that moved past an approved head can change what it builds.
 pub mod base_change;

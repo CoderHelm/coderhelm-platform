@@ -227,6 +227,77 @@ pub async fn wake_limit_waits(state: &WorkerState) -> usize {
     started
 }
 
+/// The runs in `items` that wait for AWS access their question asked
+/// for, by team and account.
+pub fn aws_access_waits(items: &[Item]) -> HashMap<(String, String), Vec<&Item>> {
+    let mut out: HashMap<(String, String), Vec<&Item>> = HashMap::new();
+    for i in items {
+        let wait = WaitingOn::of_item(i).unwrap_or_default();
+        let Some(g) = run_wake::aws_grant_of(i) else {
+            continue;
+        };
+        if run_wake::wakes_run(s(i, "status"), &wait.handback, Wake::AwsAccess) {
+            out.entry((s(i, "team_id").to_string(), g.account.clone()))
+                .or_default()
+                .push(i);
+        }
+    }
+    out
+}
+
+/// Every run waiting for AWS access whose account now grants it starts
+/// again: the account's access stack is read as the team's role (and kept
+/// on the account), and what it holds is checked against what each run
+/// asked for; a read the stack doesn't hold is put to IAM's simulator on
+/// the role, for access granted another way. Returns how many started.
+pub async fn wake_aws_access_waits(state: &WorkerState) -> usize {
+    let filter = super::team_runs::Filter {
+        expr: "#s = :w",
+        names: vec![("#s", "status")],
+        values: vec![(":w", attr_s(run_wake::WAITING))],
+        projection: None,
+    };
+    let items = super::team_runs::matching(state, "Runs waiting for AWS access", &filter).await;
+    let mut started = 0;
+    for ((team, account), runs) in aws_access_waits(&items) {
+        if started >= MAX_WOKEN {
+            break;
+        }
+        let Some(check) = super::aws_access::recheck(state, &team, &account).await else {
+            continue;
+        };
+        for item in runs {
+            let wait = WaitingOn::of_item(item).unwrap_or_default();
+            let grant = run_wake::aws_grant_of(item);
+            let mut granted = Vec::new();
+            for n in grant.iter().flat_map(|g| g.needs.iter()) {
+                granted.push((n.clone(), check.granted(n).await));
+            }
+            let ok = run_wake::aws_access_wakes(
+                s(item, "status"),
+                &wait.handback,
+                grant.as_ref(),
+                &account,
+                |n| granted.iter().any(|(g, ok)| g == n && *ok),
+            );
+            if ok
+                && wake_item(
+                    state,
+                    item,
+                    &format!("AWS access was granted in account {account}"),
+                )
+                .await
+            {
+                started += 1;
+            }
+        }
+    }
+    if started > 0 {
+        info!(started, "Runs waiting for AWS access started again");
+    }
+    started
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,6 +333,37 @@ mod tests {
         let ids = |t: &str| -> Vec<&str> { by_team[t].iter().map(|i| s(i, "run_id")).collect() };
         assert_eq!(ids("T1"), vec!["01A"]);
         assert_eq!(ids("T2"), vec!["01C"]);
+    }
+
+    #[test]
+    fn runs_waiting_for_aws_access_are_read_by_team_and_account() {
+        let need =
+            common::aws_access::need_for("123456789012", "securityhub:GetFindings", "").unwrap();
+        let g = common::aws_access::Grant::of(&[need]).unwrap();
+        let q = common::stop_judge::aws_access_ask(g);
+        let asked = common::run_questions::Asked {
+            questions: vec![common::run_questions::Question {
+                id: "q1".into(),
+                question: q.question.clone(),
+                aws_grant: q.aws_grant.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut aws = run("T1", "01A", "needs_input", "missing_access", "jira");
+        aws.insert(
+            common::run_questions::FIELD_QUESTIONS.into(),
+            attr_s(&serde_json::to_string(&asked).unwrap()),
+        );
+        let other = run("T1", "01B", "needs_input", "missing_access", "jira");
+        let items = vec![aws, other];
+        let by = aws_access_waits(&items);
+        assert_eq!(by.len(), 1);
+        let ids: Vec<&str> = by[&("T1".to_string(), "123456789012".to_string())]
+            .iter()
+            .map(|i| s(i, "run_id"))
+            .collect();
+        assert_eq!(ids, vec!["01A"], "only the run that asked for AWS access");
     }
 
     #[test]

@@ -57,6 +57,9 @@ ALLOW = [
     # A word-frequency list and the IANA TLD list, not examples.
     ("services/common/src/customer_guard/common_words.txt", "*"),
     ("services/common/src/mail/tlds.txt", "*"),
+    # AWS's service authorization reference as published (action names such
+    # as ListGroupMemberships), rewritten by scripts/aws_read_actions.py.
+    ("services/common/src/aws_read_actions.json", "*"),
     # The public list of disposable email domains refused at sign-up.
     ("services/gateway/src/disposable_domains.txt", "*"),
     # Public advisory pages and AWS guidance, kept as published.

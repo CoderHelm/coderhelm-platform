@@ -115,6 +115,7 @@ pub mod alarm_evidence;
 pub mod alert_episodes;
 pub mod alert_notify;
 /// A read the team's AWS role lacks: one install-level setup item.
+pub mod aws_access;
 pub mod aws_role_reads;
 pub mod coder_shell;
 /// Chat notifications (Teams and Slack): one message model, a renderer per

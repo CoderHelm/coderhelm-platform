@@ -1668,6 +1668,17 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/aws-connections/:id/permissions/check",
             post(routes::integrations::check_aws_permissions),
         )
+        // AWS access: read-only scopes chosen on the AWS data source
+        .route(
+            "/aws-connections/:id/access",
+            get(routes::aws_access::get_access).put(routes::aws_access::put_access),
+        )
+        .route(
+            "/aws-connections/:id/access/check",
+            post(routes::aws_access::check_access),
+        )
+        .route("/aws-access/validate", post(routes::aws_access::validate))
+        .route("/aws-access/catalog", get(routes::aws_access::catalog))
         .route("/integrations", get(routes::integrations::list))
         // Recommendations
         .route(

@@ -89,6 +89,19 @@ pub async fn decide(
     if picture.connected.is_empty() {
         picture.connected = super::followups::reaches(state, team_id).await;
     }
+    // AWS reads this run was refused, each with what grants it: an ask for
+    // AWS access becomes one plain question with a grant button.
+    if picture.aws_needs.is_empty() {
+        if let Subject::Run { run_id } = subject {
+            picture.aws_needs = common::aws_access::store::needs_for_run(
+                &state.dynamo,
+                &state.config.settings_table_name,
+                team_id,
+                run_id,
+            )
+            .await;
+        }
+    }
     let picture = picture.with_ids();
     let judged = judge::judge(&model, picture.clone()).await;
     if let Ok(u) = model.usage.lock() {

@@ -73,6 +73,11 @@ aws-sdk-cloudformation = { version = "1", default-features = false, features = [
 aws-sdk-ecr = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-iam = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-mwaa = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+# aws_access: reads a team granted on the AWS data source (any resource type
+# through Cloud Control, Security Hub findings, Cost Explorer), read-only
+aws-sdk-cloudcontrol = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-securityhub = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-costexplorer = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 # public_urls: the deployment's URL when CloudFront picked it (single origin)
 aws-sdk-ssm = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-smithy-types = "1"
