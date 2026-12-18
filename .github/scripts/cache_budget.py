@@ -37,7 +37,8 @@ FAMILIES = [
     re.compile(r"^(codeql-overlay-base-database-.+)-[0-9a-f]{40}-\d+-\d+$"),
 ]
 # Keys no job saves or restores since the Rust jobs share rust-gateway and
-# rust-worker (ci.yml); deleted from main when found.
+# rust-worker (caches.yml, ci.yml) and clippy and the Lambdas have their own
+# shared keys; deleted from main when found.
 RETIRED = (
     "v0-rust-plan-",
     "v0-rust-replay-",
@@ -47,6 +48,10 @@ RETIRED = (
     "v0-rust-gateway-rust-test-",
     "v0-rust-worker-rust-test-",
     "v0-rust-install-e2e-install-e2e-",
+    "v0-rust-install-e2e-Linux-",
+    "v0-rust-test-",
+    "v0-rust-build-",
+    "v0-rust-rust-lint-",
     "v0-rust-billing-stripe-",
 )
 MAIN = "refs/heads/main"

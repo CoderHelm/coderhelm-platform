@@ -336,7 +336,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: services
-          shared-key: install-e2e
+          # macOS: the macOS install workflow's cache; Linux: the gateway
+          # test leg's (caches.yml), the same gateway build.
+          shared-key: ${{ runner.os == 'macOS' && 'install-e2e' || 'rust-gateway' }}
           save-if: false
       # macOS: the workspace crates' incremental build state that the
       # "Runner install (macOS)" workflow saves on main

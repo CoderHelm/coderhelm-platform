@@ -448,10 +448,17 @@ pub async fn gated_execute(
 
 /// Sign-in prompts for a run: each connection with tools the run could use
 /// that the person it works for hasn't connected (or the team hasn't set
-/// up), once per connection per run. Each is kept on the run (the run page
-/// shows it) and posted to the team's Slack and Teams channels with a link.
-/// The run carries on without it.
-pub async fn sign_in_prompts_for_run(state: &WorkerState, team: &str, run_id: &str, person: &str) {
+/// up) and that its ticket refers to (`signin::ticket_refers_to`), once per
+/// connection per run. Each is kept on the run (the run page shows it as a
+/// suggestion, never as a block) and posted to the team's Slack and Teams
+/// channels with a link. The run carries on without it.
+pub async fn sign_in_prompts_for_run(
+    state: &WorkerState,
+    team: &str,
+    run_id: &str,
+    person: &str,
+    ticket: &str,
+) {
     use common::agent_policy::signin::{self, Need};
     use common::mcp_remote::store::{AuthKind, Sharing, Status};
     if run_id.is_empty() {
@@ -481,7 +488,10 @@ pub async fn sign_in_prompts_for_run(state: &WorkerState, team: &str, run_id: &s
     let thread = format!("run:{run_id}");
     let mut prompts = Vec::new();
     for s in servers {
-        if common::mcp_remote::tools::effective(&s).is_empty() || usable.contains(&s.id) {
+        if common::mcp_remote::tools::effective(&s).is_empty()
+            || usable.contains(&s.id)
+            || !signin::ticket_refers_to(ticket, &s.name, &s.catalog_id, &s.url)
+        {
             continue;
         }
         let need = match (s.sharing, s.auth, s.status) {
@@ -495,13 +505,15 @@ pub async fn sign_in_prompts_for_run(state: &WorkerState, team: &str, run_id: &s
         if !signin::should_prompt(&*st, team, &thread, &s.id).await {
             continue;
         }
-        prompts.push(signin::prompt(
-            &s.id,
-            &s.name,
-            need,
-            false,
-            "use it in this run",
-        ));
+        let mut p = signin::prompt(&s.id, &s.name, need, false, "use it in this run");
+        if need == Need::TeamMissing {
+            // A run never waits for it: no "then try again".
+            p.message = format!(
+                "{} isn't connected for the team. Ask an admin to connect it; this run goes on without it.",
+                p.server_name
+            );
+        }
+        prompts.push(p);
     }
     if prompts.is_empty() {
         return;
