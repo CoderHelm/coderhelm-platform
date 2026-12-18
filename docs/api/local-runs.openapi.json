@@ -2234,6 +2234,47 @@
         }
       }
     },
+    "/api/local-runs/notifications/open-settings": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/local-runs/notifications/open-settings`: asks one of the\nperson's Macs to open System Settings at CoderHelm's notifications, so\nthey can turn on Allow notifications there. Followed like a desktop\ntest. Five an hour, with the tests.",
+        "operationId": "notify_open_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenSettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestAnswer"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/local-runs/inbox": {
       "get": {
         "tags": [
@@ -3354,6 +3395,13 @@
           "fix": {
             "type": "string",
             "description": "What the person can do about the last delivery or failure, in one\nline (\"Run coderhelm update on Dana's MacBook\")."
+          },
+          "off_in_macos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MacOff"
+            },
+            "description": "Desktop: the person's Macs where macOS keeps CoderHelm's\nnotifications from showing (their last heartbeat's permission).\n\"Send a test\" waits until they are on."
           }
         }
       },
@@ -3927,6 +3975,10 @@
           "clickable": {
             "type": "boolean",
             "description": "A click opens the run (false with `osascript`)."
+          },
+          "permission": {
+            "type": "string",
+            "description": "What macOS says about CoderHelm's notifications, read from the\nhelper (a runner from 0.1.5 on, on a Mac with the helper):\n[`PERMISSION_ALLOWED`], [`PERMISSION_DENIED`],\n[`PERMISSION_NOT_ASKED`] or [`PERMISSION_BANNERS_OFF`]. Empty: not\nknown (Linux, an older runner, no helper)."
           }
         }
       },
@@ -5900,6 +5952,35 @@
           "taken_over"
         ]
       },
+      "MacOff": {
+        "type": "object",
+        "description": "A Mac where macOS keeps CoderHelm's notifications from showing.",
+        "required": [
+          "device_id",
+          "name",
+          "permission"
+        ],
+        "properties": {
+          "device_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "permission": {
+            "type": "string",
+            "description": "[`PERMISSION_DENIED`] or [`PERMISSION_NOT_ASKED`]."
+          },
+          "can_open": {
+            "type": "boolean",
+            "description": "Its runner opens System Settings when asked\n(`POST /api/local-runs/notifications/open-settings`)."
+          },
+          "online": {
+            "type": "boolean",
+            "description": "It polled in the last two minutes: a request reaches it now."
+          }
+        }
+      },
       "Machine": {
         "type": "object",
         "description": "A machine, as the person's card and the admin's list show it.",
@@ -6462,6 +6543,16 @@
           "link": {
             "type": "string",
             "description": "The run's signed-in page (an \"ask before starting\" notification\nopens it)."
+          }
+        }
+      },
+      "OpenSettingsRequest": {
+        "type": "object",
+        "description": "`POST /api/local-runs/notifications/open-settings`: asks a Mac to open\nSystem Settings at CoderHelm's notifications. Followed like a desktop\ntest (`GET /api/local-runs/notifications/test/{id}`).",
+        "properties": {
+          "device_id": {
+            "type": "string",
+            "description": "The Mac ([`MacOff::device_id`]); empty: the person's one Mac with\nnotifications off."
           }
         }
       },

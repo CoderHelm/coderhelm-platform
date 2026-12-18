@@ -3,6 +3,12 @@
 # $1 for the target $2 (arm64-apple-macos12 or x86_64-apple-macos12).
 # Signs it with $APPLE_SIGNING_IDENTITY (Developer ID, hardened runtime)
 # when set, ad hoc otherwise (fine on the machine that built it).
+#
+# macOS keeps the person's notification choice by bundle id
+# (com.coderhelm.notifier), so the bundle id never changes. An ad hoc
+# signature's designated requirement is its code hash by default, a new one
+# with every build; it names the bundle id instead, so every version of the
+# helper is the same app to macOS, not a new one.
 set -eu
 out=${1:?the folder the app goes in}
 target=${2:-$(uname -m)-apple-macos12}
@@ -24,7 +30,7 @@ if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
   codesign --force --options runtime --timestamp ${APPLE_KEYCHAIN:+--keychain "$APPLE_KEYCHAIN"} \
     --sign "$APPLE_SIGNING_IDENTITY" "$app"
 else
-  codesign --force --sign - "$app"
+  codesign --force --sign - -r='designated => identifier "com.coderhelm.notifier"' "$app"
 fi
 codesign --verify --strict --verbose=2 "$app"
 echo "$app"
