@@ -475,6 +475,80 @@ impl RunProfile {
     }
 }
 
+/// What a plan round may run: git's readers, nothing that changes a file.
+pub const PLAN_ALLOW: &[&str] = &[
+    "Bash(git status)",
+    "Bash(git status *)",
+    "Bash(git diff)",
+    "Bash(git diff *)",
+    "Bash(git log *)",
+    "Bash(git show *)",
+    "Bash(git rev-parse *)",
+    "Bash(git ls-files *)",
+    "Bash(git grep *)",
+    "Bash(pwd)",
+];
+
+/// Tools a plan round never uses: every file writer, and leaving plan mode.
+pub const PLAN_DENY: &[&str] = &[
+    "Edit",
+    "Write",
+    "MultiEdit",
+    "NotebookEdit",
+    "ExitPlanMode",
+    "Bash(git add *)",
+    "Bash(git commit *)",
+    "Bash(git rm *)",
+    "Bash(git mv *)",
+    "Bash(git restore *)",
+    "Bash(git checkout *)",
+    "Bash(git reset *)",
+    "Bash(git stash *)",
+    "Bash(rm *)",
+    "Bash(mv *)",
+    "Bash(cp *)",
+    "Bash(touch *)",
+    "Bash(mkdir *)",
+];
+
+impl RunProfile {
+    /// A plan round's settings: the run's own template, read-only. It reads
+    /// the plan folder's mirror (the working folder), never writes it or
+    /// anything else, and runs only git's readers; the deny rules, the
+    /// read denials and the sandbox stay as they are.
+    pub fn plan_settings(&self) -> Value {
+        let mut s = self.settings();
+        let mut allow: Vec<String> = vec![
+            abs_rule("Read", &self.worktree, "/**"),
+            "mcp__coderhelm__*".into(),
+        ];
+        allow.extend(PLAN_ALLOW.iter().map(|r| r.to_string()));
+        s["permissions"]["allow"] = json!(allow);
+        if let Some(d) = s["permissions"]["deny"].as_array_mut() {
+            for r in PLAN_DENY {
+                d.push(json!(r));
+            }
+            d.push(json!(abs_rule("Edit", &self.worktree, "/**")));
+        }
+        s["sandbox"]["filesystem"]["denyWrite"] =
+            json!([self.worktree.to_string_lossy().to_string()]);
+        s
+    }
+}
+
+/// A plan round's `claude` arguments: plan mode (Claude reads and writes
+/// the plan, never edits), with the person still asked what the rules
+/// don't settle.
+pub fn plan_args(args: Vec<String>) -> Vec<String> {
+    let mut out = ask_args(args);
+    if let Some(i) = out.iter().position(|a| a == "--permission-mode") {
+        if let Some(v) = out.get_mut(i + 1) {
+            *v = "plan".into();
+        }
+    }
+    out
+}
+
 /// The MCP tool Claude Code puts permission prompts to: the runner's own,
 /// answered by asking the person (`crate::asks`).
 pub const PROMPT_TOOL: &str = "mcp__coderhelm__permission_prompt";
@@ -570,6 +644,7 @@ pub fn base_user_settings(root: &Path, user_home: &Path) -> Value {
             stall_minutes: 0,
             model: String::new(),
             commands: Vec::new(),
+            fallback_models: Vec::new(),
         },
         keep_sessions: false,
     };
@@ -691,6 +766,7 @@ mod tests {
                 stall_minutes: 15,
                 model: "opus".into(),
                 commands: commands.iter().map(|s| s.to_string()).collect(),
+                fallback_models: Vec::new(),
             },
             keep_sessions: keep,
         }
@@ -702,6 +778,36 @@ mod tests {
             .iter()
             .map(|x| x.as_str().unwrap().to_string())
             .collect()
+    }
+
+    #[test]
+    fn a_plan_round_reads_and_never_writes() {
+        let p = profile(&["npm test"], false);
+        let s = p.plan_settings();
+        let allow = strings(&s["permissions"]["allow"]);
+        let deny = strings(&s["permissions"]["deny"]);
+        assert!(allow.contains(&"Read(//Users/priya/.coderhelm/work/run_1/**)".to_string()));
+        assert!(!allow.iter().any(|a| a.starts_with("Edit(")), "{allow:?}");
+        assert!(!allow
+            .iter()
+            .any(|a| a.contains("npm") || a.contains("git commit")));
+        for t in ["Edit", "Write", "MultiEdit", "NotebookEdit", "ExitPlanMode"] {
+            assert!(deny.contains(&t.to_string()), "{t}");
+        }
+        assert!(deny.contains(&"Edit(//Users/priya/.coderhelm/work/run_1/**)".to_string()));
+        assert_eq!(
+            strings(&s["sandbox"]["filesystem"]["denyWrite"]),
+            vec!["/Users/priya/.coderhelm/work/run_1"]
+        );
+        // The rest of the template stays: the network list, the read denials.
+        assert_eq!(s["sandbox"]["network"]["strictAllowlist"], true);
+        assert!(deny.contains(&"Read(~/.ssh/**)".to_string()));
+        let a = plan_args(p.args(Path::new("/s.json"), Path::new("/m.json"), "go"));
+        let i = a.iter().position(|x| x == "--permission-mode").unwrap();
+        assert_eq!(a[i + 1], "plan");
+        assert!(a.contains(&PROMPT_TOOL.to_string()));
+        assert_eq!(a.iter().filter(|x| *x == "--permission-mode").count(), 1);
+        assert!(a.windows(2).any(|w| w[0] == "--model" && w[1] == "opus"));
     }
 
     #[test]
@@ -1185,6 +1291,7 @@ mod live {
                 stall_minutes: 5,
                 model: String::new(),
                 commands: vec!["npm test".into()],
+                fallback_models: Vec::new(),
             },
             keep_sessions: false,
         };

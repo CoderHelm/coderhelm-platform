@@ -172,6 +172,21 @@ pub(crate) async fn for_machine(
     }
 }
 
+/// Whether "Where work runs" decides this run's code (a team row for its
+/// kind, or a person's choice of one machine), rather than the assignee
+/// rule. Reads only; the hand-off after the plan records it.
+pub(crate) async fn decides(state: &WorkerState, msg: &TicketMessage) -> bool {
+    let kind = kind_for(state, msg).await;
+    let routes = super::team_policy(state, &msg.team_id)
+        .await
+        .map(|p| p.local_runs.work_routes)
+        .unwrap_or_default();
+    !matches!(
+        team_route::pick(kind, &routes, run_choice(msg)),
+        Pick::AssigneeRule
+    )
+}
+
 /// The hand-off after the plan, for "Where work runs": `None` when the
 /// assignee rule decides (no row for the kind, "The assignee's machine",
 /// or a person's choice of the cloud or their own machine for this run).

@@ -5586,6 +5586,70 @@
         ],
         "type": "object"
       },
+      "PlanWhere": {
+        "description": "Where a run's plan is written, and why.",
+        "properties": {
+          "choice": {
+            "description": "A one-off choice for this run: `mac`, `cloud` or empty.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          },
+          "folder": {
+            "description": "The plan folder on that machine, as `~/code`.",
+            "examples": [
+              "~/code"
+            ],
+            "type": "string"
+          },
+          "machine": {
+            "description": "The machine writing it, as its person named it.",
+            "examples": [
+              "MacBook Pro"
+            ],
+            "type": "string"
+          },
+          "on": {
+            "description": "`mac` (the assignee's own machine), `cloud`, or empty before it is\ndecided.",
+            "examples": [
+              "mac"
+            ],
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why: `mac_setting`, `chose_mac`, `chose_cloud`, `setting_off`,\n`not_local`, `mac_offline`, `mac_busy`, `mac_not_ready` or\n`mac_stopped`.",
+            "examples": [
+              "mac_setting"
+            ],
+            "type": "string"
+          },
+          "reason_words": {
+            "description": "The reason in a few words.",
+            "examples": [
+              "Plan on this Mac too is on"
+            ],
+            "type": "string"
+          },
+          "state": {
+            "description": "`waiting` (for the machine), `running`, `done`, or empty.",
+            "examples": [
+              "running"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "on",
+          "reason",
+          "reason_words",
+          "machine",
+          "folder",
+          "choice",
+          "state"
+        ],
+        "type": "object"
+      },
       "PlanWithTasks": {
         "allOf": [
           {
@@ -7843,6 +7907,10 @@
               }
             ]
           },
+          "models": {
+            "$ref": "#/components/schemas/RunModels",
+            "description": "Which models planned and coded the run."
+          },
           "no_change": {
             "oneOf": [
               {
@@ -7900,6 +7968,10 @@
               "array",
               "null"
             ]
+          },
+          "plan_where": {
+            "$ref": "#/components/schemas/PlanWhere",
+            "description": "Where the run's plan is written (CoderHelm's cloud or the\nassignee's own machine), and why."
           },
           "policy_approval": {
             "description": "The approval card that timed out, when one did.",
@@ -8237,7 +8309,9 @@
           "sign_in_prompts",
           "questions",
           "answers",
-          "trigger"
+          "trigger",
+          "models",
+          "plan_where"
         ],
         "type": "object"
       },
@@ -8933,6 +9007,46 @@
           "text",
           "next",
           "needs_person"
+        ],
+        "type": "object"
+      },
+      "RunModels": {
+        "description": "Which models a run's plan and code ran on, and why when one isn't the\nmodel asked for. Each empty until known.",
+        "properties": {
+          "code_model_note": {
+            "description": "Why the code ran on another model than the one set.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          },
+          "coded_with": {
+            "description": "The model that wrote the code.",
+            "examples": [
+              "claude-opus-5-5"
+            ],
+            "type": "string"
+          },
+          "plan_model_note": {
+            "description": "Why the plan ran on another model than the one set, in a sentence.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          },
+          "planned_with": {
+            "description": "The model that wrote the plan, such as `claude-opus-5-5`.",
+            "examples": [
+              "claude-opus-5-5"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "planned_with",
+          "plan_model_note",
+          "coded_with",
+          "code_model_note"
         ],
         "type": "object"
       },

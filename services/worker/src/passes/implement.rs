@@ -1090,6 +1090,10 @@ pub async fn run(
         None => None,
     };
     let model_id = provider.implement_model_for(chosen_model.as_deref(), complexity);
+    // The run page says which model coded.
+    if let Some(rid) = run_id {
+        record_coded_with(state, &msg.team_id, rid, model_id, "").await;
+    }
     let opts = llm::ConverseOptions {
         max_turns: match complexity {
             "simple" => 40,
@@ -5851,4 +5855,20 @@ mod log_outcome_tests {
             OutcomeStatus::Ok
         );
     }
+}
+
+/// Records which model wrote a run's code in the cloud, for the run page.
+async fn record_coded_with(state: &WorkerState, team: &str, run_id: &str, model: &str, note: &str) {
+    let _ = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", super::attr_s(team))
+        .key("run_id", super::attr_s(run_id))
+        .condition_expression("attribute_exists(run_id)")
+        .update_expression("SET coded_with = :m, code_model_note = :n")
+        .expression_attribute_values(":m", super::attr_s(model))
+        .expression_attribute_values(":n", super::attr_s(note))
+        .send()
+        .await;
 }
