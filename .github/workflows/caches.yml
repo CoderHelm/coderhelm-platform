@@ -8,7 +8,10 @@ name: Caches
 # saves it under main, with the same keys (shared-key, and the same CARGO_*
 # variables, which are part of the key). Nothing reads this workflow's
 # verdict, and it holds nothing: it runs after the deploy, and a newer one
-# cancels it.
+# cancels it. Its jobs run one or two at a time, never all at once: the
+# organization's runners are shared, and a burst of cache builds right after
+# a deploy kept the deploy's own release jobs and a person's beta waiting
+# for a runner.
 on:
   workflow_run:
     workflows: [Deploy]
@@ -34,10 +37,11 @@ jobs:
     name: Cache (clippy)
     # Only the deploy run a push to main of this repository started (a
     # fork's pull request from its own branch named main matches too).
+    needs: lambdas
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      !cancelled() && (github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_repository.full_name == github.repository)
+      github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -61,14 +65,16 @@ jobs:
 
   rust-test:
     name: Cache (tests, ${{ matrix.leg }})
+    needs: rust-lint
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      !cancelled() && (github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_repository.full_name == github.repository)
+      github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         include:
           - leg: common
@@ -106,10 +112,11 @@ jobs:
 
   install-e2e:
     name: Cache (runner install)
+    needs: rust-test
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      !cancelled() && (github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_repository.full_name == github.repository)
+      github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
