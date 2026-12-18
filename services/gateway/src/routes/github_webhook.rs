@@ -629,11 +629,15 @@ async fn handle_issue_event(
     }
     let issue = &payload["issue"];
     let repo = &payload["repository"];
+    // The issue's assignee as a member: the assignee rule and "Where work
+    // runs" read it.
+    let assignee_id = super::local_runs::member_of_github_issue(state, team_id, issue).await;
 
     let message = WorkerMessage::Ticket(TicketMessage {
         team_id: team_id.to_string(),
         installation_id,
         source: TicketSource::Github,
+        assignee_id,
         ticket_id: format!("GH-{}", issue["number"].as_u64().unwrap_or(0)),
         title: issue["title"].as_str().unwrap_or("").to_string(),
         body: issue["body"].as_str().unwrap_or("").to_string(),

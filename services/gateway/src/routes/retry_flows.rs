@@ -94,10 +94,18 @@ impl World {
     }
 
     async fn retry(&self) -> Result<String, StatusCode> {
+        self.retry_to(None).await
+    }
+
+    /// Retry with a person's choice of where it runs (`?where=`).
+    async fn retry_to(&self, to: Option<&str>) -> Result<String, StatusCode> {
         super::api::retry_run(
             State(self.state.clone()),
             Extension(self.claims()),
             Path(RUN.to_string()),
+            axum::extract::Query(super::api::RetryWhere {
+                run_where: to.map(str::to_string),
+            }),
         )
         .await
         .map(|r| r.0.status)
@@ -168,4 +176,46 @@ async fn retry_of_a_run_stopped_while_planning_starts_over() {
     assert_eq!(ticket.resume_from, None);
     assert!(raw.get("resume_from").is_none(), "{raw}");
     assert_eq!(w.status().await, "retried");
+}
+
+/// A Retry keeps the run's assignee (the assignee rule and "Where work
+/// runs" read it), and carries the person's choice for this one retry.
+#[tokio::test]
+async fn retry_keeps_the_assignee_and_carries_a_choice_of_where() {
+    let w = World::with_run_stopped_in("plan_review").await;
+    w.f.store.put(
+        "runs",
+        &[
+            ("team_id", json!(TEAM)),
+            ("run_id", json!(RUN)),
+            ("status", json!("failed")),
+            ("ticket_id", json!("GH-41")),
+            ("ticket_source", json!("github")),
+            ("title", json!("Add the card block")),
+            ("repo", json!("acme/site")),
+            ("installation_id", json!(4242)),
+            ("issue_number", json!(41)),
+            ("current_pass", json!("plan_review")),
+            ("assignee_id", json!("USER#dana")),
+        ],
+    );
+    assert_eq!(w.retry_to(Some("cloud")).await.as_deref(), Ok("retrying"));
+    let (_, ticket) = w.queued();
+    assert_eq!(ticket.assignee_id.as_deref(), Some("USER#dana"));
+    assert_eq!(ticket.route_override.as_deref(), Some("cloud"));
+}
+
+/// A machine nobody allowed team work on is refused, and nothing starts.
+#[tokio::test]
+async fn retry_to_a_machine_without_its_owners_consent_is_refused() {
+    let w = World::with_run_stopped_in("plan_review").await;
+    assert_eq!(
+        w.retry_to(Some("machine:dev-nowhere")).await,
+        Err(StatusCode::BAD_REQUEST)
+    );
+    assert!(w.f.store.sent().is_empty());
+    assert_eq!(
+        w.retry_to(Some("sideways")).await,
+        Err(StatusCode::BAD_REQUEST)
+    );
 }

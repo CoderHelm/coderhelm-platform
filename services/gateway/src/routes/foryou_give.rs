@@ -222,7 +222,9 @@ pub struct GiveBody {
     #[serde(default)]
     pub start_now: bool,
     /// Where this one ticket runs: `local` (its assignee's machine, only
-    /// the assignee may pick it) or `cloud`. Absent: the usual rule.
+    /// the assignee may pick it), `cloud`, or `machine:<device id>` (one
+    /// machine of the team: an admin's pick, or the machine's owner's, with
+    /// its owner's consent). Absent: the team's "Where work runs".
     #[serde(default, rename = "where")]
     pub run_where: Option<String>,
 }
@@ -239,10 +241,28 @@ pub async fn give(
     if body
         .run_where
         .as_deref()
-        .is_some_and(|w| !matches!(w, "local" | "cloud"))
+        .is_some_and(|w| !matches!(w, "local" | "cloud") && !w.starts_with("machine:"))
     {
-        return Err(refuse(StatusCode::BAD_REQUEST, "Where is local or cloud."));
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "Where is local, cloud, or machine:<machine id>.",
+        ));
     }
+    // One machine for this run: checked now (the giver's own ticket is
+    // assigned work).
+    let run_where = match body.run_where.as_deref() {
+        Some(w) => Some(
+            super::local_runs::where_for(
+                &state,
+                &claims,
+                w,
+                runner_api::team_work::WorkKind::Assigned,
+            )
+            .await
+            .map_err(|why| refuse(StatusCode::BAD_REQUEST, &why))?,
+        ),
+        None => None,
+    };
     let (_, account, r) = own_ticket(&state, &claims, &key).await?;
     // A run already working on it: nothing doubles.
     let busy = r.runs.iter().any(|i| {
@@ -352,7 +372,7 @@ pub async fn give(
     };
     // The one-off choice of where it runs, read when its Jira event starts
     // the run (the ticket is the giver's own: they are its assignee).
-    if let Some(w) = body.run_where.as_deref() {
+    if let Some(w) = run_where.as_deref() {
         super::local_runs::remember_give_route(&state, team, &key, &claims.sub, w).await;
     }
     // The run reads the order when it starts, which is after this.

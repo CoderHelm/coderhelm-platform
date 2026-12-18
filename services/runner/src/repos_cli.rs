@@ -176,6 +176,7 @@ pub const SCREEN_KEYS: &[(char, &str)] = &[
     ('d', "low-priority"),
     ('e', "teammate-items"),
     ('f', "notifications"),
+    ('g', "team-work"),
 ];
 
 impl Screen {
@@ -267,6 +268,15 @@ impl Screen {
                 "low-priority" => ch.low_priority = !ch.low_priority,
                 "teammate-items" => ch.accept_voyage_items = !ch.accept_voyage_items,
                 "notifications" => ch.notifications = !ch.notifications,
+                // Off or every kind here; `coderhelm settings set team-work
+                // security,alert` picks some.
+                "team-work" => {
+                    ch.team_work = if ch.team_work.is_empty() {
+                        runner_api::team_work::WorkKind::ALL.to_vec()
+                    } else {
+                        Vec::new()
+                    }
+                }
                 _ => {}
             }
             changed = true;
@@ -330,6 +340,12 @@ impl Screen {
                 screen_value(&self.choices, key)
             ));
         }
+        if !self.choices.team_work.is_empty() {
+            s.push_str(&format!(
+                "      Team work: {}\n",
+                runner_api::team_work::NOTICE
+            ));
+        }
         s
     }
 }
@@ -361,6 +377,11 @@ pub fn screen_value(c: &Choices, key: &str) -> String {
             }
         }
         "notifications" => yes(c.notifications).into(),
+        "team-work" => match choices::value_words(c, key).as_str() {
+            "off" => "no".into(),
+            "all" => "yes, every kind".into(),
+            v => format!("yes: {v}"),
+        },
         k => choices::value_words(c, k),
     }
 }
@@ -1039,6 +1060,16 @@ pub fn settings(args: &[String]) -> i32 {
                 }
                 n
             }
+            Kind::Kinds => {
+                println!("{}", runner_api::team_work::NOTICE);
+                let n = ask(
+                    "Which kinds? off, all, or some of: security, aws-vulnerability, alert, flaky-test, ci-and-review, maintenance, voyage, assigned, unassigned: ",
+                );
+                if n.is_empty() {
+                    continue;
+                }
+                n
+            }
         };
         let p = match choices::parse(set.key, &value) {
             Ok(p) => p,
@@ -1079,6 +1110,11 @@ pub fn settings_text(c: &Choices, link: &str) -> String {
             choices::value_words(c, set.key),
             screen_label(set.label, mac)
         ));
+    }
+    if c.team_work.is_empty() {
+        s.push_str("\nteam-work is off. On, an admin can route kinds of team work here (security fixes, alerts...), on your own Claude plan: coderhelm settings set team-work security,alert\n");
+    } else {
+        s.push_str(&format!("\nTeam work: {}\n", runner_api::team_work::NOTICE));
     }
     s.push_str("\nChange one: coderhelm settings set <setting> <value>, for example: coderhelm settings set keep-awake off\n");
     if !link.is_empty() {
@@ -1365,5 +1401,43 @@ mod tests {
         assert!(t.contains("  c  keep-awake      on"), "{t}");
         assert!(t.contains("teammate-items  ask"), "{t}");
         assert!(t.contains("coderhelm settings set keep-awake off"));
+        assert!(t.contains("team-work       off"), "{t}");
+        assert!(t.contains("on your own Claude plan"), "{t}");
+        let on = Choices {
+            team_work: vec![runner_api::team_work::WorkKind::Security],
+            ..Choices::default()
+        };
+        let t = settings_text(&on, "");
+        assert!(t.contains("team-work       security"), "{t}");
+        assert!(
+            t.contains("Team work: Team work an admin routes here"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn setup_shows_team_work_off_and_g_turns_it_on_with_its_notice() {
+        let rs = RunnerSettings {
+            choices: Choices::default(),
+            version: 0,
+            team_repos: vec![],
+            link: String::new(),
+        };
+        let mut sc = Screen::new(&rs, Vec::new(), true, 1);
+        let r = sc.render("Mac");
+        assert!(r.contains("Run team work here"), "{r}");
+        assert!(!r.contains("Team work: "), "{r}");
+        assert!(sc.take("g"));
+        assert_eq!(
+            sc.result().team_work.len(),
+            runner_api::team_work::WorkKind::ALL.len()
+        );
+        let r = sc.render("Mac");
+        assert!(
+            r.contains("yes, every kind") && r.contains("own Claude plan"),
+            "{r}"
+        );
+        assert!(sc.take("g"));
+        assert!(sc.result().team_work.is_empty());
     }
 }
