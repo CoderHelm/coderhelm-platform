@@ -304,6 +304,12 @@ pub struct Picture {
     /// one of them breaks a rule.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connected: Vec<crate::connected_access::Reach>,
+    /// Reads AWS refused this run's role, each with what grants it
+    /// (`aws_access::Need`, recorded by the run's AWS tools). An ask or a
+    /// hold for AWS access becomes the one plain question with a grant
+    /// button ([`aws_access_ask`]), never a list of IAM actions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aws_needs: Vec<crate::aws_access::Need>,
     /// The person who gave the ticket asked to approve the plan before any
     /// code (`common::foryou::Given::plan_first`): their name. The ask is
     /// theirs, so it is settled by rule, with no default and no deadline.
@@ -405,6 +411,11 @@ pub struct Question {
     pub default: String,
     /// After this many hours reversible work goes ahead with the default.
     pub deadline_hours: u32,
+    /// For AWS access a run was refused: what to grant, where. The run
+    /// page shows the question with a grant button that opens the access
+    /// page with it ticked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_grant: Option<crate::aws_access::Grant>,
 }
 
 impl Question {
@@ -421,6 +432,11 @@ impl Question {
     pub fn unanswered(&self) -> String {
         if self.person_only == PersonOnly::PlanApproval {
             return "You asked to see the plan first, so nothing is coded until you approve it."
+                .to_string();
+        }
+        if self.aws_grant.is_some() {
+            return "Once an AWS admin of the account applies the update, CoderHelm checks the \
+                    access again and the run carries on by itself."
                 .to_string();
         }
         if self.has_default() {
@@ -585,6 +601,7 @@ impl Judged {
             why: q.unanswered(),
             suggestions: q.options.clone(),
             checked: q.tried.clone(),
+            aws_grant: q.aws_grant.clone(),
             ..Default::default()
         })
     }
@@ -784,6 +801,15 @@ pub fn prompt(p: &Picture) -> String {
         s.push('\n');
     }
     s.push_str(&crate::connected_access::prompt_section(&p.connected));
+    if let Some(g) = crate::aws_access::Grant::of(&p.aws_needs) {
+        s.push_str(&format!(
+            "## AWS reads this run was refused\n{}\nIf the work depends on that read, ask for \
+             access (`person_only`: access): CoderHelm puts it to the person as that one \
+             question with a grant button, and the run carries on once it is granted. If it \
+             doesn't, proceed.\n\n",
+            g.question()
+        ));
+    }
     s.push_str(&format!("## Budget\n{}\n", p.budget.line()));
     s
 }
@@ -835,6 +861,7 @@ pub fn validate(p: &Picture, v: &Value) -> Result<Verdict, String> {
             }
             let options = list("options");
             if person_only == PersonOnly::Access
+                && p.aws_needs.is_empty()
                 && crate::aws_role_reads::is_install_grant(&format!(
                     "{question} {} {}",
                     tried.join(" "),
@@ -892,6 +919,7 @@ pub fn validate(p: &Picture, v: &Value) -> Result<Verdict, String> {
                 options,
                 default,
                 deadline_hours,
+                aws_grant: None,
             }))
         }
         "hold" => {
@@ -899,7 +927,7 @@ pub fn validate(p: &Picture, v: &Value) -> Result<Verdict, String> {
             if blocker.is_empty() {
                 return Err("a hold must name its blocker in `blocker`".into());
             }
-            if crate::aws_role_reads::is_install_grant(&blocker) {
+            if p.aws_needs.is_empty() && crate::aws_role_reads::is_install_grant(&blocker) {
                 return Err(install_level_rule());
             }
             if let Some(r) = crate::connected_access::asks_to_connect(&blocker, &p.connected) {
@@ -1008,11 +1036,18 @@ fn settled_by_rule(p: &Picture) -> Option<(Verdict, String)> {
                 ],
                 default: crate::foryou::PLAN_APPROVE.into(),
                 deadline_hours: 0,
+                aws_grant: None,
             }),
             format!(
                 "{} asked to approve the plan first",
                 p.plan_first_for.trim()
             ),
+        ));
+    }
+    if let Some(g) = plan_needs_aws(p) {
+        return Some((
+            Verdict::Ask(aws_access_ask(g)),
+            "an AWS read the step needs".into(),
         ));
     }
     if !p.cannot_proceed.trim().is_empty() {
@@ -1042,6 +1077,31 @@ fn settled_by_rule(p: &Picture) -> Option<(Verdict, String)> {
     None
 }
 
+/// A step asks for an AWS read its run was refused: the one plain question
+/// with a grant button, settled here. The planner's ask, however worded, is
+/// asked up front, before any code; any step's ask in the grant's own words
+/// (written by code: `aws_access::Grant::question`) is that grant.
+fn plan_needs_aws(p: &Picture) -> Option<crate::aws_access::Grant> {
+    if p.kind() != Kind::Ask {
+        return None;
+    }
+    let g = crate::aws_access::Grant::of(&p.aws_needs)?;
+    let q = p.question.as_ref()?;
+    let words = format!(
+        "{} {} {}",
+        q.question,
+        q.tried.join(" "),
+        q.options.join(" ")
+    );
+    if words.contains(&g.question()) {
+        return Some(g);
+    }
+    (p.step == "plan"
+        && (crate::aws_role_reads::is_install_grant(&words)
+            || crate::aws_role_reads::names_aws(&words, &g.labels())))
+    .then_some(g)
+}
+
 /// What the re-ask says when an answer asks a person for, or holds on, a
 /// read the team's AWS role lacks.
 fn install_level_rule() -> String {
@@ -1056,7 +1116,7 @@ fn install_level_rule() -> String {
 /// An ask for access, or a hold, that is a read the team's connected AWS
 /// role lacks: a proceed instead. A missing install permission is one
 /// install-level item (`aws_role_reads`), never a run's question or wait.
-fn install_level(v: &Verdict) -> Option<Verdict> {
+fn install_level(v: &Verdict, needs: &[crate::aws_access::Need]) -> Option<Verdict> {
     let words = match v {
         Verdict::Ask(q) if q.person_only == PersonOnly::Access => {
             format!(
@@ -1069,7 +1129,19 @@ fn install_level(v: &Verdict) -> Option<Verdict> {
         Verdict::Hold(h) => h.blocker.clone(),
         _ => return None,
     };
-    crate::aws_role_reads::is_install_grant(&words).then(|| Verdict::Proceed {
+    // An ask for AWS access while the run holds refused reads is that
+    // grant, however it is worded.
+    if let Some(g) = crate::aws_access::Grant::of(needs) {
+        if crate::aws_role_reads::is_install_grant(&words)
+            || crate::aws_role_reads::names_aws(&words, &g.labels())
+        {
+            return Some(Verdict::Ask(aws_access_ask(g)));
+        }
+    }
+    if !crate::aws_role_reads::is_install_grant(&words) {
+        return None;
+    }
+    Some(Verdict::Proceed {
         assumption: format!(
             "the reads CoderHelm's AWS role lacks are the install's setup item \"{}\", asked once \
              for the whole install {}; this run doesn't ask for them and goes on with what it \
@@ -1078,6 +1150,21 @@ fn install_level(v: &Verdict) -> Option<Verdict> {
             crate::github_grants::INSTALL_LEVEL
         ),
     })
+}
+
+/// The question for AWS access a run was refused: one plain sentence, a
+/// grant button and the export instead. Written by code, never by a model,
+/// so a person never reads a list of IAM actions.
+pub fn aws_access_ask(g: crate::aws_access::Grant) -> Question {
+    Question {
+        question: g.question(),
+        person_only: PersonOnly::Access,
+        tried: g.refused(),
+        options: vec![g.button(), crate::aws_access::EXPORT_OPTION.to_string()],
+        default: g.button(),
+        deadline_hours: 0,
+        aws_grant: Some(g),
+    }
 }
 
 /// An ask for access, or a hold, that asks a person to connect a system the
@@ -1109,8 +1196,10 @@ pub async fn judge<M: JudgeModel>(model: &M, picture: Picture) -> Judged {
     // Every answer, the model's, a rule's or the fallback's, passes the
     // install-level rule last.
     let connected = picture.connected.clone();
+    let aws_needs = picture.aws_needs.clone();
     let make = |verdict: Verdict, source: Source, replies| {
-        let (verdict, source) = match install_level(&verdict) {
+        let (verdict, source) = match install_level(&verdict, &aws_needs) {
+            Some(v @ Verdict::Ask(_)) => (v, Source::Rule("AWS access grant".into())),
             Some(v) => (v, Source::Rule("install-level item".into())),
             None => match already_connected(&verdict, &connected) {
                 Some(v) => (v, Source::Rule("already connected".into())),
@@ -1499,6 +1588,94 @@ mod tests {
         assert_eq!(j.source(), &Source::Rule("install-level item".into()));
         assert!(j.assumption().unwrap().contains("\"AWS role reads\""));
         assert!(crate::handback::HandBack::of_judged(&j).is_none());
+    }
+
+    fn api_gateway_need() -> Vec<crate::aws_access::Need> {
+        vec![crate::aws_access::need_for(
+            "123456789012",
+            "apigateway:GET",
+            "arn:aws:apigateway:us-east-1::/apis",
+        )
+        .unwrap()]
+    }
+
+    #[test]
+    fn a_plans_ask_for_a_refused_aws_read_is_the_grant_up_front_with_no_model_call() {
+        struct NoModel;
+        impl JudgeModel for NoModel {
+            async fn answer(&self, _: &str, _: &str, _: &Value) -> Result<Value, String> {
+                panic!("the model is never asked");
+            }
+        }
+        let needs = api_gateway_need();
+        let g = crate::aws_access::Grant::of(&needs).unwrap();
+        let mut p = Picture::new(Kind::Ask, "plan", "the planner asks before it can plan");
+        p.question = Some(ProposedQuestion {
+            question: g.question(),
+            tried: vec![],
+            options: vec![],
+        });
+        p.aws_needs = needs.clone();
+        let j = run(judge(&NoModel, p.clone()));
+        let q = j.question().unwrap();
+        assert_eq!(q.question, g.question());
+        assert!(q.aws_grant.is_some());
+        // Settled by rule, never by the model (the grant rule names it).
+        assert_eq!(j.source(), &Source::Rule("AWS access grant".into()));
+        // A plan question about something else is the model's to judge.
+        p.question = Some(ProposedQuestion {
+            question: "Which checkout page should change, the old or the new one?".into(),
+            tried: vec!["read the ticket".into()],
+            options: vec![],
+        });
+        assert!(plan_needs_aws(&p).is_none());
+        // Without a refused read there is nothing to grant.
+        p.question = Some(ProposedQuestion {
+            question: g.question(),
+            tried: vec![],
+            options: vec![],
+        });
+        p.aws_needs.clear();
+        assert!(plan_needs_aws(&p).is_none());
+    }
+
+    #[test]
+    fn any_steps_ask_or_hold_for_a_refused_aws_read_becomes_the_grant_however_worded() {
+        // The model words it its own way, with no role words: still the grant.
+        let ask = json!({"verdict":"ask","assumption":"","person_only":"access",
+            "question":"Can someone let us read API Gateway in that account?",
+            "tried":["listed the HTTP APIs: refused"],
+            "options":["Allow it","Skip"],"default":"Allow it","deadline_hours":4,
+            "blocker":"","evidence":[],"category":"","location":""});
+        for step in ["implement", "review", "feedback", "run_guard"] {
+            let mut p = Picture::new(Kind::Ask, step, "needs the routes");
+            p.aws_needs = api_gateway_need();
+            let j = run(judge(&Recorded::new(vec![Ok(ask.clone())]), p));
+            let q = j
+                .question()
+                .unwrap_or_else(|| panic!("{step}: {:?}", j.verdict()));
+            assert!(q.aws_grant.is_some(), "{step}");
+            assert!(q
+                .question
+                .contains("read API Gateway in account 123456789012"));
+            assert_eq!(j.source(), &Source::Rule("AWS access grant".into()));
+        }
+        // The judge is told what was refused and how it is asked.
+        let mut p = picture(Kind::Ask);
+        assert!(!prompt(&p).contains("## AWS reads this run was refused"));
+        p.aws_needs = api_gateway_need();
+        let text = prompt(&p);
+        assert!(text.contains("## AWS reads this run was refused"));
+        assert!(text.contains("grant button"));
+        // An access ask about another system stays as it was.
+        let other = json!({"verdict":"ask","assumption":"","person_only":"access",
+            "question":"Add the staging API key to the sandbox secrets?","tried":["read the ticket"],
+            "options":["Add it","Skip the staging check"],"default":"Add it","deadline_hours":4,
+            "blocker":"","evidence":[],"category":"","location":""});
+        let mut p = picture(Kind::Ask);
+        p.aws_needs = api_gateway_need();
+        let j = run(judge(&Recorded::new(vec![Ok(other)]), p));
+        assert!(j.question().unwrap().aws_grant.is_none());
     }
 
     #[test]

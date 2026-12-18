@@ -38,6 +38,7 @@ order: 11
 - Each function has its own role with only the tables, queues, keys and actions it uses.
 - The build sandbox runs a repository's own build scripts, which are untrusted: its CodeBuild role can only read and write one bucket of short-lived source tarballs and write its logs. No GitHub token, no tables, no KMS.
 - Roles in teams' AWS accounts are assumed only by name (`CoderHelmLogReader`, `CoderhelmReadOnly*`) and with an external id. Every read they have is declared in one template, `coderhelm-log-reader.yaml`, as named groups a stack parameter switches on (see [Integrations](./integrations.md#connected-aws-accounts)), and a release reaches a team's role only through the one-click update an AWS admin of that account creates: CoderHelm can't widen a team's role by itself. The one exception is `CoderHelmLogReader` in a one-stack install's own account, which the access stack an AWS admin applied brings up to each release's read-only groups ([The reader update](#the-reader-update)). The WAF log group's one write is `s3:PutObject` for Athena query results, only under the results location the stack names and denied everywhere else; its `kms:Decrypt` is on the named key, only through S3. Roles named `CoderhelmReadOnly` were made by an older setup script; CoderHelm moves data sources off them once the stack's role reads them, and never changes them. When the data is in the install's own account, see the exception in [The permissions boundary](#the-permissions-boundary).
+- What else a team lets CoderHelm read in its account (its AWS access page) is one more template, `coderhelm-aws-access.yaml`, and again only an AWS admin of that account applies it: CoderHelm saves the choice and shows the exact policy diff, and never holds IAM write permission. Its managed policies (`CoderHelmAwsAccess-<role>`, `CoderHelmAwsAccessAdded-<role>`, `CoderHelmAwsAccessGuard-<role>`) are read-only by construction, twice: the page refuses any action AWS's service authorization reference doesn't mark as list or read, any action that doesn't start with a read verb, data-plane reads and secret values; and the template's parameters only accept `List`, `Get`, `Describe`, `BatchGet`, `BatchDescribe`, `Search`, `Lookup` and `View` actions, never an S3 one (object reads come only from buckets the team names). The guard policy always denies reading secret values whatever else allows it: Secrets Manager values (but the read-only database user's own `coderhelm-readonly-*`), Systems Manager parameter values (but AWS's public `/aws/service/*`), API Gateway API keys, Windows passwords and user data, registry and STS tokens, Cognito client secrets, AppSync keys, Glue connection passwords, DynamoDB items, Kinesis records and SQS messages. The stack only adds policies; it never changes the role, its trust policy or its other policies, including a hand-made `CoderhelmReadOnly` role a team adopts. What a run reads with it is redacted (fields named like environments, passwords, secrets, tokens, keys or user data) and listed on the run's Activity tab.
 - An install made with Launch Stack holds no broad standing rights in your account: see [What an install can do in your account](#what-an-install-can-do-in-your-account).
 
 ## What an install can do in your account
@@ -309,6 +310,7 @@ AWS Security Hub checks an install against AWS's best practices. This is what ea
 | Cognito.3, Cognito.6 | Passwords need 8 characters with an upper-case and a lower-case letter, a digit and a symbol. Temporary passwords last 7 days. The user pool has deletion protection, which follows **KeepDataOnDelete** like the tables. |
 | Lambda.2 | Every function runs on a supported runtime (the MCP proxy on Node.js 22). |
 | SES.3 | The install's SES configuration set sends only over TLS: a receiving server that can't do TLS gets no mail. |
+| APIGateway.8 | Every route that takes a credential has an authorizer. `/api/*` and `/mcp` call a Lambda authorizer, the gateway's own binary (`coderhelm-<name>-authorizer`). It lets a request through only when it carries a credential this install issued: a session, stream, runner, run or MCP token signed with the install's signing key, or an API or knowledge key whose hash is on record. Anything else gets API Gateway's 403 before the gateway runs. The gateway still checks the rest as before (expiry, a revoked key, an ended session, single sign-on, the role's access), so an expired session still gets the gateway's 401 and the dashboard signs in again. Two routes let a request with no credential at all go on to the gateway's 401: `GET /api/me`, which the dashboard and the health checks read, and `/mcp`, whose 401 tells MCP clients where to sign in. A credential there that isn't the install's is still refused. The GitHub, Stripe, relay and SNS webhooks call the same function: API Gateway answers 401 when the sender's signature header is missing, and the function refuses one that isn't well formed. The gateway checks the signature itself, as before. CI's calls (`/webhooks/ci/*`) go through API Gateway's JWT authorizer for GitHub Actions OIDC tokens (issuer and audience `coderhelm`). The routes and their authorization are one table, `services/gateway/api-routes.json`. |
 
 The log bucket uses SSE-S3 and has ACLs enabled with the bucket owner preferred: S3 log delivery can't write to an SSE-KMS bucket, and CloudFront's standard logging writes with an ACL. The install still owns every object, and the bucket blocks all public access. It is deleted with the stack: writes are refused first, then it is emptied.
 
@@ -319,6 +321,7 @@ Mark these as accepted in Security Hub (workflow status **Suppressed**, with the
 | Control | Resource | Why it stays |
 |---|---|---|
 | APIGateway.9 | The HTTP API's `$default` stage | Every request to the API comes through the install's CloudFront, whose standard logs record each one (CloudFront.5). Access logs on the stage itself need `logs:CreateLogDelivery` and `logs:PutResourcePolicy` on all resources, which the install's deploy role deliberately doesn't have, so an update could never turn them on. |
+| APIGateway.8 | The routes in [Routes that stay public](#routes-that-stay-public) | Each is public by design, for the reason given there. Security Hub passes a route only when it names an authorization type; an authorizer on these would have to let every request through, or would break the callers (a sign-in, a link in an email, an OAuth client, a runner that has no token yet, a webhook sender that signs only some requests). |
 | CloudFront.4 | The distribution | Origin failover needs a second copy of each origin in another region. The API and the functions run in one region, and failover covers only GET, HEAD and OPTIONS. |
 | CloudFront.6 | The distribution | AWS WAF is billed per web ACL, per rule and per request, and the boundary doesn't let an install create one. Every API route checks a session, a signed webhook or a stream token, and the HTTP API throttles each stage. Attach your own web ACL to the distribution if your account requires one. |
 | CloudFront.17 | The distribution | Trusted key groups are for signed URLs and cookies. CoderHelm serves nothing private through CloudFront that way: the dashboard is public static files, and everything else checks its own session or signature. |
@@ -335,6 +338,41 @@ Mark these as accepted in Security Hub (workflow status **Suppressed**, with the
 | CloudFormation.3 | `coderhelm-<name>`, `coderhelm-<name>-access`, `CoderHelmLogReader*` | Uninstalling is deleting the stack. To protect it, turn termination protection on: `aws cloudformation update-termination-protection --enable-termination-protection --stack-name coderhelm-<name>`. Updates still apply. Turn it off with `--no-enable-termination-protection` before you uninstall. |
 | CloudFormation.4 | `coderhelm-<name>-access`, `CoderHelmLogReader*` | An AWS admin creates these with their own permissions, because they write IAM roles and policies. A service role would need the same IAM permissions. The main stack `coderhelm-<name>` has its service role, the deploy role. |
 | KMS.3 | Keys of an install already uninstalled | An uninstall with **KeepDataOnDelete** `false` schedules the install's keys for deletion after 7 days, on purpose. The finding goes away when they are deleted. |
+
+
+#### Routes that stay public
+
+API Gateway authorizes nothing on these routes (Security Hub APIGateway.8 still lists them; mark them accepted with this reason). Each checks its own credential in the gateway, as the reason says, and every one of them is rate limited by the stage's throttling.
+
+| Route | Why it is public |
+|---|---|
+| `POST /api/runner/enrol/start` | The runner's device sign-in starts here, before it has any credential (OAuth device authorization). |
+| `POST /api/runner/enrol/token` | The runner trades its device code, in the body, for its first token. |
+| `POST /api/runner/token/refresh` | The runner trades its refresh token, in the body, for a new token once the old one has expired. |
+| `GET /api/runner/install.sh` | The runner's install script, fetched by curl before anything is installed. |
+| `POST /api/knowledge/bedrock-setup/report` | The Bedrock export stack reports back with the one-time token Set up in AWS made, in the body; the gateway checks it. |
+| `GET /api/setup/status` | The install guide reads setup progress before anyone has an account (ids and statuses only, and only until the first person signs up). Self-hosted installs only. |
+| `GET /api/setup/github/callback` | Where GitHub's app manifest flow returns during setup, before anyone has an account; the gateway checks the setup state. Self-hosted installs only. |
+| `GET /api/setup/hybrid` | The install guide's hybrid step, only until the first person signs up. Self-hosted installs only. |
+| `POST /api/setup/hybrid/{proxy+}` | The install guide's hybrid steps, with the install's one-time setup token, only until the first person signs up. Self-hosted installs only. |
+| `POST /api/install-progress` | The hosted install guide starts a progress record before any install exists. Hosted deployment only. |
+| `PUT /api/install-progress/{id}` | A new install's stack reports its progress with the record's key, in the body. Hosted deployment only. |
+| `POST /api/install-progress/{id}/read` | The install guide reads its progress with the record's key, in the body. Hosted deployment only. |
+| `POST /api/telemetry/ping` | Opt-in pings from self-hosted installers: no account and no credential by design, a fixed set of non-identifying fields. Hosted deployment only. |
+| `OPTIONS /mcp` | CORS preflight for browser-based MCP clients: browsers send preflights without credentials. |
+| `GET, OPTIONS /.well-known/{proxy+}` | OAuth discovery documents (RFC 8414, RFC 9728): MCP clients read them before they have a token. |
+| `GET, POST, OPTIONS /oauth/{proxy+}` | OAuth's own endpoints (register, authorize, token, revoke): the client's credentials travel in the request as the protocol defines, and the gateway checks them. |
+| `GET, POST /auth/{proxy+}` | Signing in: these routes are how a person gets a session. |
+| `GET, POST /email/{proxy+}` | Links in emails, opened in a browser: the signed token in the link is the credential, and a bad or expired link must answer with a page, not an API refusal. |
+| `GET /openapi.json` | The public API's OpenAPI document. |
+| `GET /integrations/mcp-client.json` | This install's OAuth client metadata document, fetched by MCP servers' sign-in. |
+| `POST /integrations/jira/forge-register` | The Jira app registers its links; its secret is in the body and the gateway checks it against the team's Jira setup. |
+| `POST /webhooks/jira/{proxy+}` | Jira's webhooks: the secret token in the address is the credential, and a signature is sent only when the team set a webhook secret, so no header can be required. |
+| `POST /webhooks/jira` | The Jira app's events: what identifies the team is in the body, checked against the team's Jira setup. |
+| `POST /webhooks/knowledge/{proxy+}` | Knowledge sources: the secret token in the address is the credential; Notion's first verification request carries no signature, so no header can be required. |
+| `GET /webhooks/relay/proof` | CoderHelm's hosted side asks the install to prove it holds its relay key; the answer is the proof, so the question needs no credential. |
+| `GET, POST, PUT, DELETE /hybrid/{proxy+}` | What self-hosted installs call, each request signed with the install's registration secret (checked over the full path and body by the gateway), and the fallback page for unclaimed names. Hosted deployment only. |
+| `OPTIONS /{proxy+}` | CORS preflights for the separately served dashboard; browsers send preflights without credentials. Hosted deployment only. |
 
 ## Reporting a problem
 

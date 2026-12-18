@@ -91,9 +91,48 @@ pub struct AwsAccount {
     /// stored here): an update keeps the role able to query them.
     pub database_clusters: Vec<String>,
     pub warehouses: Vec<String>,
+    /// What the team chose on the account's AWS access page (stored:
+    /// `access`, JSON): the scopes, named buckets and added statements its
+    /// access stack should hold (`aws_access`).
+    pub access: crate::aws_access::Access,
+    /// What the account's access stack held when last read (stored:
+    /// `access_applied`); `None` when no stack was found.
+    pub access_applied: Option<crate::aws_access::Access>,
+    /// When the stack was last read (RFC 3339) and its CloudFormation
+    /// status (`CREATE_COMPLETE`, ...; empty: none found).
+    pub access_checked_at: String,
+    pub access_stack_status: String,
 }
 
 impl AwsAccount {
+    /// The role the access stack adds its policies to: the one the team
+    /// adopted, or the role the account connects with.
+    pub fn access_role(&self) -> String {
+        if !self.access.role.is_empty() {
+            return self.access.role.clone();
+        }
+        self.role_arn
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// The choice differs from what the stack holds: an update is waiting
+    /// for the account's admin.
+    pub fn access_pending(&self) -> bool {
+        let applied = self.access_applied.clone().unwrap_or_default();
+        let norm = |a: &crate::aws_access::Access| {
+            let mut a = a.clone();
+            a.role.clear();
+            for c in a.custom.iter_mut() {
+                c.note.clear();
+            }
+            a
+        };
+        norm(&self.access) != norm(&applied)
+    }
+
     /// What the team chose for the role here.
     pub fn chosen(&self) -> crate::log_reader::Chosen<'_> {
         let c = crate::log_reader::Chosen::new(&self.knowledge_bases, &self.import_buckets)
@@ -200,6 +239,17 @@ impl AwsAccount {
             waf_log_key: s(item, "waf_log_key"),
             database_clusters: Vec::new(),
             warehouses: Vec::new(),
+            access: item
+                .get("access")
+                .and_then(|v| v.as_s().ok())
+                .and_then(|j| serde_json::from_str(j).ok())
+                .unwrap_or_default(),
+            access_applied: item
+                .get("access_applied")
+                .and_then(|v| v.as_s().ok())
+                .and_then(|j| serde_json::from_str(j).ok()),
+            access_checked_at: s(item, "access_checked_at"),
+            access_stack_status: s(item, "access_stack_status"),
             permissions,
             abilities: Abilities {
                 checked_at: s(item, "abilities_checked_at"),
@@ -393,6 +443,14 @@ impl AwsAccount {
                 "missing": self.infra_missing(),
             },
             "permissions": self.permissions.as_ref().map(|p| p.view_with(false, &crate::public_urls::log_reader_template_url(), &self.chosen())),
+            "access": {
+                "scopes": self.access.scopes,
+                "buckets": self.access.buckets.len(),
+                "added": self.access.custom.len(),
+                "role": self.access_role(),
+                "applied": self.access_applied.is_some(),
+                "pending": self.access_pending(),
+            },
         })
     }
 
@@ -546,6 +604,68 @@ pub async fn save_waf_logs(
         .await
         .map(|_| ())
         .map_err(|e| format!("save waf log settings: {e}"))
+}
+
+/// Saves what the team chose on the account's AWS access page, only while
+/// the account is still connected.
+pub async fn save_access(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team_id: &str,
+    account: &str,
+    access: &crate::aws_access::Access,
+) -> Result<(), String> {
+    let j = serde_json::to_string(access).map_err(|e| e.to_string())?;
+    dynamo
+        .update_item()
+        .table_name(table)
+        .key("pk", av_s(team_id))
+        .key("sk", av_s(&format!("{PREFIX}{account}")))
+        .condition_expression("attribute_exists(pk)")
+        .update_expression("SET access = :j")
+        .expression_attribute_values(":j", av_s(&j))
+        .send()
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("save aws access: {e}"))
+}
+
+/// Saves what the account's access stack held when read (`None`: no
+/// stack), with its status and when.
+pub async fn save_access_applied(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team_id: &str,
+    account: &str,
+    applied: Option<&crate::aws_access::Access>,
+    status: &str,
+    now: &str,
+) -> Result<(), String> {
+    let mut req = dynamo
+        .update_item()
+        .table_name(table)
+        .key("pk", av_s(team_id))
+        .key("sk", av_s(&format!("{PREFIX}{account}")))
+        .condition_expression("attribute_exists(pk)")
+        .expression_attribute_values(":t", av_s(now))
+        .expression_attribute_values(":st", av_s(status));
+    req = match applied {
+        Some(a) => req
+            .update_expression(
+                "SET access_applied = :a, access_checked_at = :t, access_stack_status = :st",
+            )
+            .expression_attribute_values(
+                ":a",
+                av_s(&serde_json::to_string(a).map_err(|e| e.to_string())?),
+            ),
+        None => req.update_expression(
+            "SET access_checked_at = :t, access_stack_status = :st REMOVE access_applied",
+        ),
+    };
+    req.send()
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("save aws access stack: {e}"))
 }
 
 /// Writes only the ability fields, and only while the account is still
