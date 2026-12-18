@@ -986,3 +986,175 @@ async fn with_notifications_off_on_every_machine_each_moment_is_emailed_at_once(
     assert!(told.desktop && !told.email, "{told:?}");
     assert_eq!(f.store.emails().len(), 2);
 }
+
+async fn open_settings(state: &Arc<AppState>, device_id: &str) -> Value {
+    let (s, v) = read(
+        dash::notify_open_settings(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+            Json(runner_api::notify::OpenSettingsRequest {
+                device_id: device_id.into(),
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v
+}
+
+/// A Mac whose heartbeat says macOS keeps CoderHelm's notifications off:
+/// the Desktop app row says "Off in macOS" with the Mac's name, "Send a
+/// test" says so instead of sending into nothing, and "Open settings on my
+/// Mac" reaches only that Mac, which opens System Settings and says so.
+/// Once its heartbeat says allowed, the row clears and the test goes. A
+/// runner too old to open settings is told to update, never sent it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn off_in_macos_says_so_and_open_settings_reaches_only_that_mac() {
+    let (_f, state) = setup().await;
+    let (mac, _, mac_id) = enrol(&state, "Priya's MacBook").await;
+    let (mini, _, mini_id) = enrol(&state, "Priya's Mac mini").await;
+    let beat_with = |permission: &str, can: bool, acks: Vec<NoticeAck>| {
+        let mut req = beat();
+        req.runner_version = "0.1.5".into();
+        req.wait_secs = 0;
+        req.acks = acks;
+        req.can = if can {
+            vec![runner_api::notify::CAN_OPEN_NOTIFY_SETTINGS.to_string()]
+        } else {
+            vec![]
+        };
+        let off = permission == runner_api::notify::PERMISSION_DENIED;
+        req.desktop = Some(DesktopHealth {
+            ok: !off,
+            reason: if off {
+                "Notifications are off for CoderHelm on this Mac: open System Settings > Notifications > CoderHelm and turn on Allow notifications.".into()
+            } else {
+                String::new()
+            },
+            tool: "helper".into(),
+            clickable: true,
+            permission: permission.into(),
+        });
+        req
+    };
+    // The MacBook: off in macOS. The mini: an older runner, its
+    // permission not known.
+    let (s, v) = poll(&state, &mac, beat_with("denied", true, vec![])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, _) = poll(&state, &mini, beat_with("", false, vec![])).await;
+    assert_eq!(s, StatusCode::OK);
+
+    let row = desktop_health_row(&state).await;
+    let off = row["off_in_macos"]
+        .as_array()
+        .expect("off_in_macos")
+        .clone();
+    assert_eq!(off.len(), 1, "{row}");
+    assert_eq!(off[0]["name"], "Priya's MacBook");
+    assert_eq!(off[0]["device_id"], mac_id.as_str());
+    assert_eq!(off[0]["permission"], "denied");
+    assert_eq!(off[0]["can_open"], true);
+    assert_eq!(off[0]["online"], true);
+
+    // The mini still shows them (as far as anyone knows): the test goes.
+    let v = desktop_test(&state, PRIYA).await;
+    assert_eq!(v["sent"], true, "{v}");
+
+    // Open settings: only the MacBook gets it.
+    let v = open_settings(&state, "").await;
+    assert_eq!(v["sent"], true, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    assert!(id.starts_with("settings:"), "{v}");
+    assert!(
+        v["line"]
+            .as_str()
+            .unwrap()
+            .starts_with("Opening System Settings on Priya's MacBook"),
+        "{v}"
+    );
+    let (_, v) = poll(&state, &mini, beat_with("", false, vec![])).await;
+    let got: Vec<Notice> = serde_json::from_value(v["notices"].clone()).unwrap();
+    assert!(
+        got.iter()
+            .all(|n| n.kind != runner_api::notify::OPEN_SETTINGS_KIND),
+        "{got:?}"
+    );
+    let (_, v) = poll(&state, &mac, beat_with("denied", true, vec![])).await;
+    let got: Vec<Notice> = serde_json::from_value(v["notices"].clone()).unwrap();
+    let settings: Vec<&Notice> = got
+        .iter()
+        .filter(|n| n.kind == runner_api::notify::OPEN_SETTINGS_KIND)
+        .collect();
+    assert_eq!(settings.len(), 1, "{got:?}");
+    assert_eq!(settings[0].id, id);
+    let st = test_status(&state, &id).await;
+    assert_eq!(st["machines"].as_array().unwrap().len(), 1, "{st}");
+    assert_eq!(st["machines"][0]["state"], "taken", "{st}");
+    let (s, _) = poll(
+        &state,
+        &mac,
+        beat_with(
+            "denied",
+            true,
+            vec![NoticeAck {
+                id: id.clone(),
+                shown: true,
+                reason: String::new(),
+                via: runner_api::notify::VIA_SETTINGS.into(),
+            }],
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let st = test_status(&state, &id).await;
+    assert_eq!(st["done"], true, "{st}");
+    assert_eq!(st["machines"][0]["state"], "delivered", "{st}");
+    // Opening settings is no notification: the row still says what macOS
+    // does, not "delivered".
+    let row = desktop_health_row(&state).await;
+    assert_eq!(row["off_in_macos"][0]["name"], "Priya's MacBook", "{row}");
+
+    // The person switched it on: the next heartbeat clears the row.
+    let (s, _) = poll(&state, &mac, beat_with("allowed", true, vec![])).await;
+    assert_eq!(s, StatusCode::OK);
+    let row = desktop_health_row(&state).await;
+    assert!(row.get("off_in_macos").is_none(), "{row}");
+
+    // The mini's runner can't open settings: told to update, never sent.
+    let v = open_settings(&state, &mini_id).await;
+    assert_eq!(v["sent"], false, "{v}");
+    assert!(
+        v["line"]
+            .as_str()
+            .unwrap()
+            .contains("run coderhelm update there"),
+        "{v}"
+    );
+}
+
+/// Every Mac off in macOS: "Send a test" says so and sends nothing, so the
+/// page never sits on "Sending..." for a notification macOS won't show.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_test_to_macs_that_are_all_off_in_macos_is_not_sent() {
+    let (_f, state) = setup().await;
+    let (mac, _, _) = enrol(&state, "Priya's MacBook").await;
+    let mut req = beat();
+    req.wait_secs = 0;
+    req.desktop = Some(DesktopHealth {
+        ok: true,
+        tool: "helper".into(),
+        clickable: true,
+        permission: runner_api::notify::PERMISSION_NOT_ASKED.into(),
+        ..Default::default()
+    });
+    let (s, _) = poll(&state, &mac, req).await;
+    assert_eq!(s, StatusCode::OK);
+    let v = desktop_test(&state, PRIYA).await;
+    assert_eq!(v["sent"], false, "{v}");
+    assert_eq!(
+        v["line"],
+        common::local_runs::send::off_line("Priya's MacBook").as_str(),
+        "{v}"
+    );
+}

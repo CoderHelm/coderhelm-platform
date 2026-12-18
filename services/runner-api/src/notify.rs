@@ -385,7 +385,7 @@ pub struct NoticeAck {
 /// drops them silently when Script Editor or terminal-notifier isn't
 /// allowed), so their "shown" is only "handed to the system".
 pub fn confirmed_via(via: &str) -> bool {
-    matches!(via, "helper" | "notify-send" | "test-stub")
+    matches!(via, "helper" | "notify-send" | "test-stub" | VIA_SETTINGS)
 }
 
 /// Whether this machine can show notifications, as far as the runner can
@@ -405,6 +405,49 @@ pub struct DesktopHealth {
     /// A click opens the run (false with `osascript`).
     #[serde(default)]
     pub clickable: bool,
+    /// What macOS says about CoderHelm's notifications, read from the
+    /// helper (a runner from 0.1.5 on, on a Mac with the helper):
+    /// [`PERMISSION_ALLOWED`], [`PERMISSION_DENIED`],
+    /// [`PERMISSION_NOT_ASKED`] or [`PERMISSION_BANNERS_OFF`]. Empty: not
+    /// known (Linux, an older runner, no helper).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub permission: String,
+}
+
+/// macOS shows CoderHelm's notifications.
+pub const PERMISSION_ALLOWED: &str = "allowed";
+/// The person (or macOS, for them) said no: macOS won't ask again, only
+/// System Settings turns them on.
+pub const PERMISSION_DENIED: &str = "denied";
+/// macOS hasn't asked yet.
+pub const PERMISSION_NOT_ASKED: &str = "not_asked";
+/// Allowed, but the banner style is None: they only collect in
+/// Notification Center.
+pub const PERMISSION_BANNERS_OFF: &str = "banners_off";
+
+/// A runner that names this in its poll's `can` opens System Settings at
+/// CoderHelm's notifications when it gets a notice of
+/// [`OPEN_SETTINGS_KIND`] (the dashboard's "Open settings on my Mac").
+pub const CAN_OPEN_NOTIFY_SETTINGS: &str = "open_notify_settings";
+
+/// The notice kind that asks one machine to open System Settings at
+/// CoderHelm's notifications. Shown nowhere: the machine opens the pane
+/// and acknowledges it.
+pub const OPEN_SETTINGS_KIND: &str = "open_settings";
+
+/// What the runner's acknowledgement of [`OPEN_SETTINGS_KIND`] names as
+/// its `via`.
+pub const VIA_SETTINGS: &str = "settings";
+
+impl DesktopHealth {
+    /// macOS keeps CoderHelm's notifications from showing: off, or never
+    /// asked.
+    pub fn off_in_macos(&self) -> bool {
+        matches!(
+            self.permission.as_str(),
+            PERMISSION_DENIED | PERMISSION_NOT_ASKED
+        )
+    }
 }
 
 /// The person's notification choices a machine follows for its own
@@ -462,6 +505,40 @@ pub struct ChannelHealth {
     /// line ("Run coderhelm update on Dana's MacBook").
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fix: String,
+    /// Desktop: the person's Macs where macOS keeps CoderHelm's
+    /// notifications from showing (their last heartbeat's permission).
+    /// "Send a test" waits until they are on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off_in_macos: Vec<MacOff>,
+}
+
+/// A Mac where macOS keeps CoderHelm's notifications from showing.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct MacOff {
+    pub device_id: String,
+    pub name: String,
+    /// [`PERMISSION_DENIED`] or [`PERMISSION_NOT_ASKED`].
+    pub permission: String,
+    /// Its runner opens System Settings when asked
+    /// (`POST /api/local-runs/notifications/open-settings`).
+    #[serde(default)]
+    pub can_open: bool,
+    /// It polled in the last two minutes: a request reaches it now.
+    #[serde(default)]
+    pub online: bool,
+}
+
+/// `POST /api/local-runs/notifications/open-settings`: asks a Mac to open
+/// System Settings at CoderHelm's notifications. Followed like a desktop
+/// test (`GET /api/local-runs/notifications/test/{id}`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct OpenSettingsRequest {
+    /// The Mac ([`MacOff::device_id`]); empty: the person's one Mac with
+    /// notifications off.
+    #[serde(default)]
+    pub device_id: String,
 }
 
 /// `GET /api/local-runs/notifications/health`.
@@ -604,8 +681,11 @@ pub struct TestMachine {
     pub via: String,
 }
 
-/// How long a desktop test waits for the machines' answers.
-pub const TEST_WAIT_SECS: i64 = 60;
+/// How long a desktop test waits for the machines' answers: a machine that
+/// is on takes a notice within a second or two of its long poll, and the
+/// helper answers within a few more, so the page has a clear result
+/// within about 15 seconds, never a "Sending..." that sits.
+pub const TEST_WAIT_SECS: i64 = 15;
 
 /// The first runner version whose macOS notifications are CoderHelm's own
 /// (the helper app) and confirmed.
@@ -624,6 +704,7 @@ pub fn phrase(kind: &str) -> &'static str {
     match kind {
         "plan_ready" => "the plan is ready",
         "needs_answer" => "needs your answer",
+        "team_asked" => "team work you routed asks its machine's owner",
         "ask_start" => "asks to start on this machine",
         "started" => "started on your machine",
         "finished" | "pr_ready" => "pull request open",
@@ -647,6 +728,7 @@ pub fn phrase(kind: &str) -> &'static str {
 pub const KINDS: &[&str] = &[
     "plan_ready",
     "needs_answer",
+    "team_asked",
     "ask_start",
     "started",
     "finished",
@@ -671,7 +753,7 @@ pub const KINDS: &[&str] = &[
 pub fn moment_of(kind: &str) -> Option<Moment> {
     Some(match kind {
         "plan_ready" => Moment::PlanReady,
-        "needs_answer" => Moment::NeedsAnswer,
+        "needs_answer" | "team_asked" => Moment::NeedsAnswer,
         "ask_start" => Moment::AskStart,
         "started" => Moment::Started,
         "finished" | "pr_ready" => Moment::PrReady,
@@ -698,6 +780,10 @@ pub fn words(kind: &str, ticket_key: &str) -> (String, String) {
         "needs_answer" => (
             format!("{k} needs your answer"),
             "CoderHelm asked a question.",
+        ),
+        "team_asked" => (
+            format!("{k}: team work you routed asks a question"),
+            "Its machine's owner answers it. See it on the run page.",
         ),
         "ask_start" => (
             format!("Start {k} on this machine?"),

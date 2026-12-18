@@ -201,6 +201,11 @@ pub struct LocalRunsPolicy {
     /// none).
     #[serde(default = "default_evidence_mb")]
     pub evidence_max_mb: u32,
+    /// "Where work runs": for each kind of work, CoderHelm's cloud, the
+    /// assignee's machine or one machine of the team
+    /// (`crate::team_work`). A kind with no row runs where it did before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work_routes: Vec<crate::team_work::KindRoute>,
 }
 
 fn default_evidence_mb() -> u32 {

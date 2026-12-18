@@ -40,6 +40,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("project", "how each repo runs here"),
     ("safe", "mark a production-looking setting safe"),
     ("data", "your own dev database"),
+    ("notifications", "whether macOS shows them; test; fix"),
     ("notify", "test notifications"),
     ("claude-login", "sign in Claude for runs again"),
     ("completion", "print or install tab completion"),
@@ -50,6 +51,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
 const PROJECT: &[&str] = &["show", "scan", "link", "use", "clean"];
 const SETTINGS_SUB: &[&str] = &["set", "get"];
 const DATA: &[&str] = &["add", "show", "test", "remove"];
+const NOTIFICATIONS: &[&str] = &["test", "fix"];
 const SHELLS: &[&str] = &["zsh", "bash", "fish"];
 const ALLOW: &[&str] = &["once", "always", "deny"];
 
@@ -82,6 +84,7 @@ _coderhelm() {{
     remove|unlink) compadd -- ${{(f)"$(coderhelm __complete repos 2>/dev/null)"}} ;;
     project) (( CURRENT == 3 )) && compadd {project} ;;
     data) (( CURRENT == 3 )) && compadd {data} ;;
+    notifications) (( CURRENT == 3 )) && compadd {notifications} ;;
     completion) (( CURRENT == 3 )) && compadd {shells} ;;
     allow) (( CURRENT == 4 )) && compadd {allow} ;;
     settings)
@@ -96,6 +99,7 @@ _coderhelm "$@"
         cmds = cmds.join(" "),
         project = PROJECT.join(" "),
         data = DATA.join(" "),
+        notifications = NOTIFICATIONS.join(" "),
         shells = SHELLS.join(" "),
         allow = ALLOW.join(" "),
         settings = SETTINGS_SUB.join(" "),
@@ -119,6 +123,7 @@ _coderhelm() {{
     remove|unlink) COMPREPLY=($(compgen -W "$(coderhelm __complete repos 2>/dev/null)" -- "$cur")) ;;
     project) [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=($(compgen -W "{project}" -- "$cur")) ;;
     data) [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=($(compgen -W "{data}" -- "$cur")) ;;
+    notifications) [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=($(compgen -W "{notifications}" -- "$cur")) ;;
     completion) [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=($(compgen -W "{shells}" -- "$cur")) ;;
     allow) [ "$COMP_CWORD" -eq 3 ] && COMPREPLY=($(compgen -W "{allow}" -- "$cur")) ;;
     settings)
@@ -133,6 +138,7 @@ complete -o default -F _coderhelm coderhelm
         cmds = cmds.join(" "),
         project = PROJECT.join(" "),
         data = DATA.join(" "),
+        notifications = NOTIFICATIONS.join(" "),
         shells = SHELLS.join(" "),
         allow = ALLOW.join(" "),
         settings = SETTINGS_SUB.join(" "),
@@ -159,6 +165,7 @@ pub fn fish() -> String {
     };
     sub(&mut s, "project", PROJECT);
     sub(&mut s, "data", DATA);
+    sub(&mut s, "notifications", NOTIFICATIONS);
     sub(&mut s, "completion", SHELLS);
     sub(&mut s, "allow", ALLOW);
     sub(&mut s, "settings", SETTINGS_SUB);
