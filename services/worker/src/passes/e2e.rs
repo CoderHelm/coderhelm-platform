@@ -2041,6 +2041,8 @@ async fn start_fix(
     if reopen.is_some() {
         ticket.continuation_run_id = Some(run_id.clone());
     }
+    // "Run on": the asking person's choice, for this run only.
+    ticket.route_override = r.care.run_where.take();
     match enqueue(state, crate::models::WorkerMessage::Ticket(ticket)).await {
         Ok(()) => {
             r.fix_status = Some("fixing".into());

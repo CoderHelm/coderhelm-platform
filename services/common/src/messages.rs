@@ -872,6 +872,12 @@ pub struct SecurityEventMessage {
     /// `run` and `retry`: the fix run's ticket (`SEC-...`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ticket: String,
+    /// `fix` and `infrastructure_fix`: where the person chose to run it
+    /// ("Run on"), as the run message's `route_override` (`cloud` or a
+    /// one-off machine route the gateway checked); `None`: the team's
+    /// "Where work runs".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_override: Option<String>,
 }
 
 /// One pull request whose CoderHelm reviews and threads are tidied

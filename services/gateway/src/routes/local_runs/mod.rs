@@ -34,6 +34,8 @@ mod notify_e2e;
 pub mod openapi;
 pub mod placement;
 pub mod review_rules;
+#[cfg(test)]
+mod run_on_tests;
 pub mod runner;
 pub mod session;
 #[cfg(test)]
@@ -570,6 +572,92 @@ pub async fn where_for(
         &name,
         dash::is_admin(claims),
     )
+}
+
+/// What `where` on an action asks for, before any check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhereAsked<'a> {
+    /// Left out (or the team's default picked): the team's row decides.
+    Default,
+    Cloud,
+    /// `machine:<device id>`.
+    Machine(&'a str),
+}
+
+/// `where` as an action that starts work sends it: absent, `default`
+/// (the team's row), `cloud`, or `machine:<device id>`.
+pub fn where_asked(run_where: Option<&str>) -> Result<WhereAsked<'_>, String> {
+    match run_where.map(str::trim) {
+        None | Some("") | Some("default") | Some("assignee") => Ok(WhereAsked::Default),
+        Some("cloud") => Ok(WhereAsked::Cloud),
+        Some(w) => match w.strip_prefix("machine:").map(str::trim) {
+            Some(d) if !d.is_empty() => Ok(WhereAsked::Machine(d)),
+            _ => Err("Where is cloud, or machine:<machine id>.".into()),
+        },
+    }
+}
+
+/// A place a person chose for one run: the run message's
+/// `route_override`, and its words ("Sam's Mac Studio").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chosen {
+    pub route: String,
+    pub label: String,
+}
+
+impl Chosen {
+    /// " on Sam's Mac Studio", for the item's history and the reply.
+    pub fn on(c: Option<&Chosen>) -> String {
+        c.map(|c| format!(" on {}", c.label)).unwrap_or_default()
+    }
+}
+
+/// The route an action's `where` gives its run: `None` for the team's
+/// row, the cloud, or a one-off route to one machine, checked now: only an
+/// admin or the machine's owner, and only where its owner allows `kind`
+/// (`team_route::one_off`).
+pub async fn route_of_where(
+    state: &AppState,
+    claims: &crate::models::Claims,
+    run_where: Option<&str>,
+    kind: runner_api::team_work::WorkKind,
+) -> Result<Option<Chosen>, String> {
+    match where_asked(run_where)? {
+        WhereAsked::Default => Ok(None),
+        WhereAsked::Cloud => Ok(Some(Chosen {
+            route: "cloud".into(),
+            label: common::local_runs::team_route::CLOUD_LABEL.into(),
+        })),
+        WhereAsked::Machine(d) => {
+            let machines = dash::team_machines(state, &claims.team_id)
+                .await
+                .map_err(|_| "The team's machines weren't read. Try again.".to_string())?;
+            let name = dash::caller_name(state, claims).await;
+            let route = common::local_runs::team_route::one_off(
+                &machines,
+                d,
+                kind,
+                &claims.sub,
+                &name,
+                dash::is_admin(claims),
+            )?;
+            let label = machines
+                .iter()
+                .find(|m| m.device_id == d)
+                .map(|m| {
+                    if m.person_id == claims.sub {
+                        m.machine_name.clone()
+                    } else {
+                        common::local_runs::team_route::machine_words(
+                            &m.person_name,
+                            &m.machine_name,
+                        )
+                    }
+                })
+                .unwrap_or_default();
+            Ok(Some(Chosen { route, label }))
+        }
+    }
 }
 
 /// A give's route as the run takes it: `cloud` from anyone who gave it,

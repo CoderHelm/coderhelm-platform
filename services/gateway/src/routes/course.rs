@@ -2480,6 +2480,7 @@ pub async fn accept_value(
                 Json(super::foryou_signals::ActBody {
                     key: format!("pr:{repo}#{number}"),
                     op: "fix".into(),
+                    run_where: None,
                 }),
             )
             .await?;

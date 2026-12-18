@@ -72,11 +72,18 @@ pub const READ_HANDLERS: &[&str] = &[
     "local_runs::dash::run_local",
     "sprint_plan_live::plan",
     "local_runs::dash::work_routes_get",
+    "local_runs::dash::run_on",
 ];
 
 /// The routes the acting tools call, reached with `runs:write`.
 pub const WRITE_HANDLERS: &[&str] = &[
     "local_runs::dash::work_routes_save",
+    "security::fix",
+    "infra_security::fix",
+    "log_findings::create_fix",
+    "tests::fix",
+    "tests::remove",
+    "foryou_signals::act",
     "voyages::create_voyage",
     "voyages::turn_plan_into_voyage",
     "voyages::add_source",
@@ -295,6 +302,47 @@ pub const TOOLS: &[Tool] = &[
         write: false,
         handlers: &["local_runs::dash::work_routes_get"],
         schema: || obj(json!({}), &[]),
+    },
+    Tool {
+        name: "run_on",
+        title: "Where a fix can run",
+        description: "The \"Run on\" choice for work that isn't a ticket (a security fix, an AWS vulnerability fix, a log finding or alert fix, a flaky test fix, a CI fix): where the team's Where work runs sends it by default, and the places you may pick instead. CoderHelm's cloud, your own machines, and for admins the team's machines, each with its status (online, busy, paused, offline) and why one can't be picked. Pass an option's value as where to start_fix.",
+        write: false,
+        handlers: &["local_runs::dash::run_on"],
+        schema: || {
+            obj(
+                json!({
+                    "kind": { "type": "string", "enum": ["security", "aws_vulnerability", "alert", "flaky_test", "ci_and_review", "maintenance", "assigned", "unassigned", "voyage"], "description": "The kind of work." },
+                    "repo": { "type": "string", "description": "The repository, owner/name, when the work is for one." }
+                }),
+                &["kind"],
+            )
+        },
+    },
+    Tool {
+        name: "start_fix",
+        title: "Start a fix",
+        description: "Starts CoderHelm on a fix that isn't a ticket, the same as the Fix button on its page: a security finding, an AWS vulnerability, a log finding, a flaky test (fix, or remove a quarantined one), or a For you item (a red main branch, failing checks on a pull request). where picks where it runs for this one fix; leave it out for the team's Where work runs.",
+        write: true,
+        handlers: &[
+            "security::fix",
+            "infra_security::fix",
+            "log_findings::create_fix",
+            "tests::fix",
+            "tests::remove",
+            "foryou_signals::act",
+        ],
+        schema: || {
+            obj(
+                json!({
+                    "source": { "type": "string", "enum": ["security", "infrastructure", "log", "test", "test_removal", "for_you"], "description": "Where the item is: a security finding, an AWS vulnerability, a log finding, a test, a quarantined test to remove, or a For you item." },
+                    "id": { "type": "string", "description": "The finding's or test's id; for for_you, the item's key from for_you." },
+                    "repo": { "type": "string", "description": "For log: the repository the fix goes to, owner/name. Default: the one mapped to its log group." },
+                    "where": { "type": "string", "description": "cloud, or machine:<id> from run_on (admins, or the machine's owner, and only where its owner allows that kind of team work). Leave out for the team's Where work runs." }
+                }),
+                &["source", "id"],
+            )
+        },
     },
     Tool {
         name: "set_where_work_runs",
@@ -1839,6 +1887,57 @@ async fn set_where_work_runs(api: &McpApi, c: &McpCaller, args: &Value) -> ToolR
     .map_err(from_call)
 }
 
+/// The call `start_fix` makes for its source: the path and the body.
+pub(crate) fn fix_call(
+    source: &str,
+    id: &str,
+    run_where: Option<&str>,
+    repo: Option<&str>,
+) -> Result<(String, Value), String> {
+    if id.is_empty() || id.len() > 300 || id.chars().any(char::is_control) {
+        return Err("Give the item's id.".into());
+    }
+    let mut body = json!({});
+    if let Some(w) = run_where {
+        body["where"] = json!(w);
+    }
+    let path = match source {
+        "security" => {
+            body["finding_ids"] = json!([id]);
+            "/api/security/fix".to_string()
+        }
+        "infrastructure" => format!("/api/security/infrastructure/findings/{}/fix", q(id)),
+        "log" => {
+            if let Some(r) = repo {
+                body["repo"] = json!(r);
+            }
+            format!("/api/log-findings/{}/fix", q(id))
+        }
+        "test" => format!("/api/tests/{}/fix", q(id)),
+        "test_removal" => format!("/api/tests/{}/remove", q(id)),
+        "for_you" => {
+            body["key"] = json!(id);
+            body["op"] = json!("fix");
+            "/api/foryou/act".to_string()
+        }
+        _ => {
+            return Err(
+                "source is security, infrastructure, log, test, test_removal or for_you.".into(),
+            )
+        }
+    };
+    Ok((path, body))
+}
+
+async fn start_fix(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
+    let source = arg(args, "source").ok_or("Give source.")?;
+    let id = arg(args, "id").ok_or("Give id.")?;
+    let (path, body) = fix_call(source, id, arg(args, "where"), arg(args, "repo"))?;
+    call(api, c, Method::POST, &path, Some(body))
+        .await
+        .map_err(from_call)
+}
+
 async fn retry_run(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
     let id = arg(args, "run_id").ok_or("Give run_id.")?;
     if id.len() > 64 {
@@ -2678,6 +2777,17 @@ pub(crate) async fn run_tool(api: &McpApi, c: &McpCaller, name: &str, args: &Val
             })
             .map_err(from_call),
         "set_where_work_runs" => set_where_work_runs(api, c, args).await,
+        "run_on" => {
+            let kind = arg(args, "kind").ok_or("Give kind.")?;
+            let uri = match arg(args, "repo") {
+                Some(r) => format!("/api/local-runs/run-on?kind={}&repo={}", q(kind), q(r)),
+                None => format!("/api/local-runs/run-on?kind={}", q(kind)),
+            };
+            call(api, c, Method::GET, &uri, None)
+                .await
+                .map_err(from_call)
+        }
+        "start_fix" => start_fix(api, c, args).await,
         "retry_run" => retry_run(api, c, args).await,
         "list_reviews" => list_reviews(api, c, args).await,
         "get_review" => get_review(api, c, args).await,
