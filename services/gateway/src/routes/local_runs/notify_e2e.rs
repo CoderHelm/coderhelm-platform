@@ -930,6 +930,10 @@ async fn with_notifications_off_on_every_machine_each_moment_is_emailed_at_once(
         .save_settings(TEAM, PRIYA, &ask_first, 1)
         .await
         .unwrap();
+    // Any hour: quiet hours would hold the moments for later.
+    let mut quiet_off = choices(&state).await;
+    quiet_off.quiet.on = false;
+    save(&state, &quiet_off).await;
     let (token, _, _) = enrol(&state, "Priya's MacBook").await;
     let off = |mut req: runner_api::poll::PollRequest| {
         req.wait_secs = 0;
