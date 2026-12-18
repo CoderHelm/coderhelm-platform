@@ -179,7 +179,7 @@ impl PlanFacts {
     pub fn can_move(&self) -> Result<(), &'static str> {
         let ended = matches!(
             self.status.as_str(),
-            "completed" | "failed" | "cancelled" | "stopped"
+            "completed" | "failed" | "cancelled" | "closed" | "stopped"
         );
         if ended || !self.planned_with.is_empty() || self.state == "running" || self.state == "done"
         {

@@ -89,6 +89,12 @@ pub fn repos_in(dir: &Path) -> usize {
 /// ticket's clone) or, with no ticket yet, one of `clones`.
 pub fn check(dir: &Path, own: Option<&Path>, clones: &[PathBuf]) -> Result<(), String> {
     let home = project::person_home();
+    // The home folder as the disk resolves it, as `dir` may be.
+    let home = if dir.starts_with(&home) {
+        home
+    } else {
+        home.canonicalize().unwrap_or(home)
+    };
     let exists = dir.is_dir();
     let readable = exists && std::fs::read_dir(dir).is_ok();
     let n = if readable { repos_in(dir) } else { 0 };
@@ -336,6 +342,11 @@ pub fn known_clones() -> Vec<PathBuf> {
             add(&c.path);
         }
     }
+    // The clones the person linked (`coderhelm add`), before the daemon's
+    // first look.
+    for l in project::Links::load().links.values() {
+        add(l);
+    }
     out
 }
 
@@ -364,8 +375,14 @@ pub fn folder_label(
 /// it is saved (`~/code`), or why it can't be.
 pub fn typed_folder(typed: &str, clones: &[PathBuf]) -> Result<String, String> {
     let dir = expand(typed);
+    // Both sides as the disk resolves them: a folder under a link (macOS's
+    // /tmp is /private/tmp) holds the clones under the same link.
     let dir = dir.canonicalize().unwrap_or(dir);
-    check(&dir, None, clones)?;
+    let clones: Vec<PathBuf> = clones
+        .iter()
+        .map(|c| c.canonicalize().unwrap_or_else(|_| c.clone()))
+        .collect();
+    check(&dir, None, &clones)?;
     Ok(project::label(&dir))
 }
 

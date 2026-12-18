@@ -541,6 +541,12 @@ pub struct TeamSide {
     /// What the team allows for data from local runs.
     #[serde(default)]
     pub data: DataSide,
+    /// The team's planning model, what "Team default" plans on here.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan_model: String,
+    /// The team's coding model, what "Team default" codes on here.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code_model: String,
 }
 
 /// The team's data rules, as the person's settings show them.

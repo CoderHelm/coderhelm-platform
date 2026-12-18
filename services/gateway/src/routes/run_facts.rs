@@ -377,6 +377,14 @@ mod tests {
 
     /// Fields of the run page Chat's run record leaves out, each with why.
     const NOT_FOR_CHAT: &[(&str, &str)] = &[
+        (
+            "models",
+            "which model planned and coded: shown on the run page",
+        ),
+        (
+            "plan_where",
+            "where the plan was written: shown on the run page",
+        ),
         ("pr_number", "the pull requests are in `prs`"),
         ("pr_urls", "the pull requests are in `prs`"),
         ("pr_numbers", "the pull requests are in `prs`"),

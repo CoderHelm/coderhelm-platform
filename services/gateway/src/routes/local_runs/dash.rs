@@ -398,6 +398,8 @@ fn team_side(team: &super::Team) -> TeamSide {
             .unwrap_or_default(),
         fallback_minutes: p.wait_minutes(),
         data: runner_api::machines::DataSide::of(&p.data),
+        plan_model: String::new(),
+        code_model: String::new(),
     }
 }
 
@@ -607,8 +609,10 @@ pub async fn me(State(state): State<Shared>, Extension(claims): Extension<Claims
             .and_then(|p| admins(&p).first().map(|a| a.name.clone()))
             .unwrap_or_default()
     };
+    let mut side = team_side(&team);
+    (side.plan_model, side.code_model) = super::plan_on::team_models(&state, &claims.team_id).await;
     ok(Me {
-        team: team_side(&team),
+        team: side,
         settings,
         machines,
         github_linked: linked(&member),

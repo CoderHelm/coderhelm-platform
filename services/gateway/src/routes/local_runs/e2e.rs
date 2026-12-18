@@ -499,6 +499,8 @@ struct World {
 enum Edit {
     /// The plan's files only.
     Plan,
+    /// A plan round: the checklist step is the plan's own.
+    PlanRound,
     /// The plan's files and a CI workflow, a path the gate refuses.
     Workflow,
     /// A gitignored `.env.local` in the run's copy (as the person's setup
@@ -757,8 +759,12 @@ impl World {
                 "the recorded stream still carries {s}"
             );
         }
+        let task = match edit {
+            Edit::PlanRound => "plan",
+            _ => "t1",
+        };
         let workflow = match edit {
-            Edit::Plan => "",
+            Edit::Plan | Edit::PlanRound => "",
             Edit::PlantedSecret => {
                 "tok=$(sed -n 's/^PAYMENTS_TOKEN=//p' .env.local)\nprintf '%s\\n' \"export const paymentsToken = '$tok';\" > src/address/payments.ts\n"
             }
@@ -772,10 +778,10 @@ impl World {
                 "clientInfo": {"name": "claude-code", "version": "2.1.400"}}}),
             json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-                "name": "report_step", "arguments": {"task_id": "t1", "status": "started",
+                "name": "report_step", "arguments": {"task_id": task, "status": "started",
                 "note": format!("Reading the form; the old key was {}", FIXTURE_SECRETS[2])}}}),
             json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
-            "name": "report_step", "arguments": {"task_id": "t1", "status": "done",
+            "name": "report_step", "arguments": {"task_id": task, "status": "done",
             "note": match edit {
                 Edit::PlantedSecret => format!("The postcode is kept; payments use {PLANTED}"),
                 _ => "The postcode is kept".to_string(),
@@ -2472,7 +2478,9 @@ impl World {
     }
 
     /// The run's record as the run page reads it.
-    async fn run_item(&self) -> std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue> {
+    async fn run_item(
+        &self,
+    ) -> std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue> {
         self.state
             .dynamo
             .get_item()
@@ -2490,10 +2498,31 @@ impl World {
     /// Priya's machine was last heard from an hour ago.
     async fn machine_goes_offline(&self) {
         let t = self.tables();
-        for mut d in t.devices(TEAM).await.unwrap() {
+        for d in t.devices(TEAM).await.unwrap() {
             if d.person_id == USER {
-                d.last_seen = super::now() - 3600;
-                t.put_device(&d).await.unwrap();
+                self.state
+                    .dynamo
+                    .update_item()
+                    .table_name(&self.state.config.settings_table_name)
+                    .key("pk", s_attr(TEAM))
+                    .key(
+                        "sk",
+                        s_attr(&format!(
+                            "{}{}",
+                            common::local_runs::store::RUNNER_PREFIX,
+                            d.device_id
+                        )),
+                    )
+                    .update_expression("SET last_seen = :t")
+                    .expression_attribute_values(
+                        ":t",
+                        aws_sdk_dynamodb::types::AttributeValue::N(
+                            (super::now() - 3600).to_string(),
+                        ),
+                    )
+                    .send()
+                    .await
+                    .unwrap();
             }
         }
     }
@@ -2525,7 +2554,7 @@ impl World {
 async fn a_plan_is_written_on_priyas_machine_end_to_end() {
     use runner_api::plan_here::PLAN_ROUND;
     require_runner();
-    let w = World::new("plan", "run_430", Edit::Plan).await;
+    let w = World::new("plan", "run_430", Edit::PlanRound).await;
     w.seed_plan_round().await;
     w.setup().await;
     let states = w.daemon_once().await;
@@ -2557,15 +2586,28 @@ async fn a_plan_is_written_on_priyas_machine_end_to_end() {
     assert_eq!(place.on, "mac");
     assert_eq!(place.state, "done");
     assert!(!place.folder.is_empty());
-    assert_eq!(models.planned_with, "claude-sonnet-4-5", "the model Claude said it ran");
+    assert_eq!(
+        models.planned_with, "claude-sonnet-4-5",
+        "the model Claude said it ran"
+    );
     assert!(models.coded_with.is_empty(), "nothing was coded");
 
     // Progress came on the same stream as a coding round: the start (with
     // the team's planning model asked for), the checklist, the usage.
-    let events = w.tables().events(TEAM, &w.run_id, PLAN_ROUND).await.unwrap();
+    let events = w
+        .tables()
+        .events(TEAM, &w.run_id, PLAN_ROUND)
+        .await
+        .unwrap();
     let got = kinds(&events);
     for k in ["started", "plan_task", "usage"] {
-        assert!(got.contains(k), "no {k} summary: {got:?}\n{}", w.dump());
+        assert!(
+            got.contains(k),
+            "no {k} summary: {got:?}\nmcp: {}\nargs: {}\n{}",
+            std::fs::read_to_string(w.out().join("mcp_answers.txt")).unwrap_or_default(),
+            std::fs::read_to_string(w.out().join("args.txt")).unwrap_or_default(),
+            w.dump()
+        );
     }
     let started = events
         .iter()
@@ -2591,7 +2633,9 @@ async fn a_plan_is_written_on_priyas_machine_end_to_end() {
         "the worker is told to go on from the plan\n{}",
         w.dump()
     );
-    assert!(!sent.iter().any(|m| matches!(m, WorkerMessage::LocalLand(_))));
+    assert!(!sent
+        .iter()
+        .any(|m| matches!(m, WorkerMessage::LocalLand(_))));
     assert!(!w.dump().contains("/upload"), "a plan uploads nothing");
     assert!(w.record().await.origin_executor.is_empty());
     w.check_no_secret_stored().await;
@@ -2611,7 +2655,10 @@ async fn an_offline_mac_is_said_and_the_cloud_offered_never_switched_silently() 
     assert_eq!(code, 409, "{body}");
     assert_eq!(body["message"], "Your Mac is offline.");
     assert_eq!(body["offer"], "cloud");
-    assert!(w.run_item().await.get("plan_choice").is_none(), "nothing switched");
+    assert!(
+        !w.run_item().await.contains_key("plan_choice"),
+        "nothing switched"
+    );
     // The plan round waiting for the offline Mac; "Plan on CoderHelm
     // instead" sends it to the cloud with that reason.
     w.seed_plan_round().await;
@@ -2642,6 +2689,26 @@ async fn an_offline_mac_is_said_and_the_cloud_offered_never_switched_silently() 
 async fn plan_choices_from_the_terminal_reach_the_record() {
     require_runner();
     let w = World::new("planset", "run_432", Edit::Plan).await;
+    w.f.store.put(
+        "repos",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!(format!("REPO#{REPO}"))),
+            ("repo_name", json!(REPO)),
+            ("enabled", json!(true)),
+        ],
+    );
+    {
+        let t = w.tables();
+        let before = t.settings_of(TEAM, USER).await.unwrap();
+        let fresh = PersonSettings {
+            repos: Vec::new(),
+            ..before.clone()
+        };
+        t.save_settings(TEAM, USER, &fresh, before.version)
+            .await
+            .unwrap();
+    }
     let clone = w.home().join("code/checkout");
     std::fs::create_dir_all(&clone).unwrap();
     git(&clone, &["init", "-q"]);
@@ -2659,13 +2726,24 @@ async fn plan_choices_from_the_terminal_reach_the_record() {
     // On by default once the machine is set up with its runs here.
     assert!(t.settings_of(TEAM, USER).await.unwrap().plan_here);
     let run = |args: &[&str]| w.runner(args).spawn().unwrap();
+    // The clone, linked from its own folder.
+    let mut add = w.runner(&["add"]);
+    add.current_dir(&clone);
+    let out = wait(add.spawn().unwrap(), Duration::from_secs(30)).await;
+    assert_eq!(out.status, Some(0), "{} {}", out.stdout, out.stderr);
     for args in [
         &["settings", "set", "plan-here", "off"][..],
         &["settings", "set", "plan-model", "claude-fable-5-1"][..],
         &["settings", "set", "code-model", "team"][..],
     ] {
         let out = wait(run(args), Duration::from_secs(30)).await;
-        assert_eq!(out.status, Some(0), "{args:?}: {} {}", out.stdout, out.stderr);
+        assert_eq!(
+            out.status,
+            Some(0),
+            "{args:?}: {} {}",
+            out.stdout,
+            out.stderr
+        );
     }
     let folder = w.home().join("code");
     let out = wait(
@@ -2695,5 +2773,8 @@ async fn plan_choices_from_the_terminal_reach_the_record() {
         .find(|d| d.person_id == USER)
         .unwrap()
         .device_id;
-    assert_eq!(set.plan_folder.get(&dev).map(String::as_str), Some("~/code"));
+    assert_eq!(
+        set.plan_folder.get(&dev).map(String::as_str),
+        Some("~/code")
+    );
 }
