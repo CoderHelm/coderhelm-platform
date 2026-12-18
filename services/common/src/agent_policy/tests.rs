@@ -672,6 +672,50 @@ async fn sign_in_prompts_say_who_can_fix_it() {
     assert!(member.action_path.is_empty());
 }
 
+#[test]
+fn a_run_raises_a_sign_in_only_for_a_connection_its_ticket_refers_to() {
+    let infra =
+        "Move the NAT gateway to the shared VPC\nUpdate the terraform module and its outputs.";
+    assert!(!signin::ticket_refers_to(
+        infra,
+        "Sentry",
+        "sentry",
+        "https://mcp.sentry.dev/mcp"
+    ));
+    // Named, linked, or its catalog entry.
+    assert!(signin::ticket_refers_to(
+        "Checkout throws on an empty cart (see Sentry)",
+        "Sentry",
+        "sentry",
+        "https://mcp.sentry.dev/mcp"
+    ));
+    assert!(signin::ticket_refers_to(
+        "Crash: https://larkspur.sentry.io/issues/123/",
+        "Errors",
+        "",
+        "https://mcp.sentry.dev/mcp"
+    ));
+    assert!(signin::ticket_refers_to(
+        "Match the Figma file for the cart",
+        "Design files",
+        "figma",
+        ""
+    ));
+    // A word inside another word is not a mention; generic words never are.
+    assert!(!signin::ticket_refers_to(
+        "sentryless retry",
+        "Sentry",
+        "",
+        ""
+    ));
+    assert!(!signin::ticket_refers_to(
+        "Fix the api docs",
+        "API",
+        "api",
+        "https://api.example.com/mcp"
+    ));
+}
+
 #[tokio::test]
 async fn teams_never_see_each_others_policy_cards_or_queue() {
     let store = Arc::new(MemStore::new());
