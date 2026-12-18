@@ -7115,6 +7115,40 @@
         ],
         "type": "object"
       },
+      "ReviewMovedCode": {
+        "description": "Code the pull request moved from one file to another unchanged.",
+        "properties": {
+          "from": {
+            "description": "The file the lines were removed from.",
+            "examples": [
+              "src/orders/list.ts"
+            ],
+            "type": "string"
+          },
+          "lines": {
+            "description": "How many lines moved.",
+            "examples": [
+              24
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "to": {
+            "description": "The file they were added to.",
+            "examples": [
+              "src/orders/sort.ts"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "lines"
+        ],
+        "type": "object"
+      },
       "ReviewOverview": {
         "description": "The \"PR Overview\" the review led with on GitHub.",
         "properties": {
@@ -7146,6 +7180,20 @@
             "minimum": 0,
             "type": "integer"
           },
+          "groups": {
+            "description": "The files in reading order: the core of the\nchange first, then what it touches, then tests and configuration.\nEvery file in `files` is in one group. Empty on reviews written\nbefore the reading order, or when the reviewer gave none.",
+            "items": {
+              "$ref": "#/components/schemas/ReviewReadingGroup"
+            },
+            "type": "array"
+          },
+          "moves": {
+            "description": "Code moved between files without changes, largest first, found by a\nscan of the diff. Empty when nothing moved.",
+            "items": {
+              "$ref": "#/components/schemas/ReviewMovedCode"
+            },
+            "type": "array"
+          },
           "summary": {
             "description": "What the pull request does, in one sentence.",
             "examples": [
@@ -7158,7 +7206,46 @@
           "summary",
           "changes",
           "files",
-          "files_total"
+          "files_total",
+          "groups",
+          "moves"
+        ],
+        "type": "object"
+      },
+      "ReviewReadingGroup": {
+        "description": "One group of the overview's reading order.",
+        "properties": {
+          "files": {
+            "description": "The changed files in this group, each in one group only.",
+            "examples": [
+              [
+                "src/orders/sort.ts"
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "description": "What the group is, a few words.",
+            "examples": [
+              "Sorting"
+            ],
+            "type": "string"
+          },
+          "why": {
+            "description": "Why these files go together, or why to read them here. May be empty.",
+            "examples": [
+              "The change itself: orders are sorted before the filter runs."
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "why",
+          "files"
         ],
         "type": "object"
       },
