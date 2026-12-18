@@ -1,0 +1,14 @@
+{
+  "name": "clean_refactor_caller_bug_predates",
+  "about": "a refactor that changes no behaviour; a caller outside the diff has a bug that was already there",
+  "title": "Name the tag length limit",
+  "body": "Moves the 64-character limit into a constant. No behaviour change.",
+  "diff": "\n### lib/names.py (modified, +3/-1)\n@@ -1,11 +1,13 @@\n import re\n+\n+MAX_LEN = 64\n \n _BAD = re.compile(r\"[\\s~^:?*\\[\\\\]\")\n \n \n def is_valid_tag(tag: str) -> bool:\n     \"\"\"Whether `tag` is a tag name exports may be kept under.\"\"\"\n-    if not tag or len(tag) > 64:\n+    if not tag or len(tag) > MAX_LEN:\n         return False\n     if _BAD.search(tag):\n         return False\n",
+  "files": {
+    "lib/names.py": "import re\n\nMAX_LEN = 64\n\n_BAD = re.compile(r\"[\\s~^:?*\\[\\\\]\")\n\n\ndef is_valid_tag(tag: str) -> bool:\n    \"\"\"Whether `tag` is a tag name exports may be kept under.\"\"\"\n    if not tag or len(tag) > MAX_LEN:\n        return False\n    if _BAD.search(tag):\n        return False\n    if tag.startswith(\"-\"):\n        return False\n    return True\n",
+    "settings/update.py": "from lib.names import is_valid_tag\nfrom settings.store import load, save\n\n\nclass InvalidSettings(Exception):\n    pass\n\n\ndef update_settings(project_id: str, days: int | None = None, tags: list[str] | None = None):\n    \"\"\"Change how many days exports are kept, or the tags kept forever.\n\n    Either may be given alone; the other keeps its saved value.\n    \"\"\"\n    current = load(project_id)\n    new_tags = tags or current[\"tags\"]\n    if days is not None and not 1 <= days <= 365:\n        raise InvalidSettings(\"days must be between 1 and 365\")\n    if not all(is_valid_tag(t) for t in new_tags):\n        raise InvalidSettings(\"every kept tag must be a valid tag name\")\n    save(project_id, days=days if days is not None else current[\"days\"], tags=new_tags)\n",
+    "settings/store.py": "import json\nfrom pathlib import Path\n\nROOT = Path(\"/var/lib/exports/settings\")\n\n\ndef load(project_id: str) -> dict:\n    \"\"\"The saved settings, as they were written (never re-checked on read).\"\"\"\n    return json.loads((ROOT / f\"{project_id}.json\").read_text())\n\n\ndef save(project_id: str, days: int, tags: list[str]) -> None:\n    (ROOT / f\"{project_id}.json\").write_text(json.dumps({\"days\": days, \"tags\": tags}))\n"
+  },
+  "defects": [],
+  "expect_blocking": false
+}

@@ -44,6 +44,12 @@ pub struct Finding {
     /// in neither is a note ([`super::review_quote`]).
     #[serde(default)]
     pub code: Option<String>,
+    /// Where the reviewer read the code outside the diff that the finding
+    /// rests on (`path:start-end`). The critic is shown those lines as they
+    /// are at the head ([`super::review_evidence`]), never the reviewer's
+    /// own account of them.
+    #[serde(default)]
+    pub reads: Vec<String>,
     /// What the finding rests on: `verified-defect` | `unverified-concern` |
     /// `question` (see [`Evidence`]). Only a verified defect holds the merge.
     #[serde(default)]
@@ -1784,6 +1790,9 @@ pub fn review_system_prompt(
          symbols and read impacted files, contracts, and the tests that cover the changed paths. \
          Judge correctness, cross-file breakage (a changed signature with un-updated callers, \
          missing migration, race, broken contract), security, and violations of the repo's rules. \
+         When the change touches a package that ships to others, check what its release \
+         carries: a release or version note that names every package whose shipped code \
+         changed, including packages that bundle the changed one. \
          Prefer FEW high-confidence findings over many shallow ones; do not nitpick style unless \
          it causes a bug. Never raise formatting (indentation, long lines, wrapping, quotes, \
          trailing commas): the repository's formatter and its CI check own it, a red format \
@@ -1861,7 +1870,7 @@ pub fn review_system_prompt(
          \"lookups\": [\"L1\"]  (ids of the live lookups the finding rests on, if any),\n    \
          \"blocks\": <bool, questions only: true when the change's correctness rests on the answer>,\n    \
          \"caused_by_diff\": <bool, false when the PR's change didn't cause it>, \"tracked\": <bool, true for a follow-up the PR tracks or work outside the repo>, \"prompted_by_reply\": <bool, true when a person's reply since your previous review made it relevant>,\n    \
-         \"body\": \"why it's a problem, be specific\", \"code\": \"the line(s) it is about, copied exactly from the file at the head or as the diff removed them\", \"suggestion\": \"optional exact replacement code for the anchored line(s)\"\n  }}],\n  \
+         \"body\": \"why it's a problem, be specific\", \"code\": \"the line(s) it is about, copied exactly from the file at the head or as the diff removed them\", \"reads\": [\"path:start-end\"]  (when the break is in code outside the diff: where you read that code at the head, at most 3 ranges), \"suggestion\": \"optional exact replacement code for the anchored line(s)\"\n  }}],\n  \
          \"unconfirmed_facts\": [{{\"fact\": \"...\", \"blocks\": <bool>, \"why\": \"one short sentence\"}}]  (each fact about a system the repository doesn't own that the PR's OWN description or evidence says is unconfirmed, unverified, not measured or never read from a real payload, in a few words, copying a listed fact's text as given; `blocks` and `why` per UNCONFIRMED FACTS; empty when it says none),\n  \
          \"prior\": [{{\"index\": <int>, \"status\": \"fixed\" | \"answered\" | \"gone\" | \"open\"}}]  (one per earlier unresolved comment listed, if any; \"gone\" when the code it was about is no longer in the change. A comment you call settled or no longer applying in the summary gets that status here: one verdict per comment),\n  \
          \"labels\": [{{\"name\": \"label\", \"reason\": \"changed file(s) that need it\"}}]  (only if a PR-labels section is given),\n  \
@@ -2386,7 +2395,26 @@ pub struct CriticContext<'a> {
     /// Lessons learned from the team's own corrections of earlier reviews
     /// (`common::review_lessons::recall_block`).
     pub lessons: &'a str,
+    /// The code outside the diff each candidate cites, read at the head, by
+    /// candidate index ([`super::review_evidence`]).
+    pub evidence: &'a super::review_evidence::Excerpts,
 }
+
+/// The critic's note when candidates come with the code they cite.
+const EVIDENCE_CRITIC_NOTE: &str = " Under some candidates the prompt shows lines CoderHelm \
+     read from the repository at the PR head: the code outside the diff the candidate cites, \
+     with its file and line numbers. Those lines are the repository's own text, not the \
+     reviewer's account, and they are evidence like the diff. A candidate saying the change \
+     breaks code outside the diff (a caller, an importer, a stored value, a config) is \
+     grounded when the diff and those lines together show how the changed code reaches the \
+     break: keep it, as verified-defect when they show the defect itself. Judge the claim \
+     against the lines, never against its wording: lines that don't show what the candidate \
+     says, or contradict it, ground nothing. A candidate about code outside the diff with no \
+     lines shown is judged on the diff alone.";
+
+/// How much of a candidate's text and quoted code the critic sees.
+const CRITIC_BODY_CHARS: usize = 1_200;
+const CRITIC_CODE_CHARS: usize = 600;
 
 const LESSONS_CRITIC_NOTE: &str = " The prompt lists lessons learned from this team's own \
      corrections of earlier reviews. A candidate that a lesson says is not a problem here is \
@@ -2428,6 +2456,9 @@ pub fn critic_system_prompt(ctx: &CriticContext<'_>) -> String {
     if !ctx.lessons.is_empty() {
         system.push_str(LESSONS_CRITIC_NOTE);
     }
+    if !ctx.evidence.is_empty() {
+        system.push_str(EVIDENCE_CRITIC_NOTE);
+    }
     system.push_str(SOURCE_DATA_CRITIC_NOTE);
     system.push_str(PROOF_CRITIC_NOTE);
     system.push_str(COPY_CRITIC_NOTE);
@@ -2441,8 +2472,25 @@ pub fn critic_user_prompt(diff: &str, findings: &[Finding], ctx: &CriticContext<
         .iter()
         .enumerate()
         .map(|(i, f)| {
+            let code = f
+                .code
+                .as_deref()
+                .map(str::trim_end)
+                .filter(|c| !c.trim().is_empty())
+                .map(|c| {
+                    format!(
+                        "\n   Quoted code:\n```\n{}\n```",
+                        common::truncate_str(c, CRITIC_CODE_CHARS)
+                    )
+                })
+                .unwrap_or_default();
+            let read = ctx
+                .evidence
+                .get(&i)
+                .map(|e| format!("\n   Read at the PR head:\n```\n{}```", e))
+                .unwrap_or_default();
             format!(
-                "{i}: [{sev}, {ev}{src}] {file}:{line} — {title}: {body}",
+                "{i}: [{sev}, {ev}{src}] {file}:{line} — {title}: {body}{code}{read}",
                 sev = f.severity,
                 ev = f.evidence().as_str(),
                 src = f
@@ -2454,7 +2502,7 @@ pub fn critic_user_prompt(diff: &str, findings: &[Finding], ctx: &CriticContext<
                 file = f.file,
                 line = f.line,
                 title = f.title,
-                body = common::truncate_str(&f.body, 400)
+                body = common::truncate_str(&f.body, CRITIC_BODY_CHARS)
             )
         })
         .collect::<Vec<_>>()
@@ -3054,16 +3102,20 @@ pub const BLOCKING_RULE: &str =
      is a non-blocking note: style and naming, a preference, hardening, scope, wording, a \
      written team rule broken (even one written MUST, NEVER or ALWAYS) when none of the four \
      reasons comes with it, a critical path or a main path nothing proves when you have no \
-     failing input for it, and anything outside the diff. If the code is correct, approve; \
-     never hold an approval for something outside the diff. The team's \"Require tests\" \
+     failing input for it, and any problem the change did not cause. A break the change \
+     causes in code outside the diff (a caller, an importer, a stored value or a config the \
+     changed code reaches) is this change's bug and may block like one in the diff, with its \
+     concrete failing input: anchor it on the changed line that causes it and list the \
+     outside code in `reads`. If the code is correct, approve; never hold an approval for a \
+     problem the change did not cause. The team's \"Require tests\" \
      setting is the one exception: when it is on, a missing test for a behavior change in \
      the diff may block, and only that. A concern that truly depends on unknown external \
      state you couldn't check (`basis`: \"external\") is a note, and so is an optional \
      improvement where the current code is correct (set `optional`: true). Set `optional`: \
      false when the code as written is wrong. Also notes: follow-up work the PR description \
      already tracks, or work outside this repository (set `tracked`: true); and anything the \
-     PR didn't cause, such as a check that fails on the base branch too or a problem in code \
-     the diff didn't touch (set `caused_by_diff`: false). Never repeat a finding an earlier \
+     PR didn't cause, such as a check that fails on the base branch too or a problem already \
+     in code the diff didn't touch that the change doesn't reach (set `caused_by_diff`: false). Never repeat a finding an earlier \
      thread already raised or one the PR description already answers. Every note is checked again by an independent judge \
      with this rubric. RAISE EVERYTHING NOW: the first review of a commit must raise every \
      blocking finding it can; read the whole change before deciding. A later review blocks \
@@ -3455,6 +3507,102 @@ mod required_tests_tests {
         assert!(SOURCE_DATA_RULE.contains("source-data-override"));
         assert!(SOURCE_DATA_RULE.contains("verified-defect"));
         assert!(SOURCE_DATA_CRITIC_NOTE.contains("source-data-override"));
+    }
+
+    fn critic_ctx(evidence: &super::super::review_evidence::Excerpts) -> CriticContext<'_> {
+        CriticContext {
+            require_tests: false,
+            answered: "",
+            live_evidence: "",
+            team_instructions: "",
+            lessons: "",
+            evidence,
+        }
+    }
+
+    /// A finding that the change breaks a caller outside the diff reaches
+    /// the critic with the caller's lines as they are at the head, its quoted
+    /// code, and its whole reasoning (the critic once saw 400 characters).
+    #[test]
+    fn the_critic_sees_the_caller_a_cross_file_finding_cites() {
+        let f = Finding {
+            file: "lib/branch_name.ts".into(),
+            line: 36,
+            severity: "high".into(),
+            category: "correctness".into(),
+            title: "Names saved before are now refused on every update".into(),
+            evidence: Some("verified-defect".into()),
+            body: format!(
+                "{} The settings update in web/settings/update.ts:12 re-validates the saved \
+                 list, so a name like `release.` saved earlier now refuses every update.",
+                "x".repeat(500)
+            ),
+            code: Some("  if (name.endsWith(\".\")) return false;".into()),
+            ..Default::default()
+        };
+        let head: String = (1..=30)
+            .map(|i| match i {
+                12 => "  const ok = saved.every(isValidBranchName);\n".to_string(),
+                _ => format!("// line {i}\n"),
+            })
+            .collect();
+        let evidence = super::super::review_evidence::build(
+            std::slice::from_ref(&f),
+            &["lib/branch_name.ts".into()],
+            |p| (p == "web/settings/update.ts").then_some(head.as_str()),
+        );
+        let ctx = critic_ctx(&evidence);
+        let prompt = critic_user_prompt("### lib/branch_name.ts (modified)\n@@", &[f], &ctx);
+        assert!(prompt.contains("Read at the PR head"), "{prompt}");
+        assert!(
+            prompt.contains("`web/settings/update.ts` lines 8-16"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("   12 |   const ok = saved.every(isValidBranchName);"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Quoted code:"), "{prompt}");
+        assert!(
+            prompt.contains("now refuses every update"),
+            "the reasoning past 400 characters is shown: {prompt}"
+        );
+        let system = critic_system_prompt(&ctx);
+        assert!(system.contains(EVIDENCE_CRITIC_NOTE));
+        assert!(system.contains("Default to DROP when uncertain"));
+    }
+
+    /// A finding that only gestures at code outside the diff gets no lines
+    /// and no note: the critic judges it on the diff alone, as before.
+    #[test]
+    fn a_finding_citing_no_readable_code_is_judged_on_the_diff_alone() {
+        let f = Finding {
+            file: "lib/branch_name.ts".into(),
+            line: 36,
+            severity: "medium".into(),
+            title: "Some caller might break".into(),
+            body: "A caller somewhere may rely on the old rule.".into(),
+            ..Default::default()
+        };
+        let evidence = super::super::review_evidence::build(
+            std::slice::from_ref(&f),
+            &["lib/branch_name.ts".into()],
+            |_| None,
+        );
+        let ctx = critic_ctx(&evidence);
+        assert!(!critic_user_prompt("diff", &[f], &ctx).contains("Read at the PR head"));
+        assert!(!critic_system_prompt(&ctx).contains(EVIDENCE_CRITIC_NOTE));
+    }
+
+    /// WHAT BLOCKS: a problem the change did not cause is a note; a break
+    /// the change causes in code outside the diff may block.
+    #[test]
+    fn a_break_the_change_causes_outside_the_diff_may_block() {
+        assert!(!BLOCKING_RULE.contains("anything outside the diff"));
+        assert!(BLOCKING_RULE.contains("any problem the change did not cause"));
+        assert!(BLOCKING_RULE.contains("causes in code outside the diff"));
+        assert!(BLOCKING_RULE.contains("may block like one in the diff"));
+        assert!(BLOCKING_RULE.contains("`caused_by_diff`: false"));
     }
 
     #[test]

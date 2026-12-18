@@ -18,23 +18,50 @@ name: Runner release
 #   check    the tag is an annotated runner-vX.Y.Z tag on a commit on main,
 #            signed with a key in main's selfhost/maintainers.json and
 #            verified by GitHub, and the crate's version is the tag's.
-#   build    one job per target, read-only token, no secrets.
-#   macos    signs and notarizes the macOS binaries with the Developer ID
-#            when the APPLE_* secrets are set (see below); without them it
-#            passes the binaries on unsigned and says so.
+#   build    the Linux binaries, one job per target, read-only token, no
+#            secrets.
+#   build-macos
+#            both macOS binaries and both notification helpers on one Mac,
+#            read-only token, no secrets. They can't be built on Linux: the
+#            runner links Apple's SystemConfiguration and CoreFoundation
+#            frameworks (whoami, through the postgres client), which only
+#            the macOS SDK carries, and the helper needs swiftc, iconutil
+#            and codesign.
+#   sign     signs and notarizes both macOS binaries with the Developer ID,
+#            on one Mac, when the APPLE_* secrets are set (see below);
+#            without them it passes the binaries on unsigned and says so.
 #   package  the archives and SHA256SUMS.
 #   install  the runner install end-to-end test (the install command in a
 #            new terminal, against a local gateway) with the binaries this
-#            run built: the signed macOS arm64 one on macOS, the Linux
-#            x86_64 one on Linux. Merges and the deploy never wait for a
-#            macOS machine (the macOS test is its own workflow,
+#            run built: the signed macOS arm64 one on an arm64 Mac, the
+#            Linux x86_64 one on Linux. Merges and the deploy never wait for
+#            a macOS machine (the macOS test is its own workflow,
 #            runner-install-mac.yml, outside CI), so this is where nothing
-#            the macOS test has not passed on reaches a Mac. A macOS machine
-#            that never comes cancels the job: re-run it.
+#            the macOS test has not passed on reaches a Mac.
 #   publish  signs SHA256SUMS, attests, publishes. A tag push only, and
 #            only after install passed.
 #   formula  the Homebrew formula for the release (an artifact to copy to
 #            the tap repository, CoderHelm/homebrew-tap).
+#   retry    when a job ended cancelled, asks runner-release-retry.yml (on
+#            main) to look at this run once it has finished.
+#
+# macOS machines are scarce. A release takes three Mac jobs, one after the
+# other (build-macos, sign, then the macOS install test), never two at
+# once. GitHub's arm64 Macs are the scarcest ("Due to capacity constraints,
+# jobs targeting macOS arm64 runners may experience longer queue times"),
+# and a job no machine takes within about 25 minutes ends cancelled with
+# "The job was not acquired by Runner of type hosted even after multiple
+# attempts" before any step runs. So only the install test, which has to
+# run the shipped arm64 binary, asks for an arm64 Mac; the build (which
+# cross-compiles arm64 as it did x86_64) and the signing run on an Intel
+# Mac. The labels are pinned, never macos-latest, and the repository
+# variables RUNNER_RELEASE_MACOS (build and sign) and
+# RUNNER_RELEASE_MACOS_TEST (the arm64 install test) change them without a
+# code change. When the only jobs that went wrong are ones no machine took,
+# runner-release-retry.yml re-runs the failed jobs of this run (at most
+# twice): a re-run of failed jobs keeps every job that passed and its
+# artifacts, and redoes only the jobs that didn't finish and what needs
+# them. "Re-run failed jobs" by hand does the same.
 #
 # Run it by hand (workflow_dispatch) on any branch for a dry run: it builds
 # and packages everything and uploads the archives as a workflow artifact,
@@ -127,6 +154,7 @@ jobs:
   build:
     name: Build (${{ matrix.asset }})
     needs: check
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     # Read-only token, no secrets, no OIDC: this job runs the build.
     permissions:
@@ -135,19 +163,10 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - target: aarch64-apple-darwin
-            asset: macos-arm64
-            os: macos-latest
-          - target: x86_64-apple-darwin
-            asset: macos-x86_64
-            os: macos-latest
           - target: x86_64-unknown-linux-musl
             asset: linux-x86_64
-            os: ubuntu-latest
           - target: aarch64-unknown-linux-musl
             asset: linux-aarch64
-            os: ubuntu-latest
-    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -161,58 +180,23 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: rustup target add "$TARGET"
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        if: runner.os == 'Linux'
         # A fixed version: "latest" reads ziglang.org's version index on every
         # run, and a bad copy of that index fails the build.
         with:
           version: 0.17.0
-      - if: runner.os == 'Linux'
-        run: pip3 install --retries 3 --timeout 60 cargo-zigbuild==0.24.0
+      - run: pip3 install --retries 3 --timeout 60 cargo-zigbuild==0.24.0
       # No build cache: what ships is built here, from this commit.
       - name: Build coderhelm
         working-directory: services
         env:
           TARGET: ${{ matrix.target }}
-          OS: ${{ runner.os }}
         run: |
-          if [ "$OS" = Linux ]; then
-            cargo zigbuild --locked --release -p coderhelm-runner --bin coderhelm --target "$TARGET"
-          else
-            cargo build --locked --release -p coderhelm-runner --bin coderhelm --target "$TARGET"
-          fi
+          cargo zigbuild --locked --release -p coderhelm-runner --bin coderhelm --target "$TARGET"
           mkdir -p "$GITHUB_WORKSPACE/out"
           cp "target/$TARGET/release/coderhelm" "$GITHUB_WORKSPACE/out/coderhelm"
           file "$GITHUB_WORKSPACE/out/coderhelm"
-      # The macOS notification helper ("CoderHelm Notifier.app", from
-      # services/runner/notifier): clickable notifications with CoderHelm's
-      # name. Built for every macOS release, signed ad hoc here; the macos
-      # job signs it again with the Developer ID and notarizes it when the
-      # APPLE_* secrets exist. Without the helper a Mac shows notifications
-      # through osascript, which names them Script Editor and opens nothing
-      # on a click. The repository variable RUNNER_NOTIFIER_APP = "off"
-      # leaves it out.
-      - name: Build the notification helper
-        if: runner.os == 'macOS' && vars.RUNNER_NOTIFIER_APP != 'off'
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          case "$TARGET" in aarch64-*) t=arm64-apple-macos12 ;; *) t=x86_64-apple-macos12 ;; esac
-          sh services/runner/notifier/build.sh out "$t"
-          # CoderHelm's icon is in the bundle, every size, and named.
-          app="out/CoderHelm Notifier.app"
-          test -s "$app/Contents/Resources/AppIcon.icns" || { echo "::error::the notifier has no AppIcon.icns"; exit 1; }
-          [ "$(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist")" = AppIcon ] || { echo "::error::the notifier's Info.plist names no icon"; exit 1; }
-          iconutil -c iconset "$app/Contents/Resources/AppIcon.icns" -o "$RUNNER_TEMP/check.iconset"
-          [ "$(find "$RUNNER_TEMP/check.iconset" -name '*.png' | wc -l)" -eq 10 ] || { echo "::error::the notifier's icon is missing sizes"; find "$RUNNER_TEMP/check.iconset"; exit 1; }
-          # The macOS shape, transparent outside it (macOS doesn't mask icons).
-          sips -g hasAlpha "$RUNNER_TEMP/check.iconset/icon_512x512@2x.png" | grep -q 'hasAlpha: yes' || { echo "::error::the notifier's icon has no transparent margin"; exit 1; }
-          # One identity across versions: macOS keeps the person's choice by
-          # bundle id, and an ad hoc helper names it as its designated
-          # requirement rather than a new code hash per build.
-          [ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = com.coderhelm.notifier ] || { echo "::error::the notifier's bundle id changed"; exit 1; }
-          codesign -d -r- "$app" 2>&1 | grep -q 'designated => identifier "com.coderhelm.notifier"' || { echo "::error::the notifier's designated requirement isn't its bundle id"; codesign -d -r- "$app"; exit 1; }
       - name: It runs and names its version
-        if: matrix.asset == 'linux-x86_64' || matrix.asset == 'macos-arm64'
+        if: matrix.asset == 'linux-x86_64'
         env:
           WANT: ${{ needs.check.outputs.version }}
         run: |
@@ -226,19 +210,106 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  # Developer ID signing and notarization of the macOS binaries. Runs no
-  # code from the repository (no checkout). Signed only when the APPLE_*
-  # secrets exist; a bare binary can't have a ticket stapled to it, so
-  # Gatekeeper checks the notarization online on first run.
-  macos:
+  # Both macOS targets on one Mac, built as before (cargo with Apple's
+  # toolchain, the helper with swiftc), each into its own folder and its
+  # own artifact. An Intel Mac by default (see the top): it cross-compiles
+  # the arm64 binary and helper, as an arm64 Mac cross-compiled the x86_64
+  # ones. The arm64 binary runs, and names its version, in the install test
+  # on an arm64 Mac before anything is published.
+  build-macos:
+    name: Build (macOS arm64 and x86_64)
+    needs: check
+    runs-on: ${{ vars.RUNNER_RELEASE_MACOS || 'macos-15-intel' }}
+    timeout-minutes: 75
+    # Read-only token, no secrets, no OIDC: this job runs the build.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - name: Rust targets
+        working-directory: services
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      # No build cache: what ships is built here, from this commit.
+      - name: Build coderhelm
+        working-directory: services
+        run: |
+          for t in macos-arm64:aarch64-apple-darwin:arm64 macos-x86_64:x86_64-apple-darwin:x86_64; do
+            asset=${t%%:*} rest=${t#*:}
+            target=${rest%%:*} arch=${rest#*:}
+            cargo build --locked --release -p coderhelm-runner --bin coderhelm --target "$target"
+            mkdir -p "$GITHUB_WORKSPACE/out/$asset"
+            cp "target/$target/release/coderhelm" "$GITHUB_WORKSPACE/out/$asset/coderhelm"
+            file "$GITHUB_WORKSPACE/out/$asset/coderhelm"
+            [ "$(lipo -archs "$GITHUB_WORKSPACE/out/$asset/coderhelm")" = "$arch" ] || { echo "::error::$asset is not an $arch binary"; exit 1; }
+          done
+      # The macOS notification helper ("CoderHelm Notifier.app", from
+      # services/runner/notifier): clickable notifications with CoderHelm's
+      # name. Built for every macOS release, signed ad hoc here; the sign
+      # job signs it again with the Developer ID and notarizes it when the
+      # APPLE_* secrets exist. Without the helper a Mac shows notifications
+      # through osascript, which names them Script Editor and opens nothing
+      # on a click. The repository variable RUNNER_NOTIFIER_APP = "off"
+      # leaves it out.
+      - name: Build the notification helpers
+        if: vars.RUNNER_NOTIFIER_APP != 'off'
+        run: |
+          for t in macos-arm64:arm64-apple-macos12:arm64 macos-x86_64:x86_64-apple-macos12:x86_64; do
+            asset=${t%%:*} rest=${t#*:}
+            target=${rest%%:*} arch=${rest#*:}
+            sh services/runner/notifier/build.sh "out/$asset" "$target"
+            app="out/$asset/CoderHelm Notifier.app"
+            [ "$(lipo -archs "$app/Contents/MacOS/coderhelm-notifier")" = "$arch" ] || { echo "::error::the $asset notifier is not an $arch binary"; exit 1; }
+            # CoderHelm's icon is in the bundle, every size, and named.
+            test -s "$app/Contents/Resources/AppIcon.icns" || { echo "::error::the $asset notifier has no AppIcon.icns"; exit 1; }
+            [ "$(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist")" = AppIcon ] || { echo "::error::the $asset notifier's Info.plist names no icon"; exit 1; }
+            check="$RUNNER_TEMP/check-$asset.iconset"
+            iconutil -c iconset "$app/Contents/Resources/AppIcon.icns" -o "$check"
+            [ "$(find "$check" -name '*.png' | wc -l)" -eq 10 ] || { echo "::error::the $asset notifier's icon is missing sizes"; find "$check"; exit 1; }
+            # The macOS shape, transparent outside it (macOS doesn't mask icons).
+            sips -g hasAlpha "$check/icon_512x512@2x.png" | grep -q 'hasAlpha: yes' || { echo "::error::the $asset notifier's icon has no transparent margin"; exit 1; }
+            # One identity across versions: macOS keeps the person's choice by
+            # bundle id, and an ad hoc helper names it as its designated
+            # requirement rather than a new code hash per build.
+            [ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = com.coderhelm.notifier ] || { echo "::error::the $asset notifier's bundle id changed"; exit 1; }
+            codesign -d -r- "$app" 2>&1 | grep -q 'designated => identifier "com.coderhelm.notifier"' || { echo "::error::the $asset notifier's designated requirement isn't its bundle id"; codesign -d -r- "$app"; exit 1; }
+          done
+      # The binary this Mac can run runs and names its version (the arm64
+      # one also runs in the install test, on an arm64 Mac).
+      - name: It runs and names its version
+        env:
+          WANT: ${{ needs.check.outputs.version }}
+        run: |
+          case "$(uname -m)" in arm64) bin=out/macos-arm64/coderhelm ;; *) bin=out/macos-x86_64/coderhelm ;; esac
+          got=$("$bin" --version)
+          echo "$got"
+          case "$got" in *"$WANT"*) ;; *) echo "::error::coderhelm --version says '$got', not $WANT"; exit 1 ;; esac
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bin-macos-arm64
+          path: out/macos-arm64/
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bin-macos-x86_64
+          path: out/macos-x86_64/
+          if-no-files-found: error
+          retention-days: 3
+
+  # Developer ID signing and notarization of both macOS binaries, on one
+  # Mac. Runs no code from the repository (no checkout). Signed only when
+  # the APPLE_* secrets exist; a bare binary can't have a ticket stapled to
+  # it, so Gatekeeper checks the notarization online on first run. Signing
+  # needs no particular architecture, so it runs where build-macos does.
+  sign:
     name: Sign and notarize (macOS)
-    needs: [check, build]
-    runs-on: macos-latest
-    timeout-minutes: 45
+    needs: [check, build-macos]
+    runs-on: ${{ vars.RUNNER_RELEASE_MACOS || 'macos-15-intel' }}
+    timeout-minutes: 90
     permissions: {}
-    strategy:
-      matrix:
-        asset: [macos-arm64, macos-x86_64]
     env:
       APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
       APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -247,10 +318,17 @@ jobs:
       APPLE_ID: ${{ secrets.APPLE_ID }}
       APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
     steps:
+      # Each artifact into its own folder: out/bin-macos-arm64,
+      # out/bin-macos-x86_64.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: bin-${{ matrix.asset }}
+          pattern: bin-macos-*
           path: out
+      - name: Both binaries are here
+        run: |
+          for a in macos-arm64 macos-x86_64; do
+            [ -f "out/bin-$a/coderhelm" ] || { echo "::error::no binary for $a"; exit 1; }
+          done
       - name: Sign and notarize
         if: env.APPLE_CERTIFICATE_P12 != '' && env.APPLE_SIGNING_IDENTITY != '' && env.APPLE_ID != ''
         run: |
@@ -265,22 +343,25 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pass" "$kc" >/dev/null
           # shellcheck disable=SC2046 # one keychain path per word
           security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
-          chmod 0755 out/coderhelm
-          codesign --force --options runtime --timestamp --keychain "$kc" --sign "$APPLE_SIGNING_IDENTITY" out/coderhelm
-          codesign --verify --strict --verbose=2 out/coderhelm
-          ditto -c -k out/coderhelm "$RUNNER_TEMP/notarize.zip"
-          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait --timeout 30m
-          # The notification helper, when the build made it: the same
-          # identity, notarized, the ticket stapled to the app.
-          app="out/CoderHelm Notifier.app"
-          if [ -d "$app" ]; then
-            chmod 0755 "$app/Contents/MacOS/coderhelm-notifier"
-            codesign --force --options runtime --timestamp --keychain "$kc" --sign "$APPLE_SIGNING_IDENTITY" "$app"
-            codesign --verify --strict --verbose=2 "$app"
-            ditto -c -k --keepParent "$app" "$RUNNER_TEMP/notifier.zip"
-            xcrun notarytool submit "$RUNNER_TEMP/notifier.zip" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait --timeout 30m
-            xcrun stapler staple "$app"
-          fi
+          for a in macos-arm64 macos-x86_64; do
+            dir="out/bin-$a"
+            chmod 0755 "$dir/coderhelm"
+            codesign --force --options runtime --timestamp --keychain "$kc" --sign "$APPLE_SIGNING_IDENTITY" "$dir/coderhelm"
+            codesign --verify --strict --verbose=2 "$dir/coderhelm"
+            ditto -c -k "$dir/coderhelm" "$RUNNER_TEMP/notarize-$a.zip"
+            xcrun notarytool submit "$RUNNER_TEMP/notarize-$a.zip" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait --timeout 30m
+            # The notification helper, when the build made it: the same
+            # identity, notarized, the ticket stapled to the app.
+            app="$dir/CoderHelm Notifier.app"
+            if [ -d "$app" ]; then
+              chmod 0755 "$app/Contents/MacOS/coderhelm-notifier"
+              codesign --force --options runtime --timestamp --keychain "$kc" --sign "$APPLE_SIGNING_IDENTITY" "$app"
+              codesign --verify --strict --verbose=2 "$app"
+              ditto -c -k --keepParent "$app" "$RUNNER_TEMP/notifier-$a.zip"
+              xcrun notarytool submit "$RUNNER_TEMP/notifier-$a.zip" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait --timeout 30m
+              xcrun stapler staple "$app"
+            fi
+          done
           security delete-keychain "$kc"
       - name: Unsigned
         if: env.APPLE_CERTIFICATE_P12 == '' || env.APPLE_SIGNING_IDENTITY == '' || env.APPLE_ID == ''
@@ -288,8 +369,14 @@ jobs:
           echo "::warning::No APPLE_* signing secrets, so the macOS runner ships without a Developer ID signature or notarization (the signed SHA256SUMS still covers it)."
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: signed-${{ matrix.asset }}
-          path: out/
+          name: signed-macos-arm64
+          path: out/bin-macos-arm64/
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-macos-x86_64
+          path: out/bin-macos-x86_64/
           if-no-files-found: error
           retention-days: 3
 
@@ -300,7 +387,7 @@ jobs:
   # cache is only restored, never saved: nothing built here ships.
   install:
     name: Install end to end (${{ matrix.asset }})
-    needs: [check, build, macos]
+    needs: [check, build, sign]
     timeout-minutes: 75
     permissions:
       contents: read
@@ -308,9 +395,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # An arm64 Mac, pinned: the image the macOS install workflow
+          # (runner-install-mac.yml) saves its build state on.
           - asset: macos-arm64
             artifact: signed-macos-arm64
-            os: macos-latest
+            os: ${{ vars.RUNNER_RELEASE_MACOS_TEST || 'macos-26' }}
           - asset: linux-x86_64
             artifact: bin-linux-x86_64
             os: ubuntu-latest
@@ -384,7 +473,7 @@ jobs:
 
   package:
     name: Archives and checksums
-    needs: [check, build, macos]
+    needs: [check, build, sign]
     runs-on: ubuntu-latest
     permissions:
       contents: read # the install script, from the tagged commit
@@ -533,3 +622,23 @@ jobs:
           path: formula/coderhelm.rb
           if-no-files-found: error
           retention-days: 30
+
+  # A job no machine took (GitHub ends it cancelled, "not acquired by Runner
+  # of type hosted", before any step runs) is asked about once the run has
+  # finished: runner-release-retry.yml, from main, re-runs this run's failed
+  # jobs when those are the only jobs that went wrong, at most twice. It
+  # runs no code from the repository; a dispatch is the one event this
+  # token may start a workflow with.
+  retry:
+    name: Retry the jobs no machine took
+    needs: [check, build, build-macos, sign, install, package, publish, formula]
+    if: always() && contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # dispatch runner-release-retry.yml
+    steps:
+      - name: Ask runner-release-retry.yml to look at this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run runner-release-retry.yml -R "$GITHUB_REPOSITORY" --ref main -f run_id="$GITHUB_RUN_ID"
