@@ -915,6 +915,13 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schema(example = json!("Task 2 of 4 · 38 min"))]
     pub status_line: String,
+    /// The ticket's status while someone works on it by hand in Jira (its
+    /// status is in progress there and CoderHelm isn't running it): "In
+    /// Progress", "QA". CoderHelm doesn't start it on its own; a person can
+    /// still start the item. Empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("In Progress"))]
+    pub tracker_in_progress: String,
     /// Tokens.
     #[serde(default)]
     #[schema(example = json!(2100000))]

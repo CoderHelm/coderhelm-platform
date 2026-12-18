@@ -389,3 +389,19 @@ async fn requirements_live_in_their_own_rows() {
         2
     );
 }
+
+#[tokio::test]
+async fn an_item_reopened_after_merging_no_longer_reads_as_merged() {
+    let s = MemoryVoyages::default();
+    save_new(&s, T, &full()).await.unwrap();
+    let sk = item_sk("V1", "I1");
+    patch_item(&s, T, "V1", "I1", |i| i.state = ItemState::Merged)
+        .await
+        .unwrap();
+    assert_eq!(s.attr(T, &sk, "state"), Some(Attr::S("merged".into())));
+    // Reopened in Jira: what waits on it must wait again.
+    patch_item(&s, T, "V1", "I1", |i| i.state = ItemState::Waiting)
+        .await
+        .unwrap();
+    assert_eq!(s.attr(T, &sk, "state"), Some(Attr::S(String::new())));
+}

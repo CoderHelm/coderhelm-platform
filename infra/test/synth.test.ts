@@ -1375,3 +1375,16 @@ test("Chat's lookups can read what they look up from the streaming function", ()
   // Still read only where Chat only reads.
   assert.ok(!allows("dynamodb:PutItem", "table/coderhelm-prod-runs"), "never writes runs");
 });
+
+test("the worker records on the team's Jira record when Voyages last read its open epics", () => {
+  const w = synth(selfHost())["coderhelm-prod-worker"];
+  const statements = [
+    ...Object.values(w.findResources("AWS::IAM::Policy")),
+    ...Object.values(w.findResources("AWS::IAM::ManagedPolicy")),
+  ].flatMap((p: any) => p.Properties.PolicyDocument.Statement as any[]);
+  // The table is passed in from the database stack, so its ARN is an import naming the table's logical id.
+  const allows = (action: string) =>
+    statements.some((st) => st.Effect === "Allow" && [st.Action].flat().includes(action) && JSON.stringify(st.Resource).includes("JiraConfigTable"));
+  assert.ok(allows("dynamodb:GetItem"), "reads the Jira record");
+  assert.ok(allows("dynamodb:UpdateItem"), "writes epics_read_at on the Jira record");
+});
