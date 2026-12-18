@@ -556,6 +556,66 @@ pub fn scope_opens(scope: &str) -> Vec<&'static str> {
         .collect()
 }
 
+/// Why the person's role can't use `scope` through a connected app, or
+/// `None` when it can. A scope opens a base exactly as the base decides for
+/// them (`bases::decide_all`, its role and audience), the data sources as
+/// the Data sources page decides (`mcp_data::decide`), acting when the role
+/// can act. Pure, so the consent page's ticks are tested.
+pub fn scope_why(
+    scope: &str,
+    open: &std::collections::BTreeMap<&'static str, crate::bases::Decision>,
+    holder: &crate::permissions::Holder,
+    can_act: bool,
+) -> Option<String> {
+    if scope == READ_SCOPE {
+        return None;
+    }
+    if scope == oauth::WRITE_SCOPE {
+        return (!can_act)
+            .then(|| "Your role only reads, so the app can only read too.".to_string());
+    }
+    if scope == oauth::DATA_SCOPE {
+        let all: std::collections::BTreeSet<&'static str> = SCOPES.iter().copied().collect();
+        return match crate::mcp_data::decide(&all, holder) {
+            Ok(()) => None,
+            Err(crate::mcp_server::Refusal::Role(c)) => Some(format!(
+                "Your role doesn't include the team's data sources ({}). Ask an admin or owner.",
+                c.label
+            )),
+            Err(_) => Some("Apps can't query the data sources for you.".to_string()),
+        };
+    }
+    let base = crate::lookups::BASES.iter().find(|b| b.scope == scope)?;
+    match open.get(base.key) {
+        Some(d) => d.why(base),
+        None => Some(format!(
+            "Your role doesn't open what {} holds. Ask an admin.",
+            base.name
+        )),
+    }
+}
+
+/// For every scope, why the person's role can't use it (`None`: it can).
+async fn scope_choices(
+    state: &AppState,
+    claims: &Claims,
+) -> std::collections::BTreeMap<&'static str, Option<String>> {
+    let holder = roles::holder_for(state, claims).await;
+    let auds = crate::bases::audiences(state, &claims.team_id).await;
+    let who = crate::bases::Asker {
+        holder: &holder,
+        email: &claims.email,
+    };
+    // Every scope held, so only the role and the audience decide here.
+    let all: std::collections::BTreeSet<&'static str> = SCOPES.iter().copied().collect();
+    let open = crate::bases::decide_all(&who, &auds, Some(&all));
+    let can_act = holder.holds("runs") || holder.holds("plans") || holder.holds("reviews");
+    SCOPES
+        .iter()
+        .map(|s| (*s, scope_why(s, &open, &holder, can_act)))
+        .collect()
+}
+
 /// POST /api/mcp/authorize/describe — what the consent page shows.
 pub async fn describe_request(
     State(state): State<Arc<AppState>>,
@@ -565,7 +625,9 @@ pub async fn describe_request(
     own_session(&claims)?;
     let (req, client) = pending(&state, &body.request).await?;
     let holder = claims.holder();
-    let scopes: Vec<Value> = oauth::listed_scopes(&req.scopes)
+    let choices = scope_choices(&state, &claims).await;
+    let why = |s: &str| choices.get(s).cloned().flatten();
+    let scopes: Vec<Value> = SCOPES
         .iter()
         .map(|s| {
             json!({
@@ -575,6 +637,8 @@ pub async fn describe_request(
                 "opens": scope_opens(s),
                 "requested": req.scopes.iter().any(|r| r == s),
                 "always": *s == READ_SCOPE,
+                "allowed": why(s).is_none(),
+                "why": why(s),
             })
         })
         .collect();
@@ -591,8 +655,9 @@ pub async fn describe_request(
         // letting someone grant what they can't use.
         "can_act": holder.holds("runs") || holder.holds("plans") || holder.holds("reviews"),
         "mcp_url": oauth::resource(),
-        // The team lookups the page may offer as choices (`allow_scopes`),
-        // ticked by default when `default` is true.
+        // The team lookups the page offers as choices (`allow_scopes`):
+        // each one the role can use starts ticked (`default`); one it
+        // can't is shown off, with `why`.
         "reader": claims.role == crate::bases::READER_ROLE,
         "lookup_scopes": oauth::LOOKUP_SCOPES.iter().map(|s| json!({
             "key": s,
@@ -600,7 +665,9 @@ pub async fn describe_request(
             "plain": oauth::scope_plain(s),
             "opens": scope_opens(s),
             "requested": req.scopes.iter().any(|r| r == s),
-            "default": oauth::DEFAULT_LOOKUP_SCOPES.contains(s),
+            "default": why(s).is_none(),
+            "allowed": why(s).is_none(),
+            "why": why(s),
         })).collect::<Vec<_>>(),
     })))
 }
@@ -616,7 +683,7 @@ pub struct DecisionBody {
     allow_knowledge: bool,
     /// The team lookups the person ticked (`code:read`, `work:read`,
     /// `security:read`). Left out, the listed ones are granted
-    /// (`mcp_oauth::lookup_grant`).
+    /// (`mcp_oauth::lookup_grant`), each only if the role can use it.
     #[serde(default)]
     allow_scopes: Option<Vec<String>>,
 }
@@ -652,6 +719,14 @@ pub async fn decide_request(
                 super::require_sso::refused(&state, &claims.team_id, rule.require_sso).await;
             return Err(super::require_sso::refused_json(&refused));
         }
+        // A tick never grants what the role can't use (every call is
+        // checked against the role anyway).
+        let choices = scope_choices(&state, &claims).await;
+        let usable: std::collections::BTreeSet<&'static str> = choices
+            .iter()
+            .filter(|(_, w)| w.is_none())
+            .map(|(s, _)| *s)
+            .collect();
         let who = oauth::Consent {
             team_id: claims.team_id.clone(),
             user_id: claims.sub.clone(),
@@ -661,9 +736,9 @@ pub async fn decide_request(
             okta_sub: proof.okta_sub.clone(),
             entra: proof.entra.clone(),
             auth_time: Some(proof.signed_in_at(claims.iat)),
-            allow_write: body.allow_write,
-            allow_knowledge: body.allow_knowledge,
-            lookups: oauth::lookup_grant(body.allow_scopes.as_deref(), &req.scopes),
+            allow_write: body.allow_write && usable.contains(oauth::WRITE_SCOPE),
+            allow_knowledge: body.allow_knowledge && usable.contains(oauth::KNOWLEDGE_SCOPE),
+            lookups: oauth::lookup_grant(body.allow_scopes.as_deref(), &usable),
         };
         let (code, stored) = oauth::approve(&req, &client, &who, chrono::Utc::now());
         // Written before the code goes out: no connection without a record.
@@ -817,6 +892,41 @@ pub fn is_public_oauth_path(path: &str) -> bool {
 mod tests {
     use super::*;
     use crate::mcp_oauth::tests::{connect, Mem};
+
+    #[test]
+    fn every_scope_the_role_can_use_is_offered_ticked_and_the_rest_say_why() {
+        use crate::bases::Decision;
+        use crate::permissions::Holder;
+        let all_open: std::collections::BTreeMap<&'static str, Decision> = crate::lookups::BASES
+            .iter()
+            .map(|b| (b.key, Decision::Open))
+            .collect();
+        let owner = Holder::builtin("owner");
+        for s in SCOPES {
+            assert_eq!(scope_why(s, &all_open, &owner, true), None, "{s}");
+        }
+        // A member: the data sources need an admin's role; the rest open.
+        let member = Holder::builtin("member");
+        let why = scope_why(oauth::DATA_SCOPE, &all_open, &member, true).unwrap();
+        assert!(why.contains("Ask an admin or owner"), "{why}");
+        assert_eq!(scope_why(oauth::CODE_SCOPE, &all_open, &member, true), None);
+        // A role that only reads can't act.
+        assert!(scope_why(oauth::WRITE_SCOPE, &all_open, &member, false)
+            .unwrap()
+            .contains("only reads"));
+        // A base the role or its audience doesn't open says why.
+        let mut closed = all_open.clone();
+        closed.insert(crate::lookups::INFRA, Decision::Role);
+        closed.insert(crate::lookups::SECURITY, Decision::Audience);
+        assert!(scope_why(oauth::INFRA_SCOPE, &closed, &owner, true)
+            .unwrap()
+            .contains("Your role doesn't open"));
+        assert!(scope_why(oauth::SECURITY_SCOPE, &closed, &owner, true)
+            .unwrap()
+            .contains("narrower audience"));
+        // Reading runs is always there.
+        assert_eq!(scope_why(READ_SCOPE, &closed, &member, false), None);
+    }
 
     #[test]
     fn the_metadata_points_clients_at_this_install() {
