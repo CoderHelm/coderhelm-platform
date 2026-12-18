@@ -265,7 +265,8 @@ pub async fn tell(ctx: &Ctx<'_>, t: &Tell<'_>) -> Told {
 }
 
 /// Pure: the person has machines, and every one still on the team says
-/// it can't show notifications (its last heartbeat's `desktop` is not ok).
+/// it can't show notifications (its last heartbeat's `desktop` is not ok,
+/// or macOS says CoderHelm's notifications are denied).
 /// A machine that never said is taken as able to.
 pub fn desktop_off(devices: &[super::store::Device], person: &str) -> bool {
     let mine: Vec<&super::store::Device> = devices
@@ -277,7 +278,7 @@ pub fn desktop_off(devices: &[super::store::Device], person: &str) -> bool {
             d.beat
                 .as_ref()
                 .and_then(|b| b.desktop.as_ref())
-                .is_some_and(|h| !h.ok)
+                .is_some_and(|h| !h.ok || h.permission == wire::PERMISSION_DENIED)
         })
 }
 
@@ -1721,6 +1722,12 @@ mod tests {
             ],
             p
         ));
+        // macOS denied them, though the last one went through.
+        let mut denied = machine(p, "active", Some(true));
+        if let Some(h) = denied.beat.as_mut().and_then(|b| b.desktop.as_mut()) {
+            h.permission = wire::PERMISSION_DENIED.into();
+        }
+        assert!(desktop_off(&[denied], p));
     }
 
     #[test]

@@ -942,6 +942,7 @@ async fn with_notifications_off_on_every_machine_each_moment_is_emailed_at_once(
             reason: "Notifications are off for CoderHelm".into(),
             tool: "helper".into(),
             clickable: true,
+            ..Default::default()
         });
         req
     };
