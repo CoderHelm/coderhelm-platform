@@ -65,6 +65,9 @@ pub struct Store {
     /// and how many calls were waiting at once at most: lets a test pin that
     /// reads which don't depend on each other are made together.
     hold_ms: std::sync::atomic::AtomicU64,
+    /// Items DynamoDB read (gets, batch gets, every item a query looked
+    /// at): lets a test pin that a read stays bounded.
+    rows_read: std::sync::atomic::AtomicUsize,
     waiting: std::sync::atomic::AtomicUsize,
     most_waiting: std::sync::atomic::AtomicUsize,
 }
@@ -94,6 +97,11 @@ impl Store {
     /// Holds every call for `ms` before answering it, from now on.
     pub fn hold_calls(&self, ms: u64) {
         self.hold_ms.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Items DynamoDB read so far.
+    pub fn rows_read(&self) -> usize {
+        self.rows_read.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The most calls that were waiting for their answer at the same moment.
@@ -192,6 +200,18 @@ impl Store {
         rows.push(obj);
     }
 
+    /// Puts an item known to be new (no check for one with its key): seeds
+    /// thousands of rows fast.
+    pub fn put_new(&self, table: &str, item: &[(&str, Value)]) {
+        let obj: Obj = item.iter().map(|(k, v)| (k.to_string(), wire(v))).collect();
+        self.tables
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(table.to_string())
+            .or_default()
+            .push(obj);
+    }
+
     /// The items of `table` whose `pk` is `pk`, as plain JSON.
     pub fn items(&self, table: &str, pk: &str) -> Vec<Value> {
         self.tables
@@ -271,11 +291,11 @@ fn plain(o: &Obj) -> Value {
     Value::Object(o.iter().map(|(k, v)| (k.clone(), one(v))).collect())
 }
 
-fn key_names(o: &Obj) -> Vec<&'static str> {
+fn key_names(o: &Obj) -> &'static [&'static str] {
     if o.contains_key("pk") {
-        vec!["pk", "sk"]
+        &["pk", "sk"]
     } else {
-        vec!["team_id", "sk"]
+        &["team_id", "sk"]
     }
 }
 
@@ -596,6 +616,21 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
         return holds(&e[1..e.len() - 1], item, c);
     }
     let attr = |n: &str| item.and_then(|i| i.get(&c.name(n)).cloned());
+    if let Some(args) = e
+        .strip_prefix("contains(")
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        let (a, b) = args.split_once(',').unwrap_or((args, ""));
+        let have = item.and_then(|i| i.get(&c.name(a.trim())).cloned());
+        let want = c.value(b.trim());
+        return match (
+            have.as_ref().and_then(|h| h["S"].as_str()),
+            want["S"].as_str(),
+        ) {
+            (Some(h), Some(w)) => h.contains(w),
+            _ => false,
+        };
+    }
     if let Some(n) = e
         .strip_prefix("attribute_exists(")
         .and_then(|r| r.strip_suffix(')'))
@@ -846,7 +881,11 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
                     .flatten()
                     .filter_map(|k| {
                         let key = k.as_object()?;
-                        rows.iter().find(|r| same_key(r, key)).map(|i| json!(i))
+                        let hit = rows.iter().find(|r| same_key(r, key)).map(|i| json!(i));
+                        store
+                            .rows_read
+                            .fetch_add(hit.is_some() as usize, std::sync::atomic::Ordering::SeqCst);
+                        hit
                     })
                     .collect();
                 responses.insert(name.clone(), Value::Array(found));
@@ -863,6 +902,9 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
                 return internal_error();
             }
             let rows = tables.entry(table).or_default();
+            store
+                .rows_read
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             match rows.iter().find(|r| same_key(r, &key)) {
                 Some(i) => ok(json!({ "Item": project(i, req) })),
                 None => ok(json!({})),
@@ -966,11 +1008,35 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
                 }
             }
             let filter = req["FilterExpression"].as_str().map(str::to_string);
+            let filter_ctx = Ctx {
+                names: &req["ExpressionAttributeNames"],
+                values: &req["ExpressionAttributeValues"],
+            };
             let mut sort = "sk".to_string();
-            let mut rows: Vec<Obj> = tables
+            // The partition first, by a plain look at its key: a table of
+            // thousands of rows answers as fast as DynamoDB's own lookup.
+            let pk_of = |r: &Obj| -> Option<String> {
+                key_names(r)
+                    .first()
+                    .and_then(|k| r.get(*k))
+                    .and_then(|v| v["S"].as_str())
+                    .map(str::to_string)
+            };
+            let mut rows: Vec<&Obj> = tables
                 .entry(table)
                 .or_default()
                 .iter()
+                .filter(|r| {
+                    if !req["IndexName"].is_null() {
+                        return true;
+                    }
+                    let sk_ok = prefix.as_deref().is_none_or(|p| {
+                        r.get("sk")
+                            .and_then(|v| v["S"].as_str())
+                            .is_some_and(|sk| sk.starts_with(p))
+                    });
+                    sk_ok && (first_value.is_none() || pk_of(r) == first_value)
+                })
                 .filter(|r| {
                     parts.iter().all(|p| {
                         let p = p.trim();
@@ -985,9 +1051,8 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
                                 .is_some_and(|h| h.starts_with(want["S"].as_str().unwrap_or("")));
                         }
                         holds(p, Some(r), &c)
-                    }) && filter.as_deref().is_none_or(|f| holds(f, Some(r), &c))
+                    })
                 })
-                .map(|r| project(r, req))
                 .collect();
             if parts.len() > 1 {
                 let second = parts[1].trim();
@@ -1000,20 +1065,67 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
             } else if let Some(idx) = req["IndexName"].as_str() {
                 sort = format!("{idx}sk");
             }
-            rows.sort_by(|a, b| {
-                let k = |o: &Obj| {
-                    o.get(&sort)
-                        .and_then(|v| v["S"].as_str().map(str::to_string))
-                };
-                k(a).cmp(&k(b))
+            rows.sort_by_cached_key(|o| {
+                o.get(&sort)
+                    .and_then(|v| v["S"].as_str().map(str::to_string))
             });
             if req["ScanIndexForward"] == json!(false) {
                 rows.reverse();
             }
-            if let Some(n) = req["Limit"].as_u64() {
-                rows.truncate(n as usize);
+            // As DynamoDB: start after `ExclusiveStartKey`, read at most
+            // `Limit` rows, say where it stopped, and filter what was read.
+            if let Some(start) = req["ExclusiveStartKey"].as_object() {
+                if let Some(at) = rows.iter().position(|r| same_key(r, start)) {
+                    rows.drain(..=at);
+                } else {
+                    let k = start
+                        .get(&sort)
+                        .and_then(|v| v["S"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let back = req["ScanIndexForward"] == json!(false);
+                    rows.retain(|r| {
+                        let have = r.get(&sort).and_then(|v| v["S"].as_str()).unwrap_or("");
+                        if back {
+                            have < k.as_str()
+                        } else {
+                            have > k.as_str()
+                        }
+                    });
+                }
             }
-            ok(json!({ "Items": rows, "Count": rows.len(), "ScannedCount": rows.len() }))
+            let mut last: Option<Value> = None;
+            if let Some(n) = req["Limit"].as_u64() {
+                if rows.len() > n as usize {
+                    rows.truncate(n as usize);
+                    last = rows.last().map(|r| {
+                        let keys: Obj = r
+                            .iter()
+                            .filter(|(k, _)| key_names(r).contains(&k.as_str()))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        json!(keys)
+                    });
+                }
+            }
+            let scanned = rows.len();
+            store
+                .rows_read
+                .fetch_add(scanned, std::sync::atomic::Ordering::SeqCst);
+            let rows: Vec<Obj> = rows
+                .iter()
+                .filter(|r| {
+                    filter
+                        .as_deref()
+                        .is_none_or(|f| holds(f, Some(**r), &filter_ctx))
+                })
+                .map(|r| project(r, req))
+                .collect();
+            let mut out = json!({ "Items": rows, "Count": rows.len(), "ScannedCount": scanned });
+            if let Some(k) = last {
+                out["LastEvaluatedKey"] = k;
+            }
+            ok(out)
         }
         other => {
             drop(tables);

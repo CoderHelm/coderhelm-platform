@@ -216,6 +216,49 @@ pub trait VoyageStore: Send + Sync {
     async fn next_counter(&self, team: &str, sk: &str) -> Result<u64, String>;
     /// The team's voyage settings.
     async fn team_settings(&self, team: &str) -> Result<TeamSettings, String>;
+    /// Several writes at once, all or none. `false`: a `Put`'s check failed
+    /// (or another write got there first); nothing was written.
+    async fn transact(&self, team: &str, ops: &[Op]) -> Result<bool, String>;
+    /// One page of the rows whose sort key starts with `prefix`, after the
+    /// row `after`: at most `limit` rows are read. `title_has`: of those,
+    /// only rows whose `title_lc` contains it come back. `next`: where the
+    /// next page starts, `None` at the end.
+    async fn page(
+        &self,
+        team: &str,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+        title_has: Option<&str>,
+    ) -> Result<Page, String>;
+    /// The rows with these sort keys that exist (any order).
+    async fn get_many(&self, team: &str, sks: &[String]) -> Result<Vec<Row>, String>;
+}
+
+/// One write of a [`VoyageStore::transact`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Op {
+    /// As [`VoyageStore::put`].
+    Put {
+        row: Row,
+        expected: Option<u64>,
+    },
+    Delete {
+        sk: String,
+    },
+    /// Adds to (or takes from) numbers on a row, making it when missing.
+    Add {
+        sk: String,
+        add: Vec<(String, i64)>,
+    },
+}
+
+/// One page of rows.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Page {
+    pub rows: Vec<Row>,
+    /// The last row read; the next page starts after it.
+    pub next: Option<String>,
 }
 
 // ── Docs ────────────────────────────────────────────────────────────────────
@@ -477,7 +520,12 @@ pub async fn load_item(
 
 /// Writes a new voyage with every child row. Refused when the id is taken.
 pub async fn save_new(store: &dyn VoyageStore, team: &str, v: &Voyage) -> Result<(), StoreError> {
-    if !store.put(team, &head_row(v, 1)?, Some(0)).await? {
+    let mut ops = vec![Op::Put {
+        row: head_row(v, 1)?,
+        expected: Some(0),
+    }];
+    ops.extend(index::head_ops(None, v)?);
+    if !store.transact(team, &ops).await? {
         return Err(StoreError::Refused(
             "A voyage with this id already exists.".into(),
         ));
@@ -498,15 +546,32 @@ pub async fn save_new(store: &dyn VoyageStore, team: &str, v: &Voyage) -> Result
     Ok(())
 }
 
+/// The check for writing over what was read: nothing there yet, the same
+/// revision, or (a row older code wrote, with no revision) no check.
+fn expected_of(was: Option<&Row>) -> Option<u64> {
+    match was {
+        None => Some(0),
+        Some(r) if r.rev == 0 => None,
+        Some(r) => Some(r.rev),
+    }
+}
+
 /// Writes the voyage row as it is (no check of what was read).
 pub async fn save_head(store: &dyn VoyageStore, team: &str, v: &Voyage) -> Result<(), StoreError> {
-    let rev = store
-        .get(team, &plan_sk(&v.id))
-        .await?
-        .map(|r| r.rev)
-        .unwrap_or(0);
-    store.put(team, &head_row(v, rev + 1)?, None).await?;
-    Ok(())
+    for _ in 0..5 {
+        let was = store.get(team, &plan_sk(&v.id)).await?;
+        let rev = was.as_ref().map(|r| r.rev).unwrap_or(0);
+        let old = was.as_ref().and_then(from_doc::<Voyage>);
+        let mut ops = vec![Op::Put {
+            row: head_row(v, rev + 1)?,
+            expected: expected_of(was.as_ref()),
+        }];
+        ops.extend(index::head_ops(old.as_ref(), v)?);
+        if store.transact(team, &ops).await? {
+            return Ok(());
+        }
+    }
+    Err(StoreError::Conflict)
 }
 
 /// Reads the voyage row, changes it with `f` and writes it back only if
@@ -526,8 +591,14 @@ where
         let Some((mut v, rev)) = load_head(store, team, voyage_id).await? else {
             return Err(StoreError::NotFound);
         };
+        let old = v.clone();
         let out = f(&mut v);
-        if store.put(team, &head_row(&v, rev + 1)?, Some(rev)).await? {
+        let mut ops = vec![Op::Put {
+            row: head_row(&v, rev + 1)?,
+            expected: Some(rev),
+        }];
+        ops.extend(index::head_ops(Some(&old), &v)?);
+        if store.transact(team, &ops).await? {
             return Ok((v, out));
         }
     }
@@ -541,15 +612,20 @@ pub async fn save_item(
     voyage_id: &str,
     item: &Item,
 ) -> Result<(), StoreError> {
-    let rev = store
-        .get(team, &item_sk(voyage_id, &item.id))
-        .await?
-        .map(|r| r.rev)
-        .unwrap_or(0);
-    store
-        .put(team, &item_row(voyage_id, item, rev + 1)?, None)
-        .await?;
-    Ok(())
+    for _ in 0..5 {
+        let was = store.get(team, &item_sk(voyage_id, &item.id)).await?;
+        let rev = was.as_ref().map(|r| r.rev).unwrap_or(0);
+        let old = was.as_ref().and_then(from_doc::<Item>);
+        let mut ops = vec![Op::Put {
+            row: item_row(voyage_id, item, rev + 1)?,
+            expected: expected_of(was.as_ref()),
+        }];
+        ops.extend(index::item_ops(voyage_id, old.as_ref(), Some(item)));
+        if store.transact(team, &ops).await? {
+            return Ok(());
+        }
+    }
+    Err(StoreError::Conflict)
 }
 
 /// Reads an item, changes it with `f` and writes it back only if nobody
@@ -569,11 +645,14 @@ where
         let Some((mut item, rev)) = load_item(store, team, voyage_id, item_id).await? else {
             return Err(StoreError::NotFound);
         };
+        let old = item.clone();
         let out = f(&mut item);
-        if store
-            .put(team, &item_row(voyage_id, &item, rev + 1)?, Some(rev))
-            .await?
-        {
+        let mut ops = vec![Op::Put {
+            row: item_row(voyage_id, &item, rev + 1)?,
+            expected: Some(rev),
+        }];
+        ops.extend(index::item_ops(voyage_id, Some(&old), Some(&item)));
+        if store.transact(team, &ops).await? {
             return Ok((item, out));
         }
     }
@@ -586,7 +665,15 @@ pub async fn remove_item(
     voyage_id: &str,
     item_id: &str,
 ) -> Result<(), StoreError> {
-    Ok(store.delete(team, &item_sk(voyage_id, item_id)).await?)
+    let sk = item_sk(voyage_id, item_id);
+    let Some(was) = store.get(team, &sk).await? else {
+        return Ok(());
+    };
+    let old = from_doc::<Item>(&was);
+    let mut ops = vec![Op::Delete { sk }];
+    ops.extend(index::item_ops(voyage_id, old.as_ref(), None));
+    store.transact(team, &ops).await?;
+    Ok(())
 }
 
 async fn put_child<T: Serialize>(
@@ -1072,6 +1159,59 @@ fn derr(e: impl std::error::Error + Send + Sync + 'static) -> String {
     aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string()
 }
 
+/// The parts of a [`VoyageStore::put`] as an update: the expression, the
+/// names and values it uses, and its check.
+type Parts = (
+    String,
+    HashMap<String, String>,
+    HashMap<String, AttributeValue>,
+    Option<String>,
+);
+
+fn put_parts(row: &Row, expected: Option<u64>) -> Parts {
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut values: HashMap<String, AttributeValue> = HashMap::new();
+    let mut sets = vec!["#doc = :doc".to_string(), "#rev = :rev".to_string()];
+    names.insert("#doc".into(), "doc".into());
+    names.insert("#rev".into(), "rev".into());
+    values.insert(":doc".into(), av(&row.doc));
+    values.insert(":rev".into(), AttributeValue::N(row.rev.to_string()));
+    for (n, (name, value)) in row.attrs.iter().enumerate() {
+        sets.push(format!("#a{n} = :a{n}"));
+        let v = match value {
+            Attr::S(x) => av(x),
+            Attr::N(x) => AttributeValue::N(x.to_string()),
+            Attr::L(xs) => AttributeValue::L(xs.iter().map(|x| av(x)).collect()),
+        };
+        names.insert(format!("#a{n}"), name.clone());
+        values.insert(format!(":a{n}"), v);
+    }
+    let cond = match expected {
+        None => None,
+        Some(0) => {
+            names.insert("#sk".into(), "sk".into());
+            Some("attribute_not_exists(#sk)".to_string())
+        }
+        Some(n) => {
+            values.insert(":cur".into(), AttributeValue::N(n.to_string()));
+            Some("#rev = :cur".to_string())
+        }
+    };
+    (format!("SET {}", sets.join(", ")), names, values, cond)
+}
+
+fn add_parts(add: &[(String, i64)]) -> Parts {
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut values: HashMap<String, AttributeValue> = HashMap::new();
+    let mut parts = Vec::new();
+    for (n, (name, by)) in add.iter().enumerate() {
+        parts.push(format!("#n{n} :n{n}"));
+        names.insert(format!("#n{n}"), name.clone());
+        values.insert(format!(":n{n}"), AttributeValue::N(by.to_string()));
+    }
+    (format!("ADD {}", parts.join(", ")), names, values, None)
+}
+
 fn row_of(item: &HashMap<String, AttributeValue>) -> Row {
     let g = |k: &str| {
         item.get(k)
@@ -1087,8 +1227,24 @@ fn row_of(item: &HashMap<String, AttributeValue>) -> Row {
             .and_then(|v| v.as_n().ok())
             .and_then(|n| n.parse().ok())
             .unwrap_or(0),
-        attrs: Vec::new(),
+        attrs: numbers_of(item.iter().filter_map(|(k, v)| {
+            v.as_n()
+                .ok()
+                .and_then(|n| n.parse::<i64>().ok())
+                .map(|n| (k, n))
+        })),
     }
+}
+
+/// The list's numbers on a row (`n_*`), for [`index`]; other attributes
+/// stay off reads.
+fn numbers_of<'a>(it: impl Iterator<Item = (&'a String, i64)>) -> Vec<(String, Attr)> {
+    let mut out: Vec<(String, Attr)> = it
+        .filter(|(k, _)| k.starts_with("n_"))
+        .map(|(k, n)| (k.clone(), Attr::N(n)))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 impl DynamoVoyages {
@@ -1209,42 +1365,17 @@ impl VoyageStore for DynamoVoyages {
     }
 
     async fn put(&self, team: &str, row: &Row, expected: Option<u64>) -> Result<bool, String> {
-        let mut sets = vec!["#doc = :doc".to_string(), "#rev = :rev".to_string()];
-        let mut req = self
+        let (expr, names, values, cond) = put_parts(row, expected);
+        let req = self
             .dynamo
             .update_item()
             .table_name(&self.plans_table)
             .key("pk", av(team))
             .key("sk", av(&row.sk))
-            .expression_attribute_names("#doc", "doc")
-            .expression_attribute_names("#rev", "rev")
-            .expression_attribute_values(":doc", av(&row.doc))
-            .expression_attribute_values(":rev", AttributeValue::N(row.rev.to_string()));
-        for (n, (name, value)) in row.attrs.iter().enumerate() {
-            sets.push(format!("#a{n} = :a{n}"));
-            let v = match value {
-                Attr::S(x) => av(x),
-                Attr::N(x) => AttributeValue::N(x.to_string()),
-                Attr::L(xs) => AttributeValue::L(xs.iter().map(|x| av(x)).collect()),
-            };
-            req = req
-                .expression_attribute_names(format!("#a{n}"), name)
-                .expression_attribute_values(format!(":a{n}"), v);
-        }
-        req = req.update_expression(format!("SET {}", sets.join(", ")));
-        match expected {
-            None => {}
-            Some(0) => {
-                req = req
-                    .condition_expression("attribute_not_exists(#sk)")
-                    .expression_attribute_names("#sk", "sk");
-            }
-            Some(n) => {
-                req = req
-                    .condition_expression("#rev = :cur")
-                    .expression_attribute_values(":cur", AttributeValue::N(n.to_string()));
-            }
-        }
+            .update_expression(expr)
+            .set_expression_attribute_names(Some(names))
+            .set_expression_attribute_values(Some(values))
+            .set_condition_expression(cond);
         match req.send().await {
             Ok(_) => Ok(true),
             Err(e)
@@ -1287,6 +1418,90 @@ impl VoyageStore for DynamoVoyages {
             .and_then(|a| a.get("n").cloned())
             .and_then(|v| v.as_n().ok().and_then(|n| n.parse().ok()))
             .ok_or_else(|| "the key counter gave no number".to_string())
+    }
+
+    async fn transact(&self, team: &str, ops: &[Op]) -> Result<bool, String> {
+        self.transact_writes(team, ops).await
+    }
+
+    async fn page(
+        &self,
+        team: &str,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+        title_has: Option<&str>,
+    ) -> Result<Page, String> {
+        let mut q = self
+            .dynamo
+            .query()
+            .table_name(&self.plans_table)
+            .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
+            .expression_attribute_values(":pk", av(team))
+            .expression_attribute_values(":p", av(prefix))
+            .limit(limit.clamp(1, 1000) as i32);
+        if let Some(a) = after {
+            q = q
+                .exclusive_start_key("pk", av(team))
+                .exclusive_start_key("sk", av(a));
+        }
+        if let Some(t) = title_has.filter(|t| !t.is_empty()) {
+            q = q
+                .filter_expression("contains(#t, :t)")
+                .expression_attribute_names("#t", "title_lc")
+                .expression_attribute_values(":t", av(t));
+        }
+        let out = q.send().await.map_err(derr)?;
+        let next = out
+            .last_evaluated_key
+            .as_ref()
+            .and_then(|k| k.get("sk"))
+            .and_then(|v| v.as_s().ok())
+            .cloned();
+        Ok(Page {
+            rows: out.items.unwrap_or_default().iter().map(row_of).collect(),
+            next,
+        })
+    }
+
+    async fn get_many(&self, team: &str, sks: &[String]) -> Result<Vec<Row>, String> {
+        use aws_sdk_dynamodb::types::KeysAndAttributes;
+        let mut out = Vec::new();
+        for chunk in sks.chunks(100) {
+            let mut keys: Vec<HashMap<String, AttributeValue>> = chunk
+                .iter()
+                .map(|sk| HashMap::from([("pk".to_string(), av(team)), ("sk".to_string(), av(sk))]))
+                .collect();
+            for _ in 0..5 {
+                if keys.is_empty() {
+                    break;
+                }
+                let ka = KeysAndAttributes::builder()
+                    .set_keys(Some(std::mem::take(&mut keys)))
+                    .build()
+                    .map_err(derr)?;
+                let res = self
+                    .dynamo
+                    .batch_get_item()
+                    .request_items(&self.plans_table, ka)
+                    .send()
+                    .await
+                    .map_err(derr)?;
+                if let Some(found) = res
+                    .responses
+                    .as_ref()
+                    .and_then(|r| r.get(&self.plans_table))
+                {
+                    out.extend(found.iter().map(row_of));
+                }
+                keys = res
+                    .unprocessed_keys
+                    .and_then(|mut u| u.remove(&self.plans_table))
+                    .map(|k| k.keys)
+                    .unwrap_or_default();
+            }
+        }
+        Ok(out)
     }
 
     async fn team_settings(&self, team: &str) -> Result<TeamSettings, String> {
@@ -1337,6 +1552,71 @@ impl VoyageStore for DynamoVoyages {
     }
 }
 
+impl DynamoVoyages {
+    fn update_of(
+        &self,
+        team: &str,
+        sk: &str,
+        parts: Parts,
+    ) -> Result<aws_sdk_dynamodb::types::Update, String> {
+        let (expr, names, values, cond) = parts;
+        aws_sdk_dynamodb::types::Update::builder()
+            .table_name(&self.plans_table)
+            .key("pk", av(team))
+            .key("sk", av(sk))
+            .update_expression(expr)
+            .set_expression_attribute_names(Some(names))
+            .set_expression_attribute_values(Some(values))
+            .set_condition_expression(cond)
+            .build()
+            .map_err(derr)
+    }
+
+    pub(crate) async fn transact_writes(&self, team: &str, ops: &[Op]) -> Result<bool, String> {
+        use aws_sdk_dynamodb::types::{Delete, TransactWriteItem};
+        let mut items = Vec::with_capacity(ops.len());
+        for op in ops {
+            let w = match op {
+                Op::Put { row, expected } => TransactWriteItem::builder()
+                    .update(self.update_of(team, &row.sk, put_parts(row, *expected))?)
+                    .build(),
+                Op::Add { sk, add } => TransactWriteItem::builder()
+                    .update(self.update_of(team, sk, add_parts(add))?)
+                    .build(),
+                Op::Delete { sk } => TransactWriteItem::builder()
+                    .delete(
+                        Delete::builder()
+                            .table_name(&self.plans_table)
+                            .key("pk", av(team))
+                            .key("sk", av(sk))
+                            .build()
+                            .map_err(derr)?,
+                    )
+                    .build(),
+            };
+            items.push(w);
+        }
+        match self
+            .dynamo
+            .transact_write_items()
+            .set_transact_items(Some(items))
+            .send()
+            .await
+        {
+            Ok(_) => Ok(true),
+            // A check failed, or another write to one of these rows was in
+            // flight: the caller reads again and retries.
+            Err(e)
+                if e.as_service_error()
+                    .is_some_and(|x| x.is_transaction_canceled_exception()) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(derr(e)),
+        }
+    }
+}
+
 // ── In memory (tests) ───────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Default)]
@@ -1353,6 +1633,21 @@ pub struct MemoryVoyages {
     counters: Mutex<HashMap<(String, String), u64>>,
     /// Team voyage settings by team.
     pub settings: Mutex<HashMap<String, TeamSettings>>,
+    /// Rows read so far (gets, queries, pages), for tests that a read stays
+    /// bounded.
+    pub rows_read: std::sync::atomic::AtomicUsize,
+}
+
+fn kept_row(sk: &str, k: &Kept) -> Row {
+    Row {
+        sk: sk.to_string(),
+        doc: k.doc.clone(),
+        rev: k.rev,
+        attrs: numbers_of(k.attrs.iter().filter_map(|(n, v)| match v {
+            Attr::N(x) => Some((n, *x)),
+            _ => None,
+        })),
+    }
 }
 
 impl MemoryVoyages {
@@ -1384,6 +1679,16 @@ impl MemoryVoyages {
             .insert(team.to_string(), s);
     }
 
+    /// Rows read so far.
+    pub fn reads(&self) -> usize {
+        self.rows_read.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn read(&self, n: usize) {
+        self.rows_read
+            .fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn rows_where(
         &self,
         team: &str,
@@ -1394,13 +1699,9 @@ impl MemoryVoyages {
         let mut out: Vec<Row> = rows
             .iter()
             .filter(|((t, sk), k)| t == team && keep(sk, k))
-            .map(|((_, sk), k)| Row {
-                sk: sk.clone(),
-                doc: k.doc.clone(),
-                rev: k.rev,
-                attrs: Vec::new(),
-            })
+            .map(|((_, sk), k)| kept_row(sk, k))
             .collect();
+        self.read(out.len());
         if newest_first {
             out.reverse();
         }
@@ -1411,17 +1712,13 @@ impl MemoryVoyages {
 #[async_trait::async_trait]
 impl VoyageStore for MemoryVoyages {
     async fn get(&self, team: &str, sk: &str) -> Result<Option<Row>, String> {
+        self.read(1);
         Ok(self
             .rows
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&(team.to_string(), sk.to_string()))
-            .map(|k| Row {
-                sk: sk.to_string(),
-                doc: k.doc.clone(),
-                rev: k.rev,
-                attrs: Vec::new(),
-            }))
+            .map(|k| kept_row(sk, k)))
     }
 
     async fn query_prefix(
@@ -1491,6 +1788,109 @@ impl VoyageStore for MemoryVoyages {
         Ok(*n)
     }
 
+    async fn transact(&self, team: &str, ops: &[Op]) -> Result<bool, String> {
+        let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        let key = |sk: &str| (team.to_string(), sk.to_string());
+        for op in ops {
+            if let Op::Put { row, expected } = op {
+                let cur = rows.get(&key(&row.sk));
+                let ok = match expected {
+                    None => true,
+                    Some(0) => cur.is_none(),
+                    Some(n) => cur.is_some_and(|k| k.rev == *n),
+                };
+                if !ok {
+                    return Ok(false);
+                }
+            }
+        }
+        for op in ops {
+            match op {
+                Op::Put { row, .. } => {
+                    let kept = rows.entry(key(&row.sk)).or_default();
+                    kept.doc = row.doc.clone();
+                    kept.rev = row.rev;
+                    for (name, v) in &row.attrs {
+                        kept.attrs.insert(name.clone(), v.clone());
+                    }
+                }
+                Op::Delete { sk } => {
+                    rows.remove(&key(sk));
+                }
+                Op::Add { sk, add } => {
+                    let kept = rows.entry(key(sk)).or_default();
+                    for (name, by) in add {
+                        let have = match kept.attrs.get(name) {
+                            Some(Attr::N(n)) => *n,
+                            _ => 0,
+                        };
+                        kept.attrs.insert(name.clone(), Attr::N(have + by));
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    async fn page(
+        &self,
+        team: &str,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+        title_has: Option<&str>,
+    ) -> Result<Page, String> {
+        let rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        let from = (team.to_string(), after.unwrap_or(prefix).to_string());
+        let mut read: Vec<(String, Kept)> = Vec::new();
+        let mut more = false;
+        for ((t, sk), k) in rows.range(from..) {
+            if t != team || !sk.starts_with(prefix) {
+                break;
+            }
+            if after == Some(sk.as_str()) {
+                continue;
+            }
+            if read.len() == limit.max(1) {
+                more = true;
+                break;
+            }
+            read.push((sk.clone(), k.clone()));
+        }
+        self.read(read.len());
+        let next = if more {
+            read.last().map(|(sk, _)| sk.clone())
+        } else {
+            None
+        };
+        let has = title_has.filter(|t| !t.is_empty());
+        Ok(Page {
+            rows: read
+                .iter()
+                .filter(|(_, k)| {
+                    has.is_none_or(
+                        |t| matches!(k.attrs.get("title_lc"), Some(Attr::S(x)) if x.contains(t)),
+                    )
+                })
+                .map(|(sk, k)| kept_row(sk, k))
+                .collect(),
+            next,
+        })
+    }
+
+    async fn get_many(&self, team: &str, sks: &[String]) -> Result<Vec<Row>, String> {
+        let rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        let out: Vec<Row> = sks
+            .iter()
+            .filter_map(|sk| {
+                rows.get(&(team.to_string(), sk.clone()))
+                    .map(|k| kept_row(sk, k))
+            })
+            .collect();
+        self.read(out.len());
+        Ok(out)
+    }
+
     async fn team_settings(&self, team: &str) -> Result<TeamSettings, String> {
         Ok(self
             .settings
@@ -1515,6 +1915,8 @@ pub fn keys_by_ref(voyages: &[Voyage]) -> BTreeMap<String, String> {
     }
     out
 }
+
+pub mod index;
 
 #[cfg(test)]
 mod tests;

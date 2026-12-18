@@ -118,10 +118,11 @@ fn a_strategy_never_runs_a_model_the_team_did_not_allow() {
     };
     let allowed = models::allowed_models(AGENT_CODER, &chose_heavy);
     assert!(!models::guard(models::MEASURED_LIGHT_MODEL, &allowed));
+    // No strategy runs a model at all now: the team's settings decide.
     for key in [models::LIGHTER, models::STRONGER] {
-        let m = models::resolve(key, &allowed).expect("two models allowed");
-        assert!(models::guard(&m, &allowed));
+        assert_eq!(models::resolve(key, &allowed), None);
     }
+    assert!(models::model_variants(AGENT_CODER, &allowed).is_empty());
     let strongest = TeamModels {
         review_strongest: true,
         ..Default::default()

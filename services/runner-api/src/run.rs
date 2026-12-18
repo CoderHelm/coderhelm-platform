@@ -75,6 +75,9 @@ pub enum RoundKind {
     Answer,
     /// The run goes on from its last checkpoint (after a limit, a restart).
     Continue,
+    /// The plan, before any code: read-only, in the plan folder
+    /// (`crate::plan_here`). Its result is a plan, never an upload.
+    Plan,
 }
 
 impl RoundKind {
@@ -86,6 +89,7 @@ impl RoundKind {
             RoundKind::CiFix => "ci_fix",
             RoundKind::Answer => "answer",
             RoundKind::Continue => "continue",
+            RoundKind::Plan => "plan",
         }
     }
 }
@@ -174,9 +178,15 @@ pub struct Limits {
     pub wall_minutes: u32,
     /// No progress for this long is a stall.
     pub stall_minutes: u32,
-    /// `--model`, when the team names one.
+    /// `--model`: the team's planning model for a plan round, its coding
+    /// model for any other, or the person's own choice
+    /// (`crate::plan_here::round_model`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
+    /// The models to try, in order, when the person's Claude plan can't
+    /// use `model`; after them, the plan's own default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_models: Vec<String>,
     /// The repository's own test, build and lint commands, as CoderHelm
     /// learned them. The runner allows `Bash(<command>)` for each one that
     /// passes its own hard-deny list; it never allows anything else the
@@ -245,6 +255,9 @@ pub struct Brief {
     /// leaves the machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub my_db: Option<crate::data::MyDbRules>,
+    /// A plan round's planner instructions (`RoundKind::Plan` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_prompt: Option<crate::plan_here::PlanPrompt>,
 }
 
 /// The answer to [`ClaimRequest`]: the lease and what to work from.

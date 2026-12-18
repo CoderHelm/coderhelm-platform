@@ -1273,6 +1273,7 @@ fn build_app(state: Arc<AppState>) -> Router {
             get(routes::voyages::list_voyages).post(routes::voyages::create_voyage),
         )
         .route("/voyages/templates", get(routes::voyages::list_templates))
+        .route("/voyages/capacity", get(routes::voyages::capacity))
         .route("/voyages/people", get(routes::voyages::list_people))
         .route(
             "/voyages/:voyage_id/assignment",
@@ -1280,6 +1281,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         )
         .route("/voyages/priority", put(routes::voyages::set_priority))
         .route("/voyages/:voyage_id", get(routes::voyages::get_voyage))
+        .route(
+            "/voyages/:voyage_id/items",
+            get(routes::voyages::list_items),
+        )
         .route("/voyages/:voyage_id/say", post(routes::voyages::say))
         .route("/voyages/:voyage_id/answer", post(routes::voyages::answer))
         .route(
@@ -2359,6 +2364,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::local_runs::dash::run_where),
         )
         .route(
+            "/runs/:run_id/local/plan-on",
+            post(routes::local_runs::plan_on::run_plan_on),
+        )
+        .route(
             "/runs/:run_id/local/follow-up",
             post(routes::local_runs::follow::run_follow_up),
         )
@@ -2589,6 +2598,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/runs/:run_id/finish",
             post(routes::local_runs::runner::finish),
+        )
+        .route(
+            "/runs/:run_id/plan",
+            post(routes::local_runs::plan_on::plan),
         )
         .route(
             "/runs/:run_id/takeover",

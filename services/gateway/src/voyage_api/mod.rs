@@ -19,7 +19,7 @@ use axum::{http::StatusCode, Json};
 use common::order_rules::{DynamoRules, RuleStore};
 use common::voyage::{
     Decision, DecisionKind, Event, Health, Item, ItemState, QuestionOption, Readiness, RunWhere,
-    Settings, Size, StateCounts, Voyage, VoyageState,
+    Settings, Size, Voyage, VoyageState,
 };
 use common::voyage_store::{self as store, DynamoVoyages, StoreError, VoyageStore};
 use tracing::warn;
@@ -199,6 +199,11 @@ pub async fn view(
     voyage_id: &str,
 ) -> Result<Voyage, StatusCode> {
     let mut v = load(state, claims, voyage_id).await?;
+    // The whole voyage is read anyway: put its list rows right if they
+    // drifted (a write that raced the first build of the list).
+    if let Err(e) = store::index::reconcile(&voyages(state), &claims.team_id, &v).await {
+        warn!(voyage_id = %v.id, error = %e, "Could not check the voyage's list rows");
+    }
     finish(state, claims, &mut v).await;
     Ok(v)
 }
@@ -235,35 +240,7 @@ fn refuse(state_now: VoyageState) -> Result<(), StatusCode> {
 
 // ── The list ────────────────────────────────────────────────────────────────
 
-/// Which tab a voyage is on.
-pub fn tab_of(st: VoyageState) -> &'static str {
-    match st {
-        VoyageState::Describing | VoyageState::Reading | VoyageState::Breakdown => "planning",
-        VoyageState::Done => "done",
-        VoyageState::Archived | VoyageState::Abandoned => "archived",
-        VoyageState::Creating
-        | VoyageState::Running
-        | VoyageState::Paused
-        | VoyageState::OverBudget => "active",
-    }
-}
-
-/// Counts per state, for the progress bar.
-pub fn counts(items: &[Item]) -> StateCounts {
-    let mut c = StateCounts::default();
-    for i in items {
-        match i.state {
-            ItemState::Merged => c.merged += 1,
-            ItemState::Running | ItemState::InReview => c.running += 1,
-            ItemState::Stuck | ItemState::Failed | ItemState::Reverted => c.stuck += 1,
-            ItemState::NeedsAnswer => c.needs_answer += 1,
-            ItemState::Waiting | ItemState::Ready | ItemState::AwaitingApproval => c.waiting += 1,
-            ItemState::Draft | ItemState::NotStarted => c.not_started += 1,
-            ItemState::Dropped => c.dropped += 1,
-        }
-    }
-    c
-}
+pub use store::index::tab_of;
 
 /// How the voyage's tickets are kept, in a few words.
 pub fn tracker_text(s: &Settings) -> String {
@@ -279,14 +256,17 @@ pub fn tracker_text(s: &Settings) -> String {
     }
 }
 
-/// One voyage as the list shows it.
+/// One voyage as the list shows it, from the whole voyage.
 pub fn summary(v: &Voyage) -> VoyageSummary {
-    let c = counts(&v.items);
-    let total = v
-        .items
-        .iter()
-        .filter(|i| i.state != ItemState::Dropped)
-        .count() as u32;
+    let mut s = summary_with(v, &store::index::progress_of(&v.items));
+    if v.needs_you.is_empty() {
+        s.needs = needs_of_items(&v.items);
+    }
+    s
+}
+
+/// The items that need someone, by name ("ACME-12 needs an answer").
+fn needs_of_items(items: &[Item]) -> Vec<String> {
     let label = |i: &Item| {
         if i.key.is_empty() {
             i.n.clone()
@@ -294,6 +274,33 @@ pub fn summary(v: &Voyage) -> VoyageSummary {
             i.key.clone()
         }
     };
+    items
+        .iter()
+        .filter(|i| i.state == ItemState::NeedsAnswer)
+        .map(|i| format!("{} needs an answer", label(i)))
+        .chain(
+            items
+                .iter()
+                .filter(|i| i.state == ItemState::Stuck)
+                .map(|i| format!("{} is stuck", label(i))),
+        )
+        .collect()
+}
+
+/// "1 item", "3 items".
+fn items_word(n: u32) -> String {
+    if n == 1 {
+        "1 item".into()
+    } else {
+        format!("{n} items")
+    }
+}
+
+/// One voyage as the list shows it, from its list row and its progress
+/// (no item is read).
+pub fn summary_with(v: &Voyage, p: &store::index::Progress) -> VoyageSummary {
+    let c = p.counts.clone();
+    let total = p.total;
     let mut needs: Vec<String> = v
         .needs_you
         .iter()
@@ -306,22 +313,29 @@ pub fn summary(v: &Voyage) -> VoyageSummary {
         })
         .collect();
     if needs.is_empty() {
-        needs = v
-            .items
-            .iter()
-            .filter(|i| i.state == ItemState::NeedsAnswer)
-            .map(|i| format!("{} needs an answer", label(i)))
-            .chain(
-                v.items
-                    .iter()
-                    .filter(|i| i.state == ItemState::Stuck)
-                    .map(|i| format!("{} is stuck", label(i))),
-            )
-            .collect();
+        if c.needs_answer > 0 {
+            let verb = if c.needs_answer == 1 { "needs" } else { "need" };
+            needs.push(format!("{} {verb} an answer", items_word(c.needs_answer)));
+        }
+        if c.stuck > 0 {
+            let verb = if c.stuck == 1 { "is" } else { "are" };
+            needs.push(format!("{} {verb} stuck", items_word(c.stuck)));
+        }
     }
+    let started = !v.started_at.is_empty()
+        || !matches!(
+            v.state,
+            VoyageState::Describing | VoyageState::Reading | VoyageState::Breakdown
+        );
     let (forecast_text, forecast_sub) = match v.state {
         VoyageState::Done => (format!("Done {}", weekday_words(&v.done_at)), String::new()),
-        _ if v.forecast.likely.is_empty() => ("Not started".to_string(), String::new()),
+        // Nothing to forecast before CoderHelm starts: say when it will be,
+        // never "Not started" beside work the tracker already finished.
+        _ if v.forecast.likely.is_empty() && !started => (
+            "No forecast yet".to_string(),
+            "Forecast once it starts".to_string(),
+        ),
+        _ if v.forecast.likely.is_empty() => ("No forecast yet".to_string(), String::new()),
         _ => (
             format!("Likely {}", weekday_words(&v.forecast.likely)),
             if !v.forecast.p80.is_empty() {
@@ -334,13 +348,10 @@ pub fn summary(v: &Voyage) -> VoyageSummary {
         ),
     };
     let done_note = if v.state == VoyageState::Done {
-        let splits = v.items.iter().filter(|i| i.origin == "split").count();
-        let reverted = v
-            .items
-            .iter()
-            .filter(|i| i.state == ItemState::Reverted)
-            .count();
-        format!("{} items, {splits} split, {reverted} reverted", c.merged)
+        format!(
+            "{} items, {} split, {} reverted",
+            c.merged, p.split, p.reverted
+        )
     } else {
         String::new()
     };
@@ -369,6 +380,8 @@ pub fn summary(v: &Voyage) -> VoyageSummary {
         done_note,
         done_at: v.done_at.clone(),
         epic: epic_line(v),
+        done_outside: p.done_outside,
+        started,
     }
 }
 
@@ -415,55 +428,201 @@ fn done_recently(v: &Voyage, now: chrono::DateTime<chrono::Utc>) -> bool {
         })
 }
 
-pub async fn list(state: &Arc<AppState>, claims: &Claims, q: ListQuery) -> Res<VoyageList> {
-    let tab = q.tab.as_deref().unwrap_or("active");
-    if !["active", "planning", "done", "archived"].contains(&tab) {
+/// A page's place in a tab, as the address carries it.
+fn cursor_of(sk: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sk)
+}
+
+/// The list row a cursor points after; refused when it isn't on `tab`.
+fn after_of(cursor: &str, tab: &str) -> Result<String, StatusCode> {
+    use base64::Engine;
+    let sk = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(cursor.trim())
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    if !sk.starts_with(&store::index::list_prefix(tab)) {
         return Err(StatusCode::BAD_REQUEST);
     }
+    Ok(sk)
+}
+
+/// The voyages on a tab, one page at a time. A page is one query of the
+/// tab's list rows (at most [`store::index::MAX_PAGE`]) and one batch read
+/// of their progress, whatever the team's size; the tab counts are one row.
+pub async fn list(state: &Arc<AppState>, claims: &Claims, q: ListQuery) -> Res<VoyageList> {
+    let tab = q.tab.as_deref().unwrap_or("active");
+    if !store::index::TABS.contains(&tab) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let limit = q
+        .limit
+        .unwrap_or(store::index::DEFAULT_PAGE as u32)
+        .clamp(1, store::index::MAX_PAGE as u32) as usize;
+    let after = q.cursor.as_deref().map(|c| after_of(c, tab)).transpose()?;
+    let needle =
+        q.q.as_deref()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty());
+    let team = claims.team_id.as_str();
     let s = voyages(state);
-    let heads = store::list(&s, &claims.team_id).await.map_err(internal)?;
-    let all = heads.clone();
-    let mut counts_by_tab = ListCounts::default();
-    for v in &heads {
-        match tab_of(v.state) {
-            "active" => counts_by_tab.active += 1,
-            "planning" => counts_by_tab.planning += 1,
-            "done" => counts_by_tab.done += 1,
-            _ => counts_by_tab.archived += 1,
+    let mut counts = store::index::counts(&s, team).await.map_err(internal)?;
+    if !counts.built {
+        // Once per team: its list rows are made from its voyages.
+        counts = store::index::rebuild(&s, team).await.map_err(internal)?;
+    }
+    let first = after.is_none();
+    let prefix = store::index::list_prefix(tab);
+    let done_prefix = store::index::list_prefix("done");
+    let recent_wanted = tab == "active" && first && needle.is_none();
+    let (page, recent, jira_epics, capacity) = tokio::join!(
+        s.page(team, &prefix, after.as_deref(), limit, needle.as_deref()),
+        async {
+            if recent_wanted {
+                s.page(team, &done_prefix, None, 5, None).await
+            } else {
+                Ok(store::Page::default())
+            }
+        },
+        async {
+            if first {
+                epic_discover::discovery_for(state, team, &counts.projects).await
+            } else {
+                Default::default()
+            }
+        },
+        async {
+            if q.capacity.unwrap_or(false) {
+                run::capacity(state, claims).await
+            } else {
+                Vec::new()
+            }
+        },
+    );
+    let page = page.map_err(internal)?;
+    let recent = recent.map_err(internal)?;
+    // A tab read to its end in one page says exactly how many it has.
+    if first && needle.is_none() && page.next.is_none() {
+        let seen = page.rows.len() as u32;
+        if let Err(e) = store::index::settle_count(&s, team, tab, seen, &counts).await {
+            warn!(error = %e, "Could not settle the voyage tab count");
         }
+        set_count(&mut counts, tab, seen);
     }
     let now = chrono::Utc::now();
-    let mut shown: Vec<Voyage> = Vec::new();
-    let mut recent: Vec<Voyage> = Vec::new();
-    for head in heads {
-        let on_tab = tab_of(head.state) == tab;
-        let recently = tab == "active" && done_recently(&head, now);
-        if !on_tab && !recently {
-            continue;
-        }
-        // The items, for the progress bar.
-        let full = store::load(&s, &claims.team_id, &head.id)
-            .await
-            .map_err(internal)?
-            .unwrap_or(head);
-        if on_tab {
-            shown.push(full);
-        } else {
-            recent.push(full);
-        }
-    }
-    shown.sort_by(by_priority);
-    recent.sort_by(|a, b| b.done_at.cmp(&a.done_at));
-    let jira_epics = epic_discover::discovery_for(state, &claims.team_id, &all).await;
+    let cards: Vec<Voyage> = page.rows.iter().filter_map(store::index::card_of).collect();
+    let done: Vec<Voyage> = recent
+        .rows
+        .iter()
+        .filter_map(store::index::card_of)
+        .filter(|v| done_recently(v, now))
+        .collect();
+    let sums: Vec<String> = cards
+        .iter()
+        .chain(done.iter())
+        .map(|v| store::index::sum_sk(&v.id))
+        .collect();
+    let progress: std::collections::HashMap<String, store::index::Progress> = s
+        .get_many(team, &sums)
+        .await
+        .map_err(internal)?
+        .iter()
+        .map(|r| {
+            (
+                r.sk.trim_start_matches("VSUM#").to_string(),
+                store::index::progress_of_row(r),
+            )
+        })
+        .collect();
+    let line = |v: &Voyage| summary_with(v, progress.get(&v.id).unwrap_or(&Default::default()));
     Ok(Json(VoyageList {
         jira_epics,
-        voyages: shown.iter().map(summary).collect(),
-        done_recently: recent.iter().map(summary).collect(),
-        capacity: run::capacity(state, claims).await,
-        counts: counts_by_tab,
+        voyages: cards.iter().map(line).collect(),
+        done_recently: done.iter().map(line).collect(),
+        capacity,
+        counts: ListCounts {
+            active: counts.active,
+            planning: counts.planning,
+            done: counts.done,
+            archived: counts.archived,
+        },
         can_reorder: can_autorun(claims),
+        next_cursor: page.next.as_deref().map(cursor_of),
     }))
 }
+
+fn set_count(c: &mut store::index::Counts, tab: &str, n: u32) {
+    match tab {
+        "active" => c.active = n,
+        "planning" => c.planning = n,
+        "done" => c.done = n,
+        _ => c.archived = n,
+    }
+}
+
+/// Who has room this week: the cloud, each laptop, people and tokens. Read
+/// apart from the list, so a page of voyages never waits on it.
+pub async fn capacity(state: &Arc<AppState>, claims: &Claims) -> Res<CapacityList> {
+    Ok(Json(CapacityList {
+        capacity: run::capacity(state, claims).await,
+    }))
+}
+
+/// The most items one page of a voyage's items reads.
+const MAX_ITEMS_PAGE: u32 = 100;
+
+/// A voyage's items a page at a time: one bounded query of its item rows.
+pub async fn items_page(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    voyage_id: &str,
+    q: ItemsQuery,
+) -> Res<ItemPage> {
+    use base64::Engine;
+    let s = voyages(state);
+    let team = claims.team_id.as_str();
+    if store::load_head(&s, team, voyage_id)
+        .await
+        .map_err(internal)?
+        .is_none()
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let prefix = format!("{}#TASK#", store::plan_sk(voyage_id));
+    let after = match q.cursor.as_deref() {
+        Some(c) => {
+            let sk = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(c.trim())
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .filter(|sk| sk.starts_with(&prefix))
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            Some(sk)
+        }
+        None => None,
+    };
+    let limit = q.limit.unwrap_or(50).clamp(1, MAX_ITEMS_PAGE) as usize;
+    let page = s
+        .page(team, &prefix, after.as_deref(), limit, None)
+        .await
+        .map_err(internal)?;
+    Ok(Json(ItemPage {
+        items: page
+            .rows
+            .iter()
+            .filter_map(|r| serde_json::from_str::<Item>(&r.doc).ok())
+            .map(|mut i| {
+                i.accept = common::voyage_assign::answer_now(&i);
+                i
+            })
+            .collect(),
+        next_cursor: page.next.as_deref().map(cursor_of),
+    }))
+}
+
+/// The most voyages one reorder names (the pages the person has open).
+const MAX_REORDER: usize = 200;
 
 /// The voyage templates, as the API shows them.
 pub fn builtin_templates() -> Vec<VoyageTemplate> {
@@ -490,6 +649,24 @@ pub async fn templates(_state: &Arc<AppState>, _claims: &Claims) -> Res<Template
     }))
 }
 
+/// The new priorities of reordered voyages: the places they held among
+/// themselves, handed out in their new order, so a reorder never moves a
+/// voyage it didn't name. Voyages without a priority (they sort last) get
+/// the places after the highest one.
+pub fn new_priorities(now: &[u32]) -> Vec<u32> {
+    let mut set: Vec<u32> = now.iter().copied().filter(|p| *p > 0).collect();
+    set.sort_unstable();
+    let top = set.last().copied().unwrap_or(0);
+    let unset = now.iter().filter(|p| **p == 0).count() as u32;
+    set.extend((1..=unset).map(|k| top + k));
+    for i in 1..set.len() {
+        if set[i] <= set[i - 1] {
+            set[i] = set[i - 1] + 1;
+        }
+    }
+    set
+}
+
 pub async fn set_priority(
     state: &Arc<AppState>,
     claims: &Claims,
@@ -499,30 +676,57 @@ pub async fn set_priority(
         return Err(StatusCode::FORBIDDEN);
     }
     let s = voyages(state);
-    let heads = store::list(&s, &claims.team_id).await.map_err(internal)?;
+    let team = claims.team_id.as_str();
     let mut order: Vec<String> = Vec::new();
     for id in &body.order {
-        if heads.iter().any(|v| &v.id == id) && !order.contains(id) {
+        if !order.contains(id) {
             order.push(id.clone());
         }
     }
-    // Voyages the body left out keep their order after the named ones.
-    let mut rest: Vec<&Voyage> = heads
+    if order.len() > MAX_REORDER {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let sks: Vec<String> = order.iter().map(|id| store::plan_sk(id)).collect();
+    let heads: std::collections::HashMap<String, Voyage> = s
+        .get_many(team, &sks)
+        .await
+        .map_err(internal)?
         .iter()
-        .filter(|v| tab_of(v.state) != "archived" && !order.contains(&v.id))
+        .filter_map(|r| serde_json::from_str::<Voyage>(&r.doc).ok())
+        .filter(|v| tab_of(v.state) != "archived")
+        .map(|v| (v.id.clone(), v))
         .collect();
-    rest.sort_by(|a, b| by_priority(a, b));
-    order.extend(rest.iter().map(|v| v.id.clone()));
-    for (n, id) in order.iter().enumerate() {
-        let want = n as u32 + 1;
-        if heads.iter().any(|v| &v.id == id && v.priority == want) {
+    order.retain(|id| heads.contains_key(id));
+    let now: Vec<u32> = {
+        let mut named: Vec<&Voyage> = order.iter().filter_map(|id| heads.get(id)).collect();
+        named.sort_by(|a, b| by_priority(a, b));
+        named.iter().map(|v| v.priority).collect()
+    };
+    for (id, want) in order.iter().zip(new_priorities(&now)) {
+        if heads.get(id).is_some_and(|v| v.priority == want) {
             continue;
         }
-        store::patch(&s, &claims.team_id, id, |v| v.priority = want)
+        store::patch(&s, team, id, |v| v.priority = want)
             .await
             .map_err(|e| status_of(&e))?;
     }
-    list(state, claims, ListQuery { tab: None }).await
+    list(
+        state,
+        claims,
+        ListQuery {
+            tab: None,
+            cursor: None,
+            limit: Some(
+                order
+                    .len()
+                    .clamp(store::index::DEFAULT_PAGE, store::index::MAX_PAGE)
+                    as u32,
+            ),
+            q: None,
+            capacity: None,
+        },
+    )
+    .await
 }
 
 // ── One voyage ──────────────────────────────────────────────────────────────
@@ -1420,5 +1624,7 @@ pub async fn item(
     Ok(Json(item_detail(&v, &i, history)))
 }
 
+#[cfg(test)]
+mod list_tests;
 #[cfg(test)]
 mod tests;

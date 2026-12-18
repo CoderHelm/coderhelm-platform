@@ -1651,6 +1651,14 @@ pub struct TicketMessage {
     /// "wait_for_machine"), made on Give to CoderHelm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_override: Option<String>,
+    /// Where this run's plan is written, when it is already settled: a
+    /// one-off choice on Give ("mac" | "cloud"), or the step that goes on
+    /// after the plan round ("draft": the machine's plan is waiting,
+    /// "cloud:<reason>": the cloud plans it, for that reason). `None`: the
+    /// person's "Plan on this Mac too" decides
+    /// (`runner_api::plan_here`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_on: Option<String>,
     /// The source ticket, when this ticket is a follow-up CoderHelm filed
     /// (`followup_tickets`): a run on it files no follow-ups of its own.
     /// Empty when it is known to be one but not from where.
@@ -1796,6 +1804,7 @@ impl Default for TicketMessage {
             assignee_id: None,
             assignee_account: None,
             route_override: None,
+            plan_on: None,
             followup_of: None,
             after_merge: false,
             merged_note: None,

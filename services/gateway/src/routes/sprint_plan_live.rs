@@ -474,6 +474,7 @@ impl Writers for LiveWriters {
             start_after: None,
             start_now: false,
             run_where: run_where.map(str::to_string),
+            plan_on: None,
         };
         super::foryou_give::give(
             State(self.state.clone()),

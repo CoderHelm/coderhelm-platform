@@ -97,8 +97,16 @@ pub enum Summary {
     /// CoderHelm's MCP server connected.
     Started {
         claude_version: String,
+        /// The model that runs the round, as Claude Code said it.
         model: String,
         only_coderhelm_mcp: bool,
+        /// The model CoderHelm asked for (`run::Limits::model`), when it
+        /// asked for one.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        requested_model: String,
+        /// Why `model` isn't the one asked (`plan_here::model_note`).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        model_note: String,
     },
     /// A plan task moved (`report_step`). `note` is at most 140 characters.
     PlanTask {
@@ -240,10 +248,14 @@ pub fn redact(s: &mut Summary) {
         Summary::Started {
             claude_version,
             model,
+            requested_model,
+            model_note,
             ..
         } => {
             *claude_version = short(claude_version, 40);
             *model = short(model, 80);
+            *requested_model = short(requested_model, 80);
+            *model_note = short(model_note, 160);
         }
         Summary::ApiRetry { error, .. } => *error = short(error, 40),
         Summary::Limit { status, resets_at } => {
@@ -296,9 +308,15 @@ pub fn check(e: &Event) -> Option<&'static str> {
         Summary::Started {
             claude_version,
             model,
+            requested_model,
+            model_note,
             ..
         } => {
-            if !fits_text(claude_version, 40) || !fits_text(model, 80) {
+            if !fits_text(claude_version, 40)
+                || !fits_text(model, 80)
+                || !fits_text(requested_model, 80)
+                || !fits_text(model_note, 160)
+            {
                 return Some("version or model too long");
             }
         }

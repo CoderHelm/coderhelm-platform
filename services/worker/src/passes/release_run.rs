@@ -966,6 +966,7 @@ pub fn ticket_of_run(
         assignee_id: None,
         assignee_account: None,
         route_override: None,
+        plan_on: None,
         followup_of: None,
         after_merge: false,
         merged_note: None,
