@@ -2303,6 +2303,7 @@ fn build_app(state: Arc<AppState>) -> Router {
             get(routes::local_runs::dash::work_routes_get)
                 .put(routes::local_runs::dash::work_routes_save),
         )
+        .route("/local-runs/run-on", get(routes::local_runs::dash::run_on))
         .route("/local-runs/kill", post(routes::local_runs::dash::kill))
         .route("/local-runs/foryou", get(routes::local_runs::dash::foryou))
         .route("/local-runs/asks", get(routes::local_runs::asks::my_asks))

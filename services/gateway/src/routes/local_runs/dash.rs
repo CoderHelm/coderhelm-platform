@@ -1161,6 +1161,85 @@ pub async fn work_routes_save(
     }
 }
 
+/// `GET /api/local-runs/run-on` query: the kind of work an action starts,
+/// and the repository it is for (left out for a bulk selection).
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct RunOnQuery {
+    /// The kind of work, as in Where work runs.
+    pub kind: String,
+    /// `owner/name`; left out for a selection across repositories.
+    #[serde(default)]
+    pub repo: Option<String>,
+}
+
+/// The team's live machines, as the "Run on" menu reads them.
+pub(crate) fn run_on_machines(
+    machines: &[Machine],
+) -> Vec<common::local_runs::team_route::RunOnMachine> {
+    machines
+        .iter()
+        .filter(|m| m.state != "removed" && m.state != "left")
+        .map(|m| common::local_runs::team_route::RunOnMachine {
+            device_id: m.device_id.clone(),
+            machine_name: m.machine_name.clone(),
+            person_id: m.person_id.clone(),
+            person_name: m.person_name.clone(),
+            state: m.state.clone(),
+            busy: !m.running.is_empty(),
+            consent: m.team_work.clone(),
+            ready_repos: m
+                .repos
+                .iter()
+                .filter(|r| r.ready)
+                .map(|r| r.repo.clone())
+                .collect(),
+        })
+        .collect()
+}
+
+/// `GET /api/local-runs/run-on?kind=&repo=` (members): the "Run on" choice
+/// on an action that starts work of one kind (a security Fix, a log
+/// finding's fix, a test's fix, For you's fix): where the team's "Where
+/// work runs" row sends it, and the places this person may pick instead.
+/// Only an admin, or a machine's owner, may pick a machine; everyone else
+/// sees the default only.
+#[utoipa::path(get, path = "/api/local-runs/run-on", tag = "Local runs",
+    params(RunOnQuery),
+    responses((status = 200, body = runner_api::team_work::RunOn), (status = 400, body = ErrorBody)))]
+pub async fn run_on(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    axum::extract::Query(q): axum::extract::Query<RunOnQuery>,
+) -> Response {
+    let Some(kind) = runner_api::team_work::WorkKind::parse(&q.kind) else {
+        return invalid("kind is one of the kinds of work in Where work runs.");
+    };
+    let repo = q.repo.as_deref().unwrap_or("").trim();
+    if repo.len() > 200 || repo.chars().any(char::is_control) {
+        return invalid("repo is owner/name.");
+    }
+    let team = match super::team(&state, &claims.team_id).await {
+        Ok(t) => t,
+        Err(e) => return unavailable("Team policy not read", e),
+    };
+    let machines = match machines_of(&state, &claims.team_id, None).await {
+        Ok(m) => run_on_machines(&m),
+        Err(r) => return r,
+    };
+    ok(common::local_runs::team_route::run_on(
+        &common::local_runs::team_route::RunOnInput {
+            kind,
+            repo,
+            routes: &team.policy.local_runs.work_routes,
+            machines: &machines,
+            caller_id: &claims.sub,
+            caller_is_admin: is_admin(&claims),
+            local_runs_on: team.policy.local_runs.on() && !team.paused(),
+        },
+    ))
+}
+
 /// Change the team policy once, from what is stored now.
 async fn change_policy(
     state: &AppState,

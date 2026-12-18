@@ -296,6 +296,7 @@ pub(crate) fn unit_for(r: &Record) -> Option<FixUnit> {
 const FIX_ROUND_DELAY_SECS: i32 = 300;
 
 /// Puts one ticket for a fix unit on the ticket queue.
+#[allow(clippy::too_many_arguments)]
 async fn send_ticket(
     state: &WorkerState,
     team_id: &str,
@@ -304,6 +305,7 @@ async fn send_ticket(
     body: String,
     base: String,
     delay_secs: i32,
+    route: Option<&str>,
 ) -> Result<(), String> {
     let (owner, name) = unit.repo.split_once('/').ok_or("bad repo")?;
     let msg = WorkerMessage::Ticket(TicketMessage {
@@ -321,6 +323,7 @@ async fn send_ticket(
             common::requester::SECURITY,
         )),
         base_branch: base,
+        route_override: route.map(str::to_string),
         ..Default::default()
     });
     state
@@ -341,6 +344,7 @@ async fn enqueue(
     team_id: &str,
     installation_id: u64,
     r: &mut Record,
+    route: Option<&str>,
 ) -> Result<(), String> {
     if state.config.ticket_queue_url.is_empty() {
         return Err("no ticket queue".into());
@@ -384,6 +388,7 @@ async fn enqueue(
         records::ticket_body(r),
         base,
         0,
+        route,
     )
     .await?;
     r.claim(&unit.ticket, Utc::now());
@@ -412,6 +417,7 @@ fn slots<'a>(state: &'a WorkerState, team_id: &'a str) -> sec::DynamoSlots<'a> {
 
 /// Starts the PR fixes that are due, within the day's limits. `only` is a
 /// person's request for one finding (started even in a dry run).
+#[allow(clippy::too_many_arguments)]
 async fn start_fixes(
     state: &WorkerState,
     team_id: &str,
@@ -420,6 +426,7 @@ async fn start_fixes(
     records: &mut [Record],
     daily: bool,
     only: Option<&str>,
+    route: Option<&str>,
 ) -> (usize, Option<String>) {
     let day = sec::limit_day(Utc::now());
     let mut started = 0;
@@ -488,7 +495,9 @@ async fn start_fixes(
                 // A refusal about a change it no longer asks for, or one
                 // a person overrides, is forgotten: a full cycle again.
                 r.start_over();
-                match enqueue(state, team_id, installation_id, r).await {
+                // "Run on" is the asking person's, for their finding only.
+                let route = if asked { route } else { None };
+                match enqueue(state, team_id, installation_id, r, route).await {
                     Ok(()) => started += 1,
                     Err(e) => {
                         use common::security_fixes::DailySlots;
@@ -633,7 +642,7 @@ pub async fn sweep(state: &WorkerState) -> usize {
         }
         let mut recs = match_team(state, &team).await;
         if let Some(iid) = super::review_reminder::team_installation_id(state, &team).await {
-            start_fixes(state, &team, iid, &cfg, &mut recs, true, None).await;
+            start_fixes(state, &team, iid, &cfg, &mut recs, true, None, None).await;
         }
         cards(state, &team, &cfg, &recs).await;
         n += 1;
@@ -698,8 +707,17 @@ pub async fn on_event(state: &WorkerState, msg: &SecurityEventMessage) {
                 let scope = Scope::Ids(vec![msg.repo.clone()]);
                 recs = release(state, team, &gh, &scope).await.0;
             }
-            let (n, why) =
-                start_fixes(state, team, iid, &cfg, &mut recs, false, Some(&msg.repo)).await;
+            let (n, why) = start_fixes(
+                state,
+                team,
+                iid,
+                &cfg,
+                &mut recs,
+                false,
+                Some(&msg.repo),
+                msg.route_override.as_deref(),
+            )
+            .await;
             if n == 0 {
                 if let Some(w) = why {
                     super::security_fixes::add_event(
@@ -1306,6 +1324,7 @@ pub async fn on_pr_opened(
                     records::fix_round_body(r),
                     g.base.clone(),
                     FIX_ROUND_DELAY_SECS,
+                    None,
                 )
                 .await
                 {

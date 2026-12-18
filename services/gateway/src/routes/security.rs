@@ -1382,6 +1382,11 @@ pub struct FixBody {
     /// (the default): as the policy's `bundle` says.
     #[serde(default)]
     pub combine: sec::Combine,
+    /// "Run on": `cloud`, or `machine:<device id>` (an admin's pick, or the
+    /// machine's owner's, where its owner allows security fixes). Left
+    /// out: the team's "Where work runs".
+    #[serde(default, rename = "where")]
+    pub run_where: Option<String>,
 }
 
 /// The findings a request asks for, resolved, with what a filter selection
@@ -1498,6 +1503,18 @@ pub fn resolve_selection(
     Ok(out)
 }
 
+/// A refused "Run on": 403 when the person may not send work to that
+/// machine, 400 for anything else (its owner hasn't allowed the kind, it
+/// left the team, a `where` the server doesn't know).
+pub(crate) fn refused_where(why: &str) -> (StatusCode, Json<Value>) {
+    let code = if why.starts_with("Only an admin") {
+        StatusCode::FORBIDDEN
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (code, Json(json!({ "error": why })))
+}
+
 /// POST /api/security/fix `{finding_ids | select, raise_limit?, combine?}`:
 /// fix pull requests for the findings a person picked (or every fix the
 /// list's filters match), one per repository and package or one per
@@ -1519,6 +1536,15 @@ pub async fn fix(
         .unwrap_or_default();
     let findings = load_findings(&state, &claims.team_id).await.map_err(code)?;
     let selection = resolve_selection(&findings, &body).map_err(|e| bad(&e))?;
+    // "Run on", checked before anything is taken from today's limits.
+    let chosen = super::local_runs::route_of_where(
+        &state,
+        &claims,
+        body.run_where.as_deref(),
+        runner_api::team_work::WorkKind::Security,
+    )
+    .await
+    .map_err(|e| refused_where(&e))?;
     let now = chrono::Utc::now();
     let day = sec::limit_day(now);
     let (mut units, skipped) =
@@ -1570,6 +1596,7 @@ pub async fn fix(
             finding_ids: started_ids,
             requested_by: claims.email.clone(),
             combine: body.combine,
+            route_override: chosen.as_ref().map(|c| c.route.clone()),
             ..Default::default()
         };
         if queue(&state, msg).await.is_err() {
@@ -1602,6 +1629,8 @@ pub async fn fix(
         use futures::stream::{self, StreamExt};
         let (state, claims) = (&state, &claims);
         let combine = body.combine;
+        let on = super::local_runs::Chosen::on(chosen.as_ref());
+        let on = on.as_str();
         stream::iter(writes)
             .map(|(mut f, mut st, waiting)| async move {
                 if waiting.is_some() {
@@ -1616,8 +1645,9 @@ pub async fn fix(
                     &claims.team_id,
                     &f.id,
                     &format!(
-                        "Fix PR requested by {}{}",
+                        "Fix PR requested by {}{}{}",
                         claims.email,
+                        on,
                         waiting
                             .as_deref()
                             .map(|w| format!(". {w}"))
@@ -1651,6 +1681,7 @@ pub async fn fix(
         "runs_today": runs_today,
         "runs_limit": cfg.max_fix_runs_per_day,
         "selection": selection.json(),
+        "runs_on": chosen.as_ref().map(|c| c.label.clone()),
     })))
 }
 

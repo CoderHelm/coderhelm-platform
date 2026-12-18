@@ -293,6 +293,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "local_runs::dash::me",
             "local_runs::dash::consent",
             "local_runs::dash::machines",
+            "local_runs::dash::run_on",
             "local_runs::dash::policy",
             "local_runs::dash::run_local",
             "local_runs::asks::run_asks",
