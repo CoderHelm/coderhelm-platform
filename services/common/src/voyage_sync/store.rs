@@ -118,6 +118,11 @@ pub trait VoyageRows: Send + Sync {
         title: Option<String>,
         pause: bool,
     ) -> Result<(), String>;
+    /// Every voyage of the team in any state, rows only (no items): what
+    /// epic discovery checks before it makes one.
+    async fn all(&self, team: &str) -> Result<Vec<Voyage>, String>;
+    /// Writes a new voyage (refused when its id is taken).
+    async fn create(&self, team: &str, v: &Voyage) -> Result<(), String>;
 }
 
 /// A voyage that still takes part in a sync: not archived or abandoned.
@@ -334,6 +339,26 @@ impl VoyageRows for MemStore {
             .filter(|((t, _), v)| t == team && syncs(v) && epic_is(v, key))
             .map(|((_, id), _)| id.clone())
             .collect())
+    }
+    async fn all(&self, team: &str) -> Result<Vec<Voyage>, String> {
+        Ok(lock(&self.voyages)
+            .iter()
+            .filter(|((t, _), _)| t == team)
+            .map(|(_, v)| {
+                let mut v = v.clone();
+                v.items.clear();
+                v
+            })
+            .collect())
+    }
+    async fn create(&self, team: &str, v: &Voyage) -> Result<(), String> {
+        let mut m = lock(&self.voyages);
+        let k = (team.to_string(), v.id.clone());
+        if m.contains_key(&k) {
+            return Err("A voyage with this id already exists.".into());
+        }
+        m.insert(k, v.clone());
+        Ok(())
     }
 }
 
@@ -567,6 +592,14 @@ impl VoyageRows for StoreRows {
             }
         }
         Ok(out)
+    }
+    async fn all(&self, team: &str) -> Result<Vec<Voyage>, String> {
+        crate::voyage_store::list(self.voyages.as_ref(), team).await
+    }
+    async fn create(&self, team: &str, v: &Voyage) -> Result<(), String> {
+        crate::voyage_store::save_new(self.voyages.as_ref(), team, v)
+            .await
+            .map_err(se)
     }
 }
 

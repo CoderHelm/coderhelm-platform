@@ -78,11 +78,15 @@ async fn commit(
 ) -> Result<(), StatusCode> {
     let s = run_store(state);
     let team = &claims.team_id;
-    if before.state != after.state {
+    if before.state != after.state || before.started_at != after.started_at {
         let st = after.state;
-        store::patch(&s, team, &after.id, |v| v.state = st)
-            .await
-            .map_err(store_err)?;
+        let started = after.started_at.clone();
+        store::patch(&s, team, &after.id, |v| {
+            v.state = st;
+            v.started_at = started.clone();
+        })
+        .await
+        .map_err(store_err)?;
     }
     for it in &after.items {
         if before.items.iter().find(|b| b.id == it.id) != Some(it) {
@@ -542,6 +546,19 @@ pub async fn resume(
         replan::resume(v, &n, over)
     })
     .await
+}
+
+/// Starts a voyage that hasn't run yet ([`replan::start`]): it runs from
+/// now, and the worker starts its first ready items.
+pub async fn start(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    voyage_id: &str,
+    note: Note,
+) -> Res<Voyage> {
+    let n = note.note.unwrap_or_default();
+    let now = now_iso();
+    press(state, claims, voyage_id, |v| replan::start(v, &n, &now)).await
 }
 
 /// "Start next": the worker starts the next ready item (order, gates, the

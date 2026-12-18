@@ -145,7 +145,7 @@ fn clean_sprint(s: &Option<String>) -> Result<Option<String>, Refusal> {
 // ── The team's Jira projects and the Jira app ───────────────────────────────
 
 /// The projects the team enabled: key and name.
-pub(super) async fn team_projects(state: &AppState, team: &str) -> Vec<(String, String)> {
+pub(crate) async fn team_projects(state: &AppState, team: &str) -> Vec<(String, String)> {
     let Ok(out) = state
         .dynamo
         .query()

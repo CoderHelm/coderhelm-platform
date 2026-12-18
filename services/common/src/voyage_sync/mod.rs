@@ -31,6 +31,7 @@
 
 pub mod dynamo;
 pub mod epic;
+pub mod epic_discover;
 pub mod epic_run;
 pub mod github;
 pub mod jira;

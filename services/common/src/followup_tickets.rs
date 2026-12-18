@@ -908,6 +908,65 @@ impl Filed {
     }
 }
 
+/// One Activity line per follow-up ticket this run filed: its key, its
+/// summary, why it was filed (the first sentence of its description), and
+/// its address last, which the run page turns into the line's link.
+pub fn filed_notes(drafts: &[Draft], filed: &[Filed]) -> Vec<String> {
+    drafts
+        .iter()
+        .zip(filed)
+        .filter_map(|(d, f)| match f {
+            Filed::Ticket {
+                key,
+                url,
+                existing: false,
+                ..
+            } => {
+                let summary = d.summary.split_whitespace().collect::<Vec<_>>().join(" ");
+                let summary = summary.trim_end_matches('.');
+                let why = first_sentence(&d.description);
+                let mut line = if why.is_empty() {
+                    format!("Filed {key}: {summary}.")
+                } else {
+                    format!("Filed {key}: {summary}. Why: {why}")
+                };
+                if !url.trim().is_empty() {
+                    line.push(' ');
+                    line.push_str(url.trim());
+                }
+                Some(line)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The first sentence of a description, on one line, without markdown's
+/// heading and list marks; ends in a full stop.
+fn first_sentence(text: &str) -> String {
+    let lines = text
+        .lines()
+        .map(str::trim)
+        // A heading names a part; the sentence is under it.
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| l.trim_start_matches(['*', '-', '>', ' ']).trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let one = lines.split_whitespace().collect::<Vec<_>>().join(" ");
+    let end = one
+        .match_indices(". ")
+        .map(|(i, _)| i + 1)
+        .next()
+        .unwrap_or(one.len());
+    let s = one[..end].trim().trim_end_matches('.');
+    if s.is_empty() {
+        String::new()
+    } else {
+        format!("{s}.")
+    }
+}
+
 /// The words for an app's refusal of a follow-up: the status and its JSON
 /// answer (`error`, `missing`, `words`, `details`). A missing project
 /// permission is named with where a Jira admin grants it; nothing here ever
@@ -1087,6 +1146,54 @@ pub fn is_filing_step(tool: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_filed_follow_up_gets_its_own_line_with_why_and_its_link() {
+        let drafts = vec![
+            Draft {
+                summary: "Put an authorizer on the admin routes".into(),
+                description: "## Why\nThe admin routes take requests without a check. They were \
+                              left out of this ticket's change."
+                    .into(),
+            },
+            Draft {
+                summary: "Remove the unused gateway".into(),
+                description: String::new(),
+            },
+            Draft {
+                summary: "Covered elsewhere".into(),
+                description: "Already filed.".into(),
+            },
+        ];
+        let filed = vec![
+            Filed::Ticket {
+                key: "ACME-91".into(),
+                url: "https://acme.atlassian.net/browse/ACME-91".into(),
+                existing: false,
+                linked: Linked::Yes,
+            },
+            Filed::Ticket {
+                key: "ACME-92".into(),
+                url: "https://acme.atlassian.net/browse/ACME-92".into(),
+                existing: false,
+                linked: Linked::Yes,
+            },
+            Filed::Ticket {
+                key: "ACME-80".into(),
+                url: "https://acme.atlassian.net/browse/ACME-80".into(),
+                existing: true,
+                linked: Linked::Yes,
+            },
+        ];
+        assert_eq!(
+            filed_notes(&drafts, &filed),
+            vec![
+                "Filed ACME-91: Put an authorizer on the admin routes. Why: The admin routes take \
+                 requests without a check. https://acme.atlassian.net/browse/ACME-91",
+                "Filed ACME-92: Remove the unused gateway. https://acme.atlassian.net/browse/ACME-92",
+            ]
+        );
+    }
 
     const PROPOSAL: &str = "# Audit\n\n## Answer\n1. not a draft\n\n## Follow-up tickets to file (additive only)\n1. Record in the ticket that `PromoBanner.tsx` and `GiftCardTile.tsx` are not rendered. There is no code change.\n2. Add currency validation to `bookWithPrice` (when a price is set). Then rebuild the types.\n3. **Author photos**: require a caption, and fill the 2 missing ones.\n   - with a default caption\n\n## Scope\nAn audit only.\n";
 
