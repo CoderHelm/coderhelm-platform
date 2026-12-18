@@ -354,11 +354,11 @@ mod tests {
     #[test]
     fn the_listing_keeps_only_data_tools_with_their_schemas() {
         let w = plan_chat_tools::from_setup(&json!({ "tools": [
-            { "name": "read_skill", "description": "d", "input_schema": {} },
-            { "name": "db_query", "description": "One SELECT", "input_schema": { "type": "object" } },
-            { "name": "metrics_query", "description": "m", "input_schema": {} },
-            { "name": "graph_impact", "description": "g", "input_schema": {} },
-            { "name": "tool_find_order", "description": "Find order", "input_schema": {} }
+            { "description": "d", "name": "read_skill", "input_schema": {} },
+            { "description": "One SELECT", "name": "db_query", "input_schema": { "type": "object" } },
+            { "description": "m", "name": "metrics_query", "input_schema": {} },
+            { "description": "g", "name": "graph_impact", "input_schema": {} },
+            { "description": "Find order", "name": "tool_find_order", "input_schema": {} }
         ]}));
         let names: Vec<String> = data_tools(&w)
             .iter()
