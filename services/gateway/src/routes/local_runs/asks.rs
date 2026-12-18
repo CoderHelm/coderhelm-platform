@@ -8,8 +8,9 @@
 //! "Always in this repo" writes the person's own settings: a command
 //! becomes an `AllowedCommand` for that machine and repository (the same
 //! list the settings page edits; the team's allowable shapes still bound
-//! it), a host an `AllowedDomain`. A production-looking host or a command
-//! that can't be a rule is allowed once instead, and the ask says so.
+//! it), a host an `AllowedDomain`, a tool of the person's own MCP server an
+//! `AllowedTool`. A production-looking host or a command that can't be a
+//! rule is allowed once instead, and the ask says so.
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -74,6 +75,9 @@ pub fn can_always(kind: AskKind, subject: &str) -> bool {
                     .contains('=')
         }
         AskKind::Domain => domain_can_always(subject),
+        // A tool of the person's own MCP server: "Always" lets runs of this
+        // repository call it on this machine without asking again.
+        AskKind::Tool => runner_api::own_mcp::split_subject(subject).is_some(),
     }
 }
 
@@ -109,6 +113,9 @@ pub async fn ask(
     }
     if req.kind == AskKind::Domain && runner_api::asks::domain_refusal(&subject).is_some() {
         return invalid("That host can't be asked about.");
+    }
+    if req.kind == AskKind::Tool && runner_api::own_mcp::split_subject(&subject).is_none() {
+        return invalid("Say the server and the tool, as server/tool.");
     }
     let rec = match held(&state, &c, &run_id, req.round, req.epoch).await {
         Ok(r) => r,
@@ -445,10 +452,11 @@ async fn answer(
                         .into()
                 }
                 AskKind::Command => "Allowed once: this command can't be a rule.".into(),
+                AskKind::Tool => "Allowed once: that tool can't be kept for good.".into(),
             };
         } else if let Some(only) = match asks[i].kind {
             AskKind::Command => team_narrows(state, team, &shape_of(&asks[i].subject)).await,
-            AskKind::Domain => None,
+            AskKind::Domain | AskKind::Tool => None,
         } {
             settled = AskAnswer::Once;
             asks[i].note = narrowed_note(&only);
@@ -539,6 +547,26 @@ pub fn add_to(set: &mut PersonSettings, a: &Ask, day: &str) {
             } else {
                 list.push(AllowedCommand {
                     shape,
+                    repo: a.repo.clone(),
+                    note: always_note(&a.ticket_key, day),
+                    on: true,
+                });
+            }
+        }
+        AskKind::Tool => {
+            let Some((server, tool, _)) = runner_api::own_mcp::split_subject(&a.subject) else {
+                return;
+            };
+            let list = set.allowed_tools.entry(a.device_id.clone()).or_default();
+            if let Some(t) = list
+                .iter_mut()
+                .find(|t| t.server == server && t.tool == tool && t.repo == a.repo)
+            {
+                t.on = true;
+            } else {
+                list.push(runner_api::own_mcp::AllowedTool {
+                    server: server.to_string(),
+                    tool: tool.to_string(),
                     repo: a.repo.clone(),
                     note: always_note(&a.ticket_key, day),
                     on: true,

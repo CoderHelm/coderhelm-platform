@@ -431,6 +431,10 @@ pub struct Machine {
     /// setup" (names and descriptions only; shown to the person only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<crate::setup::SetupInventory>,
+    /// The person's own MCP servers the machine found, each with its
+    /// default (names and annotations only; shown to the person only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_mcp: Option<crate::own_mcp::OwnMcpInventory>,
     /// Rules the runner suggests for the picked repositories, to confirm
     /// on Your machine (shown to the person only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -702,6 +706,15 @@ pub struct PersonSettings {
     /// until they turn each item on.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub setup: BTreeMap<String, BTreeMap<String, crate::setup::RepoSetup>>,
+    /// "Use my MCP servers": per machine (device id), the person's on or
+    /// off for each of their own MCP servers. A server with no choice
+    /// follows its default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp: BTreeMap<String, Vec<crate::own_mcp::McpChoice>>,
+    /// MCP tools the person said "Always" to (device id to tools), per
+    /// repository.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub allowed_tools: BTreeMap<String, Vec<crate::own_mcp::AllowedTool>>,
     /// "How this repo runs on your machine": per machine (device id), per
     /// repository, the person's clone, the local files brought along, the
     /// setup command, the shell, the working folder and the port variable.

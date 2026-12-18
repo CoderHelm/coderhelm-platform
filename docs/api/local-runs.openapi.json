@@ -2884,6 +2884,33 @@
           }
         }
       },
+      "AllowedTool": {
+        "type": "object",
+        "description": "A tool the person said \"Always\" to, for one repository on one machine.",
+        "required": [
+          "server",
+          "tool",
+          "repo"
+        ],
+        "properties": {
+          "server": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "note": {
+            "type": "string"
+          },
+          "on": {
+            "type": "boolean"
+          }
+        }
+      },
       "Answered": {
         "type": "object",
         "description": "A question asked earlier in the run, and its answer.",
@@ -3006,7 +3033,8 @@
         "type": "string",
         "enum": [
           "command",
-          "domain"
+          "domain",
+          "tool"
         ]
       },
       "AskList": {
@@ -3499,6 +3527,20 @@
               "type": "string"
             },
             "description": "Repositories to take off the picked list."
+          },
+          "mcp": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpChoice"
+            },
+            "description": "\"Use my MCP servers\": servers to turn on or off on the calling\nmachine."
+          },
+          "mcp_reset": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Servers to put back to their default on the calling machine."
           }
         }
       },
@@ -5871,6 +5913,10 @@
             "$ref": "#/components/schemas/SetupPolicy",
             "description": "\"People's own setup\": which parts of their own Claude setup people\nmay let runs use. Off until an admin turns it on."
           },
+          "own_mcp": {
+            "$ref": "#/components/schemas/OwnMcpPolicy",
+            "description": "\"People's own MCP servers\": people's own MCP servers in their runs.\nOn unless an admin turns it off or names the only servers allowed."
+          },
           "ci_reproduce": {
             "type": "boolean",
             "description": "CI fix rounds on a machine reproduce the failing check first (the\nrunner reads the failing job at the pull request's commit and runs\nits test step; secrets and cloud sign-ins never reach it)."
@@ -6034,6 +6080,17 @@
               }
             ]
           },
+          "own_mcp": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OwnMcpInventory",
+                "description": "The person's own MCP servers the machine found, each with its\ndefault (names and annotations only; shown to the person only)."
+              }
+            ]
+          },
           "suggestions": {
             "type": "array",
             "items": {
@@ -6189,6 +6246,22 @@
           }
         }
       },
+      "McpChoice": {
+        "type": "object",
+        "description": "The person's choice for one server on one machine. No choice: the\ndefault.",
+        "required": [
+          "server",
+          "on"
+        ],
+        "properties": {
+          "server": {
+            "type": "string"
+          },
+          "on": {
+            "type": "boolean"
+          }
+        }
+      },
       "McpPick": {
         "type": "object",
         "description": "One MCP server a person picked, and the tools they picked of it.",
@@ -6213,6 +6286,44 @@
         "enum": [
           "local",
           "remote"
+        ]
+      },
+      "McpScope": {
+        "type": "string",
+        "description": "Where Claude Code keeps a server.",
+        "enum": [
+          "user",
+          "project",
+          "local"
+        ]
+      },
+      "McpTool": {
+        "type": "object",
+        "description": "One tool, by name, and what its author marked it.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "read_only": {
+            "type": "boolean",
+            "description": "`annotations.readOnlyHint: true`."
+          },
+          "destructive": {
+            "type": "boolean",
+            "description": "`annotations.destructiveHint: true`, said outright."
+          }
+        }
+      },
+      "McpTransport": {
+        "type": "string",
+        "description": "How Claude Code reaches a server.",
+        "enum": [
+          "stdio",
+          "http",
+          "sse"
         ]
       },
       "Me": {
@@ -6585,6 +6696,79 @@
           "failed"
         ]
       },
+      "OwnMcpInventory": {
+        "type": "object",
+        "description": "What a machine has (`PollRequest.own_mcp`, shown on Your machine).",
+        "properties": {
+          "servers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OwnServer"
+            }
+          }
+        }
+      },
+      "OwnMcpPolicy": {
+        "type": "object",
+        "description": "The team's bounds: \"People's own MCP servers\". On unless an admin turns\nit off.",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "only": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Only these server names; empty: any."
+          }
+        }
+      },
+      "OwnServer": {
+        "type": "object",
+        "description": "One of the person's servers, as the machine reports it: names and\nannotations, never a value.",
+        "required": [
+          "name",
+          "scope",
+          "transport",
+          "default_on",
+          "why"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/McpScope"
+          },
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`, for a project or local server."
+          },
+          "transport": {
+            "$ref": "#/components/schemas/McpTransport"
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpTool"
+            },
+            "description": "Its tools, when the runner could list them."
+          },
+          "listed": {
+            "type": "boolean",
+            "description": "The runner listed its tools (a local server answered)."
+          },
+          "default_on": {
+            "type": "boolean",
+            "description": "The default: on or off."
+          },
+          "why": {
+            "type": "string",
+            "description": "Why, in a few plain words."
+          }
+        }
+      },
       "PauseBody": {
         "type": "object",
         "required": [
@@ -6779,6 +6963,32 @@
               "type": "string"
             }
           },
+          "mcp": {
+            "type": "object",
+            "description": "\"Use my MCP servers\": per machine (device id), the person's on or\noff for each of their own MCP servers. A server with no choice\nfollows its default.",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/McpChoice"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "allowed_tools": {
+            "type": "object",
+            "description": "MCP tools the person said \"Always\" to (device id to tools), per\nrepository.",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/AllowedTool"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "projects": {
             "type": "object",
             "description": "\"How this repo runs on your machine\": per machine (device id), per\nrepository, the person's clone, the local files brought along, the\nsetup command, the shell, the working folder and the port variable.",
@@ -6897,6 +7107,20 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "mcp": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpChoice"
+            },
+            "description": "\"Use my MCP servers\": the person's on and off for this machine's\nservers (none: each server's default)."
+          },
+          "allowed_tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AllowedTool"
+            },
+            "description": "MCP tools the person said Always to, per repository, on this\nmachine."
           },
           "projects": {
             "type": "object",
@@ -7180,6 +7404,17 @@
               {
                 "$ref": "#/components/schemas/SetupInventory",
                 "description": "What of the person's own Claude setup this machine has, for \"Use my\nsetup\": names and descriptions only. Sent when it changed."
+              }
+            ]
+          },
+          "own_mcp": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OwnMcpInventory",
+                "description": "The person's own MCP servers, for \"Use my MCP servers\": names,\nscopes, transports and tool annotations, never a value."
               }
             ]
           },
@@ -8786,6 +9021,17 @@
           "link": {
             "type": "string",
             "description": "The machine's settings page on the dashboard."
+          },
+          "mcp": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpChoice"
+            },
+            "description": "\"Use my MCP servers\": the person's on and off for this machine."
+          },
+          "own_mcp": {
+            "$ref": "#/components/schemas/OwnMcpPolicy",
+            "description": "The team's bounds on them."
           }
         }
       },
@@ -9991,6 +10237,10 @@
           "own_setup": {
             "$ref": "#/components/schemas/SetupPolicy",
             "description": "\"People's own setup\": what people may let runs use. The runner\napplies it again to every pick."
+          },
+          "own_mcp": {
+            "$ref": "#/components/schemas/OwnMcpPolicy",
+            "description": "\"People's own MCP servers\": on unless an admin turned it off; the\nrunner applies it again at every run."
           }
         }
       },

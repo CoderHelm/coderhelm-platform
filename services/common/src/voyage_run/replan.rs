@@ -99,7 +99,56 @@ fn find<'a>(v: &'a mut Voyage, id: &str) -> Result<&'a mut Item, Refused> {
         .ok_or(Refused::NotFound)
 }
 
-// ── Pause, resume, budget ───────────────────────────────────────────────────
+// ── Start, pause, resume, budget ────────────────────────────────────────────
+
+/// Starts a voyage that hasn't run yet (its breakdown reviewed, or a voyage
+/// CoderHelm brought in from a Jira epic): it runs from now, in order. A
+/// running voyage is left as it is.
+pub fn start(v: &mut Voyage, note: &str, now: &str) -> Result<Applied, Refused> {
+    match v.state {
+        VoyageState::Breakdown | VoyageState::Creating => {}
+        VoyageState::Running => return Ok(Applied::default()),
+        VoyageState::Describing | VoyageState::Reading => {
+            return Err(Refused::Conflict(
+                "The breakdown isn't ready yet: start the voyage once its items are there.".into(),
+            ))
+        }
+        _ => {
+            return Err(Refused::Conflict(
+                "Only a voyage that hasn't started can be started.".into(),
+            ))
+        }
+    }
+    let open = v
+        .items
+        .iter()
+        .filter(|i| !matches!(i.state, ItemState::Draft | ItemState::Dropped))
+        .filter(|i| !i.state.is_finished())
+        .count();
+    if open == 0 {
+        return Err(Refused::Conflict(
+            "Nothing to run: the voyage has no open items.".into(),
+        ));
+    }
+    v.state = VoyageState::Running;
+    if v.started_at.is_empty() {
+        v.started_at = now.to_string();
+    }
+    let detail = if open == 1 {
+        "1 item runs in order.".to_string()
+    } else {
+        format!("{open} items run in order.")
+    };
+    Ok(Applied {
+        effects: vec![Effect::Advance],
+        decision: Some((
+            DecisionKind::Setting,
+            with_note("Started the voyage", note),
+            vec![],
+        )),
+        event: Some(("started".into(), "Voyage started".into(), detail)),
+    })
+}
 
 pub fn pause(v: &mut Voyage, note: &str) -> Result<Applied, Refused> {
     match v.state {

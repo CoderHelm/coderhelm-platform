@@ -169,24 +169,13 @@ function missingOf(answer, needed) {
   return followups.missingPermissions(answer, needed);
 }
 
-/** The person's missing permissions, by their account; null when Jira won't say. */
-async function personMissing(project, accountId, needed, { requestJira, route }) {
-  if (!/^[A-Za-z0-9:_-]{6,128}$/.test(String(accountId || ""))) {
-    return { checked: false, why: "No Jira account is linked to you in CoderHelm." };
-  }
-  const missing = [];
-  for (const p of needed) {
-    const res = await requestJira(
-      route`/rest/api/3/user/permission/search?accountId=${accountId}&projectKey=${project}&permissions=${p}&maxResults=1`
-    );
-    if (!res.ok) {
-      return { checked: false, why: `Jira didn't let the app read your permissions (${await jiraError(res)}).` };
-    }
-    const users = await res.json();
-    if (!(Array.isArray(users) && users.some((u) => u && u.accountId === accountId))) missing.push(p);
-  }
-  return { checked: true, missing };
-}
+/**
+ * What the app can say about the person's own permissions: nothing. Reading
+ * another user's permissions needs Jira's read:jira-user scope, which the
+ * app doesn't ask for (a new scope would make every site's admin approve the
+ * update). Jira's own refusal at create time names what the person lacks.
+ */
+const PERSON_UNCHECKED = "Jira doesn't let the app read other people's permissions.";
 
 async function check(v, deps) {
   const { requestJira, route } = deps;
@@ -209,8 +198,7 @@ async function check(v, deps) {
   const perms = await requestJira(route`/rest/api/3/mypermissions?projectKey=${project}&permissions=${appNeeds.join(",")}`);
   if (!perms.ok) return fromJira(perms);
   const appMissing = missingOf(await perms.json(), appNeeds);
-  const personNeeds = Array.isArray(v.person_permissions) ? v.person_permissions.filter((x) => /^[A-Z_]{3,40}$/.test(x)) : [];
-  const person = v.account_id ? await personMissing(project, v.account_id, personNeeds, deps) : { checked: false, why: "No Jira account is linked to you in CoderHelm." };
+  const person = { checked: false, why: v.account_id ? PERSON_UNCHECKED : "No Jira account is linked to you in CoderHelm." };
   return done({
     project: { key: p.key, id: String(p.id || ""), name: p.name || "" },
     issue_type: { id: String(story.id), name: story.name || "" },
@@ -488,7 +476,59 @@ async function comment(v, { requestJira, route }) {
   return done({});
 }
 
-const OPS = { check, search, get, create, link, transitions, transition, assign, epic, children, issues, edit, comment };
+// ── The team's open epics ────────────────────────────────────────────────────
+//
+// CoderHelm brings a team's open epics into Voyages: one voyage per epic,
+// synced with it, that runs nothing until a person starts it. `epics` lists
+// the open epics of the projects the team uses with CoderHelm, a page at a
+// time (oldest first, so a new epic lands on the last page and paging never
+// skips one). It only reads (read:jira-work).
+
+/** Epics per page. */
+const EPIC_PAGE = 100;
+/** The most projects one read names. */
+const MAX_PROJECTS = 50;
+
+/** The JQL of one epics read, or null when no project key is safe to put in it. */
+function epicsJql(projects) {
+  const keys = [...new Set((Array.isArray(projects) ? projects : []).map((p) => String(p || "").trim().toUpperCase()))]
+    .filter((p) => PROJECT.test(p))
+    .slice(0, MAX_PROJECTS);
+  if (keys.length === 0) return null;
+  const list = keys.map((k) => `"${k}"`).join(",");
+  return `project in (${list}) AND issuetype = Epic AND statusCategory != Done ORDER BY created ASC`;
+}
+
+/** One epic as CoderHelm reads it. */
+function epicOf(i) {
+  const f = i.fields || {};
+  const it = f.issuetype || {};
+  return {
+    key: i.key,
+    summary: f.summary || "",
+    status: (f.status && f.status.name) || "",
+    category: (f.status && f.status.statusCategory && f.status.statusCategory.key) || "",
+    project: (f.project && f.project.key) || String(i.key || "").split("-")[0],
+    hierarchy: typeof it.hierarchyLevel === "number" ? it.hierarchyLevel : String(it.name || "").toLowerCase() === "epic" ? 1 : 0,
+  };
+}
+
+async function epics(v, { requestJira, route }) {
+  const jql = epicsJql(v.projects);
+  if (!jql) return refused(400, "the read needs at least one Jira project key");
+  const page = typeof v.page === "string" && /^[A-Za-z0-9+/=_-]{1,2000}$/.test(v.page) ? v.page : undefined;
+  const res = await requestJira(route`/rest/api/3/search/jql`, {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({ jql, maxResults: EPIC_PAGE, fields: ["summary", "status", "issuetype", "project"], ...(page ? { nextPageToken: page } : {}) }),
+  });
+  if (!res.ok) return fromJira(res);
+  const body = await res.json();
+  const list = (body.issues || []).map(epicOf).filter((e) => e.key && e.hierarchy >= 1);
+  return done({ epics: list, next: body.isLast === false || body.nextPageToken ? body.nextPageToken || null : null });
+}
+
+const OPS = { check, search, get, create, link, transitions, transition, assign, epic, children, issues, edit, comment, epics };
 
 /** Answers one `voyage` operation. */
 async function voyageOp(v, deps) {
@@ -510,4 +550,6 @@ module.exports = {
   searchJql,
   foundIssues,
   childOf,
+  epicsJql,
+  epicOf,
 };

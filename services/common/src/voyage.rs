@@ -1652,6 +1652,13 @@ pub struct Voyage {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schema(example = json!("new-endpoint-plus-ui"))]
     pub template: String,
+    /// The Jira epic CoderHelm brought this voyage in from (the team's
+    /// "Bring Jira epics into Voyages"), kept after an unlink so the epic
+    /// never comes back as a second voyage. Empty for a voyage a person
+    /// started.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("ENG-142"))]
+    pub from_jira_epic: String,
 }
 
 /// The plan a voyage was made from.

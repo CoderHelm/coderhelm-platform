@@ -109,6 +109,10 @@ pub struct PollRequest {
     /// setup": names and descriptions only. Sent when it changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<crate::setup::SetupInventory>,
+    /// The person's own MCP servers, for "Use my MCP servers": names,
+    /// scopes, transports and tool annotations, never a value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_mcp: Option<crate::own_mcp::OwnMcpInventory>,
     /// Rules the runner suggests for the picked repositories, from their own
     /// scripts and the person's own Claude allow rules, filtered through the
     /// hard denials. Shown on Your machine; nothing is used until the person
@@ -259,6 +263,10 @@ pub struct TeamState {
     /// applies it again to every pick.
     #[serde(default)]
     pub own_setup: crate::setup::SetupPolicy,
+    /// "People's own MCP servers": on unless an admin turned it off; the
+    /// runner applies it again at every run.
+    #[serde(default)]
+    pub own_mcp: crate::own_mcp::OwnMcpPolicy,
 }
 
 /// The answer to [`PollRequest`].
@@ -335,6 +343,14 @@ pub struct PersonState {
     /// team's bounds.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub setup: std::collections::BTreeMap<String, crate::setup::RepoSetup>,
+    /// "Use my MCP servers": the person's on and off for this machine's
+    /// servers (none: each server's default).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<crate::own_mcp::McpChoice>,
+    /// MCP tools the person said Always to, per repository, on this
+    /// machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tools: Vec<crate::own_mcp::AllowedTool>,
     /// "How this repo runs on your machine", per repository, as the person
     /// confirmed it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
