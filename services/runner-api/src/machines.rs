@@ -124,6 +124,207 @@ impl RouteReason {
     }
 }
 
+/// Why a run codes where it does, as the run page says it: finer than
+/// [`RouteReason`] (which Learning and the follow-up rules read). The
+/// router decides it with the executor (`route::decide`); recorded on the
+/// run as `route_why` at the hand-off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum WhereWhy {
+    /// The assignee's machine is ready for it.
+    MachineReady,
+    /// The assignee's machines are all asleep or closed (a local run
+    /// waits for one; with no wait, the cloud).
+    MachineOffline,
+    /// The assignee's machines are busy with other tickets.
+    MachineBusy,
+    /// The assignee paused their machines.
+    MachinePaused,
+    /// Every online machine reported a problem (signed out, too old, the
+    /// repository not ready there).
+    MachineNotReady,
+    /// The assignee has no machine connected.
+    NotSetUp,
+    /// The assignee's "Run my tickets on my machine" is off or paused.
+    SwitchedOff,
+    /// The assignee didn't pick this repository on their machine.
+    RepoNotPicked,
+    /// Nobody is assigned to the ticket.
+    NotAssigned,
+    /// The tracker's assignee isn't linked to a member (their Jira account
+    /// isn't linked to CoderHelm).
+    JiraNotLinked,
+    /// The tracker's assignee linked their Jira account but hasn't
+    /// confirmed it is theirs (the Jira code), so it can't route to them.
+    JiraLinkUnconfirmed,
+    /// The assignee hasn't linked GitHub.
+    GithubNotLinked,
+    /// The assignee's GitHub access can't read the repository.
+    NoRepoAccess,
+    /// The team's policy keeps this repository in the cloud.
+    TeamCloudRepo,
+    /// The team's policy keeps this person in the cloud.
+    TeamCloudPerson,
+    /// Local runs are off for the team.
+    LocalRunsOff,
+    /// An admin paused runs on people's machines.
+    LocalRunsPaused,
+    /// Someone chose CoderHelm's cloud for this run.
+    ChoseCloud,
+    /// The assignee chose their machine for this run.
+    ChoseLocal,
+    /// Assigned to CoderHelm itself.
+    CoderhelmAssignee,
+    /// Someone other than the assignee gave the work to CoderHelm.
+    AssignedByOther,
+    /// The assignee has too many tickets waiting for their machines.
+    TooManyWaiting,
+    /// The work never codes on a machine (more than one repository, a
+    /// security fix, a dependency run, nothing to change).
+    CloudOnlyWork,
+    /// Decided before reasons were recorded: `route_reason` says it.
+    #[default]
+    Other,
+}
+
+impl WhereWhy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WhereWhy::MachineReady => "machine_ready",
+            WhereWhy::MachineOffline => "machine_offline",
+            WhereWhy::MachineBusy => "machine_busy",
+            WhereWhy::MachinePaused => "machine_paused",
+            WhereWhy::MachineNotReady => "machine_not_ready",
+            WhereWhy::NotSetUp => "not_set_up",
+            WhereWhy::SwitchedOff => "switched_off",
+            WhereWhy::RepoNotPicked => "repo_not_picked",
+            WhereWhy::NotAssigned => "not_assigned",
+            WhereWhy::JiraNotLinked => "jira_not_linked",
+            WhereWhy::JiraLinkUnconfirmed => "jira_link_unconfirmed",
+            WhereWhy::GithubNotLinked => "github_not_linked",
+            WhereWhy::NoRepoAccess => "no_repo_access",
+            WhereWhy::TeamCloudRepo => "team_cloud_repo",
+            WhereWhy::TeamCloudPerson => "team_cloud_person",
+            WhereWhy::LocalRunsOff => "local_runs_off",
+            WhereWhy::LocalRunsPaused => "local_runs_paused",
+            WhereWhy::ChoseCloud => "chose_cloud",
+            WhereWhy::ChoseLocal => "chose_local",
+            WhereWhy::CoderhelmAssignee => "coderhelm_assignee",
+            WhereWhy::AssignedByOther => "assigned_by_other",
+            WhereWhy::TooManyWaiting => "too_many_waiting",
+            WhereWhy::CloudOnlyWork => "cloud_only_work",
+            WhereWhy::Other => "other",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
+    }
+
+    /// The closest reason for a run routed before `route_why` was kept.
+    pub fn of_reason(r: RouteReason) -> Self {
+        match r {
+            RouteReason::AssigneeRunner => WhereWhy::MachineReady,
+            RouteReason::AssigneeOfflineWaited | RouteReason::OriginMachineWaited => {
+                WhereWhy::MachineOffline
+            }
+            RouteReason::OriginMachineBusyCloud => WhereWhy::MachineBusy,
+            RouteReason::RunnerNotReady => WhereWhy::MachineNotReady,
+            RouteReason::Unassigned => WhereWhy::NotAssigned,
+            RouteReason::OverrideCloud => WhereWhy::ChoseCloud,
+            RouteReason::OverrideLocal => WhereWhy::ChoseLocal,
+            RouteReason::CoderhelmAssignee => WhereWhy::CoderhelmAssignee,
+            RouteReason::LocalRunsOff => WhereWhy::LocalRunsOff,
+            RouteReason::AssignedByOther => WhereWhy::AssignedByOther,
+            RouteReason::RoundCap => WhereWhy::TooManyWaiting,
+            RouteReason::RoundCloudOnly => WhereWhy::CloudOnlyWork,
+            // Team work ("Where work runs"): the nearest words; the run
+            // page's team line says the rest.
+            RouteReason::TeamMachine => WhereWhy::MachineReady,
+            RouteReason::TeamMachineOffline => WhereWhy::MachineOffline,
+            RouteReason::TeamMachineBusy => WhereWhy::MachineBusy,
+            RouteReason::TeamMachinePaused => WhereWhy::MachinePaused,
+            RouteReason::TeamMachineNotReady | RouteReason::TeamMachineNoRepo => {
+                WhereWhy::MachineNotReady
+            }
+            RouteReason::TeamMachineNoConsent => WhereWhy::SwitchedOff,
+            RouteReason::TeamMachineGone => WhereWhy::NotSetUp,
+            RouteReason::KindCloud => WhereWhy::Other,
+            RouteReason::NoRunner
+            | RouteReason::PolicyDenied
+            | RouteReason::OriginMachine
+            | RouteReason::Reassigned
+            | RouteReason::HandedBack => WhereWhy::Other,
+        }
+    }
+}
+
+/// Whether the run's coding step has been routed yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementStage {
+    /// Still planning: where its coding step goes if the hand-off after
+    /// the plan were now (read again on each look).
+    AfterPlan,
+    /// Routed at the hand-off (or the run never codes on a machine).
+    Decided,
+}
+
+/// Where a run codes, and why, for the top of the run page. Always the
+/// server's own routing: decided, or as the router would decide now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Placement {
+    pub stage: PlacementStage,
+    pub executor: Executor,
+    pub why: WhereWhy,
+    /// The assignee's name, when there is one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub person_name: String,
+    /// The machine's own name, to its person and admins only.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub machine_name: String,
+    /// The machine's system (a Mac is "your Mac").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_os: Option<Os>,
+    /// The person viewing is the assignee.
+    pub mine: bool,
+    /// While it waits for a machine: minutes before the cloud takes it
+    /// (`None` with `waits`: up to the team's longest hold).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_minutes: Option<u32>,
+    /// The run waits for a machine that isn't ready now.
+    #[serde(default)]
+    pub waits: bool,
+    /// The Jira step is the viewer's own: they haven't linked their Jira
+    /// account (`jira_not_linked`: Connect), or theirs is the unconfirmed
+    /// link (`jira_link_unconfirmed`: Confirm).
+    #[serde(default)]
+    pub viewer_jira_unlinked: bool,
+    /// The person viewing made the run page's choice (`chose_cloud`,
+    /// `chose_local`).
+    #[serde(default)]
+    pub chosen_by_viewer: bool,
+    /// "Run it on my machine instead" would take: the viewer is the
+    /// assignee and the router would send it to their machine.
+    pub can_local: bool,
+    /// "Run it in the cloud instead" is open to the viewer.
+    pub can_cloud: bool,
+}
+
+/// `GET /api/runs/{run_id}/local` for a run local runs never touched: not
+/// local, and where it codes and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RunNotLocal {
+    pub run_id: String,
+    /// Always false: there's no local side to show.
+    pub local: bool,
+    pub placement: Placement,
+}
+
 /// Where a run (or round) executes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -892,6 +1093,9 @@ pub struct RunLocal {
     /// Where this run's follow-ups go, and the one waiting now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<FollowView>,
+    /// Where the run codes and why, for the top of the run page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<Placement>,
     /// Team work an admin routed ("Where work runs"): its kind, and the
     /// line "Team work: Security fix for ..., routed by Alex Kim".
     #[serde(default, skip_serializing_if = "Option::is_none")]

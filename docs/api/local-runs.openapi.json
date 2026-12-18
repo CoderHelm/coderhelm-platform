@@ -1631,7 +1631,7 @@
         "tags": [
           "Local runs"
         ],
-        "summary": "`GET /api/runs/{run_id}/local`: 404 when local runs never applied.",
+        "summary": "`GET /api/runs/{run_id}/local`: the run's local side; for a run local\nruns never touched, `{local: false}` with where it codes and why (a run\nstill planning: where its coding step goes after the plan). 404 only for\na run that isn't on the team.",
         "operationId": "run_local",
         "parameters": [
           {
@@ -1649,7 +1649,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/RunLocal"
+                  "$ref": "#/components/schemas/RunLocalAnswer"
                 }
               }
             }
@@ -6850,6 +6850,89 @@
           "machine"
         ]
       },
+      "Placement": {
+        "type": "object",
+        "description": "Where a run codes, and why, for the top of the run page. Always the\nserver's own routing: decided, or as the router would decide now.",
+        "required": [
+          "stage",
+          "executor",
+          "why",
+          "mine",
+          "can_local",
+          "can_cloud"
+        ],
+        "properties": {
+          "stage": {
+            "$ref": "#/components/schemas/PlacementStage"
+          },
+          "executor": {
+            "$ref": "#/components/schemas/Executor"
+          },
+          "why": {
+            "$ref": "#/components/schemas/WhereWhy"
+          },
+          "person_name": {
+            "type": "string",
+            "description": "The assignee's name, when there is one."
+          },
+          "machine_name": {
+            "type": "string",
+            "description": "The machine's own name, to its person and admins only."
+          },
+          "machine_os": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Os",
+                "description": "The machine's system (a Mac is \"your Mac\")."
+              }
+            ]
+          },
+          "mine": {
+            "type": "boolean",
+            "description": "The person viewing is the assignee."
+          },
+          "wait_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "While it waits for a machine: minutes before the cloud takes it\n(`None` with `waits`: up to the team's longest hold).",
+            "minimum": 0
+          },
+          "waits": {
+            "type": "boolean",
+            "description": "The run waits for a machine that isn't ready now."
+          },
+          "viewer_jira_unlinked": {
+            "type": "boolean",
+            "description": "The Jira step is the viewer's own: they haven't linked their Jira\naccount (`jira_not_linked`: Connect), or theirs is the unconfirmed\nlink (`jira_link_unconfirmed`: Confirm)."
+          },
+          "chosen_by_viewer": {
+            "type": "boolean",
+            "description": "The person viewing made the run page's choice (`chose_cloud`,\n`chose_local`)."
+          },
+          "can_local": {
+            "type": "boolean",
+            "description": "\"Run it on my machine instead\" would take: the viewer is the\nassignee and the router would send it to their machine."
+          },
+          "can_cloud": {
+            "type": "boolean",
+            "description": "\"Run it in the cloud instead\" is open to the viewer."
+          }
+        }
+      },
+      "PlacementStage": {
+        "type": "string",
+        "description": "Whether the run's coding step has been routed yet.",
+        "enum": [
+          "after_plan",
+          "decided"
+        ]
+      },
       "PlanTask": {
         "type": "object",
         "description": "One task of the server's plan.",
@@ -8440,6 +8523,17 @@
               }
             ]
           },
+          "placement": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Placement",
+                "description": "Where the run codes and why, for the top of the run page."
+              }
+            ]
+          },
           "team": {
             "oneOf": [
               {
@@ -8450,6 +8544,38 @@
                 "description": "Team work an admin routed (\"Where work runs\"): its kind, and the\nline \"Team work: Security fix for ..., routed by Alex Kim\"."
               }
             ]
+          }
+        }
+      },
+      "RunLocalAnswer": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/RunLocal"
+          },
+          {
+            "$ref": "#/components/schemas/RunNotLocal"
+          }
+        ],
+        "description": "`GET /api/runs/{run_id}/local`'s answer: the run's local side, or, for a\nrun local runs never touched, that it isn't local and where it codes."
+      },
+      "RunNotLocal": {
+        "type": "object",
+        "description": "`GET /api/runs/{run_id}/local` for a run local runs never touched: not\nlocal, and where it codes and why.",
+        "required": [
+          "run_id",
+          "local",
+          "placement"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "local": {
+            "type": "boolean",
+            "description": "Always false: there's no local side to show."
+          },
+          "placement": {
+            "$ref": "#/components/schemas/Placement"
           }
         }
       },
@@ -10155,6 +10281,36 @@
             "$ref": "#/components/schemas/Where"
           }
         }
+      },
+      "WhereWhy": {
+        "type": "string",
+        "description": "Why a run codes where it does, as the run page says it: finer than\n[`RouteReason`] (which Learning and the follow-up rules read). The\nrouter decides it with the executor (`route::decide`); recorded on the\nrun as `route_why` at the hand-off.",
+        "enum": [
+          "machine_ready",
+          "machine_offline",
+          "machine_busy",
+          "machine_paused",
+          "machine_not_ready",
+          "not_set_up",
+          "switched_off",
+          "repo_not_picked",
+          "not_assigned",
+          "jira_not_linked",
+          "jira_link_unconfirmed",
+          "github_not_linked",
+          "no_repo_access",
+          "team_cloud_repo",
+          "team_cloud_person",
+          "local_runs_off",
+          "local_runs_paused",
+          "chose_cloud",
+          "chose_local",
+          "coderhelm_assignee",
+          "assigned_by_other",
+          "too_many_waiting",
+          "cloud_only_work",
+          "other"
+        ]
       },
       "WipeReason": {
         "type": "string",

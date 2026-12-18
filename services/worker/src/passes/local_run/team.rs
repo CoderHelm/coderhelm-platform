@@ -175,6 +175,7 @@ pub(crate) async fn for_machine(
 /// The hand-off after the plan, for "Where work runs": `None` when the
 /// assignee rule decides (no row for the kind, "The assignee's machine",
 /// or a person's choice of the cloud or their own machine for this run).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn at_plan(
     state: &WorkerState,
     msg: &TicketMessage,
@@ -183,16 +184,32 @@ pub(crate) async fn at_plan(
     plan: &PlanResult,
     branch: &str,
     mechanical: bool,
+    over: Option<route::Override>,
 ) -> Option<HandOff> {
     let kind = kind_for(state, msg).await;
     let routes = super::team_policy(state, &msg.team_id)
         .await
         .map(|p| p.local_runs.work_routes)
         .unwrap_or_default();
-    let (device, by, by_id) = match team_route::pick(kind, &routes, run_choice(msg)) {
+    // The run's own choice: the cloud or the assignee's machine as
+    // `route::run_override` read it (the run page's choice first, then the
+    // give's), else one machine from the give.
+    let choice = match over {
+        Some(route::Override::Cloud) => RunChoice::Cloud,
+        Some(route::Override::Local) => RunChoice::Assignee,
+        None => run_choice(msg),
+    };
+    let (device, by, by_id) = match team_route::pick(kind, &routes, choice) {
         Pick::AssigneeRule => return None,
         Pick::Cloud(reason) => {
             super::record_route(state, &msg.team_id, run_id, Executor::Cloud, reason, None).await;
+            super::hand_off::record_why(
+                &tables(state),
+                &msg.team_id,
+                run_id,
+                common::local_runs::api::machines::WhereWhy::of_reason(reason),
+            )
+            .await;
             info!(
                 run_id,
                 kind = kind.as_str(),
@@ -250,6 +267,13 @@ pub(crate) async fn at_plan(
     let tag_ref = &tag;
     let cloud = |reason: RouteReason| async move {
         super::record_route(state, &msg.team_id, run_id, Executor::Cloud, reason, None).await;
+        super::hand_off::record_why(
+            &tables(state),
+            &msg.team_id,
+            run_id,
+            common::local_runs::api::machines::WhereWhy::of_reason(reason),
+        )
+        .await;
         crate::passes::add_progress_note(
             state,
             &msg.team_id,
@@ -284,6 +308,7 @@ pub(crate) async fn at_plan(
     .await
     {
         Ok(()) => {
+            super::hand_off::record_why(&t, &msg.team_id, run_id, r.decision.why).await;
             info!(run_id, device = %device, kind = kind.as_str(), "Local runs: team work offered to the team's machine");
             Some(HandOff::Local)
         }

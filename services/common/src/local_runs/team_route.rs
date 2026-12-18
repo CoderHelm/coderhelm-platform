@@ -21,7 +21,7 @@
 //! policy, paused, offline, a problem it reported, the repository not
 //! ready there, or busy past its at-once limit.
 
-use runner_api::machines::{Executor, PersonSettings, RouteReason};
+use runner_api::machines::{Executor, PersonSettings, RouteReason, WhereWhy};
 use runner_api::policy::LocalRunsPolicy;
 use runner_api::team_work::{self, KindRoute, Place, WorkKind};
 
@@ -184,12 +184,7 @@ pub struct TeamInput<'a> {
 }
 
 fn cloud(reason: RouteReason) -> Decision {
-    Decision {
-        executor: Executor::Cloud,
-        reason,
-        device: None,
-        wait_minutes: None,
-    }
+    Decision::cloud(reason, WhereWhy::of_reason(reason))
 }
 
 /// The decision for one machine: offered now, or the cloud with why.
@@ -245,6 +240,7 @@ pub fn decide(i: &TeamInput<'_>) -> Decision {
         reason: RouteReason::TeamMachine,
         device: Some(m.device_id.clone()),
         wait_minutes: None,
+        why: WhereWhy::of_reason(RouteReason::TeamMachine),
     }
 }
 
