@@ -89,8 +89,7 @@ async fn the_menu_shows_each_person_only_the_places_they_may_pick() {
     assert_eq!(values(&v)[1], (mac.clone(), true));
     assert_eq!(
         v["options"][1]["why"],
-        // The stand-in's member name is her login.
-        "priya-raman hasn't allowed alerts on this Priya's MacBook"
+        "Priya hasn't allowed alerts on Priya's MacBook"
     );
 
     // Priya: her own machine, under hers.
@@ -153,7 +152,7 @@ async fn each_source_takes_a_machine_only_from_an_admin_or_its_owner_with_consen
             Some(device.clone()),
             "{k:?}"
         );
-        assert_eq!(c.label, "priya-raman's Priya's MacBook");
+        assert_eq!(c.label, "Priya's MacBook");
         // A member who isn't its owner: refused, as a permission.
         let e = super::route_of_where(&state, &sam, Some(&w), k)
             .await

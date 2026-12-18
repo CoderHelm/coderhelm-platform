@@ -9037,6 +9037,10 @@
           "why": {
             "type": "string",
             "description": "Why it can't be picked."
+          },
+          "can_allow": {
+            "type": "boolean",
+            "description": "The caller's own machine, held back only because they haven't\nallowed this kind there: they can allow it from the menu (the same\nsettings Your machine saves) and then pick it."
           }
         }
       },

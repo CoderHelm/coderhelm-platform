@@ -279,6 +279,11 @@ pub struct RunOnOption {
     /// Why it can't be picked.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub why: String,
+    /// The caller's own machine, held back only because they haven't
+    /// allowed this kind there: they can allow it from the menu (the same
+    /// settings Your machine saves) and then pick it.
+    #[serde(default)]
+    pub can_allow: bool,
 }
 
 /// `PUT /api/local-runs/work-routes`: the rows to save (kinds left out run

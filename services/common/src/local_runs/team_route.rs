@@ -400,9 +400,24 @@ pub struct RunOnInput<'a> {
 /// The cloud's label on the menu.
 pub const CLOUD_LABEL: &str = "CoderHelm cloud";
 
-/// "Sam's Mac Studio"; a name that already says whose it is stays as it is.
+/// A person's first name as people say it: "Priya" from "Priya Raman", and
+/// from a login like "priya-raman" when no display name was given.
+pub fn first_name(person: &str) -> String {
+    let w = person
+        .split(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '.'))
+        .find(|w| !w.is_empty())
+        .unwrap_or("");
+    let mut c = w.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+/// "Sam's workstation"; a name that already says whose it is stays as it is.
 pub fn machine_words(person: &str, machine: &str) -> String {
-    let first = person.split_whitespace().next().unwrap_or("");
+    let first = first_name(person);
+    let first = first.as_str();
     if first.is_empty() || machine.to_lowercase().contains(&first.to_lowercase()) {
         return machine.to_string();
     }
@@ -429,7 +444,8 @@ pub fn run_on(i: &RunOnInput<'_>) -> team_work::RunOn {
     let kind_words = i.kind.label().to_lowercase();
     let option = |m: &RunOnMachine| {
         let mine = m.person_id == i.caller_id;
-        let first = m.person_name.split_whitespace().next().unwrap_or("");
+        let first = first_name(&m.person_name);
+        let first = first.as_str();
         // "this Mac Studio", or "Priya's MacBook" when its name says whose.
         let this = if !first.is_empty()
             && m.machine_name
@@ -440,9 +456,10 @@ pub fn run_on(i: &RunOnInput<'_>) -> team_work::RunOn {
         } else {
             format!("this {}", m.machine_name)
         };
-        let why = if !m.consent.contains(&i.kind) {
+        let consent_missing = !m.consent.contains(&i.kind);
+        let why = if consent_missing {
             if mine {
-                format!("You haven't allowed {kind_words} on {this}. Turn it on in Your machine.")
+                format!("You haven't allowed {kind_words} on {this}")
             } else {
                 format!(
                     "{} hasn't allowed {kind_words} on {this}",
@@ -473,6 +490,9 @@ pub fn run_on(i: &RunOnInput<'_>) -> team_work::RunOn {
             default: false,
             disabled: !why.is_empty(),
             why,
+            // Their own machine, held back only by their own consent: the
+            // menu offers "Allow <kind> here" in place.
+            can_allow: mine && consent_missing,
         }
     };
     let cloud = RunOnOption {
@@ -532,6 +552,7 @@ pub fn run_on(i: &RunOnInput<'_>) -> team_work::RunOn {
             // with nothing chosen.
             o.disabled = false;
             o.why.clear();
+            o.can_allow = false;
         }
         None => options.insert(
             0,
@@ -1069,9 +1090,12 @@ mod tests {
         );
         // Their own machine still needs the kind turned on there.
         assert!(r.options[1].disabled);
-        assert!(r.options[1]
-            .why
-            .starts_with("You haven't allowed security fixes"));
+        assert_eq!(
+            r.options[1].why,
+            "You haven't allowed security fixes on this MacBook Pro"
+        );
+        // Their own machine, held back only by consent: allowed from the menu.
+        assert!(r.options[1].can_allow);
         let none = run_on(&run_on_input(&ms, &[], "USER#robin", false));
         assert!(!none.can_choose);
         assert_eq!(none.options.len(), 1);
@@ -1115,5 +1139,42 @@ mod tests {
         });
         assert_eq!(ci.default, "assignee");
         assert_eq!(ci.options[0].label, "Where the run started");
+    }
+
+    #[test]
+    fn names_read_as_people_say_them() {
+        assert_eq!(first_name("Priya Raman"), "Priya");
+        assert_eq!(first_name("priya-raman"), "Priya");
+        assert_eq!(first_name(""), "");
+        assert_eq!(
+            machine_words("priya-raman", "Priya's MacBook"),
+            "Priya's MacBook"
+        );
+        assert_eq!(machine_words("Sam Lee", "Mac Studio"), "Sam's Mac Studio");
+        let ms = [
+            mac(
+                "dev-priya",
+                "USER#priya",
+                "Priya's MacBook",
+                "priya-raman",
+                &[],
+            ),
+            mac("dev-mine", "USER#alex", "Mac", "Alex Kim", &[]),
+        ];
+        let r = run_on(&RunOnInput {
+            kind: WorkKind::Alert,
+            ..run_on_input(&ms, &[], "USER#alex", true)
+        });
+        let why: Vec<(&str, bool)> = r.options[1..]
+            .iter()
+            .map(|o| (o.why.as_str(), o.can_allow))
+            .collect();
+        assert_eq!(
+            why,
+            vec![
+                ("You haven't allowed alerts on this Mac", true),
+                ("Priya hasn't allowed alerts on Priya's MacBook", false),
+            ]
+        );
     }
 }
