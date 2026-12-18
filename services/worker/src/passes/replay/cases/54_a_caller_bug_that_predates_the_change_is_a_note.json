@@ -1,0 +1,46 @@
+{
+  "name": "a bug in a caller that predates the change stays a note",
+  "about": "The same branch-name change. The review also found that the branch upsert outside the diff trims the name after checking it, so a name with a trailing space passes the check and is stored trimmed. That was so before this pull request and the change does not reach it: it is a note, even with a concrete failing input, and the review approves.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "lib/branch_name.ts",
+      "lib/branch_name.test.ts",
+      "web/settings/update.ts",
+      "web/branches/upsert.ts"
+    ],
+    "ticket": "Refuse branch names that git itself refuses.",
+    "description": "Rejects a trailing dot, a part starting with a dot and a part ending in .lock.",
+    "files": [
+      {
+        "path": "lib/branch_name.ts",
+        "status": "modified",
+        "patch": "@@ -30,6 +30,12 @@ export function isValidBranchName(name: string): boolean {\n   if (name.includes(\"..\")) return false;\n   if (name.endsWith(\".lock\")) return false;\n+  if (name.endsWith(\".\")) return false;\n+\n+  for (const part of name.split(\"/\")) {\n+    if (part.startsWith(\".\")) return false;\n+    if (part.endsWith(\".lock\")) return false;\n+  }\n \n   return true;\n }\n",
+        "head": "export function isValidBranchName(name: string): boolean {\n  if (name.includes(\"..\")) return false;\n  if (name.endsWith(\".lock\")) return false;\n  if (name.endsWith(\".\")) return false;\n\n  for (const part of name.split(\"/\")) {\n    if (part.startsWith(\".\")) return false;\n    if (part.endsWith(\".lock\")) return false;\n  }\n\n  return true;\n}\n"
+      }
+    ],
+    "findings": [
+      {
+        "file": "web/branches/upsert.ts",
+        "line": 21,
+        "severity": "high",
+        "category": "bug",
+        "evidence": "verified-defect",
+        "basis": "code",
+        "caused_by_diff": false,
+        "title": "The upsert trims the name after checking it",
+        "body": "web/branches/upsert.ts:21 checks the raw name and stores `name.trim()`, so the stored name was never the one checked. This was already the case before the change.",
+        "failing_input": "`main ` is checked as given and stored as `main`, merging into the existing branch",
+        "reads": [
+          "web/branches/upsert.ts:18-24"
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "notes": [
+      "The upsert trims the name after checking it"
+    ],
+    "holding": 0
+  }
+}
