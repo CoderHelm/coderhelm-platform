@@ -14,5 +14,6 @@
   { "since": "7.21.0", "feature": "each team's own pace for Navigator" },
   { "since": "7.22.0", "feature": "when each ticket finished, for Navigator's forecast" },
   { "since": "7.23.0", "feature": "description and linked tickets in a ticket's details" },
-  { "since": "7.24.0", "feature": "Voyages synced with a Jira epic" }
+  { "since": "7.24.0", "feature": "Voyages synced with a Jira epic" },
+  { "since": "7.24.0", "feature": "open Jira epics in Voyages" }
 ]

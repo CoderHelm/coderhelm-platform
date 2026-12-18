@@ -1340,6 +1340,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         )
         .route("/voyages/:voyage_id/pause", post(routes::voyages::pause))
         .route("/voyages/:voyage_id/resume", post(routes::voyages::resume))
+        .route("/voyages/:voyage_id/start", post(routes::voyages::start))
         .route(
             "/voyages/:voyage_id/start-next",
             post(routes::voyages::start_next),
