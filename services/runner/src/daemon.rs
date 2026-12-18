@@ -37,6 +37,10 @@ pub struct Status {
     pub team_paused: bool,
     pub runs: Vec<RunLine>,
     pub connected: bool,
+    /// Why the disk encryption check couldn't answer, when it couldn't
+    /// (`coderhelm status` and `fix` say it; never a readiness code).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_unchecked: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -56,6 +60,22 @@ pub struct RunLine {
 
 pub fn status_path() -> std::path::PathBuf {
     home::state_dir().join("status.json")
+}
+
+/// Asks the running agent to check the machine again now (`coderhelm
+/// fix`), instead of at its next 10-minute check.
+pub fn ask_recheck() {
+    let _ = home::write_private(&home::state_dir().join("recheck"), b"now");
+}
+
+/// Whether a check was asked for since the last loop (the flag goes).
+fn recheck_asked() -> bool {
+    let f = home::state_dir().join("recheck");
+    if f.exists() {
+        home::remove(&f);
+        return true;
+    }
+    false
 }
 
 pub fn read_status() -> Option<Status> {
@@ -279,7 +299,7 @@ pub fn daemon(once: bool) -> i32 {
         if once && claimed_once && held.is_empty() {
             return 0;
         }
-        if last_check.elapsed() > Duration::from_secs(600) {
+        if recheck_asked() || last_check.elapsed() > Duration::from_secs(600) {
             picture = preflight::check(&team, &repos_for(&cfg, &person));
             suggestions = crate::suggest::all(&repos_for(&cfg, &person));
             last_check = Instant::now();
@@ -865,6 +885,10 @@ fn write_status(
             })
             .collect(),
         connected,
+        encryption_unchecked: match &picture.encryption {
+            Some(preflight::Encryption::Unknown(w)) => Some(w.clone()),
+            _ => None,
+        },
     };
     if let Ok(b) = serde_json::to_vec_pretty(&s) {
         let _ = home::write_private(&status_path(), &b);

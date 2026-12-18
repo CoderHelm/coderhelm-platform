@@ -97,18 +97,294 @@ pub fn run_text(cmd: &str, args: &[&str]) -> Option<String> {
     status.success().then_some(text)
 }
 
-/// FileVault on macOS; a LUKS (dm-crypt) root on Linux.
-pub fn disk_encrypted() -> bool {
-    if cfg!(target_os = "macos") {
-        return run_text("/usr/bin/fdesetup", &["status"])
-            .is_some_and(|s| s.contains("FileVault is On"));
+/// What a probe did: its exit code (None when a signal ended it), its
+/// stdout and stderr.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProbeOut {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// A probe run to its end, or the reason it didn't (couldn't start, or
+/// still running after `limit` and killed). Unlike [`run_text`], a non-zero
+/// exit is an answer here, not a failure.
+pub fn run_probe(cmd: &str, args: &[&str], limit: std::time::Duration) -> Result<ProbeOut, String> {
+    use std::io::Read;
+    let started = std::time::Instant::now();
+    let spawn = || {
+        Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    };
+    // A file another process still has open for writing (an update in
+    // progress) can't start for a moment (ETXTBSY): one more try.
+    let mut child = match spawn() {
+        Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            spawn()
+        }
+        r => r,
     }
+    .map_err(|e| format!("{cmd} couldn't start: {e}"))?;
+    let mut out = child.stdout.take().ok_or("no stdout")?;
+    let mut err = child.stderr.take().ok_or("no stderr")?;
+    let out_t = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let err_t = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = err.read_to_string(&mut s);
+        s
+    });
+    let until = started + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(50))
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{cmd} {} didn't answer within {} seconds",
+                    args.join(" "),
+                    limit.as_secs()
+                ));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{cmd} couldn't be waited on: {e}"));
+            }
+        }
+    };
+    Ok(ProbeOut {
+        code: status.code(),
+        stdout: out_t.join().unwrap_or_default(),
+        stderr: err_t.join().unwrap_or_default(),
+    })
+}
+
+/// Whether the disk is encrypted, as this machine can tell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Encryption {
+    On,
+    Off,
+    /// The checks couldn't say; the reason, in words.
+    Unknown(String),
+}
+
+/// How long a disk encryption check may take. `fdesetup` asks a system
+/// service; a runner started by launchd runs at background priority, where
+/// on a busy machine that answer takes many seconds.
+pub const ENCRYPTION_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// `fdesetup isactive`: exit 0 and `true` when FileVault is on, exit 1 and
+/// `false` when off (fdesetup(8)); anything else says nothing.
+pub fn read_fdesetup_isactive(r: &Result<ProbeOut, String>) -> Encryption {
+    match r {
+        Err(e) => Encryption::Unknown(e.clone()),
+        Ok(p) => match (p.code, p.stdout.trim()) {
+            (Some(0), "true") => Encryption::On,
+            (Some(1), "false") => Encryption::Off,
+            (code, out) => Encryption::Unknown(format!(
+                "fdesetup isactive {} said {:?}{}",
+                code.map_or("was stopped by a signal".to_string(), |c| format!(
+                    "exited {c} and"
+                )),
+                out,
+                if p.stderr.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", p.stderr.trim())
+                }
+            )),
+        },
+    }
+}
+
+/// `diskutil info -plist <volume>`: the volume's `FileVault` key (APFS
+/// volumes on Apple silicon and Intel; on macOS 10.15 and later the data
+/// volume is the one that holds the person's files).
+pub fn read_diskutil_info(r: &Result<ProbeOut, String>) -> Encryption {
+    let p = match r {
+        Err(e) => return Encryption::Unknown(e.clone()),
+        Ok(p) if p.code != Some(0) => {
+            return Encryption::Unknown(format!(
+                "diskutil info exited {:?}: {}",
+                p.code,
+                p.stderr.trim()
+            ))
+        }
+        Ok(p) => p,
+    };
+    let Some(at) = p.stdout.find("<key>FileVault</key>") else {
+        return Encryption::Unknown("diskutil info doesn't list FileVault for the volume".into());
+    };
+    let rest = p.stdout[at + "<key>FileVault</key>".len()..].trim_start();
+    if rest.starts_with("<true/>") {
+        Encryption::On
+    } else if rest.starts_with("<false/>") {
+        Encryption::Off
+    } else {
+        Encryption::Unknown("diskutil info's FileVault value isn't true or false".into())
+    }
+}
+
+/// The two macOS checks in order: `fdesetup isactive`, then (when it
+/// can't say) the data volume's own FileVault flag from `diskutil`.
+/// Unknown only when both can't say, with both reasons.
+pub fn macos_encryption(
+    fdesetup: impl FnOnce() -> Result<ProbeOut, String>,
+    diskutil: impl FnOnce() -> Result<ProbeOut, String>,
+) -> Encryption {
+    let first = read_fdesetup_isactive(&fdesetup());
+    let Encryption::Unknown(why) = first else {
+        return first;
+    };
+    match read_diskutil_info(&diskutil()) {
+        Encryption::Unknown(why2) => Encryption::Unknown(format!("{why}; {why2}")),
+        known => known,
+    }
+}
+
+/// The last answer that wasn't Unknown, for this process: encryption
+/// doesn't come and go between two checks, so a check that can't answer
+/// (a busy machine) keeps the last one it had and logs why.
+static LAST_KNOWN: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+/// `now` with the last known answer standing in for Unknown.
+pub fn settle(now: Encryption, last: &std::sync::Mutex<Option<bool>>) -> Encryption {
+    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+    match now {
+        Encryption::On => {
+            *last = Some(true);
+            Encryption::On
+        }
+        Encryption::Off => {
+            *last = Some(false);
+            Encryption::Off
+        }
+        Encryption::Unknown(why) => match *last {
+            Some(true) => Encryption::On,
+            Some(false) => Encryption::Off,
+            None => Encryption::Unknown(why),
+        },
+    }
+}
+
+/// How long a caller waits for the encryption check. The check itself goes
+/// on past this (up to [`ENCRYPTION_PROBE_LIMIT`] a probe), and its answer
+/// is kept for the next check: on a machine so busy that a background
+/// service barely runs, the answer still arrives.
+pub const ENCRYPTION_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A check started and not yet answered (never two at once).
+static IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// FileVault on macOS; a LUKS (dm-crypt) root on Linux. A check that
+/// can't say is Unknown with its reason, never Off.
+pub fn disk_encryption() -> Encryption {
+    let now = waited(probe_now, ENCRYPTION_WAIT, &IN_FLIGHT, &LAST_KNOWN);
+    if let Encryption::Unknown(why) = &now {
+        crate::log::event("disk_encryption_unknown", &[("why", why)]);
+    }
+    settle(now, &LAST_KNOWN)
+}
+
+fn probe_now() -> Encryption {
+    if cfg!(target_os = "macos") {
+        let data = if Path::new("/System/Volumes/Data").exists() {
+            "/System/Volumes/Data"
+        } else {
+            "/"
+        };
+        macos_check(
+            "/usr/bin/fdesetup",
+            "/usr/sbin/diskutil",
+            data,
+            ENCRYPTION_PROBE_LIMIT,
+        )
+    } else {
+        linux_encryption()
+    }
+}
+
+/// `probe` on its own thread, waited for at most `wait`. When it answers
+/// later, its answer goes into `last` for the next check.
+pub fn waited(
+    probe: fn() -> Encryption,
+    wait: std::time::Duration,
+    in_flight: &'static std::sync::atomic::AtomicBool,
+    last: &'static std::sync::Mutex<Option<bool>>,
+) -> Encryption {
+    use std::sync::atomic::Ordering;
+    if in_flight.swap(true, Ordering::SeqCst) {
+        return Encryption::Unknown("the last check hasn't answered yet".into());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let e = probe();
+        settle(e.clone(), last);
+        in_flight.store(false, Ordering::SeqCst);
+        let _ = tx.send(e);
+    });
+    rx.recv_timeout(wait).unwrap_or_else(|_| {
+        Encryption::Unknown(format!(
+            "the check hadn't answered after {} seconds (a busy machine); its answer is kept when it comes",
+            wait.as_secs()
+        ))
+    })
+}
+
+/// The macOS check with its tools named (tests stand in for them).
+pub fn macos_check(
+    fdesetup: &str,
+    diskutil: &str,
+    volume: &str,
+    limit: std::time::Duration,
+) -> Encryption {
+    macos_encryption(
+        || run_probe(fdesetup, &["isactive"], limit),
+        || run_probe(diskutil, &["info", "-plist", volume], limit),
+    )
+}
+
+fn linux_encryption() -> Encryption {
     let Some(src) = run_text("findmnt", &["-no", "SOURCE", "/"]) else {
-        return false;
+        return Encryption::Unknown("findmnt couldn't name the root device".into());
     };
     let src = src.trim();
-    run_text("lsblk", &["-s", "-no", "TYPE", src])
-        .is_some_and(|t| t.lines().any(|l| l.trim() == "crypt"))
+    match run_text("lsblk", &["-s", "-no", "TYPE", src]) {
+        None => Encryption::Unknown(format!("lsblk couldn't list {src}")),
+        Some(t) if t.lines().any(|l| l.trim() == "crypt") => Encryption::On,
+        Some(_) => Encryption::Off,
+    }
+}
+
+/// The readiness code for a team that requires encryption. Only a check
+/// that answered Off makes the machine not ready; one that couldn't answer
+/// is said as "couldn't check" with its reason (`Picture::encryption`, the
+/// status file, `coderhelm status` and `fix`), never as not encrypted.
+pub fn encryption_readiness(e: &Encryption) -> Option<Readiness> {
+    match e {
+        Encryption::Off => Some(Readiness::DiskNotEncrypted),
+        Encryption::On | Encryption::Unknown(_) => None,
+    }
+}
+
+/// The "couldn't check" line for an Unknown answer.
+pub fn unchecked_line(why: &str) -> String {
+    format!(
+        "CoderHelm couldn't check disk encryption: {why}. It checks again every 10 minutes and before each run; coderhelm fix checks now."
+    )
 }
 
 /// The machine runs on battery now.
@@ -214,6 +490,8 @@ pub struct Picture {
     pub disk_free_mb: u64,
     pub toolchain: Vec<(String, String)>,
     pub on_battery: bool,
+    /// What the disk encryption check found, when the team requires it.
+    pub encryption: Option<Encryption>,
 }
 
 pub fn check(team: &TeamState, repos: &[String]) -> Picture {
@@ -249,8 +527,13 @@ pub fn check(team: &TeamState, repos: &[String]) -> Picture {
     if free < MIN_DISK_MB {
         r.push(Readiness::DiskLow);
     }
-    if team.require_disk_encryption && !disk_encrypted() {
-        r.push(Readiness::DiskNotEncrypted);
+    let mut encryption = None;
+    if team.require_disk_encryption {
+        let e = disk_encryption();
+        if let Some(code) = encryption_readiness(&e) {
+            r.push(code);
+        }
+        encryption = Some(e);
     }
     let tools = toolchain();
     let repos = repos
@@ -282,6 +565,7 @@ pub fn check(team: &TeamState, repos: &[String]) -> Picture {
         disk_free_mb: free,
         toolchain: tools,
         on_battery: on_battery(),
+        encryption,
     }
 }
 
@@ -352,5 +636,214 @@ mod tests {
         assert_eq!(repo_tool_missing(&d, &tools), None);
         assert_eq!(repo_tool_missing(&d, &[]).as_deref(), Some("node"));
         assert!(disk_free_mb(&home::root()) > 0);
+    }
+
+    fn out(code: i32, stdout: &str) -> Result<ProbeOut, String> {
+        Ok(ProbeOut {
+            code: Some(code),
+            stdout: stdout.into(),
+            stderr: String::new(),
+        })
+    }
+
+    const PLIST_ON: &str = "<plist><dict><key>Encryption</key><true/>\n\t<key>FileVault</key>\n\t<true/></dict></plist>";
+    const PLIST_OFF: &str = "<plist><dict><key>FileVault</key><false/></dict></plist>";
+
+    #[test]
+    fn fdesetup_isactive_on_off_and_anything_else_unknown() {
+        assert_eq!(read_fdesetup_isactive(&out(0, "true\n")), Encryption::On);
+        assert_eq!(read_fdesetup_isactive(&out(1, "false\n")), Encryption::Off);
+        assert!(matches!(
+            read_fdesetup_isactive(&out(2, "")),
+            Encryption::Unknown(w) if w.contains("exited 2")
+        ));
+        assert!(matches!(
+            read_fdesetup_isactive(&Err("fdesetup isactive didn't answer within 60 seconds".into())),
+            Encryption::Unknown(w) if w.contains("didn't answer")
+        ));
+    }
+
+    #[test]
+    fn diskutil_reads_the_volumes_filevault_key() {
+        assert_eq!(read_diskutil_info(&out(0, PLIST_ON)), Encryption::On);
+        assert_eq!(read_diskutil_info(&out(0, PLIST_OFF)), Encryption::Off);
+        assert!(matches!(
+            read_diskutil_info(&out(0, "<plist><dict></dict></plist>")),
+            Encryption::Unknown(_)
+        ));
+        assert!(matches!(
+            read_diskutil_info(&out(1, "")),
+            Encryption::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn diskutil_answers_when_fdesetup_cant_and_unknown_keeps_both_reasons() {
+        // fdesetup's own answer wins; diskutil isn't asked.
+        assert_eq!(
+            macos_encryption(|| out(0, "true"), || panic!("not asked")),
+            Encryption::On
+        );
+        assert_eq!(
+            macos_encryption(|| out(1, "false"), || panic!("not asked")),
+            Encryption::Off
+        );
+        // fdesetup too slow for a background service: the data volume says.
+        assert_eq!(
+            macos_encryption(|| Err("fdesetup timed out".into()), || out(0, PLIST_ON)),
+            Encryption::On
+        );
+        match macos_encryption(
+            || Err("fdesetup timed out".into()),
+            || Err("diskutil timed out".into()),
+        ) {
+            Encryption::Unknown(w) => {
+                assert!(w.contains("fdesetup timed out") && w.contains("diskutil timed out"))
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_is_never_reported_as_not_encrypted() {
+        assert_eq!(encryption_readiness(&Encryption::On), None);
+        assert_eq!(
+            encryption_readiness(&Encryption::Off),
+            Some(Readiness::DiskNotEncrypted)
+        );
+        assert_eq!(encryption_readiness(&Encryption::Unknown("x".into())), None);
+    }
+
+    #[test]
+    fn a_check_that_cant_answer_keeps_the_last_answer() {
+        let last = std::sync::Mutex::new(None);
+        assert!(matches!(
+            settle(Encryption::Unknown("busy".into()), &last),
+            Encryption::Unknown(_)
+        ));
+        assert_eq!(settle(Encryption::On, &last), Encryption::On);
+        assert_eq!(
+            settle(Encryption::Unknown("busy".into()), &last),
+            Encryption::On
+        );
+        assert_eq!(settle(Encryption::Off, &last), Encryption::Off);
+        assert_eq!(
+            settle(Encryption::Unknown("busy".into()), &last),
+            Encryption::Off
+        );
+    }
+
+    /// A stand-in tool: a shell script that waits `secs`, prints `say` and
+    /// exits `code`.
+    #[cfg(unix)]
+    fn tool(dir: &Path, name: &str, secs: u32, say: &str, code: i32) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        std::fs::write(
+            &p,
+            format!("#!/bin/sh\nsleep {secs}\nprintf '%s\\n' '{say}'\nexit {code}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
+    /// The 0.1.7 cause: under launchd the runner runs at background
+    /// priority, and on a busy Mac `fdesetup` took longer than the probe's
+    /// 10 seconds; the probe was killed and "couldn't check" became "not
+    /// encrypted". A FileVault answer that takes 11 seconds is still On.
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_fdesetup_is_still_an_answer_not_off() {
+        let _h = home::testenv::home("fde-slow");
+        let d = home::root();
+        std::fs::create_dir_all(&d).unwrap();
+        let fde = tool(&d, "fdesetup", 11, "true", 0);
+        let du = tool(&d, "diskutil", 0, "", 1);
+        assert!(ENCRYPTION_PROBE_LIMIT > std::time::Duration::from_secs(11));
+        assert_eq!(
+            macos_check(&fde, &du, "/", ENCRYPTION_PROBE_LIMIT),
+            Encryption::On
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_that_hangs_is_unknown_with_why_and_diskutil_answers() {
+        let _h = home::testenv::home("fde-hang");
+        let d = home::root();
+        std::fs::create_dir_all(&d).unwrap();
+        let fde = tool(&d, "fdesetup", 5, "true", 0);
+        let du_off = tool(&d, "diskutil-off", 0, PLIST_OFF, 0);
+        let lim = std::time::Duration::from_secs(1);
+        assert_eq!(macos_check(&fde, &du_off, "/", lim), Encryption::Off);
+        let du_bad = tool(&d, "diskutil-bad", 0, "", 3);
+        match macos_check(&fde, &du_bad, "/", lim) {
+            Encryption::Unknown(w) => assert!(w.contains("didn't answer within 1 seconds"), "{w}"),
+            e => panic!("{e:?}"),
+        }
+        // Off is an exit code, not a failure.
+        let off = tool(&d, "fdesetup-off", 0, "false", 1);
+        assert_eq!(macos_check(&off, &du_bad, "/", lim), Encryption::Off);
+    }
+
+    /// The service's stripped environment (launchd: no PATH from a shell,
+    /// no TERM, HOME only): the probe names its tools by full path and
+    /// needs nothing from the environment.
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_needs_nothing_from_the_environment() {
+        let _h = home::testenv::home("fde-env");
+        let d = home::root();
+        std::fs::create_dir_all(&d).unwrap();
+        let fde = tool(&d, "fdesetup", 0, "true", 0);
+        let du = tool(&d, "diskutil", 0, "", 1);
+        let r = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "preflight::tests::probe_child", "--nocapture"])
+            .env_clear()
+            .env("HOME", &d)
+            .env("FDE_TOOL", &fde)
+            .env("DU_TOOL", &du)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&r.stdout);
+        assert!(text.contains("encryption=On"), "{text}");
+    }
+
+    /// Run by the test above in a cleared environment.
+    #[cfg(unix)]
+    #[test]
+    fn probe_child() {
+        if let (Ok(f), Ok(d)) = (std::env::var("FDE_TOOL"), std::env::var("DU_TOOL")) {
+            let e = macos_check(&f, &d, "/", ENCRYPTION_PROBE_LIMIT);
+            println!("encryption={e:?}");
+        }
+    }
+
+    fn slow_on() -> Encryption {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        Encryption::On
+    }
+
+    /// On a machine where the background service barely runs, the check
+    /// that outlasts the wait is Unknown (never Off), and its answer is
+    /// there for the next check.
+    #[test]
+    fn a_late_answer_is_kept_for_the_next_check() {
+        static FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static LAST: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+        let wait = std::time::Duration::from_millis(200);
+        let first = waited(slow_on, wait, &FLIGHT, &LAST);
+        assert!(matches!(first, Encryption::Unknown(ref w) if w.contains("hadn't answered")));
+        assert!(matches!(
+            waited(slow_on, wait, &FLIGHT, &LAST),
+            Encryption::Unknown(ref w) if w.contains("hasn't answered yet")
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(1800));
+        assert_eq!(*LAST.lock().unwrap(), Some(true));
+        assert_eq!(
+            settle(Encryption::Unknown("busy".into()), &LAST),
+            Encryption::On
+        );
     }
 }
