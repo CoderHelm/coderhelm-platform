@@ -163,6 +163,16 @@ pub(crate) const NEXT_FIELD: &str = "local_follow_next";
 /// What the waiting round is for, in the server's words.
 pub(crate) const WHAT_FIELD: &str = "local_follow_what";
 
+/// A one-off machine for the next round (`local_fix_pending` holds the
+/// route `team_route::machine_route` made), as the CI row it stands in for.
+pub(crate) fn chosen_machine(pending: &str) -> Option<super::team::CiRow> {
+    common::local_runs::team_route::machine_of(pending).map(|(device, by)| super::team::CiRow {
+        device: device.to_string(),
+        by: by.to_string(),
+        by_id: String::new(),
+    })
+}
+
 /// Decide a code round of run `run_id` on its pull request (branch
 /// `pr_branch`) by sticky follow-through (`common::local_runs::follow`):
 /// it goes where the run started, by the order there. A trigger a waiting

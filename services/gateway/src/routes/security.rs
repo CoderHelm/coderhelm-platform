@@ -1629,6 +1629,8 @@ pub async fn fix(
         use futures::stream::{self, StreamExt};
         let (state, claims) = (&state, &claims);
         let combine = body.combine;
+        let on = super::local_runs::Chosen::on(chosen.as_ref());
+        let on = on.as_str();
         stream::iter(writes)
             .map(|(mut f, mut st, waiting)| async move {
                 if waiting.is_some() {
@@ -1645,7 +1647,7 @@ pub async fn fix(
                     &format!(
                         "Fix PR requested by {}{}{}",
                         claims.email,
-                        super::local_runs::Chosen::on(chosen.as_ref()),
+                        on,
                         waiting
                             .as_deref()
                             .map(|w| format!(". {w}"))
