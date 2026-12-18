@@ -123,6 +123,15 @@ impl HandBack {
         })
     }
 
+    /// AWS access a run was refused, asked as one plain question with a
+    /// grant button (`stop_judge::aws_access_ask`): a person grants it.
+    pub fn aws_access(question: &str) -> HandBack {
+        HandBack {
+            why: HumanOnly::MissingAccess,
+            need: crate::truncate_str(question.trim(), 600).to_string(),
+        }
+    }
+
     /// For a wait whose need is written in the wait itself (its action).
     pub fn of(why: HumanOnly) -> HandBack {
         HandBack {
@@ -169,6 +178,11 @@ impl HandBack {
     pub fn of_judged(j: &crate::stop_judge::Judged) -> Option<HandBack> {
         use crate::stop_judge::Verdict;
         match j.verdict() {
+            // AWS access a run was refused, asked in plain words with a
+            // grant button: the person grants it, the run goes on by itself.
+            // Written by code (`stop_judge::aws_access_ask`), never by a
+            // model, so no reading of its words decides it.
+            Verdict::Ask(q) if q.aws_grant.is_some() => Some(HandBack::aws_access(&q.question)),
             Verdict::Ask(q) => HandBack::of_person_only(q.person_only, &q.question),
             Verdict::Hold(h) => {
                 human_only_in(&h.blocker).and_then(|why| HandBack::new(why, &h.blocker))

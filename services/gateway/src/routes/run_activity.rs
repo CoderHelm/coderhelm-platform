@@ -13,6 +13,9 @@
 //! - approval cards the run's agents asked for, and who answered them;
 //! - questions the run put to the team's own agents;
 //! - CoderHelm's review verdicts on the run's pull requests;
+//! - every AWS read the run made in the team's account, in one line each
+//!   ("Read 29 routes from API Gateway"), and each read the role wasn't
+//!   granted (`aws_access::store`);
 //! - for admins, the events and messages tied to those pull requests
 //!   (the deliveries log).
 //!
@@ -659,6 +662,40 @@ pub fn from_asks(list: &[AgentAsk]) -> Vec<Entry> {
     o.list
 }
 
+/// Every AWS read the run made, one line each: what it read and in which
+/// account, or that the role wasn't granted it.
+pub fn from_aws_reads(list: &[common::aws_access::store::Read]) -> Vec<Entry> {
+    let mut o = Out::new("aws");
+    for r in list {
+        let tone = if r.outcome == "ok" {
+            Tone::Neutral
+        } else {
+            Tone::Problem
+        };
+        let text = if r.account.is_empty() {
+            r.summary.clone()
+        } else {
+            format!("{} in account {}", r.summary, r.account)
+        };
+        let link = (r.outcome == "refused" && !r.account.is_empty()).then(|| {
+            format!(
+                "/settings/integrations/aws/access/?account={}",
+                urlencode(&r.account)
+            )
+        });
+        o.push(
+            &r.at,
+            Actor::Coderhelm,
+            None,
+            "aws_read",
+            line(&text),
+            link,
+            tone,
+        );
+    }
+    o.list
+}
+
 /// CoderHelm's review verdicts on one pull request, from its review records.
 pub fn from_reviews(items: &[Item], pr: u64) -> Vec<Entry> {
     let mut o = Out::new("review");
@@ -905,8 +942,14 @@ pub async fn activity(
             Vec::new()
         })
     };
-    let (traces, approvals, asks, reviews, deliveries) =
-        tokio::join!(traces, approvals, asks, reviews, deliveries);
+    let aws_reads = common::aws_access::store::reads_for_run(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        &team,
+        &run_id,
+    );
+    let (traces, approvals, asks, reviews, deliveries, aws_reads) =
+        tokio::join!(traces, approvals, asks, reviews, deliveries, aws_reads);
 
     let all = merge(vec![
         from_run(&item, &trigger, &run_id),
@@ -915,6 +958,7 @@ pub async fn activity(
         from_asks(&asks),
         reviews,
         from_deliveries(&deliveries, &prs),
+        from_aws_reads(&aws_reads),
     ]);
     let limit = q
         .get("limit")
@@ -931,6 +975,41 @@ pub async fn activity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_aws_read_is_a_line_on_the_run_page() {
+        use common::aws_access::store::Read;
+        let reads = vec![
+            Read {
+                at: "2026-12-17T10:00:00Z".into(),
+                account: "123456789012".into(),
+                summary: "Read 29 routes from API Gateway".into(),
+                outcome: "ok".into(),
+                refused: String::new(),
+            },
+            Read {
+                at: "2026-12-17T10:00:05Z".into(),
+                account: "123456789012".into(),
+                summary: "Couldn't read Security Hub findings: the role isn't granted it yet"
+                    .into(),
+                outcome: "refused".into(),
+                refused: "securityhub:GetFindings".into(),
+            },
+        ];
+        let e = from_aws_reads(&reads);
+        assert_eq!(
+            e[0].text,
+            "Read 29 routes from API Gateway in account 123456789012"
+        );
+        assert_eq!(e[0].kind, "aws_read");
+        assert_eq!(e[0].tone, Tone::Neutral);
+        assert!(e[0].link.is_none());
+        assert_eq!(e[1].tone, Tone::Problem);
+        assert_eq!(
+            e[1].link.as_deref(),
+            Some("/settings/integrations/aws/access/?account=123456789012")
+        );
+    }
 
     fn sv(v: &str) -> AttributeValue {
         AttributeValue::S(v.to_string())
