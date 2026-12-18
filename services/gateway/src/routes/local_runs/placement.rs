@@ -109,7 +109,7 @@ async fn jira_now(
     let why = jira_refined(why, member, account, link.as_ref());
     let viewers = match (&why, &link) {
         (WhereWhy::JiraLinkUnconfirmed, Some((user, _))) => user == &claims.sub,
-        _ => crate::routes::foryou_link::proven_jira(state, &claims.team_id, &claims.sub)
+        _ => crate::identity::proven_jira(state, &claims.team_id, &claims.sub)
             .await
             .is_none(),
     };

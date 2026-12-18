@@ -37,6 +37,7 @@ pub(crate) fn tables(state: &WorkerState) -> Tables {
         dynamo: state.dynamo.clone(),
         s3: state.s3.clone(),
         settings: state.config.settings_table_name.clone(),
+        users: state.config.users_table_name.clone(),
         runs: state.config.runs_table_name.clone(),
         events: state.config.events_table_name.clone(),
         bucket: state.config.bucket_name.clone(),

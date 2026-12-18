@@ -196,6 +196,7 @@ pub fn tables(state: &AppState) -> Tables {
         dynamo: state.dynamo.clone(),
         s3: state.s3.clone(),
         settings: state.config.settings_table_name.clone(),
+        users: state.config.users_table_name.clone(),
         runs: state.config.runs_table_name.clone(),
         events: state.config.events_table_name.clone(),
         bucket: state.config.bucket_name.clone(),
@@ -494,12 +495,6 @@ pub async fn take_give_route(
     (ttl >= now()).then(|| (g("owner"), g("route")))
 }
 
-/// The member a tracker account is linked to (a proven link), as
-/// `USER#<id>`.
-pub async fn member_of_jira_account(state: &AppState, team: &str, account: &str) -> Option<String> {
-    tables(state).member_of_jira_account(team, account).await
-}
-
 /// The ticket's assignee as a member, and the give's one-off route (a
 /// `local` choice only when the giver is the assignee).
 pub async fn ticket_route(
@@ -508,7 +503,7 @@ pub async fn ticket_route(
     ticket: &str,
     assignee_account: &str,
 ) -> (Option<String>, Option<String>) {
-    let assignee = member_of_jira_account(state, team, assignee_account).await;
+    let assignee = crate::identity::member_of_jira_account(state, team, assignee_account).await;
     let route = take_give_route(state, team, ticket)
         .await
         .and_then(|(owner, route)| route_override_for(&owner, &route, assignee.as_deref()));

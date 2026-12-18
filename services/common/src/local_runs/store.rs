@@ -53,6 +53,8 @@ pub struct Tables {
     pub dynamo: Client,
     pub s3: aws_sdk_s3::Client,
     pub settings: String,
+    /// The users table: the team's members (`crate::identity`).
+    pub users: String,
     pub runs: String,
     pub events: String,
     pub bucket: String,
@@ -626,55 +628,24 @@ impl Tables {
         Ok(r.item().map(RunRecord::from_item))
     }
 
-    /// The member whose proven Jira link is `account`, as `USER#<id>`;
-    /// `None` when nobody linked it (or it can't be read).
+    /// The member whose Jira identity is Linked to `account`
+    /// (`crate::identity`), as `USER#<id>`; `None` when nobody's is.
     pub async fn member_of_jira_account(&self, team: &str, account: &str) -> Option<String> {
-        self.jira_link_of_account(team, account)
-            .await
-            .filter(|(_, proven)| *proven)
-            .map(|(user, _)| user)
+        crate::identity::member_of_jira_account(&self.identity(), team, account).await
     }
 
-    /// The member linked to the Jira account `account` (`USER#<id>`), and
-    /// whether they proved it is theirs; a proven link goes first. `None`
-    /// when nobody linked it (or it can't be read).
+    /// The member linked to `account` (`USER#<id>`) and whether that link
+    /// is Linked (`crate::identity`); a Linked one goes first.
     pub async fn jira_link_of_account(&self, team: &str, account: &str) -> Option<(String, bool)> {
-        if account.is_empty() {
-            return None;
-        }
-        let mut found: Option<(String, bool)> = None;
-        let mut start = None;
-        loop {
-            let r = self
-                .dynamo
-                .query()
-                .table_name(&self.settings)
-                .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
-                .expression_attribute_values(":pk", s(team))
-                .expression_attribute_values(":p", s(crate::foryou::JIRA_LINK_PREFIX))
-                .set_exclusive_start_key(start)
-                .send()
-                .await
-                .ok()?;
-            for i in r.items() {
-                if gs(i, "account_id") != account {
-                    continue;
-                }
-                let proven = crate::foryou::LinkMethod::parse(&gs(i, "method")).is_proof();
-                let sk = gs(i, "sk");
-                let user = sk
-                    .strip_prefix(crate::foryou::JIRA_LINK_PREFIX)
-                    .unwrap_or(&sk);
-                let user = format!("USER#{}", user.strip_prefix("USER#").unwrap_or(user));
-                if proven {
-                    return Some((user, true));
-                }
-                found.get_or_insert((user, false));
-            }
-            start = r.last_evaluated_key().cloned();
-            if start.is_none() {
-                return found;
-            }
+        crate::identity::link_of_account(&self.identity(), team, account).await
+    }
+
+    /// Where `crate::identity` reads from.
+    pub fn identity(&self) -> crate::identity::Reader<'_> {
+        crate::identity::Reader {
+            dynamo: &self.dynamo,
+            settings: &self.settings,
+            users: &self.users,
         }
     }
 

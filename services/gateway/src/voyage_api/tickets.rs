@@ -242,11 +242,12 @@ async fn github_for(state: &AppState, team: &str) -> (Option<Github>, String) {
 /// Everything a request needs, read for the caller.
 pub async fn ctx_for(state: &Arc<AppState>, claims: &Claims) -> Ctx {
     let team = claims.team_id.clone();
-    let ((jira, jira_off, trigger_label), (github, github_off), account) = tokio::join!(
-        jira_for(state, &team),
-        github_for(state, &team),
-        crate::routes::foryou_link::linked_jira(state, &team, &claims.sub),
-    );
+    let ((jira, jira_off, trigger_label), (github, github_off), account) =
+        tokio::join!(jira_for(state, &team), github_for(state, &team), async {
+            crate::identity::jira(state, &team, &claims.sub)
+                .await
+                .account
+        },);
     Ctx {
         user: claims.sub.clone(),
         user_name: claims.email.clone(),
@@ -315,8 +316,7 @@ pub async fn push_assignees(
             let account = if it.assignee_id.is_empty() {
                 None
             } else {
-                crate::routes::foryou_link::proven_jira(state, &claims.team_id, &it.assignee_id)
-                    .await
+                crate::identity::proven_jira(state, &claims.team_id, &it.assignee_id).await
             };
             if !it.assignee.is_empty() && account.is_none() {
                 notes.push(format!(
