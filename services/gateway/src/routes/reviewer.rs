@@ -1165,6 +1165,34 @@ pub struct OverviewFile {
     pub description: String,
 }
 
+/// One group of the overview's reading order.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct OverviewGroup {
+    /// What the group is, a few words.
+    #[schema(example = "Sorting")]
+    pub title: String,
+    /// Why these files go together, or why to read them here. May be empty.
+    #[schema(example = "The change itself: orders are sorted before the filter runs.")]
+    pub why: String,
+    /// The changed files in this group, each in one group only.
+    #[schema(example = json!(["src/orders/sort.ts"]))]
+    pub files: Vec<String>,
+}
+
+/// Code the pull request moved from one file to another unchanged.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct OverviewMove {
+    /// The file the lines were removed from.
+    #[schema(example = "src/orders/list.ts")]
+    pub from: String,
+    /// The file they were added to.
+    #[schema(example = "src/orders/sort.ts")]
+    pub to: String,
+    /// How many lines moved.
+    #[schema(example = 24)]
+    pub lines: u64,
+}
+
 /// The "PR Overview" the review led with on GitHub.
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct ReviewOverview {
@@ -1179,6 +1207,14 @@ pub struct ReviewOverview {
     /// How many files the pull request changed.
     #[schema(example = 3)]
     pub files_total: u64,
+    /// The files in the order a person should read them: the core of the
+    /// change first, then what it touches, then tests and configuration.
+    /// Every file in `files` is in one group. Empty on reviews written
+    /// before the reading order, or when the reviewer gave none.
+    pub groups: Vec<OverviewGroup>,
+    /// Code moved between files without changes, largest first, found by a
+    /// scan of the diff. Empty when nothing moved.
+    pub moves: Vec<OverviewMove>,
 }
 
 fn rfc3339_ms(ms: i64) -> String {
@@ -1225,6 +1261,24 @@ fn overview_of(item: &HashMap<String, AttributeValue>) -> Option<ReviewOverview>
             })
             .collect(),
         files_total: o.files_total as u64,
+        groups: o
+            .groups
+            .into_iter()
+            .map(|g| OverviewGroup {
+                title: g.title,
+                why: g.why,
+                files: g.files,
+            })
+            .collect(),
+        moves: o
+            .moves
+            .into_iter()
+            .map(|m| OverviewMove {
+                from: m.from,
+                to: m.to,
+                lines: m.lines as u64,
+            })
+            .collect(),
     })
 }
 
@@ -1981,6 +2035,11 @@ mod tests {
                 summary: "Sorts orders first.".into(),
                 changes: vec!["Sort first".into()],
                 files: vec![],
+                groups: vec![common::review_overview::ModelGroup {
+                    title: "Sorting".into(),
+                    why: "The change itself".into(),
+                    files: vec!["a.rs".into()],
+                }],
             },
             &[common::review_overview::ChangedFile {
                 path: "a.rs".into(),
@@ -1989,12 +2048,22 @@ mod tests {
                 deletions: 0,
             }],
         );
+        let mut o = o;
+        o.moves = vec![common::review_overview::Moved {
+            from: "old.rs".into(),
+            to: "a.rs".into(),
+            lines: 9,
+        }];
         it.insert("overview".into(), common::review_overview::to_attr(&o));
         let s = session_of(&it, "t", 1_500).unwrap();
         let ov = s.overview.unwrap();
         assert_eq!(ov.summary, "Sorts orders first.");
         assert_eq!(ov.files[0].description, "Changed (+1/-0)");
         assert_eq!(ov.files_total, 1);
+        assert_eq!(ov.groups[0].title, "Sorting");
+        assert_eq!(ov.groups[0].files, vec!["a.rs".to_string()]);
+        assert_eq!(ov.moves[0].from, "old.rs");
+        assert_eq!(ov.moves[0].lines, 9);
     }
 
     #[test]

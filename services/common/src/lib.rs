@@ -449,6 +449,8 @@ pub mod review_lessons;
 /// Where the reviewer is with each PR right now (queued, reviewing, retrying,
 /// done), and the one status a PR shows on the dashboard.
 pub mod review_live;
+/// Code a pull request moved between files unchanged, found with no model.
+pub mod review_moves;
 /// The "PR Overview" a review leads with: what the PR does, file by file.
 pub mod review_overview;
 /// A review sized to fit its time, read in parts across invocations.

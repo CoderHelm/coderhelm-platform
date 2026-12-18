@@ -1845,7 +1845,7 @@ pub fn review_system_prompt(
          {instructions_block}\n\n\
          When done exploring, output ONLY a fenced ```json block, no prose after it, matching:\n\
          {{\n  \"verdict\": \"APPROVE\" | \"REQUEST_CHANGES\",\n  \"risk\": \"LOW\" | \"MEDIUM\" | \"HIGH\",\n  \
-         \"overview\": {{\"summary\": \"one sentence: what the whole PR does, all its commits together\", \"changes\": [\"3-6 short bullets: what the whole PR changes, never only its newest commit\"], \"files\": [{{\"path\": \"a changed file, as in the diff\", \"description\": \"what the change does in it, one short line\"}}]  (every changed file)}},\n  \
+         \"overview\": {{\"summary\": \"one sentence: what the whole PR does, all its commits together\", \"changes\": [\"3-6 short bullets: what the whole PR changes, never only its newest commit\"], \"files\": [{{\"path\": \"a changed file, as in the diff\", \"description\": \"what the change does in it, one short line\"}}]  (every changed file), \"groups\": [{{\"title\": \"a few words\", \"why\": \"one short line: why these files go together or why to read them here\", \"files\": [\"changed file paths\"]}}]  (READING ORDER: 1-6 groups in the order a person should read the PR: the core of the change first, then what it touches and its callers, then tests, then config, docs and generated files; each changed file in one group; files changed for one reason share a group; omit groups for a PR of one or two files)}},\n  \
          \"summary\": \"2-4 sentences: what you checked and what you found (what the PR does goes in overview)\",\n  \"findings\": [{{\n    \"file\": \"path\", \"line\": <int, a line present on the RIGHT side of the diff>,\n    \
          \"end_line\": <optional int for a range>, \"severity\": \"blocking|high|medium|low|nit\",\n    \
          \"category\": \"bug|security|correctness|perf|convention|style|logging|hardening|follow-up|scope|tests|source-data-override|manual-check|question\", \"title\": \"short\",\n    \
@@ -2255,6 +2255,9 @@ pub fn merge_review(mut first: ReviewOutput, second: ReviewOutput) -> ReviewOutp
     if first.overview.summary.trim().is_empty() {
         first.overview.summary = second.overview.summary;
     }
+    // Each part ordered the files it read; its groups follow the first's,
+    // and `review_overview::build` keeps each file in one group.
+    first.overview.groups.extend(second.overview.groups);
     for l in second.labels {
         if !first.labels.iter().any(|e| e.name == l.name) {
             first.labels.push(l);
@@ -3196,6 +3199,8 @@ mod tests {
         assert!(old.overview.files.is_empty());
         let prompt = review_system_prompt("acme", "web", "", false);
         assert!(prompt.contains("\"overview\": {"), "{prompt}");
+        assert!(prompt.contains("\"groups\": [{"), "{prompt}");
+        assert!(prompt.contains("READING ORDER"), "{prompt}");
         assert!(prompt.contains(PROGRESS_NOTES_RULE));
     }
 
