@@ -642,6 +642,14 @@ pub fn apply(new_bin: &Path, tag: &str) -> Result<(), String> {
             .arg(&dest)
             .status();
         crate::notify::register_helper(&dest);
+        // The same bundle id and signing identity, so macOS keeps the
+        // person's choice; read it again from the new helper all the same
+        // (the next heartbeat says it).
+        let p = crate::permission::check();
+        log::event(
+            "update_notify_permission",
+            &[("is", p.map_or("unknown", |p| p.code()))],
+        );
     }
     let mut cfg = home::Config::load();
     if let Some(v) = tag_version(tag) {
