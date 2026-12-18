@@ -844,6 +844,20 @@ pub fn validate(p: &Picture, v: &Value) -> Result<Verdict, String> {
                 return Err(install_level_rule());
             }
             if person_only == PersonOnly::Access {
+                let unused = crate::aws_role_reads::grants_no_tool_uses(&format!(
+                    "{question} {}",
+                    options.join(" ")
+                ));
+                if !unused.is_empty() {
+                    return Err(format!(
+                        "no CoderHelm tool in this run reads {}: a grant of it changes nothing, so \
+                         never ask for it. Ask only for what the run can use (an export attached \
+                         to the ticket), or proceed without it",
+                        unused.join(", ")
+                    ));
+                }
+            }
+            if person_only == PersonOnly::Access {
                 if let Some(r) = crate::connected_access::asks_to_connect(
                     &format!("{question} {} {}", tried.join(" "), options.join(" ")),
                     &p.connected,

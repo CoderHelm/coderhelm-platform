@@ -36,9 +36,6 @@ pub const FIELD_REMINDED_AT: &str = "wait_reminded_at";
 /// lambda/stuck-run-cleanup/handler.py (a test here reads that line).
 pub const REMIND_AFTER_HOURS: i64 = 24;
 
-const MAX_ACTION_CHARS: usize = 200;
-const MAX_DETAIL_CHARS: usize = 1_500;
-
 /// The one thing a waiting run needs from a person.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaitingOn {
@@ -72,13 +69,10 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
-fn one_line(s: &str, max: usize) -> String {
-    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    crate::truncate_str(&s, max).to_string()
-}
-
-fn bounded(s: &str, max: usize) -> String {
-    crate::truncate_str(s.trim(), max).to_string()
+/// The words on one line. Never cut: a wait's action and detail are what a
+/// person acts on, and a sentence cut mid-word ("..., o") reads as nonsense.
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn now() -> String {
@@ -89,10 +83,10 @@ impl WaitingOn {
     /// A named action. `None` when `action` is blank: a wait is never for
     /// nothing.
     pub fn action(action: &str, detail: &str, url: &str) -> Option<Self> {
-        let action = one_line(action, MAX_ACTION_CHARS);
+        let action = one_line(action);
         (!action.is_empty()).then(|| WaitingOn {
             action,
-            detail: bounded(detail, MAX_DETAIL_CHARS),
+            detail: detail.trim().to_string(),
             url: url.trim().to_string(),
             questions: 0,
             since: now(),
@@ -106,7 +100,7 @@ impl WaitingOn {
         debug_assert!(!action.trim().is_empty());
         WaitingOn {
             action: action.to_string(),
-            detail: bounded(detail, MAX_DETAIL_CHARS),
+            detail: detail.trim().to_string(),
             url: url.trim().to_string(),
             questions: 0,
             since: now(),
@@ -165,8 +159,7 @@ impl WaitingOn {
             format!(
                 "Open on the pull request: {}. Push a fix or comment on it, and CoderHelm picks \
                  it up from there.",
-                crate::rendered::clip(&one_line(&open, MAX_DETAIL_CHARS), MAX_DETAIL_CHARS - 120)
-                    .trim_end_matches('.')
+                one_line(&open).trim_end_matches('.')
             )
         };
         Self::action(&action, &detail, url)
@@ -185,7 +178,7 @@ impl WaitingOn {
             }
         };
         let action = stop(&self.action);
-        let detail = stop(&one_line(&self.detail, 600));
+        let detail = stop(&one_line(&self.detail));
         if detail.is_empty() {
             action
         } else {
@@ -198,7 +191,7 @@ impl WaitingOn {
         let mut s = self.action.clone();
         if !self.detail.is_empty() {
             s.push_str(": ");
-            s.push_str(&one_line(&self.detail, 600));
+            s.push_str(&one_line(&self.detail));
         }
         s
     }
@@ -318,7 +311,7 @@ pub fn needs_input_write(
     let mut wait = wait.clone();
     wait.handback = why.why().code().to_string();
     if wait.detail.trim().is_empty() {
-        wait.detail = bounded(why.need(), MAX_DETAIL_CHARS);
+        wait.detail = why.need().trim().to_string();
     }
     let w = crate::run_ending::gate(run_id, &ending_of(&wait, why));
     debug_assert_eq!(w.status(), NEEDS_INPUT);
@@ -356,6 +349,20 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), AttributeValue::S(v.to_string())))
             .collect()
+    }
+
+    #[test]
+    fn a_waits_words_are_never_cut() {
+        let action = format!(
+            "Give CoderHelm the access the error below names, {}",
+            "or attach what it needed to the ticket ".repeat(12)
+        );
+        let detail = "the gateway's routes ".repeat(120);
+        let w = WaitingOn::action(&action, &detail, "").unwrap();
+        assert_eq!(w.action, action.trim());
+        assert_eq!(w.detail, detail.trim());
+        assert!(w.line().ends_with("routes"), "{}", w.line());
+        assert!(w.sentences().ends_with("routes."));
     }
 
     #[test]

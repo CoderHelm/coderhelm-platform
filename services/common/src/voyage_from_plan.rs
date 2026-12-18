@@ -481,6 +481,7 @@ pub fn to_voyage(
             chat_id: p.chat_id.clone(),
         }),
         template: String::new(),
+        from_jira_epic: String::new(),
     };
     (v, decisions(p, owner, owner_name, now))
 }

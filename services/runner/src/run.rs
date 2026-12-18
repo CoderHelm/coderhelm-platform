@@ -936,7 +936,6 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     };
     // "Use my setup": the person's picks for this repository on this
     // machine, mirrored into the run's own files (never an overlay).
-    // MCP servers come through "Use my MCP servers" (`mine`), never twice.
     let own_pick = if plan_round {
         Default::default()
     } else {

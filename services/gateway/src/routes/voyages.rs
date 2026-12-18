@@ -86,6 +86,38 @@ pub struct VoyageSummary {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schema(example = json!("2026-12-22T16:40:00Z"))]
     pub done_at: String,
+    /// The Jira epic the voyage is synced with, when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epic: Option<EpicLine>,
+}
+
+/// The Jira epic a voyage in the list is synced with.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EpicLine {
+    /// The epic's key.
+    #[schema(example = json!("ENG-142"))]
+    pub key: String,
+    /// Its address in Jira.
+    #[schema(example = json!("https://acme.atlassian.net/browse/ENG-142"))]
+    pub url: String,
+    /// Its status in Jira at the last read ("In Progress").
+    #[serde(default)]
+    #[schema(example = json!("In Progress"))]
+    pub status: String,
+    /// Its child issues at the last read (sub-tasks not counted).
+    #[schema(example = json!(14))]
+    pub children: u32,
+    /// When it was last read whole (RFC 3339), empty before the first read.
+    #[serde(default)]
+    #[schema(example = json!("2026-12-16T14:05:00Z"))]
+    pub last_synced_at: String,
+    /// The sync's state: `in_sync`, `conflict`, `failing` or `off`.
+    #[schema(example = json!("in_sync"))]
+    pub sync: String,
+    /// CoderHelm brought the voyage in from the epic (the team's "Bring
+    /// Jira epics into Voyages"); nothing runs until someone starts it.
+    #[schema(example = json!(true))]
+    pub from_jira: bool,
 }
 
 /// One runner's room this week, for the capacity strip.
@@ -143,6 +175,10 @@ pub struct VoyageList {
     /// Whether the caller may reorder voyages and turn on auto-run.
     #[schema(example = json!(true))]
     pub can_reorder: bool,
+    /// Bringing the team's open Jira epics into Voyages: whether it is on,
+    /// reading, done or failing, and why.
+    #[serde(default)]
+    pub jira_epics: common::voyage_sync::epic_discover::EpicDiscovery,
 }
 
 #[derive(Debug, Clone, Deserialize, IntoParams)]
@@ -1387,6 +1423,30 @@ pub async fn resume(
     claims.require_role(1)?;
     let note = body.map(|Json(n)| n).unwrap_or_default();
     crate::voyage_api::run::resume(&state, &claims, &voyage_id, note).await
+}
+
+/// POST /api/voyages/:voyage_id/start
+#[utoipa::path(post, path = "/api/voyages/{voyage_id}/start", tag = "Voyages", operation_id = "startVoyage",
+    summary = "Start a voyage",
+    description = "Starts a voyage that hasn't run yet: one whose breakdown is reviewed, or one \
+        CoderHelm brought in from a Jira epic (its issues are the items). From now its items run in \
+        order; order rules, gates, the parallel limit and the budget apply. Nothing runs before a \
+        person starts it. A running voyage is returned as it is.",
+    params(("voyage_id" = String, Path, description = "The voyage id.")),
+    request_body = Note,
+    responses((status = 200, description = "The voyage, running.", body = Voyage),
+        (status = 404, description = "No such voyage.", body = crate::openapi::ErrorBody),
+        (status = 409, description = "It started already and stopped, or has no open items.", body = crate::openapi::ErrorBody)),
+    security(("api_key" = ["plans"])))]
+pub async fn start(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Path(voyage_id): Path<String>,
+    body: Option<Json<Note>>,
+) -> Res<Voyage> {
+    claims.require_role(1)?;
+    let note = body.map(|Json(n)| n).unwrap_or_default();
+    crate::voyage_api::run::start(&state, &claims, &voyage_id, note).await
 }
 
 /// POST /api/voyages/:voyage_id/start-next
