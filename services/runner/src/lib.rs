@@ -17,6 +17,7 @@ pub mod diagnose;
 pub mod evidence;
 pub mod facts;
 pub mod follow;
+pub mod form;
 pub mod git;
 pub mod handover;
 pub mod home;
