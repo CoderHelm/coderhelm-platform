@@ -20,7 +20,7 @@
 //! problem is skipped at once: the cloud, `runner_not_ready`. Everything
 //! else is a cloud run, as today, with the reason recorded.
 
-use runner_api::machines::{Executor, PersonSettings, PreferredMachine, RouteReason};
+use runner_api::machines::{Executor, PersonSettings, PreferredMachine, RouteReason, WhereWhy};
 use runner_api::policy::LocalRunsPolicy;
 use runner_api::{AuthKind, Readiness};
 
@@ -96,15 +96,19 @@ pub struct Decision {
     /// Local, but no machine is ready now: wait this many minutes for one
     /// (`None` under `wait`: until the team's longest hold), then the cloud.
     pub wait_minutes: Option<Option<u32>>,
+    /// Why, as the run page says it.
+    pub why: WhereWhy,
 }
 
 impl Decision {
-    fn cloud(reason: RouteReason) -> Self {
+    /// The cloud, for `reason`, said as `why`.
+    pub fn cloud(reason: RouteReason, why: WhereWhy) -> Self {
         Decision {
             executor: Executor::Cloud,
             reason,
             device: None,
             wait_minutes: None,
+            why,
         }
     }
 }
@@ -165,47 +169,92 @@ pub fn assigned_by(route: &str) -> Option<&str> {
     rest.strip_prefix(':').map(str::trim)
 }
 
+/// The one-off route of a run, as the hand-off after its plan takes it:
+/// a choice made on the run page while it planned (`choice`: the cloud from
+/// anyone, the machine only from the assignee), else the give's (`given`:
+/// `local`, `wait_for_machine`, `cloud`, or an assigned route, which is the
+/// cloud).
+pub fn run_override(
+    choice: &str,
+    choice_by: &str,
+    given: &str,
+    assignee: &str,
+) -> Option<Override> {
+    match choice {
+        "cloud" => return Some(Override::Cloud),
+        "local" if !assignee.is_empty() && choice_by == assignee => return Some(Override::Local),
+        _ => {}
+    }
+    match given {
+        "local" | "wait_for_machine" => Some(Override::Local),
+        "cloud" => Some(Override::Cloud),
+        r if assigned_by(r).is_some() => Some(Override::Cloud),
+        _ => None,
+    }
+}
+
 /// The decision.
 pub fn decide(i: &Input<'_>) -> Decision {
+    use WhereWhy as W;
     if coderhelm_assignee(i.assignee_name) {
-        return Decision::cloud(RouteReason::CoderhelmAssignee);
+        return Decision::cloud(RouteReason::CoderhelmAssignee, W::CoderhelmAssignee);
     }
     if i.over == Some(Override::Cloud) {
-        return Decision::cloud(RouteReason::OverrideCloud);
+        return Decision::cloud(RouteReason::OverrideCloud, W::ChoseCloud);
     }
     let policy = match i.policy {
         Some(p) if p.on() && !i.kill_switch => p,
-        _ => return Decision::cloud(RouteReason::LocalRunsOff),
+        Some(p) if p.on() => return Decision::cloud(RouteReason::LocalRunsOff, W::LocalRunsPaused),
+        _ => return Decision::cloud(RouteReason::LocalRunsOff, W::LocalRunsOff),
     };
     if !policy.isolation.available() {
-        return Decision::cloud(RouteReason::PolicyDenied);
+        return Decision::cloud(RouteReason::PolicyDenied, W::LocalRunsOff);
     }
     let Some(who) = &i.assignee else {
-        return Decision::cloud(RouteReason::Unassigned);
+        return Decision::cloud(RouteReason::Unassigned, W::NotAssigned);
     };
-    if !policy.repo_allowed(i.repo)
-        || !policy.person_allowed(&who.user_id, &who.role)
-        || !who.github_linked
-        || !who.can_read
-    {
-        return Decision::cloud(RouteReason::PolicyDenied);
+    let denied = if !policy.repo_allowed(i.repo) {
+        Some(W::TeamCloudRepo)
+    } else if !policy.person_allowed(&who.user_id, &who.role) {
+        Some(W::TeamCloudPerson)
+    } else if !who.github_linked {
+        Some(W::GithubNotLinked)
+    } else if !who.can_read {
+        Some(W::NoRepoAccess)
+    } else {
+        None
+    };
+    if let Some(why) = denied {
+        return Decision::cloud(RouteReason::PolicyDenied, why);
     }
     let local_asked = i.over == Some(Override::Local) && i.override_by_assignee;
-    let settings_on = i.settings.is_some_and(|s| {
-        s.on && !s.paused
-            && (s.repos.is_empty() || s.repos.iter().any(|r| r.eq_ignore_ascii_case(i.repo)))
-    });
-    if !settings_on && !local_asked {
-        return Decision::cloud(RouteReason::NoRunner);
-    }
     let live: Vec<&Machine> = i.machines.iter().filter(|m| !m.removed).collect();
     if live.is_empty() {
-        return Decision::cloud(RouteReason::NoRunner);
+        return Decision::cloud(RouteReason::NoRunner, W::NotSetUp);
+    }
+    if !local_asked {
+        let off = match i.settings {
+            Some(s) if s.on && !s.paused => None,
+            _ => Some(W::SwitchedOff),
+        }
+        .or_else(|| {
+            let s = i.settings?;
+            (!s.repos.is_empty() && !s.repos.iter().any(|r| r.eq_ignore_ascii_case(i.repo)))
+                .then_some(W::RepoNotPicked)
+        });
+        if let Some(why) = off {
+            return Decision::cloud(RouteReason::NoRunner, why);
+        }
     }
     let reason = if local_asked {
         RouteReason::OverrideLocal
     } else {
         RouteReason::AssigneeRunner
+    };
+    let ready_why = if local_asked {
+        W::ChoseLocal
+    } else {
+        W::MachineReady
     };
     // The person's preferred ready machine: the first ready one in their
     // order, or the one heard from last.
@@ -226,6 +275,7 @@ pub fn decide(i: &Input<'_>) -> Decision {
             reason,
             device: Some(m.device_id.clone()),
             wait_minutes: None,
+            why: ready_why,
         };
     }
     // Every online machine says it can't: no waiting.
@@ -238,8 +288,17 @@ pub fn decide(i: &Input<'_>) -> Decision {
             .iter()
             .all(|m| reports_problem(m, i.repo, policy, i.now))
     {
-        return Decision::cloud(RouteReason::RunnerNotReady);
+        return Decision::cloud(RouteReason::RunnerNotReady, W::MachineNotReady);
     }
+    // Why no machine takes it now: all paused, one online but busy, or
+    // asleep.
+    let not_now = if live.iter().all(|m| m.paused) {
+        W::MachinePaused
+    } else if !online.is_empty() {
+        W::MachineBusy
+    } else {
+        W::MachineOffline
+    };
     // Offline or busy: wait for it by the person's choice for that machine
     // (the preferred one), else the team's fallback.
     let own = i.settings.and_then(|s| {
@@ -261,12 +320,13 @@ pub fn decide(i: &Input<'_>) -> Decision {
         None => policy.wait_minutes(),
     };
     match wait {
-        Some(0) => Decision::cloud(RouteReason::AssigneeOfflineWaited),
+        Some(0) => Decision::cloud(RouteReason::AssigneeOfflineWaited, not_now),
         w => Decision {
             executor: Executor::Local,
             reason,
             device: None,
             wait_minutes: Some(w),
+            why: not_now,
         },
     }
 }
@@ -388,6 +448,81 @@ mod tests {
             decide(&input(&only_web, &s, &ms)).reason,
             RouteReason::PolicyDenied
         );
+    }
+
+    #[test]
+    fn each_decision_says_why_as_the_run_page_words_it() {
+        use WhereWhy as W;
+        let (p, s) = (policy(), settings());
+        let ms = [machine("d", 5)];
+        let why = |i: &Input<'_>| decide(i).why;
+        assert_eq!(why(&input(&p, &s, &ms)), W::MachineReady);
+        let mut i = input(&p, &s, &ms);
+        i.kill_switch = true;
+        assert_eq!(why(&i), W::LocalRunsPaused);
+        let mut i = input(&p, &s, &ms);
+        i.policy = None;
+        assert_eq!(why(&i), W::LocalRunsOff);
+        let mut i = input(&p, &s, &ms);
+        i.assignee = None;
+        assert_eq!(why(&i), W::NotAssigned);
+        let mut i = input(&p, &s, &ms);
+        i.over = Some(Override::Cloud);
+        assert_eq!(why(&i), W::ChoseCloud);
+        let only_web = LocalRunsPolicy {
+            repos: vec!["larkspur/web".into()],
+            ..policy()
+        };
+        assert_eq!(why(&input(&only_web, &s, &ms)), W::TeamCloudRepo);
+        let mut i = input(&p, &s, &ms);
+        i.assignee = Some(Assignee {
+            github_linked: false,
+            ..priya()
+        });
+        assert_eq!(why(&i), W::GithubNotLinked);
+        let mut i = input(&p, &s, &ms);
+        i.assignee = Some(Assignee {
+            can_read: false,
+            ..priya()
+        });
+        assert_eq!(why(&i), W::NoRepoAccess);
+        // No machine at all, whatever the switch says.
+        let off = PersonSettings {
+            on: false,
+            ..settings()
+        };
+        assert_eq!(why(&input(&p, &off, &[])), W::NotSetUp);
+        assert_eq!(why(&input(&p, &off, &ms)), W::SwitchedOff);
+        let other_repo = PersonSettings {
+            repos: vec!["larkspur/web".into()],
+            ..settings()
+        };
+        let d = decide(&input(&p, &other_repo, &ms));
+        assert_eq!((d.executor, d.why), (Executor::Cloud, W::RepoNotPicked));
+        // The assignee's own "on my machine" goes past the switch.
+        let mut i = input(&p, &off, &ms);
+        i.over = Some(Override::Local);
+        i.override_by_assignee = true;
+        let d = decide(&i);
+        assert_eq!((d.executor, d.why), (Executor::Local, W::ChoseLocal));
+        // Asleep, busy and paused machines wait, each with its reason.
+        let d = decide(&input(&p, &s, &[machine("d", 600)]));
+        assert_eq!((d.executor, d.why), (Executor::Local, W::MachineOffline));
+        let mut busy = machine("d", 5);
+        busy.busy = 1;
+        assert_eq!(why(&input(&p, &s, &[busy])), W::MachineBusy);
+        let mut paused = machine("d", 5);
+        paused.paused = true;
+        assert_eq!(why(&input(&p, &s, &[paused])), W::MachinePaused);
+        let now_cloud = LocalRunsPolicy {
+            fallback: Fallback::CloudNow,
+            ..policy()
+        };
+        let d = decide(&input(&now_cloud, &s, &[machine("d", 600)]));
+        assert_eq!((d.executor, d.why), (Executor::Cloud, W::MachineOffline));
+        let mut m = machine("d", 5);
+        m.readiness = vec![Readiness::ClaudeSignedOut];
+        assert_eq!(why(&input(&p, &s, &[m])), W::MachineNotReady);
     }
 
     #[test]

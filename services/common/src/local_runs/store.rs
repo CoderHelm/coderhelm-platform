@@ -626,6 +626,58 @@ impl Tables {
         Ok(r.item().map(RunRecord::from_item))
     }
 
+    /// The member whose proven Jira link is `account`, as `USER#<id>`;
+    /// `None` when nobody linked it (or it can't be read).
+    pub async fn member_of_jira_account(&self, team: &str, account: &str) -> Option<String> {
+        self.jira_link_of_account(team, account)
+            .await
+            .filter(|(_, proven)| *proven)
+            .map(|(user, _)| user)
+    }
+
+    /// The member linked to the Jira account `account` (`USER#<id>`), and
+    /// whether they proved it is theirs; a proven link goes first. `None`
+    /// when nobody linked it (or it can't be read).
+    pub async fn jira_link_of_account(&self, team: &str, account: &str) -> Option<(String, bool)> {
+        if account.is_empty() {
+            return None;
+        }
+        let mut found: Option<(String, bool)> = None;
+        let mut start = None;
+        loop {
+            let r = self
+                .dynamo
+                .query()
+                .table_name(&self.settings)
+                .key_condition_expression("pk = :pk AND begins_with(sk, :p)")
+                .expression_attribute_values(":pk", s(team))
+                .expression_attribute_values(":p", s(crate::foryou::JIRA_LINK_PREFIX))
+                .set_exclusive_start_key(start)
+                .send()
+                .await
+                .ok()?;
+            for i in r.items() {
+                if gs(i, "account_id") != account {
+                    continue;
+                }
+                let proven = crate::foryou::LinkMethod::parse(&gs(i, "method")).is_proof();
+                let sk = gs(i, "sk");
+                let user = sk
+                    .strip_prefix(crate::foryou::JIRA_LINK_PREFIX)
+                    .unwrap_or(&sk);
+                let user = format!("USER#{}", user.strip_prefix("USER#").unwrap_or(user));
+                if proven {
+                    return Some((user, true));
+                }
+                found.get_or_insert((user, false));
+            }
+            start = r.last_evaluated_key().cloned();
+            if start.is_none() {
+                return found;
+            }
+        }
+    }
+
     /// Record where a run goes and why.
     pub async fn set_route(
         &self,
@@ -1302,6 +1354,19 @@ pub struct RunRecord {
     /// The run's own choice for its follow-ups: `cloud`, `local_once` or
     /// empty.
     pub follow_choice: String,
+    /// Why it codes where it does (`route_why`), from the hand-off.
+    pub route_why: Option<runner_api::machines::WhereWhy>,
+    /// Where someone chose its coding step goes while it planned
+    /// (`route_choice`: `local` or `cloud`), and who (`route_choice_by`).
+    pub route_choice: String,
+    pub route_choice_by: String,
+    /// The ticket's assignee as the run started: the member
+    /// (`route_assignee`), the tracker's account (`route_assignee_account`)
+    /// and the give's one-off route (`route_override`). Present on runs that
+    /// route at the hand-off after their plan.
+    pub route_assignee: Option<String>,
+    pub route_assignee_account: String,
+    pub route_override: String,
 }
 
 impl RunRecord {
@@ -1354,6 +1419,12 @@ impl RunRecord {
             origin_executor: gs(i, "origin_executor"),
             origin_device: gs(i, "origin_device"),
             follow_choice: gs(i, "local_follow_choice"),
+            route_why: runner_api::machines::WhereWhy::parse(&gs(i, "route_why")),
+            route_choice: gs(i, "route_choice"),
+            route_choice_by: gs(i, "route_choice_by"),
+            route_assignee: i.get("route_assignee").and_then(|v| v.as_s().ok()).cloned(),
+            route_assignee_account: gs(i, "route_assignee_account"),
+            route_override: gs(i, "route_override"),
         }
     }
 }
