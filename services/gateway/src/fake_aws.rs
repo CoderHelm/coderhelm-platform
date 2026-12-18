@@ -274,6 +274,12 @@ fn plain(o: &Obj) -> Value {
 fn key_names(o: &Obj) -> Vec<&'static str> {
     if o.contains_key("pk") {
         vec!["pk", "sk"]
+    } else if o.contains_key("run_id") && !o.contains_key("sk") {
+        // The runs table.
+        vec!["team_id", "run_id"]
+    } else if o.contains_key("event_id") && !o.contains_key("sk") {
+        // The Jira events table.
+        vec!["team_id", "event_id"]
     } else {
         vec!["team_id", "sk"]
     }
@@ -607,6 +613,30 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
         .and_then(|r| r.strip_suffix(')'))
     {
         return attr(n).is_none();
+    }
+    // `size(name) < :v`: a list's, set's or string's length.
+    if let Some(rest) = e.strip_prefix("size(") {
+        if let Some((n, cmp)) = rest.split_once(')') {
+            let len = attr(n.trim()).map_or(0.0, |v| {
+                v.get("L")
+                    .and_then(|l| l.as_array().map(|a| a.len()))
+                    .or_else(|| v.get("SS").and_then(|l| l.as_array().map(|a| a.len())))
+                    .or_else(|| v.get("S").and_then(|s| s.as_str().map(str::len)))
+                    .unwrap_or(0) as f64
+            });
+            for op in [">=", "<=", ">", "<", "="] {
+                if let Some(r) = cmp.trim().strip_prefix(op) {
+                    let want = num(&c.value(r.trim()));
+                    return match op {
+                        ">=" => len >= want,
+                        "<=" => len <= want,
+                        ">" => len > want,
+                        "<" => len < want,
+                        _ => len == want,
+                    };
+                }
+            }
+        }
     }
     for op in ["<>", ">=", "<=", ">", "<", "="] {
         if let Some((l, r)) = e.split_once(op) {
