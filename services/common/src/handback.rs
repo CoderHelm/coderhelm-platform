@@ -207,6 +207,10 @@ fn typed(why: HumanOnly) -> bool {
     )
 }
 
+/// How a failure that is CoderHelm's own says so (lower case): the plan
+/// failure's "This is CoderHelm's own failure, not the ticket's."
+pub const OWN_FAILURE: &str = "coderhelm's own failure";
+
 /// Reads a reason on the list from words a run, a check or the judge wrote.
 /// `None` when they name none, which is the case for every stall, red
 /// check, tool error, time limit or budget, and for a read the team's
@@ -222,6 +226,11 @@ pub fn human_only_in(text: &str) -> Option<HumanOnly> {
         return None;
     }
     let t = text.to_lowercase();
+    // A failure that says it is CoderHelm's own names no person's step,
+    // whatever its cause quotes ("... grant access ...").
+    if t.contains(OWN_FAILURE) {
+        return None;
+    }
     let any = |marks: &[&str]| marks.iter().any(|m| t.contains(m));
     if any(&[
         "api key",
@@ -277,6 +286,20 @@ pub fn human_only_in(text: &str) -> Option<HumanOnly> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coderhelms_own_failure_is_no_ones_access_whatever_it_quotes() {
+        let failure =
+            "CoderHelm couldn't write a usable plan for this ticket: the plan stopped on \
+            a change outside the code (grant access to the gateway's routes; no access to them \
+            from either role), after asking the planner again. This is CoderHelm's own failure, \
+            not the ticket's.";
+        assert_eq!(human_only_in(failure), None);
+        assert_eq!(
+            human_only_in("no access to the gateway's routes from either role"),
+            Some(HumanOnly::MissingAccess)
+        );
+    }
 
     #[test]
     fn a_hand_back_needs_a_listed_reason_and_what_is_needed() {

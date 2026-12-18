@@ -338,6 +338,87 @@ pub fn names_aws(text: &str, labels: &[String]) -> bool {
             .any(|l| !l.trim().is_empty() && t.contains(&l.to_lowercase()))
 }
 
+/// The AWS services a CoderHelm tool reads with the team's connected role
+/// today: the WAF and its logs (Athena, Glue, S3), CloudWatch logs and
+/// metrics, the infrastructure inventory (EC2, Auto Scaling, load
+/// balancers, ECS, EKS, RDS, ElastiCache, OpenSearch, Lambda, Inspector,
+/// Health), what changed on a resource (CloudTrail, SSM, ECR) and the
+/// database data sources. A read of any other service helps no run: a tool
+/// that reads it adds its service here, and grants of it become askable.
+pub const TOOL_SERVICES: &[&str] = &[
+    "wafv2",
+    "waf",
+    "athena",
+    "glue",
+    "s3",
+    "logs",
+    "cloudwatch",
+    "ec2",
+    "autoscaling",
+    "elasticloadbalancing",
+    "ecs",
+    "eks",
+    "rds",
+    "rds-data",
+    "redshift-data",
+    "elasticache",
+    "es",
+    "opensearch",
+    "lambda",
+    "inspector2",
+    "health",
+    "cloudtrail",
+    "ssm",
+    "ecr",
+    "sts",
+];
+
+/// Whether a CoderHelm tool reads `svc`: [`TOOL_SERVICES`], and the
+/// services the AWS access page grants (`aws_access::SCOPES`, read by
+/// `aws_resources`, `aws_security_findings` and `aws_costs`, through AWS
+/// Cloud Control for any type).
+fn tool_reads(svc: &str) -> bool {
+    TOOL_SERVICES.contains(&svc)
+        || svc == "cloudformation"
+        || svc == "cloudcontrolapi"
+        || crate::aws_access::SCOPES.iter().any(|s| {
+            s.statements
+                .iter()
+                .any(|st| st.actions.iter().any(|a| a.split(':').next() == Some(svc)))
+        })
+}
+
+/// Pure: the AWS IAM actions `text` names (`service:Action`, as
+/// `apigateway:GET` or `securityhub:GetFindings`) whose service no CoderHelm
+/// tool reads ([`TOOL_SERVICES`]), lower case, in order: a grant of them
+/// changes nothing for a run, so a run never asks a person for one.
+pub fn grants_no_tool_uses(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in text.split(|c: char| c.is_whitespace() || "`'\"(),;".contains(c)) {
+        let Some((svc, act)) = w.split_once(':') else {
+            continue;
+        };
+        let svc_ok = (2..=30).contains(&svc.len())
+            && svc.starts_with(|c: char| c.is_ascii_lowercase())
+            && svc
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        let act = act.trim_end_matches(['.', '?', '!']);
+        let act_ok = act.starts_with(|c: char| c.is_ascii_uppercase() || c == '*')
+            && act
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '*' || c == '/');
+        if !(svc_ok && act_ok) || tool_reads(svc) {
+            continue;
+        }
+        let a = format!("{svc}:{act}").to_lowercase();
+        if !out.contains(&a) {
+            out.push(a);
+        }
+    }
+    out
+}
+
 /// Pure: whether a question, a blocker or a step asks a person for a read
 /// the team's connected AWS role lacks (or names this item). That is the
 /// install's setup item, never a run's question or wait.
@@ -480,6 +561,32 @@ mod tests {
         assert!(is_install_grant(
             "grant CoderHelm's role apigateway:GET on the APIs"
         ));
+    }
+
+    #[test]
+    fn a_grant_of_a_service_no_tool_reads_is_named_and_one_a_tool_reads_is_not() {
+        let q = "Both roles are denied sagemaker:ListModels and bedrock:ListFoundationModels. \
+                 Will you grant CoderhelmReadOnly sagemaker:ListModels and \
+                 bedrock:ListFoundationModels, or attach an export instead?";
+        assert_eq!(
+            grants_no_tool_uses(q),
+            vec!["sagemaker:listmodels", "bedrock:listfoundationmodels"]
+        );
+        // What the AWS access page grants, a tool reads.
+        assert!(grants_no_tool_uses(
+            "grant CoderhelmReadOnly apigateway:GET on /apis* and securityhub:GetFindings"
+        )
+        .is_empty());
+        // A read a tool makes is the install's setup item, never this.
+        assert!(
+            grants_no_tool_uses("grant wafv2:GetSampledRequests and logs:FilterLogEvents")
+                .is_empty()
+        );
+        // Times, links, file lines and labels are not actions.
+        assert!(grants_no_tool_uses(
+            "at 10:30, see https://example.com/a and src/app.ts:12; Proposed default: keep it"
+        )
+        .is_empty());
     }
 
     /// The question the alarm run asked, in its own words.

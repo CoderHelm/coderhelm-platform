@@ -400,6 +400,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "voyages::approve",
             "voyages::pause",
             "voyages::resume",
+            "voyages::start",
             "voyages::start_next",
             "voyages::archive",
             "voyages::abandon",

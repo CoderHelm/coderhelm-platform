@@ -822,14 +822,18 @@ pub async fn keep(
 pub const PERIOD_SECS: i64 = 15 * 60;
 
 /// Whether a voyage's epic is due a whole read: synced with an epic,
-/// running, paused or over budget, and not read in the last
+/// running, paused, over budget, or not started yet (its breakdown shows
+/// the epic's issues, so it follows them too), and not read in the last
 /// [`PERIOD_SECS`] (minus a minute, so a 15-minute sweep never skips).
 pub fn due(v: &Voyage, now: chrono::DateTime<chrono::Utc>) -> bool {
     use crate::voyage::VoyageState as S;
     if !v.settings.tracker.jira || v.settings.tracker.jira_epic.is_none() {
         return false;
     }
-    if !matches!(v.state, S::Running | S::Paused | S::OverBudget) {
+    if !matches!(
+        v.state,
+        S::Breakdown | S::Running | S::Paused | S::OverBudget
+    ) {
         return false;
     }
     match chrono::DateTime::parse_from_rfc3339(&v.sync.last_synced_at) {
