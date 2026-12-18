@@ -225,6 +225,22 @@ async fn handle_event(
         let req: passes::model_check::Request = serde_json::from_value(req.clone())?;
         let call = passes::model_check::run(&state, req);
         Ok(common::usage::with_feature(common::usage::feature::UPKEEP, call).await)
+    } else if let Some(req) = payload.get("render_email") {
+        // The updater's "What's new" email, written here so it looks like
+        // every other email (common::mail::whats_new): {template, params,
+        // notes}. `{"skip": true}` when nothing in it is new.
+        let params = req["params"].as_object().cloned().unwrap_or_default();
+        let notes = serde_json::to_vec(&req["notes"])
+            .ok()
+            .and_then(|b| common::mail::whats_new::parse(&b));
+        Ok(
+            match notes.and_then(|n| common::mail::whats_new::own_email(&params, &n)) {
+                Some(r) => {
+                    serde_json::json!({"subject": r.subject, "text": r.text, "html": r.html})
+                }
+                None => serde_json::json!({"skip": true}),
+            },
+        )
     } else if let Some(req) = payload.get("knowledge_ingest") {
         // A knowledge base file the browser finished uploading (called
         // asynchronously by the gateway).

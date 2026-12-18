@@ -457,6 +457,21 @@ class NoticePolicy(unittest.TestCase):
         self.addCleanup(setattr, u, "verified_manifest", real_manifest)
         self.env = {"CODERHELM_VERSION": "v1.0.0", "APP_URL": "https://helm.example.org", "UPDATE_PROJECT_NAME": "p"}
         self.out = []
+        # What's new: each release's notes (none: it ships none), and what went out.
+        self.notes, self.emails, self.reads, self.reachable = {}, [], [], 1
+        real_read, real_send = u.read_whats_new, u.send_whats_new
+
+        def read(tag, opener=None):
+            self.reads.append(tag)
+            return self.notes.get(tag)
+
+        def send(env, params, doc, titles, opener=None):
+            if self.reachable:
+                self.emails.append(dict(params, titles=titles))
+            return self.reachable
+        u.read_whats_new, u.send_whats_new = read, send
+        self.addCleanup(setattr, u, "read_whats_new", real_read)
+        self.addCleanup(setattr, u, "send_whats_new", real_send)
 
     def fetch(self, _repo):
         return list(self.out)
@@ -521,65 +536,130 @@ class NoticePolicy(unittest.TestCase):
         self.ticks(SUNDAY_3AM, 20)
         self.assertEqual(self.sent, [], "the first tick starts the clock; nothing came out since")
 
-    def test_one_digest_per_week_across_many_ticks(self):
+    def doc(self, *notes):
+        return {"schema": 1, "notes": [{"id": f"{d}-{slug}", "date": d, "title": t} for d, slug, t in notes]}
+
+    def ids(self, i=-1):
+        return self.emails[i]["ids"].split(",")
+
+    def test_one_email_per_week_written_from_the_release_notes(self):
         self.assertEqual(u.handle({"action": "status"}, self.env, self.store, SUNDAY_3AM, self.fetch)["settings"]["digest"], "weekly")
         self.tick(SUNDAY_3AM)
-        self.out = [released("v1.1.0", SUNDAY_3AM + timedelta(days=1), body="## Changes\n- **Faster** reviews, see [notes](https://x).")]
+        self.out = [released("v1.1.0", SUNDAY_3AM + timedelta(days=1), body="Beta (nightly) self-host release v1.1.0, from main at abc.")]
+        self.notes["v1.1.0"] = self.doc(("2026-10-20", "older", "Out before the clock started"),
+                                        ("2026-10-26", "plan-on-mac", "Plans can run on your Mac"))
         self.ticks(SUNDAY_3AM + timedelta(hours=1), 6.9, timedelta(hours=1))
-        self.assertEqual(self.sent, [], "never before a week has passed")
+        self.assertEqual(self.emails, [], "never before a week has passed")
+        self.assertEqual(self.reads, [], "nor are the notes read")
         self.ticks(SUNDAY_3AM + timedelta(days=7), 2, timedelta(hours=1))
-        self.assertEqual(self.whats(), ["digest"])
-        d = self.sent[0]
-        self.assertEqual((d["subject"], d["version"]), ("what's new, up to v1.1.0", "v1.1.0"))
-        self.assertIn("v1.1.0 (2026-10-26): Faster reviews, see notes.", d["facts"]["notes"])
-        self.assertEqual(d["facts"]["on_latest"], "no")
-        # A release three days later waits for the next week.
-        self.out.append(released("v1.2.0", SUNDAY_3AM + timedelta(days=10)))
-        self.ticks(SUNDAY_3AM + timedelta(days=9), 4.9, timedelta(hours=1))
-        self.assertEqual(self.whats(), ["digest"])
-        self.ticks(SUNDAY_3AM + timedelta(days=14), 6)
-        self.assertEqual(self.whats(), ["digest", "digest"])
-        self.assertIn("v1.2.0", self.sent[1]["facts"]["notes"])
-        self.assertNotIn("v1.1.0", self.sent[1]["facts"]["notes"], "only what came out since the last one")
+        self.assertEqual(len(self.emails), 1)
+        e = self.emails[0]
+        self.assertEqual(self.ids(), ["2026-10-26-plan-on-mac"], "what was out before is not news")
+        self.assertEqual((e["version"], e["current"], e["newest"], e["on_latest"]), ("v1.1.0", "v1.0.0", "v1.1.0", "no"))
+        self.assertEqual(e["update_link"], "https://helm.example.org/settings/system/#version")
+        self.assertEqual((e["since"], e["checked_at"]), ("Oct 25", "Nov 1, 3:15 AM (UTC)"))
+        self.assertEqual(e["titles"], ["Plans can run on your Mac"])
+        self.assertNotIn("self-host release", json.dumps(e), "never the GitHub text")
+        self.assertEqual(self.sent, [], "nothing else is emailed")
+
+    def test_each_change_once_across_betas(self):
+        self.settings(channel="beta")
+        self.tick(SUNDAY_3AM)
+        a, b, c = ("2026-10-26", "epics", "Jira epics in Voyages"), ("2026-10-27", "mac", "Plans on your Mac"), ("2026-11-03", "chat", "Chat cards")
+        # Every beta's notes list everything up to it.
+        self.out = [released("v1.1.0-beta.20261026", SUNDAY_3AM + timedelta(days=1), pre=True),
+                    released("v1.1.0-beta.20261027", SUNDAY_3AM + timedelta(days=2), pre=True)]
+        self.notes = {"v1.1.0-beta.20261026": self.doc(a), "v1.1.0-beta.20261027": self.doc(a, b)}
+        self.ticks(SUNDAY_3AM + timedelta(days=7), 1)
+        self.assertEqual(self.ids(), ["2026-10-27-mac", "2026-10-26-epics"], "newest first, each once")
+        self.assertEqual(self.reads, ["v1.1.0-beta.20261027"], "the newest release's notes only")
+        self.out.append(released("v1.1.0-beta.20261103", SUNDAY_3AM + timedelta(days=9), pre=True))
+        self.notes["v1.1.0-beta.20261103"] = self.doc(a, b, c)
+        self.ticks(SUNDAY_3AM + timedelta(days=14), 1)
+        self.assertEqual(len(self.emails), 2)
+        self.assertEqual(self.ids(), ["2026-11-03-chat"], "only what wasn't told")
+
+    def test_nothing_new_sends_nothing(self):
+        self.tick(SUNDAY_3AM)
+        self.notes["v1.1.0"] = self.doc(("2026-10-01", "old", "Old news"))
+        self.out = [released("v1.1.0", SUNDAY_3AM + timedelta(days=1))]
+        self.ticks(SUNDAY_3AM + timedelta(days=7), 7)
+        self.assertEqual(self.emails, [], "a release whose notes hold nothing new")
+
+    def test_a_release_without_notes_is_skipped_never_told_from_github(self):
+        self.tick(SUNDAY_3AM)
+        self.out = [released("v1.1.0", SUNDAY_3AM + timedelta(days=1), body="Self-host release v1.1.0, cut right away.")]
+        self.ticks(SUNDAY_3AM + timedelta(days=7), 2)
+        self.assertEqual((self.emails, self.sent), ([], []))
+        # A newer release without notes: the newest one that has them is told.
+        self.notes["v1.1.0"] = self.doc(("2026-10-26", "mac", "Plans on your Mac"))
+        self.out.append(released("v1.2.0", SUNDAY_3AM + timedelta(days=8)))
+        self.ticks(SUNDAY_3AM + timedelta(days=9, hours=2), 1)
+        self.assertEqual((self.emails[0]["version"], self.ids()), ("v1.1.0", ["2026-10-26-mac"]))
+        self.assertEqual(self.emails[0]["newest"], "v1.2.0")
+
+    def test_a_failed_send_is_tried_again_later_with_the_same_changes(self):
+        self.tick(SUNDAY_3AM)
+        self.out = [released("v1.1.0", SUNDAY_3AM + timedelta(days=1))]
+        self.notes["v1.1.0"] = self.doc(("2026-10-26", "mac", "Plans on your Mac"))
+        self.reachable = 0
+        self.ticks(SUNDAY_3AM + timedelta(days=7), 0.2, timedelta(hours=1))
+        self.assertEqual(len(self.reads), 1, "one try, then it waits")
+        self.reachable = 1
+        self.ticks(SUNDAY_3AM + timedelta(days=7, hours=6), 1, timedelta(hours=1))
+        self.assertEqual((len(self.emails), self.ids()), (1, ["2026-10-26-mac"]))
 
     def test_biweekly_waits_two_weeks(self):
         self.settings(digest="biweekly")
         self.tick(SUNDAY_3AM)
         self.out = [released("v1.1.0", SUNDAY_3AM + timedelta(days=1))]
+        self.notes["v1.1.0"] = self.doc(("2026-10-26", "mac", "Plans on your Mac"))
         self.ticks(SUNDAY_3AM + timedelta(hours=6), 13.5)
-        self.assertEqual(self.sent, [])
+        self.assertEqual(self.emails, [])
         self.ticks(SUNDAY_3AM + timedelta(days=14), 5)
-        self.assertEqual(self.whats(), ["digest"])
+        self.assertEqual(len(self.emails), 1)
 
-    def test_digest_folds_in_prereleases_only_for_preview_installs(self):
+    def test_prereleases_only_for_beta_installs(self):
         self.env["CODERHELM_VERSION"] = "v1.1.0"
         self.tick(SUNDAY_3AM)
         self.out = [released("v1.1.0", SUNDAY_3AM - timedelta(days=3)),
                     released("v1.2.0-rc.1", SUNDAY_3AM + timedelta(days=2), pre=True)]
+        self.notes["v1.2.0-rc.1"] = self.doc(("2026-10-27", "mac", "Plans on your Mac"))
         self.ticks(SUNDAY_3AM + timedelta(days=7), 1)
-        self.assertEqual(self.sent, [], "a stable install never hears of a prerelease")
+        self.assertEqual(self.emails, [], "a stable install never hears of a prerelease")
         self.settings(channel="preview")
         self.ticks(SUNDAY_3AM + timedelta(days=8), 1)
-        self.assertEqual(self.whats(), ["digest"])
-        self.assertIn("v1.2.0-rc.1", self.sent[0]["facts"]["notes"])
+        self.assertEqual(self.ids(), ["2026-10-27-mac"])
 
-    def test_digest_says_when_the_install_is_on_the_newest_release(self):
+    def test_says_when_the_install_is_on_the_newest_release_in_its_time_zone(self):
         self.env["CODERHELM_VERSION"] = "v1.1.0"
+        self.settings(timezone="Europe/Madrid")
         self.tick(SUNDAY_3AM)
         self.out = [released("v1.1.0", SUNDAY_3AM + timedelta(days=1))]
+        self.notes["v1.1.0"] = self.doc(("2026-10-26", "mac", "Plans on your Mac"))
         self.ticks(SUNDAY_3AM + timedelta(days=7), 1)
-        self.assertEqual(self.sent[0]["facts"]["on_latest"], "yes")
+        e = self.emails[0]
+        self.assertEqual((e["on_latest"], e["newest"]), ("yes", "v1.1.0"))
+        self.assertNotIn("update_link", e)
+        self.assertEqual(e["checked_at"], "Nov 1, 4:15 AM (Europe/Madrid)")
+
+    def test_local_time(self):
+        at = datetime(2026, 12, 18, 21, 5, tzinfo=timezone.utc)
+        self.assertEqual(u.local_time(at, {"timezone": "America/New_York"}), "Dec 18, 4:05 PM (America/New_York)")
+        self.assertEqual(u.local_time(at, {"timezone": "Nowhere/Else"}), "Dec 18, 9:05 PM (UTC)")
+        self.assertEqual(u.local_time(at, {"timezone": "UTC"}, with_time=False), "Dec 18")
+
+    def test_a_notes_file_is_checked(self):
+        self.assertIsNone(u.whats_new_doc({"schema": 2, "notes": []}))
+        d = u.whats_new_doc({"schema": 1, "notes": [{"id": "Bad Id", "date": "2026-10-01", "title": "x"},
+                                                     {"id": "2026-10-01-ok", "date": "2026-10-01", "title": "Fine"}]})
+        self.assertEqual([n["id"] for n in d["notes"]], ["2026-10-01-ok"])
 
     def test_digest_setting_is_checked(self):
         with self.assertRaisesRegex(ValueError, "digest: weekly, biweekly or off"):
             self.settings(digest="daily")
 
-    def test_digest_renders_for_the_install_ses(self):
-        n = u.notice("digest", "v1.2.0", self.env, {"current": "v1.1.0", "notes": "v1.2.0 (2026-11-01): Faster.", "on_latest": "no"})
-        self.assertEqual(n["base_subject"], "what's new, up to v1.2.0")
-        self.assertIn("isn't on the newest release yet", n["text"])
-        self.assertNotIn("notes_link", n["params"], "one link: Settings, System")
-        self.assertEqual(n["params"]["on_latest"], "no")
+    def test_review_renders_for_the_install_ses(self):
         r = u.notice("review", "v1.2.0", self.env, {"reason": "it changes permissions", "waiting": "2026-10-24 03:10 UTC"})
         self.assertEqual(r["base_subject"], "update to v1.2.0 needs your OK")
         self.assertIn("Waiting since: 2026-10-24 03:10 UTC", r["text"])
@@ -914,8 +994,12 @@ class ModelCheck(unittest.TestCase):
                      self.env, self.store, SUNDAY_3AM, self.releases, self.worker)
 
     def test_the_source_never_downloads_models_json_itself(self):
+        # The one release file read directly is the What's new email's notes
+        # (words for an email, nothing applied); everything else comes
+        # through the release check, verified.
         src = PATH.read_text()
-        self.assertNotIn("releases/download", src)
+        self.assertEqual(src.count("releases/download"), 1)
+        self.assertIn('WHATS_NEW_URL = "https://github.com/{repo}/releases/download/{tag}/whats-new.json"', src)
 
     def test_a_worker_that_doesnt_answer_holds_the_update(self):
         def broken(env, payload):

@@ -1,0 +1,17 @@
+From: "Acme CoderHelm" <notifications@notify.coderhelm.com>
+Subject: Acme CoderHelm: Planning on your Mac
+
+Planning on your Mac
+New in CoderHelm since Mar 1
+
+Your machine
+- Plans can run on your own Mac
+  A run that codes on your Mac can now write its plan there too.
+  https://helm.example.org/machine/
+
+This install runs v1.4.0, the newest release. Checked Mar 8, 9:05 AM (UTC).
+
+--
+You get this because you're an admin of the CoderHelm install at helm.example.org.
+Change how often it comes, or turn it off: https://helm.example.org/settings/system/
+Sent for the self-hosted CoderHelm install at helm.example.org; its links go only there. Questions go to its admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.

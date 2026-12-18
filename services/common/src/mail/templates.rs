@@ -35,6 +35,11 @@ pub enum Kind {
     /// and nothing else: the one address a relayed email may name besides
     /// the install's own.
     PullLink,
+    /// Up to this many short ids, comma separated (`2030-03-04-faster-reviews`):
+    /// lowercase letters, digits and hyphens. Never written into an email;
+    /// they only pick entries from a list CoderHelm wrote (the release
+    /// notes, [`super::whats_new`]).
+    Ids(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +52,10 @@ pub struct Param {
     /// Added after installs already sent this template: optional, and left
     /// out when an older relay doesn't know it yet ([`without_newer`]).
     pub newer: bool,
+    /// Written by CoderHelm from its own words (the release notes,
+    /// [`super::whats_new`]), never by an install: an install that sends
+    /// it is refused, so such a value may be named in a subject.
+    pub filled: bool,
 }
 
 const fn p(name: &'static str, kind: Kind) -> Param {
@@ -56,6 +65,7 @@ const fn p(name: &'static str, kind: Kind) -> Param {
         secret: false,
         required: true,
         newer: false,
+        filled: false,
     }
 }
 
@@ -66,6 +76,7 @@ const fn secret(name: &'static str, kind: Kind) -> Param {
         secret: true,
         required: true,
         newer: false,
+        filled: false,
     }
 }
 
@@ -76,6 +87,7 @@ const fn optional(name: &'static str, kind: Kind) -> Param {
         secret: false,
         required: false,
         newer: false,
+        filled: false,
     }
 }
 
@@ -86,6 +98,19 @@ const fn newer(name: &'static str, kind: Kind) -> Param {
         secret: false,
         required: false,
         newer: true,
+        filled: false,
+    }
+}
+
+/// A value CoderHelm fills in from its own release notes ([`Param::filled`]).
+const fn filled(name: &'static str, kind: Kind) -> Param {
+    Param {
+        name,
+        kind,
+        secret: false,
+        required: false,
+        newer: false,
+        filled: true,
     }
 }
 
@@ -136,6 +161,10 @@ pub enum Part {
     /// wrong, `"wait"` (amber) for something waiting on the reader. Grey
     /// emails have none. The label may name parameters.
     Status(&'static str, &'static str),
+    /// A small, quiet line set apart at the bottom (where an install
+    /// stands), and a small link after it: text, the link's label, and the
+    /// link parameter ("" for none).
+    Note(&'static str, &'static str, &'static str),
 }
 
 /// A list an install sends as numbered parameters: `{prefix}1_title`,
@@ -406,6 +435,62 @@ const UPDATE_PARAMS: &[Param] = &[
     // The digest: whether the install already runs the newest release.
     optional("on_latest", Kind::OneOf(&["yes", "no"])),
 ];
+
+// ── What's new ───────────────────────────────────────────────────────────
+
+/// What the install sends for the "What's new" email: which release's notes
+/// hold the changes, and which of them are new since its last email (ids
+/// only). CoderHelm writes every word from its own notes
+/// ([`super::whats_new::fill`]): the subject, each change, its link.
+macro_rules! whats_new_params {
+    ($($n:literal),*) => {
+        &[
+            // The release whose notes (its `whats-new.json`) list the changes.
+            p("version", Kind::Version),
+            p("ids", Kind::Ids(super::whats_new::MAX_IDS)),
+            // Settings, System.
+            p("link", Kind::Link),
+            // Where the Update button is, when an update is waiting.
+            optional("update_link", Kind::Link),
+            optional("current", Kind::Version),
+            // The newest release on the install's channel.
+            optional("newest", Kind::Version),
+            optional("on_latest", Kind::OneOf(&["yes", "no"])),
+            // When the last email went out and when this one was written,
+            // in the install's time zone ("Dec 11", "Dec 18, 9:05 AM (Europe/Madrid)").
+            optional("since", Kind::Line(40)),
+            optional("checked_at", Kind::Line(60)),
+            filled("headline", Kind::Line(200)),
+            filled("lead", Kind::Line(300)),
+            filled("total", Kind::Number),
+            filled("more", Kind::Link),
+            $(
+                filled(concat!("wn", $n, "_title"), Kind::Line(200)),
+                filled(concat!("wn", $n, "_repo"), Kind::Line(60)),
+                filled(concat!("wn", $n, "_link"), Kind::Link),
+                filled(concat!("wn", $n, "_note"), Kind::Line(300)),
+                filled(concat!("wn", $n, "_pull"), Kind::PullLink),
+            )*
+        ]
+    };
+}
+
+/// The changes, under what each lets a person do (`wnN_repo` holds the
+/// area), newest first.
+const WHATS_NEW_ITEMS: Items = Items {
+    heading: "",
+    prefix: "wn",
+    max: super::whats_new::MAX_ITEMS,
+    by_repo: true,
+    why: &[],
+    total: "total",
+    more: "more",
+    none: "",
+    count_only: "",
+    legacy: "",
+    legacy_lead: "",
+    extras: true,
+};
 
 // ── Billing email pieces ─────────────────────────────────────────────────
 
@@ -912,6 +997,30 @@ pub const TEMPLATES: &[Template] = &[
             Part::Quote("The update", "note"),
             Part::Para("Reply or follow it from the ticket page."),
             Part::Button("Open the ticket", "link"),
+        ],
+        install_may_send: true,
+    },
+    Template {
+        id: "whats_new",
+        subject: "what's new since the last email",
+        subject_by: "",
+        subjects: &[("*", "{headline}")],
+        own_subjects: &[("*", "{headline}")],
+        params: whats_new_params!(1, 2, 3, 4, 5, 6, 7, 8, 9, 10),
+        body: &[
+            Part::Preview("{lead}"),
+            Part::Title("{headline}", "New in CoderHelm since {since}"),
+            Part::Items(&WHATS_NEW_ITEMS),
+            Part::Case(
+                "on_latest",
+                &[
+                    ("yes", &[Part::Note("This install runs {current}, the newest release. Checked {checked_at}.", "", "")]),
+                    ("no", &[Part::Note("This install runs {current}, and {newest} is ready to install. Checked {checked_at}.", "Update now", "update_link")]),
+                    ("*", &[Part::Note("Checked {checked_at}.", "Open Settings, System", "link")]),
+                ],
+            ),
+            Part::Why("You get this because you're an admin of the CoderHelm install at {install}."),
+            Part::FooterLink("Change how often it comes, or turn it off", "link"),
         ],
         install_may_send: true,
     },
@@ -2245,10 +2354,11 @@ pub fn check(
     if from_install && !t.install_may_send {
         return Err(Refusal::NotForInstalls);
     }
-    if let Some(k) = params
-        .keys()
-        .find(|k| !t.params.iter().any(|p| p.name == k.as_str()))
-    {
+    if let Some(k) = params.keys().find(|k| {
+        !t.params
+            .iter()
+            .any(|p| p.name == k.as_str() && !(from_install && p.filled))
+    }) {
         return Err(Refusal::UnknownParam(k.clone()));
     }
     let mut out = BTreeMap::new();
@@ -2312,6 +2422,24 @@ pub fn check(
                     return Err(bad());
                 }
                 s.to_string()
+            }
+            Kind::Ids(max) => {
+                let s = raw.as_str().ok_or_else(bad)?;
+                let ids: Vec<&str> = s.split(',').map(str::trim).collect();
+                let id_ok = |id: &str| {
+                    !id.is_empty()
+                        && id.len() <= 80
+                        && id
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                };
+                if ids.len() > max {
+                    return Err(Refusal::TooLong(spec.name.into()));
+                }
+                if !ids.iter().all(|id| id_ok(id)) {
+                    return Err(bad());
+                }
+                ids.join(",")
             }
         };
         out.insert(spec.name.to_string(), value);
@@ -2451,9 +2579,17 @@ pub const INSTALL_SLOT: &str = "install";
 /// `subject_by` value when every parameter it names is there, else the
 /// plain one.
 pub fn subject(t: &Template, v: &Values) -> String {
-    let sharp = (!t.subject_by.is_empty())
-        .then(|| v.get(t.subject_by))
-        .and_then(|value| t.subjects.iter().find(|(k, _)| *k == value))
+    let value = if t.subject_by.is_empty() {
+        ""
+    } else {
+        v.get(t.subject_by)
+    };
+    let sharp = t
+        .subjects
+        .iter()
+        .find(|(k, _)| *k == value && *k != "*")
+        .filter(|_| !t.subject_by.is_empty())
+        .or_else(|| t.subjects.iter().find(|(k, _)| *k == "*"))
         .map(|(_, s)| *s)
         .filter(|s| complete(s, v));
     fill(sharp.unwrap_or(t.subject), v, false)
@@ -2873,10 +3009,19 @@ fn write_items(list: &Items, v: &Values, out: &mut Out) {
     let total: u64 = v.get(list.total).parse().unwrap_or(0);
     let items = items_of(list, v);
     let more_link = v.get(list.more);
-    let heading = if total > 0 {
+    let heading = if list.heading.is_empty() {
+        String::new()
+    } else if total > 0 {
         format!("{} · {total}", list.heading)
     } else {
         list.heading.to_string()
+    };
+    let h2 = |h: &str| {
+        if h.is_empty() {
+            String::new()
+        } else {
+            h2_html(h)
+        }
     };
     if items.is_empty() {
         let line = if total == 0 {
@@ -2889,7 +3034,7 @@ fn write_items(list: &Items, v: &Values, out: &mut Out) {
         if line.is_empty() {
             return;
         }
-        let mut html = format!("{}{}", h2_html(&heading), p_html(&escape(&line)));
+        let mut html = format!("{}{}", h2(&heading), p_html(&escape(&line)));
         let mut text = format!("{}\n{line}", heading.to_uppercase());
         if total > 0 && !more_link.is_empty() {
             html.push_str(&p_html(&link_html("Open the Runs page", more_link)));
@@ -2913,7 +3058,11 @@ fn write_items(list: &Items, v: &Values, out: &mut Out) {
         }
     }
     let mut rows = String::new();
-    let mut text = vec![heading.to_uppercase()];
+    let mut text = if heading.is_empty() {
+        vec![]
+    } else {
+        vec![heading.to_uppercase()]
+    };
     for (gi, (repo, group)) in groups.iter().enumerate() {
         if !repo.is_empty() {
             rows.push_str(&format!(
@@ -2955,7 +3104,7 @@ fn write_items(list: &Items, v: &Values, out: &mut Out) {
     }
     let mut html = format!(
         r#"{}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" class="items" style="width:100%">{rows}</table>"#,
-        h2_html(&heading)
+        h2(&heading)
     );
     let more = total.saturating_sub(items.len() as u64);
     if more > 0 {
@@ -3160,6 +3309,24 @@ fn write_parts(parts: &[Part], v: &Values, out: &mut Out) {
                 if complete(w, v) {
                     out.why.push(fill(w, v, false));
                 }
+            }
+            Part::Note(text, label, name) => {
+                if !complete(text, v) {
+                    continue;
+                }
+                let link = if name.is_empty() { "" } else { v.get(name) };
+                let mut t = fill(text, v, false);
+                let mut h = fill(text, v, true);
+                if !link.is_empty() {
+                    t.push_str(&format!("\n{label}: {link}"));
+                    h.push_str(&format!(" {}", link_html(label, link)));
+                }
+                out.text.push(t);
+                out.html.push_str(&format!(
+                    r#"<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;margin:8px 0 0"><tr><td class="ln t3" style="padding:16px 0 0;border-top:1px solid {line};font-size:14px;line-height:20px;color:{t3}">{h}</td></tr></table>"#,
+                    line = c::BORDER,
+                    t3 = c::T3
+                ));
             }
             Part::Status(tone, label) => {
                 if !complete(label, v) {
@@ -3540,6 +3707,12 @@ mod tests {
                 }
                 Part::FooterLink(_, n) => out.push((n.to_string(), true)),
                 Part::Status(_, label) => text(label, out),
+                Part::Note(s, _, n) => {
+                    text(s, out);
+                    if !n.is_empty() {
+                        out.push((n.to_string(), true));
+                    }
+                }
                 Part::Case(n, cases) => {
                     out.push((n.to_string(), false));
                     for (_, inner) in *cases {
@@ -3602,7 +3775,8 @@ mod tests {
                     let spec = t.params.iter().find(|p| p.name == n);
                     let kind = spec.map(|p| p.kind);
                     assert!(
-                        matches!(kind, Some(Kind::Version | Kind::Number | Kind::OneOf(_))),
+                        matches!(kind, Some(Kind::Version | Kind::Number | Kind::OneOf(_)))
+                            || spec.is_some_and(|p| p.filled),
                         "{}: subject \"{subject}\" names {n}",
                         t.id
                     );
@@ -3940,6 +4114,7 @@ mod tests {
                     Kind::OneOf(words) => Value::from(words[0]),
                     Kind::Link => Value::from(format!("{app}/settings/")),
                     Kind::PullLink => Value::from("https://github.com/acme/web/pull/12"),
+                    Kind::Ids(_) => Value::from("2030-03-04-faster-reviews"),
                 };
                 params.insert(p.name.to_string(), v);
             }
