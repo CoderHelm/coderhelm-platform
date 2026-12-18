@@ -72,13 +72,6 @@ pub(crate) async fn link_of(
     core::link_of(&reader(state), team, user).await
 }
 
-/// The member whose identity is Linked to this Jira account (`USER#<id>`):
-/// whose machine a run for a ticket assigned to it goes to, and who may
-/// take it over.
-pub async fn member_of_jira_account(state: &AppState, team: &str, account: &str) -> Option<String> {
-    core::member_of_jira_account(&reader(state), team, account).await
-}
-
 /// Whose a ticket's Jira assignee is: the member Linked to the account, or
 /// why the link that names it doesn't settle it (contested, or another
 /// name), for the run's route reason.
