@@ -2301,6 +2301,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/local-runs/notifications/test/:id",
             get(routes::local_runs::dash::notify_test_status),
         )
+        .route(
+            "/local-runs/notifications/open-settings",
+            post(routes::local_runs::dash::notify_open_settings),
+        )
         .route("/local-runs/inbox", get(routes::local_runs::dash::inbox))
         .route(
             "/local-runs/inbox/read",

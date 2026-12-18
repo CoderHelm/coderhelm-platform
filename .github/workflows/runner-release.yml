@@ -206,6 +206,11 @@ jobs:
           [ "$(find "$RUNNER_TEMP/check.iconset" -name '*.png' | wc -l)" -eq 10 ] || { echo "::error::the notifier's icon is missing sizes"; find "$RUNNER_TEMP/check.iconset"; exit 1; }
           # The macOS shape, transparent outside it (macOS doesn't mask icons).
           sips -g hasAlpha "$RUNNER_TEMP/check.iconset/icon_512x512@2x.png" | grep -q 'hasAlpha: yes' || { echo "::error::the notifier's icon has no transparent margin"; exit 1; }
+          # One identity across versions: macOS keeps the person's choice by
+          # bundle id, and an ad hoc helper names it as its designated
+          # requirement rather than a new code hash per build.
+          [ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = com.coderhelm.notifier ] || { echo "::error::the notifier's bundle id changed"; exit 1; }
+          codesign -d -r- "$app" 2>&1 | grep -q 'designated => identifier "com.coderhelm.notifier"' || { echo "::error::the notifier's designated requirement isn't its bundle id"; codesign -d -r- "$app"; exit 1; }
       - name: It runs and names its version
         if: matrix.asset == 'linux-x86_64' || matrix.asset == 'macos-arm64'
         env:

@@ -2285,6 +2285,7 @@ pub async fn notify_health(
             } else {
                 names.join(", ")
             };
+            c.off_in_macos = macs_off(&devices, &claims.sub, now_secs());
         } else if c.channel == "email" && c.target.is_empty() {
             c.target = me_member(&state, &claims)
                 .await
@@ -2360,15 +2361,121 @@ async fn test_targets(
         .filter(|d| d.person_id == claims.sub && d.active())
         .map(|d| {
             let beat = d.beat.clone().unwrap_or_default();
+            let off = beat.desktop.as_ref().is_some_and(|h| h.off_in_macos());
+            let can = beat
+                .can
+                .iter()
+                .any(|c| c == runner_api::notify::CAN_OPEN_NOTIFY_SETTINGS);
             common::local_runs::send::TestTarget {
                 device_id: d.device_id.clone(),
                 name: d.machine_name.clone(),
                 last_seen: d.last_seen,
                 runner_version: beat.runner_version,
                 mac: d.os == runner_api::Os::Macos,
+                off_in_macos: off,
+                can_open_settings: can,
             }
         })
         .collect()
+}
+
+fn now_secs() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// The person's active Macs whose last heartbeat says macOS keeps
+/// CoderHelm's notifications from showing.
+fn macs_off(
+    devices: &[common::local_runs::store::Device],
+    person: &str,
+    now: i64,
+) -> Vec<runner_api::notify::MacOff> {
+    devices
+        .iter()
+        .filter(|d| d.person_id == person && d.state == "active")
+        .filter_map(|d| {
+            let beat = d.beat.as_ref()?;
+            let h = beat.desktop.as_ref().filter(|h| h.off_in_macos())?;
+            Some(runner_api::notify::MacOff {
+                device_id: d.device_id.clone(),
+                name: d.machine_name.clone(),
+                permission: h.permission.clone(),
+                can_open: beat
+                    .can
+                    .iter()
+                    .any(|c| c == runner_api::notify::CAN_OPEN_NOTIFY_SETTINGS),
+                online: d.last_seen > 0
+                    && now - d.last_seen <= common::local_runs::send::TEST_OFFLINE_SECS,
+            })
+        })
+        .collect()
+}
+
+/// `POST /api/local-runs/notifications/open-settings`: asks one of the
+/// person's Macs to open System Settings at CoderHelm's notifications, so
+/// they can turn on Allow notifications there. Followed like a desktop
+/// test. Five an hour, with the tests.
+#[utoipa::path(post, path = "/api/local-runs/notifications/open-settings", tag = "Local runs",
+    request_body = runner_api::notify::OpenSettingsRequest,
+    responses((status = 200, body = runner_api::notify::TestAnswer), (status = 429, body = ErrorBody)))]
+pub async fn notify_open_settings(
+    State(state): State<Shared>,
+    Extension(claims): Extension<Claims>,
+    Json(req): Json<runner_api::notify::OpenSettingsRequest>,
+) -> Response {
+    if let Err(r) = claims.require_role(1).map_err(role_refused) {
+        return r;
+    }
+    if crate::middleware::rate_limit::allow_shared(
+        &state,
+        "local_notify_test",
+        &claims.sub,
+        5,
+        3600,
+    )
+    .await
+    .is_err()
+    {
+        return fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RateLimited,
+            "A few were sent already. Try again in an hour, or open System Settings > Notifications > CoderHelm on your Mac.",
+        );
+    }
+    let machines = test_targets(&state, &claims).await;
+    let picked = if req.device_id.is_empty() {
+        let macs: Vec<_> = machines.iter().filter(|m| m.mac).collect();
+        macs.iter()
+            .find(|m| m.off_in_macos)
+            .or(macs.first())
+            .copied()
+    } else {
+        machines.iter().find(|m| m.device_id == req.device_id)
+    };
+    let r = match picked {
+        None => Err("No Mac of yours is connected.".to_string()),
+        Some(m) => {
+            common::local_runs::send::open_settings(
+                &send_ctx(&state),
+                &claims.team_id,
+                &claims.sub,
+                m,
+            )
+            .await
+        }
+    };
+    ok(match r {
+        Ok((line, id)) => runner_api::notify::TestAnswer {
+            sent: true,
+            line,
+            id,
+        },
+        Err(line) => runner_api::notify::TestAnswer {
+            sent: false,
+            line,
+            id: String::new(),
+        },
+    })
 }
 
 /// `GET /api/local-runs/notifications/test/{id}`: what each machine did

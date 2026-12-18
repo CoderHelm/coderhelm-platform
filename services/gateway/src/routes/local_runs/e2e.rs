@@ -2353,6 +2353,30 @@ async fn send_a_test_reaches_the_real_runner_and_says_what_macos_did() {
     assert_eq!(row["last_ok_via"], json!("helper"), "{row}");
     assert_eq!(row["last_ok_confirmed"], json!(true), "{row}");
 
+    // The notifier says nothing at all (hung, or an old one): the test
+    // still ends with a clear answer within 15 seconds, never a wait.
+    std::fs::write(&answer_file, "").unwrap();
+    let sent_at = Instant::now();
+    let (answer, st) = send_a_test(&w).await;
+    assert_eq!(answer["sent"], json!(true), "{answer}");
+    assert_eq!(st["done"], json!(true), "{st}\n{}", w.dump());
+    assert!(
+        sent_at.elapsed() < Duration::from_secs(17),
+        "a silent notifier's test took {:?}",
+        sent_at.elapsed()
+    );
+    assert!(
+        matches!(
+            st["machines"][0]["state"].as_str(),
+            Some("failed" | "missed")
+        ),
+        "{st}"
+    );
+    assert!(
+        !st["machines"][0]["line"].as_str().unwrap_or("").is_empty(),
+        "{st}"
+    );
+
     // macOS refuses: notifications are off for CoderHelm.
     std::fs::write(&answer_file, r#"{"shown":false,"authorization":"denied"}"#).unwrap();
     let (answer, st) = send_a_test(&w).await;
