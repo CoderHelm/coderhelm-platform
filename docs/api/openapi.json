@@ -8605,6 +8605,51 @@
         ],
         "type": "object"
       },
+      "RunAwsGrant": {
+        "description": "AWS access a run's question asks for.",
+        "properties": {
+          "account": {
+            "description": "The AWS account.",
+            "examples": [
+              "123456789012"
+            ],
+            "type": "string"
+          },
+          "button": {
+            "description": "The grant button's words.",
+            "examples": [
+              "Grant API Gateway read"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "The account's AWS access page with the grant ticked.",
+            "examples": [
+              "/settings/integrations/aws/access/?account=123456789012&grant=apigateway"
+            ],
+            "type": "string"
+          },
+          "reads": {
+            "description": "What the grant reads, in plain words, one entry per grant.",
+            "examples": [
+              [
+                "API Gateway"
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "account",
+          "reads",
+          "button",
+          "path"
+        ],
+        "type": "object"
+      },
       "RunCheck": {
         "description": "One check on the pull request's head.",
         "properties": {
@@ -9832,6 +9877,17 @@
       "RunQuestion": {
         "description": "A question a run asked a person.",
         "properties": {
+          "aws_grant": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunAwsGrant",
+                "description": "Set when the run was refused AWS reads: what to grant and where.\nThe run carries on by itself once an AWS admin of the account\napplies the update."
+              }
+            ]
+          },
           "decision": {
             "description": "Set when the question is a choice CoderHelm records on the ticket and\nhonours on every later run, such as what to do about a pull request\nsomeone else opened (`open_pr:owner/name#number`).",
             "examples": [
@@ -14058,7 +14114,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -14068,7 +14124,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -14173,7 +14229,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -14183,7 +14239,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -14310,7 +14366,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -14320,7 +14376,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -14444,7 +14500,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -14454,7 +14510,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -14581,7 +14637,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -14591,7 +14647,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -14728,7 +14784,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -14738,7 +14794,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -14865,7 +14921,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -14875,7 +14931,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -15000,7 +15056,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -15010,7 +15066,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -15137,7 +15193,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -15147,7 +15203,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -15306,7 +15362,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -15316,7 +15372,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -15443,7 +15499,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -15453,7 +15509,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -15642,7 +15698,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -15652,7 +15708,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -15769,7 +15825,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -15779,7 +15835,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -15926,7 +15982,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -15936,7 +15992,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -16086,7 +16142,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -16096,7 +16152,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -16226,7 +16282,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -16236,7 +16292,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -16351,7 +16407,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -16361,7 +16417,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -16518,7 +16574,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -16528,7 +16584,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -16661,7 +16717,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -16671,7 +16727,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -16891,7 +16947,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -16901,7 +16957,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -17016,7 +17072,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -17131,7 +17187,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -17141,7 +17197,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -17267,7 +17323,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -17277,7 +17333,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -17413,7 +17469,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -17423,7 +17479,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -17559,7 +17615,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -17569,7 +17625,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -17695,7 +17751,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -17705,7 +17761,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -17841,7 +17897,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -17851,7 +17907,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -17987,7 +18043,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -17997,7 +18053,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -18133,7 +18189,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -18143,7 +18199,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -18279,7 +18335,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -18289,7 +18345,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -18425,7 +18481,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -18435,7 +18491,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -18571,7 +18627,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -18581,7 +18637,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -18727,7 +18783,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -18737,7 +18793,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -19029,7 +19085,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -19039,7 +19095,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -19331,7 +19387,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -19341,7 +19397,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -19486,7 +19542,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -19496,7 +19552,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -19631,7 +19687,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -19641,7 +19697,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -19784,7 +19840,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -19794,7 +19850,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -20076,7 +20132,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -20086,7 +20142,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -20222,7 +20278,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -20232,7 +20288,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -20358,7 +20414,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -20368,7 +20424,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -20504,7 +20560,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -20514,7 +20570,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -20796,7 +20852,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -20806,7 +20862,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -20942,7 +20998,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -21068,7 +21124,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -21078,7 +21134,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -21212,7 +21268,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -21222,7 +21278,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -21358,7 +21414,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -21368,7 +21424,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "413": {
             "content": {
@@ -21513,7 +21569,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -21523,7 +21579,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -21658,7 +21714,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -21668,7 +21724,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -21804,7 +21860,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -21814,7 +21870,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -21960,7 +22016,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -21970,7 +22026,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -22106,7 +22162,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -22116,7 +22172,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -22250,7 +22306,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -22260,7 +22316,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -22383,7 +22439,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -22393,7 +22449,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "409": {
             "content": {
@@ -22523,7 +22579,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -22533,7 +22589,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -22658,7 +22714,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -22668,7 +22724,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -22813,7 +22869,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -22823,7 +22879,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -22993,7 +23049,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -23003,7 +23059,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -23140,7 +23196,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -23150,7 +23206,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -23307,7 +23363,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -23317,7 +23373,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -23444,7 +23500,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -23454,7 +23510,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -23601,7 +23657,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -23611,7 +23667,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -23738,7 +23794,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -23748,7 +23804,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -23875,7 +23931,7 @@
                 }
               }
             },
-            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+            "description": "The key is revoked or expired, or the person who made it left the team."
           },
           "403": {
             "content": {
@@ -23885,7 +23941,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {

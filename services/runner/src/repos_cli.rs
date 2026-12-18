@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
-use runner_api::choices::{self, Choices, ChoicesPatch, Kind, RunnerSettings, SETTINGS};
+use runner_api::choices::{self, Choices, ChoicesPatch, RunnerSettings, SETTINGS};
 use runner_api::project::{ProjectFound, ProjectSave, RepoProject};
 
 use crate::api::{Api, ApiError};
@@ -164,11 +164,6 @@ pub struct Screen {
     /// The team's other repos, not found here.
     pub others: usize,
     pub choices: Choices,
-    /// What changed the last time, for the line under the screen.
-    pub said: String,
-    /// The person asked to change where plans run: setup asks for the
-    /// folder next.
-    pub folder_wanted: bool,
     /// "Use my MCP servers": each server, on or off now, and whether the
     /// team keeps it off.
     pub mcp: Vec<McpRow>,
@@ -185,19 +180,6 @@ pub struct McpRow {
     /// The team keeps it off; it can't be turned on here.
     pub locked: bool,
 }
-
-/// The choices setup shows, with their letters.
-pub const SCREEN_KEYS: &[(char, &str)] = &[
-    ('a', "run-here"),
-    ('b', "at-once"),
-    ('c', "keep-awake"),
-    ('d', "low-priority"),
-    ('e', "teammate-items"),
-    ('f', "notifications"),
-    ('g', "team-work"),
-    ('h', "plan-here"),
-    ('i', "plan-folder"),
-];
 
 impl Screen {
     /// The screen for `rs` (what the person chose before) and what was
@@ -229,9 +211,7 @@ impl Screen {
             kept,
             others,
             choices,
-            said: String::new(),
             mcp: Vec::new(),
-            folder_wanted: false,
         }
     }
 
@@ -258,25 +238,6 @@ impl Screen {
             &crate::plan_space::repos_in,
         );
         format!("{} (picked)", project::label(&picked.folder))
-    }
-
-    /// The folder the person typed after `h`, checked against the ticked
-    /// clones; `auto` picks again.
-    pub fn take_folder(&mut self, typed: &str) {
-        self.folder_wanted = false;
-        let t = typed.trim();
-        if t.is_empty() {
-            return;
-        }
-        if t.eq_ignore_ascii_case("auto") {
-            self.choices.plan_folder.clear();
-            return;
-        }
-        let dirs: Vec<PathBuf> = self.found.iter().map(|f| f.dir.clone()).collect();
-        match crate::plan_space::typed_folder(t, &dirs) {
-            Ok(saved) => self.choices.plan_folder = saved,
-            Err(why) => self.said = why,
-        }
     }
 
     /// The person's MCP servers, each as it is now (their choice, else its
@@ -332,170 +293,6 @@ impl Screen {
             repos: self.repos(),
             ..self.choices.clone()
         }
-    }
-
-    /// Changes the screen by a line the person typed: numbers tick or
-    /// untick repos, letters change a choice. True when something changed.
-    pub fn take(&mut self, line: &str) -> bool {
-        let mut changed = false;
-        let mut said: Vec<String> = Vec::new();
-        for tok in line
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .filter(|t| !t.is_empty())
-        {
-            if let Some(n) = tok
-                .strip_prefix(['m', 'M'])
-                .and_then(|n| n.parse::<usize>().ok())
-            {
-                match self.mcp.get_mut(n.wrapping_sub(1)) {
-                    Some(r) if r.locked => said.push(format!("{}: {}.", r.name, r.why)),
-                    Some(r) => {
-                        r.on = !r.on;
-                        r.why = if r.on {
-                            "you turned it on".into()
-                        } else {
-                            "you turned it off".into()
-                        };
-                        changed = true;
-                    }
-                    None => said.push(format!("There's no MCP server m{n}.")),
-                }
-                continue;
-            }
-            if let Ok(n) = tok.parse::<usize>() {
-                if (1..=self.picked.len()).contains(&n) {
-                    self.picked[n - 1] = !self.picked[n - 1];
-                    changed = true;
-                } else {
-                    said.push(format!("There's no repo {n}."));
-                }
-                continue;
-            }
-            let mut chars = tok.chars();
-            let (Some(c), None) = (chars.next(), chars.next()) else {
-                said.push(format!("Type a number or a letter, not {tok}."));
-                continue;
-            };
-            let c = c.to_ascii_lowercase();
-            let Some((_, key)) = SCREEN_KEYS.iter().find(|(k, _)| *k == c) else {
-                said.push(format!("There's no choice {c}."));
-                continue;
-            };
-            let ch = &mut self.choices;
-            match *key {
-                "run-here" => ch.on = !ch.on,
-                "at-once" => ch.slots = ch.slots % 3 + 1,
-                "keep-awake" => ch.keep_awake = !ch.keep_awake,
-                "low-priority" => ch.low_priority = !ch.low_priority,
-                "teammate-items" => ch.accept_voyage_items = !ch.accept_voyage_items,
-                "notifications" => ch.notifications = !ch.notifications,
-                // Off or every kind here; `coderhelm settings set team-work
-                // security,alert` picks some.
-                "team-work" => {
-                    ch.team_work = if ch.team_work.is_empty() {
-                        runner_api::team_work::WorkKind::ALL.to_vec()
-                    } else {
-                        Vec::new()
-                    }
-                }
-                "plan-here" => ch.plan_here = !ch.plan_here,
-                "plan-folder" => self.folder_wanted = true,
-                _ => {}
-            }
-            changed = true;
-        }
-        self.said = said.join(" ");
-        changed
-    }
-
-    /// The screen, as printed.
-    pub fn render(&self, mac: &str) -> String {
-        let mut s = String::new();
-        if self.found.is_empty() {
-            s.push_str(&format!(
-                "No clones of your team's repos found in your code folders on this {mac}.\n"
-            ));
-            if self.kept.is_empty() {
-                s.push_str("Runs here use CoderHelm's own copy of each repo. Add a clone later: coderhelm add <folder>\n");
-            }
-        } else {
-            s.push_str(&format!(
-                "Repos found on this {mac} (a number unticks one):\n"
-            ));
-            let w = self
-                .found
-                .iter()
-                .map(|f| f.repo.chars().count())
-                .max()
-                .unwrap_or(0);
-            for (i, f) in self.found.iter().enumerate() {
-                s.push_str(&format!(
-                    "  {:>2} [{}] {:<w$}  {}{}\n",
-                    i + 1,
-                    if self.picked[i] { "x" } else { " " },
-                    f.repo,
-                    f.label,
-                    if f.here { "  (this folder)" } else { "" },
-                ));
-                s.push_str(&format!("{}{}\n", " ".repeat(10), detail_line(&f.project)));
-            }
-        }
-        if !self.kept.is_empty() {
-            s.push_str(&format!(
-                "Also picked, in CoderHelm's own copy: {}\n",
-                self.kept.join(", ")
-            ));
-        }
-        if self.others > 0 {
-            s.push_str(&format!(
-                "{} more of your team's repos run in CoderHelm's cloud. Add one later: coderhelm add <folder>\n",
-                self.others
-            ));
-        }
-        s.push_str(&format!(
-            "\nHow runs use this {mac} (a letter changes one):\n"
-        ));
-        for (k, key) in SCREEN_KEYS {
-            let set = choices::setting(key).expect("every screen key is a setting");
-            let value = if *key == "plan-folder" {
-                self.plan_folder_words()
-            } else {
-                screen_value(&self.choices, key)
-            };
-            s.push_str(&format!(
-                "   {k}  {:<44} {}\n",
-                screen_label(set.label, mac),
-                value
-            ));
-        }
-        if !self.choices.team_work.is_empty() {
-            s.push_str(&format!(
-                "      Team work: {}\n",
-                runner_api::team_work::NOTICE
-            ));
-        }
-        if !self.mcp.is_empty() {
-            s.push_str(&format!(
-                "\nYour MCP servers in runs on this {mac} (m and a number turns one on or off):\n"
-            ));
-            let w = self
-                .mcp
-                .iter()
-                .map(|r| r.name.chars().count())
-                .max()
-                .unwrap_or(0);
-            for (i, r) in self.mcp.iter().enumerate() {
-                s.push_str(&format!(
-                    "  {:>3} [{}] {:<w$}  {}\n",
-                    format!("m{}", i + 1),
-                    if r.on { "x" } else { " " },
-                    r.name,
-                    r.why,
-                ));
-            }
-            s.push_str("        Tools marked read only run; every other tool asks you first.\n");
-        }
-        s
     }
 }
 
@@ -619,17 +416,26 @@ pub fn summary(c: &Choices, link: &str, mac: &str) -> String {
 pub struct SetupDone {
     pub choices: Choices,
     pub link: String,
+    /// macOS was asked about notifications during the steps.
+    pub asked_os: bool,
 }
 
-/// After the browser approval: the one choices screen (or its defaults,
-/// with `--yes` or no terminal), saved to the person's record, and each
-/// found repo's clone, files, setup and checks saved for this machine.
+/// `--plain`: numbered questions that never redraw.
+pub fn plain_flag(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--plain")
+}
+
+/// After the browser approval: setup's questions (`crate::setup_steps`),
+/// or with `--yes` or no terminal the choices as they are and what
+/// `--set` flags changed, saved to the person's record in one request;
+/// then each picked clone's files, setup and checks saved for this
+/// machine. None: the person left before Save, and nothing was saved.
 pub fn setup_screen(
     api: &Api,
     cfg: &mut home::Config,
     args: &[String],
     confirmed: &std::collections::BTreeMap<String, RepoProject>,
-) -> Result<SetupDone, String> {
+) -> Result<Option<SetupDone>, String> {
     let asking = interactive(args);
     let mac = machine_word();
     let rs = api
@@ -661,24 +467,47 @@ pub fn setup_screen(
         let inv = crate::own_mcp::inventory(&clones, &cfg.safe_env, &rs.own_mcp);
         screen = screen.with_mcp(&inv, &rs.mcp, &rs.own_mcp);
     }
-    println!();
-    print!("{}", screen.render(mac));
-    if asking {
-        loop {
-            if !screen.said.is_empty() {
-                println!("{}", screen.said);
-            }
-            let line = ask("\nEnter to accept, or type numbers and letters to change: ");
-            if line.is_empty() {
-                break;
-            }
-            screen.take(&line);
-            if screen.folder_wanted {
-                let typed = ask("Which folder do plans read? A path like ~/code, or auto: ");
-                screen.take_folder(&typed);
-            }
+    let given = crate::setup_steps::take_flags(args, &mut screen.choices)?;
+    let mut asked_os = false;
+    match asking.then(crate::form::Tty::open).flatten() {
+        Some(mut tty) => {
+            let look = crate::form::Look::detect(plain_flag(args), tty.width());
+            let mut out = std::io::stdout();
+            let dirs: Vec<PathBuf> = screen.found.iter().map(|f| f.dir.clone()).collect();
+            let folder = |t: &str| crate::plan_space::typed_folder(t, &dirs);
+            let mut walk = |w: &mut dyn std::io::Write| {
+                crate::permission::walk(&mut crate::permission::Real, true, w);
+            };
+            let mac_prompt = cfg!(target_os = "macos")
+                && std::env::var("CODERHELM_NOTIFY").as_deref() != Ok("off")
+                && matches!(crate::notify::tool(), crate::notify::Tool::Helper(_));
+            let mut m = crate::setup_steps::Machine {
+                mac,
+                folder: &folder,
+                ask_os: if mac_prompt { Some(&mut walk) } else { None },
+            };
+            let mut ui = crate::form::Ui::new(&mut tty, &mut out, look);
             println!();
-            print!("{}", screen.render(mac));
+            ui.intro(&format!("Choose what runs on this {mac}"));
+            match crate::setup_steps::first_run(&mut ui, &mut screen, &mut m, &given) {
+                Ok(e) => {
+                    asked_os = e == crate::setup_steps::Ending::SaveAsked;
+                    ui.outro("Saving your choices.");
+                }
+                Err(crate::form::Cancelled) => {
+                    ui.cancelled("Setup stopped before saving: none of these choices were saved.");
+                    return Ok(None);
+                }
+            }
+        }
+        None => {
+            // No one to ask (`--yes`, a script, CI): the choices as they
+            // are, with what flags changed, said before they're saved.
+            println!();
+            println!("What runs on this {mac}:");
+            for l in crate::setup_steps::review(&screen, mac).lines() {
+                println!("  {l}");
+            }
         }
     }
     let want = screen.result();
@@ -718,10 +547,11 @@ pub fn setup_screen(
     cfg.repos.clear();
     cfg.choices_seen = true;
     let _ = cfg.save();
-    Ok(SetupDone {
+    Ok(Some(SetupDone {
         choices: saved.choices,
         link: saved.link,
-    })
+        asked_os,
+    }))
 }
 
 fn save_clone(api: &Api, dev: &str, f: &Found) -> Result<RepoProject, String> {
@@ -1206,87 +1036,95 @@ pub fn settings(args: &[String]) -> i32 {
         );
         return 0;
     }
-    let mut rs = rs;
-    print!("{}", settings_text(&rs.choices, &rs.link));
-    if !interactive(args) || !crate::term::available() {
+    let tty = if interactive(args) {
+        crate::form::Tty::open()
+    } else {
+        None
+    };
+    let Some(mut tty) = tty else {
+        print!("{}", settings_text(&rs.choices, &rs.link));
         return 0;
+    };
+    edit_settings(&api, &cfg, &rs, &mut tty, plain_flag(args))
+}
+
+/// `coderhelm settings` on a terminal: the settings editor setup's
+/// summary opens too, saved in one request when the person leaves from
+/// its first line; Escape leaves with nothing changed.
+fn edit_settings(
+    api: &Api,
+    cfg: &home::Config,
+    rs: &RunnerSettings,
+    tty: &mut crate::form::Tty,
+    plain: bool,
+) -> i32 {
+    let mac = machine_word();
+    let mut screen = Screen::new(rs, Vec::new(), false, 1);
+    if rs.own_mcp.on {
+        let clones = crate::own_mcp::known_clones(&std::collections::BTreeMap::new());
+        let inv = crate::own_mcp::inventory(&clones, &cfg.safe_env, &rs.own_mcp);
+        screen = screen.with_mcp(&inv, &rs.mcp, &rs.own_mcp);
     }
-    loop {
-        let a = ask("\nType a letter to change that setting, or Enter to leave: ");
-        if a.is_empty() {
-            return 0;
+    let clones = crate::plan_space::known_clones();
+    let folder = |t: &str| crate::plan_space::typed_folder(t, &clones);
+    let mut m = crate::setup_steps::Machine {
+        mac,
+        folder: &folder,
+        ask_os: None,
+    };
+    let look = crate::form::Look::detect(plain, tty.width());
+    let mut out = std::io::stdout();
+    let mut ui = crate::form::Ui::new(tty, &mut out, look);
+    ui.intro(&format!("CoderHelm settings for this {mac}"));
+    let words = "auto (the folder holding your clones)".to_string();
+    let r = crate::setup_steps::editor(
+        &mut ui,
+        &mut screen.choices,
+        &mut screen.mcp,
+        &mut m,
+        &words,
+        "Save and leave",
+    );
+    match r {
+        Err(crate::form::Cancelled) => {
+            ui.cancelled("Left without saving: nothing changed.");
+            0
         }
-        let Some(set) = a
-            .chars()
-            .next()
-            .and_then(letter_index)
-            .and_then(|i| SETTINGS.get(i))
-        else {
-            println!("Type one of the letters on the left.");
-            continue;
-        };
-        let value = match set.kind {
-            Kind::Switch => if choices::value_words(&rs.choices, set.key) == "on" {
-                "off"
-            } else {
-                "on"
-            }
-            .to_string(),
-            Kind::Teammates => if rs.choices.accept_voyage_items {
-                "ask"
-            } else {
-                "accept"
-            }
-            .to_string(),
-            Kind::Count => {
-                let n = ask("How many at the same time? 1, 2 or 3: ");
-                if n.is_empty() {
-                    continue;
+        Ok(false) => {
+            ui.outro("Nothing changed.");
+            0
+        }
+        Ok(true) => {
+            let mut patch = choices::diff(&rs.choices, &screen.choices);
+            patch.mcp = screen.mcp_changes();
+            match api.settings(&cfg.device_id, &patch) {
+                Ok(saved) => {
+                    let mut lines = Vec::new();
+                    for set in SETTINGS {
+                        let (a, b) = (
+                            choices::value_words(&rs.choices, set.key),
+                            choices::value_words(&saved.choices, set.key),
+                        );
+                        if a != b {
+                            lines.push(format!("{}: {b}", screen_label(set.label, mac)));
+                        }
+                    }
+                    for c in &patch.mcp {
+                        lines.push(format!("{}: {}", c.server, if c.on { "on" } else { "off" }));
+                    }
+                    ui.note(&lines.join("\n"));
+                    let mut tail = "Saved; Your machine in CoderHelm shows the same.".to_string();
+                    if !saved.link.is_empty() {
+                        tail.push_str(&format!(" {}", saved.link));
+                    }
+                    ui.outro(&tail);
+                    0
                 }
-                n
-            }
-            Kind::Kinds => {
-                println!("{}", runner_api::team_work::NOTICE);
-                let n = ask(
-                    "Which kinds? off, all, or some of: security, aws-vulnerability, alert, flaky-test, ci-and-review, maintenance, voyage, assigned, unassigned: ",
-                );
-                if n.is_empty() {
-                    continue;
+                Err(e) => {
+                    ui.cancelled(&said(&e, "coderhelm settings"));
+                    1
                 }
-                n
             }
-            Kind::Folder => {
-                let n = ask("Which folder do plans read? A path like ~/code, or auto: ");
-                if n.is_empty() {
-                    continue;
-                }
-                n
-            }
-            Kind::Model => {
-                let n = ask("Which model? team, or a model id like claude-opus-5-5: ");
-                if n.is_empty() {
-                    continue;
-                }
-                n
-            }
-        };
-        let p = match choices::parse(set.key, &value).and_then(checked_folder) {
-            Ok(p) => p,
-            Err(e) => {
-                println!("{e}");
-                continue;
-            }
-        };
-        match api.settings(&cfg.device_id, &p) {
-            Ok(r) => {
-                rs = r;
-                println!(
-                    "{}: {}. Saved.",
-                    screen_label(set.label, machine_word()),
-                    choices::value_words(&rs.choices, set.key)
-                );
-            }
-            Err(e) => println!("{}", said(&e, "coderhelm settings")),
         }
     }
 }
@@ -1303,20 +1141,14 @@ pub fn checked_folder(mut p: ChoicesPatch) -> Result<ChoicesPatch, String> {
     Ok(p)
 }
 
-fn letter_index(c: char) -> Option<usize> {
-    let c = c.to_ascii_lowercase();
-    c.is_ascii_lowercase().then(|| (c as u8 - b'a') as usize)
-}
-
-/// `coderhelm settings` as printed: a letter, the key, the value and the
-/// label of each.
+/// `coderhelm settings` as printed: the key, the value and the label of
+/// each.
 pub fn settings_text(c: &Choices, link: &str) -> String {
     let mac = machine_word();
     let mut s = String::new();
-    for (i, set) in SETTINGS.iter().enumerate() {
+    for set in SETTINGS {
         s.push_str(&format!(
-            "  {}  {:<15} {:<7} {}\n",
-            (b'a' + i as u8) as char,
+            "  {:<15} {:<7} {}\n",
             set.key,
             choices::value_words(c, set.key),
             screen_label(set.label, mac)
@@ -1436,23 +1268,13 @@ mod tests {
         );
         assert_eq!(s.repos(), vec!["larkspur/checkout"]);
         assert_eq!(s.others, 2);
-        let text = s.render("Mac");
+        let text = crate::setup_steps::review(&s, "Mac");
+        assert!(text.contains("Repos: larkspur/checkout"), "{text}");
         assert!(
-            text.contains("[x] larkspur/checkout  ~/code/checkout"),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "brings .env.local · setup: pnpm install --frozen-lockfile · checks: pnpm run test"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("Keep this Mac awake while a run is going"),
+            text.contains("Keep this Mac awake while a run is going: yes, while plugged in"),
             "{text}"
         );
         assert!(text.contains("ask me each time"), "{text}");
-        assert!(text.contains("2 more of your team's repos"), "{text}");
         let out = s.result();
         assert!(out.on && out.keep_awake && out.low_priority && out.notifications);
         assert!(!out.accept_voyage_items);
@@ -1488,17 +1310,10 @@ mod tests {
             &[],
             &OwnMcpPolicy::default(),
         );
-        let text = s.render("Mac");
-        assert!(
-            text.contains("m1 [x] aws-readonly  all 4 tools are marked read only"),
-            "{text}"
-        );
-        assert!(
-            text.contains("m2 [ ] orders-db     it looks like a database"),
-            "{text}"
-        );
+        assert!(s.mcp[0].on && !s.mcp[0].locked);
+        assert!(!s.mcp[1].on);
         assert!(s.mcp_changes().is_empty(), "Enter keeps the defaults");
-        assert!(s.take("m1"));
+        s.mcp[0].on = false;
         assert_eq!(
             s.mcp_changes(),
             vec![runner_api::own_mcp::McpChoice {
@@ -1506,56 +1321,20 @@ mod tests {
                 on: false
             }]
         );
-        assert!(!s.take("m9"));
-        assert!(s.said.contains("no MCP server m9"));
         // The team's list keeps a server off, and says why.
         let only = OwnMcpPolicy {
             on: true,
             only: vec!["aws-readonly".into()],
         };
         let mut s = Screen::new(&rs(&[], &[]), vec![], true, 1).with_mcp(&inv, &[], &only);
-        assert!(!s.take("m2"));
+        assert!(s.mcp[1].locked);
         assert!(
-            s.said.contains("your team allows only aws-readonly"),
+            s.mcp[1].why.contains("your team allows only aws-readonly"),
             "{}",
-            s.said
+            s.mcp[1].why
         );
-    }
-
-    #[test]
-    fn numbers_untick_and_letters_change_a_choice() {
-        let mut s = Screen::new(
-            &rs(&[], &["larkspur/checkout", "larkspur/api"]),
-            vec![
-                f("larkspur/api", "~/code/api"),
-                f("larkspur/checkout", "~/code/checkout"),
-            ],
-            false,
-            2,
-        );
-        assert_eq!(s.choices.slots, 1, "a later setup keeps the saved number");
-        assert!(s.take("1 c e"));
-        assert_eq!(s.repos(), vec!["larkspur/checkout"]);
-        assert!(!s.choices.keep_awake);
-        assert!(s.choices.accept_voyage_items);
-        assert!(s.take("b"));
-        assert_eq!(s.choices.slots, 2);
-        assert!(s.take("B,b"));
-        assert_eq!(s.choices.slots, 1);
-        // Plans: on by default, a letter turns it off, another asks for
-        // the folder.
-        assert!(s.choices.plan_here);
-        assert!(s.take("h"));
-        assert!(!s.choices.plan_here);
-        assert!(s.take("i") && s.folder_wanted);
-        s.take_folder("auto");
-        assert!(!s.folder_wanted && s.choices.plan_folder.is_empty());
-        assert!(!s.take("9 z"));
-        assert!(
-            s.said.contains("no repo 9") && s.said.contains("no choice z"),
-            "{}",
-            s.said
-        );
+        s.mcp[1].on = true;
+        assert!(s.mcp_changes().is_empty(), "a locked one never changes");
     }
 
     #[test]
@@ -1571,9 +1350,6 @@ mod tests {
         );
         assert_eq!(s.repos(), vec!["larkspur/payments", "larkspur/checkout"]);
         assert_eq!(s.choices.slots, 2);
-        assert!(s
-            .render("Mac")
-            .contains("Also picked, in CoderHelm's own copy: larkspur/payments"));
         let d = choices::diff(&rs(&["larkspur/payments"], &[]).choices, &s.result());
         assert_eq!(d.add_repos, vec!["larkspur/checkout"]);
         assert!(d.remove_repos.is_empty());
@@ -1583,9 +1359,8 @@ mod tests {
     fn nothing_found_says_so_and_keeps_every_repo() {
         let s = Screen::new(&rs(&[], &["larkspur/checkout"]), vec![], true, 1);
         assert!(s.repos().is_empty());
-        let t = s.render("Mac");
-        assert!(t.contains("No clones of your team's repos found"), "{t}");
-        assert!(t.contains("coderhelm add <folder>"), "{t}");
+        let t = crate::setup_steps::review(&s, "Mac");
+        assert!(t.contains("Repos: any repo you can read"), "{t}");
     }
 
     #[test]
@@ -1680,9 +1455,9 @@ mod tests {
     }
 
     #[test]
-    fn settings_text_has_a_letter_key_and_value_for_each() {
+    fn settings_text_has_a_key_and_value_for_each() {
         let t = settings_text(&Choices::default(), "");
-        assert!(t.contains("  c  keep-awake      on"), "{t}");
+        assert!(t.contains("  keep-awake      on"), "{t}");
         assert!(t.contains("teammate-items  ask"), "{t}");
         assert!(t.contains("coderhelm settings set keep-awake off"));
         assert!(t.contains("team-work       off"), "{t}");
@@ -1697,32 +1472,5 @@ mod tests {
             t.contains("Team work: Team work an admin routes here"),
             "{t}"
         );
-    }
-
-    #[test]
-    fn setup_shows_team_work_off_and_g_turns_it_on_with_its_notice() {
-        let rs = RunnerSettings {
-            choices: Choices::default(),
-            version: 0,
-            team_repos: vec![],
-            link: String::new(),
-            ..Default::default()
-        };
-        let mut sc = Screen::new(&rs, Vec::new(), true, 1);
-        let r = sc.render("Mac");
-        assert!(r.contains("Run team work here"), "{r}");
-        assert!(!r.contains("Team work: "), "{r}");
-        assert!(sc.take("g"));
-        assert_eq!(
-            sc.result().team_work.len(),
-            runner_api::team_work::WorkKind::ALL.len()
-        );
-        let r = sc.render("Mac");
-        assert!(
-            r.contains("yes, every kind") && r.contains("own Claude plan"),
-            "{r}"
-        );
-        assert!(sc.take("g"));
-        assert!(sc.result().team_work.is_empty());
     }
 }
