@@ -94,7 +94,10 @@ pub(crate) async fn jira(state: &WorkerState, team_id: &str) -> Jira {
 }
 
 /// The team's Jira projects as `(key, repository, enabled)`.
-async fn project_rows(state: &WorkerState, team_id: &str) -> Vec<(String, String, bool)> {
+pub(crate) async fn project_rows(
+    state: &WorkerState,
+    team_id: &str,
+) -> Vec<(String, String, bool)> {
     let Ok(out) = state
         .dynamo
         .query()

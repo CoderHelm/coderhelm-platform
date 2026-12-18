@@ -2282,6 +2282,121 @@
         ],
         "type": "object"
       },
+      "EpicDiscovery": {
+        "description": "Bringing the team's Jira epics into Voyages, as the Voyages page and the\nAPI show it.",
+        "properties": {
+          "found": {
+            "description": "Open epics found at the last read.",
+            "examples": [
+              4
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "projects": {
+            "description": "The projects read.",
+            "examples": [
+              [
+                "ENG"
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "read_at": {
+            "description": "When the epics were last read whole (RFC 3339).",
+            "examples": [
+              "2026-12-16T14:05:00Z"
+            ],
+            "type": "string"
+          },
+          "state": {
+            "description": "`none` (Jira isn't connected through the CoderHelm app), `off` (an\nadmin turned it off), `no_projects`, `reading` (the first read, or\nmore epics still to bring in), `ready` or `failing`.",
+            "examples": [
+              "ready"
+            ],
+            "type": "string"
+          },
+          "text": {
+            "description": "What the page says, in words (\"Reading your Jira epics\", or why the\nlast read failed).",
+            "examples": [
+              "Jira asked CoderHelm to slow down. Nothing was changed; the next read is after 14:20 UTC."
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      },
+      "EpicLine": {
+        "description": "The Jira epic a voyage in the list is synced with.",
+        "properties": {
+          "children": {
+            "description": "Its child issues at the last read (sub-tasks not counted).",
+            "examples": [
+              14
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "from_jira": {
+            "description": "CoderHelm brought the voyage in from the epic (the team's \"Bring\nJira epics into Voyages\"); nothing runs until someone starts it.",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "key": {
+            "description": "The epic's key.",
+            "examples": [
+              "ENG-142"
+            ],
+            "type": "string"
+          },
+          "last_synced_at": {
+            "description": "When it was last read whole (RFC 3339), empty before the first read.",
+            "examples": [
+              "2026-12-16T14:05:00Z"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "description": "Its status in Jira at the last read (\"In Progress\").",
+            "examples": [
+              "In Progress"
+            ],
+            "type": "string"
+          },
+          "sync": {
+            "description": "The sync's state: `in_sync`, `conflict`, `failing` or `off`.",
+            "examples": [
+              "in_sync"
+            ],
+            "type": "string"
+          },
+          "url": {
+            "description": "Its address in Jira.",
+            "examples": [
+              "https://acme.atlassian.net/browse/ENG-142"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "url",
+          "children",
+          "sync",
+          "from_jira"
+        ],
+        "type": "object"
+      },
       "EpicSync": {
         "description": "The voyage's sync with a Jira epic.",
         "properties": {
@@ -12470,6 +12585,13 @@
             "$ref": "#/components/schemas/Forecast",
             "description": "Forecast."
           },
+          "from_jira_epic": {
+            "description": "The Jira epic CoderHelm brought this voyage in from (the team's\n\"Bring Jira epics into Voyages\"), kept after an unlink so the epic\nnever comes back as a second voyage. Empty for a voyage a person\nstarted.",
+            "examples": [
+              "ENG-142"
+            ],
+            "type": "string"
+          },
           "goal": {
             "description": "The goal, one or two sentences.",
             "examples": [
@@ -12763,6 +12885,10 @@
             },
             "type": "array"
           },
+          "jira_epics": {
+            "$ref": "#/components/schemas/EpicDiscovery",
+            "description": "Bringing the team's open Jira epics into Voyages: whether it is on,\nreading, done or failing, and why."
+          },
           "voyages": {
             "description": "In priority order.",
             "items": {
@@ -12846,6 +12972,17 @@
               "6 items, 1 re-split, 0 reverted"
             ],
             "type": "string"
+          },
+          "epic": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/EpicLine",
+                "description": "The Jira epic the voyage is synced with, when it is."
+              }
+            ]
           },
           "forecast_sub": {
             "description": "\"8 in 10 by Wed 30 Dec\", \"Target was Thu 31 Dec\".",
@@ -20433,6 +20570,162 @@
           }
         ],
         "summary": "Say a file finished uploading",
+        "tags": [
+          "Voyages"
+        ]
+      }
+    },
+    "/api/voyages/{voyage_id}/start": {
+      "post": {
+        "description": "Starts a voyage that hasn't run yet: one whose breakdown is reviewed, or one CoderHelm brought in from a Jira epic (its issues are the items). From now its items run in order; order rules, gates, the parallel limit and the budget apply. Nothing runs before a person starts it. A running voyage is returned as it is.",
+        "operationId": "startVoyage",
+        "parameters": [
+          {
+            "description": "The voyage id.",
+            "in": "path",
+            "name": "voyage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Note"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Voyage"
+                }
+              }
+            },
+            "description": "The voyage, running.",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No such voyage."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "It started already and stopped, or has no open items."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Over the key's rate limit (`rate_limited`), or, for endpoints that start work, over the team's monthly token limit (`token_limit_reached`).",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Retry-After": {
+                "description": "With `rate_limited`: seconds to wait before trying again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Something failed on CoderHelm's side. Safe to retry reads."
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "plans"
+            ]
+          }
+        ],
+        "summary": "Start a voyage",
         "tags": [
           "Voyages"
         ]

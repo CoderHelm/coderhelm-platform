@@ -402,6 +402,13 @@ fn the_sweep_reads_an_epic_every_fifteen_minutes() {
     assert!(!due(&v, now));
     v.sync.last_synced_at = "2026-12-16T13:51:00Z".into();
     assert!(due(&v, now));
+    v.state = VoyageState::Breakdown;
+    assert!(
+        due(&v, now),
+        "a voyage not started yet follows its epic too"
+    );
+    v.state = VoyageState::Describing;
+    assert!(!due(&v, now), "a voyage still being described isn't read");
     v.state = VoyageState::Archived;
     assert!(!due(&v, now), "an archived voyage isn't read");
 }
