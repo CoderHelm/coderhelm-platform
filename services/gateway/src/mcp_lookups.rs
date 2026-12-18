@@ -1949,6 +1949,8 @@ mod tests {
                 READ_FILE,
                 CODE_SYMBOL,
                 HISTORY,
+                DATA_SOURCES,
+                DATA_QUERY,
                 MAP_OVERVIEW,
                 MAP_FIND,
                 MAP_PART,

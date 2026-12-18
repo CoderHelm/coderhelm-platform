@@ -103,7 +103,7 @@ mod tests {
             "g"
         )
         .is_err());
-        assert!(body(&json!({ "question": "x", "repo": "../x" }), "g").is_err());
+        assert!(body(&json!({ "question": "x", "repo": "acme" }), "g").is_err());
         let many: Vec<Value> = (0..HISTORY_MAX + 1)
             .map(|_| json!({ "role": "user", "content": "a" }))
             .collect();

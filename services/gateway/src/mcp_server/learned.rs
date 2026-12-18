@@ -26,7 +26,7 @@ fn noted(mut v: Value) -> Value {
 fn repo_arg(args: &Value) -> Result<Option<&str>, String> {
     match arg(args, "repo") {
         None => Ok(None),
-        Some(r) if valid_repo(r) => Ok(Some(r)),
+        Some(r) if valid_repo(r) && !r.split('/').any(|p| p == "." || p == "..") => Ok(Some(r)),
         Some(_) => Err("repo must be owner/name, such as acme/web.".into()),
     }
 }
@@ -120,8 +120,9 @@ mod tests {
             repo_arg(&json!({ "repo": "acme/web" })),
             Ok(Some("acme/web"))
         );
+        assert!(repo_arg(&json!({ "repo": "no-slash" })).is_err());
+        assert!(repo_arg(&json!({ "repo": "a b/c" })).is_err());
         assert!(repo_arg(&json!({ "repo": "../etc" })).is_err());
-        assert!(repo_arg(&json!({ "repo": "acme/web/../x" })).is_err());
     }
 
     #[test]

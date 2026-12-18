@@ -3829,7 +3829,9 @@ mod tests {
         // ci_repro_brief, send_evidence, person_review_note, takeover).
         // And the fourteen voyage tools, and ticket readiness and attaching a plan.
         // And where work runs: reading and setting it.
-        assert_eq!(tools.len(), 33 + 4 + 6 + 5 + 14 + 2 + 2);
+        // And what the agents read and the planner (team_instructions,
+        // review_lessons, learned_lessons, ask_planner).
+        assert_eq!(tools.len(), 33 + 4 + 6 + 5 + 14 + 2 + 2 + 4);
         // A knowledge key sees the knowledge tools only.
         let keys = tools_for(true, &BTreeSet::new(), false);
         let names: Vec<&str> = keys["tools"]
@@ -3874,6 +3876,11 @@ mod tests {
                     | "list_skills"
                     | "get_skill"
                     | "where_work_runs"
+                    | "team_instructions"
+                    | "review_lessons"
+                    | "learned_lessons"
+                    | "data_sources"
+                    | "data_query"
             );
             assert_eq!(read_only, want, "{name}");
             assert_eq!(t["annotations"]["destructiveHint"], false, "{name}");
@@ -4440,7 +4447,7 @@ mod tests {
         let all = tools_for(false, &scopes, false);
         assert_eq!(
             all["tools"].as_array().unwrap().len(),
-            26 + 3 + 4 + 7 + 4 + 4 + 4 + 6 + 5 + 14 + 2 + 2
+            26 + 3 + 4 + 7 + 4 + 4 + 4 + 6 + 5 + 14 + 2 + 2 + 4
         );
         assert!(all["tools"]
             .as_array()

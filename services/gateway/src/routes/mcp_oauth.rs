@@ -833,7 +833,8 @@ mod tests {
                 "work:read",
                 "infra:read",
                 "logs:read",
-                "security:read"
+                "security:read",
+                "data:read"
             ])
         );
         let s = server_metadata("https://ch.example.org");
