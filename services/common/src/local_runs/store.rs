@@ -53,6 +53,8 @@ pub struct Tables {
     pub dynamo: Client,
     pub s3: aws_sdk_s3::Client,
     pub settings: String,
+    /// The users table: the team's members (`crate::identity`).
+    pub users: String,
     pub runs: String,
     pub events: String,
     pub bucket: String,
@@ -624,6 +626,27 @@ impl Tables {
             .await
             .map_err(err)?;
         Ok(r.item().map(RunRecord::from_item))
+    }
+
+    /// The member whose Jira identity is Linked to `account`
+    /// (`crate::identity`), as `USER#<id>`; `None` when nobody's is.
+    pub async fn member_of_jira_account(&self, team: &str, account: &str) -> Option<String> {
+        crate::identity::member_of_jira_account(&self.identity(), team, account).await
+    }
+
+    /// The member linked to `account` (`USER#<id>`) and whether that link
+    /// is Linked (`crate::identity`); a Linked one goes first.
+    pub async fn jira_link_of_account(&self, team: &str, account: &str) -> Option<(String, bool)> {
+        crate::identity::link_of_account(&self.identity(), team, account).await
+    }
+
+    /// Where `crate::identity` reads from.
+    pub fn identity(&self) -> crate::identity::Reader<'_> {
+        crate::identity::Reader {
+            dynamo: &self.dynamo,
+            settings: &self.settings,
+            users: &self.users,
+        }
     }
 
     /// Record where a run goes and why.
@@ -1302,6 +1325,19 @@ pub struct RunRecord {
     /// The run's own choice for its follow-ups: `cloud`, `local_once` or
     /// empty.
     pub follow_choice: String,
+    /// Why it codes where it does (`route_why`), from the hand-off.
+    pub route_why: Option<runner_api::machines::WhereWhy>,
+    /// Where someone chose its coding step goes while it planned
+    /// (`route_choice`: `local` or `cloud`), and who (`route_choice_by`).
+    pub route_choice: String,
+    pub route_choice_by: String,
+    /// The ticket's assignee as the run started: the member
+    /// (`route_assignee`), the tracker's account (`route_assignee_account`)
+    /// and the give's one-off route (`route_override`). Present on runs that
+    /// route at the hand-off after their plan.
+    pub route_assignee: Option<String>,
+    pub route_assignee_account: String,
+    pub route_override: String,
 }
 
 impl RunRecord {
@@ -1354,6 +1390,12 @@ impl RunRecord {
             origin_executor: gs(i, "origin_executor"),
             origin_device: gs(i, "origin_device"),
             follow_choice: gs(i, "local_follow_choice"),
+            route_why: runner_api::machines::WhereWhy::parse(&gs(i, "route_why")),
+            route_choice: gs(i, "route_choice"),
+            route_choice_by: gs(i, "route_choice_by"),
+            route_assignee: i.get("route_assignee").and_then(|v| v.as_s().ok()).cloned(),
+            route_assignee_account: gs(i, "route_assignee_account"),
+            route_override: gs(i, "route_override"),
         }
     }
 }

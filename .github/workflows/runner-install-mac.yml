@@ -12,7 +12,7 @@ name: Runner install (macOS)
 # A macOS job inside CI often waited 15 minutes or more for a machine, was
 # cancelled before it ran a step, or took 45 minutes, and CI's verdict waited
 # with it: every merge (the merge queue) and the deploy (deploy.yml reads
-# CI's push run on main, main_ci.py and deploy_gate.py). Here it is never
+# CI's merge-queue run, main_ci.py and deploy_gate.py). Here it is never
 # part of CI's conclusion and never a required check, so a missing or slow
 # macOS machine holds nothing. Its failures stay loud:
 #
@@ -25,7 +25,8 @@ name: Runner install (macOS)
 #
 # Starts its macOS job only when the change touches what the test covers
 # (.github/scripts/install_affected.py --leg macos): on pull requests, on
-# pushes to main (the pushed commits against the previous head) and by hand
+# pushes to main (main's head against the newest commit of main this test
+# passed on, so nothing is skipped when a newer push cancels a run) and by hand
 # (always). The merge queue's commits skip it (merge_group is here so the
 # check reports there under the same name, .github/scripts/check_workflows.py).
 on:
@@ -37,12 +38,14 @@ on:
     types: [checks_requested]
   workflow_dispatch:
 
-# A new push to a pull request cancels the run on its old head; every commit
-# on main keeps its own run, so a covered change is never skipped because a
-# later, uncovered commit replaced its run.
+# A new push to a pull request, or to main, cancels the run on the old head:
+# macOS machines are scarce, and runs for commits main already moved past
+# held them while release work queued. Main's run diffs from the newest
+# commit of main this test passed on, so a covered change in a cancelled
+# run is still tested by the run that replaced it.
 concurrency:
-  group: runner-install-mac-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: runner-install-mac-${{ (github.event_name == 'pull_request' || github.event_name == 'push') && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 permissions:
   contents: read
@@ -55,6 +58,9 @@ jobs:
     name: Changed files (macOS install)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # the newest main commit this test passed on
     outputs:
       run: ${{ steps.diff.outputs.run }}
     steps:
@@ -64,7 +70,9 @@ jobs:
           # The merge commit and its first parent (the base it merged onto).
           fetch-depth: 2
       # A pull request: the merge commit against its base. A push to main:
-      # the new head against the one before the push. By hand: always runs.
+      # the new head against the newest commit of main whose run of this
+      # workflow succeeded (a cancelled run's commits are included), or the
+      # head before the push when that can't be read. By hand: always runs.
       # Any diff that does not work lists no files, and no files runs it.
       - name: Does the change touch what the test covers?
         id: diff
@@ -72,6 +80,8 @@ jobs:
           EVENT: ${{ github.event_name }}
           SHA: ${{ github.sha }}
           BEFORE: ${{ github.event.before }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ "$EVENT" = merge_group ]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -81,9 +91,14 @@ jobs:
           files=""
           if [ "$EVENT" = pull_request ] && git rev-parse --verify -q HEAD^2 >/dev/null; then
             files=$(git diff --name-only HEAD^1 HEAD) || files=""
-          elif [ "$EVENT" = push ] && [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ] \
-            && git fetch --quiet --no-tags --depth=1 origin "$BEFORE"; then
-            files=$(git diff --name-only "$BEFORE" "$SHA") || files=""
+          elif [ "$EVENT" = push ]; then
+            base=$(gh api "repos/$REPO/actions/workflows/runner-install-mac.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // ""' 2>/dev/null) || base=""
+            [[ "$base" =~ ^[0-9a-f]{40}$ ]] || base="$BEFORE"
+            if [ -n "$base" ] && [ "$base" != 0000000000000000000000000000000000000000 ] \
+              && git fetch --quiet --no-tags --depth=1 origin "$base"; then
+              echo "Against $base"
+              files=$(git diff --name-only "$base" "$SHA") || files=""
+            fi
           fi
           run=$(printf '%s\n' "$files" | python3 .github/scripts/install_affected.py --leg macos) || run=true
           [ "$run" = false ] || run=true
@@ -103,6 +118,10 @@ jobs:
     defaults:
       run:
         working-directory: services
+    # actions: write deletes older saves of the build state on main.
+    permissions:
+      actions: write
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -115,6 +134,72 @@ jobs:
           shared-key: install-e2e
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The gateway's test binary, built incrementally from the last
+      # build's state. rust-cache keeps the dependencies but not the
+      # workspace crates (common, runner-api, gateway): a fresh checkout
+      # rebuilds them, and rustc needs about 7 GB for common and 8.5 GB for
+      # the gateway's tests, more than the macOS runner's 7 GB. From
+      # scratch the build swaps for 12 to 30 minutes with the dependency
+      # cache and longer without, for a test that runs in 50 seconds. With
+      # the state, rustc reuses what didn't change and peaks lower. rustc
+      # decides what changed from the source, so an old state costs time,
+      # never a wrong build. The state is saved on main (the newest session
+      # of each crate this build used, .github/scripts/incremental_sessions.py),
+      # or by a pull request that found none; older saves on main are
+      # deleted, so the cache holds one.
+      - name: The workspace crates' last build state
+        id: incremental
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: services/target/debug/incremental
+          key: install-e2e-incremental-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: install-e2e-incremental-${{ runner.os }}-${{ runner.arch }}-
+      - name: Build the install test, incrementally
+        id: incremental-build
+        timeout-minutes: 50
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          set -o pipefail
+          # Every later cargo command in this job builds the same way, so
+          # the test step finds this build fresh.
+          echo "CARGO_INCREMENTAL=1" >> "$GITHUB_ENV"
+          export CARGO_INCREMENTAL=1
+          touch "$RUNNER_TEMP/build-started"
+          build() { cargo test -p gateway --bin gateway --no-run 2>&1 | tee "$RUNNER_TEMP/build.log"; }
+          if ! build; then
+            # A rustc crash on the saved state builds once more without it;
+            # a compile error fails here as it would anyway.
+            grep -q "internal compiler error" "$RUNNER_TEMP/build.log" || exit 1
+            echo "::warning::rustc crashed on the saved build state; building without it"
+            rm -rf target/debug/incremental
+            build
+          fi
+          python3 ../.github/scripts/incremental_sessions.py --since "$RUNNER_TEMP/build-started" target/debug/incremental
+      - name: Save the build state
+        if: >-
+          steps.incremental-build.outcome == 'success' &&
+          (github.ref == 'refs/heads/main' || steps.incremental.outputs.cache-matched-key == '')
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: services/target/debug/incremental
+          key: ${{ steps.incremental.outputs.cache-primary-key }}
+      - name: Delete older build states (main)
+        if: steps.incremental-build.outcome == 'success' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ steps.incremental.outputs.cache-primary-key }}
+          PREFIX: install-e2e-incremental-${{ runner.os }}-${{ runner.arch }}-
+        run: |
+          # Only saves older than this one, so a later run's save stays.
+          # shellcheck disable=SC2016 # $mine is jq's
+          gh cache list -R "$GITHUB_REPOSITORY" --ref refs/heads/main --key "$PREFIX" --limit 100 \
+            --json id,key,createdAt \
+            --jq '(map(select(.key == env.KEY))[0].createdAt) as $mine | .[]
+                  | select($mine != null and .key != env.KEY and .createdAt < $mine) | .id' |
+            while read -r id; do
+              gh cache delete -R "$GITHUB_REPOSITORY" "$id" || true
+            done
       - name: The runner's terminal tests and the install script's tests
         timeout-minutes: 20
         run: |

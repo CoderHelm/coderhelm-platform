@@ -32,6 +32,7 @@ pub mod mcp;
 mod notify_e2e;
 #[cfg(test)]
 pub mod openapi;
+pub mod placement;
 pub mod review_rules;
 pub mod runner;
 pub mod session;
@@ -190,6 +191,7 @@ pub fn tables(state: &AppState) -> Tables {
         dynamo: state.dynamo.clone(),
         s3: state.s3.clone(),
         settings: state.config.settings_table_name.clone(),
+        users: state.config.users_table_name.clone(),
         runs: state.config.runs_table_name.clone(),
         events: state.config.events_table_name.clone(),
         bucket: state.config.bucket_name.clone(),

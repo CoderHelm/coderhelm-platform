@@ -411,16 +411,24 @@ async fn another_persons_proof_never_moves() {
 
 #[test]
 fn the_pure_rules() {
-    assert_eq!(fl::check_own("dana", "dana"), fl::OwnLink::Proven);
-    assert_eq!(fl::check_own("USER#dana", "dana"), fl::OwnLink::Proven);
-    assert_eq!(fl::check_own("dana", ""), fl::OwnLink::Reclaim);
-    assert_eq!(fl::check_own("dana", "mara"), fl::OwnLink::Held);
-    assert_eq!(fl::pick_holds(false, false, false, true), Ok(()));
-    assert_eq!(fl::pick_holds(false, true, false, false), Ok(()));
-    assert_eq!(fl::pick_holds(true, true, false, true), Err(Why::Flagged));
-    assert_eq!(fl::pick_holds(false, true, true, true), Err(Why::Contested));
     assert_eq!(
-        fl::pick_holds(false, false, false, false),
+        common::identity::pick_holds(false, false, false, true),
+        Ok(())
+    );
+    assert_eq!(
+        common::identity::pick_holds(false, true, false, false),
+        Ok(())
+    );
+    assert_eq!(
+        common::identity::pick_holds(true, true, false, true),
+        Err(Why::Flagged)
+    );
+    assert_eq!(
+        common::identity::pick_holds(false, true, true, true),
+        Err(Why::Contested)
+    );
+    assert_eq!(
+        common::identity::pick_holds(false, false, false, false),
         Err(Why::NamesDiffer)
     );
     let v = fl::needs_proof(&Proof::None, None, true);

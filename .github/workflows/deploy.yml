@@ -1,40 +1,38 @@
 name: Deploy
 
-# Deploys follow merges: when CI finishes on a commit of main (workflow_run),
-# this deploys that commit if CI passed on it and it is still main's head.
-# A burst of merges deploys once, the newest head: the run for an older
-# commit sees main moved on and skips, and the newer commit's CI run starts
-# its deploy. GitHub drops scheduled runs often, so the 10-minute schedule
-# is only the fallback; it deploys main's head when that is not deployed
-# yet. `workflow_dispatch` is the on-demand escape hatch (always deploys,
-# once CI passed on the commit). The gate decides
-# (.github/scripts/deploy_gate.py) and skips when main's head is already
-# deployed, so idle windows and repeated triggers cost nothing.
+# Deploys follow merges. Every commit of main lands through GitHub's merge
+# queue, whose CI run tested exactly that commit in full and built and
+# attested its Lambdas (ci.yml, merge_group, job "lambdas"). The push of the
+# commit to main starts this run, which ships that same commit: the gate
+# reads the queue run's verdict for it (.github/scripts/main_ci.py), the
+# build job takes the queue run's attested build of it
+# (.github/scripts/rust-build-reuse.sh), and CDK deploys. Nothing is tested
+# or compiled twice. A burst of merges deploys the newest head: the run for
+# an older commit sees main moved on and skips. GitHub drops runs now and
+# then, so the 10-minute schedule is only the fallback; it deploys main's
+# head when that is not deployed yet. `workflow_dispatch` is the on-demand
+# escape hatch (always deploys, once CI passed on the commit). The gate
+# decides (.github/scripts/deploy_gate.py) and skips when main's head is
+# already deployed, so idle windows and repeated triggers cost nothing.
 #
-# workflow_run runs this file as it is on main, on main's head, with this
-# repository's secrets. It acts only on CI's push run on main of this
-# repository (a fork's pull request from a branch named main is ignored),
-# reads nothing from the triggering run but its verdict, and checks out
-# main's head, never the triggering run's commit or artifacts
-# (.github/scripts/check_workflows.py enforces this).
-#
-# A commit of main ships only when CI passed on that very commit: its push
-# run on main, which tests the merged result (.github/scripts/main_ci.py).
-# The gate waits for that run while it is still going; a red main fails the
-# gate, so nothing is built or deployed, the run is not a successful deploy,
+# A commit of main ships only when CI's merge-queue run on that very commit
+# passed. A commit that reached main without the queue (an administrator's
+# bypass) has no such run: the gate fails, nothing is built or deployed,
 # and the self-host releases (which ship only commits this workflow
-# deployed) refuse it too. The next merge to main that passes CI ships.
+# deployed) refuse it too. The next merge through the queue, tested on top
+# of it, ships both.
 #
-# The hosted deploy never waits on self-host releases. After a deploy that
-# shipped something, it starts a beta of main's head (the "beta" job below;
-# auto-release.yml cuts at most one per gap, and its nightly run is the
-# fallback); promotion to stable runs on its own. Run this by hand with
-# "stable release" for an urgent fix: after the deploy, the deployed commit
-# is released to the stable channel right away.
+# After the deploy, the same run cuts the self-host release of exactly the
+# commit it deployed (auto-release.yml, called, so the release's signature
+# names that commit even when main moved on since): a beta (mode
+# beta-after-deploy: at most one per BETA_GAP_HOURS there; a skip for the
+# gap starts the waiter), or, run by hand with "stable release" for an
+# urgent fix, a stable release. Re-running that release's "Plan the
+# releases" job in a finished run is how a person asks for a beta of that
+# deployed commit later, gap or not (auto-release.yml by hand, mode beta
+# with "commit", does it for you).
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
+  push:
     branches: [main]
   schedule:
     - cron: "*/10 * * * *"
@@ -50,7 +48,9 @@ on:
 # cancelled CDK deploy can leave a half-applied stack. A run that fires mid-deploy
 # queues; GitHub keeps one queued run per group and cancels an older queued one,
 # so a burst of triggers leaves one live deploy and one queued run, which by the
-# time it runs sees nothing new and skips.
+# time it runs sees nothing new and skips, or deploys the newest head. The
+# self-host release in the run holds the group too, so deploys and their
+# releases never overlap or land out of order.
 concurrency:
   group: deploy
   cancel-in-progress: false
@@ -62,16 +62,9 @@ env:
 jobs:
   gate:
     name: Gate (batch window)
-    # On workflow_run, only CI's push run on main of this repository counts
-    # (a fork's pull request from its own branch named main also matches
-    # `branches: [main]`). The gate decides on its verdict and commit.
-    if: >-
-      github.event_name != 'workflow_run' ||
-      (github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_branch == 'main' &&
-      github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
-    # CI on main takes about twenty minutes; the gate waits up to an hour.
+    # The queue run has passed its required checks when main moves; the rest
+    # of the run finishes within minutes. The gate waits up to an hour.
     timeout-minutes: 75
     permissions:
       actions: read
@@ -79,7 +72,8 @@ jobs:
     outputs:
       changed: ${{ steps.g.outputs.changed }}
     steps:
-      # main's head (github.sha on every trigger), never the triggering run's.
+      # The commit this run is on (github.sha): the pushed commit, or main's
+      # head on the schedule and by hand.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -90,14 +84,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           SHA: ${{ github.sha }}
-          RUN_EVENT: ${{ github.event.workflow_run.event }}
-          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
-          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
         run: python3 .github/scripts/deploy_gate.py
-      # CI's push run on exactly this commit, the merged result, passed.
-      # Still running: wait for it. Red, or no verdict within the hour: the
-      # gate fails and nothing is built or deployed (main_ci.py).
+      # CI's merge-queue run on exactly this commit, the merged result,
+      # passed. Still running: wait for it. Red, absent (the commit bypassed
+      # the queue), or no verdict within the hour: the gate fails and nothing
+      # is built or deployed (main_ci.py).
       - name: CI passed on this commit of main
         if: steps.g.outputs.changed == 'true'
         env:
@@ -105,21 +96,28 @@ jobs:
           COMMIT: ${{ github.sha }}
         run: python3 .github/scripts/main_ci.py "$COMMIT" --wait 3600
 
-  # The Rust Lambdas, built once per change to what they're built from: a
-  # deploy whose Rust inputs (scripts/rust-inputs.mjs) match an earlier
-  # successful deploy of main reuses that build after checking its sha256
-  # (.github/scripts/rust-build-reuse.sh); anything else builds. Either way
-  # the run uploads "rust-build" (the zips and rust-build.json), which the
-  # self-host release of this commit reuses the same way (release.yml).
+  # The Rust Lambdas are built once, in the merge queue: CI's queue run for
+  # this very commit built them with scripts/rust-build.sh and attested each
+  # zip (ci.yml, job "lambdas"). This job takes that build after checking
+  # the run (ci.yml, a queue branch of main, succeeded), the manifest (this
+  # commit, these Rust inputs: scripts/rust-inputs.mjs), each zip's sha256
+  # and its attestation (signed by ci.yml for this commit on a queue branch
+  # of main) (.github/scripts/rust-build-reuse.sh). A commit with no queue
+  # build (it expired, or this run is on the schedule or by hand on a commit
+  # whose build is gone) takes an earlier deploy's checked build of the same
+  # inputs, or builds. Either way the run uploads "rust-build" (the zips and
+  # rust-build.json), which the self-host release of this commit reuses the
+  # same way (release.yml).
   build:
     name: Build Rust (workspace)
     needs: [gate]
-    # Skipped with the gate: a workflow_run that is not CI's push run on main.
+    # Skipped with the gate: nothing new to deploy.
     if: success() && needs.gate.outputs.changed == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      actions: read # an earlier deploy's build
+      actions: read # the queue run's build, or an earlier deploy's
+      attestations: read # the queue build's attestations
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -128,32 +126,21 @@ jobs:
         name: What the Lambdas are built from
         run: echo "digest=$(node scripts/rust-inputs.mjs)" >> "$GITHUB_OUTPUT"
       - id: reuse
-        name: An earlier deploy built the same inputs
+        name: The merge queue built this commit
         env:
           GH_TOKEN: ${{ github.token }}
           INPUTS: ${{ steps.inputs.outputs.digest }}
-        run: bash .github/scripts/rust-build-reuse.sh deploy rust-build "$INPUTS" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        run: bash .github/scripts/rust-build-reuse.sh deploy rust-build "$INPUTS" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/lambda-toolchain
         if: steps.reuse.outputs.hit != 'true'
-        with:
-          targets: aarch64-unknown-linux-musl
-      # Cache ~/.cargo/registry + services/target in one hit for both crates
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.reuse.outputs.hit != 'true'
         with:
           workspaces: services
+          shared-key: lambdas
           cache-on-failure: true
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        if: steps.reuse.outputs.hit != 'true'
-        # A fixed version: "latest" reads ziglang.org's version index on every
-        # run, and a bad copy of that index fails the build.
-        with:
-          version: 0.17.0
-      - name: Install cargo-zigbuild
-        if: steps.reuse.outputs.hit != 'true'
-        run: pip3 install --retries 3 --timeout 60 cargo-zigbuild==0.24.0
-      # The same build the release runs: gateway + worker in one invocation.
-      - name: Build workspace
+      # The same build the queue runs: gateway + worker.
+      - name: Build the Lambdas
         if: steps.reuse.outputs.hit != 'true'
         run: bash scripts/rust-build.sh rust-build
       - name: The build's manifest
@@ -162,8 +149,10 @@ jobs:
           HIT: ${{ steps.reuse.outputs.hit }}
           BUILT_AT: ${{ steps.reuse.outputs.built_at }}
           BUILD_RUN: ${{ steps.reuse.outputs.build_run }}
+          FROM: ${{ steps.reuse.outputs.from }}
         run: |
-          if [ "$HIT" != true ]; then BUILT_AT=$GITHUB_SHA; BUILD_RUN=$GITHUB_RUN_ID; fi
+          if [ "$HIT" != true ]; then BUILT_AT=$GITHUB_SHA; BUILD_RUN=$GITHUB_RUN_ID; FROM=this-run; fi
+          echo "Lambdas: from $FROM, compiled in run $BUILD_RUN at $BUILT_AT"
           jq -n --arg inputs "$INPUTS" --arg commit "$GITHUB_SHA" --arg built_at "$BUILT_AT" --arg build_run "$BUILD_RUN" \
             --arg gw "$(sha256sum rust-build/gateway.zip | cut -d' ' -f1)" --arg wk "$(sha256sum rust-build/worker.zip | cut -d' ' -f1)" \
             '{inputs: $inputs, commit: $commit, built_at: $built_at, build_run: $build_run, files: {"gateway.zip": $gw, "worker.zip": $wk}}' > rust-build/rust-build.json
@@ -245,52 +234,35 @@ jobs:
           echo "::error::The gateway at $GATEWAY_URL did not answer POST /mcp with 401 within two minutes of the deploy (last answer: ${code:-nothing}). Read its CloudWatch logs for the cold start error."
           exit 1
 
-  # Run by hand with "stable release": a stable self-host release of exactly
-  # the commit it deployed (.github/workflows/auto-release.yml), in this same
-  # run, so a merge to main during the deploy never skips or changes the
-  # release. That workflow plans, skips when nothing self-hosted installs run
-  # changed or a later commit is already released, and checks again that it
-  # runs on main for a commit this workflow deployed.
+  # The self-host release of exactly the commit this run deployed
+  # (.github/workflows/auto-release.yml), called, in this same run: its
+  # signature names this run's commit, so a merge to main during the deploy
+  # never skips or changes the release. A deploy that shipped something
+  # cuts a beta (mode beta-after-deploy: none when the newest release is
+  # under BETA_GAP_HOURS old; that run then starts the waiter, which cuts it
+  # when the gap ends). Run by hand with "stable release": a stable release
+  # instead, right away. That workflow plans, skips when nothing
+  # self-hosted installs run changed or a later commit is already released,
+  # and checks again that it runs on main for a commit this workflow
+  # deployed. Re-running its "Plan the releases" job later, in a finished
+  # run, is a person asking for a beta of this commit: it is cut without
+  # the gap (auto-release.yml, mode beta with "commit", does this for you).
   release:
     name: Self-host release
     needs: [gate, deploy]
     # Skipped with deploy: nothing is released without one.
-    if: success() && needs.gate.outputs.changed == 'true' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.stable_release
+    if: success() && needs.gate.outputs.changed == 'true' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/auto-release.yml
     permissions:
       contents: write # the tag and the release notes
       id-token: write # the keyless signature and the AWS roles
       attestations: write # GitHub's attestation of the tag statement
-      actions: write # the deploy's job results; start release.yml on the tag
+      actions: write # the deploy's job results; start release.yml on the tag; start the gap's waiter
       pull-requests: read # the notes
       issues: read # the plan job asks for it (open release-blocker issues hold a promotion)
       checks: read # the Release run's failed jobs' annotations (a lost runner is run again once)
     with:
       commit: ${{ github.sha }}
+      mode: ${{ (github.event_name == 'workflow_dispatch' && inputs.stable_release) && 'stable' || 'beta-after-deploy' }}
     secrets:
       AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
-
-  # Every other successful deploy of main starts a beta of main's head
-  # (auto-release.yml, mode beta-after-deploy), so merged work reaches the
-  # beta channel without waiting for the nightly. That run releases only a
-  # deployed head CI passed on, skips when nothing that ships changed, and
-  # cuts at most one beta per gap (BETA_GAP_HOURS there), so a burst of
-  # deploys makes one; the next deploy after the gap, or the nightly,
-  # releases what waited. Promotion to stable is unchanged. It is started,
-  # not called: this run (and the deploy lock) ends now, and the release
-  # reuses this deploy's build once this run has succeeded.
-  beta:
-    name: Start the beta
-    needs: [gate, deploy]
-    # Skipped with deploy: no beta without one. A run by hand with "stable
-    # release" releases to stable above instead.
-    if: success() && needs.gate.outputs.changed == 'true' && github.ref == 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && inputs.stable_release)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      actions: write # start auto-release.yml
-    steps:
-      - name: Start a beta of the deployed head
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh workflow run auto-release.yml -R "$GITHUB_REPOSITORY" --ref main -f mode=beta-after-deploy
