@@ -4750,6 +4750,12 @@ pub async fn get_jira_config(
         })
         .collect();
 
+    // "Bring Jira epics into Voyages": on unless an admin turned it off.
+    let epics_to_voyages = config_item
+        .as_ref()
+        .map(crate::voyage_api::epic_discover::setting_on)
+        .unwrap_or(true);
+
     Ok(Json(json!({
         "default_project": default_project,
         "trigger_label": trigger_label,
@@ -4758,6 +4764,7 @@ pub async fn get_jira_config(
         "add_comment_url": add_comment_url,
         "site_url": site_url,
         "projects": projects,
+        "epics_to_voyages": epics_to_voyages,
     })))
 }
 
@@ -4803,6 +4810,29 @@ pub async fn update_jira_config(
         error!("Failed to update Jira config: {e}");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
+
+    // "Bring Jira epics into Voyages". Turning it on reads the epics now;
+    // turning it off makes nothing more and removes nothing.
+    if let Some(on) = body.get("epics_to_voyages").and_then(|v| v.as_bool()) {
+        state
+            .dynamo
+            .update_item()
+            .table_name(&state.config.jira_config_table_name)
+            .key("pk", attr_s(&claims.team_id))
+            .key("sk", attr_s("JIRA#config"))
+            .update_expression("SET epics_to_voyages = :on")
+            .expression_attribute_values(":on", AttributeValue::Bool(on))
+            .send()
+            .await
+            .map_err(|e| {
+                error!("Failed to update Jira epics setting: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+        if on {
+            crate::voyage_api::epic_discover::turned_on(&state, &claims.team_id).await;
+        }
+        info!(team_id = %claims.team_id, on, "Bring Jira epics into Voyages");
+    }
 
     info!(team_id = %claims.team_id, "Updated Jira config");
     Ok(StatusCode::NO_CONTENT)

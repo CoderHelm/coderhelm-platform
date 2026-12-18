@@ -695,6 +695,33 @@ impl ForgeJira {
         self.op(op).await.map(|_| ())
     }
 
+    /// One page of the open epics in `projects`, oldest first, and the next
+    /// page's token (`epics` operation).
+    pub async fn epics(
+        &self,
+        projects: &[String],
+        page: Option<&str>,
+    ) -> Result<(Vec<super::epic_discover::OpenEpic>, Option<String>), TrackerError> {
+        let mut op = json!({ "op": "epics", "projects": projects });
+        if let Some(p) = page {
+            op["page"] = json!(p);
+        }
+        let v = self.op(op).await?;
+        let list = v["epics"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(super::epic_discover::open_epic_of)
+            .collect();
+        Ok((
+            list,
+            v["next"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        ))
+    }
+
     /// Adds a comment (`comment` operation).
     pub async fn comment(&self, key: &str, text: &str) -> Result<(), TrackerError> {
         self.op(json!({ "op": "comment", "key": key, "text": super::cut(text, 4000) }))
@@ -747,6 +774,8 @@ pub mod fake {
         pub transitions: Option<Value>,
         /// The project is archived.
         pub archived: bool,
+        /// `epics` pages from this position on are refused with a 429.
+        pub epics_refused_from: Option<usize>,
     }
 
     impl State {
@@ -812,7 +841,7 @@ pub mod fake {
             }
             let epic_op = matches!(
                 name.as_str(),
-                "epic" | "children" | "issues" | "edit" | "comment"
+                "epic" | "children" | "issues" | "edit" | "comment" | "epics"
             );
             if s.no_epic_ops && epic_op {
                 return answer(
@@ -870,6 +899,67 @@ pub mod fake {
                     answer(
                         200,
                         json!({ "voyage": 1, "ok": true, "issues": page, "next": next }),
+                    )
+                }
+                "epics" => {
+                    // The open epics of the projects, oldest (by key number)
+                    // first, a page at a time.
+                    let projects: Vec<String> = op["projects"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|k| k.as_str().map(str::to_string))
+                        .collect();
+                    let size = if s.page_size == 0 { 100 } else { s.page_size };
+                    let start: usize = op["page"]
+                        .as_str()
+                        .and_then(|p| p.parse().ok())
+                        .unwrap_or(0);
+                    if s.epics_refused_from.is_some_and(|n| start >= n) {
+                        return answer(
+                            200,
+                            json!({ "voyage": 1, "ok": false, "status": 429, "reason": "Rate limited", "retry_after": 30 }),
+                        );
+                    }
+                    let num = |i: &Value| {
+                        i["key"]
+                            .as_str()
+                            .and_then(|k| k.rsplit('-').next())
+                            .and_then(|n| n.parse::<u64>().ok())
+                            .unwrap_or(0)
+                    };
+                    let mut open: Vec<Value> = s
+                        .issues
+                        .iter()
+                        .filter(|i| i["hierarchy"].as_i64().unwrap_or(0) >= 1)
+                        .filter(|i| i["category"] != "done")
+                        .filter(|i| {
+                            let p = i["key"]
+                                .as_str()
+                                .unwrap_or("")
+                                .split('-')
+                                .next()
+                                .unwrap_or("");
+                            projects.iter().any(|x| x == p)
+                        })
+                        .filter(|i| !s.hidden.iter().any(|h| i["key"] == h.as_str()))
+                        .cloned()
+                        .collect();
+                    open.sort_by_key(num);
+                    let page: Vec<Value> = open
+                        .iter()
+                        .skip(start)
+                        .take(size)
+                        .map(|i| {
+                            let key = i["key"].as_str().unwrap_or("");
+                            json!({ "key": key, "summary": i["summary"], "status": i["status"], "category": i["category"],
+                                "project": key.split('-').next().unwrap_or(""), "hierarchy": 1 })
+                        })
+                        .collect();
+                    let next = (start + size < open.len()).then(|| (start + size).to_string());
+                    answer(
+                        200,
+                        json!({ "voyage": 1, "ok": true, "epics": page, "next": next }),
                     )
                 }
                 "issues" => {
