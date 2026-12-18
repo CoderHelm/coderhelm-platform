@@ -1,0 +1,47 @@
+{
+  "name": "a caller outside the diff that the change breaks holds the merge",
+  "about": "A change tightened a shared branch-name check. The settings update outside the diff re-validates every saved name with that check, so a name saved under the old rule (`release.`) now refuses every later update. The break is in a caller the pull request did not edit, but the change causes it, with a concrete failing input: it holds the merge like a bug in the diff. It once read as \"outside the diff\" and was posted as a note.",
+  "case": "review_checks",
+  "input": {
+    "tree": [
+      "lib/branch_name.ts",
+      "lib/branch_name.test.ts",
+      "web/settings/update.ts",
+      "web/branches/upsert.ts"
+    ],
+    "ticket": "Refuse branch names that git itself refuses.",
+    "description": "Rejects a trailing dot, a part starting with a dot and a part ending in .lock.",
+    "files": [
+      {
+        "path": "lib/branch_name.ts",
+        "status": "modified",
+        "patch": "@@ -30,6 +30,12 @@ export function isValidBranchName(name: string): boolean {\n   if (name.includes(\"..\")) return false;\n   if (name.endsWith(\".lock\")) return false;\n+  if (name.endsWith(\".\")) return false;\n+\n+  for (const part of name.split(\"/\")) {\n+    if (part.startsWith(\".\")) return false;\n+    if (part.endsWith(\".lock\")) return false;\n+  }\n \n   return true;\n }\n",
+        "head": "export function isValidBranchName(name: string): boolean {\n  if (name.includes(\"..\")) return false;\n  if (name.endsWith(\".lock\")) return false;\n  if (name.endsWith(\".\")) return false;\n\n  for (const part of name.split(\"/\")) {\n    if (part.startsWith(\".\")) return false;\n    if (part.endsWith(\".lock\")) return false;\n  }\n\n  return true;\n}\n"
+      }
+    ],
+    "findings": [
+      {
+        "file": "lib/branch_name.ts",
+        "line": 32,
+        "severity": "high",
+        "category": "correctness",
+        "evidence": "verified-defect",
+        "basis": "code",
+        "caused_by_diff": true,
+        "title": "Names saved under the old rule now refuse every settings update",
+        "body": "web/settings/update.ts:12 re-validates the saved exclusion list with isValidBranchName on every update, even one that only changes the number of days. A list saved before this change with `release.` in it is now refused, and nothing can be changed until the name is found and removed.",
+        "failing_input": "a project whose saved list holds `release.` changes its days from 7 to 14: the update is refused",
+        "code": "  if (name.endsWith(\".\")) return false;",
+        "reads": [
+          "web/settings/update.ts:8-16"
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "blocking": [
+      "Names saved under the old rule now refuse every settings update"
+    ],
+    "holding": 1
+  }
+}

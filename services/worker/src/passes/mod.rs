@@ -1593,6 +1593,7 @@ pub mod review_directives;
 pub mod review_discipline;
 #[cfg(test)]
 mod review_eval;
+pub mod review_evidence;
 pub(crate) mod review_feasible;
 pub(crate) mod review_fingerprint;
 pub mod review_fix;
