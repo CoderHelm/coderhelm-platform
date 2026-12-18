@@ -28,8 +28,11 @@ pub struct Machine<'a> {
     pub folder: &'a dyn Fn(&str) -> Result<String, String>,
     /// Asks the OS to allow notifications while the person looks, writing
     /// what happened. None where there's nothing to ask.
-    pub ask_os: Option<&'a mut dyn FnMut(&mut dyn Write)>,
+    pub ask_os: Option<AskOs<'a>>,
 }
+
+/// Asks the OS about notifications, writing what happened.
+pub type AskOs<'a> = &'a mut dyn FnMut(&mut dyn Write);
 
 /// How setup ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1012,7 +1015,7 @@ mod tests {
         };
         assert!(r.is_ok());
         let mut fin = screen_of(&String::from_utf8_lossy(&buf.borrow()));
-        fin.push_str("\n");
+        fin.push('\n');
         fin.push_str(&crate::repos_cli::summary(
             &s.result(),
             "https://app.coderhelm.example/machine/settings?id=dev_1",
