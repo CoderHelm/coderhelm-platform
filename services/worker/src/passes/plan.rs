@@ -1409,7 +1409,7 @@ Then the ```fix_location.json block described above."#,
                             return Err(format!(
                                 "The planner stopped only on questions the stop rules refuse, \
                                  even after it was sent back to plan: {}",
-                                s.notes().join(" ")
+                                s.person_notes().join(" ")
                             )
                             .into());
                         }
@@ -2271,7 +2271,7 @@ fn stop_on_findings(files: &mut PlanResult, s: &common::stop_rules::screen::Scre
     files.tasks = format!(
         "{} {}",
         super::fix_location::NO_CODE_CHANGE,
-        s.notes().join(" ")
+        s.person_notes().join(" ")
     );
     true
 }

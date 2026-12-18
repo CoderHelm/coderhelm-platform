@@ -989,13 +989,43 @@ pub fn person_action(why: HumanOnly) -> String {
     }
 }
 
+/// Whether an error is GitHub refusing the CoderHelm GitHub app: only then
+/// is the app's access a person's step.
+pub fn github_refused(detail: &str) -> bool {
+    let t = detail.to_lowercase();
+    [
+        "github",
+        "resource not accessible by integration",
+        "repository access",
+        "turn the repository on",
+        "app isn't installed",
+        "the app wasn't granted",
+        "the app lacks",
+    ]
+    .iter()
+    .any(|m| t.contains(m))
+}
+
+/// [`person_action`] for a wait whose error reads `detail`: missing access
+/// that isn't GitHub's names the access the error names, never the GitHub
+/// app's settings.
+pub fn person_action_for(why: HumanOnly, detail: &str) -> String {
+    if why == HumanOnly::MissingAccess && !github_refused(detail) {
+        return crate::run_wake::by_comment(
+            "Give CoderHelm the access the error below names, or attach what it needed to the \
+             ticket",
+        );
+    }
+    person_action(why)
+}
+
 fn needs_person(c: &Classified) -> NeedsYou {
     let why = c.person.unwrap_or(HumanOnly::Unrepaired);
     // A push the gate stopped for a secret: the person checks the line.
     let action = if crate::push_gate::outgoing::stopped_in(&c.plain).is_some() {
         crate::push_gate::outgoing::stop_action()
     } else {
-        person_action(why)
+        person_action_for(why, &c.plain)
     };
     NeedsYou {
         kind: c.kind,
@@ -1084,6 +1114,25 @@ pub enum Ending {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_github_apps_words_are_only_for_githubs_refusal() {
+        let aws = person_action_for(
+            HumanOnly::MissingAccess,
+            "No access to the gateway's routes from the team's AWS role.",
+        );
+        assert!(!aws.contains("GitHub"), "{aws}");
+        assert!(aws.contains("the access the error below names"), "{aws}");
+        let gh = person_action_for(
+            HumanOnly::MissingAccess,
+            "GitHub refused it (HTTP 403): Resource not accessible by integration.",
+        );
+        assert!(gh.contains("CoderHelm GitHub app"), "{gh}");
+        assert_eq!(
+            person_action_for(HumanOnly::ProductDecision, "anything"),
+            person_action(HumanOnly::ProductDecision)
+        );
+    }
 
     const INCIDENT: &str = "HTTP status client error (404 Not Found) for url \
         (https://api.github.com/repos/acme/infra-live/compare/main...coderhelm/tk-1-web-api): \

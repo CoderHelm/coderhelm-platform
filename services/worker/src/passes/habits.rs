@@ -710,7 +710,7 @@ pub fn question_line(q: &EarlyQuestion) -> String {
     let question = q.question.trim();
     let mark = if question.ends_with('?') { "" } else { "?" };
     let mut s = format!(
-        "{question}{mark} Proposed default: {}. I am building the default now; a different answer changes it",
+        "{question}{mark} Proposed default: {}. Without an answer CoderHelm builds the default; a different answer changes it",
         q.default.trim().trim_end_matches('.')
     );
     let deps: Vec<&str> = q
@@ -1280,7 +1280,7 @@ mod tests {
         assert_eq!(d.questions[0], "Which currency?");
         assert_eq!(
             d.questions[1],
-            "Round half up or half even? Proposed default: half up, as the invoice module does. I am building the default now; a different answer changes it in src/cart/total.ts."
+            "Round half up or half even? Proposed default: half up, as the invoice module does. Without an answer CoderHelm builds the default; a different answer changes it in src/cart/total.ts."
         );
         // The line is fit to ask: it names what was considered and recommended.
         let asked = common::run_questions::from_lines(&d.questions);
