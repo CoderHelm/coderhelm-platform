@@ -113,7 +113,7 @@ impl Ports for Fake {
         it.status_line = line.to_string();
         Ok(())
     }
-    async fn claim_start(&self, _: &str, _: &str, item_id: &str) -> bool {
+    async fn claim_start(&self, _: &str, _: &str, item_id: &str, at: &str) -> bool {
         if self.taken.lock().unwrap().iter().any(|t| t == item_id) {
             return false;
         }
@@ -125,6 +125,7 @@ impl Ports for Fake {
             return false;
         }
         it.state = ItemState::Running;
+        it.started_at = at.to_string();
         true
     }
     async fn save_milestone(&self, _: &str, _: &str, m: &Milestone) -> Result<(), String> {
@@ -714,4 +715,60 @@ async fn a_pass_never_undoes_an_answer_given_while_it_ran() {
         common::voyage::Accept::Accepted,
         "the held item's line is set on the item as it is now"
     );
+}
+
+#[tokio::test]
+async fn a_start_that_never_became_a_run_is_said_after_two_hours() {
+    let f = Fake::with(three_in_order());
+    advance(&f, "acme", &Trigger::Auto, NOW).await;
+    assert_eq!(f.item("a").state, ItemState::Running);
+    assert_eq!(f.item("a").started_at, iso(NOW));
+    // An hour on, it may still begin.
+    advance(&f, "acme", &Trigger::Auto, NOW + 3600).await;
+    assert_eq!(f.item("a").state, ItemState::Running);
+    // Two hours on with no run: stuck, saying why, and the owner is told.
+    advance(&f, "acme", &Trigger::Auto, NOW + 2 * 3600 + 60).await;
+    let a = f.item("a");
+    assert_eq!(a.state, ItemState::Stuck);
+    assert_eq!(
+        a.status_line,
+        "No run began within 2 hours of its start. Start it again, or give it to a person."
+    );
+    assert!(f
+        .told
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|t| t.contains("ACME-512 is stuck")));
+}
+
+#[tokio::test]
+async fn the_sweep_finds_teams_on_every_page_of_the_scan() {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    // 120 pages (a scan reads 1 MB a page, filtered: many pages can be empty).
+    let pages = 120;
+    let teams = all_pages(|start| async move {
+        let n: usize = start
+            .and_then(|k| {
+                k.get("n")
+                    .and_then(|v| v.as_n().ok())
+                    .and_then(|n| n.parse().ok())
+            })
+            .unwrap_or(0);
+        let pks = if n % 40 == 39 {
+            vec![format!("TEAM#t{n}")]
+        } else {
+            vec![]
+        };
+        let next = (n + 1 < pages).then(|| {
+            std::collections::HashMap::from([(
+                "n".to_string(),
+                AttributeValue::N((n + 1).to_string()),
+            )])
+        });
+        Ok((pks, next))
+    })
+    .await
+    .unwrap();
+    assert_eq!(teams, ["TEAM#t119", "TEAM#t39", "TEAM#t79"]);
 }

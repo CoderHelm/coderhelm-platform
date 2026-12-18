@@ -119,6 +119,12 @@ pub fn start(v: &mut Voyage, note: &str, now: &str) -> Result<Applied, Refused> 
             ))
         }
     }
+    if v.sync.epic_closed && v.settings.tracker.jira_epic.is_some() {
+        return Err(Refused::Conflict(format!(
+            "The epic {} is closed in Jira. Reopen it there, or stop syncing with it in the voyage's settings, to start the voyage.",
+            v.sync.parent_key
+        )));
+    }
     let open = v
         .items
         .iter()

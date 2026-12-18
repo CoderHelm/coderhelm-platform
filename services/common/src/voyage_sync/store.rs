@@ -89,6 +89,23 @@ pub trait VoyageRows: Send + Sync {
         settings: &Settings,
     ) -> Result<(), String>;
     async fn save_sync(&self, team: &str, voyage_id: &str, sync: &SyncState) -> Result<(), String>;
+    /// Changes one item as the store has it now (revision-checked where the
+    /// store keeps revisions), never a copy read earlier. `false` when the
+    /// item isn't there.
+    async fn update_item(
+        &self,
+        team: &str,
+        voyage_id: &str,
+        item_id: &str,
+        f: &(dyn for<'x> Fn(&'x mut Item) + Send + Sync),
+    ) -> Result<bool, String>;
+    /// Changes the voyage's sync state as the store has it now.
+    async fn update_sync(
+        &self,
+        team: &str,
+        voyage_id: &str,
+        f: &(dyn for<'x> Fn(&'x mut SyncState) + Send + Sync),
+    ) -> Result<(), String>;
     /// The item's key becomes `new_key`; its old key is kept as an alias and
     /// its order rules are re-keyed (`order_rules::sync_source`).
     async fn rekey(
@@ -264,6 +281,38 @@ impl VoyageRows for MemStore {
             .get_mut(&(team.to_string(), voyage_id.to_string()))
             .ok_or("no such voyage")?;
         v.sync = sync.clone();
+        Ok(())
+    }
+    async fn update_item(
+        &self,
+        team: &str,
+        voyage_id: &str,
+        item_id: &str,
+        f: &(dyn for<'x> Fn(&'x mut Item) + Send + Sync),
+    ) -> Result<bool, String> {
+        let mut m = lock(&self.voyages);
+        let v = m
+            .get_mut(&(team.to_string(), voyage_id.to_string()))
+            .ok_or("no such voyage")?;
+        Ok(match v.items.iter_mut().find(|i| i.id == item_id) {
+            Some(i) => {
+                f(i);
+                true
+            }
+            None => false,
+        })
+    }
+    async fn update_sync(
+        &self,
+        team: &str,
+        voyage_id: &str,
+        f: &(dyn for<'x> Fn(&'x mut SyncState) + Send + Sync),
+    ) -> Result<(), String> {
+        let mut m = lock(&self.voyages);
+        let v = m
+            .get_mut(&(team.to_string(), voyage_id.to_string()))
+            .ok_or("no such voyage")?;
+        f(&mut v.sync);
         Ok(())
     }
     async fn rekey(
@@ -515,6 +564,38 @@ impl VoyageRows for StoreRows {
         .await
         .map(|_| ())
         .map_err(se)
+    }
+    async fn update_item(
+        &self,
+        team: &str,
+        voyage_id: &str,
+        item_id: &str,
+        f: &(dyn for<'x> Fn(&'x mut Item) + Send + Sync),
+    ) -> Result<bool, String> {
+        match crate::voyage_store::patch_item(
+            self.voyages.as_ref(),
+            team,
+            voyage_id,
+            item_id,
+            |i| f(i),
+        )
+        .await
+        {
+            Ok(_) => Ok(true),
+            Err(crate::voyage_store::StoreError::NotFound) => Ok(false),
+            Err(e) => Err(se(e)),
+        }
+    }
+    async fn update_sync(
+        &self,
+        team: &str,
+        voyage_id: &str,
+        f: &(dyn for<'x> Fn(&'x mut SyncState) + Send + Sync),
+    ) -> Result<(), String> {
+        crate::voyage_store::patch(self.voyages.as_ref(), team, voyage_id, |v| f(&mut v.sync))
+            .await
+            .map(|_| ())
+            .map_err(se)
     }
     async fn rekey(
         &self,

@@ -618,6 +618,7 @@ pub fn build(mut draft: Draft, ctx: &Context) -> Breakdown {
             pr_number: 0,
             status_line: String::new(),
             tracker_in_progress: String::new(),
+            started_at: String::new(),
             tokens: 0,
             failed_checks: 0,
             failed_runs: 0,

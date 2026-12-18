@@ -922,6 +922,11 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schema(example = json!("In Progress"))]
     pub tracker_in_progress: String,
+    /// When CoderHelm last started the item (RFC 3339): a start that never
+    /// became a run is noticed and said.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("2026-12-15T09:12:00Z"))]
+    pub started_at: String,
     /// Tokens.
     #[serde(default)]
     #[schema(example = json!(2100000))]
@@ -953,6 +958,15 @@ fn breakdown() -> String {
 }
 
 impl Item {
+    /// Closed in Jira with no pull request from CoderHelm: done, but never
+    /// counted as CoderHelm's merge.
+    pub fn done_in_jira(&self) -> bool {
+        self.state == ItemState::Merged
+            && self.pr_number == 0
+            && self.pr_url.is_empty()
+            && self.status_line == crate::voyage_sync::epic::DONE_IN_JIRA
+    }
+
     /// Where it runs: its own choice or the voyage's.
     pub fn runs_where(&self, voyage: &Settings) -> RunWhere {
         self.run_where.unwrap_or(voyage.run_where)
@@ -1216,9 +1230,14 @@ pub struct Forecast {
     /// Merged.
     #[schema(example = json!(7))]
     pub merged: u32,
-    /// Total.
+    /// Total: the items CoderHelm works, merged or not (dropped ones and
+    /// ones closed in Jira without its pull request left out).
     #[schema(example = json!(12))]
     pub total: u32,
+    /// Items closed in Jira with no pull request from CoderHelm.
+    #[serde(default)]
+    #[schema(example = json!(0))]
+    pub done_in_jira: u32,
     /// Working day.
     #[serde(default)]
     #[schema(example = json!(6))]
@@ -1285,6 +1304,11 @@ pub struct StateCounts {
     /// Dropped.
     #[schema(example = json!(0))]
     pub dropped: u32,
+    /// Closed in Jira with no pull request from CoderHelm: finished, but
+    /// not CoderHelm's work, so never counted as merged.
+    #[serde(default)]
+    #[schema(example = json!(0))]
+    pub done_in_jira: u32,
 }
 
 /// Items at the start against now.
@@ -1346,6 +1370,11 @@ pub struct SyncState {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schema(example = json!("In Progress"))]
     pub epic_status: String,
+    /// The epic is closed in Jira (its status is done): a voyage that
+    /// hasn't started isn't started until it's reopened or unlinked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schema(example = json!(false))]
+    pub epic_closed: bool,
     /// Child issues of the epic at the last read (sub-tasks not counted).
     #[serde(default)]
     #[schema(example = json!(14))]
@@ -1391,6 +1420,11 @@ pub struct SyncConflict {
     /// When it was seen (RFC 3339).
     #[schema(example = json!("2026-12-16T14:05:00Z"))]
     pub at: String,
+    /// CoderHelm's whole text on a description clash (`coderhelm` is cut
+    /// to show): what Keep CoderHelm's puts back.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("Preselect the shopper's default address on the shipping step."))]
+    pub coderhelm_text: String,
 }
 
 /// A risk, with an action when there is one ("Add the rule").

@@ -2602,6 +2602,15 @@
             },
             "type": "array"
           },
+          "done_in_jira": {
+            "description": "Items closed in Jira with no pull request from CoderHelm.",
+            "examples": [
+              0
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "likely": {
             "description": "YYYY-MM-DD.",
             "examples": [
@@ -2658,7 +2667,7 @@
             "type": "string"
           },
           "total": {
-            "description": "Total.",
+            "description": "Total: the items CoderHelm works, merged or not (dropped ones and\nones closed in Jira without its pull request left out).",
             "examples": [
               12
             ],
@@ -3072,6 +3081,13 @@
             "description": "\"Large: 9 files in 2 areas. Split it?\"",
             "examples": [
               "Large: 9 files in 2 areas. Split it?"
+            ],
+            "type": "string"
+          },
+          "started_at": {
+            "description": "When CoderHelm last started the item (RFC 3339): a start that never\nbecame a run is noticed and said.",
+            "examples": [
+              "2026-12-15T09:12:00Z"
             ],
             "type": "string"
           },
@@ -11490,6 +11506,15 @@
       },
       "StateCounts": {
         "properties": {
+          "done_in_jira": {
+            "description": "Closed in Jira with no pull request from CoderHelm: finished, but\nnot CoderHelm's work, so never counted as merged.",
+            "examples": [
+              0
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "dropped": {
             "description": "Dropped.",
             "examples": [
@@ -11609,6 +11634,13 @@
             ],
             "type": "string"
           },
+          "coderhelm_text": {
+            "description": "CoderHelm's whole text on a description clash (`coderhelm` is cut\nto show): what Keep CoderHelm's puts back.",
+            "examples": [
+              "Preselect the shopper's default address on the shipping step."
+            ],
+            "type": "string"
+          },
           "field": {
             "description": "`summary`, `description`, `assignee`, `status`, `epic`, `link`,\n`epic_status`.",
             "examples": [
@@ -11680,6 +11712,13 @@
               "$ref": "#/components/schemas/SyncConflict"
             },
             "type": "array"
+          },
+          "epic_closed": {
+            "description": "The epic is closed in Jira (its status is done): a voyage that\nhasn't started isn't started until it's reopened or unlinked.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
           },
           "epic_status": {
             "description": "The epic's status as last read (\"In Progress\").",

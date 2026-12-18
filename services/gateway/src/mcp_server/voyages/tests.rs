@@ -570,3 +570,34 @@ async fn wrong_arguments_are_refused_before_anything_is_sent() {
         .await
         .starts_with("Give voyage"));
 }
+
+#[test]
+fn the_outline_of_a_large_epic_lists_open_items_first_and_counts_the_rest() {
+    let items: Vec<Value> = (0..242)
+        .map(|k| {
+            json!({
+                "id": format!("j{k}"), "n": format!("1.{}", k + 1), "key": format!("ACME-{}", 700 + k),
+                "milestone_id": "m1", "title": format!("Report {k}"), "repo": "", "order": k + 1,
+                "state": if k % 2 == 0 { "merged" } else { "waiting" },
+            })
+        })
+        .collect();
+    let v = json!({
+        "id": "v1", "title": "Reports", "items": items,
+        "milestones": [{"id": "m1", "n": 1, "title": "Reports", "state": "not_started"}],
+    });
+    let o = outline(&v);
+    let listed = o["milestones"][0]["items"].as_array().unwrap();
+    assert_eq!(listed.len(), OUTLINE_MAX);
+    assert!(
+        listed.iter().all(|i| i["state"] == "waiting"),
+        "open items first"
+    );
+    assert_eq!(o["milestones"][0]["more_items"], 242 - OUTLINE_MAX);
+    assert_eq!(o["items"], 242);
+    assert_eq!(
+        o["note"],
+        "60 of 242 items listed, open ones first. Ask about an item by its key to see it."
+    );
+    assert!(serde_json::to_string(&o).unwrap().len() < 40_000);
+}

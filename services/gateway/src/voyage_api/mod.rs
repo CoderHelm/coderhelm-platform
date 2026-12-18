@@ -252,6 +252,7 @@ pub fn counts(items: &[Item]) -> StateCounts {
     let mut c = StateCounts::default();
     for i in items {
         match i.state {
+            ItemState::Merged if i.done_in_jira() => c.done_in_jira += 1,
             ItemState::Merged => c.merged += 1,
             ItemState::Running | ItemState::InReview => c.running += 1,
             ItemState::Stuck | ItemState::Failed | ItemState::Reverted => c.stuck += 1,
@@ -284,7 +285,7 @@ pub fn summary(v: &Voyage) -> VoyageSummary {
     let total = v
         .items
         .iter()
-        .filter(|i| i.state != ItemState::Dropped)
+        .filter(|i| i.state != ItemState::Dropped && !i.done_in_jira())
         .count() as u32;
     let label = |i: &Item| {
         if i.key.is_empty() {

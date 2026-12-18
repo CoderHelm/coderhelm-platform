@@ -353,6 +353,12 @@ pub fn item_text_for(i: &Item) -> String {
     }
 }
 
+/// The id of the item an issue becomes: from its key, so two reads that
+/// both see a new issue make one item, not two.
+pub fn item_id_for(key: &str) -> String {
+    format!("j{}", super::text_hash(&key.to_ascii_uppercase()))
+}
+
 /// A new item from a child issue.
 pub fn item_from(
     c: &Child,
@@ -364,7 +370,7 @@ pub fn item_from(
 ) -> Item {
     let parts = plan::parts(&c.description);
     let mut i: Item = serde_json::from_value(serde_json::json!({
-        "id": ulid::Ulid::new().to_string(),
+        "id": item_id_for(&c.key),
         "n": "",
         "key": c.key,
         "milestone_id": milestone,
@@ -697,6 +703,7 @@ pub fn decide(
     if !view.epic.summary.is_empty() {
         o.sync.epic_title = view.epic.summary.clone();
         o.sync.epic_status = view.epic.status.clone();
+        o.sync.epic_closed = view.epic.category == "done";
     }
     o.sync.mode = "two_way".into();
     o.sync.status = if o.sync.conflicts.iter().any(|c| c.kept.is_empty()) {
@@ -750,6 +757,7 @@ fn epic_changes(
                     kept: "coderhelm".into(),
                     by: who.trim_end_matches(" in Jira").to_string(),
                     at: String::new(),
+                    coderhelm_text: String::new(),
                 });
                 o.needs.push(need(
                     "conflict",
@@ -864,6 +872,7 @@ fn child_changes(
         kept: kept.into(),
         by: by.clone(),
         at: now.to_string(),
+        coderhelm_text: String::new(),
     };
 
     // Summary: Jira's.
@@ -920,12 +929,14 @@ fn child_changes(
     let ours_d = l.item_text != text_hash(&ours_text);
     if theirs_d && text_hash(&c.description) != text_hash(&ours_text) {
         if running(i) {
-            o.conflict(conflict(
+            let mut x = conflict(
                 "description",
                 super::cut(c.description.trim(), 400),
                 super::cut(i.brief.trim(), 400),
                 "",
-            ));
+            );
+            x.coderhelm_text = i.brief.clone();
+            o.conflict(x);
             o.needs.push(need(
                 "conflict",
                 Some(i),
@@ -939,12 +950,14 @@ fn child_changes(
             );
         } else if ours_d {
             let kept = if ask { "" } else { "jira" };
-            o.conflict(conflict(
+            let mut x = conflict(
                 "description",
                 super::cut(c.description.trim(), 400),
                 super::cut(i.brief.trim(), 400),
                 kept,
-            ));
+            );
+            x.coderhelm_text = i.brief.clone();
+            o.conflict(x);
             if !ask {
                 it.brief = plan::parts(&c.description).brief;
                 if it.brief.is_empty() {
@@ -1292,6 +1305,7 @@ fn left_epic(v: &Voyage, i: &Item, g: &Gone, who: &str, now: &str, o: &mut Outco
             kept: "coderhelm".into(),
             by: who.trim_end_matches(" in Jira").to_string(),
             at: now.to_string(),
+            coderhelm_text: String::new(),
         });
         o.needs.push(need(
             "conflict",
@@ -1450,6 +1464,7 @@ fn links(
             kept: "coderhelm".into(),
             by: who.trim_end_matches(" in Jira").to_string(),
             at: now.to_string(),
+            coderhelm_text: String::new(),
         });
         o.log(format!("{who} removed \"{blocker} blocks {blocked}\" in Jira. CoderHelm keeps the order until a person says."), &me);
     }
@@ -1523,11 +1538,16 @@ pub fn settle(
             };
         }
         ("description", false) => {
+            // CoderHelm's text back in the item (Jira's had replaced it),
+            // and in the ticket when CoderHelm made it.
+            if !c.coderhelm_text.is_empty() {
+                it.brief = c.coderhelm_text.clone();
+            }
             if made {
                 out.writes.push(Write::Edit {
                     key: c.key.clone(),
                     summary: None,
-                    description: Some(plan::ticket_text(i)),
+                    description: Some(plan::ticket_text(&it)),
                 });
             }
         }
