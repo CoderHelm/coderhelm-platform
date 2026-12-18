@@ -63,6 +63,11 @@ pub const INFRA_SCOPE: &str = "infra:read";
 /// Reading alerts and log findings, and which repository and service they
 /// belong to (the Logs base).
 pub const LOGS_SCOPE: &str = "logs:read";
+/// Querying the team's connected data sources, read only, through
+/// CoderHelm with the team's own connections: databases and warehouses,
+/// logs, metrics, error trackers, Airflow, WAF and the AWS reads its agents
+/// make (`mcp_data`). Nothing of a connection's key reaches the app.
+pub const DATA_SCOPE: &str = "data:read";
 /// Every scope, in the order they are shown.
 pub const SCOPES: &[&str] = &[
     READ_SCOPE,
@@ -73,6 +78,7 @@ pub const SCOPES: &[&str] = &[
     INFRA_SCOPE,
     LOGS_SCOPE,
     SECURITY_SCOPE,
+    DATA_SCOPE,
 ];
 /// The scopes of the team lookups (`mcp_lookups`), which only read.
 pub const LOOKUP_SCOPES: &[&str] = &[
@@ -81,6 +87,7 @@ pub const LOOKUP_SCOPES: &[&str] = &[
     INFRA_SCOPE,
     LOGS_SCOPE,
     SECURITY_SCOPE,
+    DATA_SCOPE,
 ];
 /// The lookup scopes granted when the consent page doesn't say otherwise:
 /// code and work. Infrastructure, logs and security only when asked for and
@@ -98,6 +105,9 @@ pub fn scope_label(scope: &str) -> &'static str {
         INFRA_SCOPE => "See the team's AWS resources, where each is defined, and pending updates",
         LOGS_SCOPE => "See alerts and problems found in the logs",
         SECURITY_SCOPE => "See security findings: advisories, CVEs, fixes and quarantined tests",
+        DATA_SCOPE => {
+            "Query the team's data sources read only: databases, logs, metrics, Airflow and AWS"
+        }
         _ => "",
     }
 }
@@ -113,6 +123,7 @@ pub fn scope_plain(scope: &str) -> &'static str {
         INFRA_SCOPE => "Infrastructure",
         LOGS_SCOPE => "Logs",
         SECURITY_SCOPE => "Security",
+        DATA_SCOPE => "Data sources",
         _ => "",
     }
 }
@@ -2576,7 +2587,7 @@ pub(crate) mod tests {
             assert!(SCOPES.contains(s));
         }
         // Infrastructure, logs and security are asked for, never given by default.
-        for s in [INFRA_SCOPE, LOGS_SCOPE, SECURITY_SCOPE] {
+        for s in [INFRA_SCOPE, LOGS_SCOPE, SECURITY_SCOPE, DATA_SCOPE] {
             assert!(!DEFAULT_LOOKUP_SCOPES.contains(&s));
             assert!(lookup_grant(None, &[]).iter().all(|g| *g != s));
             assert!(lookup_grant(None, &[s.to_string()]).contains(s));

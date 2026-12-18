@@ -21,6 +21,7 @@ mod fake_aws;
 mod identity;
 mod knowledge_keys;
 mod lookups;
+mod mcp_data;
 mod mcp_knowledge;
 mod mcp_lookups;
 mod mcp_oauth;
