@@ -341,9 +341,16 @@ pub fn item_row(voyage_id: &str, item: &Item, rev: u64) -> Result<Row, StoreErro
         ),
         ("covers".into(), Attr::L(item.covers.clone())),
     ];
-    if item.state == ItemState::Merged {
-        attrs.push(("state".into(), s("merged")));
-    }
+    // Always written, so an item reopened after merging (in Jira, or a
+    // revert) stops reading as merged: the store only sets attributes.
+    attrs.push((
+        "state".into(),
+        s(if item.state == ItemState::Merged {
+            "merged"
+        } else {
+            ""
+        }),
+    ));
     if let Some(t) = &item.ticket {
         if t.tracker == "jira" {
             attrs.push(("jira_ticket_key".into(), s(&t.key)));

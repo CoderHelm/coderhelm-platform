@@ -347,6 +347,7 @@ pub fn to_voyage(
             pr_url: t.pr_url.clone(),
             pr_number,
             status_line: String::new(),
+            tracker_in_progress: String::new(),
             tokens: t.tokens,
             failed_checks: 0,
             failed_runs: if state == ItemState::Failed {
