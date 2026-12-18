@@ -2198,8 +2198,10 @@ impl World {
                     consent_link = Some(link);
                 }
             }
-            // Setup's one screen: Enter takes its defaults.
-            let asked = out.matches("Enter to accept").count();
+            // Setup's questions, one at a time: Enter takes each default
+            // (each question is drawn once until a key is pressed, with
+            // this line at its foot).
+            let asked = out.matches("esc to leave").count();
             if asked > answered {
                 keyboard.write_all(b"\n").unwrap();
                 keyboard.flush().unwrap();
