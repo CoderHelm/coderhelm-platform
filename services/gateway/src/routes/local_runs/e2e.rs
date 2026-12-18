@@ -2568,7 +2568,7 @@ impl World {
             .filter(|d| d.person_id == person)
             .map(|d| d.for_route(0))
             .collect();
-        let over = route::override_of(t.route_override.as_deref());
+        let over = route::run_override("", "", t.route_override.as_deref().unwrap_or(""), &person);
         route::decide(&route::Input {
             policy: Some(&policy.local_runs),
             repo: REPO,

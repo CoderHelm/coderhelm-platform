@@ -123,6 +123,50 @@ pub fn prompt(
     }
 }
 
+/// The ticket refers to this connection: it names it (its name or its
+/// catalog entry) or links to its site. A run raises a sign-in prompt only
+/// for a connection its ticket refers to: the run goes on without any
+/// connection, so a prompt for one the work never needs (Sentry on an
+/// infrastructure ticket) is noise that reads as a block.
+pub fn ticket_refers_to(ticket: &str, name: &str, catalog_id: &str, url: &str) -> bool {
+    let text = ticket.to_ascii_lowercase();
+    let host_label = url
+        .split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split(['/', ':', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('.')
+        .nth(1)
+        .unwrap_or("")
+        .to_string();
+    [
+        name.trim().to_ascii_lowercase(),
+        catalog_id.trim().to_ascii_lowercase(),
+        host_label,
+    ]
+    .iter()
+    .filter(|k| k.len() >= 3 && !GENERIC.contains(&k.as_str()))
+    .any(|k| has_word(&text, k))
+}
+
+/// Words too common to say a ticket means a connection.
+const GENERIC: &[&str] = &[
+    "mcp", "api", "app", "www", "server", "tools", "docs", "remote",
+];
+
+/// `word` (lowercase, may hold spaces) stands on its own in `text`.
+fn has_word(text: &str, word: &str) -> bool {
+    let bytes = text.as_bytes();
+    text.match_indices(word).any(|(i, _)| {
+        let before = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let end = i + word.len();
+        let after = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        before && after
+    })
+}
+
 /// Should this thread be prompted about this connection now? Records that
 /// it was, so the next call in the thread isn't prompted again. False when
 /// already prompted or declined in this thread.

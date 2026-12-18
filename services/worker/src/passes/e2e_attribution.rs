@@ -503,6 +503,7 @@ async fn start_fix(
         new_run_id: None,
         assignee_id: None,
         assignee_link: None,
+        assignee_account: None,
         route_override: None,
         followup_of: None,
         after_merge: false,

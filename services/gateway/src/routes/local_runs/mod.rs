@@ -32,6 +32,7 @@ pub mod mcp;
 mod notify_e2e;
 #[cfg(test)]
 pub mod openapi;
+pub mod placement;
 pub mod review_rules;
 pub mod runner;
 pub mod session;

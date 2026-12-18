@@ -1642,6 +1642,10 @@ pub struct TicketMessage {
     /// `foryou::ASSIGNEE_NAME_MISMATCH`): the run's route reason says it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee_link: Option<String>,
+    /// The tracker's account the ticket is assigned to (a Jira account id),
+    /// linked to a member or not: the run page says when it isn't linked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee_account: Option<String>,
     /// A one-off choice of where this ticket runs ("local" | "cloud" |
     /// "wait_for_machine"), made on Give to CoderHelm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1790,6 +1794,7 @@ impl Default for TicketMessage {
             new_run_id: None,
             assignee_id: None,
             assignee_link: None,
+            assignee_account: None,
             route_override: None,
             followup_of: None,
             after_merge: false,
