@@ -15,7 +15,7 @@ pub const HELP: &str =
 
 Start
   coderhelm                     this machine's state and the next step
-  coderhelm setup [--yes] [--scan-all] [--server URL] [--proxy URL] [--ca PATH]
+  coderhelm setup [--yes] [--plain] [--set setting=value]... [--scan-all] [--server URL] [--proxy URL] [--ca PATH]
                                 connect, and choose what runs here (Enter takes the defaults)
   coderhelm status [--json] [--follow] [--repo owner/name]
 
@@ -31,8 +31,8 @@ Repos
   coderhelm project clean       remove run copies no run holds
 
 Settings
-  coderhelm settings [--json]   how runs use this machine; with a terminal, a letter changes one
-  coderhelm settings set <setting> <value>   e.g. coderhelm settings set keep-awake off
+  coderhelm settings [--json] [--plain]   how runs use this machine; on a terminal, change them with the arrow keys
+  coderhelm settings list | get <setting> | set <setting> <value>   e.g. coderhelm settings set keep-awake off
   coderhelm settings mcp [on|off|reset <server>]   your own MCP servers in runs here, on or off
   coderhelm pause | resume
   coderhelm safe [owner/name VARIABLE] [--remove]   mark a production-looking setting safe for runs here
@@ -104,8 +104,14 @@ fn edits(a: &str, b: &str) -> usize {
 /// Whether a person can answer: there is a terminal (stdin, or the one
 /// this process runs in when stdin is a pipe, as under `curl | sh`) and
 /// `--yes` wasn't given. Otherwise every question takes its default.
+/// A person can be asked: a terminal is there, `--yes` wasn't given and
+/// this isn't CI (`CI` set, as GitHub Actions and most CI services do).
 pub fn interactive(args: &[String]) -> bool {
-    crate::term::available() && !args.iter().any(|a| a == "--yes" || a == "-y")
+    crate::term::available() && !args.iter().any(|a| a == "--yes" || a == "-y") && !ci()
+}
+
+fn ci() -> bool {
+    std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
 }
 
 fn stdin_is_tty() -> bool {
@@ -402,7 +408,15 @@ pub fn setup(args: &[String]) -> i32 {
         .map(|r| r.person.projects.clone())
         .unwrap_or_default();
     let done = match crate::repos_cli::setup_screen(&api, &mut cfg, args, &confirmed) {
-        Ok(d) => Some(d),
+        Ok(Some(d)) => Some(d),
+        // Left before Save (Escape, Ctrl-C): nothing saved, nothing
+        // installed.
+        Ok(None) => {
+            println!(
+                "This machine is connected; run coderhelm setup again to choose what runs here."
+            );
+            return 130;
+        }
         Err(e) => {
             println!("\n{e}");
             None
@@ -454,7 +468,9 @@ pub fn setup(args: &[String]) -> i32 {
     }
     // The first notification while the person is here, so the OS asks to
     // allow them now rather than when a run needs them.
-    let notify = done.as_ref().is_none_or(|d| d.choices.notifications);
+    let notify = done
+        .as_ref()
+        .is_none_or(|d| d.choices.notifications && !d.asked_os);
     if notify && std::env::var("CODERHELM_NOTIFY").as_deref() != Ok("off") {
         if matches!(crate::notify::tool(), crate::notify::Tool::Helper(_)) {
             // macOS's own prompt, asked from this terminal while the

@@ -3,6 +3,7 @@ import { RUNTIME_ROLE_TAG } from "./access";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as apigatewayv2 from "aws-cdk-lib/aws-apigatewayv2";
 import * as integrations from "aws-cdk-lib/aws-apigatewayv2-integrations";
+import * as authorizers from "aws-cdk-lib/aws-apigatewayv2-authorizers";
 import * as acm from "aws-cdk-lib/aws-certificatemanager";
 import * as route53 from "aws-cdk-lib/aws-route53";
 import * as route53Targets from "aws-cdk-lib/aws-route53-targets";
@@ -23,6 +24,7 @@ import { ResolvedConfig } from "./config";
 import { repoPath } from "./paths";
 import { grantOwnAccountRead } from "./own-account-read";
 import { Hybrid } from "./hybrid";
+import { ApiRoute, apiRoutesFor, GITHUB_OIDC_AUDIENCE, GITHUB_OIDC_ISSUER } from "./api-routes";
 import { serviceEnvironment, modelPolicyStatements, publicUrlReadStatement, recordNameIn, setupEnvironment, setupStatements, updaterInvokeStatement, weeklySummaryScheduled, reachStatements, REACH_PREFIX_ENV } from "./service-env";
 import { MailRelay, relaySendStatement } from "./mail-relay";
 
@@ -51,6 +53,8 @@ interface ApiStackProps extends cdk.StackProps {
 export class ApiStack extends cdk.Stack {
   public readonly gatewayFunction: lambda.Function;
   public readonly mcpProxyFunction: lambda.Function;
+  /** API Gateway's Lambda authorizer (the gateway's binary, AUTHORIZER_MODE). */
+  public readonly authorizerFunction: lambda.Function;
   public readonly ticketQueue: sqs.Queue;
   /** The mail relay's bounces and complaints (hosted side of hybrid only). */
   public readonly ciFixQueue: sqs.Queue;
@@ -914,176 +918,115 @@ export class ApiStack extends cdk.Stack {
       };
     }
 
-    const lambdaIntegration =
-      new integrations.HttpLambdaIntegration(
-        "GatewayIntegration",
-        this.gatewayFunction
-      );
+    // One invoke permission for the whole API (its id, any stage, route and
+    // method), not one per route: the routes below are many, and a function's
+    // resource policy has a size limit.
+    const lambdaIntegration = new integrations.HttpLambdaIntegration("GatewayIntegration", this.gatewayFunction, {
+      scopePermissionToRoute: false,
+    });
 
     // Cross-origin only in the split layout (single-origin serves the
     // dashboard and the API from one hostname): the dashboard's origins, and
-    // every preflight goes to the gateway, which answers it.
+    // every preflight goes to the gateway, which answers it (OPTIONS
+    // /{proxy+} in the route table).
     if (cfg.split) {
       this.gatewayFunction.addEnvironment("CORS_ORIGINS", cfg.split.corsOrigins.join(","));
-      httpApi.addRoutes({
-        path: "/{proxy+}",
-        methods: [apigatewayv2.HttpMethod.OPTIONS],
-        integration: lambdaIntegration,
-      });
     }
 
-    // Webhook routes
-    httpApi.addRoutes({
-      path: "/webhooks/github",
-      methods: [apigatewayv2.HttpMethod.POST],
-      integration: lambdaIntegration,
+    // --- Who may call each route (Security Hub APIGateway.8) ---
+    //
+    // Every route comes from services/gateway/api-routes.json, which also
+    // says how API Gateway authorizes it; the authorizer function reads the
+    // same table. docs/self-host/security.md, "Security Hub", lists the
+    // routes that stay public and why.
+    //
+    // The Lambda authorizer is the gateway's own binary (AUTHORIZER_MODE):
+    // it checks a request carries a credential this install issued (a token
+    // signed with the install's signing secret, or an API or knowledge key
+    // whose hash is on record), or a webhook's signature header is well
+    // formed. The gateway still checks everything else, as before.
+    const authorizerLogGroup = new logs.LogGroup(this, "AuthorizerLogGroup", {
+      logGroupName: `/aws/lambda/${prefix}-authorizer`,
+      retention: logs.RetentionDays.ONE_MONTH,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
+    this.authorizerFunction = new lambda.Function(this, "Authorizer", {
+      functionName: `${prefix}-authorizer`,
+      runtime: lambda.Runtime.PROVIDED_AL2023,
+      architecture: lambda.Architecture.ARM_64,
+      handler: "bootstrap",
+      code: lambda.Code.fromAsset(gatewayAssetPath),
+      // As the gateway: CPU comes with memory, and a cold start is on a
+      // person's request.
+      memorySize: 512,
+      timeout: cdk.Duration.seconds(10),
+      logGroup: authorizerLogGroup,
+      environment: {
+        AUTHORIZER_MODE: "true",
+        SECRETS_NAME: `${props.cfg.secretName}`,
+        SETTINGS_TABLE_NAME: props.settingsTable.tableName,
+        RUST_LOG: "info",
+      },
+    });
+    secrets.grantRead(this.authorizerFunction);
+    props.secretsKey.grantDecrypt(this.authorizerFunction);
+    // API and knowledge keys: the one record each key is checked against.
+    props.settingsTable.grant(this.authorizerFunction, "dynamodb:GetItem");
 
-    httpApi.addRoutes({
-      path: "/webhooks/jira/{proxy+}",
-      methods: [apigatewayv2.HttpMethod.POST],
-      integration: lambdaIntegration,
+    // No identity source on the credential authorizers: a request may carry
+    // a session cookie, a bearer token or a key header, and API Gateway's
+    // identity sources must all be present. So API Gateway caches nothing,
+    // and the function remembers keys it found for a minute itself.
+    const lambdaAuthorizer = (id: string, name: string, identitySource: string[]) =>
+      new authorizers.HttpLambdaAuthorizer(id, this.authorizerFunction, {
+        authorizerName: `${prefix}-${name}`,
+        identitySource,
+        resultsCacheTtl: cdk.Duration.seconds(0),
+        responseTypes: [authorizers.HttpLambdaResponseType.SIMPLE],
+      });
+    const credential = lambdaAuthorizer("CredentialAuthorizer", "credential", []);
+    // A webhook's signature header is its identity source: API Gateway
+    // answers 401 without it, before the function runs.
+    const signatureAuthorizers = new Map<string, authorizers.HttpLambdaAuthorizer>();
+    const signatureAuthorizer = (header: string) => {
+      let a = signatureAuthorizers.get(header);
+      if (!a) {
+        const name = header.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+        a = lambdaAuthorizer(`SignatureAuthorizer-${name}`, `signature-${name}`, [`$request.header.${header}`]);
+        signatureAuthorizers.set(header, a);
+      }
+      return a;
+    };
+    // CI's calls: GitHub Actions OIDC tokens, checked by API Gateway itself
+    // (issuer, audience, expiry and GitHub's signing keys) before the gateway
+    // checks the repository and the team.
+    const githubOidc = new authorizers.HttpJwtAuthorizer("GithubOidcAuthorizer", GITHUB_OIDC_ISSUER, {
+      authorizerName: `${prefix}-github-oidc`,
+      jwtAudience: [GITHUB_OIDC_AUDIENCE],
     });
-
-    httpApi.addRoutes({
-      path: "/webhooks/jira",
-      methods: [apigatewayv2.HttpMethod.POST],
-      integration: lambdaIntegration,
-    });
-
-    // Alert intake: an SNS HTTPS subscription (messages verified by signature)
-    httpApi.addRoutes({
-      path: "/webhooks/alerts/sns",
-      methods: [apigatewayv2.HttpMethod.POST],
-      integration: lambdaIntegration,
-    });
-
-    // Stripe's billing events (verified by the Stripe-Signature header; the
-    // gateway answers 404 on a self-hosted install).
-    httpApi.addRoutes({
-      path: "/webhooks/stripe",
-      methods: [apigatewayv2.HttpMethod.POST],
-      integration: lambdaIntegration,
-    });
-
-    // Knowledge sources: providers (Sanity, Notion) say pages changed. Each
-    // request is verified by its signature before a sync starts.
-    httpApi.addRoutes({
-      path: "/webhooks/knowledge/{proxy+}",
-      methods: [apigatewayv2.HttpMethod.POST],
-      integration: lambdaIntegration,
-    });
-
-    // Hybrid installs: events CoderHelm's relay forwards (signed with the
-    // install's relay key) and the ownership proof the hosted side asks for.
-    httpApi.addRoutes({
-      path: "/webhooks/relay",
-      methods: [apigatewayv2.HttpMethod.POST],
-      integration: lambdaIntegration,
-    });
-    httpApi.addRoutes({
-      path: "/webhooks/relay/proof",
-      methods: [apigatewayv2.HttpMethod.GET],
-      integration: lambdaIntegration,
-    });
-    // The hosted side of hybrid: what self-hosted installs call (signed with
-    // their registration secret), the OAuth broker and the fallback page.
-    if (cfg.hybrid) {
+    const authorizerFor = (r: ApiRoute): apigatewayv2.IHttpRouteAuthorizer => {
+      switch (r.auth) {
+        case "credential":
+        case "credential_or_none":
+        case "mcp":
+          return credential;
+        case "signature":
+          if (!r.header) throw new Error(`api-routes.json: ${r.path} needs its signature header`);
+          return signatureAuthorizer(r.header);
+        case "github_oidc":
+          return githubOidc;
+        case "public":
+          return new apigatewayv2.HttpNoneAuthorizer();
+      }
+    };
+    for (const r of apiRoutesFor(cfg)) {
       httpApi.addRoutes({
-        path: "/hybrid/{proxy+}",
-        methods: [
-          apigatewayv2.HttpMethod.GET,
-          apigatewayv2.HttpMethod.POST,
-          apigatewayv2.HttpMethod.PUT,
-          apigatewayv2.HttpMethod.DELETE,
-        ],
+        path: r.path,
+        methods: r.methods.map((m) => apigatewayv2.HttpMethod[m]),
         integration: lambdaIntegration,
+        authorizer: authorizerFor(r),
       });
     }
-
-    // CI uploads and the quarantine list, signed with a GitHub Actions OIDC token
-    httpApi.addRoutes({
-      path: "/webhooks/ci/{proxy+}",
-      methods: [apigatewayv2.HttpMethod.GET, apigatewayv2.HttpMethod.POST],
-      integration: lambdaIntegration,
-    });
-
-    // The public API's OpenAPI document (public, no credentials)
-    httpApi.addRoutes({
-      path: "/openapi.json",
-      methods: [apigatewayv2.HttpMethod.GET],
-      integration: lambdaIntegration,
-    });
-
-    httpApi.addRoutes({
-      path: "/integrations/jira/forge-register",
-      methods: [apigatewayv2.HttpMethod.POST],
-      integration: lambdaIntegration,
-    });
-
-    // This install's OAuth client metadata document (public): MCP sign-in
-    // servers fetch it to learn which callback the install signs in with.
-    httpApi.addRoutes({
-      path: "/integrations/mcp-client.json",
-      methods: [apigatewayv2.HttpMethod.GET],
-      integration: lambdaIntegration,
-    });
-
-    // CoderHelm's MCP server (Streamable HTTP, POST; GET and DELETE answer
-    // 405) and how MCP clients sign in to it: the metadata documents and the
-    // OAuth endpoints (gateway mcp_server.rs, routes/mcp_oauth.rs). OPTIONS
-    // too, for browser-based MCP clients: the gateway answers preflights.
-    httpApi.addRoutes({
-      path: "/mcp",
-      methods: [
-        apigatewayv2.HttpMethod.GET,
-        apigatewayv2.HttpMethod.POST,
-        apigatewayv2.HttpMethod.DELETE,
-        apigatewayv2.HttpMethod.OPTIONS,
-      ],
-      integration: lambdaIntegration,
-    });
-    httpApi.addRoutes({
-      path: "/.well-known/{proxy+}",
-      methods: [apigatewayv2.HttpMethod.GET, apigatewayv2.HttpMethod.OPTIONS],
-      integration: lambdaIntegration,
-    });
-    httpApi.addRoutes({
-      path: "/oauth/{proxy+}",
-      methods: [
-        apigatewayv2.HttpMethod.GET,
-        apigatewayv2.HttpMethod.POST,
-        apigatewayv2.HttpMethod.OPTIONS,
-      ],
-      integration: lambdaIntegration,
-    });
-
-    // Auth routes
-    httpApi.addRoutes({
-      path: "/auth/{proxy+}",
-      methods: [apigatewayv2.HttpMethod.GET, apigatewayv2.HttpMethod.POST],
-      integration: lambdaIntegration,
-    });
-
-    // Unsubscribe links in emails (public; a signed token is the credential).
-    // GET is the link, POST is a mail app's one-click unsubscribe (RFC 8058).
-    httpApi.addRoutes({
-      path: "/email/{proxy+}",
-      methods: [apigatewayv2.HttpMethod.GET, apigatewayv2.HttpMethod.POST],
-      integration: lambdaIntegration,
-    });
-
-    // Dashboard API routes
-    httpApi.addRoutes({
-      path: "/api/{proxy+}",
-      methods: [
-        apigatewayv2.HttpMethod.GET,
-        apigatewayv2.HttpMethod.POST,
-        apigatewayv2.HttpMethod.PUT,
-        apigatewayv2.HttpMethod.DELETE,
-      ],
-      integration: lambdaIntegration,
-    });
 
     // The hosted side of hybrid: Route 53 rights for {name}.<zone> and the
     // fallback page for every unclaimed name (lib/hybrid.ts).

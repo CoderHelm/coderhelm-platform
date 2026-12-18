@@ -89,6 +89,19 @@ pub async fn decide(
     if picture.connected.is_empty() {
         picture.connected = super::followups::reaches(state, team_id).await;
     }
+    // AWS reads this run was refused, each with what grants it: an ask for
+    // AWS access becomes one plain question with a grant button.
+    if picture.aws_needs.is_empty() {
+        if let Subject::Run { run_id } = subject {
+            picture.aws_needs = common::aws_access::store::needs_for_run(
+                &state.dynamo,
+                &state.config.settings_table_name,
+                team_id,
+                run_id,
+            )
+            .await;
+        }
+    }
     let picture = picture.with_ids();
     let judged = judge::judge(&model, picture.clone()).await;
     if let Ok(u) = model.usage.lock() {
@@ -329,6 +342,99 @@ pub fn ask_picture(
 
 /// The questions to post for a judged ask: the judge's own (with options,
 /// a default and a deadline), else what the step proposed.
+/// A step of run `run_id` other than the plan (a fix round) that was
+/// refused AWS reads since `since_ms` and goes no further without them:
+/// the run waits on the one plain question with a grant button, and starts
+/// again by itself once it is granted (`run_wake::wake_aws_access_waits`).
+/// `true` when the run now waits.
+#[allow(clippy::too_many_arguments)]
+pub async fn hold_for_aws_access(
+    state: &WorkerState,
+    provider: &ModelProvider,
+    usage: &mut TokenUsage,
+    team_id: &str,
+    run_id: &str,
+    step: &str,
+    since_ms: i64,
+    url: &str,
+) -> bool {
+    if run_id.is_empty() {
+        return false;
+    }
+    let needs = common::aws_access::store::needs_since(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        team_id,
+        run_id,
+        since_ms,
+    )
+    .await;
+    let Some(picture) = aws_ask_picture(step, &needs) else {
+        return false;
+    };
+    let judged = decide(
+        state,
+        provider,
+        usage,
+        team_id,
+        &run_subject(run_id),
+        "",
+        picture,
+    )
+    .await;
+    let Some(why) = common::handback::HandBack::of_judged(&judged) else {
+        return false;
+    };
+    let questions = questions_for(&judged, &[]);
+    let wait = wait_for(&judged, &questions, None, url);
+    use common::run_wait::NeedsInput;
+    let wrote = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr(team_id))
+        .key("run_id", attr(run_id))
+        .update_expression("SET #s = :s, status_run_id = :sri, waiting_on = :wo, updated_at = :t")
+        .condition_expression("#s = :running")
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_values(":running", attr("running"))
+        .expression_attribute_values(":t", attr(&chrono::Utc::now().to_rfc3339()))
+        .needs_input(run_id, &wait, &why)
+        .send()
+        .await
+        .is_ok();
+    if wrote {
+        info!(
+            run_id,
+            step, "The step needs AWS access: the run waits on the grant"
+        );
+        super::webhooks::emit_run(state, team_id, run_id, "needs_input").await;
+    }
+    wrote
+}
+
+/// Pure: the ask a step proposes for the AWS reads it was refused, in the
+/// grant's own words; `None` when nothing was refused.
+pub fn aws_ask_picture(step: &str, needs: &[common::aws_access::Need]) -> Option<Picture> {
+    let g = common::aws_access::Grant::of(needs)?;
+    let mut p = Picture::new(
+        judge::Kind::Ask,
+        step,
+        &format!("the {step} step was refused AWS reads it needs"),
+    );
+    p.question = Some(judge::ProposedQuestion {
+        question: g.question(),
+        tried: g.refused(),
+        options: Vec::new(),
+    });
+    p.aws_needs = needs.to_vec();
+    Some(p)
+}
+
+fn attr(v: &str) -> aws_sdk_dynamodb::types::AttributeValue {
+    aws_sdk_dynamodb::types::AttributeValue::S(v.to_string())
+}
+
 pub fn questions_for(
     judged: &Judged,
     proposed: &[common::run_questions::Question],
@@ -871,6 +977,30 @@ pub(crate) async fn hand_to_person_at_ceiling(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fix round (or any step past the plan) that was refused an AWS read
+    /// asks for it in the grant's own words: settled by rule as the grant,
+    /// with no model call, and handed back as AWS access.
+    #[tokio::test]
+    async fn a_fix_rounds_refused_aws_read_is_the_grant_by_rule() {
+        assert!(aws_ask_picture("feedback", &[]).is_none());
+        let needs =
+            vec![common::aws_access::need_for("123456789012", "ce:GetCostAndUsage", "").unwrap()];
+        for step in ["feedback", "implement", "review"] {
+            let p = aws_ask_picture(step, &needs).unwrap();
+            let j = judge::judge(&Recorded::new(vec![]), p).await;
+            let q = j.question().expect(step);
+            assert!(q.aws_grant.is_some(), "{step}");
+            assert!(
+                q.question.contains("Cost Explorer in account 123456789012"),
+                "{step}"
+            );
+            assert!(
+                common::handback::HandBack::of_judged(&j).is_some(),
+                "{step}"
+            );
+        }
+    }
     use std::path::{Path, PathBuf};
 
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
