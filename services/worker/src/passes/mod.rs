@@ -2604,13 +2604,15 @@ async fn run_passes(
         &msg.title,
     )
     .with_origin(run_origin_agent(msg));
-    // Connections this run could use that its person hasn't made: a sign-in
-    // prompt on the run page and in Slack or Teams (the run goes on without).
+    // Connections the ticket refers to that its person hasn't made: a
+    // sign-in suggestion on the run page and in Slack or Teams (the run goes
+    // on without). One the ticket never mentions is not raised.
     crate::agent::policy::sign_in_prompts_for_run(
         state,
         &msg.team_id,
         run_id,
         msg.requester.as_ref().map_or("", |r| r.email.as_str()),
+        &format!("{}\n{}", msg.title, msg.body),
     )
     .await;
 
@@ -5032,13 +5034,16 @@ async fn run_passes(
     // Decided once, after the plan and before any code (`local_run`). A
     // machine takes the run from here: this step ends, and the cloud goes
     // on only if the machine doesn't.
-    if !can_skip_implement
+    let routable = !can_skip_implement
         && plan_result.repo_tasks.is_empty()
         && dep_run.is_none()
-        && !common::security_fixes::is_ticket(&msg.ticket_id)
-        && local_run::hand_off::at_plan(state, msg, run_id, &github, &plan_result, &branch_name)
-            .await
-            == local_run::hand_off::HandOff::Local
+        && !common::security_fixes::is_ticket(&msg.ticket_id);
+    if !routable {
+        // The run page says this coding step never goes to a machine.
+        local_run::hand_off::record_cloud_only(state, &msg.team_id, run_id).await;
+    } else if local_run::hand_off::at_plan(state, msg, run_id, &github, &plan_result, &branch_name)
+        .await
+        == local_run::hand_off::HandOff::Local
     {
         close_memory(state, agent_memory.take()).await;
         return Ok(());
@@ -10284,6 +10289,19 @@ async fn create_run_record(
     };
     if let Some(v) = msg.voyage_item.as_deref().filter(|v| !v.is_empty()) {
         put = put.item(common::voyage_run::FIELD_VOYAGE_ITEM, attr_s(v));
+    }
+    // Who the ticket is assigned to and the give's one-off route, as the
+    // run started: the run page says where its coding step will go (and
+    // why) while it plans, from the same inputs the hand-off reads.
+    put = put.item(
+        "route_assignee",
+        attr_s(msg.assignee_id.as_deref().unwrap_or("")),
+    );
+    if let Some(a) = msg.assignee_account.as_deref().filter(|a| !a.is_empty()) {
+        put = put.item("route_assignee_account", attr_s(a));
+    }
+    if let Some(r) = msg.route_override.as_deref().filter(|r| !r.is_empty()) {
+        put = put.item("route_override", attr_s(r));
     }
     if let Some(ticket) = plan_ticket {
         if let Some((plan_id, title, by, task_id)) =
