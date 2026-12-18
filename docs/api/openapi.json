@@ -409,6 +409,22 @@
         ],
         "type": "object"
       },
+      "CapacityList": {
+        "description": "Who has room this week.",
+        "properties": {
+          "capacity": {
+            "description": "The cloud, each laptop, people and tokens.",
+            "items": {
+              "$ref": "#/components/schemas/CapacityTile"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "capacity"
+        ],
+        "type": "object"
+      },
       "CapacityTile": {
         "description": "One runner's room this week, for the capacity strip.",
         "properties": {
@@ -3281,6 +3297,32 @@
           "plan_text",
           "history",
           "actions"
+        ],
+        "type": "object"
+      },
+      "ItemPage": {
+        "description": "One page of a voyage's items.",
+        "properties": {
+          "items": {
+            "description": "In the order they are stored (by id); the voyage page sorts them.",
+            "items": {
+              "$ref": "#/components/schemas/Item"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` for the next page; missing on the last one.",
+            "examples": [
+              "UExBTiMwMUpCOFYwSzNNI1RBU0sjMDFKQjhWMVo"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -12972,7 +13014,7 @@
         "type": "object"
       },
       "VoyageList": {
-        "description": "The voyages list.",
+        "description": "The voyages list: one page of a tab.",
         "properties": {
           "can_reorder": {
             "description": "Whether the caller may reorder voyages and turn on auto-run.",
@@ -12982,7 +13024,7 @@
             "type": "boolean"
           },
           "capacity": {
-            "description": "Capacity.",
+            "description": "Who has room this week, only with `capacity=true`\n(`GET /api/voyages/capacity` reads it on its own).",
             "items": {
               "$ref": "#/components/schemas/CapacityTile"
             },
@@ -12990,10 +13032,10 @@
           },
           "counts": {
             "$ref": "#/components/schemas/ListCounts",
-            "description": "Counts."
+            "description": "How many voyages each tab has (all of them, not this page)."
           },
           "done_recently": {
-            "description": "Done in the last 30 days.",
+            "description": "Done in the last 30 days (Active, first page, no search only).",
             "items": {
               "$ref": "#/components/schemas/VoyageSummary"
             },
@@ -13003,8 +13045,18 @@
             "$ref": "#/components/schemas/EpicDiscovery",
             "description": "Bringing the team's open Jira epics into Voyages: whether it is on,\nreading, done or failing, and why."
           },
+          "next_cursor": {
+            "description": "Pass as `cursor` for the next page; missing on the last one. With a\nsearch a page can come back short (or empty) and still have more.",
+            "examples": [
+              "VkxJU1QjYWN0aXZlIzAwMDAwMDAwMDIj"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "voyages": {
-            "description": "In priority order.",
+            "description": "One page of the tab, in its order: priority on Active and Planning,\nthe newest first on Done and Archived.",
             "items": {
               "$ref": "#/components/schemas/VoyageSummary"
             },
@@ -13014,7 +13066,6 @@
         "required": [
           "voyages",
           "done_recently",
-          "capacity",
           "counts",
           "can_reorder"
         ],
@@ -13086,6 +13137,15 @@
               "6 items, 1 re-split, 0 reverted"
             ],
             "type": "string"
+          },
+          "done_outside": {
+            "description": "Of `merged`: items done with no CoderHelm run or pull request (done\nin Jira, before or beside CoderHelm).",
+            "examples": [
+              0
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
           },
           "epic": {
             "oneOf": [
@@ -13186,6 +13246,13 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "started": {
+            "description": "CoderHelm started the voyage (it left Planning at least once).",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
           },
           "state": {
             "$ref": "#/components/schemas/VoyageState",
@@ -16124,7 +16191,7 @@
     },
     "/api/voyages": {
       "get": {
-        "description": "The team's voyages in priority order (a higher voyage gets free slots first), with the capacity strip: the cloud, each laptop, people and tokens this week. `tab` picks active, planning, done or archived.",
+        "description": "One page of the team's voyages on a tab (`active`, `planning`, `done` or `archived`): priority order on Active and Planning (a higher voyage gets free slots first), the newest first on Done and Archived. Pass `next_cursor` back as `cursor` for the next page; `q` searches titles; `counts` are every voyage on each tab.",
         "operationId": "listVoyages",
         "parameters": [
           {
@@ -16135,6 +16202,46 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "From the last page's `next_cursor`.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Voyages per page, 1 to 50 (25 when missing).",
+            "example": 25,
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only voyages whose title has these words.",
+            "example": "checkout",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Also answer the capacity strip (slower; prefer `GET /api/voyages/capacity`).",
+            "in": "query",
+            "name": "capacity",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -16392,6 +16499,121 @@
         ]
       }
     },
+    "/api/voyages/capacity": {
+      "get": {
+        "description": "Who has room this week for voyage work: the cloud, each laptop, people and the tokens spent.",
+        "operationId": "voyageCapacity",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CapacityList"
+                }
+              }
+            },
+            "description": "The capacity strip.",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Over the key's rate limit (`rate_limited`), or, for endpoints that start work, over the team's monthly token limit (`token_limit_reached`).",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Retry-After": {
+                "description": "With `rate_limited`: seconds to wait before trying again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Something failed on CoderHelm's side. Safe to retry reads."
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "view"
+            ]
+          }
+        ],
+        "summary": "Voyage capacity",
+        "tags": [
+          "Voyages"
+        ]
+      }
+    },
     "/api/voyages/people": {
       "get": {
         "description": "The team's members as the assign picker shows them: whether GitHub is linked (needed for CoderHelm on their machine), their machine and whether it's online, the open voyage items each answers for, and whether they accept items others give them without being asked.",
@@ -16509,7 +16731,7 @@
     },
     "/api/voyages/priority": {
       "put": {
-        "description": "Sets the order of the team's active voyages. A higher voyage gets free slots first. Send every active voyage id.",
+        "description": "Reorders voyages: send the ids in their new order (the pages you have open, at most 200). They take the places they held among themselves; voyages you leave out keep theirs. A higher voyage gets free slots first.",
         "operationId": "setVoyagePriority",
         "requestBody": {
           "content": {
@@ -18504,6 +18726,163 @@
           }
         ],
         "summary": "Overrule the computed health with a sentence",
+        "tags": [
+          "Voyages"
+        ]
+      }
+    },
+    "/api/voyages/{voyage_id}/items": {
+      "get": {
+        "description": "A voyage's items a page at a time (at most 100), for voyages with many items (an epic with thousands of issues). Pass `next_cursor` back as `cursor`.",
+        "operationId": "listVoyageItems",
+        "parameters": [
+          {
+            "description": "The voyage.",
+            "in": "path",
+            "name": "voyage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "From the last page's `next_cursor`.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Items per page, 1 to 100 (50 when missing).",
+            "example": 50,
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ItemPage"
+                }
+              }
+            },
+            "description": "One page of items.",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key is missing, malformed, revoked or expired, or the person who made it left the team."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No such voyage, or not on your team."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Over the key's rate limit (`rate_limited`), or, for endpoints that start work, over the team's monthly token limit (`token_limit_reached`).",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Retry-After": {
+                "description": "With `rate_limited`: seconds to wait before trying again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Something failed on CoderHelm's side. Safe to retry reads."
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "view"
+            ]
+          }
+        ],
+        "summary": "List a voyage's items",
         "tags": [
           "Voyages"
         ]
