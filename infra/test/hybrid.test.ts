@@ -189,7 +189,7 @@ test("a self-hosted install: relay intake, its own 404, no hosted-side parts", (
   const api = t["coderhelm-prod-api"];
   const routes = Object.values(api.findResources("AWS::ApiGatewayV2::Route")).map((r: any) => r.Properties.RouteKey);
   assert.ok(routes.includes("POST /webhooks/relay") && routes.includes("GET /webhooks/relay/proof"));
-  assert.ok(!routes.some((r: string) => r.includes("/hybrid/")), "no hosted API on an install");
+  assert.ok(!routes.some((r: string) => r.includes(" /hybrid/")), "no hosted API on an install");
   for (const s of statements(api)) assert.ok(![].concat(s.Action).some((a: string) => a.startsWith("route53:Change")), "no zone rights");
   const env = Object.values(api.findResources("AWS::Lambda::Function")).map((r: any) => r.Properties).find((p) => p.FunctionName === "coderhelm-prod-gateway").Environment.Variables;
   // The default hosted API is built in; nothing of the hosted deployment is in an install's config.

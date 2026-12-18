@@ -12,6 +12,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 
 mod api_keys;
 mod auth;
+mod authorizer;
 mod bases;
 mod bedrock_setup;
 mod clients;
@@ -20,6 +21,7 @@ mod fake_aws;
 mod identity;
 mod knowledge_keys;
 mod lookups;
+mod mcp_data;
 mod mcp_knowledge;
 mod mcp_lookups;
 mod mcp_oauth;
@@ -66,6 +68,12 @@ async fn main() -> Result<(), Error> {
         .with(EnvFilter::from_default_env())
         .with(tracing_subscriber::fmt::layer().json().flatten_event(true))
         .init();
+
+    // API Gateway's authorizer (authorizer.rs): the same binary, which then
+    // reads only the signing secret and the key records.
+    if std::env::var(authorizer::MODE_ENV).is_ok() {
+        return authorizer::run().await;
+    }
 
     // Initialize AWS SDK
     let aws_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;

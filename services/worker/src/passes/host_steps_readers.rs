@@ -98,6 +98,7 @@ mod tests {
         ("gateway/src/routes/learning.rs", "shows where lessons were written"),
         ("gateway/src/routes/memory.rs", "describes what reviews read"),
         ("gateway/src/routes/plan_chat_tools.rs", "forwards the plan chat's tools to the worker's plan_chat (routed)"),
+        ("gateway/src/mcp_data.rs", "names the worker's skill tools only to leave them out of the data sources it offers on /mcp; it reads no instructions"),
     ];
 
     const MARKERS: &[&str] = &[

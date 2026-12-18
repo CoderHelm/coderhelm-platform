@@ -545,6 +545,10 @@ fn own_session(claims: &Claims) -> Result<(), ApiError> {
 
 /// The built-in bases a scope opens, by name, for the consent page.
 pub fn scope_opens(scope: &str) -> Vec<&'static str> {
+    // The data sources aren't a base: queried live, one read at a time.
+    if scope == oauth::DATA_SCOPE {
+        return vec!["Data sources"];
+    }
     crate::lookups::BASES
         .iter()
         .filter(|b| b.scope == scope)
@@ -829,7 +833,8 @@ mod tests {
                 "work:read",
                 "infra:read",
                 "logs:read",
-                "security:read"
+                "security:read",
+                "data:read"
             ])
         );
         let s = server_metadata("https://ch.example.org");

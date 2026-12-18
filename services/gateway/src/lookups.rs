@@ -79,6 +79,15 @@ pub async fn worker_in_run(
     .await
 }
 
+/// The worker's tools for `scope` (its data sources, connections, skills
+/// and code graph), as Chat and the plan chat are offered them.
+pub async fn worker_tools(
+    state: &AppState,
+    scope: &plan_chat_tools::ChatScope,
+) -> plan_chat_tools::WorkerTools {
+    Box::pin(plan_chat_tools::setup(state, scope)).await
+}
+
 /// The team's knowledge bases `kb_ids`, searched exactly as Chat searches
 /// them.
 #[allow(clippy::too_many_arguments)]
@@ -267,6 +276,15 @@ mod tests {
     fn chat_and_mcp_use_the_same_layer() {
         let chat = include_str!("routes/brain.rs");
         let mcp = include_str!("mcp_lookups.rs");
+        let data = include_str!("mcp_data.rs");
+        let body = data.split("#[cfg(test)]").next().unwrap_or(data);
+        for d in ["plan_chat_tools::call(", "plan_chat_tools::setup("] {
+            assert!(
+                !body.contains(d),
+                "MCP data calls {d} around the shared layer"
+            );
+        }
+        assert!(body.contains("lookups::worker(") && body.contains("lookups::worker_tools("));
         let direct = [
             "chat_work::call(",
             "chat_code::run(",
