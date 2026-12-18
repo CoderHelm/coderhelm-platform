@@ -740,6 +740,12 @@ async fn asks_moved(state: &AppState, team: &str) {
 pub struct ActBody {
     pub key: String,
     pub op: String,
+    /// "Run on" for a fix: `cloud`, or `machine:<device id>` (an admin's
+    /// pick, or the machine's owner's, where its owner allows the kind:
+    /// alert fixes for a red main, CI fixes for failing checks). Left out:
+    /// the team's "Where work runs".
+    #[serde(default, rename = "where")]
+    pub run_where: Option<String>,
 }
 
 type Refusal = (StatusCode, Json<Value>);
@@ -923,6 +929,20 @@ pub async fn act(
         ));
     };
     let by = format!("@{login}");
+    // "Run on", checked before anything is claimed.
+    let chosen = match (&plan, body.op.as_str()) {
+        (Plan::FixMain { .. }, _) => Some(runner_api::team_work::WorkKind::Alert),
+        (Plan::FixChecks { .. }, _) => Some(runner_api::team_work::WorkKind::CiAndReview),
+        _ => None,
+    };
+    let chosen = match chosen {
+        Some(kind) => {
+            super::local_runs::route_of_where(&state, &claims, body.run_where.as_deref(), kind)
+                .await
+                .map_err(|e| super::security::refused_where(&e))?
+        }
+        None => None,
+    };
     let installation = super::api::get_team_installation_id(&state, &claims.team_id)
         .await
         .map_err(|c| refuse(c, "The GitHub app isn't installed."))?;
@@ -977,15 +997,27 @@ pub async fn act(
             claim(&state, team, key, op, &by, sig::claim_words("fix"), t)
                 .await
                 .map_err(|e| refuse(StatusCode::CONFLICT, &e))?;
-            let started =
-                start_main_fix(&state, &claims, installation, owner, name, m, &ticket).await;
+            let started = start_main_fix(
+                &state,
+                &claims,
+                installation,
+                (owner, name),
+                m,
+                &ticket,
+                chosen.as_ref().map(|c| c.route.clone()),
+            )
+            .await;
             match started {
                 Ok(()) => {
                     finish_claim(&state, team, key, op, sig::claim_words("fix"), "/runs").await;
                     info!(team, repo = %repo, "For you: a fix of a red main was asked for");
                     Ok(Json(json!({
-                        "effect": "CoderHelm is working on a fix. It opens a pull request for the team to review.",
+                        "effect": format!(
+                            "CoderHelm is working on a fix{}. It opens a pull request for the team to review.",
+                            super::local_runs::Chosen::on(chosen.as_ref())
+                        ),
                         "href": "/runs",
+                        "runs_on": chosen.as_ref().map(|c| c.label.clone()),
                     })))
                 }
                 Err(e) => {
@@ -1021,6 +1053,28 @@ pub async fn act(
                 })
                 .map(|(n, _)| format!("- `{n}`"))
                 .collect();
+            // "Run on": the round goes where the person chose, once
+            // (`local_run::fix_route` reads and clears it).
+            if let Some(c) = &chosen {
+                if let Err(e) = super::local_runs::tables(&state)
+                    .set_run(
+                        team,
+                        &run_id,
+                        &[(
+                            "local_fix_pending",
+                            aws_sdk_dynamodb::types::AttributeValue::S(c.route.clone()),
+                        )],
+                    )
+                    .await
+                {
+                    warn!(error = %e, "For you: where the fix round runs wasn't saved");
+                    release_claim(&state, team, key, op).await;
+                    return Err(refuse(
+                        StatusCode::BAD_GATEWAY,
+                        "CoderHelm couldn't be reached. Try again.",
+                    ));
+                }
+            }
             let msg = crate::models::WorkerMessage::Feedback(crate::models::FeedbackMessage {
                 team_id: team.to_string(),
                 installation_id: installation,
@@ -1054,8 +1108,12 @@ pub async fn act(
             let href = format!("/runs/detail?id={}", urlencoding::encode(&run_id));
             finish_claim(&state, team, key, op, sig::claim_words("fix"), &href).await;
             Ok(Json(json!({
-                "effect": "CoderHelm is fixing the failing checks. The result shows here when they run again.",
+                "effect": format!(
+                    "CoderHelm is fixing the failing checks{}. The result shows here when they run again.",
+                    super::local_runs::Chosen::on(chosen.as_ref())
+                ),
                 "href": href,
+                "runs_on": chosen.as_ref().map(|c| c.label.clone()),
             })))
         }
         Plan::Revert {
@@ -1121,10 +1179,10 @@ async fn start_main_fix(
     state: &AppState,
     claims: &Claims,
     installation: u64,
-    owner: &str,
-    name: &str,
+    (owner, name): (&str, &str),
     m: &MainCi,
     ticket: &str,
+    route: Option<String>,
 ) -> Result<(), Refusal> {
     use crate::models::{TicketMessage, TicketSource, WorkerMessage};
     if super::github_webhook::check_run_budget(state, &claims.team_id)
@@ -1197,6 +1255,7 @@ async fn start_main_fix(
             m.branch.clone()
         },
         image_attachments: vec![],
+        route_override: route,
         ..Default::default()
     });
     super::github_webhook::send_to_queue(state, &state.config.ticket_queue_url, &message)

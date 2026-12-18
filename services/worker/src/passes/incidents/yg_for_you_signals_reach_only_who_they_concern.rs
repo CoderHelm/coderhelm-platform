@@ -162,9 +162,17 @@ fn the_act_route_takes_a_key_and_an_op_and_reads_the_item_again() {
         .lines()
         .filter_map(|l| l.trim().strip_prefix("pub "))
         .collect();
-    assert_eq!(fields, ["key: String,", "op: String,"], "{body}");
+    // The item comes from the key only. "Run on" (`where`) names a place,
+    // never the item, and is checked by the same rules as every other
+    // source (`local_runs::route_of_where`).
+    assert_eq!(
+        fields,
+        ["key: String,", "op: String,", "run_where: Option<String>,"],
+        "{body}"
+    );
     let flat: String = src.chars().filter(|c| !c.is_whitespace()).collect();
     for needle in [
+        "super::local_runs::route_of_where(&state,&claims,body.run_where.as_deref(),kind)",
         "sig::find(&signals,&body.key)",
         "sig::offers(item,&body.op)",
         "plan_of(item,&body.op,&g.mains,&recs,&g.deploys)",

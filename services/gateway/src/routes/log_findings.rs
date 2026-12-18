@@ -400,6 +400,8 @@ struct GatewayEnv<'a> {
     state: &'a AppState,
     claims: &'a Claims,
     finding: &'a Finding,
+    /// "Run on": the run message's `route_override`, when the person chose.
+    route: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -473,6 +475,7 @@ impl StartEnv for GatewayEnv<'_> {
                 &self.claims.email,
             ),
             image_attachments: vec![],
+            route_override: self.route.clone(),
             ..Default::default()
         });
         let body = serde_json::to_string(&message).map_err(|e| e.to_string())?;
@@ -496,6 +499,11 @@ pub struct FixRequest {
     /// Map the finding's log group to `repo` for later fixes (admin+).
     #[serde(default)]
     remember: bool,
+    /// "Run on": `cloud`, or `machine:<device id>` (an admin's pick, or
+    /// the machine's owner's, where its owner allows alert fixes). Left
+    /// out: the team's "Where work runs".
+    #[serde(default, rename = "where")]
+    run_where: Option<String>,
 }
 
 /// Pure: the HTTP answer for a start that didn't happen.
@@ -680,10 +688,19 @@ pub async fn create_fix(
         .into_iter()
         .map(|s| format!("{} {}", s.timestamp, s.message).trim().to_string())
         .collect();
+    let chosen = super::local_runs::route_of_where(
+        &state,
+        &claims,
+        req.run_where.as_deref(),
+        runner_api::team_work::WorkKind::Alert,
+    )
+    .await
+    .map_err(|e| super::security::refused_where(&e))?;
     let env = GatewayEnv {
         state: &state,
         claims: &claims,
         finding: &f,
+        route: chosen.as_ref().map(|c| c.route.clone()),
     };
     let st = lf::start(
         &env,
@@ -728,6 +745,7 @@ pub async fn create_fix(
         "status": "fixing",
         "ticket_id": st.ticket_id,
         "repo": st.repo,
+        "runs_on": chosen.as_ref().map(|c| c.label.clone()),
     })))
 }
 

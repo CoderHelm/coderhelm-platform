@@ -759,12 +759,41 @@ pub async fn pin(
     ))
 }
 
+/// `POST /api/tests/:id/fix` and `/remove` body: "Run on".
+#[derive(Deserialize, Default)]
+pub struct RunOnBody {
+    /// `cloud`, or `machine:<device id>` (an admin's pick, or the
+    /// machine's owner's, where its owner allows flaky test fixes). Left
+    /// out: the team's "Where work runs".
+    #[serde(default, rename = "where")]
+    run_where: Option<String>,
+}
+
+/// The run's route for a test's fix or removal, from "Run on".
+async fn test_route(
+    state: &AppState,
+    claims: &Claims,
+    body: Option<Json<RunOnBody>>,
+) -> Result<Option<super::local_runs::Chosen>, (StatusCode, Json<Value>)> {
+    let run_where = body.and_then(|b| b.0.run_where);
+    super::local_runs::route_of_where(
+        state,
+        claims,
+        run_where.as_deref(),
+        runner_api::team_work::WorkKind::FlakyTest,
+    )
+    .await
+    .map_err(|e| super::security::refused_where(&e))
+}
+
 pub async fn fix(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
     Path(id): Path<String>,
+    body: Option<Json<RunOnBody>>,
 ) -> Reply {
     admin(&claims)?;
+    let chosen = test_route(&state, &claims, body).await?;
     let st = store(&state)?;
     let mut r = st
         .record(&claims.team_id, &id)
@@ -784,11 +813,15 @@ pub async fn fix(
     r.care.fix_requested_at = Some(now.to_rfc3339());
     r.care.fix_by = Some(claims.email.clone());
     r.care.fix_run_id = None;
+    r.care.run_where = chosen.as_ref().map(|c| c.route.clone());
     let state_now = r.state().as_str().to_string();
     r.events.push(event(
         &state_now,
         &state_now,
-        "A fix was asked for.".into(),
+        format!(
+            "A fix was asked for{}.",
+            super::local_runs::Chosen::on(chosen.as_ref())
+        ),
         &claims.email,
     ));
     st.put_record(&claims.team_id, &r)
@@ -810,7 +843,9 @@ pub async fn fix(
     .map_err(|e| internal("e2e queue fix", e))?;
     info!(team = %claims.team_id, test = %id, "Test fix asked for");
     let (test, _) = fresh_summary(&st, &claims.team_id, &r).await;
-    Ok(Json(json!({ "queued": true, "test": test })))
+    Ok(Json(
+        json!({ "queued": true, "test": test, "runs_on": chosen.map(|c| c.label) }),
+    ))
 }
 
 /// POST /api/tests/:id/remove: opens a pull request that deletes a
@@ -820,8 +855,10 @@ pub async fn remove(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
     Path(id): Path<String>,
+    body: Option<Json<RunOnBody>>,
 ) -> Reply {
     admin(&claims)?;
+    let chosen = test_route(&state, &claims, body).await?;
     let st = store(&state)?;
     let mut r = st
         .record(&claims.team_id, &id)
@@ -838,10 +875,14 @@ pub async fn remove(
         at: now.to_rfc3339(),
         ..Default::default()
     });
+    r.care.run_where = chosen.as_ref().map(|c| c.route.clone());
     r.events.push(event(
         "quarantined",
         "quarantined",
-        "A pull request that removes it was asked for.".into(),
+        format!(
+            "A pull request that removes it was asked for{}.",
+            super::local_runs::Chosen::on(chosen.as_ref())
+        ),
         &claims.email,
     ));
     st.put_record(&claims.team_id, &r)
@@ -863,7 +904,9 @@ pub async fn remove(
     .map_err(|e| internal("e2e queue remove", e))?;
     info!(team = %claims.team_id, test = %id, "Test removal asked for");
     let (test, _) = fresh_summary(&st, &claims.team_id, &r).await;
-    Ok(Json(json!({ "queued": true, "test": test })))
+    Ok(Json(
+        json!({ "queued": true, "test": test, "runs_on": chosen.map(|c| c.label) }),
+    ))
 }
 
 // ── Failure groups, coverage, recommendations ─────────────────────────────

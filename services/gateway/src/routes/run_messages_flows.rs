@@ -265,17 +265,16 @@ async fn a_run_that_ended_with_nothing_open_goes_on_in_a_new_run_with_the_messag
     );
 
     // A second message to the old run goes on to the run that continued it.
-    w.state
-        .dynamo
-        .put_item()
-        .table_name(&w.state.config.runs_table_name)
-        .item("team_id", AttributeValue::S(TEAM.into()))
-        .item("run_id", AttributeValue::S(said.followup_run_id.clone()))
-        .item("status", AttributeValue::S("running".into()))
-        .item("ticket_id", AttributeValue::S("GH-77".into()))
-        .send()
-        .await
-        .unwrap();
+    // Straight into the stand-in: the run the worker would start.
+    w.f.store.put(
+        "runs",
+        &[
+            ("team_id", json!(TEAM)),
+            ("run_id", json!(said.followup_run_id)),
+            ("status", json!("running")),
+            ("ticket_id", json!("GH-77")),
+        ],
+    );
     let was = (
         w.field(RUN, "status").await,
         w.field(RUN, "continued_run_id").await,
