@@ -296,6 +296,7 @@ pub(crate) fn unit_for(r: &Record) -> Option<FixUnit> {
 const FIX_ROUND_DELAY_SECS: i32 = 300;
 
 /// Puts one ticket for a fix unit on the ticket queue.
+#[allow(clippy::too_many_arguments)]
 async fn send_ticket(
     state: &WorkerState,
     team_id: &str,
@@ -414,9 +415,9 @@ fn slots<'a>(state: &'a WorkerState, team_id: &'a str) -> sec::DynamoSlots<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Starts the PR fixes that are due, within the day's limits. `only` is a
 /// person's request for one finding (started even in a dry run).
+#[allow(clippy::too_many_arguments)]
 async fn start_fixes(
     state: &WorkerState,
     team_id: &str,
