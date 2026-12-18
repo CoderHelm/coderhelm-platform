@@ -232,3 +232,105 @@ fn working_days_skip_weekends() {
         2
     );
 }
+
+// ── Changing hands mid-run, and the owner ─────────────────────────────────
+
+fn running_on_machine(n: &str) -> Item {
+    let mut i = item(n);
+    i.state = ItemState::Running;
+    i.run_id = "01JRUN".into();
+    i.runner = Some(crate::voyage::Runner {
+        kind: "machine".into(),
+        label: "Sam's Mac Studio".into(),
+        user: "USER#sam".into(),
+        presence: "online".into(),
+    });
+    i
+}
+
+#[test]
+fn an_item_not_running_just_goes_to_the_next_place() {
+    let h = handover(&item("2.1"), "Dana Ortiz, CoderHelm in the cloud", true);
+    assert!(!h.mid_run);
+    assert!(!h.can_move_now);
+    assert_eq!(
+        h.text,
+        "2.1 isn't running: its next run goes to Dana Ortiz, CoderHelm in the cloud."
+    );
+}
+
+#[test]
+fn a_run_on_a_machine_finishes_there_unless_it_moves_to_the_cloud_now() {
+    let it = running_on_machine("2.1");
+    let h = handover(&it, "Dana Ortiz, CoderHelm on her machine", false);
+    assert!(h.mid_run);
+    assert_eq!(h.running_on, "Sam's Mac Studio");
+    assert!(h.text.contains("That run finishes there"), "{}", h.text);
+    assert!(!h.can_move_now, "a machine to a machine can't move mid-run");
+
+    let h = handover(&it, "CoderHelm cloud", true);
+    assert!(h.can_move_now);
+    assert!(
+        h.move_text.contains("stops at its next step"),
+        "{}",
+        h.move_text
+    );
+}
+
+#[test]
+fn a_cloud_run_or_a_review_finishes_where_it_is() {
+    let mut it = running_on_machine("2.1");
+    it.runner = None;
+    let h = handover(&it, "Dana Ortiz, by hand", false);
+    assert_eq!(h.running_on, "CoderHelm cloud");
+    assert!(!h.can_move_now);
+    it.state = ItemState::InReview;
+    let h = handover(&it, "CoderHelm cloud", true);
+    assert!(h.text.contains("review rounds finish there"), "{}", h.text);
+    assert!(!h.can_move_now);
+}
+
+#[test]
+fn a_merged_item_says_nothing_changes() {
+    let mut it = item("1.1");
+    it.state = ItemState::Merged;
+    let h = handover(&it, "CoderHelm cloud", true);
+    assert!(!h.mid_run);
+    assert_eq!(h.text, "1.1 has merged; nothing changes for it.");
+}
+
+#[test]
+fn the_owner_changes_only_by_someone_who_may_and_to_a_member() {
+    let mut v = voyage(vec![item("1.1")]);
+    assert!(change_owner(&mut v, &dana(), &dana_actor(), false).is_err());
+    assert_eq!(v.owner, "USER#priya");
+    let text = change_owner(&mut v, &dana(), &priya(), true).unwrap();
+    assert_eq!(text, "Owner: Priya Shah to Dana Ortiz (by Priya Shah)");
+    assert_eq!(
+        (v.owner.as_str(), v.owner_name.as_str()),
+        ("USER#dana", "Dana Ortiz")
+    );
+    assert_eq!(
+        change_owner(&mut v, &dana(), &priya(), true).unwrap_err(),
+        "Dana Ortiz already owns it."
+    );
+    let viewer = Member {
+        id: "USER#val".into(),
+        name: "Val Reed".into(),
+        role_level: 0,
+        github_linked: false,
+    };
+    assert!(change_owner(&mut v, &viewer, &priya(), true)
+        .unwrap_err()
+        .contains("only read"));
+    v.state = VoyageState::Done;
+    let p = Member {
+        id: "USER#priya".into(),
+        name: "Priya Shah".into(),
+        role_level: 2,
+        github_linked: true,
+    };
+    assert!(change_owner(&mut v, &p, &priya(), true)
+        .unwrap_err()
+        .contains("finished"));
+}

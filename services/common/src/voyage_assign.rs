@@ -517,5 +517,126 @@ pub fn working_days_since(since: &str, now: &str) -> u32 {
     }
 }
 
+// ── Changing hands mid-run, and the voyage's owner ─────────────────────────
+
+/// The item has a run going now (planning, coding, checks or review rounds).
+pub fn mid_run(it: &Item) -> bool {
+    matches!(it.state, ItemState::Running | ItemState::InReview) && !it.run_id.is_empty()
+}
+
+/// Where the item's run is now, in words: "Sam's Mac Studio", "CoderHelm cloud".
+pub fn running_on(it: &Item) -> String {
+    match &it.runner {
+        Some(r) if !r.label.trim().is_empty() => r.label.clone(),
+        Some(r) if r.kind == "machine" => "a teammate's machine".into(),
+        _ => "CoderHelm cloud".into(),
+    }
+}
+
+fn runs_on_a_machine(it: &Item) -> bool {
+    it.runner.as_ref().is_some_and(|r| r.kind == "machine")
+}
+
+/// What happens to one item's run when it changes hands or where it runs,
+/// said before the person confirms.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Handover {
+    pub item_id: String,
+    /// "2.1" or its key.
+    pub label: String,
+    /// It has a run going now.
+    pub mid_run: bool,
+    /// Where that run is: "Sam's Mac Studio".
+    pub running_on: String,
+    /// The plain sentence: what happens if they confirm.
+    pub text: String,
+    /// The run can move now instead of finishing where it is: it is on a
+    /// machine and the item goes to the cloud (its round's lease ends there
+    /// and the cloud carries on from the same branch).
+    pub can_move_now: bool,
+    /// What moving it now does, when it can.
+    pub move_text: String,
+}
+
+/// What a change does to `it`'s run. `next` names where its next run goes
+/// ("Dana Ortiz, CoderHelm on her machine", "CoderHelm cloud");
+/// `next_is_cloud`: the change sends it to the cloud. A run is never
+/// stopped by a change of hands alone: it finishes where it is and the next
+/// round follows the change, unless the person moves it now.
+pub fn handover(it: &Item, next: &str, next_is_cloud: bool) -> Handover {
+    let l = label(it);
+    let mut h = Handover {
+        item_id: it.id.clone(),
+        label: l.clone(),
+        ..Default::default()
+    };
+    if let Some(w) = finished(it) {
+        h.text = format!("{l} {w}; nothing changes for it.");
+        return h;
+    }
+    if !mid_run(it) {
+        h.text = format!("{l} isn't running: its next run goes to {next}.");
+        return h;
+    }
+    let on = running_on(it);
+    h.mid_run = true;
+    h.running_on = on.clone();
+    h.text = if it.state == ItemState::InReview {
+        format!(
+            "{l} has a pull request in review from {on}. Its review rounds finish there; anything new goes to {next}."
+        )
+    } else {
+        format!(
+            "{l} is running on {on} now. That run finishes there; the next round goes to {next}."
+        )
+    };
+    if next_is_cloud && runs_on_a_machine(it) {
+        h.can_move_now = true;
+        h.move_text = format!(
+            "The run on {on} stops at its next step and carries on in CoderHelm cloud from the same branch."
+        );
+    }
+    h
+}
+
+/// Changes the voyage's owner. `may`: the caller owns it or may auto-run
+/// and reorder voyages (the gateway checks the permission). The owner
+/// answers for the voyage: its needs-you lines, the digest, and their own
+/// machine counts as theirs for its items.
+pub fn change_owner(v: &mut Voyage, to: &Member, by: &Actor, may: bool) -> Result<String, String> {
+    if !may {
+        return Err(
+            "Only the voyage's owner, or someone who may run voyages, can change its owner.".into(),
+        );
+    }
+    if matches!(
+        v.state,
+        VoyageState::Done | VoyageState::Abandoned | VoyageState::Archived
+    ) {
+        return Err("The voyage is finished; its owner stays as it was.".into());
+    }
+    if to.role_level < 1 {
+        return Err(format!(
+            "{} can only read on this team, so they can't own a voyage.",
+            to.name
+        ));
+    }
+    if v.owner == to.id {
+        return Err(format!("{} already owns it.", to.name));
+    }
+    let from = if v.owner_name.trim().is_empty() {
+        "nobody".to_string()
+    } else {
+        v.owner_name.clone()
+    };
+    v.owner = to.id.clone();
+    v.owner_name = to.name.clone();
+    Ok(if by.id == to.id {
+        format!("{} took over the voyage from {from}", to.name)
+    } else {
+        format!("Owner: {from} to {} (by {})", to.name, by.name)
+    })
+}
+
 #[cfg(test)]
 mod tests;

@@ -170,6 +170,12 @@ pub(crate) fn runner_of(p: &Placement, people: &[Person]) -> Runner {
             user: String::new(),
             presence: String::new(),
         },
+        Placement::Chosen { label, .. } => Runner {
+            kind: "machine".into(),
+            label: label.clone(),
+            user: String::new(),
+            presence: String::new(),
+        },
         Placement::Machine { user_id, .. } | Placement::WaitForMachine { user_id, .. } => Runner {
             kind: "machine".into(),
             label: p.label(people),

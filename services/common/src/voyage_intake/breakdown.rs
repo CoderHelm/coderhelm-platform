@@ -596,6 +596,8 @@ pub fn build(mut draft: Draft, ctx: &Context) -> Breakdown {
             assigned_at: String::new(),
             accept: Default::default(),
             accept_print: String::new(),
+            run_on: String::new(),
+            run_on_label: String::new(),
             answered_at: String::new(),
             decline_reason: String::new(),
             told_at: String::new(),

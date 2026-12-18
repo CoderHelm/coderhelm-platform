@@ -213,6 +213,18 @@ pub struct Settings {
     /// Run where.
     #[serde(default)]
     pub run_where: RunWhere,
+    /// "Run on" for the voyage's items: empty for the team's "Where work
+    /// runs" row (the assignee rule), `cloud`, or one machine's route
+    /// (`team_route::machine_route`), checked when it was chosen
+    /// (`team_route::one_off`: an admin or the machine's owner, and its
+    /// owner's consent). An item's own `run_on` wins over it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("cloud"))]
+    pub run_on: String,
+    /// The words for `run_on`: "CoderHelm cloud", "Sam's Mac Studio".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("CoderHelm cloud"))]
+    pub run_on_label: String,
     /// At most this many items at once, cloud and laptops together. 1 to 10.
     #[serde(default = "default_parallel")]
     #[schema(example = json!(3))]
@@ -302,6 +314,8 @@ impl Default for Settings {
         Settings {
             auto_run: false,
             run_where: RunWhere::Assignee,
+            run_on: String::new(),
+            run_on_label: String::new(),
             parallel: default_parallel(),
             plan_approval: PlanApproval::MilestoneFirst,
             stop_between_milestones: true,
@@ -828,6 +842,15 @@ pub struct Item {
     /// The voyage default unless set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_where: Option<RunWhere>,
+    /// "Run on" for this item, over the voyage's: empty for the voyage's
+    /// own, `cloud`, or one machine's route (checked when chosen).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("cloud"))]
+    pub run_on: String,
+    /// The words for `run_on`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("CoderHelm cloud"))]
+    pub run_on_label: String,
     /// Ticket choice for this item when it differs from the voyage's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracker: Option<Tracker>,
@@ -949,6 +972,15 @@ impl Item {
     /// Where it runs: its own choice or the voyage's.
     pub fn runs_where(&self, voyage: &Settings) -> RunWhere {
         self.run_where.unwrap_or(voyage.run_where)
+    }
+    /// Its "Run on": its own choice, else the voyage's (empty: the team's
+    /// row), as `(route, words)`.
+    pub fn runs_on<'a>(&'a self, voyage: &'a Settings) -> (&'a str, &'a str) {
+        if self.run_on.is_empty() {
+            (&voyage.run_on, &voyage.run_on_label)
+        } else {
+            (&self.run_on, &self.run_on_label)
+        }
     }
     /// Its tracker: its own choice or the voyage's.
     pub fn tracker<'a>(&'a self, voyage: &'a Settings) -> &'a Tracker {

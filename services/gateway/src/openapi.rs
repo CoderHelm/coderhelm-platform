@@ -155,6 +155,21 @@ pub const PUBLIC_ROUTES: &[PublicRoute] = &[
         "voyages::update_settings",
     ),
     key(
+        "PUT",
+        "/api/voyages/:voyage_id/owner",
+        "voyages::change_owner",
+    ),
+    key(
+        "PUT",
+        "/api/voyages/:voyage_id/run-on",
+        "voyages::set_run_on",
+    ),
+    key(
+        "POST",
+        "/api/voyages/:voyage_id/handover",
+        "voyages::preview_handover",
+    ),
+    key(
         "POST",
         "/api/voyages/:voyage_id/tracker",
         "voyages::switch_tracker",
@@ -437,6 +452,9 @@ are verified by their signatures.";
         crate::routes::voyages::answer_assignment,
         crate::routes::voyages::create_tickets,
         crate::routes::voyages::update_settings,
+        crate::routes::voyages::change_owner,
+        crate::routes::voyages::set_run_on,
+        crate::routes::voyages::preview_handover,
         crate::routes::voyages::switch_tracker,
         crate::routes::voyages::epic_sync,
         crate::routes::voyages::get_approval,

@@ -900,7 +900,7 @@ async fn start_ticketless(
         Placement::Machine { user_id, .. } | Placement::WaitForMachine { user_id, .. } => {
             Some(user_id.clone()).filter(|u| !u.is_empty())
         }
-        Placement::Cloud { .. } => None,
+        Placement::Cloud { .. } | Placement::Chosen { .. } => None,
     };
     let run_id = ulid::Ulid::new().to_string();
     let msg = common::voyage_run::item_ticket(

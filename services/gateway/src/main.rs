@@ -1316,6 +1316,18 @@ fn build_app(state: Arc<AppState>) -> Router {
             put(routes::voyages::update_settings),
         )
         .route(
+            "/voyages/:voyage_id/owner",
+            put(routes::voyages::change_owner),
+        )
+        .route(
+            "/voyages/:voyage_id/run-on",
+            put(routes::voyages::set_run_on),
+        )
+        .route(
+            "/voyages/:voyage_id/handover",
+            post(routes::voyages::preview_handover),
+        )
+        .route(
             "/voyages/:voyage_id/tracker",
             post(routes::voyages::switch_tracker),
         )

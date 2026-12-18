@@ -296,6 +296,8 @@ fn new_item(v: &Voyage, ctx: &Ctx, milestone: &str, title: &str, origin: &str) -
         assigned_at: String::new(),
         accept: Default::default(),
         accept_print: String::new(),
+        run_on: String::new(),
+        run_on_label: String::new(),
         answered_at: String::new(),
         decline_reason: String::new(),
         told_at: String::new(),
@@ -649,7 +651,7 @@ fn apply_inner(v: &mut Voyage, op: &EditOp, ctx: &Ctx) -> Result<Applied, String
                 }
             }
         }
-        EditOp::Assign { items, to, how } => {
+        EditOp::Assign { items, to, how, .. } => {
             let to = match to.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
                 None => None,
                 Some(t) => Some(member(ctx, t).ok_or_else(|| {
@@ -1042,6 +1044,7 @@ mod tests {
             items: vec!["1.1".into(), "1.2".into()],
             to: Some("USER#sam".into()),
             how: Some(RunWhere::Machine),
+            move_now: false,
         };
         let a = apply(&mut v, &op, &c).unwrap();
         assert_eq!(v.items[0].accept, Accept::Pending);
@@ -1059,6 +1062,7 @@ mod tests {
             items: vec!["2.1".into()],
             to: Some("Dana Ortiz".into()),
             how: Some(RunWhere::Cloud),
+            move_now: false,
         };
         let a = apply(&mut v, &op, &c).unwrap();
         assert_eq!(v.items[2].accept, Accept::None);
@@ -1070,6 +1074,7 @@ mod tests {
             items: vec!["1.1".into(), "1.2".into()],
             to: Some("USER#outsider".into()),
             how: None,
+            move_now: false,
         };
         assert!(apply(&mut v, &op, &c)
             .unwrap_err()
@@ -1078,6 +1083,7 @@ mod tests {
             items: vec!["1.1".into()],
             to: Some("USER#vi".into()),
             how: None,
+            move_now: false,
         };
         assert!(apply(&mut v, &op, &c)
             .unwrap_err()

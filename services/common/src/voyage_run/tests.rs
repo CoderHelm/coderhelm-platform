@@ -1245,3 +1245,32 @@ fn the_assignees_yes_is_what_lets_her_laptop_take_it() {
     voyage_assign::answer(&mut v.items[0], &dana_a, false, "Too much on now", now).unwrap();
     assert!(w.auto(&[&v]).starts[0].placement.is_cloud());
 }
+
+#[test]
+fn run_on_a_chosen_machine_goes_with_the_run_and_an_item_choice_wins() {
+    let (w, mut v) = on_dana(vec![laptop("dana-mbp", 5)]);
+    let desk = crate::local_runs::team_route::machine_route("sam-desk", "Priya Shah");
+    v.settings.run_on = desk.clone();
+    v.settings.run_on_label = "Sam's workstation".into();
+    let p = &w.auto(&[&v]).starts[0].placement;
+    assert_eq!(
+        p,
+        &Placement::Chosen {
+            route: desk.clone(),
+            device_id: "sam-desk".into(),
+            label: "Sam's workstation".into(),
+        }
+    );
+    assert_eq!(p.route_override(&v.items[0]), Some(desk));
+
+    // The item's own "cloud" wins over the voyage's machine.
+    v.items[0].run_on = "cloud".into();
+    let p = &w.auto(&[&v]).starts[0].placement;
+    assert_eq!(
+        p,
+        &Placement::Cloud {
+            reason: RouteReason::OverrideCloud
+        }
+    );
+    assert_eq!(p.route_override(&v.items[0]).as_deref(), Some("cloud"));
+}
