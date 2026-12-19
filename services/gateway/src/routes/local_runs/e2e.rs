@@ -1748,6 +1748,42 @@ async fn a_round_runs_on_priyas_machine_end_to_end() {
     w.check_no_secret_stored().await;
 }
 
+/// "Any repo you can read" (no repo picked, as Use every repo leaves it):
+/// the round is offered to the machine and runs there. Runners up to 0.1.7
+/// report no repo at all then (`CODERHELM_E2E_RUNNER` at one shows it);
+/// newer ones report each team repo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_no_repo_picked_the_round_runs_on_the_machine() {
+    require_runner();
+    let w = World::new("every", "run_430", Edit::Plan).await;
+    w.f.store.put(
+        "repos",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!(format!("REPO#{REPO}"))),
+            ("repo_name", json!(REPO)),
+            ("enabled", json!(true)),
+        ],
+    );
+    let t = w.tables();
+    let before = t.settings_of(TEAM, USER).await.unwrap();
+    let every = PersonSettings {
+        repos: Vec::new(),
+        ..before.clone()
+    };
+    t.save_settings(TEAM, USER, &every, before.version)
+        .await
+        .unwrap();
+    w.setup().await;
+    let states = w.daemon_once().await;
+    assert!(
+        position(&states, "offered").is_some() && position(&states, "running").is_some(),
+        "the round was offered and ran on the machine: {states:?}\n{}",
+        w.dump()
+    );
+    assert_eq!(w.record().await.executor, Executor::Local);
+}
+
 /// A person tells a run working on Priya's machine what to do differently,
 /// mid-round, from the terminal (`coderhelm say`, the run page's own path on
 /// the server): the next heartbeat carries it with the lease, the runner
@@ -2886,7 +2922,8 @@ async fn the_install_command_works_in_a_new_terminal() {
         st.stdout
             .lines()
             .next()
-            .is_some_and(|l| l.contains(" · Ready · ")),
+            // The same first line Your machine shows.
+            .is_some_and(|l| l.starts_with("Ready: tickets run on this ")),
         "status: {}\n{}\n{}",
         st.stdout,
         st.stderr,

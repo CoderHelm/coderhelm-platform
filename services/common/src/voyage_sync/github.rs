@@ -638,7 +638,13 @@ pub mod fake {
                     let k = (format!("{o}/{n}"), num.parse().unwrap_or(0));
                     match s.issues.get_mut(&k) {
                         Some(i) => {
-                            i["state"] = body["state"].clone();
+                            if let Some(a) = body["assignees"].as_array() {
+                                let who: Vec<Value> =
+                                    a.iter().map(|l| json!({ "login": l })).collect();
+                                i["assignees"] = json!(who);
+                            } else {
+                                i["state"] = body["state"].clone();
+                            }
                             ok(i.clone())
                         }
                         None => status(404, "Not Found"),

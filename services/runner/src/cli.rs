@@ -480,17 +480,18 @@ pub fn setup(args: &[String]) -> i32 {
         // What `coderhelm status` will say, once the agent has started and
         // asked CoderHelm (it reports within seconds).
         match first_report(&since, Duration::from_secs(20)) {
-            Some(s) if state_words(Some(&s)) != "Ready" => {
-                println!("\n{}", state_words(Some(&s)));
-                for code in &s.readiness {
-                    println!("{} Fix: {}", code.line(), preflight::fix_line(*code));
+            Some(s) => {
+                // Setup ends with the answer Your machine shows.
+                let v = crate::follow::machine_verdict(Some(&s), chrono::Utc::now().timestamp());
+                println!("\n{}", v.headline);
+                if let Some(f) = fix_words(&v) {
+                    println!("{f}");
+                    println!("Check again any time: coderhelm status");
+                    return 0;
                 }
-                println!("Check again any time: coderhelm status");
-                return 0;
             }
-            Some(_) => {}
             None => println!(
-                "\nThe CoderHelm agent hasn't reported yet; check in a minute: coderhelm status"
+                "\nThe CoderHelm service hasn't reported yet; check in a minute: coderhelm status"
             ),
         }
     }
@@ -521,6 +522,15 @@ pub fn setup(args: &[String]) -> i32 {
     }
     println!("Turn it off any time: coderhelm pause");
     0
+}
+
+/// The verdict's fix as one line, or none when ready.
+pub(crate) fn fix_words(v: &runner_api::verdict::Verdict) -> Option<String> {
+    match (v.fix.as_str(), v.fix_command.as_str()) {
+        ("", _) => None,
+        (f, "") => Some(format!("Fix: {f}")),
+        (f, c) => Some(format!("Fix: {f} Run: {c}")),
+    }
 }
 
 /// How old a report may be before it is said with its age: the agent
@@ -615,12 +625,18 @@ pub fn status() -> i32 {
             None
         }
     };
-    println!(
-        "On: {} · {} · {}",
-        cfg.machine_name,
-        state_words(s.as_ref()),
-        cfg.team_name
-    );
+    // The first line is the same answer Your machine gives, in its words.
+    let v = crate::follow::machine_verdict(s.as_ref(), chrono::Utc::now().timestamp());
+    println!("{}", v.headline);
+    if let Some(f) = fix_words(&v) {
+        println!("{f}");
+    }
+    // A report that is old, or whose time doesn't read, is said as such.
+    let said = state_words(s.as_ref());
+    if said != state_now(s.as_ref()) {
+        println!("{said}");
+    }
+    println!("Machine: {} · {}", cfg.machine_name, cfg.team_name);
     if let Some(bin) = claude::bin() {
         match claude::try_auth_status(&bin, Some(&home::claude_dir())) {
             Ok(a) if a.signed_in => println!("Claude: runs use {}", plan_words(&a)),
@@ -843,36 +859,84 @@ pub fn fix_lines(reported: &[Readiness], here: &preflight::Picture) -> (Vec<Stri
 
 pub fn fix() -> i32 {
     let cfg = home::Config::load();
-    // What the agent last told CoderHelm: the dashboard's "Not ready" is
-    // this list, so fix answers it too (the team's disk encryption check
-    // runs here when the agent reported it, or couldn't make it).
+    if !cfg.enrolled() {
+        println!("Not set up. Run: coderhelm setup");
+        return 1;
+    }
+    // The answer Your machine and `coderhelm status` give: fix that first.
     let status = daemon::read_status();
+    let v = crate::follow::machine_verdict(status.as_ref(), chrono::Utc::now().timestamp());
+    let ask_run =
+        |what: &str| interactive(&[]) && ask(&format!("{what} [y/N] ")).eq_ignore_ascii_case("y");
+    println!("{}", v.headline);
+    if let Some(f) = fix_words(&v) {
+        println!("{f}");
+    }
+    use runner_api::verdict::VerdictReason as C;
+    match v.code {
+        C::ServiceStopped => {
+            if std::env::var("CODERHELM_NO_UNIT").is_ok() {
+                println!("Start it with: coderhelm daemon");
+            } else if ask_run("Start the CoderHelm service now?") {
+                let bin = std::env::current_exe()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                match unit::install(&bin) {
+                    Ok(()) => println!("Started. Check in a minute: coderhelm status"),
+                    Err(e) => eprintln!("{e}"),
+                }
+            }
+        }
+        C::Paused if ask_run("Resume now?") => {
+            pause(false);
+        }
+        C::PersonOff if ask_run("Turn it on now?") => {
+            crate::repos_cli::settings(&["set".into(), "run-here".into(), "on".into()]);
+        }
+        _ => {}
+    }
+    // What the agent last told CoderHelm: the dashboard's "Not ready" is
+    // this list, so fix answers it too. Checked with the team's last rules
+    // (FileVault, versions, sign-in kinds), and the disk encryption check
+    // whenever the agent reported it or couldn't make it.
     let reported = status
         .as_ref()
         .map(|s| s.readiness.clone())
         .unwrap_or_default();
-    let team = TeamState {
-        require_disk_encryption: reported.contains(&Readiness::DiskNotEncrypted)
-            || status.as_ref().is_some_and(|s| {
-                s.unchecked
-                    .iter()
-                    .any(|u| u.check == crate::unknown::Check::DiskEncryption)
-            }),
-        ..TeamState::default()
-    };
+    let mut team = status
+        .as_ref()
+        .map(|s| s.team_state.clone())
+        .unwrap_or_default();
+    if reported.contains(&Readiness::DiskNotEncrypted)
+        || status.as_ref().is_some_and(|s| {
+            s.unchecked
+                .iter()
+                .any(|u| u.check == crate::unknown::Check::DiskEncryption)
+        })
+    {
+        team.require_disk_encryption = true;
+    }
     let p = preflight::check(&team, &cfg.repos);
     let (lines, recheck) = fix_lines(&reported, &p);
+    let ready = v.state == runner_api::verdict::VerdictState::Ready;
+    let said = v
+        .readiness
+        .map(|r| format!("{} Fix: {}", r.line(), preflight::fix_line(r)));
     for l in &lines {
+        // The verdict's own reason is already said above; "Nothing to
+        // fix" only when the verdict is ready too.
+        if said.as_deref() == Some(l.as_str())
+            || (!ready && (l == "Nothing to fix." || l == "Nothing else to fix."))
+        {
+            continue;
+        }
         println!("{l}");
     }
     if recheck {
         daemon::ask_recheck();
     }
     for code in &p.readiness {
-        if preflight::fix_is_safe(*code)
-            && interactive(&[])
-            && ask(&format!("{} Run the fix now? [y/N] ", code.line())).eq_ignore_ascii_case("y")
-        {
+        if preflight::fix_is_safe(*code) && ask_run(&format!("{} Run the fix now?", code.line())) {
             match code {
                 Readiness::ClaudeSignedOut | Readiness::ClaudePlanNotAllowed => {
                     claude_login();

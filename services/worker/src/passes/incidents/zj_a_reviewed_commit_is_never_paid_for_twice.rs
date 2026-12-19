@@ -9,10 +9,8 @@
 //! person asked (the re-request button, a reply) or because the review didn't
 //! finish. A reviewer change never starts a paid review of a reviewed commit:
 //! an automatic trigger returns the standing verdict whichever build wrote
-//! it, and the sweep leaves it alone. A commit gets at most
-//! `review_description::MAX_PER_HEAD` description reviews.
-
-use std::collections::HashSet;
+//! it, and the sweep leaves it alone. An edit of the description alone never
+//! starts a review (`review_gate`); the next push or ask reads it.
 
 use chrono::{DateTime, Utc};
 
@@ -47,16 +45,13 @@ fn a_reviewer_change_starts_no_review_of_a_reviewed_commit() {
                 "ready_for_review",
             ] {
                 assert!(
-                    matches!(
-                        start(trigger, HEAD, "", &records),
-                        Start::ReturnExisting { .. }
-                    ),
+                    matches!(start(trigger, HEAD, &records), Start::ReturnExisting { .. }),
                     "{trigger} on a reviewed commit ({verdict}, build {build:?}) is not paid for"
                 );
             }
             // A person's ask is.
-            assert_eq!(start("rerequest", HEAD, "", &records), Start::Review);
-            assert_eq!(start("reply", HEAD, "", &records), Start::Review);
+            assert_eq!(start("rerequest", HEAD, &records), Start::Review);
+            assert_eq!(start("reply", HEAD, &records), Start::Review);
         }
     }
 }
@@ -78,23 +73,26 @@ fn the_sweep_never_sends_a_reviewed_commit_back_after_a_deploy() {
 }
 
 #[test]
-fn a_commit_gets_only_so_many_description_reviews() {
-    use common::review_description::{cap_sk, MAX_PER_HEAD};
-    // The worker takes the commit's slots in order; the edit that finds them
-    // all held is skipped. Twenty edits of one commit, three reviews.
-    let mut held: HashSet<String> = HashSet::new();
-    let mut reviewed = 0;
+fn an_edit_of_the_description_never_starts_a_review() {
+    use crate::passes::review_gate::{decide, Admission, Job, Skip};
+    // Twenty edits of one commit: none is reviewed.
     for _edit in 0..20 {
-        let slot = (1..=MAX_PER_HEAD).find(|n| held.insert(cap_sk("acme", "web", 7, HEAD, *n)));
-        if slot.is_some() {
-            reviewed += 1;
-        }
+        let job = Job {
+            trigger: common::review_description::TRIGGER,
+            head: HEAD,
+            ..Default::default()
+        };
+        assert_eq!(decide(&job), Some(Admission::Skip(Skip::DescriptionOnly)));
     }
-    assert_eq!(reviewed, MAX_PER_HEAD as usize);
-    // A new commit has its own.
-    assert!(held.insert(cap_sk("acme", "web", 7, "newhead", 1)));
-    // The worker takes the slots where the description is reviewed.
+    // The gateway queues nothing for an edit, and a changed description no
+    // longer turns a push into a description review.
+    let hook = include_str!("../../../../gateway/src/routes/github_webhook.rs");
+    assert!(hook.contains("a description edit is not a review trigger"));
     let src = include_str!("../review_pr.rs");
-    assert!(src.contains("common::review_description::MAX_PER_HEAD"));
-    assert!(src.contains("common::review_description::cap_sk("));
+    assert!(!src.contains("common::review_description::MAX_PER_HEAD"));
+    let records = vec![standing("REQUEST_CHANGES", "")];
+    assert!(matches!(
+        start("ready_for_review", HEAD, &records),
+        Start::ReturnExisting { .. }
+    ));
 }

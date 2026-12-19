@@ -17,7 +17,6 @@ use common::review_config::{asks_review, build, view, Trigger};
 use serde_json::json;
 
 const HOOK: &str = include_str!("../../../../gateway/src/routes/github_webhook.rs");
-const DESC: &str = include_str!("../../../../gateway/src/routes/description_review.rs");
 const GATE: &str = include_str!("../await_merge.rs");
 
 fn fn_src<'a>(src: &'a str, head: &str) -> &'a str {
@@ -67,8 +66,6 @@ fn every_pr_reviews_go_through_the_labelled_path_s_checks() {
     assert!(at("check_run_budget(") < at("send_review_job("));
     // The trigger is read from the repo's config.
     assert!(HOOK.contains("trigger: common::review_config::Trigger::of(&item)"));
-    // An edited description re-reviews the same pull requests a push does.
-    assert!(DESC.contains("pr_event_asks_review(&cfg, \"synchronize\", payload)"));
     // A pull request every_pr opted in gets the merge gate's status comment.
     assert!(GATE.contains("|| cfg.review_every_pr"));
 }

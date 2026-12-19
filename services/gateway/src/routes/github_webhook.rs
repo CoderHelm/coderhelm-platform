@@ -2201,10 +2201,16 @@ async fn handle_pull_request(
         return handle_review_trigger(state, payload, installation_id, team_id, action).await;
     }
 
-    // The description edited to answer CoderHelm's review (facts confirmed
-    // from the real system, a requested change explained): review again.
+    // An edit of the description alone never starts a review: the next
+    // review a push or a person's ask starts reads the description as it is
+    // then. Reviewing every edit paid for a full review of an unchanged
+    // commit, most often for CoderHelm's own description rewrites.
     if action == "edited" {
-        return super::description_review::handle(state, payload, installation_id, team_id).await;
+        info!(
+            pr = payload["pull_request"]["number"].as_u64().unwrap_or(0),
+            "Pull request edited — a description edit is not a review trigger"
+        );
+        return Ok(StatusCode::OK);
     }
 
     let merged = payload["pull_request"]["merged"].as_bool().unwrap_or(false);
@@ -5120,8 +5126,7 @@ async fn handle_review_trigger(
 }
 
 /// Pure: whether this `pull_request` event asks for a review under the repo's
-/// trigger (`common::review_config::asks_review`). The same answer for a push
-/// and for an edited description (`description_review`).
+/// trigger (`common::review_config::asks_review`).
 pub(crate) fn pr_event_asks_review(cfg: &ReviewConfig, action: &str, payload: &Value) -> bool {
     let pr = &payload["pull_request"];
     let carries_label = pr["labels"]

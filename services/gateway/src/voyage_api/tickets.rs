@@ -278,12 +278,37 @@ pub async fn push_assignees(
     items: &[&common::voyage::Item],
     logins: &std::collections::BTreeMap<String, String>,
 ) -> Vec<String> {
-    let mut notes = Vec::new();
-    let items: Vec<&&common::voyage::Item> = items.iter().filter(|i| i.ticket.is_some()).collect();
+    let items: Vec<&common::voyage::Item> = items
+        .iter()
+        .copied()
+        .filter(|i| i.ticket.is_some())
+        .collect();
     if items.is_empty() {
-        return notes;
+        return Vec::new();
     }
     let ctx = ctx_for(state, claims).await;
+    // Each member's proven Jira account, read once.
+    let mut accounts: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for it in &items {
+        let jira = it.ticket.as_ref().is_some_and(|t| t.tracker != "github");
+        if jira && !it.assignee_id.is_empty() && !accounts.contains_key(&it.assignee_id) {
+            let a = crate::identity::proven_jira(state, &claims.team_id, &it.assignee_id).await;
+            accounts.insert(it.assignee_id.clone(), a);
+        }
+    }
+    push_assignees_with(&ctx, &items, logins, &accounts).await
+}
+
+/// [`push_assignees`] once the clients, GitHub logins and proven Jira
+/// accounts (user id to account) are known. An item with no one (`to` was
+/// none) clears the ticket's assignee.
+pub async fn push_assignees_with(
+    ctx: &Ctx,
+    items: &[&common::voyage::Item],
+    logins: &BTreeMap<String, String>,
+    accounts: &BTreeMap<String, Option<String>>,
+) -> Vec<String> {
+    let mut notes = Vec::new();
     for it in items {
         let Some(t) = &it.ticket else { continue };
         let who = it.assignee.clone();
@@ -313,11 +338,7 @@ pub async fn push_assignees(
             }
         } else {
             let Some(j) = &ctx.jira else { continue };
-            let account = if it.assignee_id.is_empty() {
-                None
-            } else {
-                crate::identity::proven_jira(state, &claims.team_id, &it.assignee_id).await
-            };
+            let account = accounts.get(&it.assignee_id).cloned().flatten();
             if !it.assignee.is_empty() && account.is_none() {
                 notes.push(format!(
                     "{who}'s Jira account isn't linked, so {} keeps its Jira assignee.",
@@ -334,6 +355,63 @@ pub async fn push_assignees(
         }
     }
     notes
+}
+
+// ── "Starts after" rules, out to Jira ───────────────────────────────────────
+
+/// Writes "starts after" rules as Jira "Blocks" links (or takes them away).
+/// Best effort: the rule stands in CoderHelm whatever Jira says, and the
+/// notes say in plain words which link Jira didn't take.
+pub async fn write_rule_links(ctx: &Ctx, changes: &[super::edits::RuleLink]) -> Vec<String> {
+    let mut notes = Vec::new();
+    if changes.is_empty() {
+        return notes;
+    }
+    let Some(j) = &ctx.jira else {
+        let why = if ctx.jira_off.is_empty() {
+            "Jira isn't connected".to_string()
+        } else {
+            ctx.jira_off.trim_end_matches('.').to_string()
+        };
+        for c in changes {
+            notes.push(rule_note(c, &why));
+        }
+        return notes;
+    };
+    for c in changes {
+        let r = if c.add {
+            j.link(&c.blocker, &c.blocked).await
+        } else {
+            j.unlink(&c.blocker, &c.blocked).await.map(|_| ())
+        };
+        if let Err(e) = r {
+            let why = if common::voyage_sync::jira::is_old_op(&e) {
+                "the CoderHelm app in Jira is older than this change and updates itself soon"
+                    .to_string()
+            } else {
+                e.reason.trim_end_matches('.').to_string()
+            };
+            warn!(blocker = %c.blocker, blocked = %c.blocked, add = c.add, "voyage rule link not written to Jira: {}", e.reason);
+            notes.push(rule_note(c, &why));
+        }
+    }
+    notes
+}
+
+/// "ACME-5 waits on ACME-3 here; Jira didn't take the link: <why>".
+fn rule_note(c: &super::edits::RuleLink, why: &str) -> String {
+    let why: String = why.chars().take(200).collect();
+    if c.add {
+        format!(
+            "{} waits on {} here; Jira didn't take the link: {why}.",
+            c.blocked, c.blocker
+        )
+    } else {
+        format!(
+            "{} no longer waits on {} here; Jira kept its link: {why}.",
+            c.blocked, c.blocker
+        )
+    }
 }
 
 // ── Create ──────────────────────────────────────────────────────────────────

@@ -150,19 +150,16 @@ pub enum Start {
     ReturnExisting {
         verdict: String,
     },
-    /// The commit was reviewed, but its description has changed since (a
-    /// draft's edit is not reviewed until it is marked ready, say): reviewed
-    /// as a description edit.
-    DescriptionChanged,
 }
 
 /// Rule 1: an automatic trigger for an already-reviewed commit returns the
-/// existing verdict, unless its description moved on since. A person's ask
-/// always gets a fresh model review; a run's own review of its PR always runs, the
-/// run needs its verdict. An older record with no fingerprint keeps returning
-/// its verdict here: a burst of events for one commit must not start paid
-/// reviews, and a person's ask reviews it afresh.
-pub fn start(trigger: &str, head: &str, description: &str, records: &[ReviewRecord]) -> Start {
+/// existing verdict. A person's ask always gets a fresh model review; a run's
+/// own review of its PR always runs, the run needs its verdict. A description
+/// that changed since is not a reason to review the commit again: an edit of
+/// the description alone never starts a review (`review_gate`), and the next
+/// push or ask reads it. A burst of events for one commit never starts paid
+/// reviews.
+pub fn start(trigger: &str, head: &str, records: &[ReviewRecord]) -> Start {
     if trigger_kind(trigger) == TriggerKind::Explicit || trigger == super::review_pr::TRIGGER_RUN {
         return Start::Review;
     }
@@ -170,11 +167,8 @@ pub fn start(trigger: &str, head: &str, description: &str, records: &[ReviewReco
         // A verdict another reviewer build wrote still stands for this
         // commit: a deploy never starts a paid review of a commit that was
         // reviewed (a person's ask does).
-        Some(r) => match &r.fingerprint {
-            Some(f) if f.description != description => Start::DescriptionChanged,
-            _ => Start::ReturnExisting {
-                verdict: r.verdict.clone(),
-            },
+        Some(r) => Start::ReturnExisting {
+            verdict: r.verdict.clone(),
         },
         None => Start::Review,
     }
@@ -928,23 +922,23 @@ mod tests {
     fn an_automatic_trigger_on_a_reviewed_head_returns_the_verdict() {
         let records = vec![rec("h1", "APPROVE", "2026-10-01T00:00:00Z")];
         assert_eq!(
-            start("synchronize", "h1", "", &records),
+            start("synchronize", "h1", &records),
             Start::ReturnExisting {
                 verdict: "APPROVE".into()
             }
         );
-        assert_eq!(start("labeled", "h2", "", &records), Start::Review);
+        assert_eq!(start("labeled", "h2", &records), Start::Review);
         // A person asked, or a run needs the verdict: it runs.
-        assert_eq!(start("reply", "h1", "", &records), Start::Review);
-        assert_eq!(start("rerequest", "h1", "", &records), Start::Review);
+        assert_eq!(start("reply", "h1", &records), Start::Review);
+        assert_eq!(start("rerequest", "h1", &records), Start::Review);
         // A description edit that answers the review is a person's ask: the
         // same commit is reviewed again with the new description.
-        assert_eq!(start("description", "h1", "", &records), Start::Review);
-        assert_eq!(start("run", "h1", "", &records), Start::Review);
+        assert_eq!(start("description", "h1", &records), Start::Review);
+        assert_eq!(start("run", "h1", &records), Start::Review);
         // A review that didn't finish isn't a verdict.
         let mut failed = rec("h1", "REQUEST_CHANGES", "2026-10-01T00:00:00Z");
         failed.body = format!("{} (x)", super::super::review_sweep::LEGACY_FAILED_PREFIX);
-        assert_eq!(start("synchronize", "h1", "", &[failed]), Start::Review);
+        assert_eq!(start("synchronize", "h1", &[failed]), Start::Review);
     }
 
     #[test]
@@ -1410,17 +1404,17 @@ mod tests {
     fn a_persons_reask_always_gets_a_fresh_review() {
         // Reviewed, nothing changed: a person's ask still reviews afresh.
         let records = vec![rec("h1", "APPROVE", "2026-10-01T00:00:00Z")];
-        assert_eq!(start("reply", "h1", "", &records), Start::Review);
-        assert_eq!(start("rerequest", "h1", "", &records), Start::Review);
+        assert_eq!(start("reply", "h1", &records), Start::Review);
+        assert_eq!(start("rerequest", "h1", &records), Start::Review);
         // An automatic trigger keeps the cheap path: the verdict stands.
         assert!(matches!(
-            start("synchronize", "h1", "", &records),
+            start("synchronize", "h1", &records),
             Start::ReturnExisting { .. }
         ));
     }
 
     #[test]
-    fn an_automatic_trigger_reviews_again_only_for_a_changed_description() {
+    fn a_changed_description_never_reviews_a_reviewed_commit_again() {
         let mut r = rec("h1", "REQUEST_CHANGES", "2026-10-01T00:00:00Z");
         r.fingerprint = Some(super::super::review_fingerprint::Fingerprint {
             head: "h1".into(),
@@ -1429,14 +1423,16 @@ mod tests {
         });
         let records = vec![r];
         assert_eq!(
-            start("ready_for_review", "h1", "d1", &records),
+            start("ready_for_review", "h1", &records),
             Start::ReturnExisting {
                 verdict: "REQUEST_CHANGES".into()
             }
         );
         assert_eq!(
-            start("ready_for_review", "h1", "d2", &records),
-            Start::DescriptionChanged
+            start("ready_for_review", "h1", &records),
+            Start::ReturnExisting {
+                verdict: "REQUEST_CHANGES".into()
+            }
         );
     }
 
@@ -1594,7 +1590,7 @@ mod tests {
         let changed = fp::changes(prev.fingerprint.as_ref(), &state);
         assert!(changed.is_empty());
         assert_eq!(
-            start("rerequest", &prev.head_sha, "", std::slice::from_ref(&prev)),
+            start("rerequest", &prev.head_sha, std::slice::from_ref(&prev)),
             Start::Review
         );
         // A bare ask is no new words either.
@@ -1758,10 +1754,7 @@ mod tests {
         let mut push = state.clone();
         push.head = "abc".into();
         assert_eq!(starts(&push), Decision::Review);
-        assert_eq!(
-            start("synchronize", "another-head", "d", &[]),
-            Start::Review
-        );
+        assert_eq!(start("synchronize", "another-head", &[]), Start::Review);
         // An error review on the PR isn't a verdict: a reply replaces it.
         let failed = Context {
             standing: Some(StandingReview {

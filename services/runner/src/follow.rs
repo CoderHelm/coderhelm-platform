@@ -60,6 +60,45 @@ pub fn machine_state(s: Option<&Status>, now: i64) -> &'static str {
     }
 }
 
+/// Can this machine run tickets: the server's answer from the last poll
+/// (the words Your machine shows), or this machine's own when the service
+/// isn't running, can't reach CoderHelm, or the server is older.
+pub fn machine_verdict(s: Option<&Status>, now: i64) -> runner_api::verdict::Verdict {
+    use runner_api::verdict::{self, VerdictInput};
+    let os = crate::preflight::os();
+    let Some(s) = s.filter(|s| !stale(s, now)) else {
+        return verdict::service_stopped(os);
+    };
+    let local = |online: bool| {
+        verdict::verdict(&VerdictInput {
+            os,
+            local_runs_on: true,
+            team_paused: s.team_paused,
+            person_allowed: true,
+            github_linked: true,
+            person_off: false,
+            online,
+            paused: s.paused,
+            readiness: &s.readiness,
+            couldnt_check: &[],
+            repos: &s.repos,
+        })
+    };
+    if !s.connected {
+        return local(false);
+    }
+    match &s.verdict {
+        // This machine's own pause or problem is newer than the last poll.
+        Some(v)
+            if v.state == verdict::VerdictState::Ready && (s.paused || !s.readiness.is_empty()) =>
+        {
+            local(true)
+        }
+        Some(v) => v.clone(),
+        None => local(true),
+    }
+}
+
 fn stale(s: &Status, now: i64) -> bool {
     chrono::DateTime::parse_from_rfc3339(&s.at)
         .map(|t| now - t.timestamp() > STALE_SECS)
