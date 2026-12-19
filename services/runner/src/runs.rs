@@ -340,7 +340,7 @@ pub fn text(rows: &[Row]) -> String {
     s
 }
 
-fn current_rows() -> Vec<Row> {
+pub fn current_rows() -> Vec<Row> {
     let cfg = home::Config::load();
     rows(
         &list(),
