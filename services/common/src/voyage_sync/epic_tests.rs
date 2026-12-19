@@ -1132,3 +1132,64 @@ fn an_issue_moved_out_of_the_epic_and_back_rejoins_the_voyage() {
     assert_eq!(item(&v, "ACME-514").state, ItemState::Waiting);
     assert!(o.needs.is_empty());
 }
+
+#[test]
+fn a_voyage_whose_epic_is_closed_in_jira_does_not_start() {
+    let mut v = blank(VoyageState::Breakdown);
+    let mut snaps = BTreeMap::new();
+    let mut vw = view(vec![kid("ACME-530", "Export button", "0|i0001:")]);
+    vw.epic.category = "done".into();
+    vw.epic.status = "Done".into();
+    let o = decide(&v, &vw, &snaps, &src(""), true, SITE, NOW);
+    written(&mut v, &mut snaps, &o);
+    assert!(v.sync.epic_closed);
+    let refused = crate::voyage_run::replan::start(&mut v, "", NOW);
+    assert!(
+        matches!(&refused, Err(crate::voyage_run::replan::Refused::Conflict(w)) if w.contains("ACME-511 is closed in Jira")),
+        "{refused:?}"
+    );
+    assert_eq!(v.state, VoyageState::Breakdown);
+
+    // Reopened in Jira: it starts.
+    let mut vw = view(vec![kid("ACME-530", "Export button", "0|i0001:")]);
+    vw.epic.category = "indeterminate".into();
+    let o = decide(&v, &vw, &snaps, &src(""), false, SITE, NOW);
+    written(&mut v, &mut snaps, &o);
+    assert!(!v.sync.epic_closed);
+    assert!(crate::voyage_run::replan::start(&mut v, "", NOW).is_ok());
+}
+
+#[test]
+fn keeping_coderhelms_description_puts_its_whole_text_back() {
+    let (mut v, snaps) = linked();
+    let id = item(&v, "ACME-514").id.clone();
+    let ours = format!(
+        "Remember the shopper's last pick. {}",
+        "Keep it per device. ".repeat(40)
+    );
+    v.items.iter_mut().find(|i| i.id == id).unwrap().brief = ours.clone();
+    let kids = with(children_now(&v), "ACME-514", |c| {
+        c.description = "Remember the last address for everyone.".into()
+    });
+    let o = decide(&v, &view(kids), &snaps, &src("Sam Lee"), false, SITE, NOW);
+    let c = o
+        .sync
+        .conflicts
+        .iter()
+        .find(|c| c.field == "description")
+        .unwrap()
+        .clone();
+    assert_eq!(c.kept, "jira");
+    assert!(c.coderhelm.chars().count() <= 401, "shown cut");
+    let now = o.items.iter().find(|i| i.id == id).unwrap().clone();
+    assert_eq!(
+        now.brief, "Remember the last address for everyone.",
+        "Jira's stands at once"
+    );
+    let s = settle(&c, "coderhelm", Some(&now), None).unwrap();
+    assert_eq!(
+        s.item.unwrap().brief,
+        ours,
+        "the whole text, not the cut one"
+    );
+}

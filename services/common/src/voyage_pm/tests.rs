@@ -758,3 +758,18 @@ fn a_person_who_unsubscribed_gets_no_digest() {
     assert_eq!(digest_recipients(&v, &off), vec!["USER#dana"]);
     assert_eq!(digest_off_sk("USER#sam"), "VOYAGE_DIGEST_OFF#USER#sam");
 }
+
+#[test]
+fn the_digest_counts_as_sent_only_when_an_email_went() {
+    assert_eq!(digest_mark("2026-12-14", "2026-12-15", 1, 2), "2026-12-15");
+    assert_eq!(
+        digest_mark("2026-12-14", "2026-12-15", 0, 2),
+        "2026-12-14",
+        "a failed send leaves yesterday's mark, so the next tick sends today's"
+    );
+    assert_eq!(
+        digest_mark("", "2026-12-15", 0, 0),
+        "2026-12-15",
+        "no one to send to"
+    );
+}
