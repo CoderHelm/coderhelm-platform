@@ -11577,6 +11577,10 @@
           "fix_command": {
             "type": "string",
             "description": "The command for that step, when there is one (`coderhelm fix`)."
+          },
+          "os": {
+            "$ref": "#/components/schemas/Os",
+            "description": "The machine's system, so a page can say \"Your Mac\" or \"Your machine\"."
           }
         }
       },
