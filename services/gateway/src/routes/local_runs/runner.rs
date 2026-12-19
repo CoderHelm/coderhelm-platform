@@ -1035,6 +1035,10 @@ pub async fn poll(
         n.line.clear();
         n.fix.clear();
     }
+    beat.unchecked.truncate(16);
+    for u in beat.unchecked.iter_mut() {
+        *u = runner_api::unchecked::Unchecked::new(u.check, &u.detail, &u.reason);
+    }
     beat.docker = beat
         .docker
         .take()
@@ -1068,10 +1072,13 @@ pub async fn poll(
             ..Default::default()
         });
     }
-    let settings = t
-        .settings_of(&c.device.team_id, &c.device.person_id)
-        .await
-        .unwrap_or_default();
+    // A failed read never sends the machine empty choices (team work off,
+    // MCP servers and allowed commands gone): the poll fails and the
+    // runner keeps what it last had.
+    let settings = match t.settings_of(&c.device.team_id, &c.device.person_id).await {
+        Ok(s) => s,
+        Err(e) => return unavailable("Person settings not read for a poll", e),
+    };
     let mut person = person_state(&settings, &c.device, &team);
     person.team_repos = team_repos(&state, &c.device.team_id, &team).await;
     let choices = super::dash::notify_of(&state, &c.device.team_id, &c.device.person_id).await;
@@ -1222,12 +1229,12 @@ pub async fn claim(
     // Team work: its owner still allows the kind on this machine (they may
     // have turned it off since the offer).
     if let Some(kind) = w.team_kind {
-        let allowed = t
-            .settings_of(&team_id, &c.device.person_id)
-            .await
-            .is_ok_and(|set| {
-                runner_api::team_work::allows(&set.team_work, &c.device.device_id, kind)
-            });
+        // A failed read isn't a withdrawn yes: the claim fails and is tried
+        // again; only a read that says no sends the round to the cloud.
+        let allowed = match t.settings_of(&team_id, &c.device.person_id).await {
+            Ok(set) => runner_api::team_work::allows(&set.team_work, &c.device.device_id, kind),
+            Err(e) => return unavailable("Person settings not read for a claim", e),
+        };
         if !allowed {
             let _ = super::send_to_cloud(
                 &state,
@@ -1259,10 +1266,10 @@ pub async fn claim(
     // person turned it on for this machine.
     let (data, hidden) =
         super::data::scope(&state, &team.policy.local_runs.data, &w.repo, &c.member).await;
-    let person_set = t
-        .settings_of(&team_id, &c.device.person_id)
-        .await
-        .unwrap_or_default();
+    let person_set = match t.settings_of(&team_id, &c.device.person_id).await {
+        Ok(s) => s,
+        Err(e) => return unavailable("Person settings not read for a claim", e),
+    };
     let my_db_on = person_set.my_db_on(&c.device.device_id);
     // The models the round runs on: the team's (its planning model for a
     // plan, its coding model otherwise) unless the person chose their own,
@@ -1913,7 +1920,15 @@ pub async fn finish(
         },
         Outcome::Parked => ("waiting", LocalState::NeedsAnswer, None),
         Outcome::Limit => {
-            let set = t.settings_of(&team_id, &person).await.unwrap_or_default();
+            // A failed read keeps the round waiting (nothing is lost), and
+            // says so, rather than reading the person's choice as unset.
+            let set = t
+                .settings_of(&team_id, &person)
+                .await
+                .inspect_err(|e| {
+                    tracing::warn!(error = %e, "Person settings not read at a plan limit: the round waits")
+                })
+                .unwrap_or_default();
             match set.limit {
                 runner_api::machines::LimitChoice::Cloud => {
                     ("cloud", LocalState::MovedToCloud, Some("plan_limit"))

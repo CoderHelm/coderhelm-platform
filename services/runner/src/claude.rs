@@ -26,6 +26,22 @@ pub fn bin() -> Option<PathBuf> {
     })
 }
 
+/// `claude --version`, trimmed (`2.1.352 (Claude Code)`), or why it gave
+/// no version: a `claude` that is there but didn't start, hung, failed or
+/// printed nothing is "couldn't check", not "not installed".
+pub fn try_version(bin: &Path) -> Result<String, String> {
+    let mut c = Command::new(bin);
+    c.arg("--version").current_dir(home::user_home());
+    let a = crate::unknown::probe(c, crate::unknown::LIMIT)?;
+    let v = a.stdout.trim().to_string();
+    match a.code {
+        Some(0) if !v.is_empty() => Ok(v),
+        Some(0) => Err("claude --version printed nothing".into()),
+        Some(n) => Err(format!("claude --version exited with code {n}")),
+        None => Err("claude --version was stopped before it answered".into()),
+    }
+}
+
 /// `claude --version`, trimmed (`2.1.352 (Claude Code)`).
 pub fn version(bin: &Path) -> Option<String> {
     let out = Command::new(bin)
@@ -94,6 +110,40 @@ pub fn parse_auth(exit_ok: bool, json: &str) -> Auth {
         signed_in: true,
         kind,
         plan,
+    }
+}
+
+/// `claude auth status` as [`auth_status`] reads it, or why it gave no
+/// answer: it didn't start, hung past its limit, or printed something that
+/// isn't its JSON. Only an answer saying so is "signed out".
+pub fn try_auth_status(bin: &Path, config_dir: Option<&Path>) -> Result<Auth, String> {
+    let mut c = Command::new(bin);
+    c.args(["auth", "status"]).current_dir(home::user_home());
+    match config_dir {
+        Some(d) => {
+            c.env("CLAUDE_CONFIG_DIR", d);
+        }
+        None => {
+            c.env_remove("CLAUDE_CONFIG_DIR");
+        }
+    }
+    // Reading a claude.ai sign-in can wait on the login keychain.
+    let a = crate::unknown::probe(c, std::time::Duration::from_secs(20))?;
+    read_auth(a.code, &a.stdout)
+}
+
+/// An answer of `claude auth status`: its JSON, with exit 0 (signed in) or
+/// 1 (not). Anything else says nothing about the sign-in.
+pub fn read_auth(code: Option<i32>, stdout: &str) -> Result<Auth, String> {
+    let json_ok =
+        serde_json::from_str::<serde_json::Value>(stdout.trim()).is_ok_and(|v| v.is_object());
+    match code {
+        Some(0) | Some(1) if json_ok => Ok(parse_auth(code == Some(0), stdout)),
+        Some(n) if !json_ok => Err(format!(
+            "claude auth status exited with code {n} and printed no sign-in"
+        )),
+        Some(n) => Err(format!("claude auth status exited with code {n}")),
+        None => Err("claude auth status was stopped before it answered".into()),
     }
 }
 
@@ -184,5 +234,53 @@ mod tests {
         let out = parse_auth(false, r#"{"loggedIn":false,"authMethod":"none"}"#);
         assert!(!out.signed_in);
         assert_eq!(parse_auth(true, "not json").kind, AuthKind::Unknown);
+    }
+
+    #[test]
+    fn only_an_answer_reads_as_signed_out() {
+        // Claude's own "not signed in".
+        let out = read_auth(Some(1), r#"{"loggedIn":false,"authMethod":"none"}"#).unwrap();
+        assert!(!out.signed_in);
+        assert!(
+            read_auth(
+                Some(0),
+                r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"team"}"#
+            )
+            .unwrap()
+            .signed_in
+        );
+        // A crash, an unreadable answer, a signal: couldn't check.
+        assert!(read_auth(Some(1), "").is_err());
+        assert!(read_auth(Some(0), "Error: keychain locked").is_err());
+        assert!(read_auth(Some(2), r#"{"loggedIn":false}"#).is_err());
+        assert!(read_auth(None, "").is_err());
+    }
+
+    #[test]
+    fn a_claude_that_hangs_or_fails_is_unchecked_not_missing() {
+        let _h = home::testenv::home("claude-probe");
+        let d = home::root().join("bin");
+        std::fs::create_dir_all(&d).unwrap();
+        let stub = |name: &str, body: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let p = d.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let ok = stub("ok", r#"echo "2.1.400 (Claude Code)""#);
+        assert_eq!(try_version(&ok).unwrap(), "2.1.400 (Claude Code)");
+        let broken = stub("broken", "exit 5");
+        assert_eq!(
+            try_version(&broken).unwrap_err(),
+            "claude --version exited with code 5"
+        );
+        let out = stub(
+            "out",
+            r#"echo '{"loggedIn":false,"authMethod":"none"}'; exit 1"#,
+        );
+        assert!(!try_auth_status(&out, None).unwrap().signed_in);
+        let crash = stub("crash", "echo 'TypeError: x' >&2; exit 1");
+        assert!(try_auth_status(&crash, None).is_err());
     }
 }

@@ -216,9 +216,12 @@ pub fn decision_line(d: &Value) -> String {
 }
 
 /// One tab of the voyage list, as the list route answers it.
-async fn load(ctx: &Ctx, tab: &str) -> Result<Value, (String, String, bool)> {
+async fn load(ctx: &Ctx, tab: &str, title: Option<&str>) -> Result<Value, (String, String, bool)> {
     let q = ListQuery {
         tab: Some(tab.into()),
+        q: title.map(str::to_string),
+        limit: Some(50),
+        ..Default::default()
     };
     match crate::voyage_api::list(&ctx.state, &ctx.claims, q).await {
         Ok(axum::Json(l)) => Ok(serde_json::to_value(l).unwrap_or_default()),
@@ -241,7 +244,7 @@ pub async fn read(
         .as_str()
         .map(str::trim)
         .filter(|x| !x.is_empty());
-    let mut list = match load(ctx, "active").await {
+    let mut list = match load(ctx, "active", None).await {
         Ok(l) => l,
         Err(r) => return r,
     };
@@ -252,7 +255,9 @@ pub async fn read(
             if !words::matching(&list, w).is_empty() {
                 break;
             }
-            let more = match load(ctx, tab).await {
+            // The search runs on the server, so a team with thousands of
+            // voyages is never read whole for one name.
+            let more = match load(ctx, tab, Some(w)).await {
                 Ok(l) => l,
                 Err(r) => return r,
             };

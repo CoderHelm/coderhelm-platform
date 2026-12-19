@@ -147,6 +147,11 @@ pub struct PollRequest {
     /// macOS.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folder_access: Vec<FolderAccess>,
+    /// Checks the runner couldn't make (a probe that didn't start, hung or
+    /// answered nothing readable), each with why. Never a readiness code:
+    /// shown on Your machine as "couldn't check".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<crate::unchecked::Unchecked>,
 }
 
 /// One macOS privacy folder a clone sits in, and whether the runner may

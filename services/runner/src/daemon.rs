@@ -45,6 +45,9 @@ pub struct Status {
     /// what the server checks (FileVault, versions, sign-in kinds).
     #[serde(default)]
     pub team_state: TeamState,
+    /// The checks the daemon couldn't make, each with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<runner_api::unchecked::Unchecked>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -164,6 +167,18 @@ fn pid_alive(pid: i32) -> bool {
     pid > 0 && unsafe { libc::kill(pid, 0) == 0 }
 }
 
+/// The settings the daemon goes on with: the ones just read, or, when the
+/// file didn't read, the last ones, with why.
+pub fn settings_now(
+    read: Result<home::Config, String>,
+    last: &home::Config,
+) -> (home::Config, Option<String>) {
+    match read {
+        Ok(c) => (c, None),
+        Err(why) => (last.clone(), Some(why)),
+    }
+}
+
 fn battery_low() -> bool {
     if cfg!(target_os = "macos") {
         let Ok(o) = std::process::Command::new("/usr/bin/pmset")
@@ -254,7 +269,11 @@ fn daemon_run(once: bool) -> i32 {
             return 1;
         }
     }
-    let mut cfg = home::Config::load();
+    // An unreadable settings file waits like a missing one, but says why.
+    let mut cfg = home::Config::try_load().unwrap_or_else(|why| {
+        log::event("settings_unreadable", &[("why", &why)]);
+        home::Config::default()
+    });
     if !cfg.enrolled() {
         log::event("not_enrolled", &[]);
         if once {
@@ -332,7 +351,15 @@ fn daemon_run(once: bool) -> i32 {
     let mut links: HashMap<String, String> = HashMap::new();
 
     loop {
-        cfg = home::Config::load();
+        // A settings file that doesn't read (another tool mid-write, a
+        // bad edit) keeps the settings last read: only a file that reads
+        // and says "not enrolled" signs the machine out and wipes its runs.
+        let (now, why) = settings_now(home::Config::try_load(), &cfg);
+        cfg = now;
+        if let Some(why) = &why {
+            log::event("settings_unreadable", &[("why", why)]);
+        }
+        crate::unknown::set(crate::unknown::Check::Settings, "", why.as_deref());
         if !cfg.enrolled() {
             // Signed out or wiped by another command.
             for h in held.values() {
@@ -517,6 +544,7 @@ fn daemon_run(once: bool) -> i32 {
             docker: docker_found.get(!person.services.is_empty()),
             setup: own_setup.clone(),
             own_mcp: own_mcp.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            unchecked: crate::unknown::all(),
             suggestions: suggestions.clone(),
             can: can(),
             handed: crate::handover::all()
@@ -1030,6 +1058,7 @@ fn write_status(
         connected,
         verdict: verdict.cloned(),
         team_state: team.clone(),
+        unchecked: crate::unknown::all(),
     };
     if let Ok(b) = serde_json::to_vec_pretty(&s) {
         let _ = home::write_private(&status_path(), &b);
@@ -1039,6 +1068,26 @@ fn write_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_settings_file_keeps_the_machine_enrolled() {
+        let last = home::Config {
+            device_id: "dev_maple".into(),
+            team_id: "team_cedar".into(),
+            ..Default::default()
+        };
+        let (now, why) = settings_now(Err("its settings file doesn't read".into()), &last);
+        assert!(
+            now.enrolled(),
+            "an unreadable file must not wipe the machine's runs"
+        );
+        assert_eq!(now.device_id, "dev_maple");
+        assert!(why.is_some());
+        // A file that reads and says signed out is a real "no".
+        let (now, why) = settings_now(Ok(home::Config::default()), &last);
+        assert!(!now.enrolled());
+        assert!(why.is_none());
+    }
 
     #[test]
     fn a_sleep_is_a_wall_clock_jump_the_monotonic_clock_missed() {

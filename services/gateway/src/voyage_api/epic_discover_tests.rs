@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use aws_sdk_dynamodb::types::AttributeValue;
-use common::voyage::{ItemState, VoyageState};
+use common::voyage::{ItemState, Voyage, VoyageState};
 use common::voyage_sync::epic_discover::{EpicDiscovery, Setup};
 use common::voyage_sync::jira::fake::{client, FakeJira};
 use common::voyage_sync::store::MemStore;
@@ -145,7 +145,7 @@ async fn a_created_epic_becomes_a_voyage_that_lists_with_its_epic_and_starts_on_
     assert!(line.from_jira);
     assert!(!line.last_synced_at.is_empty());
     assert_eq!(super::super::tab_of(v.state), "planning");
-    assert_eq!(super::super::summary(&v).forecast_text, "Not started");
+    assert_eq!(super::super::summary(&v).forecast_text, "No forecast yet");
 
     // Nothing ran; Start makes it run.
     assert!(v.items.iter().all(|i| i.state == ItemState::Waiting));

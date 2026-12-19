@@ -7,6 +7,11 @@ use crate::{home, keystore, log};
 /// folder and the tokens, and forgets the enrolment. The log stays (codes
 /// only) unless `everything`.
 pub fn wipe(reason: &str, everything: bool) {
+    // A development build or test never deletes the real install.
+    if let Err(why) = home::guard_dev("Deleting CoderHelm's data", true) {
+        eprintln!("{why}.");
+        return;
+    }
     log::event("wipe", &[("reason", reason)]);
     for d in [
         home::work_dir(),
@@ -48,6 +53,24 @@ pub fn wipe(reason: &str, everything: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_never_wipes_a_root_in_the_real_home() {
+        let _h = home::testenv::home("wipeg");
+        let Some(real) = home::passwd_home() else {
+            return;
+        };
+        // A root that would be the person's (not created: a broken guard
+        // deletes nothing real).
+        let fake = real.join(format!(".coderhelm-guard-{:08x}", rand::random::<u32>()));
+        std::env::set_var("CODERHELM_HOME", &fake);
+        let r = std::panic::catch_unwind(|| wipe("uninstall", true));
+        std::env::set_var("CODERHELM_HOME", &_h.dir);
+        let e = r.unwrap_err();
+        let msg = e.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(msg.contains("refused in a development build"), "{msg}");
+        assert!(!fake.exists());
+    }
 
     #[test]
     fn a_wipe_leaves_no_code_tokens_or_sessions() {
