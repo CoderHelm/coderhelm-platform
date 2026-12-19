@@ -1,7 +1,7 @@
 //! zz. A ticket asked to stop a vendor's "Gift card" item from showing in a
-//! website's class list. The run hid it by guessing from its schedule's
-//! shape (an item with no sessions), in the website, after the API had
-//! already paginated the list: a page could show nine classes of ten and
+//! website's product list. The run hid it by guessing from its shape (an
+//! item with no delivery slots), in the website, after the API had
+//! already paginated the list: a page could show nine products of ten and
 //! the count still said ten. Its plan named a change in the data sync that
 //! brings the vendor's items in, and that change was never made, while the
 //! pull request was offered for review. The run also reformatted whole
@@ -27,15 +27,15 @@ use common::plan_repos;
 const SITE: &str = "acme/studio-site";
 const SYNC: &str = "acme/vendor-sync";
 
-const TICKET: &str = "The \"Gift card\" item from the booking vendor shows up in the class list. It should not show anywhere.";
+const TICKET: &str = "The \"Gift card\" item from the catalog vendor shows up in the product list. It should not show anywhere.";
 
 /// The website's change the run made: the page filters what the API
-/// already paginated, by the shape of the item's schedule.
+/// already paginated, by the shape of the item's delivery.
 fn site_diff() -> Vec<(String, String, String)> {
     vec![(
-        "web/src/pages/classes/list.tsx".to_string(),
+        "web/src/pages/products/list.tsx".to_string(),
         "modified".to_string(),
-        "@@ -18,7 +18,8 @@ export async function loadClasses(page: number) {\n   const res = await fetch(`/api/classes?page=${page}&per_page=10`);\n   const data = await res.json();\n-  return data.items;\n+  // The gift card has no sessions.\n+  return data.items.filter((c) => c.schedule.sessions.length > 0);\n }\n".to_string(),
+        "@@ -18,7 +18,8 @@ export async function loadProducts(page: number) {\n   const res = await fetch(`/api/products?page=${page}&per_page=10`);\n   const data = await res.json();\n-  return data.items;\n+  // The gift card has no delivery slots.\n+  return data.items.filter((c) => c.delivery.slots.length > 0);\n }\n".to_string(),
     )]
 }
 
@@ -53,7 +53,7 @@ fn a_filter_after_the_api_paginated_blocks_with_its_failing_input() {
 }
 
 #[test]
-fn a_named_record_hidden_by_its_schedule_shape_blocks_and_an_id_does_not() {
+fn a_named_record_hidden_by_its_shape_blocks_and_an_id_does_not() {
     let found = review_rules::source_findings(&site_diff(), TICKET, "");
     let shape = found
         .iter()
@@ -64,11 +64,12 @@ fn a_named_record_hidden_by_its_schedule_shape_blocks_and_an_id_does_not() {
     let by_id = vec![(
         "sync/vendor_items.py".to_string(),
         "modified".to_string(),
-        "@@ -40,6 +40,9 @@ def import_items(client):\n     for item in client.items():\n+        # The vendor's gift card, never a class.\n+        if item[\"id\"] in EXCLUDED_ITEM_IDS:\n+            continue\n         yield to_class(item)\n".to_string(),
+        "@@ -40,6 +40,9 @@ def import_items(client):\n     for item in client.items():\n+        # The vendor's gift card, never a product.\n+        if item[\"id\"] in EXCLUDED_ITEM_IDS:\n+            continue\n         yield to_product(item)\n".to_string(),
     )];
     assert!(review_rules::source_findings(&by_id, TICKET, "").is_empty());
     // A ticket that names no record leaves a shape filter to the reviewer.
-    let found = review_rules::source_findings(&site_diff(), "Show only classes with sessions", "");
+    let found =
+        review_rules::source_findings(&site_diff(), "Show only products with delivery slots", "");
     assert!(found
         .iter()
         .all(|f| f.title != common::source_rules::PATTERN_HIDE_TITLE));
@@ -77,31 +78,31 @@ fn a_named_record_hidden_by_its_schedule_shape_blocks_and_an_id_does_not() {
 /// A pull request the reviewer read with no CoderHelm ticket: its
 /// description is the only "ticket", a heading, a "remove" and a reference
 /// in it.
-const MEMO_PR_BODY: &str = "## Summary\nMemoize the roster rows so typing in the search box doesn't remove focus or re-render the table (#212).\n\n## Testing\nProfiled in the browser.";
+const MEMO_PR_BODY: &str = "## Summary\nMemoize the order rows so typing in the search box doesn't remove focus or re-render the table (#212).\n\n## Testing\nProfiled in the browser.";
 
 #[test]
 fn a_rule_says_nothing_about_a_pull_request_outside_its_scope() {
     // Memoizing a list a person searches: no record hidden.
     let memo = vec![(
-        "web/src/components/RosterTable.tsx".to_string(),
+        "web/src/components/OrderTable.tsx".to_string(),
         "modified".to_string(),
-        "@@ -8,6 +8,10 @@ export function RosterTable({ members, query, page }) {\n-  const rows = members.filter((m) => m.name.toLowerCase().includes(query.toLowerCase()));\n+  const rows = useMemo(\n+    () => members.filter((m) => m.name.toLowerCase().includes(query.toLowerCase())),\n+    [members, query],\n+  );\n   return <Table rows={rows} page={page} limit={25} />;\n".to_string(),
+        "@@ -8,6 +8,10 @@ export function OrderTable({ orders, query, page }) {\n-  const rows = orders.filter((m) => m.name.toLowerCase().includes(query.toLowerCase()));\n+  const rows = useMemo(\n+    () => orders.filter((m) => m.name.toLowerCase().includes(query.toLowerCase())),\n+    [orders, query],\n+  );\n   return <Table rows={rows} page={page} limit={25} />;\n".to_string(),
     )];
     assert!(review_rules::source_findings(&memo, &format!("\n{MEMO_PR_BODY}"), "").is_empty());
     // Cleaning word-processor markup out of descriptions while mapping.
     let sanitize = vec![(
-        "sync/lessons.py".to_string(),
+        "sync/products.py".to_string(),
         "modified".to_string(),
-        "@@ -30,3 +30,8 @@ def to_lesson(raw):\n+def keep_classes(node):\n+    return [c for c in node[\"class\"] if not c.lower().startswith(\"mso\")]\n+\n+def clean(html):\n+    return re.sub(r\"<o:p>\\s*</o:p>\", \"\", html, flags=re.I)\n".to_string(),
+        "@@ -30,3 +30,8 @@ def to_product(raw):\n+def keep_classes(node):\n+    return [c for c in node[\"class\"] if not c.lower().startswith(\"mso\")]\n+\n+def clean(html):\n+    return re.sub(r\"<o:p>\\s*</o:p>\", \"\", html, flags=re.I)\n".to_string(),
     )];
-    let body = "\n## Summary\nRemove word-processor markup (\"MsoNormal\" classes) from lesson descriptions while mapping.";
+    let body = "\n## Summary\nRemove word-processor markup (\"MsoNormal\" classes) from product descriptions while mapping.";
     assert!(review_rules::source_findings(&sanitize, body, "").is_empty());
 }
 
 #[test]
 fn a_named_record_hidden_by_a_name_regex_still_blocks_with_its_scope() {
     let diff = vec![(
-        "web/src/pages/classes.tsx".to_string(),
+        "web/src/pages/products.tsx".to_string(),
         "modified".to_string(),
         "@@ -4,3 +4,4 @@\n const items = await loadItems();\n+const shown = items.filter((i) => !/gift card/i.test(i.name));\n"
             .to_string(),
@@ -126,13 +127,13 @@ fn a_website_filter_for_a_problem_the_plan_puts_upstream_is_a_note() {
     let diff = vec![(
         "web/src/components/ClassCard.tsx".to_string(),
         "modified".to_string(),
-        "@@ -3,3 +3,4 @@\n+const shown = classes.filter((c) => c.kind !== \"gift_card\");\n"
+        "@@ -3,3 +3,4 @@\n+const shown = products.filter((c) => c.kind !== \"gift_card\");\n"
             .to_string(),
     )];
     let found = review_rules::source_findings(
         &diff,
-        "Classes look wrong",
-        "The vendor sync imports the gift card as a class; the data sync is where it goes wrong.",
+        "Products look wrong",
+        "The vendor sync imports the gift card as a product; the data sync is where it goes wrong.",
     );
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].title, common::source_rules::UPSTREAM_NOTE_TITLE);
@@ -152,7 +153,7 @@ fn plan() -> PlanResult {
         fix: Some(FixDecision {
             end_to_end: vec![
                 EndToEndStep {
-                    step: "Hide the gift card in the class list".into(),
+                    step: "Hide the gift card in the product list".into(),
                     by: "this_pr".into(),
                     owner: String::new(),
                     repo: SITE.into(),
@@ -204,7 +205,7 @@ fn a_missing_second_repo_pull_request_keeps_the_first_a_draft_and_says_so_first(
     );
     // The description says it first.
     let body = crate::passes::completeness::with_section(
-        "## Problem\n\nThe gift card shows in the class list.\n\n## Changes\n\nHides it.\n",
+        "## Problem\n\nThe gift card shows in the product list.\n\n## Changes\n\nHides it.\n",
         crate::passes::completeness::Section::Elsewhere,
         plan_repos::elsewhere_section(&missing),
     );
@@ -235,12 +236,12 @@ fn a_missing_second_repo_pull_request_keeps_the_first_a_draft_and_says_so_first(
 fn a_whole_file_reformat_keeps_only_the_hunks_next_to_the_change() {
     let ci = LiveGuard::new(vec!["npx prettier --check .".into()], vec![], vec![]);
     let pad = "const gap = 1;\n".repeat(12);
-    let base = format!("const title = 'Classes';\n{pad}export const size = 10;\n");
+    let base = format!("const title = 'Products';\n{pad}export const size = 10;\n");
     // The coder changed one line and ran the formatter on the whole file,
     // in one write.
-    let edited = format!("const title = 'Classes';\n{pad}export const size = 12;\n");
-    let formatted = format!("const title = \"Classes\";\n{pad}export const size = 12;\n");
-    let path = "web/src/pages/classes/list.tsx";
+    let edited = format!("const title = 'Products';\n{pad}export const size = 12;\n");
+    let formatted = format!("const title = \"Products\";\n{pad}export const size = 12;\n");
+    let path = "web/src/pages/products/list.tsx";
     let Shaped::Write(kept, n) = ci.shape(path, Some(&base), &base, &formatted) else {
         panic!("the change's line is written");
     };
@@ -256,15 +257,15 @@ fn a_whole_file_reformat_keeps_only_the_hunks_next_to_the_change() {
 
 #[test]
 fn a_long_description_keeps_its_four_sections_and_one_short_fold() {
-    let lead = "<!-- coderhelm:lead -->\n<!-- coderhelm:body v1 ticket=STU-12 head=abc1234 -->\n### Problem\n\nThe gift card shows in the class list (STU-12).\n\n### Changes\n\nExcludes the gift card by its ID in the vendor import.<!-- ch:summary-end -->\n\n### Risk\n\n**Risk:** Low. One import step changes.\n\n**Rollback:** Revert this pull request.\n\n### Verification\n\nOn abc1234 (head of this PR):\n\n| Check | Result |\n|---|---|\n| tests (CI) | Passed |\n\n<!-- /coderhelm:lead -->";
+    let lead = "<!-- coderhelm:lead -->\n<!-- coderhelm:body v1 ticket=FWY-12 head=abc1234 -->\n### Problem\n\nThe gift card shows in the product list (FWY-12).\n\n### Changes\n\nExcludes the gift card by its ID in the vendor import.<!-- ch:summary-end -->\n\n### Risk\n\n**Risk:** Low. One import step changes.\n\n**Rollback:** Revert this pull request.\n\n### Verification\n\nOn abc1234 (head of this PR):\n\n| Check | Result |\n|---|---|\n| tests (CI) | Passed |\n\n<!-- /coderhelm:lead -->";
     let survey = "## Survey of the vendor's items\n\n".to_string()
-        + &"- An item the run looked at, with its schedule and its sessions.\n".repeat(60);
+        + &"- An item the run looked at, with its stock and its delivery slots.\n".repeat(60);
     let fixes = format!(
         "<!-- coderhelm:review-fixes -->\n**Review fixes**\n{}<!-- /coderhelm:review-fixes -->",
         "- A round checked the import against a recorded page of items.\n".repeat(60)
     );
     let body = format!(
-        "{lead}\n\n{survey}\n## Run notes\n\nThe plan took three steps.\n\n{fixes}\n\n<!-- coderhelm:unverified -->\n## Open items\n- The vendor's staging account has no gift card to check against.\n<!-- /coderhelm:unverified -->\n\n<!-- coderhelm:built -->\nThe plan, step by step.\n<!-- /coderhelm:built -->\n\n<!-- coderhelm:footer -->\nOpened by CoderHelm from STU-12\n<!-- /coderhelm:footer -->"
+        "{lead}\n\n{survey}\n## Run notes\n\nThe plan took three steps.\n\n{fixes}\n\n<!-- coderhelm:unverified -->\n## Open items\n- The vendor's staging account has no gift card to check against.\n<!-- /coderhelm:unverified -->\n\n<!-- coderhelm:built -->\nThe plan, step by step.\n<!-- /coderhelm:built -->\n\n<!-- coderhelm:footer -->\nOpened by CoderHelm from FWY-12\n<!-- /coderhelm:footer -->"
     );
     assert!(body.len() > 6_000);
     let out = common::pr_layout::layout(&body);

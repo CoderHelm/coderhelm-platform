@@ -395,7 +395,7 @@ pub fn feature_case() -> Case {
 
 // ── Case 3: an ordinary ticket's pull request ───────────────────────────
 
-pub const TICKET_BEFORE: &str = "Source ticket: HARBOR-57\n\n1. **Summary** — The export poller retries a timed-out poll three times before it gives up.\n\n2. **Changes**\n\n* `src/export/poller.rs`: the retry loop and its limit.\n* `src/export/writer.rs`: flushes after each batch.\n\n3. **Risk** — **Low**, contract unchanged, one module.\n\n4. **Verification**\n\n1. Run `cargo test -p export`.\n\nAll tests pass and the build is green.\n\n<!-- coderhelm:reviewer-guide -->\n**For the reviewer**\n* **Roll back:** revert this pull request.\n<!-- /coderhelm:reviewer-guide -->\n\n<sub>Consulted: the platform agent</sub>";
+pub const TICKET_BEFORE: &str = "Source ticket: FWY-57\n\n1. **Summary** — The export poller retries a timed-out poll three times before it gives up.\n\n2. **Changes**\n\n* `src/export/poller.rs`: the retry loop and its limit.\n* `src/export/writer.rs`: flushes after each batch.\n\n3. **Risk** — **Low**, contract unchanged, one module.\n\n4. **Verification**\n\n1. Run `cargo test -p export`.\n\nAll tests pass and the build is green.\n\n<!-- coderhelm:reviewer-guide -->\n**For the reviewer**\n* **Roll back:** revert this pull request.\n<!-- /coderhelm:reviewer-guide -->\n\n<sub>Consulted: the platform agent</sub>";
 
 pub fn ticket_case() -> Case {
     let files = vec![(
@@ -415,7 +415,7 @@ pub fn ticket_case() -> Case {
     Case {
         name: "an ordinary ticket's pull request",
         before: TICKET_BEFORE.to_string(),
-        title: "HARBOR-57: Export poller gives up on the first timeout",
+        title: "FWY-57: Export poller gives up on the first timeout",
         facts: description_facts::facts(&Inputs {
             head: "abc1234def567890",
             body: TICKET_BEFORE,
@@ -423,7 +423,7 @@ pub fn ticket_case() -> Case {
             floor: &floor,
             checks: Some(&checks),
             why: Some(Why {
-                reference: "HARBOR-57".into(),
+                reference: "FWY-57".into(),
                 title: "Export poller gives up on the first timeout".into(),
                 url: String::new(),
             }),
@@ -460,7 +460,7 @@ pub fn ticket_case() -> Case {
         ],
         collapsed: vec![
             "* `src/export/poller.rs`: the retry loop and its limit.",
-            "Source ticket: HARBOR-57",
+            "Source ticket: FWY-57",
         ],
     }
 }

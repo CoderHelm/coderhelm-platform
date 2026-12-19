@@ -1118,7 +1118,7 @@ mod tests {
         put_first(&mut tools, &h);
         assert_eq!(tools[0]["name"], RUNS);
         assert!(hint_note(&h, &TOOLS).contains("status \"active\""));
-        let h = super::super::chat_hints::read("How is harbor-api put together?");
+        let h = super::super::chat_hints::read("How is fernway-api put together?");
         assert!(hint_note(&h, &TOOLS).is_empty());
         assert!(must_look(&h, &TOOLS).is_none());
     }

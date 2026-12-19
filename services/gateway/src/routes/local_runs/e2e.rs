@@ -541,7 +541,7 @@ done
 
 /// The token in the planted `.env.local`: no known shape, so only the
 /// runner's hiding by value can keep it in.
-const PLANTED: &str = "harbor-violet-4271";
+const PLANTED: &str = "fernway-violet-4271";
 
 impl World {
     async fn new(name: &str, run_id: &str, edit: Edit) -> World {

@@ -766,35 +766,35 @@ async fn error_lines_that_belong_elsewhere_outweigh_a_saved_repo() {
     // checks.
     let mut env = Fake::new(AwsFacts::default(), |p: &str| {
         let lines = id_for_kind(p, "log_lines").unwrap();
-        Ok(json!({"repo": "acme/harbor-site", "confidence": "high",
+        Ok(json!({"repo": "acme/fernway-site", "confidence": "high",
             "reason": "The lines are a web framework's prerender cache, which the site has and the API worker doesn't",
             "evidence": [lines]}).to_string())
     });
     env.profiles.insert(
-        "acme/harbor-site".into(),
+        "acme/fernway-site".into(),
         "[package.json] {\"dependencies\": {\"next\": \"15\"}}".into(),
     );
     let mut inp = input(
-        "/ecs/prod-harbor-api-worker",
-        &["acme/harbor-api-worker", "acme/harbor-site"],
+        "/ecs/prod-fernway-api-worker",
+        &["acme/fernway-api-worker", "acme/fernway-site"],
     );
-    inp.saved = Some("acme/harbor-api-worker".into());
-    inp.target.samples = vec![site_line("/ecs/prod-harbor-api-worker")];
+    inp.saved = Some("acme/fernway-api-worker".into());
+    inp.target.samples = vec![site_line("/ecs/prod-fernway-api-worker")];
     let r = resolve(&env, &inp, t(NOW)).await;
-    assert_eq!(r.repo.as_deref(), Some("acme/harbor-site"));
+    assert_eq!(r.repo.as_deref(), Some("acme/fernway-site"));
     assert_eq!(r.confidence, Confidence::Low);
-    assert_eq!(r.saved.as_deref(), Some("acme/harbor-api-worker"));
+    assert_eq!(r.saved.as_deref(), Some("acme/fernway-api-worker"));
     let offered: Vec<&str> = r.candidates.iter().map(|c| c.repo.as_str()).collect();
-    assert!(offered.contains(&"acme/harbor-api-worker"));
+    assert!(offered.contains(&"acme/fernway-api-worker"));
     let p = env.prompts.lock().unwrap()[0].clone();
     assert!(p.contains("## Sample lines"));
     assert!(p.contains("prerender cache"));
-    assert!(p.contains("[saved] (acme/harbor-api-worker)"));
+    assert!(p.contains("[saved] (acme/fernway-api-worker)"));
     // Without lines to check it against, the saved repo wins outright.
     inp.target.samples.clear();
     let r = resolve(&env, &inp, t(NOW)).await;
     assert_eq!(r.source, Source::Saved);
-    assert_eq!(r.repo.as_deref(), Some("acme/harbor-api-worker"));
+    assert_eq!(r.repo.as_deref(), Some("acme/fernway-api-worker"));
 }
 
 #[tokio::test]
@@ -802,35 +802,35 @@ async fn lines_from_another_log_group_are_looked_up_and_demote_the_saved_repo() 
     let env = Fake::new(
         AwsFacts::default(),
         answer(
-            "acme/harbor-site",
+            "acme/fernway-site",
             "high",
             "The lines came from the site's log group",
         ),
     );
     let mut inp = input(
-        "/ecs/prod-harbor-api-worker",
-        &["acme/harbor-api-worker", "acme/harbor-site"],
+        "/ecs/prod-fernway-api-worker",
+        &["acme/fernway-api-worker", "acme/fernway-site"],
     );
-    inp.saved = Some("acme/harbor-api-worker".into());
-    inp.related = vec![("/ecs/prod-harbor-site".into(), "acme/harbor-site".into())];
-    inp.target.samples = vec![site_line("/ecs/prod-harbor-site")];
+    inp.saved = Some("acme/fernway-api-worker".into());
+    inp.related = vec![("/ecs/prod-fernway-site".into(), "acme/fernway-site".into())];
+    inp.target.samples = vec![site_line("/ecs/prod-fernway-site")];
     assert_eq!(
         inp.target.log_groups(),
-        ["/ecs/prod-harbor-api-worker", "/ecs/prod-harbor-site"]
+        ["/ecs/prod-fernway-api-worker", "/ecs/prod-fernway-site"]
     );
     let r = resolve(&env, &inp, t(NOW)).await;
-    assert_eq!(r.repo.as_deref(), Some("acme/harbor-site"));
+    assert_eq!(r.repo.as_deref(), Some("acme/fernway-site"));
     // Against a saved repo: offered for a person to confirm.
     assert_eq!(r.confidence, Confidence::Medium);
     assert!(r
         .reason
-        .contains("The saved repo is acme/harbor-api-worker."));
+        .contains("The saved repo is acme/fernway-api-worker."));
     let p = env.prompts.lock().unwrap()[0].clone();
-    assert!(p.contains("[related_mapping] (acme/harbor-api-worker)"));
+    assert!(p.contains("[related_mapping] (acme/fernway-api-worker)"));
     assert!(p.contains("none of the error's sample lines came from it"));
-    assert!(p.contains("1 of the 1 sample lines came from log group /ecs/prod-harbor-site"));
+    assert!(p.contains("1 of the 1 sample lines came from log group /ecs/prod-fernway-site"));
     assert!(p.contains(
-        "[saved] (acme/harbor-site) acme/harbor-site is saved for /ecs/prod-harbor-site"
+        "[saved] (acme/fernway-site) acme/fernway-site is saved for /ecs/prod-fernway-site"
     ));
     // The real log group is searched for too.
     assert!(env.count("search") >= 2);
@@ -842,26 +842,26 @@ async fn never_prefill_a_repo_other_than_where_the_errors_run_worked() {
     // error was asked for it but its triage worked in the site.
     let env = Fake::new(
         AwsFacts::default(),
-        answer("acme/harbor-api-worker", "high", "Name matches"),
+        answer("acme/fernway-api-worker", "high", "Name matches"),
     );
     let mut inp = input(
-        "/ecs/prod-harbor-api-worker",
-        &["acme/harbor-api-worker", "acme/harbor-site"],
+        "/ecs/prod-fernway-api-worker",
+        &["acme/fernway-api-worker", "acme/fernway-site"],
     );
-    inp.saved = Some("acme/harbor-api-worker".into());
+    inp.saved = Some("acme/fernway-api-worker".into());
     inp.past = vec![PastFix {
-        repo: "acme/harbor-api-worker".into(),
+        repo: "acme/fernway-api-worker".into(),
         merged: false,
-        ran_in: "acme/harbor-site".into(),
+        ran_in: "acme/fernway-site".into(),
     }];
     let r = resolve(&env, &inp, t(NOW)).await;
-    assert_eq!(r.repo.as_deref(), Some("acme/harbor-site"));
+    assert_eq!(r.repo.as_deref(), Some("acme/fernway-site"));
     assert_eq!(r.confidence, Confidence::Low);
-    assert_eq!(r.candidates[0].repo, "acme/harbor-site");
+    assert_eq!(r.candidates[0].repo, "acme/fernway-site");
     assert_eq!(r.decided_by[0].kind, Kind::RunRepo);
     assert!(r
         .reason
-        .starts_with("A fix run for this error worked in acme/harbor-site."));
+        .starts_with("A fix run for this error worked in acme/fernway-site."));
 }
 
 /// The id of the first evidence line of a kind.

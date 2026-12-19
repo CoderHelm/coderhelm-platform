@@ -3306,14 +3306,14 @@ mod tests {
     fn a_pull_request_in_another_repo_is_not_this_executors_step() {
         let c = OutsideChange {
             placed: Some(Placement {
-                repo: "harbor/harbor".into(),
+                repo: "fernway/fernway".into(),
                 branch: "coderhelm/theme-key".into(),
                 pr_number: 7,
             }),
             ..Default::default()
         };
         let s = NoteStep {
-            how: "PR in harbor/harbor-infra; CI lint and plan".into(),
+            how: "PR in fernway/fernway-infra; CI lint and plan".into(),
             kind: "other".into(),
             ..step(
                 "coderhelm",
@@ -3322,7 +3322,7 @@ mod tests {
         };
         assert_eq!(
             other_repo_pr(&s, &c).as_deref(),
-            Some("harbor/harbor-infra")
+            Some("fernway/fernway-infra")
         );
         match action_for(&s, &Abilities::default(), &c) {
             Action::Cannot(why) => assert!(why.contains("linked pull request"), "{why}"),
@@ -3330,7 +3330,7 @@ mod tests {
         }
         // A pull request on this repository is its own step.
         let own = NoteStep {
-            how: "PR on harbor/harbor".into(),
+            how: "PR on fernway/fernway".into(),
             ..step("coderhelm", "Read the checks")
         };
         assert_eq!(other_repo_pr(&own, &c), None);

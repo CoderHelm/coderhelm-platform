@@ -662,7 +662,11 @@ mod tests {
         let base = repo(&wt);
         std::fs::write(wt.join(".gitignore"), ".env.local\n").unwrap();
         // Brought along by the person's setup.
-        std::fs::write(wt.join(".env.local"), "PAYMENTS_TOKEN=harbor-violet-4271\n").unwrap();
+        std::fs::write(
+            wt.join(".env.local"),
+            "PAYMENTS_TOKEN=fernway-violet-4271\n",
+        )
+        .unwrap();
         let h = Handed {
             run_id: "run_79".into(),
             ticket: "SHOP-414".into(),
@@ -681,13 +685,13 @@ mod tests {
         assert_eq!(local_value_in(&wt, &h.run_id, &clean), None);
         std::fs::write(
             wt.join("total.ts"),
-            "export const total = 3;\nexport const t = 'harbor-violet-4271';\n",
+            "export const total = 3;\nexport const t = 'fernway-violet-4271';\n",
         )
         .unwrap();
         let p = post_for(&h, HandedKind::GiveBack, "SHOP-414: my changes").unwrap();
         let w = local_value_in(&wt, &h.run_id, &p).expect("the value is found");
         assert!(w.contains("total.ts") && w.contains("line 2"), "{w}");
-        assert!(!w.contains("harbor"));
+        assert!(!w.contains("fernway"));
     }
 
     fn repo(at: &Path) -> String {

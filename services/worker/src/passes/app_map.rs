@@ -2432,7 +2432,7 @@ mod tests {
     fn a_duplicate_message_for_a_build_already_running_is_skipped() {
         let now = 10_000;
         let msg = |build: &str, step: &str, turn: u32| AppMapMessage {
-            team_id: "TEAM#harbor".into(),
+            team_id: "TEAM#fernway".into(),
             step: step.into(),
             build: build.into(),
             turn,
@@ -2495,12 +2495,12 @@ mod tests {
         assert_eq!(decide(&todo, &job), Next::Describe(vec!["api".into()]));
         // A refresh: new folders first, then nothing left when Floorplan
         // carried every description over (no model call at all).
-        let moved = json!({"architecture": {}, "refresh": {"next": [{"code": "assign_new_files", "text": "Give harbor-api/src/fees a home"}, {"code": "recent_work"}]}, "build": {"ok": true, "files": {"unassignedPercent": 4.0}, "descriptions": {"complete": true}}});
+        let moved = json!({"architecture": {}, "refresh": {"next": [{"code": "assign_new_files", "text": "Give fernway-api/src/fees a home"}, {"code": "recent_work"}]}, "build": {"ok": true, "files": {"unassignedPercent": 4.0}, "descriptions": {"complete": true}}});
         assert_eq!(
             decide(&moved, &job),
             Next::Architecture {
                 job: "update_architecture",
-                item: "Give harbor-api/src/fees a home".into()
+                item: "Give fernway-api/src/fees a home".into()
             }
         );
         let same = json!({"architecture": {}, "refresh": {"next": [{"code": "recent_work"}]}, "build": {"ok": true, "files": {"unassignedPercent": 0.0}, "descriptions": {"complete": true}}});
@@ -2587,11 +2587,11 @@ mod tests {
         ));
         for (p, b) in [
             (
-                "harbor-api-abc123/src/server.js",
+                "fernway-api-abc123/src/server.js",
                 &b"app.listen(4000);\n"[..],
             ),
-            ("harbor-api-abc123/logo.png", &b"\x89PNG\0\0"[..]),
-            ("harbor-api-abc123/.git/config", &b"x"[..]),
+            ("fernway-api-abc123/logo.png", &b"\x89PNG\0\0"[..]),
+            ("fernway-api-abc123/.git/config", &b"x"[..]),
         ] {
             let mut h = tar::Header::new_gnu();
             h.set_size(b.len() as u64);
@@ -2601,16 +2601,16 @@ mod tests {
         }
         let bytes = tar.into_inner().unwrap().finish().unwrap();
         let mut budget = MAX_SNAPSHOT_BYTES;
-        let (e, cut) = repo_entries(&bytes, "harbor-api", &mut budget);
+        let (e, cut) = repo_entries(&bytes, "fernway-api", &mut budget);
         assert!(!cut);
         assert_eq!(
             e.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
-            vec!["root/harbor-api/src/server.js"]
+            vec!["root/fernway-api/src/server.js"]
         );
         // Past the snapshot's budget the rest of the repository is left
         // out, and said so (the map's status names it).
         let mut small = 4;
-        let (none, cut) = repo_entries(&bytes, "harbor-api", &mut small);
+        let (none, cut) = repo_entries(&bytes, "fernway-api", &mut small);
         assert!(none.is_empty() && cut);
         let snapshot = Snapshot::take(e);
         let state = vec![("root/floorplan/graph.json".to_string(), b"{}".to_vec())];
@@ -2627,7 +2627,7 @@ mod tests {
         assert!(names.contains(&"app-map/coderhelm/screens/react-navigation.mjs".to_string()));
         assert!(names.contains(&"app-map/fp/skills/floorplan/scripts/scan.mjs".to_string()));
         assert!(names.contains(&"app-map/fp/LICENSE".to_string()));
-        assert!(names.contains(&"app-map/root/harbor-api/src/server.js".to_string()));
+        assert!(names.contains(&"app-map/root/fernway-api/src/server.js".to_string()));
         assert!(names.contains(&"app-map/root/floorplan/graph.json".to_string()));
         assert!(names.contains(&"app-map/coderhelm/flows.mjs".to_string()));
         // The YAML guard the driver runs before Floorplan lists files.
@@ -2681,32 +2681,32 @@ mod tests {
     fn the_model_tools_read_only_the_snapshot() {
         let s = Snapshot::from_entries(&[
             (
-                "root/harbor-api/src/server.js".into(),
+                "root/fernway-api/src/server.js".into(),
                 b"const app = express();\napp.listen(4000);\n".to_vec(),
             ),
             (
-                "root/harbor-web/app/page.tsx".into(),
+                "root/fernway-web/app/page.tsx".into(),
                 b"export default () => null;\n".to_vec(),
             ),
             ("root/floorplan/.cache/scan.json".into(), b"{}".to_vec()),
         ]);
         assert_eq!(
-            s.list_files(&json!({"glob": "harbor-api/**"})),
-            "harbor-api/src/server.js"
+            s.list_files(&json!({"glob": "fernway-api/**"})),
+            "fernway-api/src/server.js"
         );
         assert_eq!(
             s.list_files(&json!({"glob": "**/*.tsx"})),
-            "harbor-web/app/page.tsx"
+            "fernway-web/app/page.tsx"
         );
         assert!(s
-            .read_file(&json!({"path": "harbor-api/src/server.js", "start_line": 2}))
+            .read_file(&json!({"path": "fernway-api/src/server.js", "start_line": 2}))
             .starts_with("2\tapp.listen"));
         assert!(s
             .read_file(&json!({"path": "../etc/passwd"}))
             .starts_with("No file"));
         assert_eq!(
             s.grep(&json!({"pattern": "listen\\("})),
-            "harbor-api/src/server.js:2: app.listen(4000);"
+            "fernway-api/src/server.js:2: app.listen(4000);"
         );
         assert!(s
             .list_files(&json!({"glob": "floorplan/**"}))
@@ -2746,7 +2746,7 @@ mod tests {
         let (system, user, schema) = job_prompt(
             "descriptions",
             &[
-                ("Worksheet", "## harbor-api/src/server.js".into()),
+                ("Worksheet", "## fernway-api/src/server.js".into()),
                 ("Empty", String::new()),
             ],
         )

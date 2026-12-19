@@ -3,19 +3,19 @@
   "name": "five overlapping journeys from different entries are one, the most complete",
   "flows": [
    {
-    "id": "book-a-shelf",
-    "title": "Book a shelf",
+    "id": "reserve-a-shelf",
+    "title": "Reserve a shelf",
     "entry": "screen:web:/shelves",
     "origin": "trace",
     "steps": [
      {
       "key": "screen:web:/shelves",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/page.tsx",
+      "view": "f:fernway-web/app/shelves/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/page.tsx",
+        "file": "fernway-web/app/shelves/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -23,13 +23,13 @@
       "linked": true
      },
      {
-      "key": "part:harbor-web/components/ShelfForm.tsx#ShelfForm",
+      "key": "part:fernway-web/components/ShelfForm.tsx#ShelfForm",
       "kind": "screen",
-      "view": "f:harbor-web/components/ShelfForm.tsx",
+      "view": "f:fernway-web/components/ShelfForm.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/components/ShelfForm.tsx",
+        "file": "fernway-web/components/ShelfForm.tsx",
         "line": 3,
         "token": "x"
        }
@@ -39,11 +39,11 @@
      {
       "key": "req:GET /api/shelves",
       "kind": "request",
-      "view": "f:harbor-api/src/shelves.controller.ts",
+      "view": "f:fernway-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/shelves.controller.ts",
+        "file": "fernway-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -53,11 +53,11 @@
      {
       "key": "screen:web:/shelves/pick",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/pick/page.tsx",
+      "view": "f:fernway-web/app/shelves/pick/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/pick/page.tsx",
+        "file": "fernway-web/app/shelves/pick/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -67,11 +67,11 @@
      {
       "key": "req:POST /api/shelves/quote",
       "kind": "request",
-      "view": "f:harbor-api/src/shelves.controller.ts",
+      "view": "f:fernway-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/shelves.controller.ts",
+        "file": "fernway-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -81,11 +81,11 @@
      {
       "key": "screen:web:/shelves/pay",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/pay/page.tsx",
+      "view": "f:fernway-web/app/shelves/pay/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/pay/page.tsx",
+        "file": "fernway-web/app/shelves/pay/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -95,11 +95,11 @@
      {
       "key": "req:POST /api/shelves/hold",
       "kind": "request",
-      "view": "f:harbor-api/src/shelves.controller.ts",
+      "view": "f:fernway-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/shelves.controller.ts",
+        "file": "fernway-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -109,11 +109,11 @@
      {
       "key": "n:stripe",
       "kind": "outside",
-      "view": "f:harbor-api/src/pay.service.ts",
+      "view": "f:fernway-api/src/pay.service.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/pay.service.ts",
+        "file": "fernway-api/src/pay.service.ts",
         "line": 3,
         "token": "x"
        }
@@ -123,11 +123,11 @@
      {
       "key": "hook:POST /stripe/webhook",
       "kind": "outside",
-      "view": "f:harbor-api/src/webhook.ts",
+      "view": "f:fernway-api/src/webhook.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/webhook.ts",
+        "file": "fernway-api/src/webhook.ts",
         "line": 3,
         "token": "x"
        }
@@ -135,13 +135,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/shelves/booked",
+      "key": "screen:web:/shelves/reserved",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/booked/page.tsx",
+      "view": "f:fernway-web/app/shelves/reserved/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/booked/page.tsx",
+        "file": "fernway-web/app/shelves/reserved/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -151,19 +151,19 @@
     ]
    },
    {
-    "id": "book-a-shelf-2",
-    "title": "Book a shelf",
+    "id": "reserve-a-shelf-2",
+    "title": "Reserve a shelf",
     "entry": "screen:web:/shelves",
     "origin": "trace",
     "steps": [
      {
       "key": "screen:web:/shelves",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/page.tsx",
+      "view": "f:fernway-web/app/shelves/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/page.tsx",
+        "file": "fernway-web/app/shelves/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -171,13 +171,13 @@
       "linked": true
      },
      {
-      "key": "part:harbor-web/components/ShelfForm.tsx#ShelfForm",
+      "key": "part:fernway-web/components/ShelfForm.tsx#ShelfForm",
       "kind": "screen",
-      "view": "f:harbor-web/components/ShelfForm.tsx",
+      "view": "f:fernway-web/components/ShelfForm.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/components/ShelfForm.tsx",
+        "file": "fernway-web/components/ShelfForm.tsx",
         "line": 3,
         "token": "x"
        }
@@ -187,11 +187,11 @@
      {
       "key": "req:GET /api/shelves",
       "kind": "request",
-      "view": "f:harbor-api/src/shelves.controller.ts",
+      "view": "f:fernway-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/shelves.controller.ts",
+        "file": "fernway-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -201,11 +201,11 @@
      {
       "key": "screen:web:/shelves/pick",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/pick/page.tsx",
+      "view": "f:fernway-web/app/shelves/pick/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/pick/page.tsx",
+        "file": "fernway-web/app/shelves/pick/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -215,11 +215,11 @@
      {
       "key": "req:POST /api/shelves/hold",
       "kind": "request",
-      "view": "f:harbor-api/src/shelves.controller.ts",
+      "view": "f:fernway-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/shelves.controller.ts",
+        "file": "fernway-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -229,11 +229,11 @@
      {
       "key": "n:stripe",
       "kind": "outside",
-      "view": "f:harbor-api/src/pay.service.ts",
+      "view": "f:fernway-api/src/pay.service.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/pay.service.ts",
+        "file": "fernway-api/src/pay.service.ts",
         "line": 3,
         "token": "x"
        }
@@ -243,11 +243,11 @@
      {
       "key": "hook:POST /stripe/webhook",
       "kind": "outside",
-      "view": "f:harbor-api/src/webhook.ts",
+      "view": "f:fernway-api/src/webhook.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/webhook.ts",
+        "file": "fernway-api/src/webhook.ts",
         "line": 3,
         "token": "x"
        }
@@ -255,13 +255,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/shelves/booked",
+      "key": "screen:web:/shelves/reserved",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/booked/page.tsx",
+      "view": "f:fernway-web/app/shelves/reserved/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/booked/page.tsx",
+        "file": "fernway-web/app/shelves/reserved/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -271,19 +271,19 @@
     ]
    },
    {
-    "id": "book-a-shelf-3",
-    "title": "Book a shelf",
+    "id": "reserve-a-shelf-3",
+    "title": "Reserve a shelf",
     "entry": "screen:web:/shelves/pick",
     "origin": "trace",
     "steps": [
      {
       "key": "screen:web:/shelves/pick",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/pick/page.tsx",
+      "view": "f:fernway-web/app/shelves/pick/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/pick/page.tsx",
+        "file": "fernway-web/app/shelves/pick/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -293,11 +293,11 @@
      {
       "key": "req:POST /api/shelves/quote",
       "kind": "request",
-      "view": "f:harbor-api/src/shelves.controller.ts",
+      "view": "f:fernway-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/shelves.controller.ts",
+        "file": "fernway-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -307,11 +307,11 @@
      {
       "key": "screen:web:/shelves/pay",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/pay/page.tsx",
+      "view": "f:fernway-web/app/shelves/pay/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/pay/page.tsx",
+        "file": "fernway-web/app/shelves/pay/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -321,11 +321,11 @@
      {
       "key": "req:POST /api/shelves/hold",
       "kind": "request",
-      "view": "f:harbor-api/src/shelves.controller.ts",
+      "view": "f:fernway-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/shelves.controller.ts",
+        "file": "fernway-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -335,11 +335,11 @@
      {
       "key": "n:stripe",
       "kind": "outside",
-      "view": "f:harbor-api/src/pay.service.ts",
+      "view": "f:fernway-api/src/pay.service.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/pay.service.ts",
+        "file": "fernway-api/src/pay.service.ts",
         "line": 3,
         "token": "x"
        }
@@ -349,11 +349,11 @@
      {
       "key": "hook:POST /stripe/webhook",
       "kind": "outside",
-      "view": "f:harbor-api/src/webhook.ts",
+      "view": "f:fernway-api/src/webhook.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/webhook.ts",
+        "file": "fernway-api/src/webhook.ts",
         "line": 3,
         "token": "x"
        }
@@ -361,13 +361,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/shelves/booked",
+      "key": "screen:web:/shelves/reserved",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/booked/page.tsx",
+      "view": "f:fernway-web/app/shelves/reserved/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/booked/page.tsx",
+        "file": "fernway-web/app/shelves/reserved/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -375,13 +375,13 @@
       "linked": true
      },
      {
-      "key": "code:harbor-api/src/mail.ts#sendReceipt",
+      "key": "code:fernway-api/src/mail.ts#sendReceipt",
       "kind": "outside",
-      "view": "f:harbor-api/src/mail.ts",
+      "view": "f:fernway-api/src/mail.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/mail.ts",
+        "file": "fernway-api/src/mail.ts",
         "line": 3,
         "token": "x"
        }
@@ -391,19 +391,19 @@
     ]
    },
    {
-    "id": "a-book-a-shelf",
-    "title": "A book a shelf",
-    "entry": "part:harbor-web/components/ShelfForm.tsx#ShelfForm",
+    "id": "a-reserve-a-shelf",
+    "title": "A reserve a shelf",
+    "entry": "part:fernway-web/components/ShelfForm.tsx#ShelfForm",
     "origin": "trace",
     "steps": [
      {
-      "key": "part:harbor-web/components/ShelfForm.tsx#ShelfForm",
+      "key": "part:fernway-web/components/ShelfForm.tsx#ShelfForm",
       "kind": "screen",
-      "view": "f:harbor-web/components/ShelfForm.tsx",
+      "view": "f:fernway-web/components/ShelfForm.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/components/ShelfForm.tsx",
+        "file": "fernway-web/components/ShelfForm.tsx",
         "line": 3,
         "token": "x"
        }
@@ -413,11 +413,11 @@
      {
       "key": "req:GET /api/shelves",
       "kind": "request",
-      "view": "f:harbor-api/src/shelves.controller.ts",
+      "view": "f:fernway-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/shelves.controller.ts",
+        "file": "fernway-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -427,11 +427,11 @@
      {
       "key": "screen:web:/shelves/pick",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/pick/page.tsx",
+      "view": "f:fernway-web/app/shelves/pick/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/pick/page.tsx",
+        "file": "fernway-web/app/shelves/pick/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -441,11 +441,11 @@
      {
       "key": "req:POST /api/shelves/quote",
       "kind": "request",
-      "view": "f:harbor-api/src/shelves.controller.ts",
+      "view": "f:fernway-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/shelves.controller.ts",
+        "file": "fernway-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -455,11 +455,11 @@
      {
       "key": "screen:web:/shelves/pay",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/pay/page.tsx",
+      "view": "f:fernway-web/app/shelves/pay/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/pay/page.tsx",
+        "file": "fernway-web/app/shelves/pay/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -469,11 +469,11 @@
      {
       "key": "req:POST /api/shelves/hold",
       "kind": "request",
-      "view": "f:harbor-api/src/shelves.controller.ts",
+      "view": "f:fernway-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/shelves.controller.ts",
+        "file": "fernway-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -483,11 +483,11 @@
      {
       "key": "n:stripe",
       "kind": "outside",
-      "view": "f:harbor-api/src/pay.service.ts",
+      "view": "f:fernway-api/src/pay.service.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/pay.service.ts",
+        "file": "fernway-api/src/pay.service.ts",
         "line": 3,
         "token": "x"
        }
@@ -497,11 +497,11 @@
      {
       "key": "hook:POST /stripe/webhook",
       "kind": "outside",
-      "view": "f:harbor-api/src/webhook.ts",
+      "view": "f:fernway-api/src/webhook.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/webhook.ts",
+        "file": "fernway-api/src/webhook.ts",
         "line": 3,
         "token": "x"
        }
@@ -509,13 +509,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/shelves/booked",
+      "key": "screen:web:/shelves/reserved",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/booked/page.tsx",
+      "view": "f:fernway-web/app/shelves/reserved/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/booked/page.tsx",
+        "file": "fernway-web/app/shelves/reserved/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -525,19 +525,19 @@
     ]
    },
    {
-    "id": "a-book-a-shelf-2",
-    "title": "The Book a shelf",
+    "id": "a-reserve-a-shelf-2",
+    "title": "The Reserve a shelf",
     "entry": "screen:web:/shelves",
     "origin": "trace",
     "steps": [
      {
       "key": "screen:web:/shelves",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/page.tsx",
+      "view": "f:fernway-web/app/shelves/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/page.tsx",
+        "file": "fernway-web/app/shelves/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -545,13 +545,13 @@
       "linked": true
      },
      {
-      "key": "part:harbor-web/components/ShelfForm.tsx#ShelfForm",
+      "key": "part:fernway-web/components/ShelfForm.tsx#ShelfForm",
       "kind": "screen",
-      "view": "f:harbor-web/components/ShelfForm.tsx",
+      "view": "f:fernway-web/components/ShelfForm.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/components/ShelfForm.tsx",
+        "file": "fernway-web/components/ShelfForm.tsx",
         "line": 3,
         "token": "x"
        }
@@ -561,11 +561,11 @@
      {
       "key": "req:GET /api/shelves",
       "kind": "request",
-      "view": "f:harbor-api/src/shelves.controller.ts",
+      "view": "f:fernway-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/shelves.controller.ts",
+        "file": "fernway-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -575,11 +575,11 @@
      {
       "key": "screen:web:/shelves/pick",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/pick/page.tsx",
+      "view": "f:fernway-web/app/shelves/pick/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/pick/page.tsx",
+        "file": "fernway-web/app/shelves/pick/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -589,11 +589,11 @@
      {
       "key": "req:POST /api/shelves/quote",
       "kind": "request",
-      "view": "f:harbor-api/src/shelves.controller.ts",
+      "view": "f:fernway-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/shelves.controller.ts",
+        "file": "fernway-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -603,11 +603,11 @@
      {
       "key": "screen:web:/shelves/pay",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/pay/page.tsx",
+      "view": "f:fernway-web/app/shelves/pay/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/pay/page.tsx",
+        "file": "fernway-web/app/shelves/pay/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -617,11 +617,11 @@
      {
       "key": "req:POST /api/shelves/hold",
       "kind": "request",
-      "view": "f:harbor-api/src/shelves.controller.ts",
+      "view": "f:fernway-api/src/shelves.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/shelves.controller.ts",
+        "file": "fernway-api/src/shelves.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -631,11 +631,11 @@
      {
       "key": "n:stripe",
       "kind": "outside",
-      "view": "f:harbor-api/src/pay.service.ts",
+      "view": "f:fernway-api/src/pay.service.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/pay.service.ts",
+        "file": "fernway-api/src/pay.service.ts",
         "line": 3,
         "token": "x"
        }
@@ -645,11 +645,11 @@
      {
       "key": "hook:POST /stripe/webhook",
       "kind": "outside",
-      "view": "f:harbor-api/src/webhook.ts",
+      "view": "f:fernway-api/src/webhook.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/webhook.ts",
+        "file": "fernway-api/src/webhook.ts",
         "line": 3,
         "token": "x"
        }
@@ -657,13 +657,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/shelves/booked",
+      "key": "screen:web:/shelves/reserved",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/booked/page.tsx",
+      "view": "f:fernway-web/app/shelves/reserved/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/booked/page.tsx",
+        "file": "fernway-web/app/shelves/reserved/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -671,13 +671,13 @@
       "linked": true
      },
      {
-      "key": "code:harbor-api/src/audit.ts#log",
+      "key": "code:fernway-api/src/audit.ts#log",
       "kind": "outside",
-      "view": "f:harbor-api/src/audit.ts",
+      "view": "f:fernway-api/src/audit.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/audit.ts",
+        "file": "fernway-api/src/audit.ts",
         "line": 3,
         "token": "x"
        }
@@ -685,13 +685,13 @@
       "linked": true
      },
      {
-      "key": "code:harbor-api/src/mail.ts#sendReceipt",
+      "key": "code:fernway-api/src/mail.ts#sendReceipt",
       "kind": "outside",
-      "view": "f:harbor-api/src/mail.ts",
+      "view": "f:fernway-api/src/mail.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/mail.ts",
+        "file": "fernway-api/src/mail.ts",
         "line": 3,
         "token": "x"
        }
@@ -701,11 +701,11 @@
      {
       "key": "screen:web:/account",
       "kind": "screen",
-      "view": "f:harbor-web/app/account/page.tsx",
+      "view": "f:fernway-web/app/account/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/account/page.tsx",
+        "file": "fernway-web/app/account/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -717,14 +717,14 @@
   ],
   "want": {
    "titles": [
-    "The Book a shelf"
+    "The Reserve a shelf"
    ],
    "ids": [
-    "the-book-a-shelf"
+    "the-reserve-a-shelf"
    ],
    "from": [
     [
-     "part:harbor-web/components/ShelfForm.tsx#ShelfForm",
+     "part:fernway-web/components/ShelfForm.tsx#ShelfForm",
      "screen:web:/shelves",
      "screen:web:/shelves/pick"
     ]
@@ -743,11 +743,11 @@
      {
       "key": "screen:web:/login",
       "kind": "screen",
-      "view": "f:harbor-web/app/login/page.tsx",
+      "view": "f:fernway-web/app/login/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/login/page.tsx",
+        "file": "fernway-web/app/login/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -757,11 +757,11 @@
      {
       "key": "req:POST /api/session",
       "kind": "request",
-      "view": "f:harbor-web/app/api/session/route.ts",
+      "view": "f:fernway-web/app/api/session/route.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/api/session/route.ts",
+        "file": "fernway-web/app/api/session/route.ts",
         "line": 3,
         "token": "x"
        }
@@ -771,11 +771,11 @@
      {
       "key": "n:okta",
       "kind": "outside",
-      "view": "f:harbor-api/src/auth.service.ts",
+      "view": "f:fernway-api/src/auth.service.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/auth.service.ts",
+        "file": "fernway-api/src/auth.service.ts",
         "line": 3,
         "token": "x"
        }
@@ -785,11 +785,11 @@
      {
       "key": "screen:web:/shelves",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/page.tsx",
+      "view": "f:fernway-web/app/shelves/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/page.tsx",
+        "file": "fernway-web/app/shelves/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -807,11 +807,11 @@
      {
       "key": "screen:mobile:SignIn",
       "kind": "screen",
-      "view": "f:harbor-mobile/src/SignIn.tsx",
+      "view": "f:fernway-mobile/src/SignIn.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-mobile/src/SignIn.tsx",
+        "file": "fernway-mobile/src/SignIn.tsx",
         "line": 3,
         "token": "x"
        }
@@ -821,11 +821,11 @@
      {
       "key": "req:POST /auth/login",
       "kind": "request",
-      "view": "f:harbor-api/src/auth.controller.ts",
+      "view": "f:fernway-api/src/auth.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/auth.controller.ts",
+        "file": "fernway-api/src/auth.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -835,11 +835,11 @@
      {
       "key": "n:okta",
       "kind": "outside",
-      "view": "f:harbor-api/src/auth.service.ts",
+      "view": "f:fernway-api/src/auth.service.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/auth.service.ts",
+        "file": "fernway-api/src/auth.service.ts",
         "line": 3,
         "token": "x"
        }
@@ -849,11 +849,11 @@
      {
       "key": "screen:mobile:Home",
       "kind": "screen",
-      "view": "f:harbor-mobile/src/Home.tsx",
+      "view": "f:fernway-mobile/src/Home.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-mobile/src/Home.tsx",
+        "file": "fernway-mobile/src/Home.tsx",
         "line": 3,
         "token": "x"
        }
@@ -894,11 +894,11 @@
      {
       "key": "screen:web:/[...slug]",
       "kind": "screen",
-      "view": "f:harbor-web/app/[...slug]/page.tsx",
+      "view": "f:fernway-web/app/[...slug]/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/[...slug]/page.tsx",
+        "file": "fernway-web/app/[...slug]/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -908,11 +908,11 @@
      {
       "key": "req:GET /api/events",
       "kind": "request",
-      "view": "f:harbor-api/src/events.controller.ts",
+      "view": "f:fernway-api/src/events.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/events.controller.ts",
+        "file": "fernway-api/src/events.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -920,13 +920,13 @@
       "linked": true
      },
      {
-      "key": "req:POST /api/events/book",
+      "key": "req:POST /api/events/reserve",
       "kind": "request",
-      "view": "f:harbor-api/src/events.controller.ts",
+      "view": "f:fernway-api/src/events.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/events.controller.ts",
+        "file": "fernway-api/src/events.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -936,11 +936,11 @@
      {
       "key": "n:stripe",
       "kind": "outside",
-      "view": "f:harbor-api/src/pay.service.ts",
+      "view": "f:fernway-api/src/pay.service.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/pay.service.ts",
+        "file": "fernway-api/src/pay.service.ts",
         "line": 3,
         "token": "x"
        }
@@ -948,13 +948,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/events/booked",
+      "key": "screen:web:/events/reserved",
       "kind": "screen",
-      "view": "f:harbor-web/app/events/booked/page.tsx",
+      "view": "f:fernway-web/app/events/reserved/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/events/booked/page.tsx",
+        "file": "fernway-web/app/events/reserved/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -962,13 +962,13 @@
       "linked": true
      },
      {
-      "key": "code:harbor-api/src/a.ts#a",
+      "key": "code:fernway-api/src/a.ts#a",
       "kind": "outside",
-      "view": "f:harbor-api/src/a.ts",
+      "view": "f:fernway-api/src/a.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/a.ts",
+        "file": "fernway-api/src/a.ts",
         "line": 3,
         "token": "x"
        }
@@ -976,13 +976,13 @@
       "linked": true
      },
      {
-      "key": "code:harbor-api/src/b.ts#b",
+      "key": "code:fernway-api/src/b.ts#b",
       "kind": "outside",
-      "view": "f:harbor-api/src/b.ts",
+      "view": "f:fernway-api/src/b.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/b.ts",
+        "file": "fernway-api/src/b.ts",
         "line": 3,
         "token": "x"
        }
@@ -1004,11 +1004,11 @@
      {
       "key": "screen:web:/events/(event)",
       "kind": "screen",
-      "view": "f:harbor-web/components/EventPage.tsx",
+      "view": "f:fernway-web/components/EventPage.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/components/EventPage.tsx",
+        "file": "fernway-web/components/EventPage.tsx",
         "line": 3,
         "token": "x"
        }
@@ -1016,13 +1016,13 @@
       "linked": true
      },
      {
-      "key": "req:POST /api/events/book",
+      "key": "req:POST /api/events/reserve",
       "kind": "request",
-      "view": "f:harbor-api/src/events.controller.ts",
+      "view": "f:fernway-api/src/events.controller.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/events.controller.ts",
+        "file": "fernway-api/src/events.controller.ts",
         "line": 3,
         "token": "x"
        }
@@ -1032,11 +1032,11 @@
      {
       "key": "n:stripe",
       "kind": "outside",
-      "view": "f:harbor-api/src/pay.service.ts",
+      "view": "f:fernway-api/src/pay.service.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/pay.service.ts",
+        "file": "fernway-api/src/pay.service.ts",
         "line": 3,
         "token": "x"
        }
@@ -1044,13 +1044,13 @@
       "linked": true
      },
      {
-      "key": "screen:web:/events/booked",
+      "key": "screen:web:/events/reserved",
       "kind": "screen",
-      "view": "f:harbor-web/app/events/booked/page.tsx",
+      "view": "f:fernway-web/app/events/reserved/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/events/booked/page.tsx",
+        "file": "fernway-web/app/events/reserved/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -1088,11 +1088,11 @@
      {
       "key": "screen:web:/shelves/pay",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/pay/page.tsx",
+      "view": "f:fernway-web/app/shelves/pay/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/pay/page.tsx",
+        "file": "fernway-web/app/shelves/pay/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -1102,11 +1102,11 @@
      {
       "key": "req:POST /api/card",
       "kind": "request",
-      "view": "f:harbor-api/src/card.ts",
+      "view": "f:fernway-api/src/card.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/card.ts",
+        "file": "fernway-api/src/card.ts",
         "line": 3,
         "token": "x"
        }
@@ -1116,11 +1116,11 @@
      {
       "key": "n:adyen",
       "kind": "outside",
-      "view": "f:harbor-api/src/card.ts",
+      "view": "f:fernway-api/src/card.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/card.ts",
+        "file": "fernway-api/src/card.ts",
         "line": 3,
         "token": "x"
        }
@@ -1130,11 +1130,11 @@
      {
       "key": "screen:web:/shelves/paid",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/paid/page.tsx",
+      "view": "f:fernway-web/app/shelves/paid/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/paid/page.tsx",
+        "file": "fernway-web/app/shelves/paid/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -1152,11 +1152,11 @@
      {
       "key": "screen:web:/shelves/pay",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/pay/page.tsx",
+      "view": "f:fernway-web/app/shelves/pay/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/pay/page.tsx",
+        "file": "fernway-web/app/shelves/pay/page.tsx",
         "line": 3,
         "token": "x"
        }
@@ -1166,11 +1166,11 @@
      {
       "key": "req:POST /api/wallet",
       "kind": "request",
-      "view": "f:harbor-api/src/wallet.ts",
+      "view": "f:fernway-api/src/wallet.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/wallet.ts",
+        "file": "fernway-api/src/wallet.ts",
         "line": 3,
         "token": "x"
        }
@@ -1180,11 +1180,11 @@
      {
       "key": "n:wallet",
       "kind": "outside",
-      "view": "f:harbor-api/src/wallet.ts",
+      "view": "f:fernway-api/src/wallet.ts",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-api/src/wallet.ts",
+        "file": "fernway-api/src/wallet.ts",
         "line": 3,
         "token": "x"
        }
@@ -1194,11 +1194,11 @@
      {
       "key": "screen:web:/shelves/wallet-done",
       "kind": "screen",
-      "view": "f:harbor-web/app/shelves/wallet-done/page.tsx",
+      "view": "f:fernway-web/app/shelves/wallet-done/page.tsx",
       "note": "A step.",
       "evidence": [
        {
-        "file": "harbor-web/app/shelves/wallet-done/page.tsx",
+        "file": "fernway-web/app/shelves/wallet-done/page.tsx",
         "line": 3,
         "token": "x"
        }

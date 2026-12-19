@@ -300,7 +300,7 @@ mod tests {
 
     #[test]
     fn uploads_only_have_nothing_to_say() {
-        let h = of_base("kb1", "Harbor uploads", &[], now());
+        let h = of_base("kb1", "Fernway uploads", &[], now());
         assert_eq!(h.line(), "");
         assert!(!h.in_trouble());
     }

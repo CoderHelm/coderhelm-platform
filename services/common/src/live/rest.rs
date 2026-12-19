@@ -501,8 +501,8 @@ mod tests {
     #[test]
     fn fixed_headers_are_validated() {
         let ok =
-            check_fixed_headers(&hdrs(&[(" X-Camp-Initials ", " ABCD ")]), "X-Api-Key").unwrap();
-        assert_eq!(ok, hdrs(&[("X-Camp-Initials", "ABCD")]));
+            check_fixed_headers(&hdrs(&[(" X-Shop-Initials ", " ABCD ")]), "X-Api-Key").unwrap();
+        assert_eq!(ok, hdrs(&[("X-Shop-Initials", "ABCD")]));
         assert!(check_fixed_headers(&[], "X-Api-Key").unwrap().is_empty());
         for name in [
             "Authorization",
@@ -530,7 +530,7 @@ mod tests {
 
     #[test]
     fn fixed_header_values_are_short_plain_and_not_keys() {
-        let f = |v: &str| check_fixed_headers(&hdrs(&[("X-Camp", v)]), "K");
+        let f = |v: &str| check_fixed_headers(&hdrs(&[("X-Shop", v)]), "K");
         assert!(f("ABCD").is_ok());
         assert!(f("").is_err());
         assert!(f("a\nb").is_err());
@@ -538,7 +538,7 @@ mod tests {
         assert!(f(&"a".repeat(199)).is_ok());
         assert!(f(&"a".repeat(200)).is_err());
         // Long plain text with spaces is fine; a long random token is not.
-        assert!(f("Summer day camp, north campus, registration desk for families").is_ok());
+        assert!(f("Spring sale, north warehouse, packing desk for gift orders").is_ok());
         let e = f("sk9Qx7LmP2vT8aZc4RwB1nHd6YeU3fJgK5oX0iVs").map(|_| ());
         assert!(e.is_ok(), "40 characters is allowed");
         let e = f("sk9Qx7LmP2vT8aZc4RwB1nHd6YeU3fJgK5oX0iVsMq").unwrap_err();
@@ -549,7 +549,7 @@ mod tests {
     async fn fixed_headers_go_on_every_call_beside_the_key_and_no_body_is_sent() {
         let http = Fake::answering(vec![(200, r#"{"id":1}"#), (200, r#"{"id":2}"#)]);
         let mut c = conn();
-        c.fixed_headers = hdrs(&[("X-Camp-Initials", "ABCD")]);
+        c.fixed_headers = hdrs(&[("X-Shop-Initials", "ABCD")]);
         let r = Rest {
             conn: &c,
             key: "k-123",
@@ -559,7 +559,7 @@ mod tests {
         r.get("/v1/org/7/programs/2", Some(&json!({"page": 1})))
             .await
             .unwrap();
-        assert!(a.asked.contains("X-Camp-Initials: ABCD"), "{}", a.asked);
+        assert!(a.asked.contains("X-Shop-Initials: ABCD"), "{}", a.asked);
         assert!(!a.asked.contains("k-123"));
         for req in http.sent() {
             assert_eq!(req.method, Method::Get);
@@ -571,7 +571,7 @@ mod tests {
             assert!(req
                 .headers
                 .iter()
-                .any(|(k, v)| k == "X-Camp-Initials" && v == "ABCD"));
+                .any(|(k, v)| k == "X-Shop-Initials" && v == "ABCD"));
         }
     }
 

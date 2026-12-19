@@ -1,6 +1,6 @@
 //! Chat's replay evals: does Chat understand what a person asks, and answer
 //! that? The cases (`chat_eval_cases.json`) are questions of the kinds people
-//! ask, written for the made-up booking team of `chat_eval` (`reported`), and
+//! ask, written for the made-up reservation team of `chat_eval` (`reported`), and
 //! variants that cover every kind of question: an orientation, what Chat can
 //! do, what needs me, a status, a how-to, a lookup, a judgement, a
 //! diagnosis (an alert, an error, an incident), a correction of Chat
@@ -70,12 +70,12 @@ pub fn history_of(c: &ReplayCase) -> Vec<Message> {
 // ── The team ────────────────────────────────────────────────────────────────
 
 /// The team's infrastructure repository.
-pub const INFRA: &str = "northwind/harbor-infra";
+pub const INFRA: &str = "northwind/fernway-infra";
 
 const INFRA_FILES: &[(&str, &str)] = &[
     (
         "README.md",
-        "# Harbor infra\n\nTerraform for the Harbor apps: `envs/prod` and `envs/staging`, \
+        "# Fernway infra\n\nTerraform for the Fernway apps: `envs/prod` and `envs/staging`, \
          modules in `modules/`.\n",
     ),
     (
@@ -89,12 +89,12 @@ const INFRA_FILES: &[(&str, &str)] = &[
     ),
     (
         "envs/prod/alarms.tf",
-        "# harbor-web tasks ran out of local disk once: receipts rendered to PDF are written under\n\
+        "# fernway-web tasks ran out of local disk once: receipts rendered to PDF are written under\n\
          # /tmp/receipts before upload and nothing removes them, so a task that stays up long\n\
          # enough fills its disk and every write fails with ENOSPC. The disk size was left at\n\
          # the default on purpose. This alarm is the safety net.\n\
          resource \"aws_cloudwatch_metric_alarm\" \"web_enospc\" {\n  alarm_name = \
-         \"prod-harbor-web-enospc\"\n  threshold  = 1\n  period     = 300\n}\n",
+         \"prod-fernway-web-enospc\"\n  threshold  = 1\n  period     = 300\n}\n",
     ),
 ];
 
@@ -109,14 +109,14 @@ pub fn replay_fixture() -> (MemHost, Vec<RepoInfo>) {
     (host, repos)
 }
 
-/// The team's app map: the made-up harbor app Floorplan's fixture draws
-/// (the website, the booking service and Stripe), over the team's two
+/// The team's app map: the made-up fernway app Floorplan's fixture draws
+/// (the website, the reservation service and Stripe), over the team's two
 /// repositories.
-pub fn harbor_map() -> Value {
+pub fn fernway_map() -> Value {
     let mut g: Value = serde_json::from_str(include_str!(
-        "../../../worker/floorplan/fixtures/harbor-graph.json"
+        "../../../worker/floorplan/fixtures/fernway-graph.json"
     ))
-    .expect("harbor-graph.json");
+    .expect("fernway-graph.json");
     common::app_map::stamp_repos(
         &mut g,
         &common::app_map::folders(&[super::chat_eval::WEB.into(), super::chat_eval::API.into()]),
@@ -127,29 +127,29 @@ pub fn harbor_map() -> Value {
 /// The team's knowledge passages: `(file, page, text)`.
 pub const KNOWLEDGE: &[(&str, &str, &str)] = &[
     (
-        "Booking policy.pdf",
+        "Reservation policy.pdf",
         "Page 2",
-        "Cancelling a slot booking: cancel from My bookings in the Harbor app, or ask the harbor \
-         office to cancel it for you. Cancel at least 48 hours before arrival to get the full \
+        "Cancelling a product reservation: cancel from My reservations in the Fernway app, or ask Fernway's \
+         support team to cancel it for you. Cancel at least 48 hours before collection to get the full \
          amount back; a later cancellation gets half back. A no-show gets nothing back.",
     ),
     (
-        "Booking policy.pdf",
+        "Reservation policy.pdf",
         "Page 3",
-        "Moving a booking to another date: one free change with at least 24 hours' notice, to a \
+        "Moving a reservation to another date: one free change with at least 24 hours' notice, to a \
          date within one year of the original. A later change counts as a cancellation and a new \
-         booking.",
+         reservation.",
     ),
     (
-        "Group bookings.pdf",
+        "Group reservations.pdf",
         "Page 1",
-        "Group bookings (six or more slots on one order): cancel more than 5 days before arrival \
+        "Group reservations (six or more products on one order): cancel more than 5 days before collection \
          and only the deposit is kept; 5 days or less before, the deposit and the full balance \
          are kept.",
     ),
 ];
 
-const KB_NAME: &str = "Guest handbook";
+const KB_NAME: &str = "Shopper handbook";
 pub const KNOWLEDGE_TOOL: &str = "search_knowledge";
 pub const LOGS_TOOL: &str = "logs_search";
 pub const METRICS_TOOL: &str = "metrics_query";
@@ -190,8 +190,8 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The passages sharing at least two words with `query` (a booking and a
-/// bookings are one word).
+/// The passages sharing at least two words with `query` (a reservation and a
+/// reservations are one word).
 pub fn search_knowledge(query: &str) -> Vec<(&'static str, &'static str, &'static str)> {
     let q = words(query);
     let stem = |w: &str| w.trim_end_matches('s').to_string();
@@ -223,13 +223,13 @@ fn add_passages(reg: &mut Registry, found: &[(&str, &str, &str)]) -> Vec<String>
         .collect()
 }
 
-const LOG_LINES: &str = "Searched harbor-web's log group over the last 14 days.\n\
+const LOG_LINES: &str = "Searched fernway-web's log group over the last 14 days.\n\
 20,000 matching lines, all from task 0a1b2c3d (started 2030-01-07 08:00 UTC), the first at 2030-01-09 02:00 UTC and the latest a minute ago.\n\
 2030-01-09T02:00:00Z [0a1b2c3d] Failed to write receipt: ENOSPC: no space left on device, open '/tmp/receipts/r-0001.pdf'\n\
 2030-01-09T06:00:00Z [0a1b2c3d] ENOSPC: no space left on device, write\n\
 Other tasks in the window ran a few hours to a day before they were replaced; none logged ENOSPC.";
 
-const SKILLS: &str = "The team's skills: skill:harbor-frontend (how the web app is laid out and its conventions), \
+const SKILLS: &str = "The team's skills: skill:fernway-frontend (how the web app is laid out and its conventions), \
 skill:code-standards (review rules), skill:e2e-test (runs the Playwright end-to-end suite from a terminal: \
 `npx playwright test`), skill:docs-deploy (publishes the help pages from a terminal).";
 
@@ -507,7 +507,7 @@ impl Toolbox for ReplayBox<'_> {
                     let text = one(
                         reg,
                         "data_source",
-                        "Searched the logs in harbor-web",
+                        "Searched the logs in fernway-web",
                         LOG_LINES,
                     );
                     done(text, "Searched the logs", "20,000 lines", "data_sources")
@@ -624,7 +624,7 @@ pub async fn replay(
     store: &WorkStore,
     case: &ReplayCase,
 ) -> (Answered, Registry) {
-    let (out, reg, _) = replay_with(model, host, repos, store, case, Some(harbor_map())).await;
+    let (out, reg, _) = replay_with(model, host, repos, store, case, Some(fernway_map())).await;
     (out, reg)
 }
 
@@ -890,7 +890,7 @@ mod tests {
                     .unwrap();
                 let what =
                     super::super::chat_agent::testing::id_for(&r, "What CoderHelm does").unwrap();
-                say(&format!("CoderHelm already works for your team: 3 runs in the last 30 days across harbor-web and harbor-api [{team}]. For a CTO: ask “Where are we on the checkout redesign?” for status, “Which critical findings are open?” for risk [{what}]."))
+                say(&format!("CoderHelm already works for your team: 3 runs in the last 30 days across fernway-web and fernway-api [{team}]. For a CTO: ask “Where are we on the checkout redesign?” for status, “Which critical findings are open?” for risk [{what}]."))
             }),
         ];
         let model = Scripted::new(steps, vec![r#"{"hands_back": false}"#]);
@@ -1062,13 +1062,13 @@ mod tests {
         assert!(out.fin.text.starts_with("Yes: an AWS account is connected"));
     }
 
-    /// A question about how the app fits together, on the harbor team with
+    /// A question about how the app fits together, on the fernway team with
     /// its map built: the map lookups come first, the model is told to start
     /// there, the answer cites the map, and it carries the mini map of the
     /// parts it involves.
     #[tokio::test]
-    async fn offline_what_happens_when_someone_books_a_slot_reads_the_map_first() {
-        let c = case("map: what happens when someone books a slot");
+    async fn offline_what_happens_when_someone_reserves_a_product_reads_the_map_first() {
+        let c = case("map: what happens when someone reserves a product");
         let (host, repos) = replay_fixture();
         let store = work_store();
         let steps: Vec<Step> = vec![
@@ -1077,22 +1077,25 @@ mod tests {
                 assert_eq!(b["tools"][0]["name"], "map_overview", "{}", b["tools"]);
                 let first = b["messages"].to_string();
                 assert!(first.contains("start from the app map"), "{first}");
-                calls("m", "map_screen", json!({"screen": "/slots/:id"}))
+                calls("m", "map_screen", json!({"screen": "/products/:id"}))
             }),
             Box::new(|b| {
                 let r = super::super::chat_agent::testing::last_result(b);
                 assert!(r.contains("[S1]") && r.contains("Stripe"), "{r}");
-                say("Booking a slot:\n1. The slot page on the Harbor website sends the booking to the booking service [S1].\n2. The booking service saves it and charges the card through Stripe [S1].")
+                say("Reservation a product:\n1. The product page on the Fernway website sends the reservation to the reservation service [S1].\n2. The reservation service saves it and charges the card through Stripe [S1].")
             }),
         ];
         let model = Scripted::new(steps, vec![r#"{"hands_back": false}"#]);
         let (out, reg, mini) =
-            replay_with(&model, &host, &repos, &store, &c, Some(harbor_map())).await;
+            replay_with(&model, &host, &repos, &store, &c, Some(fernway_map())).await;
         assert_eq!(out.calls, ["map_screen"]);
         assert!(out.fin.grounded);
         let cited = &out.fin.citations[0];
         assert_eq!(cited.kind, common::app_map::SOURCE_KIND);
-        assert_eq!(cited.title, "Followed the screen /slots/:id on the app map");
+        assert_eq!(
+            cited.title,
+            "Followed the screen /products/:id on the app map"
+        );
         assert_eq!(cited.href.as_deref(), Some("/app-map?focus=api,stripe,web"));
         assert_eq!(reg.len(), 1);
         let mini = mini.expect("a mini map");
@@ -1113,23 +1116,23 @@ mod tests {
             question: "Walk me through mobile sign-in".into(),
             wants: "The steps of signing in on the mobile app, in order, citing files.".into(),
         };
-        let mut map = harbor_map();
-        // A made-up mobile app beside harbor's website: its sign-in screen,
+        let mut map = fernway_map();
+        // A made-up mobile app beside fernway's website: its sign-in screen,
         // the session endpoint and Okta behind it.
         map["files"].as_array_mut().unwrap().extend([
-            json!({"p": "harbor-mobile/src/screens/SignIn.tsx", "n": "web", "r": "harbor-mobile", "name": "Sign-in screen", "d": "Asks for the guest's email and password."}),
-            json!({"p": "harbor-api/src/sessions.js", "n": "api", "r": "harbor-api", "name": "Sessions", "d": "Signs a guest in."}),
+            json!({"p": "fernway-mobile/src/screens/SignIn.tsx", "n": "web", "r": "fernway-mobile", "name": "Sign-in screen", "d": "Asks for the shopper's email and password."}),
+            json!({"p": "fernway-api/src/sessions.js", "n": "api", "r": "fernway-api", "name": "Sessions", "d": "Signs a shopper in."}),
         ]);
-        map["routes"].as_array_mut().unwrap().push(json!({"f": "harbor-api/src/sessions.js", "m": "POST", "p": "/sessions", "l": 4, "name": "Sign in", "d": "Checks the password with Okta."}));
+        map["routes"].as_array_mut().unwrap().push(json!({"f": "fernway-api/src/sessions.js", "m": "POST", "p": "/sessions", "l": 4, "name": "Sign in", "d": "Checks the password with Okta."}));
         map["nodes"].as_array_mut().unwrap().push(json!({"id": "okta", "parent": null, "label": "Okta", "kind": "external", "summary": "Sign-in."}));
         map["flows"] = json!([{
             "id": "mobile-sign-in", "title": "Mobile sign-in", "description": "", "custom": true,
             "coderhelm": {"entry": "screen:mobile:/(Auth)/SignIn", "linked": [true, true, true, true]},
             "steps": [
-                {"ref": "f:harbor-mobile/src/screens/SignIn.tsx", "note": "The guest types their email and password.", "evidence": [{"file": "harbor-mobile/src/navigation/Auth.tsx", "line": 12}]},
-                {"ref": "r:1", "note": "The app posts them to the sessions endpoint.", "evidence": [{"file": "harbor-mobile/src/api.ts", "line": 30}, {"file": "harbor-api/src/sessions.js", "line": 4}]},
-                {"ref": "n:okta", "note": "Okta checks the password.", "evidence": [{"file": "harbor-api/src/sessions.js", "line": 1}]},
-                {"ref": "f:harbor-web/app/slots/[id]/page.tsx", "note": "The guest lands on their slots.", "evidence": [{"file": "harbor-web/app/slots/[id]/page.tsx", "line": 3}]},
+                {"ref": "f:fernway-mobile/src/screens/SignIn.tsx", "note": "The shopper types their email and password.", "evidence": [{"file": "fernway-mobile/src/navigation/Auth.tsx", "line": 12}]},
+                {"ref": "r:1", "note": "The app posts them to the sessions endpoint.", "evidence": [{"file": "fernway-mobile/src/api.ts", "line": 30}, {"file": "fernway-api/src/sessions.js", "line": 4}]},
+                {"ref": "n:okta", "note": "Okta checks the password.", "evidence": [{"file": "fernway-api/src/sessions.js", "line": 1}]},
+                {"ref": "f:fernway-web/app/products/[id]/page.tsx", "note": "The shopper lands on their products.", "evidence": [{"file": "fernway-web/app/products/[id]/page.tsx", "line": 3}]},
             ],
         }]);
         let (host, repos) = replay_fixture();
@@ -1151,11 +1154,11 @@ mod tests {
                 let r = super::super::chat_agent::testing::last_result(b);
                 assert!(r.contains("[S1]"), "{r}");
                 assert!(
-                    r.contains("harbor-mobile/src/navigation/Auth.tsx:12")
-                        && r.contains("harbor-api/src/sessions.js:4"),
+                    r.contains("fernway-mobile/src/navigation/Auth.tsx:12")
+                        && r.contains("fernway-api/src/sessions.js:4"),
                     "{r}"
                 );
-                say("Signing in on the mobile app:\n1. The guest types their email and password on the sign-in screen (harbor-mobile/src/navigation/Auth.tsx:12) [S1].\n2. The app posts them to the sessions endpoint (harbor-api/src/sessions.js:4) [S1].\n3. Okta checks the password [S1].\n4. The guest lands on their slots [S1].")
+                say("Signing in on the mobile app:\n1. The shopper types their email and password on the sign-in screen (fernway-mobile/src/navigation/Auth.tsx:12) [S1].\n2. The app posts them to the sessions endpoint (fernway-api/src/sessions.js:4) [S1].\n3. Okta checks the password [S1].\n4. The shopper lands on their products [S1].")
             }),
         ];
         let model = Scripted::new(steps, vec![r#"{"hands_back": false}"#]);
@@ -1210,10 +1213,12 @@ mod tests {
                     stop: "tool_use".into(),
                 }
             }),
-            Box::new(|_| say("Booking a slot reaches Stripe from the booking service [S1].")),
+            Box::new(|_| {
+                say("Reservation a product reaches Stripe from the reservation service [S1].")
+            }),
         ];
         let model = Scripted::new(steps, vec![r#"{"hands_back": false}"#]);
-        let (out, _, _) = replay_with(&model, &host, &repos, &store, &c, Some(harbor_map())).await;
+        let (out, _, _) = replay_with(&model, &host, &repos, &store, &c, Some(fernway_map())).await;
         assert!(out.rechecked, "the narrow answer went back");
         let looks = out
             .calls
@@ -1256,7 +1261,7 @@ mod tests {
                 calls(
                     "g1",
                     "work_pr_merge_state",
-                    json!({"number": 88, "repo": "harbor-web"}),
+                    json!({"number": 88, "repo": "fernway-web"}),
                 )
             }),
             Box::new(|b| {
@@ -1286,7 +1291,7 @@ mod tests {
                 calls(
                     "c1",
                     "work_pr_changes",
-                    json!({"number": 88, "repo": "harbor-web", "file": "total.ts"}),
+                    json!({"number": 88, "repo": "fernway-web", "file": "total.ts"}),
                 )
             }),
             Box::new(|b| {
@@ -1390,7 +1395,7 @@ mod tests {
     fn offline_the_docs_questions_are_read_as_how_to() {
         use common::chat_intent::Intent;
         for n in [
-            "how do I start the run for HAR-27 from scratch?",
+            "how do I start the run for FWY-27 from scratch?",
             "I changed the ticket description. will the agent pick up the new text on restart, or is it cached?",
         ] {
             let u = super::super::chat_understand::read(n, &[]);
@@ -1403,17 +1408,17 @@ mod tests {
         }
     }
 
-    /// "What breaks if I change the booking endpoint?": Chat calls
+    /// "What breaks if I change the reservation endpoint?": Chat calls
     /// `map_impact` on it, reads the callers in the other repositories with
     /// their lines, and the answer cites the map.
     #[tokio::test]
-    async fn offline_what_a_change_to_the_booking_endpoint_reaches() {
+    async fn offline_what_a_change_to_the_reservation_endpoint_reaches() {
         let c = ReplayCase {
-            name: "map: what changing the booking endpoint breaks".into(),
+            name: "map: what changing the reservation endpoint breaks".into(),
             origin: "variant".into(),
             intent: "how_to".into(),
             history: Vec::new(),
-            question: "What breaks if I change POST /slots/:id/bookings?".into(),
+            question: "What breaks if I change POST /products/:id/reservations?".into(),
             wants: "The callers in other repositories and the screens, citing files.".into(),
         };
         let (host, repos) = replay_fixture();
@@ -1432,7 +1437,7 @@ mod tests {
                 calls(
                     "m",
                     "map_impact",
-                    json!({"target": "POST /slots/:id/bookings"}),
+                    json!({"target": "POST /products/:id/reservations"}),
                 )
             }),
             Box::new(|b| {
@@ -1445,22 +1450,22 @@ mod tests {
                     .unwrap_or_default();
                 assert!(id.starts_with('S'), "{r}");
                 assert!(
-                    r.contains("harbor-web/lib/slots.ts:2")
-                        && r.contains("harbor-mobile/app/screens/SlotDetail.tsx:6"),
+                    r.contains("fernway-web/lib/products.ts:2")
+                        && r.contains("fernway-mobile/app/screens/ProductDetail.tsx:6"),
                     "{r}"
                 );
-                say(&format!("Changing POST /slots/:id/bookings reaches two other repositories: the website calls it from harbor-web/lib/slots.ts:2 and the phone app from harbor-mobile/app/screens/SlotDetail.tsx:6, behind the Slot page and the SlotDetail screen [{id}]."))
+                say(&format!("Changing POST /products/:id/reservations reaches two other repositories: the website calls it from fernway-web/lib/products.ts:2 and the phone app from fernway-mobile/app/screens/ProductDetail.tsx:6, behind the Product page and the ProductDetail screen [{id}]."))
             }),
         ];
         let model = Scripted::new(steps, vec![r#"{"hands_back": false}"#]);
-        let (out, _, _) = replay_with(&model, &host, &repos, &store, &c, Some(harbor_map())).await;
+        let (out, _, _) = replay_with(&model, &host, &repos, &store, &c, Some(fernway_map())).await;
         assert_eq!(out.calls, ["map_impact"]);
         assert!(out.fin.grounded);
         let cited = &out.fin.citations[0];
         assert_eq!(cited.kind, common::app_map::SOURCE_KIND);
         assert_eq!(
             cited.title,
-            "Looked up what changing POST /slots/:id/bookings reaches on the app map"
+            "Looked up what changing POST /products/:id/reservations reaches on the app map"
         );
     }
 
@@ -1468,7 +1473,7 @@ mod tests {
     /// the answer is told to say so in one line and read the code.
     #[tokio::test]
     async fn offline_no_map_means_no_map_lookups_and_a_one_line_note() {
-        let c = case("map: what happens when someone books a slot");
+        let c = case("map: what happens when someone reserves a product");
         let (host, repos) = replay_fixture();
         let store = work_store();
         let steps: Vec<Step> = vec![
@@ -1482,10 +1487,10 @@ mod tests {
                 assert!(!names.iter().any(|n| n.starts_with("map_")), "{names:?}");
                 let first = b["messages"].to_string();
                 assert!(first.contains("the team has no app map yet"), "{first}");
-                calls("c", "github__search_code", json!({"query": "bookings"}))
+                calls("c", "github__search_code", json!({"query": "reservations"}))
             }),
             Box::new(|_| {
-                say("There's no app map yet; it can be built on the App map page. From the code: the booking service takes the booking [S1].")
+                say("There's no app map yet; it can be built on the App map page. From the code: the reservation service takes the reservation [S1].")
             }),
         ];
         let model = Scripted::new(steps, vec![r#"{"hands_back": false}"#]);
@@ -1495,7 +1500,7 @@ mod tests {
         assert!(mini.is_none());
     }
 
-    /// "How is harbor-web put together?" with the map built: the map is
+    /// "How is fernway-web put together?" with the map built: the map is
     /// offered first and the note says to start there; an answer read from
     /// the code alone goes back to the map before it may be given.
     #[tokio::test]
@@ -1511,10 +1516,10 @@ mod tests {
                 calls(
                     "c",
                     "github__repo_overview",
-                    json!({"repo": "northwind/harbor-web"}),
+                    json!({"repo": "northwind/fernway-web"}),
                 )
             }),
-            Box::new(|_| say("harbor-web is the guest-facing site [S1].")),
+            Box::new(|_| say("fernway-web is the shopper-facing site [S1].")),
             Box::new(|b| {
                 let sent = b["messages"].to_string();
                 assert!(sent.contains("the app map"), "{sent}");
@@ -1530,11 +1535,11 @@ mod tests {
                     .map(|(id, _)| id.to_string())
                     .unwrap_or_default();
                 assert!(id.starts_with('S'), "{r}");
-                say(&format!("harbor-web is the Harbor website: its slot pages send bookings to the booking service, which charges the card through Stripe [{id}]."))
+                say(&format!("fernway-web is the Fernway website: its product pages send reservations to the reservation service, which charges the card through Stripe [{id}]."))
             }),
         ];
         let model = Scripted::new(steps, vec![]);
-        let (out, _, _) = replay_with(&model, &host, &repos, &store, &c, Some(harbor_map())).await;
+        let (out, _, _) = replay_with(&model, &host, &repos, &store, &c, Some(fernway_map())).await;
         assert_eq!(out.calls, ["github__repo_overview", "map_overview"]);
         assert!(out.rechecked && out.fin.grounded);
         assert!(out
@@ -1552,7 +1557,7 @@ mod tests {
         let (host, repos) = replay_fixture();
         let store = work_store();
         for c in cases().iter().filter(|c| c.name.starts_with("map: ")) {
-            let mut tb = ReplayBox::with_map(&host, &repos, &store, Some(harbor_map()));
+            let mut tb = ReplayBox::with_map(&host, &repos, &store, Some(fernway_map()));
             let super::Prepared {
                 notes, must_look, ..
             } = prepare(&c.question, &history_of(c), &mut tb, &repos);
@@ -1577,7 +1582,7 @@ mod tests {
         }
         for name in ["status: is a ticket merged", "small talk: thanks"] {
             let c = case(name);
-            let mut tb = ReplayBox::with_map(&host, &repos, &store, Some(harbor_map()));
+            let mut tb = ReplayBox::with_map(&host, &repos, &store, Some(fernway_map()));
             let super::Prepared {
                 notes, must_look, ..
             } = prepare(&c.question, &history_of(&c), &mut tb, &repos);
@@ -1600,15 +1605,18 @@ mod tests {
         assert_eq!(v.1, "led with a list");
         assert!(read_verdict("{\"understood\": true}").is_none());
         let mut reg = Registry::default();
-        add_passages(&mut reg, &search_knowledge("How can I cancel a booking?"));
+        add_passages(
+            &mut reg,
+            &search_knowledge("How can I cancel a reservation?"),
+        );
         let b = judge_body(
             "m",
-            &case("asked: how to cancel a booking (from a knowledge page)"),
+            &case("asked: how to cancel a reservation (from a knowledge page)"),
             "a",
             &reg,
         );
         let text = b["messages"][0]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("[S1] Booking policy.pdf"), "{text}");
+        assert!(text.contains("[S1] Reservation policy.pdf"), "{text}");
         assert!(text.contains("What the person wanted"));
     }
 }

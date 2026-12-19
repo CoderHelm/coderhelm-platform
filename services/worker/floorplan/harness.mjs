@@ -15,8 +15,8 @@ export const VENDOR = path.resolve(HERE, '../../../vendor/floorplan');
 
 export const read = (f) => JSON.parse(fs.readFileSync(path.join(HERE, f), 'utf8'));
 
-/** The answers the worker's model jobs would send for the harbor fixture. */
-export const harborAnswers = () => ({ 'floorplan/architecture.json': read('architecture.harbor.json'), ...read('descriptions.harbor.json') });
+/** The answers the worker's model jobs would send for the fernway fixture. */
+export const fernwayAnswers = () => ({ 'floorplan/architecture.json': read('architecture.fernway.json'), ...read('descriptions.fernway.json') });
 
 /** The answers for the library fixture: one website whose pages one catch-all route dispatches by type. */
 export const libraryAnswers = () => ({
@@ -37,13 +37,13 @@ export const galleryAnswers = () => ({
   },
 });
 
-export function workdir(answers, mode, extra = {}, fixture = 'harbor') {
+export function workdir(answers, mode, extra = {}, fixture = 'fernway') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'app-map-'));
   fs.cpSync(path.join(HERE, 'fixtures', fixture), path.join(dir, 'root'), { recursive: true });
   fs.cpSync(VENDOR, path.join(dir, 'fp'), { recursive: true });
   fs.copyFileSync(path.join(HERE, 'driver.mjs'), path.join(dir, 'driver.mjs'));
   fs.cpSync(path.join(HERE, 'coderhelm'), path.join(dir, 'coderhelm'), { recursive: true, filter: (p) => !/\.test\.mjs$/.test(p) });
-  const heads = fixture === 'harbor' ? { 'harbor-web': 'a1', 'harbor-api': 'b2' } : { [`${fixture}-web`]: 'c3' };
+  const heads = fixture === 'fernway' ? { 'fernway-web': 'a1', 'fernway-api': 'b2' } : { [`${fixture}-web`]: 'c3' };
   fs.writeFileSync(path.join(dir, 'job.json'), JSON.stringify({ mode, answers, heads, ...extra }));
   return dir;
 }

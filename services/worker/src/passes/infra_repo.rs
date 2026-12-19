@@ -869,20 +869,20 @@ mod tests {
         assert!(d.end_to_end.iter().any(|s| s.in_pr("acme/deploy")));
     }
 
-    fn harbor_repos() -> Vec<RepoInfo> {
+    fn fernway_repos() -> Vec<RepoInfo> {
         vec![
             RepoInfo {
-                full_name: "harbor/harbor".into(),
+                full_name: "fernway/fernway".into(),
                 enabled: true,
                 ..Default::default()
             },
             RepoInfo {
-                full_name: "harbor/harbor-infra".into(),
+                full_name: "fernway/fernway-infra".into(),
                 enabled: true,
                 ..Default::default()
             },
             RepoInfo {
-                full_name: "harbor/harbor-legacy".into(),
+                full_name: "fernway/fernway-legacy".into(),
                 enabled: false,
                 ..Default::default()
             },
@@ -908,14 +908,14 @@ mod tests {
     /// it names is connected, so that pull request is this run's.
     #[test]
     fn the_connected_repo_the_plan_names_gets_the_change() {
-        let r = harbor_repos();
+        let r = fernway_repos();
         let by_words = both(
-            "a PR in harbor/harbor-infra; CI applies it on merge",
+            "a PR in fernway/fernway-infra; CI applies it on merge",
             vec![],
         );
         assert_eq!(
-            named_other_repo(&by_words, "harbor/harbor", &r).as_deref(),
-            Some("harbor/harbor-infra")
+            named_other_repo(&by_words, "fernway/fernway", &r).as_deref(),
+            Some("fernway/fernway-infra")
         );
         let by_step = both(
             "the CDN config",
@@ -923,25 +923,28 @@ mod tests {
                 step: "Add `theme` to the feature list".into(),
                 by: "other_repo".into(),
                 owner: String::new(),
-                repo: "harbor/harbor-infra".into(),
+                repo: "fernway/fernway-infra".into(),
             }],
         );
         assert_eq!(
-            named_other_repo(&by_step, "harbor/harbor", &r).as_deref(),
-            Some("harbor/harbor-infra")
+            named_other_repo(&by_step, "fernway/fernway", &r).as_deref(),
+            Some("fernway/fernway-infra")
         );
         // Its own repo, one that is off, or none: no linked pull request.
-        assert_eq!(named_other_repo(&by_words, "harbor/harbor-infra", &r), None);
+        assert_eq!(
+            named_other_repo(&by_words, "fernway/fernway-infra", &r),
+            None
+        );
         assert_eq!(
             named_other_repo(
-                &both("a PR in harbor/harbor-legacy", vec![]),
-                "harbor/harbor",
+                &both("a PR in fernway/fernway-legacy", vec![]),
+                "fernway/fernway",
                 &r
             ),
             None
         );
         assert_eq!(
-            named_other_repo(&both("the CDN console", vec![]), "harbor/harbor", &r),
+            named_other_repo(&both("the CDN console", vec![]), "fernway/fernway", &r),
             None
         );
     }
@@ -954,12 +957,12 @@ mod tests {
             tasks: "- [ ] src/page.tsx: read `theme` on the server".into(),
             spec: String::new(),
             repo_tasks: vec![],
-            fix: Some(both("a PR in harbor/harbor-infra", vec![])),
+            fix: Some(both("a PR in fernway/fernway-infra", vec![])),
         };
         assert!(link_into_plan(
             &mut plan,
-            ("harbor", "harbor"),
-            "harbor/harbor-infra",
+            ("fernway", "fernway"),
+            "fernway/fernway-infra",
             &[],
             &[]
         ));

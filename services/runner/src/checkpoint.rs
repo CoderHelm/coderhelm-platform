@@ -415,12 +415,12 @@ mod tests {
         // Brought along by the person's setup, then copied into code.
         std::fs::write(
             repo.join(".env.local"),
-            "PAYMENTS_TOKEN=harbor-violet-4271\n",
+            "PAYMENTS_TOKEN=fernway-violet-4271\n",
         )
         .unwrap();
         std::fs::write(
             repo.join("pay.ts"),
-            "export const t = 'harbor-violet-4271';\n",
+            "export const t = 'fernway-violet-4271';\n",
         )
         .unwrap();
         git::commit_all(&repo, "work").unwrap();
