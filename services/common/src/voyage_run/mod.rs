@@ -121,6 +121,15 @@ pub enum Placement {
         wait_minutes: Option<u32>,
         reason: RouteReason,
     },
+    /// One machine a person chose in "Run on" (the voyage's or the
+    /// item's): its route goes with the run, and the hand-off decides then
+    /// (`team_route::decide`: its owner's consent, online, not busy past
+    /// its limit; else the cloud, with why).
+    Chosen {
+        route: String,
+        device_id: String,
+        label: String,
+    },
 }
 
 impl Placement {
@@ -144,6 +153,7 @@ impl Placement {
             {
                 Some("local".into())
             }
+            Placement::Chosen { route, .. } => Some(route.clone()),
             _ => None,
         }
     }
@@ -161,6 +171,7 @@ impl Placement {
             Placement::Machine { user_id, .. } | Placement::WaitForMachine { user_id, .. } => {
                 format!("{}'s machine", name(user_id))
             }
+            Placement::Chosen { label, .. } => label.clone(),
         }
     }
 }
@@ -491,6 +502,27 @@ fn waits_for_assignee(v: &Voyage, it: &Item, team: &Team<'_>) -> Option<Hold> {
 /// `machines` is the assignee's machines with this pass's own offers
 /// counted in `busy`.
 pub fn place(v: &Voyage, it: &Item, team: &Team<'_>, machines: &[Machine]) -> Placement {
+    // "Run on": a person chose the cloud or one machine for the voyage or
+    // this item. It wins over the team's row and the assignee rule; a
+    // machine was checked when chosen (an admin or its owner, with its
+    // owner's consent) and is checked again at hand-off.
+    let (route, label) = it.runs_on(&v.settings);
+    if route == "cloud" {
+        return Placement::Cloud {
+            reason: RouteReason::OverrideCloud,
+        };
+    }
+    if let Some((device, _)) = crate::local_runs::team_route::machine_of(route) {
+        return Placement::Chosen {
+            route: route.to_string(),
+            device_id: device.to_string(),
+            label: if label.is_empty() {
+                "the chosen machine".into()
+            } else {
+                label.to_string()
+            },
+        };
+    }
     // Someone else's assignment runs in CoderHelm's cloud until the
     // assignee takes it (a "Run in cloud" pick stays as it is).
     if given_by_assignee(v, it, team) == Some(false)
@@ -760,7 +792,7 @@ pub fn next_to_start(voyages: &[&Voyage], team: &Team<'_>, trigger: &Trigger) ->
                         m.busy += 1;
                     }
                 }
-                Placement::WaitForMachine { .. } => {}
+                Placement::WaitForMachine { .. } | Placement::Chosen { .. } => {}
             }
             lanes -= 1;
             if first_unapproved {

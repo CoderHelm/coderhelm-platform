@@ -688,6 +688,17 @@ pub async fn act(
 pub mod pm;
 pub use pm::{capacity, enrich};
 
+/// Moves the named items' runs to the cloud now (a run on a machine whose
+/// item now goes to the cloud, `move_now`): the worker ends the machine's
+/// round lease and the cloud carries on from the same branch.
+pub async fn move_to_cloud_now(state: &AppState, team: &str, voyage_id: &str, item_ids: &[String]) {
+    let fx = item_ids
+        .iter()
+        .map(|i| Effect::ToCloud { item_id: i.clone() })
+        .collect();
+    send(state, team, "", voyage_id, "", fx).await
+}
+
 /// Ask the worker to move a team's voyages on (`WorkerMessage::VoyageAdvance`):
 /// after a merge, a press, or a change to an order rule. `trigger` is
 /// `start_next` or `start` for a press, empty for the auto-advance.
