@@ -326,11 +326,6 @@ pub fn day_pause(item: &Item) -> Option<Pause> {
     pause_of(item).filter(|p| p.kind == PauseKind::DailyLimit)
 }
 
-/// What woke the team's runs, said on each run's page.
-pub fn wake_reason(waiting: &[&Item], now: chrono::DateTime<chrono::Utc>) -> &'static str {
-    wake_reason_by(waiting, now, false)
-}
-
 /// What woke the team's runs, said on each run's page: `admin` when a
 /// person resumed the daily limit that held them today. A run an admin
 /// resumed once read "Resumed by itself".
@@ -527,11 +522,11 @@ mod tests {
         assert!(day_pause(&i).is_some());
         let tomorrow = now + chrono::Duration::hours(9);
         assert_eq!(
-            wake_reason(&[&i], tomorrow),
+            wake_reason_by(&[&i], tomorrow, false),
             "the day turned and its daily limit started again"
         );
         assert_eq!(
-            wake_reason(&[&i], now),
+            wake_reason_by(&[&i], now, false),
             "its daily limit allowed its work again"
         );
         // An admin resumed it: the page says who, never "by itself".
@@ -541,7 +536,7 @@ mod tests {
             "An admin resumed it: the run goes on from its checkpoint"
         );
         assert_eq!(
-            tr::resumed_note(wake_reason(&[&i], tomorrow)),
+            tr::resumed_note(wake_reason_by(&[&i], tomorrow, false)),
             "Resumed when the daily limit reset: the run goes on from its checkpoint"
         );
         assert_eq!(
