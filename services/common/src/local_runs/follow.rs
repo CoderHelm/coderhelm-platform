@@ -651,8 +651,20 @@ mod tests {
     #[test]
     fn the_laptop_off_choices_for_that_device() {
         let p = policy();
-        // The team's default: wait 10 minutes.
-        let off = decide(&input(&p, Some(macbook(900, 0))));
+        // Nobody chose: wait for the machine, up to the team's longest hold.
+        assert_eq!(
+            decide(&input(&p, Some(macbook(900, 0)))),
+            Step::Wait {
+                device: "dana-mbp".into(),
+                minutes: None
+            }
+        );
+        // The team's saved 10 minutes is kept.
+        let ten = LocalRunsPolicy {
+            fallback: Fallback::WaitThenCloud,
+            ..policy()
+        };
+        let off = decide(&input(&ten, Some(macbook(900, 0))));
         assert_eq!(
             off,
             Step::Wait {

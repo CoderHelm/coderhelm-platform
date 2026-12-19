@@ -844,14 +844,26 @@ pub fn uninstall() -> i32 {
     remove_path_lines();
     crate::completion::uninstall();
     let cfg = home::Config::load();
-    if cfg.enrolled() {
-        if let Ok(api) = Api::new(&cfg) {
-            let _ = api.signout(&cfg.device_id);
-        }
-    }
+    // Tell CoderHelm the machine is gone, so no work waits for it. When
+    // that can't be said now, CoderHelm stops waiting for a machine it
+    // hasn't heard from in a week; removing it on Your machine does it now.
+    let told = !cfg.enrolled()
+        || Api::new(&cfg)
+            .ok()
+            .is_some_and(|api| api.signout(&cfg.device_id).is_ok());
     wipe::wipe("uninstall", true);
     println!("This machine no longer takes tickets. Repo copies and CoderHelm's Claude folder were deleted.");
+    if !told {
+        println!("{}", not_told_line(runner_api::machines::MACHINE_GONE_DAYS));
+    }
     0
+}
+
+/// What `coderhelm uninstall` says when CoderHelm couldn't be told.
+fn not_told_line(days: i64) -> String {
+    format!(
+        "CoderHelm couldn't be told this machine is gone. Remove it on Your machine so no work waits for it; after {days} days without a word CoderHelm stops waiting for it anyway."
+    )
 }
 
 pub fn diagnose(args: &[String]) -> i32 {
@@ -1162,6 +1174,14 @@ mod tests {
         assert_eq!(
             unknown_command("zzzzzzzzzz"),
             "coderhelm: no command zzzzzzzzzz. All commands: coderhelm help"
+        );
+    }
+
+    #[test]
+    fn uninstall_says_when_coderhelm_couldnt_be_told() {
+        assert_eq!(
+            not_told_line(7),
+            "CoderHelm couldn't be told this machine is gone. Remove it on Your machine so no work waits for it; after 7 days without a word CoderHelm stops waiting for it anyway."
         );
     }
 

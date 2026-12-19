@@ -343,6 +343,7 @@ async fn with_the_switches_off_nothing_is_offered_and_every_call_is_refused_clea
     let (f, state) = setup().await;
     member(&f, PRIYA, "admin", Some("priya-raman"), "active");
     connect_everything(&f, &state).await;
+    switches(&state, false, false).await;
     let c = claimed(&state, &f).await;
     for t in cloud_tools() {
         assert!(!c.tools.iter().any(|x| x == t), "{t}");
@@ -487,4 +488,20 @@ async fn an_ask_for_aws_access_is_the_grant_question_and_the_run_waits_for_the_g
     assert!(!wakes(&common::aws_access::Access::default(), ACCOUNT));
     assert!(!wakes(&granted, "123456789012"));
     assert!(wakes(&granted, ACCOUNT));
+}
+
+#[tokio::test]
+async fn a_team_that_never_chose_gets_the_data_tools_through_coderhelm() {
+    // No local runs block saved at all: the switches read on, and the run
+    // token names the team's data tools (run on the server, read only).
+    let (f, state) = setup().await;
+    member(&f, PRIYA, "admin", Some("priya-raman"), "active");
+    connect_everything(&f, &state).await;
+    let c = claimed(&state, &f).await;
+    for t in cloud_tools() {
+        assert!(
+            c.tools.iter().any(|x| x == t),
+            "{t} is on a fresh team's token"
+        );
+    }
 }

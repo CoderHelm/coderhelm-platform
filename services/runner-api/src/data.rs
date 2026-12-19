@@ -150,31 +150,32 @@ impl Engine {
     }
 }
 
-/// The team's data block of the `local_runs` policy. Everything is off
-/// until an admin turns it on.
+/// The team's data block of the `local_runs` policy. Every switch is on
+/// unless an admin turns it off: reads go through CoderHelm with the team's
+/// read-only connections, and no secret reaches the machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct DataPolicy {
     /// "Team data sources in local runs": `db_query`, `logs_search` and
     /// `api_get` on the run token, run by the server.
-    #[serde(default)]
+    #[serde(default = "yes")]
     pub team_sources: bool,
     /// Source ids local runs may use; empty: every source the repository
     /// may use in the cloud.
     #[serde(default)]
     pub sources: Vec<String>,
     /// "Infra tools in local runs": [`INFRA_TOOLS`], read only.
-    #[serde(default)]
+    #[serde(default = "yes")]
     pub infra_tools: bool,
     /// "Team connections in local runs": [`TEAM_TOOL`], read tools only.
-    #[serde(default)]
+    #[serde(default = "yes")]
     pub team_tools: bool,
     /// Connection (server) ids runs may use; empty: every connection whose
     /// tools agents may use.
     #[serde(default)]
     pub team_tool_connections: Vec<String>,
     /// "People's own dev databases".
-    #[serde(default)]
+    #[serde(default = "yes")]
     pub own_databases: bool,
     /// Hosts a dev database may be on: a name (`localhost`), a suffix
     /// pattern (`*.dev.acme.internal`), an address or a range (`10.20.0.0/16`).
@@ -190,6 +191,9 @@ pub struct DataPolicy {
     pub engines: Vec<Engine>,
 }
 
+fn yes() -> bool {
+    true
+}
 fn default_allowed_hosts() -> Vec<String> {
     vec!["localhost".into()]
 }
@@ -733,12 +737,23 @@ mod tests {
     }
 
     #[test]
-    fn everything_is_off_for_a_new_team() {
+    fn everything_is_on_for_a_new_team_and_off_when_set() {
         let p = DataPolicy::default();
-        assert!(!p.team_sources && !p.infra_tools && !p.team_tools && !p.own_databases);
-        assert!(p.tools().is_empty());
-        assert!(p.my_db_rules(vec![]).is_none());
-        assert!(!p.source_allowed("src_1"));
+        assert!(p.team_sources && p.infra_tools && p.team_tools && p.own_databases);
+        assert_eq!(
+            p.tools(),
+            [TEAM_DATA_TOOLS, CONNECTOR_TOOLS, INFRA_TOOLS, &[TEAM_TOOL]].concat()
+        );
+        assert!(p.my_db_rules(vec![]).is_some());
+        assert!(p.source_allowed("src_1"));
+        // An admin's explicit off is kept.
+        let off: DataPolicy = serde_json::from_str(
+            r#"{"team_sources":false,"infra_tools":false,"team_tools":false,"own_databases":false}"#,
+        )
+        .unwrap();
+        assert!(off.tools().is_empty());
+        assert!(off.my_db_rules(vec![]).is_none());
+        assert!(!off.source_allowed("src_1"));
         assert_eq!(p.allowed_hosts, vec!["localhost".to_string()]);
         assert_eq!(p.never_hosts, vec!["prod".to_string()]);
         assert_eq!(p.invalid(), None);
@@ -778,15 +793,22 @@ mod tests {
 
     #[test]
     fn each_switch_adds_its_own_tools() {
+        let none = DataPolicy {
+            team_sources: false,
+            infra_tools: false,
+            team_tools: false,
+            own_databases: false,
+            ..Default::default()
+        };
         let p = DataPolicy {
             team_sources: true,
-            ..Default::default()
+            ..none.clone()
         };
         assert_eq!(p.tools(), [TEAM_DATA_TOOLS, CONNECTOR_TOOLS].concat());
         let p = DataPolicy {
             infra_tools: true,
             team_tools: true,
-            ..Default::default()
+            ..none.clone()
         };
         assert_eq!(p.tools(), [INFRA_TOOLS, &[TEAM_TOOL]].concat());
         assert!(!p.tools().contains(&MY_DB_QUERY));

@@ -450,6 +450,8 @@ impl Tables {
     ) -> Result<Write, String> {
         let mut v = set.clone();
         v.version = expect + 1;
+        // Saved under today's defaults: a `false` from now on is a choice.
+        v.defaults = runner_api::policy::DEFAULTS;
         let data = serde_json::to_string(&v).map_err(err)?;
         let mut q = self
             .dynamo
@@ -1453,7 +1455,9 @@ pub(crate) fn settings_from(
     if data.is_empty() {
         return Ok(Default::default());
     }
-    serde_json::from_str(&data).map_err(|e| format!("saved settings don't read: {e}"))
+    serde_json::from_str::<runner_api::machines::PersonSettings>(&data)
+        .map(runner_api::machines::PersonSettings::upgraded)
+        .map_err(|e| format!("saved settings don't read: {e}"))
 }
 
 #[cfg(test)]
