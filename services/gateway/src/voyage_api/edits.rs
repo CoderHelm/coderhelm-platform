@@ -82,6 +82,91 @@ pub struct Applied {
     pub scope: Vec<String>,
 }
 
+/// The items whose tickets should name a new assignee after an edit: those
+/// given to someone or to no one (an assignment decision, or a changed
+/// assignee by any op), and only those that have a ticket. Items with no
+/// ticket yet get theirs named when it is made.
+pub fn reassigned<'a>(
+    before: &Voyage,
+    after: &'a Voyage,
+    decisions: &[(DecisionKind, String, Vec<String>)],
+) -> Vec<&'a Item> {
+    after
+        .items
+        .iter()
+        .filter(|i| i.ticket.is_some())
+        .filter(|i| {
+            let decided = decisions
+                .iter()
+                .any(|(k, _, a)| *k == DecisionKind::Assignment && a.contains(&i.id));
+            let changed = before
+                .items
+                .iter()
+                .find(|b| b.id == i.id)
+                .is_some_and(|b| b.assignee != i.assignee || b.assignee_id != i.assignee_id);
+            decided || changed
+        })
+        .collect()
+}
+
+/// A "starts after" rule to write to Jira as a "Blocks" link (`add`) or to
+/// take away there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleLink {
+    pub add: bool,
+    /// The item that waits (its Jira key) and the one it waits on.
+    pub blocked: String,
+    pub blocker: String,
+}
+
+/// The Jira links an edit's `add_rule` and `remove_rule` ops call for: a
+/// rule that now stands (or no longer does) between two items that both
+/// have Jira tickets. Refused ops changed nothing, so they call for none.
+pub fn rule_links(before: &Voyage, after: &Voyage, ops: &[EditOp]) -> Vec<RuleLink> {
+    let jira_key = |v: &Voyage, id: &str| {
+        v.items
+            .iter()
+            .find(|i| i.id == id)
+            .and_then(|i| i.ticket.as_ref())
+            .filter(|t| t.tracker != "github" && !t.key.is_empty())
+            .map(|t| t.key.clone())
+    };
+    let waits = |v: &Voyage, me: &str, on: &str| {
+        v.items
+            .iter()
+            .find(|i| i.id == me)
+            .is_some_and(|i| i.depends_on.iter().any(|d| d.item == on))
+    };
+    let mut out: Vec<RuleLink> = Vec::new();
+    for op in ops {
+        let (item, after_ref, add) = match op {
+            EditOp::AddRule { item, after, .. } => (item, after, true),
+            EditOp::RemoveRule { item, after } => (item, after, false),
+            _ => continue,
+        };
+        let (Some(k), Some(j)) = (find(after, item), find(after, after_ref)) else {
+            continue;
+        };
+        let (me, on) = (after.items[k].id.clone(), after.items[j].id.clone());
+        let (was, now) = (waits(before, &me, &on), waits(after, &me, &on));
+        if was == now || now != add {
+            continue;
+        }
+        let (Some(blocked), Some(blocker)) = (jira_key(after, &me), jira_key(after, &on)) else {
+            continue;
+        };
+        let l = RuleLink {
+            add,
+            blocked,
+            blocker,
+        };
+        if !out.contains(&l) {
+            out.push(l);
+        }
+    }
+    out
+}
+
 /// Whether the voyage is still being planned (nothing made outside).
 pub fn planning(st: VoyageState) -> bool {
     matches!(
@@ -743,12 +828,23 @@ fn apply_inner(v: &mut Voyage, op: &EditOp, ctx: &Ctx) -> Result<Applied, String
                 i.size = s;
             }
             if let Some(who) = &patch.assignee {
+                let was = (i.assignee.clone(), i.assignee_id.clone());
                 give_by_name(i, who, ctx);
                 if i.run_where == Some(RunWhere::Machine)
                     && !ctx.me.iter().any(|m| m.eq_ignore_ascii_case(who.trim()))
                 {
                     // Another person's machine is theirs to pick.
                     i.run_where = Some(RunWhere::Assignee);
+                }
+                if (i.assignee.as_str(), i.assignee_id.as_str()) != (was.0.as_str(), was.1.as_str())
+                {
+                    let text = if i.assignee.is_empty() {
+                        format!("{} has no assignee now.", label(i))
+                    } else {
+                        format!("Gave {} to {}.", label(i), i.assignee)
+                    };
+                    a.decisions
+                        .push((DecisionKind::Assignment, text, vec![i.id.clone()]));
                 }
             }
             if let Some(t) = &patch.tracker {
@@ -1438,5 +1534,165 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(why, "\"web\" isn't a repository like acme/web.");
+    }
+
+    fn ticketed() -> Voyage {
+        let mut v = sample();
+        for (id, key) in [("A", "ACME-3"), ("B", "ACME-5")] {
+            let i = v.items.iter_mut().find(|i| i.id == id).unwrap();
+            i.ticket = Some(common::voyage::TicketLink {
+                tracker: "jira".into(),
+                key: key.into(),
+                url: format!("https://acme.atlassian.net/browse/{key}"),
+                linked: true,
+            });
+        }
+        v
+    }
+
+    #[test]
+    fn a_reassign_while_planning_reaches_items_with_tickets_only() {
+        let before = ticketed();
+        assert!(planning(before.state));
+        let mut v = before.clone();
+        let ids = counter();
+        let c = ctx(&[], &ids);
+        let a = apply(
+            &mut v,
+            &EditOp::Update {
+                item: "B".into(),
+                patch: ItemPatch {
+                    assignee: Some("Sam Lee".into()),
+                    ..Default::default()
+                },
+            },
+            &c,
+        )
+        .unwrap();
+        assert_eq!(
+            a.decisions,
+            vec![(
+                DecisionKind::Assignment,
+                "Gave 1.2 to Sam Lee.".to_string(),
+                vec!["B".to_string()]
+            )]
+        );
+        // C has no ticket: given too, but nothing to write to yet.
+        let a2 = apply(
+            &mut v,
+            &EditOp::Update {
+                item: "C".into(),
+                patch: ItemPatch {
+                    assignee: Some("Dana Ortiz".into()),
+                    ..Default::default()
+                },
+            },
+            &c,
+        )
+        .unwrap();
+        let mut d = a.decisions.clone();
+        d.extend(a2.decisions);
+        let given: Vec<&str> = reassigned(&before, &v, &d)
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(given, vec!["B"]);
+        // Unassigned: the same ticket is written (to no one).
+        let before = v.clone();
+        let a = apply(
+            &mut v,
+            &EditOp::Update {
+                item: "B".into(),
+                patch: ItemPatch {
+                    assignee: Some(String::new()),
+                    ..Default::default()
+                },
+            },
+            &c,
+        )
+        .unwrap();
+        assert_eq!(v.items[1].assignee, "");
+        assert_eq!(a.decisions[0].1, "1.2 has no assignee now.");
+        let given: Vec<&str> = reassigned(&before, &v, &a.decisions)
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(given, vec!["B"]);
+        // The same person again: nothing logged, nothing written.
+        let before = v.clone();
+        let a = apply(
+            &mut v,
+            &EditOp::Update {
+                item: "B".into(),
+                patch: ItemPatch {
+                    assignee: Some(String::new()),
+                    ..Default::default()
+                },
+            },
+            &c,
+        )
+        .unwrap();
+        assert!(a.decisions.is_empty());
+        assert!(reassigned(&before, &v, &a.decisions).is_empty());
+    }
+
+    #[test]
+    fn rules_between_jira_tickets_call_for_links_and_others_do_not() {
+        let before = ticketed();
+        let mut v = before.clone();
+        let ids = counter();
+        let c = ctx(&[], &ids);
+        let ops = vec![
+            // B already waits on A: a remove, then the add back.
+            EditOp::RemoveRule {
+                item: "B".into(),
+                after: "A".into(),
+            },
+        ];
+        for op in &ops {
+            apply(&mut v, op, &c).unwrap();
+        }
+        assert_eq!(
+            rule_links(&before, &v, &ops),
+            vec![RuleLink {
+                add: false,
+                blocked: "ACME-5".into(),
+                blocker: "ACME-3".into()
+            }]
+        );
+        let before = v.clone();
+        let ops = vec![
+            EditOp::AddRule {
+                item: "1.2".into(),
+                after: "1.1".into(),
+                condition: None,
+            },
+            // C has no ticket: the rule stands here only.
+            EditOp::AddRule {
+                item: "C".into(),
+                after: "A".into(),
+                condition: None,
+            },
+        ];
+        for op in &ops {
+            apply(&mut v, op, &c).unwrap();
+        }
+        assert_eq!(
+            rule_links(&before, &v, &ops),
+            vec![RuleLink {
+                add: true,
+                blocked: "ACME-5".into(),
+                blocker: "ACME-3".into()
+            }]
+        );
+        // A refused op changed nothing, so it calls for nothing.
+        let before = v.clone();
+        let op = EditOp::AddRule {
+            item: "B".into(),
+            after: "A".into(),
+            condition: None,
+        };
+        assert!(apply(&mut v, &op, &c).is_err());
+        assert!(rule_links(&before, &v, &[op]).is_empty());
     }
 }

@@ -257,8 +257,9 @@ fn a_known_conflict_and_open_work_outside_the_voyage_hold_it() {
 // ── Priority ────────────────────────────────────────────────────────────────
 
 #[test]
-fn the_longest_chain_goes_first_then_milestone_order() {
-    // c <- d <- e is the longest chain; a and b stand alone.
+fn milestone_order_then_the_persons_order_then_the_longest_chain() {
+    // c <- d <- e is the longest chain; a and b stand alone. A person put
+    // b before c in milestone 2: their order wins over c's longer chain.
     let a1 = item("a", "ACME-1", "m1", 1);
     let b = item("b", "ACME-2", "m2", 1);
     let c = item("c", "ACME-3", "m2", 2);
@@ -270,7 +271,16 @@ fn the_longest_chain_goes_first_then_milestone_order() {
     v.settings.stop_between_milestones = false;
     v.settings.parallel = 2;
     let a = World::new().auto(&[&v]);
-    assert_eq!(started(&a), ["ACME-3", "ACME-1"]);
+    assert_eq!(started(&a), ["ACME-1", "ACME-2"]);
+    assert_eq!(hold_of(&a, "c"), Some(&Hold::NoLane));
+    // In the same place, the longest chain goes first.
+    for i in v.items.iter_mut() {
+        if i.id == "c" {
+            i.order = 1;
+        }
+    }
+    let a = World::new().auto(&[&v]);
+    assert_eq!(started(&a), ["ACME-1", "ACME-3"]);
     assert_eq!(chains(&v)["c"], 3);
     assert_eq!(
         hold_of(&a, "e").map(|h| h.words()),
@@ -1359,4 +1369,106 @@ fn an_item_held_for_a_question_starts_once_the_question_is_answered() {
     a1.state = ItemState::NeedsAnswer;
     let a = World::new().auto(&[&voyage(vec![a1])]);
     assert_eq!(started(&a), ["ACME-1"], "nothing open holds it any more");
+}
+
+// ── Done is done, and the person's order ───────────────────────────────────
+
+fn closed_in_jira(mut i: Item) -> Item {
+    i.state = ItemState::Merged;
+    i.status_line = crate::voyage_sync::epic::DONE_IN_JIRA.into();
+    i
+}
+
+#[test]
+fn an_item_waits_for_every_dependency_and_a_jira_close_counts_as_merged() {
+    let a1 = closed_in_jira(item("a", "ACME-1", "m1", 1));
+    assert!(a1.done_in_jira());
+    let b = item("b", "ACME-2", "m1", 2);
+    let mut c = item("c", "ACME-3", "m1", 3);
+    c.depends_on = vec![dep("a"), dep("b")];
+    let mut v = voyage(vec![a1, b, c]);
+    v.settings.parallel = 3;
+    let a = World::new().auto(&[&v]);
+    // a is done (closed in Jira); b isn't merged yet: c waits on b only.
+    assert_eq!(started(&a), ["ACME-2"]);
+    assert_eq!(
+        hold_of(&a, "c"),
+        Some(&Hold::Order(vec!["ACME-2 to merge".into()]))
+    );
+    for i in v.items.iter_mut() {
+        if i.id == "b" {
+            i.state = ItemState::Merged;
+            i.pr_number = 12;
+            i.pr_url = "https://github.com/acme/web/pull/12".into();
+        }
+    }
+    let a = World::new().auto(&[&v]);
+    assert_eq!(started(&a), ["ACME-3"]);
+}
+
+#[test]
+fn an_order_rule_on_a_key_closed_in_jira_is_met() {
+    let a1 = closed_in_jira(item("a", "ACME-1", "m1", 1));
+    let v = voyage(vec![a1, item("b", "ACME-2", "m1", 2)]);
+    let mut w = World::new();
+    w.rules = vec![Rule {
+        id: "jira-ACME-2-ACME-1".into(),
+        subject_key: "ACME-2".into(),
+        kind: RuleKind::StartAfter,
+        object_key: Some("ACME-1".into()),
+        condition: Some(Condition::Merged),
+        source: Source::Plan,
+        binding: true,
+        evidence: vec![],
+        created_by: "plan".into(),
+        created_at: NOW,
+        accepted_by: String::new(),
+        fallback_merged: false,
+        jira_sync: String::new(),
+    }];
+    // The team's facts know nothing of ACME-1; the voyage knows it's done.
+    let a = w.run(&[&v], &Trigger::Auto, &unknown);
+    assert_eq!(started(&a), ["ACME-2"]);
+}
+
+#[test]
+fn independent_ready_items_start_together_up_to_the_parallel_limit() {
+    let mut v = voyage(vec![
+        item("a", "ACME-1", "m1", 1),
+        item("b", "ACME-2", "m1", 2),
+        item("c", "ACME-3", "m1", 3),
+        item("d", "ACME-4", "m1", 4),
+    ]);
+    v.settings.parallel = 3;
+    let a = World::new().auto(&[&v]);
+    assert_eq!(started(&a), ["ACME-1", "ACME-2", "ACME-3"]);
+    assert_eq!(hold_of(&a, "d"), Some(&Hold::NoLane));
+}
+
+#[test]
+fn among_ready_items_the_persons_order_decides_which_starts_first() {
+    // In one milestone the person put x (no chain) before y (z waits on y).
+    let x = item("x", "ACME-1", "m1", 1);
+    let y = item("y", "ACME-2", "m1", 2);
+    let mut z = item("z", "ACME-3", "m1", 3);
+    z.depends_on = vec![dep("y")];
+    let mut v = voyage(vec![y, z, x]);
+    v.settings.parallel = 1;
+    let a = World::new().auto(&[&v]);
+    assert_eq!(started(&a), ["ACME-1"]);
+    v.settings.parallel = 2;
+    let a = World::new().auto(&[&v]);
+    assert_eq!(started(&a), ["ACME-1", "ACME-2"]);
+}
+
+#[test]
+fn milestone_one_items_start_before_milestone_two_when_slots_are_short() {
+    let mut late = item("b", "ACME-7", "m2", 1);
+    late.n = "2.1".into();
+    let mut v = voyage(vec![late, item("a", "ACME-6", "m1", 2)]);
+    v.settings.stop_between_milestones = false;
+    v.settings.parallel = 1;
+    let a = World::new().auto(&[&v]);
+    assert_eq!(started(&a), ["ACME-6"]);
+    assert_eq!(hold_of(&a, "b"), Some(&Hold::NoLane));
 }

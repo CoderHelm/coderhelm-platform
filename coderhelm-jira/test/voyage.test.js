@@ -88,6 +88,29 @@ test("a Blocks link is made once, blocker on the outward side", async () => {
   assert.deepEqual(calls[1].body.inwardIssue, { key: "ACME-513" });
 });
 
+test("unlink deletes only the Blocks link from the blocker, by its id", async () => {
+  const { deps, calls } = jira({
+    "GET /rest/api/3/issue/ACME-513": [200, { fields: { issuelinks: [
+      { id: "10077", type: { name: "Relates" }, inwardIssue: { key: "ACME-512" } },
+      { id: "10078", type: { name: "Blocks" }, inwardIssue: { key: "ACME-512" } },
+    ] } }],
+    "DELETE /rest/api/3/issueLink/10078": [204, {}],
+  });
+  const a = await v.voyageOp({ op: "unlink", blocker: "ACME-512", blocked: "ACME-513" }, deps);
+  assert.equal(a.ok, true);
+  assert.equal(a.existed, true);
+  assert.equal(calls[1].method, "DELETE");
+});
+
+test("unlink with no such link deletes nothing", async () => {
+  const { deps, calls } = jira({
+    "GET /rest/api/3/issue/ACME-513": [200, { fields: { issuelinks: [] } }],
+  });
+  const a = await v.voyageOp({ op: "unlink", blocker: "ACME-512", blocked: "ACME-513" }, deps);
+  assert.equal(a.existed, false);
+  assert.equal(calls.length, 1);
+});
+
 test("transitions name the current status category", async () => {
   const { deps } = jira({
     "GET /rest/api/3/issue/ACME-512/transitions": [200, { transitions: [{ id: 11, name: "Start", to: { name: "In Progress", statusCategory: { key: "indeterminate" } } }] }],
