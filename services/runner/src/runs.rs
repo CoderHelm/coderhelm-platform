@@ -417,19 +417,97 @@ pub fn cmd_logs(key: &str, args: &[String]) -> i32 {
     }
 }
 
-/// `coderhelm watch`: every run on this machine, live. On a terminal it
-/// redraws in place; otherwise it prints one line per change.
+/// What `coderhelm watch` shows: the machine's state first, then what
+/// runs now, what waits, and what ran lately.
+pub fn watch_text(rows: &[Row], status: Option<&Status>, now: i64) -> String {
+    let mut s = format!("{}\n", machine_line(status, now));
+    let running: Vec<&Row> = rows
+        .iter()
+        .filter(|r| matches!(r.state.as_str(), "running" | "uploading"))
+        .collect();
+    let waiting: Vec<&Row> = rows
+        .iter()
+        .filter(|r| r.state == "awaiting_start")
+        .collect();
+    let done: Vec<&Row> = rows
+        .iter()
+        .filter(|r| !matches!(r.state.as_str(), "running" | "uploading" | "awaiting_start"))
+        .take(5)
+        .collect();
+    let section = |s: &mut String, title: &str, rows: &[&Row], empty: &str| {
+        s.push_str(&format!("\n{title}\n"));
+        if rows.is_empty() {
+            s.push_str(&format!("  {empty}\n"));
+        }
+        for r in rows {
+            let one: Vec<Row> = vec![(*r).clone()];
+            for l in text(&one).lines().take(3) {
+                s.push_str(&format!("  {l}\n"));
+            }
+        }
+    };
+    section(
+        &mut s,
+        "Running now",
+        &running,
+        "Nothing. A ticket shows up here as soon as it starts.",
+    );
+    section(&mut s, "Waiting for your yes", &waiting, "Nothing.");
+    section(&mut s, "Lately", &done, "No runs on this machine yet.");
+    s
+}
+
+/// The machine's state, as the first line of `coderhelm watch`.
+pub fn machine_line(status: Option<&Status>, now: i64) -> String {
+    // The same answer Your machine and `coderhelm status` give.
+    let v = crate::follow::machine_verdict(status, now);
+    match crate::cli::fix_words(&v) {
+        Some(f) => format!("{} {f}", v.headline),
+        None => v.headline,
+    }
+}
+
+/// `coderhelm watch`: the machine's state and every run on it, live. On a
+/// terminal it redraws in place until q (or Ctrl-C); otherwise it prints
+/// one line per change.
 pub fn cmd_watch(_args: &[String]) -> i32 {
     let tty = std::io::stdout().is_terminal();
+    // q, Escape or Ctrl-C leaves (the keyboard is read raw, so q needs no
+    // Enter).
+    let quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if tty {
+        if let Some(mut k) = crate::form::Tty::open() {
+            let q = quit.clone();
+            std::thread::spawn(move || {
+                use crate::form::{Key, Keys};
+                k.begin();
+                loop {
+                    match k.key() {
+                        Ok(Key::Char('q')) | Ok(Key::Char('Q')) | Ok(Key::Esc) | Ok(Key::Quit)
+                        | Err(_) => {
+                            q.store(true, std::sync::atomic::Ordering::SeqCst);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                k.end();
+            });
+        }
+    }
     let mut last = String::new();
     loop {
         let rows = current_rows();
-        let now = text(&rows);
+        let now = watch_text(
+            &rows,
+            read_status().as_ref(),
+            chrono::Utc::now().timestamp(),
+        );
         if now != last {
             if tty {
                 // Clear the screen and draw again from the top.
                 print!("\x1b[2J\x1b[H{now}");
-                println!("\n(watching; Ctrl-C to stop)");
+                println!("\n(press q to leave; CoderHelm keeps running in the background)");
             } else {
                 for line in changes(&last, &now) {
                     if writeln!(std::io::stdout(), "{line}").is_err() {
@@ -440,7 +518,15 @@ pub fn cmd_watch(_args: &[String]) -> i32 {
             let _ = std::io::stdout().flush();
             last = now;
         }
-        std::thread::sleep(Duration::from_secs(2));
+        for _ in 0..10 {
+            if quit.load(std::sync::atomic::Ordering::SeqCst) {
+                println!(
+                    "\nLeft the watch. CoderHelm keeps running in the background: coderhelm status"
+                );
+                return 0;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 }
 
@@ -587,5 +673,66 @@ mod tests {
         let b = "ACME-412\n  acme/web · uploading\n";
         assert_eq!(changes(a, b), vec!["  acme/web · uploading"]);
         assert!(changes(b, b).is_empty());
+    }
+
+    fn status(readiness: Vec<runner_api::Readiness>, paused: bool) -> Status {
+        Status {
+            at: at(0),
+            machine: "Priya's MacBook".into(),
+            team: "Larkspur".into(),
+            readiness,
+            repos: Vec::new(),
+            paused,
+            team_paused: false,
+            runs: Vec::new(),
+            connected: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn watch_starts_with_the_machine_then_running_waiting_and_lately() {
+        let mut waiting = entry("r2", "ACME-402", "awaiting_start");
+        waiting.title = "Show the delivery date".into();
+        let history = vec![entry("r1", "ACME-401", "running"), waiting];
+        let mut st = status(Vec::new(), false);
+        st.runs = vec![RunLine {
+            ticket_key: "ACME-401".into(),
+            run_id: "r1".into(),
+            minutes: 4,
+            total_tasks: 7,
+            ..Default::default()
+        }];
+        let rows = rows(&history, Some(&st), "https://api.coderhelm.com", NOW);
+        let t = watch_text(&rows, Some(&st), NOW);
+        let lines: Vec<&str> = t.lines().collect();
+        assert!(lines[0].starts_with("Ready: tickets run on this "), "{t}");
+        let run = t.find("Running now").unwrap();
+        let wait = t.find("Waiting for your yes").unwrap();
+        let late = t.find("Lately").unwrap();
+        assert!(run < wait && wait < late, "{t}");
+        assert!(t[run..wait].contains("ACME-401"), "{t}");
+        assert!(t[wait..late].contains("ACME-402"), "{t}");
+        // Nothing yet: each part says so, and the machine line says why
+        // nothing would come.
+        let none = watch_text(
+            &[],
+            Some(&status(vec![runner_api::Readiness::ClaudeSignedOut], false)),
+            NOW,
+        );
+        assert!(
+            none.starts_with("Not running tickets: Claude is signed out"),
+            "{none}"
+        );
+        assert!(
+            none.contains("Nothing. A ticket shows up here as soon as it starts."),
+            "{none}"
+        );
+        let paused = watch_text(&[], Some(&status(Vec::new(), true)), NOW);
+        assert!(
+            paused.starts_with("Paused: new tickets run in CoderHelm's cloud."),
+            "{paused}"
+        );
+        assert!(watch_text(&[], None, NOW).contains("service isn't running"));
     }
 }
