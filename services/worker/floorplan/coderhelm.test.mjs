@@ -15,7 +15,7 @@ import { loadFloorplan } from './coderhelm/lib/fp.mjs';
 import { escapeRe } from './coderhelm/lib/text.mjs';
 import { yaml } from './coderhelm/lib/fp.mjs';
 import { guardYaml, YAML_MAX_BYTES } from './coderhelm/yaml-guard.mjs';
-import { findServices } from './coderhelm/externals.mjs';
+import { findServices, CATALOG } from './coderhelm/externals.mjs';
 import { findCalls } from './coderhelm/calls.mjs';
 import * as infra from './coderhelm/infra/join.mjs';
 import { webhooks, dataLinks } from './coderhelm/hooks.mjs';
@@ -61,6 +61,25 @@ test('outside services: catalog packages, SDK clients, env families, and no boxe
   assert.ok(!services['env:testvendor'], 'tests are never evidence');
   assert.ok(!Object.keys(services).some((k) => k.startsWith('host:')));
   assert.deepEqual(otherHosts.map((h) => h.host), ['example-assets.io']);
+});
+
+test('outside services: booking and scheduling vendors across industries, by package, host and env', () => {
+  const root = tree({
+    'shop/package.json': JSON.stringify({ dependencies: { '@duffel/api': '3.0.0', nylas: '7.0.0', '@calcom/embed-react': '1.5.0' } }),
+    'shop/src/tables.ts': "export const t = () => fetch('https://platform.opentable.com/sync/v2/availability');\n",
+    'shop/src/rooms.ts': "export const r = () => fetch('https://api.cloudbeds.com/api/v1.2/getRooms');\n",
+    'shop/src/visits.ts': "export const v = () => fetch('https://api.zocdoc.com/v1/appointments');\n",
+    'shop/src/stays.ts': "export const s = () => fetch('https://distribution-xml.booking.com/json/bookings');\n",
+    'shop/src/salon.ts': 'const base = process.env.VAGARO_API_URL;\nexport const a = () => fetch(`${base}/appointments`);\n',
+    'shop/src/meet.ts': 'const base = process.env.CALENDLY_API_URL;\nexport const m = () => fetch(`${base}/scheduled_events`);\n',
+    'shop/src/tickets.ts': 'const base = process.env.TICKET_TAILOR_API_URL;\nexport const e = () => fetch(`${base}/v1/events`);\n',
+  });
+  const { services } = findServices(root, ['shop']);
+  for (const v of ['duffel', 'nylas', 'cal.com']) assert.equal(services[v]?.how, 'catalog', v);
+  for (const v of ['opentable', 'cloudbeds', 'zocdoc', 'booking.com', 'vagaro', 'calendly', 'ticket-tailor']) assert.ok(services[v], v);
+  for (const v of ['duffel', 'opentable', 'cloudbeds', 'zocdoc', 'vagaro', 'calendly', 'ticket-tailor']) assert.equal(CATALOG[v][3], 'booking', v);
+  assert.ok(Object.values(CATALOG).filter((e) => e[3] === 'booking').length >= 25);
+  assert.ok(!Object.keys(services).some((k) => k.startsWith('env:')), Object.keys(services).join(', '));
 });
 
 test('calls: URL maps, wrappers of wrappers, a wrapper passed as a value, Nest proxies and GraphQL', () => {
