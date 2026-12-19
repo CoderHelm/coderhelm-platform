@@ -8,8 +8,8 @@
 //! What it understands is what the sign-in code sends: items by key,
 //! queries on a key (and `begins_with` on the sort key), the update and
 //! condition expressions those paths write (`SET`, `REMOVE`, `ADD`,
-//! `if_not_exists`, `attribute_exists`, `attribute_not_exists`, `=`, `<>`,
-//! `<`, `>`, `<=`, `>=`, `AND`, `OR`, brackets) and transactions that write nothing when any
+//! `if_not_exists`, `list_append`, `attribute_exists`, `attribute_not_exists`,
+//! `size`, `=`, `<>`, `<`, `>`, `<=`, `>=`, `AND`, `OR`, brackets) and transactions that write nothing when any
 //! condition fails. Anything it doesn't understand (an operation, a
 //! condition, an expression) is recorded, answered with an error, and fails
 //! the test when the stand-in is dropped: a test can't pass on a fake laxer
@@ -224,6 +224,17 @@ impl Store {
                     .map(plain)
                     .collect()
             })
+            .unwrap_or_default()
+    }
+
+    /// Every item of `table`, as plain JSON (for tables not keyed by `pk`,
+    /// such as runs: `team_id` and `run_id`).
+    pub fn rows(&self, table: &str) -> Vec<Value> {
+        self.tables
+            .lock()
+            .unwrap()
+            .get(table)
+            .map(|rows| rows.iter().map(plain).collect())
             .unwrap_or_default()
     }
 
@@ -740,6 +751,32 @@ fn update(item: &mut Obj, expr: &str, c: &Ctx) {
                     let name = c.name(l);
                     let r = r.trim();
                     let v = if let Some(args) = r
+                        .strip_prefix("list_append(")
+                        .and_then(|a| a.strip_suffix(')'))
+                    {
+                        // `list_append(if_not_exists(l, :empty), :new)` or
+                        // `list_append(l, :new)`: the list with more on it.
+                        let (a, b) = args.rsplit_once(',').expect("list_append has two lists");
+                        let a = a.trim();
+                        let first = match a
+                            .strip_prefix("if_not_exists(")
+                            .and_then(|x| x.strip_suffix(')'))
+                        {
+                            Some(inner) => {
+                                let (n, d) = inner.split_once(',').unwrap_or((inner, ""));
+                                item.get(&c.name(n)).cloned().unwrap_or_else(|| c.value(d))
+                            }
+                            None => item.get(&c.name(a)).cloned().unwrap_or(json!({ "L": [] })),
+                        };
+                        let mut l = first["L"].as_array().cloned().unwrap_or_default();
+                        l.extend(
+                            c.value(b.trim())["L"]
+                                .as_array()
+                                .cloned()
+                                .unwrap_or_default(),
+                        );
+                        json!({ "L": l })
+                    } else if let Some(args) = r
                         .strip_prefix("if_not_exists(")
                         .and_then(|a| a.strip_suffix(')'))
                     {
@@ -951,7 +988,17 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
                     "The conditional request failed",
                 );
             }
+            // `ALL_OLD` on an update gives back the item as it was.
+            let old =
+                (kind == "Update" && req["ReturnValues"].as_str() == Some("ALL_OLD")).then(|| {
+                    let key = req["Key"].as_object().cloned().unwrap_or_default();
+                    rows.iter()
+                        .find(|r| same_key(r, &key))
+                        .cloned()
+                        .unwrap_or_default()
+                });
             let item = apply(rows, req, kind);
+            let item = old.unwrap_or(item);
             if req["ReturnValues"].as_str().is_some_and(|v| v != "NONE") {
                 ok(json!({ "Attributes": item }))
             } else {

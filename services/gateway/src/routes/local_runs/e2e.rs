@@ -4068,6 +4068,138 @@ async fn a_security_fix_routed_as_team_work_runs_on_the_consenting_machine_end_t
     w.check_no_secret_stored().await;
 }
 
+/// A run the hand-off sent to CoderHelm's cloud (Priya's machine was off
+/// then), moved to her machine from her terminal before the cloud wrote any
+/// code: `coderhelm move SHOP-412 --to here` keeps the move on the run, says
+/// it in Activity and tells the worker; the worker's hand-off offers the
+/// round (written here as `hand_off::offer` writes it, with the route it
+/// takes); the real runner claims it and runs it to its upload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cloud_run_moved_here_before_coding_runs_on_priyas_machine_end_to_end() {
+    use common::local_runs::move_run;
+    require_runner();
+    let w = World::new("move", "run_mv_412", Edit::Plan).await;
+    w.setup().await;
+    let t = w.tables();
+    let device = t
+        .devices(TEAM)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|d| d.person_id == USER && d.active())
+        .expect("Priya's machine is enrolled")
+        .device_id;
+
+    // In the cloud, as the hand-off leaves a run it routed there: no round
+    // for a machine, its ticket and branch kept for a move.
+    let waiting = t.work(TEAM, USER, &w.run_id).await.unwrap().unwrap();
+    t.delete_work(TEAM, USER, &w.run_id).await.unwrap();
+    t.set_route(
+        TEAM,
+        &w.run_id,
+        Executor::Cloud,
+        RouteReason::NoRunner,
+        None,
+    )
+    .await
+    .unwrap();
+    t.set_run(
+        TEAM,
+        &w.run_id,
+        &[
+            ("route_why", s_attr("machine_offline")),
+            ("route_assignee", s_attr(USER)),
+            ("can_move", s_attr(move_run::CAN_ANY)),
+            ("local_branch", s_attr("coderhelm/shop-412")),
+        ],
+    )
+    .await
+    .unwrap();
+
+    // From her terminal.
+    let out = wait(
+        w.runner(&["move", &w.run_id, "--to", "here"])
+            .spawn()
+            .unwrap(),
+        Duration::from_secs(30),
+    )
+    .await;
+    assert_eq!(
+        out.status,
+        Some(0),
+        "{} {}\n{}",
+        out.stdout,
+        out.stderr,
+        w.dump()
+    );
+    assert!(
+        out.stdout.contains("before coding starts"),
+        "the terminal says what happens: {}",
+        out.stdout
+    );
+    let rec = w.record().await;
+    let ask = rec.move_ask.clone().expect("the move is kept on the run");
+    assert_eq!(ask.to, format!("machine:{device}"));
+    assert_eq!(ask.by, USER);
+    assert!(
+        w.sent()
+            .iter()
+            .any(|m| matches!(m, WorkerMessage::LocalTick(t)
+            if t.run_id == w.run_id && t.tick == common::local_runs::Tick::Move)),
+        "the worker is told\n{}",
+        w.dump()
+    );
+    // The cloud's coder can't start any more.
+    assert_eq!(
+        t.coding_starts(TEAM, &w.run_id, super::now())
+            .await
+            .unwrap(),
+        common::local_runs::store::Write::Refused
+    );
+
+    // The worker's move: the one-off route to this machine, and the round
+    // as `hand_off::offer` writes it.
+    t.put_work(&Work {
+        target_device: device.clone(),
+        created_at: super::rfc(super::now()),
+        ..waiting
+    })
+    .await
+    .unwrap();
+    t.set_route(
+        TEAM,
+        &w.run_id,
+        Executor::Local,
+        RouteReason::TeamMachine,
+        Some(LocalState::Queued),
+    )
+    .await
+    .unwrap();
+
+    let states = w.daemon_once().await;
+    let offered = position(&states, "offered");
+    let running = position(&states, "running");
+    let checking = position(&states, "checking");
+    assert!(
+        offered.is_some() && running.is_some() && checking.is_some(),
+        "the moved run went offered, running, checking: {states:?}\n{}",
+        w.dump()
+    );
+    let rec = w.record().await;
+    assert_eq!(rec.executor, Executor::Local);
+    assert_eq!(rec.device, device, "this machine took it");
+    assert!(
+        w.sent()
+            .iter()
+            .any(|m| matches!(m, WorkerMessage::LocalLand(l) if l.run_id == w.run_id)),
+        "the landing is queued\n{}",
+        w.dump()
+    );
+    w.check_clone();
+    w.check_claude_saw();
+    w.check_no_secret_stored().await;
+}
+
 /// The team's data reaches a run on Priya's machine only through
 /// CoderHelm: the real runner relays Claude's `db_query` and `logs_search`
 /// to the server over the run's bridge, the server checks the team's
