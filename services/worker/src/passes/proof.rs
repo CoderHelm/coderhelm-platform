@@ -2744,7 +2744,7 @@ mod tests {
     fn a_warning_bullet_is_one_short_sentence_on_what_and_one_on_how() {
         let f = Finding {
             point: "impact".into(),
-            detail: "Affected bookings were not counted. The notes say \"not measured\" and \
+            detail: "Affected reservations were not counted. The notes say \"not measured\" and \
                      list nothing else at all."
                 .into(),
             settle: format!(
@@ -2756,7 +2756,7 @@ mod tests {
         let line = f.line();
         assert_eq!(
             line,
-            "- **Impact not measured:** Affected bookings were not counted. What settles it: \
+            "- **Impact not measured:** Affected reservations were not counted. What settles it: \
              Count them in the warehouse, e.g. by season."
         );
         // A run-on sentence is kept whole: never cut off with an ellipsis.
@@ -2972,7 +2972,7 @@ mod tests {
         assert!(!top.contains("Run terraform"));
         // A green CI clears them, and the section with them, from the
         // bottom of the description.
-        let rest = "Source ticket: HARBOR-1\n\n**Problem** x";
+        let rest = "Source ticket: FWY-1\n\n**Problem** x";
         let body = crate::passes::completeness::assemble(
             rest,
             &crate::passes::completeness::Owned {

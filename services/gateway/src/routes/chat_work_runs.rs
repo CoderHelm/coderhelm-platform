@@ -817,10 +817,10 @@ pub(crate) mod tests {
         assert!(a.words.is_empty());
         // Words stay words; a number given twice keeps the field's.
         let a = RunAsk::from_input(
-            &serde_json::json!({"query": "security updates harbor-api"}),
+            &serde_json::json!({"query": "security updates fernway-api"}),
             now,
         );
-        assert_eq!(a.words, ["security", "updates", "harbor-api"]);
+        assert_eq!(a.words, ["security", "updates", "fernway-api"]);
         let a = RunAsk::from_input(&serde_json::json!({"query": "#5", "pr": 7}), now);
         assert_eq!(a.pr, Some(7));
         let items = vec![
@@ -851,7 +851,7 @@ pub(crate) mod tests {
             assert!(ticket_key(k), "{k}");
         }
         for k in [
-            "harbor-api",
+            "fernway-api",
             "fix-deps",
             "SEC-",
             "-1",

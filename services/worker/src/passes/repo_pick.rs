@@ -490,18 +490,18 @@ mod tests {
         ));
     }
 
-    fn harbor() -> Vec<TeamRepo> {
+    fn fernway() -> Vec<TeamRepo> {
         vec![
             TeamRepo {
-                full_name: "Harbor/harbor".into(),
+                full_name: "Fernway/fernway".into(),
                 enabled: true,
             },
             TeamRepo {
-                full_name: "Harbor/harbor-infra".into(),
+                full_name: "Fernway/fernway-infra".into(),
                 enabled: true,
             },
             TeamRepo {
-                full_name: "Harbor/harbor-docs".into(),
+                full_name: "Fernway/fernway-docs".into(),
                 enabled: false,
             },
         ]
@@ -511,16 +511,16 @@ mod tests {
     /// about the web repo's page more than once.
     #[test]
     fn a_repo_line_on_the_ticket_names_its_repo() {
-        let body = "Summary\nRepo: Harbor/harbor-infra. Add the `theme` key to the feature \
-                    list. The page in Harbor/harbor reads it; Harbor/harbor needs nothing.";
+        let body = "Summary\nRepo: Fernway/fernway-infra. Add the `theme` key to the feature \
+                    list. The page in Fernway/fernway reads it; Fernway/fernway needs nothing.";
         assert_eq!(
-            ticket_named_repo("Feature flag for the theme parameter", body, &harbor()),
-            Some("Harbor/harbor-infra".into())
+            ticket_named_repo("Feature flag for the theme parameter", body, &fernway()),
+            Some("Fernway/fernway-infra".into())
         );
         // A bare distinctive name on the line works too.
         assert_eq!(
-            ticket_named_repo("x", "**Repository:** harbor-infra", &harbor()),
-            Some("Harbor/harbor-infra".into())
+            ticket_named_repo("x", "**Repository:** fernway-infra", &fernway()),
+            Some("Fernway/fernway-infra".into())
         );
     }
 
@@ -528,29 +528,36 @@ mod tests {
     fn a_title_naming_one_connected_repo_names_it() {
         assert_eq!(
             ticket_named_repo(
-                "Add the theme key to the feature list (harbor-infra)",
+                "Add the theme key to the feature list (fernway-infra)",
                 "",
-                &harbor()
+                &fernway()
             ),
-            Some("Harbor/harbor-infra".into())
+            Some("Fernway/fernway-infra".into())
         );
     }
 
     #[test]
     fn several_names_a_disabled_one_or_none_leave_the_pick_to_routing() {
-        let r = harbor();
+        let r = fernway();
         assert_eq!(
-            ticket_named_repo("x", "Repo: Harbor/harbor-infra\nRepo: Harbor/harbor", &r),
+            ticket_named_repo(
+                "x",
+                "Repo: Fernway/fernway-infra\nRepo: Fernway/fernway",
+                &r
+            ),
             None
         );
-        assert_eq!(ticket_named_repo("x", "Repo: Harbor/harbor-docs", &r), None);
+        assert_eq!(
+            ticket_named_repo("x", "Repo: Fernway/fernway-docs", &r),
+            None
+        );
         assert_eq!(
             ticket_named_repo("Fix the header", "No repo said.", &r),
             None
         );
         // A name glued to other name characters is no mention.
         assert_eq!(
-            ticket_named_repo("Rename harbor-infra_feature_list", "", &r),
+            ticket_named_repo("Rename fernway-infra_feature_list", "", &r),
             None
         );
     }

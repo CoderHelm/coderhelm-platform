@@ -73,7 +73,7 @@ function routeOfUrl(url) {
   return { url: '/' + [...segs.slice(0, -1), tail].join('/'), base: segs.length > 1 ? '/' + segs.slice(0, -1).join('/') : '', last: tail };
 }
 
-/** "LockerCheckoutRenderer" or "locker-checkout" in plain words: "Locker checkout". */
+/** "GiftCardCheckoutRenderer" or "gift-card-checkout" in plain words: "Gift card checkout". */
 export function plainName(raw, { fromType = false } = {}) {
   let s = String(raw || '').replace(/^(?:handle|render)(?=[A-Z])/, '');
   if (!fromType) s = s.replace(/(Renderer|Render|Component|Template|Container|View|Screen|Page|Route|Handler|Layout)$/, '') || s;
@@ -502,7 +502,7 @@ export function segPattern(conds) {
   return null;
 }
 
-/** `OPEN_HARBOURS` -> openHarbour, `allowedCities` -> allowedCity. */
+/** `OPEN_STORES` -> openStore, `allowedCities` -> allowedCity. */
 function paramName(list) {
   const last = String(list).split('.').pop();
   const words = last.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().split('_').filter(Boolean);

@@ -1403,7 +1403,7 @@ mod tests {
             &[("ABC-1".into(), "Start date [Story]".into())],
             Some("hand notes"),
             Some(&guide),
-            "Product: Fitness app",
+            "Product: Shopping app",
         );
         assert!(p.contains("changes since v1"));
         assert!(p.contains("### #12 ABC-1: start date"));
@@ -1411,6 +1411,6 @@ mod tests {
         assert!(p.contains("- ABC-1: Start date [Story]"));
         assert!(p.contains("hand notes"));
         assert!(p.contains("Write for business readers."));
-        assert!(p.contains("Product: Fitness app"));
+        assert!(p.contains("Product: Shopping app"));
     }
 }

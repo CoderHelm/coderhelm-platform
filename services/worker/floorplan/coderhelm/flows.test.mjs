@@ -1,4 +1,4 @@
-// Journeys on a made-up harbor app (synthetic: a Next site and a Nest API),
+// Journeys on a made-up fernway app (synthetic: a Next site and a Nest API),
 // shaped the way Floorplan and CoderHelm's detectors leave the map:
 // - the five things the map alone misses become candidates: a step inside
 //   the sign-in drawer, the session hook whose work is in its provider, the
@@ -20,13 +20,13 @@ import path from 'node:path';
 import * as F from './flows.mjs';
 
 const FILES = {
-  'harbor-web/app/login/page.tsx': `import { LoginDrawer } from '../../components/LoginDrawer';
+  'fernway-web/app/login/page.tsx': `import { LoginDrawer } from '../../components/LoginDrawer';
 
 export default function LoginPage() {
   return <LoginDrawer />;
 }
 `,
-  'harbor-web/components/LoginDrawer.tsx': `import { useState } from 'react';
+  'fernway-web/components/LoginDrawer.tsx': `import { useState } from 'react';
 import { useSession } from '../lib/session';
 import { LoginForm } from './LoginForm';
 import { ResetForm } from './ResetForm';
@@ -42,19 +42,19 @@ export function LoginDrawer() {
   );
 }
 `,
-  'harbor-web/components/LoginForm.tsx': `import { useRouter } from 'next/navigation';
+  'fernway-web/components/LoginForm.tsx': `import { useRouter } from 'next/navigation';
 
 export function LoginForm({ onSubmit }) {
   const router = useRouter();
-  const go = async () => { await onSubmit(); router.push('/slots'); };
+  const go = async () => { await onSubmit(); router.push('/products'); };
   return <form onSubmit={go} />;
 }
 `,
-  'harbor-web/components/ResetForm.tsx': `export function ResetForm() {
+  'fernway-web/components/ResetForm.tsx': `export function ResetForm() {
   return <form />;
 }
 `,
-  'harbor-web/lib/session.tsx': `import { createContext, useContext } from 'react';
+  'fernway-web/lib/session.tsx': `import { createContext, useContext } from 'react';
 
 const SessionContext = createContext(null);
 
@@ -69,18 +69,18 @@ export function SessionProvider({ children }) {
   return <SessionContext.Provider value={{ login }}>{children}</SessionContext.Provider>;
 }
 `,
-  'harbor-web/app/api/session/route.ts': `const API = process.env.HARBOR_API_URL;
+  'fernway-web/app/api/session/route.ts': `const API = process.env.FERNWAY_API_URL;
 
 export async function POST(req) {
   const r = await fetch(\`\${API}/auth/login\`, { method: 'POST' });
   return Response.json(await r.json());
 }
 `,
-  'harbor-web/app/slots/page.tsx': `export default function SlotsPage() {
+  'fernway-web/app/products/page.tsx': `export default function ProductsPage() {
   return <main />;
 }
 `,
-  'harbor-api/src/auth.controller.ts': `import { Controller, Post } from '@nestjs/common';
+  'fernway-api/src/auth.controller.ts': `import { Controller, Post } from '@nestjs/common';
 import { AuthService } from './auth.service';
 
 @Controller('auth')
@@ -93,7 +93,7 @@ export class AuthController {
   }
 }
 `,
-  'harbor-api/src/auth.service.ts': `import { OktaAuth } from '@okta/okta-auth-js';
+  'fernway-api/src/auth.service.ts': `import { OktaAuth } from '@okta/okta-auth-js';
 
 export const SIGNED_IN = 'user.signed_in';
 
@@ -106,7 +106,7 @@ export class AuthService {
   }
 }
 `,
-  'harbor-api/src/welcome.listener.ts': `import { OnEvent } from '@nestjs/event-emitter';
+  'fernway-api/src/welcome.listener.ts': `import { OnEvent } from '@nestjs/event-emitter';
 import { SIGNED_IN } from './auth.service';
 
 export class WelcomeListener {
@@ -114,7 +114,7 @@ export class WelcomeListener {
   send() {}
 }
 `,
-  'harbor-api/src/payments.controller.ts': `import { Controller, Post } from '@nestjs/common';
+  'fernway-api/src/payments.controller.ts': `import { Controller, Post } from '@nestjs/common';
 import Stripe from 'stripe';
 
 @Controller('stripe')
@@ -129,43 +129,43 @@ const sym = (name, kind, line) => [name, kind, line, kind === 'default' ? 1 : 0,
 const GRAPH = {
   schema: 'floorplan/graph@1',
   nodes: [
-    { id: 'web', kind: 'ui', label: 'Harbor website' },
-    { id: 'api', kind: 'service', label: 'Booking service' },
+    { id: 'web', kind: 'ui', label: 'Fernway website' },
+    { id: 'api', kind: 'service', label: 'Reservation service' },
     { id: 'okta', kind: 'external', label: 'Okta', packages: ['@okta/okta-auth-js'] },
     { id: 'stripe', kind: 'external', label: 'Stripe', packages: ['stripe'] },
   ],
   files: [
-    { p: 'harbor-web/app/login/page.tsx', s: [sym('LoginPage', 'default', 3)] },
-    { p: 'harbor-web/components/LoginDrawer.tsx', s: [sym('LoginDrawer', 'function', 6)] },
-    { p: 'harbor-web/components/LoginForm.tsx', s: [sym('LoginForm', 'function', 3)] },
-    { p: 'harbor-web/components/ResetForm.tsx', s: [sym('ResetForm', 'function', 1)] },
-    { p: 'harbor-web/lib/session.tsx', s: [sym('useSession', 'function', 5), sym('SessionProvider', 'function', 9)] },
-    { p: 'harbor-web/app/api/session/route.ts', s: [sym('POST', 'function', 3)] },
-    { p: 'harbor-web/app/slots/page.tsx', s: [sym('SlotsPage', 'default', 1)] },
-    { p: 'harbor-api/src/auth.controller.ts', s: [sym('AuthController', 'class', 5)] },
-    { p: 'harbor-api/src/auth.service.ts', s: [sym('SIGNED_IN', 'const', 3), sym('AuthService', 'class', 5)] },
-    { p: 'harbor-api/src/welcome.listener.ts', s: [sym('WelcomeListener', 'class', 4)] },
-    { p: 'harbor-api/src/payments.controller.ts', s: [sym('PaymentsController', 'class', 5)] },
+    { p: 'fernway-web/app/login/page.tsx', s: [sym('LoginPage', 'default', 3)] },
+    { p: 'fernway-web/components/LoginDrawer.tsx', s: [sym('LoginDrawer', 'function', 6)] },
+    { p: 'fernway-web/components/LoginForm.tsx', s: [sym('LoginForm', 'function', 3)] },
+    { p: 'fernway-web/components/ResetForm.tsx', s: [sym('ResetForm', 'function', 1)] },
+    { p: 'fernway-web/lib/session.tsx', s: [sym('useSession', 'function', 5), sym('SessionProvider', 'function', 9)] },
+    { p: 'fernway-web/app/api/session/route.ts', s: [sym('POST', 'function', 3)] },
+    { p: 'fernway-web/app/products/page.tsx', s: [sym('ProductsPage', 'default', 1)] },
+    { p: 'fernway-api/src/auth.controller.ts', s: [sym('AuthController', 'class', 5)] },
+    { p: 'fernway-api/src/auth.service.ts', s: [sym('SIGNED_IN', 'const', 3), sym('AuthService', 'class', 5)] },
+    { p: 'fernway-api/src/welcome.listener.ts', s: [sym('WelcomeListener', 'class', 4)] },
+    { p: 'fernway-api/src/payments.controller.ts', s: [sym('PaymentsController', 'class', 5)] },
   ],
   routes: [
-    { f: 'harbor-web/app/api/session/route.ts', m: 'POST', p: '/api/session', l: 1, h: 'POST' },
-    { f: 'harbor-api/src/auth.controller.ts', m: 'POST', p: '/auth/login', l: 8, h: 'login' },
-    { f: 'harbor-api/src/payments.controller.ts', m: 'POST', p: '/stripe/webhook', l: 6, h: 'paid' },
+    { f: 'fernway-web/app/api/session/route.ts', m: 'POST', p: '/api/session', l: 1, h: 'POST' },
+    { f: 'fernway-api/src/auth.controller.ts', m: 'POST', p: '/auth/login', l: 8, h: 'login' },
+    { f: 'fernway-api/src/payments.controller.ts', m: 'POST', p: '/stripe/webhook', l: 6, h: 'paid' },
   ],
   links: [
-    { a: 'f:harbor-web/app/login/page.tsx', b: 'f:harbor-web/components/LoginDrawer.tsx', k: 'import', names: ['LoginDrawer'] },
-    { a: 'f:harbor-web/components/LoginDrawer.tsx', b: 'f:harbor-web/lib/session.tsx', k: 'import', names: ['useSession'] },
-    { a: 'f:harbor-web/components/LoginDrawer.tsx', b: 'f:harbor-web/components/LoginForm.tsx', k: 'import', names: ['LoginForm'] },
-    { a: 'f:harbor-web/components/LoginDrawer.tsx', b: 'f:harbor-web/components/ResetForm.tsx', k: 'import', names: ['ResetForm'] },
-    { a: 'f:harbor-api/src/auth.controller.ts', b: 'f:harbor-api/src/auth.service.ts', k: 'import', names: ['AuthService'] },
-    { a: 'f:harbor-api/src/welcome.listener.ts', b: 'f:harbor-api/src/auth.service.ts', k: 'import', names: ['SIGNED_IN'] },
-    { a: 'f:harbor-web/lib/session.tsx', b: 'f:harbor-web/app/api/session/route.ts', k: 'http', labels: ['POST /api/session'], calls: [[0, 11]] },
-    { a: 'f:harbor-api/src/auth.service.ts', b: 'n:okta', k: 'import', names: ['OktaAuth'] },
-    { a: 'f:harbor-api/src/payments.controller.ts', b: 'n:stripe', k: 'import', names: ['default'] },
+    { a: 'f:fernway-web/app/login/page.tsx', b: 'f:fernway-web/components/LoginDrawer.tsx', k: 'import', names: ['LoginDrawer'] },
+    { a: 'f:fernway-web/components/LoginDrawer.tsx', b: 'f:fernway-web/lib/session.tsx', k: 'import', names: ['useSession'] },
+    { a: 'f:fernway-web/components/LoginDrawer.tsx', b: 'f:fernway-web/components/LoginForm.tsx', k: 'import', names: ['LoginForm'] },
+    { a: 'f:fernway-web/components/LoginDrawer.tsx', b: 'f:fernway-web/components/ResetForm.tsx', k: 'import', names: ['ResetForm'] },
+    { a: 'f:fernway-api/src/auth.controller.ts', b: 'f:fernway-api/src/auth.service.ts', k: 'import', names: ['AuthService'] },
+    { a: 'f:fernway-api/src/welcome.listener.ts', b: 'f:fernway-api/src/auth.service.ts', k: 'import', names: ['SIGNED_IN'] },
+    { a: 'f:fernway-web/lib/session.tsx', b: 'f:fernway-web/app/api/session/route.ts', k: 'http', labels: ['POST /api/session'], calls: [[0, 11]] },
+    { a: 'f:fernway-api/src/auth.service.ts', b: 'n:okta', k: 'import', names: ['OktaAuth'] },
+    { a: 'f:fernway-api/src/payments.controller.ts', b: 'n:stripe', k: 'import', names: ['default'] },
   ],
   screens: [
-    { id: 'screen:web:/login', url: '/login', file: 'harbor-web/app/login/page.tsx', app: 'web', name: 'Sign in' },
-    { id: 'screen:web:/slots', url: '/slots', file: 'harbor-web/app/slots/page.tsx', app: 'web', name: 'Slots' },
+    { id: 'screen:web:/login', url: '/login', file: 'fernway-web/app/login/page.tsx', app: 'web', name: 'Sign in' },
+    { id: 'screen:web:/products', url: '/products', file: 'fernway-web/app/products/page.tsx', app: 'web', name: 'Products' },
   ],
 };
 
@@ -186,8 +186,8 @@ test('the five gaps become candidates, each citing a line that holds its token',
   const read = F.reader(dir);
   const c = F.candidates(GRAPH, read);
   const login = by(c, 'screen:web:/login');
-  const form = by(c, 'part:harbor-web/components/LoginForm.tsx#LoginForm');
-  const reset = by(c, 'part:harbor-web/components/ResetForm.tsx#ResetForm');
+  const form = by(c, 'part:fernway-web/components/LoginForm.tsx#LoginForm');
+  const reset = by(c, 'part:fernway-web/components/ResetForm.tsx#ResetForm');
   const session = by(c, 'req:POST /api/session');
   const api = by(c, 'req:POST /auth/login');
   const okta = by(c, 'n:okta');
@@ -202,14 +202,14 @@ test('the five gaps become candidates, each citing a line that holds its token',
   assert.ok(leads(c, form, session), 'the drawer\'s step makes the page\'s request');
   // The Next route-handler hop.
   assert.ok(leads(c, session, api));
-  assert.deepEqual(api.evidence.map((e) => e.file), ['harbor-web/app/api/session/route.ts', 'harbor-api/src/auth.controller.ts']);
+  assert.deepEqual(api.evidence.map((e) => e.file), ['fernway-web/app/api/session/route.ts', 'fernway-api/src/auth.controller.ts']);
   // Injection: the controller's service uses Okta and emits the event.
   assert.ok(leads(c, api, okta) && leads(c, api, event));
-  assert.equal(event.evidence[0].file, 'harbor-api/src/welcome.listener.ts');
+  assert.equal(event.evidence[0].file, 'fernway-api/src/welcome.listener.ts');
   // A webhook endpoint called back by the service it is named for.
   assert.ok(leads(c, by(c, 'n:stripe'), hook));
   // Navigation written in the step's code.
-  assert.ok(leads(c, form, by(c, 'screen:web:/slots')));
+  assert.ok(leads(c, form, by(c, 'screen:web:/products')));
   // Every citation holds its token on its line.
   for (const x of c.list) {
     for (const e of x.evidence) {
@@ -230,10 +230,10 @@ test('helpers read the code the way the closers need', () => {
   assert.deepEqual(F.eventSites("this.events.emit('a.b', x)\n@OnEvent(EMAIL_SEEN)").listens.map((e) => e.name), ['EMAIL_SEEN']);
   assert.deepEqual(F.outgoingHooks('await handleWebhookTrigger({});\nasync function sendWebhook() {}').map((h) => h.token), ['handleWebhookTrigger']);
   assert.deepEqual(F.routeHops('const r = await fetch(`${apiBase}/payments/sessions/${type}`)').map((h) => h.raw), ['${apiBase}/payments/sessions/${type}']);
-  const routes = [{ f: 'a.ts', m: 'POST', p: '/harbor/*' }, { f: 'b.ts', m: 'POST', p: '/harbor/guests/createGuest' }, { f: 'c.ts', m: 'GET', p: '/slots/:id' }];
-  assert.equal(F.matchRoute(routes, '/harbor/guests/createGuest', 'POST'), 1);
-  assert.equal(F.matchRoute(routes, '/harbor/guests/getGuest', 'POST'), 0);
-  assert.equal(F.matchRoute(routes, '/slots/:p', 'GET'), 2);
+  const routes = [{ f: 'a.ts', m: 'POST', p: '/fernway/*' }, { f: 'b.ts', m: 'POST', p: '/fernway/shoppers/createShopper' }, { f: 'c.ts', m: 'GET', p: '/products/:id' }];
+  assert.equal(F.matchRoute(routes, '/fernway/shoppers/createShopper', 'POST'), 1);
+  assert.equal(F.matchRoute(routes, '/fernway/shoppers/getShopper', 'POST'), 0);
+  assert.equal(F.matchRoute(routes, '/products/:p', 'GET'), 2);
   assert.equal(F.matchRoute(routes, '/nowhere', 'GET'), null);
   assert.equal(F.findToken(['a', 'b', 'x token', 'c'], 1, 'token'), 3);
   assert.equal(F.findToken(['a', 'b', 'c', 'd', 'e', 'f', 'token'], 1, 'token'), 7, 'moved further than 3 lines: found anywhere');
@@ -253,12 +253,12 @@ function stored(c, todo) {
     flows: [{
       id: 'sign-in', title: 'Sign in', entry: 'screen:web:/login', hash: entry.hash, origin: 'model',
       steps: [
-        step('screen:web:/login', 'The guest opens the sign-in drawer.'),
-        step('part:harbor-web/components/LoginForm.tsx#LoginForm', 'They type their email and password.'),
+        step('screen:web:/login', 'The shopper opens the sign-in drawer.'),
+        step('part:fernway-web/components/LoginForm.tsx#LoginForm', 'They type their email and password.'),
         step('req:POST /api/session', 'The site starts a session.'),
         step('req:POST /auth/login', 'The session route asks the API to sign them in.'),
         step('n:okta', 'Okta checks the password.'),
-        step('screen:web:/slots', 'They land on their slots.'),
+        step('screen:web:/products', 'They land on their products.'),
       ],
     }],
     asked: Object.fromEntries(todo.entries.map((e) => [e.key, e.hash])),
@@ -278,12 +278,12 @@ test('a rebuild that changed nothing a journey stands on asks the model for noth
   const store = stored(c, first.todo);
   // Lines move (a comment added at the top of two files): re-lined, no model.
   const moved = { ...FILES };
-  moved['harbor-api/src/auth.controller.ts'] = '// Sign in.\n// Through Okta.\n' + FILES['harbor-api/src/auth.controller.ts'];
-  moved['harbor-web/lib/session.tsx'] = '// The session.\n' + FILES['harbor-web/lib/session.tsx'];
+  moved['fernway-api/src/auth.controller.ts'] = '// Sign in.\n// Through Okta.\n' + FILES['fernway-api/src/auth.controller.ts'];
+  moved['fernway-web/lib/session.tsx'] = '// The session.\n' + FILES['fernway-web/lib/session.tsx'];
   const g2 = structuredClone(GRAPH);
   g2.routes[1].l += 2;
   g2.links.find((l) => l.k === 'http').calls = [[0, 12]];
-  g2.files.find((f) => f.p === 'harbor-web/lib/session.tsx').s = [sym('useSession', 'function', 6), sym('SessionProvider', 'function', 10)];
+  g2.files.find((f) => f.p === 'fernway-web/lib/session.tsx').s = [sym('useSession', 'function', 6), sym('SessionProvider', 'function', 10)];
   const again = F.prepare(root(moved), g2, store);
   assert.equal(again.todo, null, JSON.stringify(again.report));
   const fl = again.store.flows[0];
@@ -300,7 +300,7 @@ test('steps whose code is gone are dropped, and a journey is dropped by the rule
   const store = stored(F.candidates(GRAPH, F.reader(dir)), first.todo);
   // Okta is gone from the service: one step of six goes, and the entry is
   // asked again because what it stands on changed.
-  const noOkta = { ...FILES, 'harbor-api/src/auth.service.ts': FILES['harbor-api/src/auth.service.ts'].replace("import { OktaAuth } from '@okta/okta-auth-js';", "import { Auth } from './auth';") };
+  const noOkta = { ...FILES, 'fernway-api/src/auth.service.ts': FILES['fernway-api/src/auth.service.ts'].replace("import { OktaAuth } from '@okta/okta-auth-js';", "import { Auth } from './auth';") };
   const g2 = structuredClone(GRAPH);
   g2.links = g2.links.filter((l) => l.b !== 'n:okta');
   const one = F.prepare(root(noOkta), g2, store);
@@ -336,12 +336,12 @@ function traced(first, c) {
   store.flows = [{
     id: 'sign-in', title: 'Sign in', entry: 'screen:web:/login', hash: entry.hash, origin: 'trace',
     steps: [
-      step('screen:web:/login', 'The guest opens the sign-in drawer.'),
-      step('part:harbor-web/components/LoginForm.tsx#LoginForm', 'They type their email and password.'),
+      step('screen:web:/login', 'The shopper opens the sign-in drawer.'),
+      step('part:fernway-web/components/LoginForm.tsx#LoginForm', 'They type their email and password.'),
       step('req:POST /api/session', 'The site starts a session.'),
       step('req:POST /auth/login', 'The session route asks the API to sign them in.'),
       step('n:okta', 'Okta checks the password.'),
-      step('screen:web:/slots', 'They land on their slots.'),
+      step('screen:web:/products', 'They land on their products.'),
     ],
   }];
   store.asked = Object.fromEntries(first.todo.entries.map((e) => [e.key, { hash: e.hash, files: e.files }]));
@@ -355,8 +355,8 @@ test('a release that changed only the extractor traces nothing, spends nothing a
   // The same code, read by an extractor that names one screen differently
   // and finds one more link: every entry's candidates hash differently.
   const g2 = structuredClone(GRAPH);
-  g2.screens.find((x) => x.id === 'screen:web:/slots').id = 'screen:web:slots';
-  g2.links.push({ a: 'f:harbor-web/app/slots/page.tsx', b: 'f:harbor-web/lib/session.tsx', k: 'import', names: ['useSession'] });
+  g2.screens.find((x) => x.id === 'screen:web:/products').id = 'screen:web:products';
+  g2.links.push({ a: 'f:fernway-web/app/products/page.tsx', b: 'f:fernway-web/lib/session.tsx', k: 'import', names: ['useSession'] });
   const bumped = F.prepare(root(), g2, store);
   const hashes = new Map(F.prepare(root(), g2, null).todo.entries.map((e) => [e.key, e.hash]));
   assert.ok(first.todo.entries.some((e) => hashes.has(e.key) && hashes.get(e.key) !== e.hash), 'the new extractor changes what the hashes stand on');
@@ -365,7 +365,7 @@ test('a release that changed only the extractor traces nothing, spends nothing a
   assert.equal(bumped.store.flows.length, 1);
   const fl = bumped.store.flows[0];
   assert.equal(fl.steps.length, 6, 'no step is lost');
-  assert.equal(fl.steps[5].key, 'screen:web:slots', 'the renamed screen is re-pointed by its code');
+  assert.equal(fl.steps[5].key, 'screen:web:products', 'the renamed screen is re-pointed by its code');
   assert.equal(bumped.report.repointed, 1);
   // Stamped with the new extractor's hashes: the next build with this
   // extractor compares like with like.
@@ -373,7 +373,7 @@ test('a release that changed only the extractor traces nothing, spends nothing a
   const again = F.prepare(root(), g2, bumped.store);
   assert.equal(again.todo, null);
   // The code changed under the journey: it is traced again.
-  const edited = { ...FILES, 'harbor-api/src/auth.service.ts': FILES['harbor-api/src/auth.service.ts'].replace("import { OktaAuth } from '@okta/okta-auth-js';", "import { Auth } from './auth';") };
+  const edited = { ...FILES, 'fernway-api/src/auth.service.ts': FILES['fernway-api/src/auth.service.ts'].replace("import { OktaAuth } from '@okta/okta-auth-js';", "import { Auth } from './auth';") };
   const g3 = structuredClone(g2);
   g3.links = g3.links.filter((l) => l.b !== 'n:okta');
   const moved = F.prepare(root(edited), g3, bumped.store);
@@ -382,14 +382,14 @@ test('a release that changed only the extractor traces nothing, spends nothing a
 
 test('a step on a catch-all screen now split by type is re-pointed to its type\'s screen by its lines', () => {
   const dir = root({
-    'harbor-web/app/login/page.tsx': FILES['harbor-web/app/login/page.tsx'],
-    'harbor-web/app/[...slug]/page.tsx': `export default function Page({ type }) {
-  if (type === 'slot') return <SlotPage />;
+    'fernway-web/app/login/page.tsx': FILES['fernway-web/app/login/page.tsx'],
+    'fernway-web/app/[...slug]/page.tsx': `export default function Page({ type }) {
+  if (type === 'product') return <ProductPage />;
   return <EventPage />;
 }
-function SlotPage() {
-  const book = () => fetch('/api/book');
-  return <form onSubmit={book} />;
+function ProductPage() {
+  const reserve = () => fetch('/api/reserve');
+  return <form onSubmit={reserve} />;
 }
 function EventPage() {
   const join = () => fetch('/api/join');
@@ -400,52 +400,52 @@ function EventPage() {
   const read = F.reader(dir);
   const ev = (file, line, token) => ({ file, line, token });
   const screen = (key, file, line, token, span) => ({ id: key, kind: 'screen', key, view: 'f:' + file, file, evidence: [ev(file, line, token)], ...(span ? { span } : {}) });
-  const slug = 'harbor-web/app/[...slug]/page.tsx';
+  const slug = 'fernway-web/app/[...slug]/page.tsx';
   const list = [
-    screen('screen:web:/login', 'harbor-web/app/login/page.tsx', 3, 'LoginPage'),
-    screen('screen:web:/slots/slot', slug, 5, 'SlotPage', [5, 8]),
-    screen('screen:web:/slots/event', slug, 9, 'EventPage', [9, 12]),
-    { id: 'R1', kind: 'request', key: 'req:POST /api/book', view: 'r:1', evidence: [ev(slug, 6, "fetch('/api/book')")] },
+    screen('screen:web:/login', 'fernway-web/app/login/page.tsx', 3, 'LoginPage'),
+    screen('screen:web:/products/product', slug, 5, 'ProductPage', [5, 8]),
+    screen('screen:web:/products/event', slug, 9, 'EventPage', [9, 12]),
+    { id: 'R1', kind: 'request', key: 'req:POST /api/reserve', view: 'r:1', evidence: [ev(slug, 6, "fetch('/api/reserve')")] },
   ];
   const c = { list, byKey: new Map(list.map((x) => [x.key, x])), edges: new Map() };
   const st = (key, kind, view, e, note) => ({ key, kind, view, note, evidence: [e], linked: true });
   const store = { flows: [{
-    id: 'book-a-slot', title: 'Book a slot', entry: 'screen:web:/login', origin: 'trace', steps: [
-      st('screen:web:/login', 'screen', 'f:harbor-web/app/login/page.tsx', ev('harbor-web/app/login/page.tsx', 3, 'LoginPage'), 'They sign in.'),
-      st('screen:web:/[...slug]', 'screen', 'f:' + slug, ev(slug, 7, '<form onSubmit={book}'), 'They open a slot and press Book.'),
-      st('req:POST /api/book', 'request', 'r:1', ev(slug, 6, "fetch('/api/book')"), 'The page asks to book it.'),
+    id: 'reserve-a-product', title: 'Reserve a product', entry: 'screen:web:/login', origin: 'trace', steps: [
+      st('screen:web:/login', 'screen', 'f:fernway-web/app/login/page.tsx', ev('fernway-web/app/login/page.tsx', 3, 'LoginPage'), 'They sign in.'),
+      st('screen:web:/[...slug]', 'screen', 'f:' + slug, ev(slug, 7, '<form onSubmit={reserve}'), 'They open a product and press Reserve.'),
+      st('req:POST /api/reserve', 'request', 'r:1', ev(slug, 6, "fetch('/api/reserve')"), 'The page asks to reserve it.'),
     ],
   }] };
   const out = F.revalidate(store, c, read);
   assert.equal(out.kept.length, 1, JSON.stringify(out.dropped));
-  assert.equal(out.kept[0].steps[1].key, 'screen:web:/slots/slot', 'the renderer whose lines hold the step');
+  assert.equal(out.kept[0].steps[1].key, 'screen:web:/products/product', 'the renderer whose lines hold the step');
   assert.equal(out.repointed, 1);
   assert.deepEqual(out.changed, [], 'the code is as it was: nothing to trace again');
   // The same step cited inside the other renderer lands there instead.
   store.flows[0].steps[1].evidence = [ev(slug, 11, '<div onClick={join}')];
-  assert.equal(F.revalidate(store, c, read).kept[0].steps[1].key, 'screen:web:/slots/event');
+  assert.equal(F.revalidate(store, c, read).kept[0].steps[1].key, 'screen:web:/products/event');
   // A journey whose own first screen was split moves to the renderer it
   // starts in, and that entry is traced again as a new one.
-  const fromSplit = { flows: [{ ...structuredClone(store.flows[0]), entry: 'screen:web:/[...slug]', steps: structuredClone(store.flows[0].steps).slice(1).concat([st('req:POST /api/book', 'request', 'r:1', ev(slug, 6, "fetch('/api/book')"), 'Again.')]) }] };
+  const fromSplit = { flows: [{ ...structuredClone(store.flows[0]), entry: 'screen:web:/[...slug]', steps: structuredClone(store.flows[0].steps).slice(1).concat([st('req:POST /api/reserve', 'request', 'r:1', ev(slug, 6, "fetch('/api/reserve')"), 'Again.')]) }] };
   fromSplit.flows[0].steps[0].key = 'screen:web:/[...slug]';
-  fromSplit.flows[0].steps[0].evidence = [ev(slug, 6, "fetch('/api/book')")];
+  fromSplit.flows[0].steps[0].evidence = [ev(slug, 6, "fetch('/api/reserve')")];
   const moved = F.revalidate(fromSplit, c, read);
-  assert.equal(moved.kept[0]?.entry, 'screen:web:/slots/slot', JSON.stringify(moved));
-  assert.deepEqual(moved.split, ['screen:web:/slots/slot']);
+  assert.equal(moved.kept[0]?.entry, 'screen:web:/products/product', JSON.stringify(moved));
+  assert.deepEqual(moved.split, ['screen:web:/products/product']);
 });
 
 test('new screens are traced first, then changed code, then the rest', () => {
-  const files = { ...FILES, 'harbor-web/app/signup/page.tsx': 'export default function SignUpPage() {\n  return <form />;\n}\n' };
+  const files = { ...FILES, 'fernway-web/app/signup/page.tsx': 'export default function SignUpPage() {\n  return <form />;\n}\n' };
   const first = F.prepare(root(), GRAPH, null);
   // Only the sign-in screen was traced; the rest are still waiting.
   const store = structuredClone(first.store);
   const login = first.todo.entries.find((e) => e.key === 'screen:web:/login');
   store.asked = { [login.key]: { hash: login.hash, files: login.files } };
   // The next build: a new sign-up screen, and the sign-in code changed.
-  const edited = { ...files, 'harbor-api/src/auth.service.ts': files['harbor-api/src/auth.service.ts'].replace("import { OktaAuth } from '@okta/okta-auth-js';", "import { Auth } from './auth';") };
+  const edited = { ...files, 'fernway-api/src/auth.service.ts': files['fernway-api/src/auth.service.ts'].replace("import { OktaAuth } from '@okta/okta-auth-js';", "import { Auth } from './auth';") };
   const g2 = structuredClone(GRAPH);
-  g2.files.push({ p: 'harbor-web/app/signup/page.tsx', s: [sym('SignUpPage', 'default', 1)] });
-  g2.screens.push({ id: 'screen:web:/signup', url: '/signup', file: 'harbor-web/app/signup/page.tsx', app: 'web', name: 'Sign up' });
+  g2.files.push({ p: 'fernway-web/app/signup/page.tsx', s: [sym('SignUpPage', 'default', 1)] });
+  g2.screens.push({ id: 'screen:web:/signup', url: '/signup', file: 'fernway-web/app/signup/page.tsx', app: 'web', name: 'Sign up' });
   g2.links = g2.links.filter((l) => l.b !== 'n:okta');
   const next = F.prepare(root(edited), g2, store);
   const whys = next.todo.entries.map((e) => e.why);
@@ -480,24 +480,24 @@ test('a stored map with duplicate journeys is cleaned on the next build, with no
   // and once more from the form's entry with one step fewer.
   const one = store.flows[0];
   store.flows = [0, 1, 2, 3, 4].map((n) => ({ ...structuredClone(one), id: n ? `sign-in-${n + 1}` : 'sign-in' }));
-  store.flows.push({ ...structuredClone(one), id: 'a-sign-in', title: 'A sign in', entry: 'part:harbor-web/components/LoginForm.tsx#LoginForm', steps: structuredClone(one.steps).slice(1) });
+  store.flows.push({ ...structuredClone(one), id: 'a-sign-in', title: 'A sign in', entry: 'part:fernway-web/components/LoginForm.tsx#LoginForm', steps: structuredClone(one.steps).slice(1) });
   const again = F.prepare(root(), GRAPH, store);
   assert.equal(again.todo, null, JSON.stringify(again.report));
   assert.equal(again.store.flows.length, 1);
   assert.deepEqual([again.store.flows[0].id, again.store.flows[0].title, again.store.flows[0].steps.length], ['sign-in', 'Sign in', 6]);
-  assert.deepEqual(again.store.flows[0].from, ['part:harbor-web/components/LoginForm.tsx#LoginForm', 'screen:web:/login']);
+  assert.deepEqual(again.store.flows[0].from, ['part:fernway-web/components/LoginForm.tsx#LoginForm', 'screen:web:/login']);
   assert.equal(again.report.merged, 5);
   assert.equal(again.flows.length, 1);
 });
 
 test('a journey from a catch-all route now split by type names the screens whose trace retires it', () => {
-  const route = 'harbor-web/app/[...slug]/page.tsx';
-  const dir = root({ [route]: 'export default function Page() {\n  return <Resolve />;\n}\n', 'harbor-web/components/EventPage.tsx': 'export function EventPage() {\n  return <form />;\n}\n', 'harbor-web/app/api/events/route.ts': 'export async function POST() {}\n' });
+  const route = 'fernway-web/app/[...slug]/page.tsx';
+  const dir = root({ [route]: 'export default function Page() {\n  return <Resolve />;\n}\n', 'fernway-web/components/EventPage.tsx': 'export function EventPage() {\n  return <form />;\n}\n', 'fernway-web/app/api/events/route.ts': 'export async function POST() {}\n' });
   const ev = (file, line, token) => ({ file, line, token });
   const list = [
     { id: 'S1', kind: 'screen', key: 'screen:web:/[...slug]', view: 'f:' + route, file: route, evidence: [ev(route, 1, 'export default')] },
-    { id: 'S2', kind: 'screen', key: 'screen:web:/events/(event)', view: 'f:harbor-web/components/EventPage.tsx', file: 'harbor-web/components/EventPage.tsx', evidence: [ev('harbor-web/components/EventPage.tsx', 1, 'EventPage')], focus: ['EventPage'], dispatcher: route },
-    { id: 'R1', kind: 'request', key: 'req:POST /api/events', view: 'r:1', evidence: [ev('harbor-web/app/api/events/route.ts', 1, 'POST')] },
+    { id: 'S2', kind: 'screen', key: 'screen:web:/events/(event)', view: 'f:fernway-web/components/EventPage.tsx', file: 'fernway-web/components/EventPage.tsx', evidence: [ev('fernway-web/components/EventPage.tsx', 1, 'EventPage')], focus: ['EventPage'], dispatcher: route },
+    { id: 'R1', kind: 'request', key: 'req:POST /api/events', view: 'r:1', evidence: [ev('fernway-web/app/api/events/route.ts', 1, 'POST')] },
   ];
   const c = { list, byKey: new Map(list.map((x) => [x.key, x])), edges: new Map() };
   const st = (x) => ({ key: x.key, kind: x.kind, view: x.view, note: 'A step.', evidence: x.evidence, linked: true });
@@ -528,44 +528,44 @@ export async function POST(req) {
 }
 `,
   'library-mobile/src/api/urls.ts': `export const URLS = {
-  book: '/slots/:id/bookings',
-  cancel: '/slots/:id/cancel',
+  reserve: '/products/:id/reservations',
+  cancel: '/products/:id/cancel',
 };
 `,
-  'library-mobile/src/screens/Slotscreen.tsx': `import { URLS } from '../api/urls';
+  'library-mobile/src/screens/Productscreen.tsx': `import { URLS } from '../api/urls';
 import { apiPost } from '../api/client';
 
-export default function Slotscreen() {
-  const book = () => apiPost(URLS.book, {});
-  return <Button onPress={book} />;
+export default function Productscreen() {
+  const reserve = () => apiPost(URLS.reserve, {});
+  return <Button onPress={reserve} />;
 }
 `,
   'library-mobile/src/api/client.ts': `export function apiPost(url, body) {
   return fetch(url, { method: 'POST', body });
 }
 `,
-  'library-mobile/src/state/session.ts': `import { HarborSession } from '@library/session-sdk';
+  'library-mobile/src/state/session.ts': `import { FernwaySession } from '@library/session-sdk';
 
 export async function signIn(email, password) {
-  return HarborSession.login({ email, password });
+  return FernwaySession.login({ email, password });
 }
 `,
-  'library-api/src/bookings.controller.ts': `import { Controller, Post } from '@nestjs/common';
-import { TidesService } from './tides.service';
+  'library-api/src/reservations.controller.ts': `import { Controller, Post } from '@nestjs/common';
+import { ParcelsService } from './parcels.service';
 
-@Controller('slots')
-export class BookingsController {
-  constructor(private readonly tides: TidesService) {}
+@Controller('products')
+export class ReservationsController {
+  constructor(private readonly parcels: ParcelsService) {}
 
-  @Post(':id/bookings')
-  book() {
-    return this.tides.check();
+  @Post(':id/reservations')
+  reserve() {
+    return this.parcels.check();
   }
 }
 `,
-  'library-api/src/tides.service.ts': `export class TidesService {
+  'library-api/src/parcels.service.ts': `export class ParcelsService {
   check() {
-    return fetch(process.env.TIDEWATCH_API_URL + '/now');
+    return fetch(process.env.PARCELWAY_API_URL + '/now');
   }
 }
 `,
@@ -592,28 +592,28 @@ export function JoinDrawer({ step }) {
 };
 const LIBRARY_GRAPH = {
   schema: 'floorplan/graph@1',
-  nodes: [{ id: 'ext-tidewatch', kind: 'external', label: 'Tidewatch', env: ['TIDEWATCH_API_URL', 'TIDEWATCH_MOBILE_API_URL'], evidence: [{ file: 'library-api/src/tides.service.ts', line: 3 }] }],
+  nodes: [{ id: 'ext-parcelway', kind: 'external', label: 'Parcelway', env: ['PARCELWAY_API_URL', 'PARCELWAY_MOBILE_API_URL'], evidence: [{ file: 'library-api/src/parcels.service.ts', line: 3 }] }],
   files: Object.keys(LIBRARY).map((p) => ({ p, s: [] })).map((f) => ({ ...f, s: {
-    'library-mobile/src/screens/Slotscreen.tsx': [sym('Slotscreen', 'default', 4)],
-    'library-api/src/bookings.controller.ts': [sym('BookingsController', 'class', 5)],
-    'library-api/src/tides.service.ts': [sym('TidesService', 'class', 1)],
+    'library-mobile/src/screens/Productscreen.tsx': [sym('Productscreen', 'default', 4)],
+    'library-api/src/reservations.controller.ts': [sym('ReservationsController', 'class', 5)],
+    'library-api/src/parcels.service.ts': [sym('ParcelsService', 'class', 1)],
     'library-web/components/JoinDrawer.tsx': [sym('JoinDrawer', 'function', 4)],
     'library-web/components/SignupForm.tsx': [sym('SignupForm', 'function', 1)],
     'library-web/components/PaymentForm.tsx': [sym('PaymentForm', 'function', 1)],
   }[f.p] || [] })),
   routes: [
     { f: 'library-web/app/api/wing/route.ts', m: 'POST', p: '/api/wing', l: 1, h: 'POST' },
-    { f: 'library-api/src/bookings.controller.ts', m: 'POST', p: '/slots/:id/bookings', l: 8, h: 'book' },
+    { f: 'library-api/src/reservations.controller.ts', m: 'POST', p: '/products/:id/reservations', l: 8, h: 'reserve' },
   ],
   links: [
-    { a: 'f:library-mobile/src/screens/Slotscreen.tsx', b: 'f:library-mobile/src/api/urls.ts', k: 'import', names: ['URLS'] },
-    { a: 'f:library-mobile/src/screens/Slotscreen.tsx', b: 'f:library-mobile/src/api/client.ts', k: 'import', names: ['apiPost'] },
-    { a: 'f:library-api/src/bookings.controller.ts', b: 'f:library-api/src/tides.service.ts', k: 'import', names: ['TidesService'] },
-    { a: 'f:library-api/src/tides.service.ts', b: 'n:ext-tidewatch', k: 'http', labels: ['TIDEWATCH_API_URL'] },
+    { a: 'f:library-mobile/src/screens/Productscreen.tsx', b: 'f:library-mobile/src/api/urls.ts', k: 'import', names: ['URLS'] },
+    { a: 'f:library-mobile/src/screens/Productscreen.tsx', b: 'f:library-mobile/src/api/client.ts', k: 'import', names: ['apiPost'] },
+    { a: 'f:library-api/src/reservations.controller.ts', b: 'f:library-api/src/parcels.service.ts', k: 'import', names: ['ParcelsService'] },
+    { a: 'f:library-api/src/parcels.service.ts', b: 'n:ext-parcelway', k: 'http', labels: ['PARCELWAY_API_URL'] },
     { a: 'f:library-web/components/JoinDrawer.tsx', b: 'f:library-web/components/SignupForm.tsx', k: 'import', names: ['SignupForm'] },
     { a: 'f:library-web/components/JoinDrawer.tsx', b: 'f:library-web/components/PaymentForm.tsx', k: 'import', names: ['PaymentForm'] },
   ],
-  screens: [{ id: 'screen:mobile:/(Stack)/Slot', url: '/(Stack)/Slot', file: 'library-mobile/src/screens/Slotscreen.tsx', app: 'mobile', name: 'Slot' }],
+  screens: [{ id: 'screen:mobile:/(Stack)/Product', url: '/(Stack)/Product', file: 'library-mobile/src/screens/Productscreen.tsx', app: 'mobile', name: 'Product' }],
 };
 
 test('second-round closers: split services, direct and URL-map calls, SDK calls, route methods, drawers', () => {
@@ -621,20 +621,20 @@ test('second-round closers: split services, direct and URL-map calls, SDK calls,
   const read = F.reader(dir);
   const c = F.candidates(LIBRARY_GRAPH, read);
   // The service is named by the API its code reads, cited there.
-  const tide = by(c, 'n:ext-tidewatch#TIDEWATCH_API_URL');
-  assert.ok(tide, JSON.stringify(c.list.map((x) => x.key)));
-  assert.equal(tide.view, 'n:ext-tidewatch');
-  assert.deepEqual(tide.evidence[0], { file: 'library-api/src/tides.service.ts', line: 3, token: 'TIDEWATCH_API_URL' });
+  const parcel = by(c, 'n:ext-parcelway#PARCELWAY_API_URL');
+  assert.ok(parcel, JSON.stringify(c.list.map((x) => x.key)));
+  assert.equal(parcel.view, 'n:ext-parcelway');
+  assert.deepEqual(parcel.evidence[0], { file: 'library-api/src/parcels.service.ts', line: 3, token: 'PARCELWAY_API_URL' });
   // A call through an object of paths: cited at the path, used by the screen.
-  const book = by(c, 'req:POST /slots/:p/bookings');
-  assert.equal(book.evidence[0].file, 'library-mobile/src/api/urls.ts');
-  assert.ok(leads(c, by(c, 'screen:mobile:/(Stack)/Slot'), book));
-  assert.ok(leads(c, book, tide));
+  const reserve = by(c, 'req:POST /products/:p/reservations');
+  assert.equal(reserve.evidence[0].file, 'library-mobile/src/api/urls.ts');
+  assert.ok(leads(c, by(c, 'screen:mobile:/(Stack)/Product'), reserve));
+  assert.ok(leads(c, reserve, parcel));
   // A direct fetch to a Next route, whose handler is its exported method.
   const wing = by(c, 'req:POST /api/wing');
   assert.deepEqual(wing.evidence[1], { file: 'library-web/app/api/wing/route.ts', line: 3, token: 'export async function POST' });
   // A call through an SDK, to the service behind its package.
-  const login = by(c, 'req:SDK sdk:HarborSession.login');
+  const login = by(c, 'req:SDK sdk:FernwaySession.login');
   assert.ok(login && leads(c, login, by(c, 'pkg:@library/session-sdk')));
   // A drawer no page imports is a screen, with its forms as steps cited
   // where they are declared.

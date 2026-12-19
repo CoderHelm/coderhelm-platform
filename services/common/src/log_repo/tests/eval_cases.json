@@ -327,20 +327,20 @@
   },
   {
     "name": "saved api repo, lines really from the web site, run worked in web",
-    "log_group": "/ecs/prod-harbor-api-worker",
+    "log_group": "/ecs/prod-fernway-api-worker",
     "repos": [
-      "acme/harbor-api-worker",
-      "acme/harbor-site",
+      "acme/fernway-api-worker",
+      "acme/fernway-site",
       "acme/infra"
     ],
-    "saved": "acme/harbor-api-worker",
+    "saved": "acme/fernway-api-worker",
     "samples": [
       {
-        "log_group": "/ecs/prod-harbor-site",
+        "log_group": "/ecs/prod-fernway-site",
         "message": "Failed to update prerender cache for /menu Error: ENOSPC: no space left on device, write at .next/server/app/menu.html"
       },
       {
-        "log_group": "/ecs/prod-harbor-site",
+        "log_group": "/ecs/prod-fernway-site",
         "message": "Failed to update prerender cache for /menu Error: ENOSPC: no space left on device, write at .next/server/app/menu.html"
       }
     ],
@@ -349,27 +349,27 @@
     },
     "past": [
       {
-        "repo": "acme/harbor-api-worker",
+        "repo": "acme/fernway-api-worker",
         "merged": false,
-        "ran_in": "acme/harbor-site"
+        "ran_in": "acme/fernway-site"
       }
     ],
-    "expect": "acme/harbor-site",
+    "expect": "acme/fernway-site",
     "min": "low",
     "max": "medium",
-    "decoy": "acme/harbor-api-worker"
+    "decoy": "acme/fernway-api-worker"
   },
   {
     "name": "saved api repo, lines from the web site's log group (its image source)",
-    "log_group": "/ecs/prod-harbor-api-worker",
+    "log_group": "/ecs/prod-fernway-api-worker",
     "repos": [
-      "acme/harbor-api-worker",
-      "acme/harbor-site"
+      "acme/fernway-api-worker",
+      "acme/fernway-site"
     ],
-    "saved": "acme/harbor-api-worker",
+    "saved": "acme/fernway-api-worker",
     "samples": [
       {
-        "log_group": "/ecs/prod-harbor-site",
+        "log_group": "/ecs/prod-fernway-site",
         "message": "Failed to update prerender cache for /menu Error: ENOSPC: no space left on device, write at .next/server/app/menu.html"
       }
     ],
@@ -378,18 +378,18 @@
       "ecs": [
         {
           "cluster": "prod",
-          "service": "harbor-site",
-          "task_definition": "td/harbor-site:88",
-          "family": "harbor-site",
+          "service": "fernway-site",
+          "task_definition": "td/fernway-site:88",
+          "family": "fernway-site",
           "labels": {
-            "org.opencontainers.image.source": "https://github.com/acme/harbor-site"
+            "org.opencontainers.image.source": "https://github.com/acme/fernway-site"
           }
         }
       ]
     },
-    "expect": "acme/harbor-site",
+    "expect": "acme/fernway-site",
     "min": "medium",
     "max": "medium",
-    "decoy": "acme/harbor-api-worker"
+    "decoy": "acme/fernway-api-worker"
   }
 ]

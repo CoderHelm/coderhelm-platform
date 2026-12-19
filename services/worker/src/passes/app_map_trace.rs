@@ -2559,11 +2559,11 @@ mod tests {
     fn snapshot() -> Snapshot {
         let mut files = BTreeMap::new();
         files.insert(
-            "harbor-web/app/login/page.tsx".to_string(),
+            "fernway-web/app/login/page.tsx".to_string(),
             b"import { signIn } from '../lib/session';\n\nexport default function LoginPage() {\n  return <form onSubmit={() => signIn()} />;\n}\n".to_vec(),
         );
         files.insert(
-            "harbor-web/lib/session.ts".to_string(),
+            "fernway-web/lib/session.ts".to_string(),
             b"export async function signIn() {\n  await fetch('/api/session', { method: 'POST' });\n}\n".to_vec(),
         );
         Snapshot { files }
@@ -3002,42 +3002,42 @@ mod tests {
     fn a_trace_keeps_only_steps_whose_line_holds_their_token() {
         let s = snapshot();
         let ok = json!({"title": "Sign in", "steps": [
-            {"kind": "screen", "file": "harbor-web/app/login/page.tsx", "line": 2, "token": "LoginPage", "note": "The sign-in page."},
-            {"kind": "call", "file": "harbor-web/lib/session.ts", "line": 2, "token": "/api/session", "note": "Posts the session."},
+            {"kind": "screen", "file": "fernway-web/app/login/page.tsx", "line": 2, "token": "LoginPage", "note": "The sign-in page."},
+            {"kind": "call", "file": "fernway-web/lib/session.ts", "line": 2, "token": "/api/session", "note": "Posts the session."},
         ]});
         let j = check_journey(&s, &ok, None).unwrap();
         // The line moves onto the token.
         assert_eq!(j["steps"][0]["line"], 3);
         let bad = json!({"title": "Sign in", "steps": [
-            {"kind": "screen", "file": "harbor-web/app/login/page.tsx", "line": 3, "token": "LoginPage", "note": ""},
-            {"kind": "call", "file": "harbor-web/lib/session.ts", "line": 2, "token": "/api/sessions/new", "note": ""},
-            {"kind": "handler", "file": "harbor-api/src/session.ts", "line": 1, "token": "POST", "note": ""},
+            {"kind": "screen", "file": "fernway-web/app/login/page.tsx", "line": 3, "token": "LoginPage", "note": ""},
+            {"kind": "call", "file": "fernway-web/lib/session.ts", "line": 2, "token": "/api/sessions/new", "note": ""},
+            {"kind": "handler", "file": "fernway-api/src/session.ts", "line": 1, "token": "POST", "note": ""},
         ]});
         let p = check_journey(&s, &bad, None).unwrap_err();
         assert_eq!(p.len(), 2);
-        assert!(p[0].starts_with("step 2: harbor-web/lib/session.ts:2 doesn't hold"));
-        assert!(p[1].starts_with("step 3: there is no file harbor-api/src/session.ts"));
+        assert!(p[0].starts_with("step 2: fernway-web/lib/session.ts:2 doesn't hold"));
+        assert!(p[1].starts_with("step 3: there is no file fernway-api/src/session.ts"));
     }
 
     #[test]
     fn traced_steps_land_on_map_nodes_and_evidence_orders_them() {
         let todo = json!({"table": {
-            "S1": {"key": "screen:web:/login", "kind": "screen", "view": "f:harbor-web/app/login/page.tsx", "label": "web /login", "next": ["R1", "R2"],
-                   "evidence": [{"file": "harbor-web/app/login/page.tsx", "line": 3, "token": "LoginPage"}]},
+            "S1": {"key": "screen:web:/login", "kind": "screen", "view": "f:fernway-web/app/login/page.tsx", "label": "web /login", "next": ["R1", "R2"],
+                   "evidence": [{"file": "fernway-web/app/login/page.tsx", "line": 3, "token": "LoginPage"}]},
             "R1": {"key": "req:GET /csrf", "kind": "request", "view": "r:1", "label": "GET /csrf", "next": [],
-                   "evidence": [{"file": "harbor-web/lib/csrf.ts", "line": 1, "token": "/csrf"}]},
+                   "evidence": [{"file": "fernway-web/lib/csrf.ts", "line": 1, "token": "/csrf"}]},
             "R2": {"key": "req:POST /api/session", "kind": "request", "view": "r:2", "label": "POST /api/session", "next": [],
-                   "evidence": [{"file": "harbor-web/lib/session.ts", "line": 2, "token": "/api/session"}]},
+                   "evidence": [{"file": "fernway-web/lib/session.ts", "line": 2, "token": "/api/session"}]},
         }});
         let entry =
             json!({"id": "S1", "key": "screen:web:/login", "family": "sign-in", "app": "web"});
         // The trace puts the session post before the token fetch, and adds a
         // step the map has no node for.
         let journey = json!({"title": "Sign in", "steps": [
-            {"kind": "screen", "file": "harbor-web/app/login/page.tsx", "line": 3, "token": "LoginPage", "note": "a"},
-            {"kind": "call", "file": "harbor-web/lib/session.ts", "line": 2, "token": "/api/session", "note": "b"},
-            {"kind": "outside", "file": "harbor-api/src/okta.ts", "line": 4, "token": "OKTA_URL", "note": "c"},
-            {"kind": "call", "file": "harbor-web/lib/csrf.ts", "line": 1, "token": "/csrf", "note": "d"},
+            {"kind": "screen", "file": "fernway-web/app/login/page.tsx", "line": 3, "token": "LoginPage", "note": "a"},
+            {"kind": "call", "file": "fernway-web/lib/session.ts", "line": 2, "token": "/api/session", "note": "b"},
+            {"kind": "outside", "file": "fernway-api/src/okta.ts", "line": 4, "token": "OKTA_URL", "note": "c"},
+            {"kind": "call", "file": "fernway-web/lib/csrf.ts", "line": 1, "token": "/csrf", "note": "d"},
         ]});
         let (flow, conflicts) = to_flow(&journey, &entry, &todo, true);
         let keys: Vec<&str> = flow["steps"]
@@ -3052,7 +3052,7 @@ mod tests {
             [
                 "screen:web:/login",
                 "req:GET /csrf",
-                "code:harbor-api/src/okta.ts#OKTA_URL",
+                "code:fernway-api/src/okta.ts#OKTA_URL",
                 "req:POST /api/session"
             ]
         );
@@ -3180,11 +3180,11 @@ mod tests {
             }
         ));
         let mut unread = json!({});
-        note_unread(&mut unread, "harbor/harbor-etl", &fail, now);
-        let until = unread["harbor/harbor-etl"]["until"].as_i64().unwrap();
+        note_unread(&mut unread, "fernway/fernway-etl", &fail, now);
+        let until = unread["fernway/fernway-etl"]["until"].as_i64().unwrap();
         assert!(until > now + 1_800, "after GitHub's reset");
-        assert!(!readable_now(&unread, "harbor/harbor-etl", now + 1_800));
-        assert!(readable_now(&unread, "harbor/harbor-etl", until));
+        assert!(!readable_now(&unread, "fernway/fernway-etl", now + 1_800));
+        assert!(readable_now(&unread, "fernway/fernway-etl", until));
         // The resume for the entries waiting on it is at that time, not sooner.
         let p = PassEnd {
             retry_at: vec![until],
@@ -3272,41 +3272,41 @@ mod tests {
     #[test]
     fn an_entry_waits_only_on_the_repositories_its_journey_reads() {
         let repo_of: BTreeMap<String, String> = [
-            ("harbor-web", "o/harbor-web"),
-            ("harbor-api", "o/harbor-api"),
-            ("harbor-etl", "o/harbor-etl"),
+            ("fernway-web", "o/fernway-web"),
+            ("fernway-api", "o/fernway-api"),
+            ("fernway-etl", "o/fernway-etl"),
         ]
         .into_iter()
         .map(|(a, b)| (a.to_string(), b.to_string()))
         .collect();
         // An older todo with no files: the table's rows the entry leads to.
         let todo = json!({
-            "entries": [{"id": "S1", "key": "screen:web:/login"}, {"id": "S2", "key": "screen:web:/export", "files": ["harbor-web/app/export.tsx", "harbor-etl/jobs/export.py"]}],
-            "table": {"S1": {"evidence": [{"file": "harbor-web/app/login.tsx"}], "next": ["R1"]}, "R1": {"evidence": [{"file": "harbor-api/src/auth.ts"}], "next": ["S1"]}},
+            "entries": [{"id": "S1", "key": "screen:web:/login"}, {"id": "S2", "key": "screen:web:/export", "files": ["fernway-web/app/export.tsx", "fernway-etl/jobs/export.py"]}],
+            "table": {"S1": {"evidence": [{"file": "fernway-web/app/login.tsx"}], "next": ["R1"]}, "R1": {"evidence": [{"file": "fernway-api/src/auth.ts"}], "next": ["S1"]}},
         });
         let e = |i: usize| todo["entries"][i].clone();
         assert_eq!(
             entry_repos(&todo, &e(0), &repo_of)
                 .into_iter()
                 .collect::<Vec<_>>(),
-            ["o/harbor-api", "o/harbor-web"]
+            ["o/fernway-api", "o/fernway-web"]
         );
         assert_eq!(
             entry_repos(&todo, &e(1), &repo_of)
                 .into_iter()
                 .collect::<Vec<_>>(),
-            ["o/harbor-etl", "o/harbor-web"]
+            ["o/fernway-etl", "o/fernway-web"]
         );
         let mut unread = json!({});
         note_unread(
             &mut unread,
-            "o/harbor-etl",
+            "o/fernway-etl",
             &RepoFail::Failed { why: "404".into() },
             100,
         );
         let (ready, wait) = split_ready(&todo, &repo_of, &unread, 100);
         assert_eq!(ready.len(), 1);
-        assert_eq!(wait[0].1, "o/harbor-etl");
+        assert_eq!(wait[0].1, "o/fernway-etl");
         assert_eq!(waiting_repos(&unread, 100).len(), 1);
         assert!(waiting_repos(&unread, 100 + REPO_RETRY_SECS).is_empty());
     }

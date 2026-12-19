@@ -2,7 +2,7 @@
 // outside services, calls through wrappers and GraphQL, infra to code (Terraform,
 // CloudFormation/SAM, Serverless, CDK, deploy workflows), webhooks, data links and screens
 // (React Navigation, Expo Router at its real root, Sanity, screens a dynamic route dispatches to, Flutter, Android,
-// iOS). The driver test (driver.test.mjs) runs them all on the harbor fixture.
+// iOS). The driver test (driver.test.mjs) runs them all on the fernway fixture.
 //
 //   node --test services/worker/floorplan/coderhelm.test.mjs
 import test from 'node:test';
@@ -15,7 +15,7 @@ import { loadFloorplan } from './coderhelm/lib/fp.mjs';
 import { escapeRe } from './coderhelm/lib/text.mjs';
 import { yaml } from './coderhelm/lib/fp.mjs';
 import { guardYaml, YAML_MAX_BYTES } from './coderhelm/yaml-guard.mjs';
-import { findServices } from './coderhelm/externals.mjs';
+import { findServices, CATALOG } from './coderhelm/externals.mjs';
 import { findCalls } from './coderhelm/calls.mjs';
 import * as infra from './coderhelm/infra/join.mjs';
 import { webhooks, dataLinks } from './coderhelm/hooks.mjs';
@@ -63,6 +63,25 @@ test('outside services: catalog packages, SDK clients, env families, and no boxe
   assert.deepEqual(otherHosts.map((h) => h.host), ['example-assets.io']);
 });
 
+test('outside services: booking and scheduling vendors across industries, by package, host and env', () => {
+  const root = tree({
+    'shop/package.json': JSON.stringify({ dependencies: { '@duffel/api': '3.0.0', nylas: '7.0.0', '@calcom/embed-react': '1.5.0' } }),
+    'shop/src/tables.ts': "export const t = () => fetch('https://platform.opentable.com/sync/v2/availability');\n",
+    'shop/src/rooms.ts': "export const r = () => fetch('https://api.cloudbeds.com/api/v1.2/getRooms');\n",
+    'shop/src/visits.ts': "export const v = () => fetch('https://api.zocdoc.com/v1/appointments');\n",
+    'shop/src/stays.ts': "export const s = () => fetch('https://distribution-xml.booking.com/json/bookings');\n",
+    'shop/src/salon.ts': 'const base = process.env.VAGARO_API_URL;\nexport const a = () => fetch(`${base}/appointments`);\n',
+    'shop/src/meet.ts': 'const base = process.env.CALENDLY_API_URL;\nexport const m = () => fetch(`${base}/scheduled_events`);\n',
+    'shop/src/tickets.ts': 'const base = process.env.TICKET_TAILOR_API_URL;\nexport const e = () => fetch(`${base}/v1/events`);\n',
+  });
+  const { services } = findServices(root, ['shop']);
+  for (const v of ['duffel', 'nylas', 'cal.com']) assert.equal(services[v]?.how, 'catalog', v);
+  for (const v of ['opentable', 'cloudbeds', 'zocdoc', 'booking.com', 'vagaro', 'calendly', 'ticket-tailor']) assert.ok(services[v], v);
+  for (const v of ['duffel', 'opentable', 'cloudbeds', 'zocdoc', 'vagaro', 'calendly', 'ticket-tailor']) assert.equal(CATALOG[v][3], 'booking', v);
+  assert.ok(Object.values(CATALOG).filter((e) => e[3] === 'booking').length >= 25);
+  assert.ok(!Object.keys(services).some((k) => k.startsWith('env:')), Object.keys(services).join(', '));
+});
+
 test('calls: URL maps, wrappers of wrappers, a wrapper passed as a value, Nest proxies and GraphQL', () => {
   const root = tree({
     'web/src/urls.ts': "export const accountUrlMap = {\n  profile: '/members/profile',\n  cards: '/members/cards',\n};\n",
@@ -92,12 +111,12 @@ test('calls: URL maps, wrappers of wrappers, a wrapper passed as a value, Nest p
 
 test('Terraform: module outputs, CloudFront origins, triggers, placeholder code joined through the deploy workflow', () => {
   const root = tree({
-    'infra/envs/prod/main.tf': 'module "thumbs" {\n  source = "../../modules/thumbs"\n  env    = "prod"\n}\nmodule "cdn" {\n  source = "../../modules/cdn"\n  origin = module.thumbs.url_domain\n  alias  = "img.example-harbor.dev"\n}\n',
+    'infra/envs/prod/main.tf': 'module "thumbs" {\n  source = "../../modules/thumbs"\n  env    = "prod"\n}\nmodule "cdn" {\n  source = "../../modules/cdn"\n  origin = module.thumbs.url_domain\n  alias  = "img.example-fernway.dev"\n}\n',
     'infra/modules/thumbs/main.tf': 'variable "env" {}\nresource "aws_lambda_function" "thumb" {\n  function_name = "${var.env}-thumbs"\n  filename      = "placeholder.zip"\n  handler       = "index.handler"\n  lifecycle {\n    ignore_changes = [filename, source_code_hash]\n  }\n}\nresource "aws_lambda_function_url" "thumb" {\n  function_name      = aws_lambda_function.thumb.function_name\n  authorization_type = "NONE"\n}\nresource "aws_cloudwatch_event_rule" "nightly" {\n  schedule_expression = "rate(1 day)"\n}\nresource "aws_cloudwatch_event_target" "nightly" {\n  rule = aws_cloudwatch_event_rule.nightly.name\n  arn  = aws_lambda_function.thumb.arn\n}\n',
     'infra/modules/thumbs/outputs.tf': 'output "url_domain" {\n  value = aws_lambda_function_url.thumb.function_url\n}\n',
     'infra/modules/cdn/main.tf': 'variable "origin" {}\nvariable "alias" {}\nresource "aws_cloudfront_distribution" "this" {\n  aliases = [var.alias]\n  origin {\n    domain_name = var.origin\n    origin_id   = "o"\n  }\n}\n',
     'app/lambdas/thumbs/index.mjs': 'export const handler = async () => ({ statusCode: 200 });\n',
-    'app/src/image.ts': "export const src = (p: string) => `https://img.example-harbor.dev/${p}`;\n",
+    'app/src/image.ts': "export const src = (p: string) => `https://img.example-fernway.dev/${p}`;\n",
     'app/.github/workflows/thumbs.yml': 'on:\n  push:\n    paths: ["lambdas/thumbs/**"]\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          cd lambdas/thumbs\n          zip -r f.zip .\n          aws lambda update-function-code --function-name prod-thumbs --zip-file fileb://f.zip\n',
   });
   const o = infra.analyse(root);
@@ -107,7 +126,7 @@ test('Terraform: module outputs, CloudFront origins, triggers, placeholder code 
   assert.deepEqual(via('function_url').map((e) => e.b), [unit]);
   assert.deepEqual(via('eventbridge_target').map((e) => e.b), [unit]);
   const origin = via('cloudfront_origin')[0];
-  assert.deepEqual([origin.a, origin.b, origin.how], ['domain:img.example-harbor.dev', unit, 'exact']);
+  assert.deepEqual([origin.a, origin.b, origin.how], ['domain:img.example-fernway.dev', unit, 'exact']);
   const deploy = via('deploy_workflow')[0];
   // the name is exact, the folder comes from a `cd` in a step with no working-directory: inferred
   assert.deepEqual([deploy.a, deploy.b, deploy.how], ['f:app/lambdas/thumbs/index.mjs', unit, 'inferred']);
@@ -176,14 +195,14 @@ test('webhooks are named from the vendor beside the hook word; data links join E
   const root = tree({
     'api/src/hooks.ts': "// verifies the stripe-signature header\nexport const h = (req) => stripe.webhooks.constructEvent(req.body, req.headers['stripe-signature'], 'whsec');\n",
     'api/src/events.ts': 'export const list = () => [];\n',
-    'api/src/slot.entity.ts': "@Entity('slot')\nexport class Slot {}\n",
-    'etl/dags/load.py': 'def run(h):\n    h.run("INSERT INTO slot (id) VALUES (1)")\n    h.run("SELECT * FROM slot")\n',
+    'api/src/product.entity.ts': "@Entity('product')\nexport class Product {}\n",
+    'etl/dags/load.py': 'def run(h):\n    h.run("INSERT INTO product (id) VALUES (1)")\n    h.run("SELECT * FROM product")\n',
   });
   const routes = [{ m: 'POST', p: '/webhooks/stripe', f: 'api/src/hooks.ts', l: 2 }, { m: 'POST', p: '/api/events', f: 'api/src/events.ts' }, { m: 'GET', p: '/webhooks/stripe/status', f: 'api/src/hooks.ts' }];
   const w = webhooks(root, routes, {});
   assert.deepEqual(w.map((x) => [x.vendor, x.route, x.signature]), [['stripe', 0, true]]);
   const d = dataLinks(root, ['api', 'etl']);
-  assert.deepEqual(d.links.map((l) => [l.file, l.entity, l.mode, l.table]), [['etl/dags/load.py', 'api/src/slot.entity.ts', 'write', 'slot']]);
+  assert.deepEqual(d.links.map((l) => [l.file, l.entity, l.mode, l.table]), [['etl/dags/load.py', 'api/src/product.entity.ts', 'write', 'product']]);
 });
 
 test('screens: React Navigation gates, Expo Router at its real root, Sanity, dispatched screens, Flutter, Android, iOS', () => {
@@ -253,13 +272,13 @@ test('dispatch: an object map in a catch-all, its renderers followed through imp
   const root = tree({
     'app/[...path]/page.tsx': [
       "import { resolveAddress } from '../../lib/resolve';",
-      "import { TideRenderer } from '../../lib/renderers';",
+      "import { ParcelRenderer } from '../../lib/renderers';",
       "import * as R from '../../lib/more';",
       "import dynamic from 'next/dynamic';",
       "const Gallery = dynamic(() => import('../../components/Gallery'));",
       "const views = {",
-      "  tide: TideRenderer,",
-      "  'harbour-office': R.HarbourOfficeView,",
+      "  parcel: ParcelRenderer,",
+      "  'fernway-office': R.FernwayOfficeView,",
       "  gallery: Gallery,",
       "  notice: (p) => <Notice {...p} />,",
       "} satisfies Record<ViewType, unknown>;",
@@ -270,25 +289,25 @@ test('dispatch: an object map in a catch-all, its renderers followed through imp
       "  return <View hit={hit} />;",
       "}",
     ].join('\n'),
-    'lib/resolve.ts': "export async function resolveAddress(parts) { return { type: 'tide' }; }\n",
-    'lib/renderers.ts': "export { TideRenderer } from './tide/TideRenderer';\nexport * from './office';\n",
-    'lib/tide/TideRenderer.tsx': "\n\nexport function TideRenderer() {\n  return <p>tide</p>;\n}\n",
-    'lib/office.tsx': 'export const HarbourOfficeView = () => null;\n',
-    'lib/more.ts': "export { HarbourOfficeView } from './office';\n",
+    'lib/resolve.ts': "export async function resolveAddress(parts) { return { type: 'parcel' }; }\n",
+    'lib/renderers.ts': "export { ParcelRenderer } from './parcel/ParcelRenderer';\nexport * from './office';\n",
+    'lib/parcel/ParcelRenderer.tsx': "\n\nexport function ParcelRenderer() {\n  return <p>parcel</p>;\n}\n",
+    'lib/office.tsx': 'export const FernwayOfficeView = () => null;\n',
+    'lib/more.ts': "export { FernwayOfficeView } from './office';\n",
     'components/Gallery.tsx': '\nexport default function Gallery() { return null; }\n',
   });
   const d = only(DISPATCH.detect(root), 'app/[...path]/page.tsx');
   assert.equal(d.route, '/*');
   const t = byType(d);
-  assert.deepEqual(Object.keys(t).sort(), ['gallery', 'harbour-office', 'notice', 'tide']);
-  assert.deepEqual([t.tide.file, t.tide.line, t.tide.renderer, t.tide.name], ['lib/tide/TideRenderer.tsx', 3, 'TideRenderer', 'Tide page']);
-  assert.deepEqual([t['harbour-office'].file, t['harbour-office'].renderer, t['harbour-office'].name], ['lib/office.tsx', 'HarbourOfficeView', 'Harbour office']);
+  assert.deepEqual(Object.keys(t).sort(), ['fernway-office', 'gallery', 'notice', 'parcel']);
+  assert.deepEqual([t.parcel.file, t.parcel.line, t.parcel.renderer, t.parcel.name], ['lib/parcel/ParcelRenderer.tsx', 3, 'ParcelRenderer', 'Parcel page']);
+  assert.deepEqual([t['fernway-office'].file, t['fernway-office'].renderer, t['fernway-office'].name], ['lib/office.tsx', 'FernwayOfficeView', 'Fernway office']);
   assert.deepEqual([t.gallery.file, t.gallery.line, t.gallery.renderer], ['components/Gallery.tsx', 2, 'Gallery']);
   assert.deepEqual([t.notice.file, t.notice.renderer], ['app/[...path]/page.tsx', 'Notice']);
   // with no URL in the code, the catch-all's own pattern with the type named
-  assert.equal(t.tide.url, '/(tide)/*');
-  assert.equal(t.tide.urlFrom, null);
-  assert.deepEqual([t.tide.table.file, t.tide.table.how], ['app/[...path]/page.tsx', 'object']);
+  assert.equal(t.parcel.url, '/(parcel)/*');
+  assert.equal(t.parcel.urlFrom, null);
+  assert.deepEqual([t.parcel.table.file, t.parcel.table.how], ['app/[...path]/page.tsx', 'object']);
 });
 
 test('dispatch: a switch on the type (with fall-through cases) and an if chain, in a component the route renders', () => {
@@ -296,25 +315,25 @@ test('dispatch: a switch on the type (with fall-through cases) and an if chain, 
     'pages/[...slug].tsx': "import { Router } from '../components/Router';\nexport default function P(props) { return <Router {...props} />; }\n",
     'components/Router.tsx': [
       "import { Shelf } from './Shelf';",
-      "import { Crew, CrewList } from './Crew';",
+      "import { Brand, BrandList } from './Brand';",
       "export function Router({ entry }) {",
       "  switch (entry.kind) {",
       "    case 'shelf':",
       "      return <Shelf entry={entry} />;",
-      "    case 'crew':",
+      "    case 'brand':",
       "    case 'writer':",
-      "      return <Crew entry={entry} />;",
-      "    case KINDS.CREW_LIST: {",
-      "      return <CrewList />;",
+      "      return <Brand entry={entry} />;",
+      "    case KINDS.BRAND_LIST: {",
+      "      return <BrandList />;",
       "    }",
       "    default:",
       "      return null;",
       "  }",
       "}",
-      "const KINDS = { CREW_LIST: 'crew-list' };",
+      "const KINDS = { BRAND_LIST: 'brand-list' };",
     ].join('\n'),
     'components/Shelf.tsx': 'export function Shelf() { return null; }\n',
-    'components/Crew.tsx': 'export function Crew() { return null; }\nexport function CrewList() { return null; }\n',
+    'components/Brand.tsx': 'export function Brand() { return null; }\nexport function BrandList() { return null; }\n',
     'routes/$.tsx': "import { Lamp } from '../ui/Lamp';\nimport { Poster } from '../ui/Poster';\nexport default function Splat({ data }) {\n  if (data.template === 'lamp') return <Lamp />;\n  if (data.template === 'poster') {\n    return <Poster />;\n  }\n  return null;\n}\n",
     'ui/Lamp.tsx': 'export function Lamp() { return null; }\n',
     'ui/Poster.tsx': 'export function Poster() { return null; }\n',
@@ -322,11 +341,11 @@ test('dispatch: a switch on the type (with fall-through cases) and an if chain, 
   });
   const r = DISPATCH.detect(root);
   const sw = byType(only(r, 'pages/[...slug].tsx'));
-  assert.deepEqual(Object.keys(sw).sort(), ['crew', 'crew-list', 'shelf', 'writer']);
+  assert.deepEqual(Object.keys(sw).sort(), ['brand', 'brand-list', 'shelf', 'writer']);
   assert.deepEqual([sw.shelf.file, sw.shelf.renderer, sw.shelf.table.how], ['components/Shelf.tsx', 'Shelf', 'switch']);
   // two types one renderer draws are named by their types
-  assert.deepEqual([sw.crew.name, sw.writer.name, sw.crew.renderer], ['Crew page', 'Writer page', 'Crew']);
-  assert.equal(sw['crew-list'].name, 'Crew list');
+  assert.deepEqual([sw.brand.name, sw.writer.name, sw.brand.renderer], ['Brand page', 'Writer page', 'Brand']);
+  assert.equal(sw['brand-list'].name, 'Brand list');
   // Remix / React Router flat routes: the splat
   const ifs = only(r, 'routes/$.tsx');
   assert.equal(ifs.route, '/*');
@@ -373,11 +392,11 @@ test('dispatch: the pieces on their own (route files, plain names, URL rules)', 
   assert.deepEqual(DISPATCH.routeOf('web/pages/guides/[...slug].vue'), { url: '/guides/*', base: '/guides', last: '*' });
   assert.deepEqual(DISPATCH.routeOf('src/pages/[...path].astro'), { url: '/*', base: '', last: '*' });
   assert.deepEqual(DISPATCH.routeOf('app/routes/docs.$.tsx'), { url: '/docs/*', base: '/docs', last: '*' });
-  assert.deepEqual(DISPATCH.routeOf('app/routes/lockers.$lockerId.tsx'), { url: '/lockers/:lockerId', base: '/lockers', last: ':lockerId' });
+  assert.deepEqual(DISPATCH.routeOf('app/routes/parcels.$parcelId.tsx'), { url: '/parcels/:parcelId', base: '/parcels', last: ':parcelId' });
   assert.equal(DISPATCH.routeOf('web/app/about/page.tsx'), null, 'a static route dispatches nothing');
   assert.equal(DISPATCH.routeOf('web/app/[...slug]/layout.tsx'), null);
   assert.equal(DISPATCH.routeOf('web/app/api/[...route]/route.ts'), null);
-  assert.equal(DISPATCH.plainName('LockerCheckoutRenderer'), 'Locker checkout');
+  assert.equal(DISPATCH.plainName('GiftCardCheckoutRenderer'), 'Gift card checkout');
   assert.equal(DISPATCH.plainName('ShelfRenderer'), 'Shelf page');
   assert.equal(DISPATCH.plainName('ShelvesIndexRenderer'), 'Shelves list');
   assert.equal(DISPATCH.plainName('PageRenderer'), 'Content page');

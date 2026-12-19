@@ -1,0 +1,71 @@
+{
+  "$schema": "floorplan/architecture@1",
+  "project": {
+    "name": "Fernway",
+    "summary": "A website where shoppers reserve a product, and the reservation service that takes the reservation and the payment."
+  },
+  "nodes": [
+    {
+      "id": "web",
+      "label": "Fernway website",
+      "kind": "ui",
+      "summary": "Where shoppers find a product and reserve it.",
+      "paths": [
+        "fernway-web"
+      ]
+    },
+    {
+      "id": "mobile",
+      "label": "Fernway app",
+      "kind": "ui",
+      "summary": "The phone app where shoppers sign in, pick a product and reserve it.",
+      "paths": [
+        "fernway-mobile"
+      ]
+    },
+    {
+      "id": "api",
+      "label": "Reservation service",
+      "kind": "service",
+      "summary": "Takes reservations and charges for them.",
+      "paths": [
+        "fernway-api"
+      ]
+    },
+    {
+      "id": "cloud",
+      "label": "Cloud setup",
+      "kind": "infra",
+      "summary": "The receipts function, its upload bucket, and the nightly product load.",
+      "paths": [
+        "fernway-infra"
+      ]
+    },
+    {
+      "id": "stripe",
+      "label": "Stripe",
+      "kind": "external",
+      "summary": "Card payments.",
+      "packages": [
+        "stripe"
+      ]
+    }
+  ],
+  "tour": [
+    {
+      "node": "web",
+      "title": "Start with the website",
+      "note": "Shoppers pick a product here and reserve it."
+    },
+    {
+      "node": "api",
+      "title": "The reservation service",
+      "note": "It takes the reservation and charges the card."
+    },
+    {
+      "node": "stripe",
+      "title": "Payments",
+      "note": "Card payments go through Stripe."
+    }
+  ]
+}

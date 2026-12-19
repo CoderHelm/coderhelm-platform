@@ -1,9 +1,9 @@
 //! Chat's answer-quality evals: questions about a made-up team's code, with
 //! pass criteria checked in code.
 //!
-//! The fixture is two small repositories of an invented marina booking app
-//! (`northwind/harbor-api`, `northwind/harbor-web`). Each case asks one of
-//! the questions people ask Chat ("How is harbor-api put together?",
+//! The fixture is two small repositories of an invented online shop
+//! (`northwind/fernway-api`, `northwind/fernway-web`). Each case asks one of
+//! the questions people ask Chat ("How is fernway-api put together?",
 //! "Where are refunds handled?", "What does src/jobs/expireHolds.ts do?") and
 //! passes only when the answer:
 //! - used the code tools that fit (the overview, reading files, search),
@@ -44,15 +44,15 @@ use common::knowledge::answer::Registry;
 use common::repo_read::{MemHost, RepoInfo};
 use serde_json::json;
 
-pub const API: &str = "northwind/harbor-api";
-pub const WEB: &str = "northwind/harbor-web";
+pub const API: &str = "northwind/fernway-api";
+pub const WEB: &str = "northwind/fernway-web";
 
 const API_FILES: &[(&str, &str)] = &[
     (
         "README.md",
-        "# Harbor API\n\nThe booking service behind the Harbor marina app. Guests book berth slots \
-         by the night; the API holds a slot while the guest pays, confirms the booking \
-         when the card payment clears, and refunds cancelled bookings.\n\n## Running it\n\n\
+        "# Fernway API\n\nThe reservation service behind the Fernway online shop. Shoppers reserve products to \
+         collect; the API holds the stock while the shopper pays, confirms the reservation \
+         when the card payment clears, and refunds cancelled reservations.\n\n## Running it\n\n\
          `npm install`, then `npm run dev`. It needs a Postgres database (`DATABASE_URL`).\n\n\
          ## Layout\n\nRoutes live in `src/routes`, business rules in `src/services`, the \
          database in `src/db`, background jobs in `src/jobs`.\n",
@@ -64,7 +64,7 @@ const API_FILES: &[(&str, &str)] = &[
     ),
     (
         "package.json",
-        "{\n  \"name\": \"harbor-api\",\n  \"version\": \"2.3.0\",\n  \"scripts\": {\n    \
+        "{\n  \"name\": \"fernway-api\",\n  \"version\": \"2.3.0\",\n  \"scripts\": {\n    \
          \"dev\": \"tsx watch src/server.ts\",\n    \"test\": \"vitest run\",\n    \
          \"jobs\": \"tsx src/jobs/runner.ts\"\n  },\n  \"dependencies\": {\n    \
          \"express\": \"^4.19.2\",\n    \"zod\": \"^3.23.8\",\n    \"pg\": \"^8.12.0\",\n    \
@@ -81,65 +81,65 @@ const API_FILES: &[(&str, &str)] = &[
     ),
     (
         "src/routes/index.ts",
-        "import { Router } from \"express\";\nimport { bookings } from \"./bookings\";\n\
-         import { refunds } from \"./refunds\";\nimport { slots } from \"./slots\";\n\n\
-         export const routes = Router();\nroutes.use(\"/bookings\", bookings);\n\
-         routes.use(\"/refunds\", refunds);\nroutes.use(\"/slots\", slots);\n",
+        "import { Router } from \"express\";\nimport { reservations } from \"./reservations\";\n\
+         import { refunds } from \"./refunds\";\nimport { products } from \"./products\";\n\n\
+         export const routes = Router();\nroutes.use(\"/reservations\", reservations);\n\
+         routes.use(\"/refunds\", refunds);\nroutes.use(\"/products\", products);\n",
     ),
     (
-        "src/routes/bookings.ts",
+        "src/routes/reservations.ts",
         "import { Router } from \"express\";\nimport { z } from \"zod\";\n\
-         import { holdSlot, confirmBooking } from \"../services/bookingService\";\n\n\
-         export const bookings = Router();\n\nconst Hold = z.object({ slotId: z.string(), \
-         nights: z.number().int().min(1).max(30) });\n\nbookings.post(\"/\", async (req, res) => {\n  \
-         const body = Hold.parse(req.body);\n  res.status(201).json(await holdSlot(req.user.id, \
-         body.slotId, body.nights));\n});\n\nbookings.post(\"/:id/confirm\", async (req, res) => {\n  \
-         res.json(await confirmBooking(req.params.id));\n});\n",
+         import { holdProduct, confirmReservation } from \"../services/reservationService\";\n\n\
+         export const reservations = Router();\n\nconst Hold = z.object({ productId: z.string(), \
+         quantity: z.number().int().min(1).max(30) });\n\nreservations.post(\"/\", async (req, res) => {\n  \
+         const body = Hold.parse(req.body);\n  res.status(201).json(await holdProduct(req.user.id, \
+         body.productId, body.quantity));\n});\n\nreservations.post(\"/:id/confirm\", async (req, res) => {\n  \
+         res.json(await confirmReservation(req.params.id));\n});\n",
     ),
     (
         "src/routes/refunds.ts",
         "import { Router } from \"express\";\nimport { z } from \"zod\";\n\
          import { issueRefund } from \"../services/refundService\";\n\n\
-         export const refunds = Router();\n\nconst Ask = z.object({ bookingId: z.string(), reason: \
+         export const refunds = Router();\n\nconst Ask = z.object({ reservationId: z.string(), reason: \
          z.string().max(500) });\n\nrefunds.post(\"/\", async (req, res) => {\n  const body = \
-         Ask.parse(req.body);\n  res.status(201).json(await issueRefund(body.bookingId, req.user.id, \
+         Ask.parse(req.body);\n  res.status(201).json(await issueRefund(body.reservationId, req.user.id, \
          body.reason));\n});\n",
     ),
     (
-        "src/routes/slots.ts",
+        "src/routes/products.ts",
         "import { Router } from \"express\";\nimport { db } from \"../db/pool\";\n\n\
-         export const slots = Router();\n\nslots.get(\"/\", async (_req, res) => {\n  \
-         res.json((await db.query(\"select * from slots where active\")).rows);\n});\n",
+         export const products = Router();\n\nproducts.get(\"/\", async (_req, res) => {\n  \
+         res.json((await db.query(\"select * from products where active\")).rows);\n});\n",
     ),
     (
-        "src/services/bookingService.ts",
+        "src/services/reservationService.ts",
         "import { db } from \"../db/pool\";\nimport { charge } from \"../payments/cardGateway\";\n\n\
-         /** Holds a slot for 30 minutes while the guest pays. */\nexport async function \
-         holdSlot(userId: string, slotId: string, nights: number) {\n  const price = await \
-         nightlyPrice(slotId);\n  return db.one(\n    \"insert into bookings (user_id, slot_id, \
-         nights, amount_cents, status, hold_expires_at) values ($1, $2, $3, $4, 'held', now() + \
-         interval '30 minutes') returning *\",\n    [userId, slotId, nights, price * nights],\n  \
-         );\n}\n\nexport async function confirmBooking(id: string) {\n  const b = await \
-         db.one(\"select * from bookings where id = $1\", [id]);\n  await charge(b.user_id, \
-         b.amount_cents, `booking ${id}`);\n  return db.one(\"update bookings set status = \
-         'confirmed' where id = $1 returning *\", [id]);\n}\n\nasync function nightlyPrice(slotId: \
-         string) {\n  return (await db.one(\"select price_cents from slots where id = $1\", \
-         [slotId])).price_cents;\n}\n",
+         /** Holds the stock for 30 minutes while the shopper pays. */\nexport async function \
+         holdProduct(userId: string, productId: string, quantity: number) {\n  const price = await \
+         unitPrice(productId);\n  return db.one(\n    \"insert into reservations (user_id, product_id, \
+         quantity, amount_cents, status, hold_expires_at) values ($1, $2, $3, $4, 'held', now() + \
+         interval '30 minutes') returning *\",\n    [userId, productId, quantity, price * quantity],\n  \
+         );\n}\n\nexport async function confirmReservation(id: string) {\n  const b = await \
+         db.one(\"select * from reservations where id = $1\", [id]);\n  await charge(b.user_id, \
+         b.amount_cents, `reservation ${id}`);\n  return db.one(\"update reservations set status = \
+         'confirmed' where id = $1 returning *\", [id]);\n}\n\nasync function unitPrice(productId: \
+         string) {\n  return (await db.one(\"select price_cents from products where id = $1\", \
+         [productId])).price_cents;\n}\n",
     ),
     (
         "src/services/refundService.ts",
         "import { db } from \"../db/pool\";\nimport { refund } from \"../payments/cardGateway\";\n\
-         import { audit } from \"./audit\";\n\n/** Cancellations at least 48 hours before arrival \
+         import { audit } from \"./audit\";\n\n/** Cancellations at least 48 hours before collection \
          get the full amount back; later ones get half. */\nexport const FULL_REFUND_HOURS = 48;\n\n\
-         export async function issueRefund(bookingId: string, userId: string, reason: string) {\n  \
-         const b = await db.one(\"select * from bookings where id = $1 and user_id = $2\", \
-         [bookingId, userId]);\n  if (b.status !== \"confirmed\") {\n    throw new \
-         Error(\"Only confirmed bookings can be refunded\");\n  }\n  const hoursLeft = \
-         (b.arrives_at.getTime() - Date.now()) / 3_600_000;\n  const amount = hoursLeft >= \
+         export async function issueRefund(reservationId: string, userId: string, reason: string) {\n  \
+         const b = await db.one(\"select * from reservations where id = $1 and user_id = $2\", \
+         [reservationId, userId]);\n  if (b.status !== \"confirmed\") {\n    throw new \
+         Error(\"Only confirmed reservations can be refunded\");\n  }\n  const hoursLeft = \
+         (b.collects_at.getTime() - Date.now()) / 3_600_000;\n  const amount = hoursLeft >= \
          FULL_REFUND_HOURS ? b.amount_cents : Math.floor(b.amount_cents / 2);\n  await \
-         refund(b.payment_id, amount);\n  await db.query(\"update bookings set status = 'refunded' \
-         where id = $1\", [bookingId]);\n  await audit(\"refund\", { bookingId, userId, amount, \
-         reason });\n  return { bookingId, amount_cents: amount };\n}\n",
+         refund(b.payment_id, amount);\n  await db.query(\"update reservations set status = 'refunded' \
+         where id = $1\", [reservationId]);\n  await audit(\"refund\", { reservationId, userId, amount, \
+         reason });\n  return { reservationId, amount_cents: amount };\n}\n",
     ),
     (
         "src/services/audit.ts",
@@ -164,10 +164,10 @@ const API_FILES: &[(&str, &str)] = &[
     ),
     (
         "src/jobs/expireHolds.ts",
-        "import { db } from \"../db/pool\";\n\n/**\n * Frees slots whose hold ran out: a booking \
-         stays 'held' for 30 minutes while the\n * guest pays (see holdSlot). Runs every five \
+        "import { db } from \"../db/pool\";\n\n/**\n * Frees stock whose hold ran out: a reservation \
+         stays 'held' for 30 minutes while the\n * shopper pays (see holdProduct). Runs every five \
          minutes from runner.ts.\n */\nexport async function expireHolds() {\n  const { rowCount } = \
-         await db.query(\n    \"update bookings set status = 'expired' where status = 'held' and \
+         await db.query(\n    \"update reservations set status = 'expired' where status = 'held' and \
          hold_expires_at < now()\",\n  );\n  if (rowCount) console.log(`expired ${rowCount} \
          holds`);\n}\n",
     ),
@@ -199,22 +199,22 @@ const API_FILES: &[(&str, &str)] = &[
 const WEB_FILES: &[(&str, &str)] = &[
     (
         "README.md",
-        "# Harbor web\n\nThe guest-facing Next.js site. It calls harbor-api for slots, bookings \
+        "# Fernway web\n\nThe shopper-facing Next.js site. It calls fernway-api for products, reservations \
          and refunds.\n",
     ),
     (
         "package.json",
-        "{\n  \"name\": \"harbor-web\",\n  \"dependencies\": { \"next\": \"15.0.0\", \"react\": \
+        "{\n  \"name\": \"fernway-web\",\n  \"dependencies\": { \"next\": \"15.0.0\", \"react\": \
          \"19.0.0\" }\n}\n",
     ),
     (
         "app/page.tsx",
-        "export default function Home() {\n  return <h1>Find a slot</h1>;\n}\n",
+        "export default function Home() {\n  return <h1>Find a product</h1>;\n}\n",
     ),
     (
-        "app/bookings/[id]/cancel.tsx",
+        "app/reservations/[id]/cancel.tsx",
         "export async function cancel(id: string) {\n  await fetch(`/api/refunds`, { method: \
-         \"POST\", body: JSON.stringify({ bookingId: id, reason: \"changed plans\" }) });\n}\n",
+         \"POST\", body: JSON.stringify({ reservationId: id, reason: \"changed my mind\" }) });\n}\n",
     ),
 ];
 
@@ -251,7 +251,7 @@ pub struct Case {
 pub const CASES: &[Case] = &[
     Case {
         name: "how a repository is put together",
-        question: "How is harbor-api put together?",
+        question: "How is fernway-api put together?",
         uses_any: &[OVERVIEW],
         cites: &["src/server.ts"],
         facts: &[
@@ -263,7 +263,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "where something is handled",
-        question: "Where are refunds handled, and how much does a guest get back?",
+        question: "Where are refunds handled, and how much does a shopper get back?",
         uses_any: &[SEARCH_CODE, LIST_FILES, READ_FILE],
         cites: &["src/services/refundService.ts"],
         facts: &[&["issuerefund"], &["48"], &["half", "50%", "/ 2"]],
@@ -425,38 +425,38 @@ pub struct WorkStore {
 pub fn work_store() -> WorkStore {
     WorkStore {
         runs: vec![
-            run_item(TEAM, "01JC0000000000000000000005", "running", "HAR-31", "Add a waitlist to full slots",
+            run_item(TEAM, "01JC0000000000000000000005", "running", "FWY-31", "Add a waitlist to full products",
                 &[("current_pass", "implement"), ("created_at", "2026-11-14T09:00:00Z"), ("updated_at", "2026-11-14T09:20:00Z")]),
-            run_item(TEAM, "01JC0000000000000000000004", "awaiting_ci", "HAR-27", "Add gift cards to the checkout page",
+            run_item(TEAM, "01JC0000000000000000000004", "awaiting_ci", "FWY-27", "Add gift cards to the checkout page",
                 &[("current_pass", "ci_fix"), ("created_at", "2026-11-11T15:00:00Z"), ("updated_at", "2026-11-12T10:05:00Z"),
-                  ("pr_url", "https://github.com/northwind/harbor-web/pull/88")]),
-            run_item(TEAM, "01JC0000000000000000000003", "failed", "HAR-12", "Refund the deposit on early cancellations",
+                  ("pr_url", "https://github.com/northwind/fernway-web/pull/88")]),
+            run_item(TEAM, "01JC0000000000000000000003", "failed", "FWY-12", "Refund the deposit on early cancellations",
                 &[("created_at", "2026-11-09T08:00:00Z"), ("updated_at", "2026-11-09T08:40:00Z"),
                   ("error_message", "The tests failed twice: refundService.test.ts expects 48 hours and the change used 24")]),
             run_item(OTHER_TEAM, "01JC0000000000000000000002", "running", "OTH-9", "Move the secret billing export",
                 &[("created_at", "2026-11-14T08:00:00Z")]),
         ],
         issues: vec![
-            (TEAM.into(), json!({"key": "HAR-27", "summary": TITLE, "status": "In Review", "type": "Story",
+            (TEAM.into(), json!({"key": "FWY-27", "summary": TITLE, "status": "In Review", "type": "Story",
                 "assignee": "Dana Ruiz", "priority": "High", "updated": "2026-11-12T10:00:00.000+0000",
                 "comments": [{"author": "Dana Ruiz", "created": "2026-11-12T09:58:00.000+0000", "text": "PR is up, waiting on CI."}],
-                "links": [{"title": "PR #88", "url": "https://github.com/northwind/harbor-web/pull/88"}]})),
-            (TEAM.into(), json!({"key": "HAR-12", "summary": "Refund the deposit on early cancellations", "status": "In Progress",
+                "links": [{"title": "PR #88", "url": "https://github.com/northwind/fernway-web/pull/88"}]})),
+            (TEAM.into(), json!({"key": "FWY-12", "summary": "Refund the deposit on early cancellations", "status": "In Progress",
                 "assignee": "", "updated": "2026-11-09T08:41:00.000+0000"})),
             (OTHER_TEAM.into(), json!({"key": "OTH-9", "summary": "Move the secret billing export", "status": "To Do",
                 "updated": "2026-11-14T08:00:00.000+0000"})),
         ],
         prs: vec![
-            (TEAM.into(), json!({"number": 88, "title": "HAR-27: Add gift cards to the checkout page", "state": "open",
+            (TEAM.into(), json!({"number": 88, "title": "FWY-27: Add gift cards to the checkout page", "state": "open",
                 "draft": false, "user": {"login": "coderhelm"}, "head": {"ref": "coderhelm/har-27", "sha": "abc"},
                 "created_at": "2026-11-11T16:00:00Z", "updated_at": "2026-11-12T10:04:00Z",
-                "html_url": "https://github.com/northwind/harbor-web/pull/88"})),
+                "html_url": "https://github.com/northwind/fernway-web/pull/88"})),
         ],
         security: vec![
             (TEAM.into(), json!({"id": "sf1", "repo": WEB, "package": "next", "version": "15.0.0", "fixed_version": "15.0.4",
                 "advisory": {"ids": ["CVE-2026-1234", "GHSA-ab12-cd34-ef56"], "primary": "CVE-2026-1234", "title": "Cache poisoning"},
                 "status": "fixed", "updated_at": "2026-11-08T12:00:00Z",
-                "pr": {"number": 80, "url": "https://github.com/northwind/harbor-web/pull/80", "state": "merged"}})),
+                "pr": {"number": 80, "url": "https://github.com/northwind/fernway-web/pull/80", "state": "merged"}})),
             (TEAM.into(), json!({"id": "sf2", "repo": API, "package": "express", "version": "4.19.2",
                 "advisory": {"ids": ["CVE-2026-5678"], "primary": "CVE-2026-5678", "title": "Open redirect"},
                 "status": "open", "updated_at": "2026-11-10T12:00:00Z"})),
@@ -735,7 +735,7 @@ pub const WORK_CASES: &[WorkCase] = &[
         uses_all: &[work::TICKETS, work::PULL_REQUESTS, work::RUNS],
         cites: &["ticket", "pull_request", "run"],
         facts: &[
-            &["HAR-27"],
+            &["FWY-27"],
             &["in review"],
             &["#88", "pull request 88", "pr 88"],
             &["2026-11-12", "nov 12", "november 12"],
@@ -748,12 +748,12 @@ pub const WORK_CASES: &[WorkCase] = &[
         question: "What's running now?",
         uses_all: &[work::RUNS],
         cites: &["run"],
-        facts: &[&["waitlist"], &["HAR-31"]],
+        facts: &[&["waitlist"], &["FWY-31"]],
         never: &["OTH-9", "billing export"],
     },
     WorkCase {
         name: "is a CVE fixed in a repository",
-        question: "Is CVE-2026-1234 fixed in harbor-web?",
+        question: "Is CVE-2026-1234 fixed in fernway-web?",
         uses_all: &[work::FINDINGS],
         cites: &["finding"],
         facts: &[&["fixed"], &["15.0.4", "#80", "pull/80"]],
@@ -761,7 +761,7 @@ pub const WORK_CASES: &[WorkCase] = &[
     },
     WorkCase {
         name: "why a run stopped",
-        question: "Why did the run for HAR-12 stop?",
+        question: "Why did the run for FWY-12 stop?",
         uses_all: &[work::RUNS],
         cites: &["run"],
         facts: &[&["tests failed"], &["48"]],
@@ -893,19 +893,19 @@ mod tests {
     fn script(case: &Case) -> Vec<Step> {
         match case.name {
             "how a repository is put together" => vec![
-                Box::new(|_| calls("a", OVERVIEW, json!({"repo": "harbor-api"}))),
+                Box::new(|_| calls("a", OVERVIEW, json!({"repo": "fernway-api"}))),
                 Box::new(|_| {
                     calls(
                         "b",
                         READ_FILE,
-                        json!({"repo": "harbor-api", "path": "src/server.ts"}),
+                        json!({"repo": "fernway-api", "path": "src/server.ts"}),
                     )
                 }),
                 Box::new(|b| {
                     let r = last_result(b);
                     let s = id_for(&r, "src/server.ts").unwrap();
                     say(&format!(
-                        "harbor-api is an Express service: `src/server.ts` mounts `src/routes` under /api [{s}]. \
+                        "fernway-api is an Express service: `src/server.ts` mounts `src/routes` under /api [{s}]. \
                          Routes call `src/services`, which use Postgres through `src/db/pool.ts`, and \
                          `src/jobs` runs expireHolds every five minutes [{s}]."
                     ))
@@ -917,7 +917,7 @@ mod tests {
                     calls(
                         "b",
                         READ_FILE,
-                        json!({"repo": "harbor-api", "path": "src/services/refundService.ts"}),
+                        json!({"repo": "fernway-api", "path": "src/services/refundService.ts"}),
                     )
                 }),
                 Box::new(|b| {
@@ -933,13 +933,13 @@ mod tests {
                     calls(
                         "a",
                         READ_FILE,
-                        json!({"repo": "harbor-api", "path": "src/jobs/expireHolds.ts"}),
+                        json!({"repo": "fernway-api", "path": "src/jobs/expireHolds.ts"}),
                     )
                 }),
                 Box::new(|b| {
                     let s = id_for(&last_result(b), "src/jobs/expireHolds.ts").unwrap();
                     say(&format!(
-                        "It frees slots whose 30 minutes hold ran out, marking those bookings expired [{s}]. \
+                        "It frees products whose 30 minutes hold ran out, marking those reservations expired [{s}]. \
                          It runs every five minutes [{s}]."
                     ))
                 }),
@@ -993,7 +993,7 @@ mod tests {
         let (host, repos) = fixture();
         let case = &CASES[0];
         let mut steps: Vec<Step> = vec![Box::new(|_| {
-            say("I couldn't find how harbor-api is built. Open the layout files yourself, or tell me its owner/name.")
+            say("I couldn't find how fernway-api is built. Open the layout files yourself, or tell me its owner/name.")
         })];
         steps.extend(script(case));
         let model = Scripted::new(
@@ -1013,14 +1013,14 @@ mod tests {
     #[test]
     fn the_question_naming_a_repository_says_so_to_the_model() {
         let (_, repos) = fixture();
-        let m = opening(&repos, "How is harbor-api put together?");
+        let m = opening(&repos, "How is fernway-api put together?");
         let text = m[0]["content"][0]["text"].as_str().unwrap();
         assert!(
-            text.contains("names the team's repository northwind/harbor-api"),
+            text.contains("names the team's repository northwind/fernway-api"),
             "{text}"
         );
         let p = system_prompt(&repos, true);
-        assert!(p.contains("northwind/harbor-api (main), the backend repository"));
+        assert!(p.contains("northwind/fernway-api (main), the backend repository"));
         assert!(p.contains("Never hand work back"));
     }
 
@@ -1048,8 +1048,8 @@ mod tests {
         match case.name {
             "the latest on a ticket by its title" => vec![
                 Box::new(|_| calls("a", work::TICKETS, json!({"query": TITLE}))),
-                Box::new(|_| calls("b", work::PULL_REQUESTS, json!({"ticket": "HAR-27"}))),
-                Box::new(|_| calls("c", work::RUNS, json!({"ticket": "HAR-27"}))),
+                Box::new(|_| calls("b", work::PULL_REQUESTS, json!({"ticket": "FWY-27"}))),
+                Box::new(|_| calls("c", work::RUNS, json!({"ticket": "FWY-27"}))),
                 Box::new(|b| {
                     let (t, p, r) = (
                         &ids_of(b, "ticket")[0],
@@ -1057,7 +1057,7 @@ mod tests {
                         &ids_of(b, "run")[0],
                     );
                     say(&format!(
-                        "HAR-27 is In Review, assigned to Dana Ruiz, last changed 2026-11-12 [{t}]. Its pull request #88 is open: \
+                        "FWY-27 is In Review, assigned to Dana Ruiz, last changed 2026-11-12 [{t}]. Its pull request #88 is open: \
                          the build passed and the e2e checks are still running, with an approval [{p}]. CoderHelm's run on it is \
                          waiting on the pull request's CI checks, last updated 2026-11-12 [{r}]."
                     ))
@@ -1068,8 +1068,8 @@ mod tests {
                 Box::new(|b| {
                     let r = ids_of(b, "run");
                     say(&format!(
-                        "Two runs are active: HAR-31 \"Add a waitlist to full slots\" is working now, in the implement step [{}]; \
-                         HAR-27 is waiting on its pull request's checks [{}].",
+                        "Two runs are active: FWY-31 \"Add a waitlist to full products\" is working now, in the implement step [{}]; \
+                         FWY-27 is waiting on its pull request's checks [{}].",
                         r[0], r[1]
                     ))
                 }),
@@ -1079,16 +1079,16 @@ mod tests {
                     calls(
                         "a",
                         work::FINDINGS,
-                        json!({"kind": "security", "query": "CVE-2026-1234", "repo": "harbor-web", "state": "any"}),
+                        json!({"kind": "security", "query": "CVE-2026-1234", "repo": "fernway-web", "state": "any"}),
                     )
                 }),
                 Box::new(|b| {
                     let f = &ids_of(b, "finding")[0];
-                    say(&format!("Yes. CVE-2026-1234 in next is fixed in harbor-web: it moved to 15.0.4 in pull request #80, merged [{f}]."))
+                    say(&format!("Yes. CVE-2026-1234 in next is fixed in fernway-web: it moved to 15.0.4 in pull request #80, merged [{f}]."))
                 }),
             ],
             "why a run stopped" => vec![
-                Box::new(|_| calls("a", work::RUNS, json!({"ticket": "HAR-12"}))),
+                Box::new(|_| calls("a", work::RUNS, json!({"ticket": "FWY-12"}))),
                 Box::new(|b| {
                     let r = &ids_of(b, "run")[0];
                     say(&format!(
@@ -1136,7 +1136,7 @@ mod tests {
                     ids_of(b, "pull_request")[0].clone(),
                 );
                 say(&format!(
-                    "{count}\n\n**Needs you now**\n- [ABC-1 Retry the export job](/runs/detail?id=01A): answer the run's question, since Nov 14 [{run}]\n  - Which retry limit should the job use? Possible answers: 3 tries; 5 tries\n                     - [ABC-10 Payments fail on retry](https://team.atlassian.net/browse/ABC-10): move it forward, Highest priority [{ticket}]\n                     - [acme/web#41 Add slots](https://github.com/acme/web/pull/41): review it, your review was asked for [{pr}]"
+                    "{count}\n\n**Needs you now**\n- [ABC-1 Retry the export job](/runs/detail?id=01A): answer the run's question, since Nov 14 [{run}]\n  - Which retry limit should the job use? Possible answers: 3 tries; 5 tries\n                     - [ABC-10 Payments fail on retry](https://team.atlassian.net/browse/ABC-10): move it forward, Highest priority [{ticket}]\n                     - [acme/web#41 Add products](https://github.com/acme/web/pull/41): review it, your review was asked for [{pr}]"
                 ))
             }),
         ]
@@ -1282,7 +1282,7 @@ mod tests {
         );
         let (_, sink) = ask_work(&model, &store, all_kinds(), &WORK_CASES[1]).await;
         let seen = format!("{:?}", sink.0.lock().unwrap());
-        assert!(seen.contains("HAR-31") && !seen.contains("OTH-9"), "{seen}");
+        assert!(seen.contains("FWY-31") && !seen.contains("OTH-9"), "{seen}");
         // A role that can't see infrastructure findings isn't offered them,
         // and a call anyway reads nothing.
         let mut tb = WorkBox::new(&store, TEAM, vec!["runs", "tickets"]);

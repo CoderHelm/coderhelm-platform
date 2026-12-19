@@ -478,10 +478,10 @@ mod tests {
     /// A run with every fact CoderHelm records set.
     pub fn every_fact() -> Item {
         let mut i: Item = HashMap::new();
-        put(&mut i, "run_id", json!("01HARBORRUN0000000000000001"));
+        put(&mut i, "run_id", json!("01FERNWAYRUN000000000000001"));
         put(&mut i, "status", json!("needs_input"));
         put(&mut i, "title", json!("Retry the export job"));
-        put(&mut i, "repo", json!("harbor/api"));
+        put(&mut i, "repo", json!("fernway/api"));
         i.insert("pr_number".into(), A::N("12".into()));
         put(&mut i, "error_message", json!("The fix round stopped"));
         put(&mut i, "stop_kind", json!("tooling"));
@@ -493,21 +493,21 @@ mod tests {
         put(
             &mut i,
             "covered_by",
-            json!({"repo": "harbor/api", "number": 9, "url": "https://github.com/harbor/api/pull/9",
+            json!({"repo": "fernway/api", "number": 9, "url": "https://github.com/fernway/api/pull/9",
                    "reason": "It already retries the export", "own": true}),
         );
         put(
             &mut i,
             "no_change",
             json!({"reason": "The job already retries", "checks": ["read jobs/export.ts"],
-                   "open_pr": {"repo": "harbor/api", "number": 9, "verdict": "keep",
+                   "open_pr": {"repo": "fernway/api", "number": 9, "verdict": "keep",
                                "line": "Pull request #9 stays open"}}),
         );
         put(
             &mut i,
             common::run_wait::FIELD_WAITING_ON,
             json!({"action": "Review pull request #12", "detail": "The work is on the pull request",
-                   "url": "https://github.com/harbor/api/pull/12", "since": "2026-03-02T10:00:00Z"}),
+                   "url": "https://github.com/fernway/api/pull/12", "since": "2026-03-02T10:00:00Z"}),
         );
         put(
             &mut i,
@@ -525,7 +525,7 @@ mod tests {
         );
         let preview = common::preview::State {
             stage: common::preview::Stage::Checked,
-            url: "https://pr-12.preview.harbor.example".into(),
+            url: "https://pr-12.preview.fernway.example".into(),
             why: "Pages captured".into(),
             ..Default::default()
         };
@@ -541,7 +541,7 @@ mod tests {
         i.insert(
             "codegen_env_missing".into(),
             A::M(HashMap::from([
-                ("repo".to_string(), A::S("harbor/web".into())),
+                ("repo".to_string(), A::S("fernway/web".into())),
                 ("command".to_string(), A::S("pnpm run typegen".into())),
                 (
                     "vars".to_string(),
@@ -626,7 +626,7 @@ mod tests {
         let item = every_fact();
         let page = serde_json::to_value(super::super::api::run_of(
             &item,
-            "01HARBORRUN0000000000000001",
+            "01FERNWAYRUN000000000000001",
             Default::default(),
             &Default::default(),
         ))
