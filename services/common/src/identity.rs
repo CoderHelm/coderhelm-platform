@@ -162,6 +162,27 @@ pub async fn member_of_jira_account(r: &Reader<'_>, team: &str, account: &str) -
         .map(|(user, _)| user)
 }
 
+/// Whose a ticket's Jira assignee is: the member Linked to `account`, or,
+/// when the one link that names it isn't enough, why (contested, or the
+/// Jira name isn't theirs), so the run can say what settles it. A match
+/// nobody confirmed is nobody's, as no link at all.
+pub async fn assignee_of_account(
+    r: &Reader<'_>,
+    team: &str,
+    account: &str,
+) -> crate::foryou::AssigneeStanding {
+    use crate::foryou::AssigneeStanding as A;
+    match link_of_account(r, team, account).await {
+        Some((user, true)) => A::Member(user),
+        Some((user, false)) => match jira(r, team, &user).await.state {
+            JiraState::Contested => A::Contested,
+            JiraState::NameMismatch => A::NameMismatch,
+            _ => A::Nobody,
+        },
+        None => A::Nobody,
+    }
+}
+
 /// Where a person stands for acting on Jira tickets as themselves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Proof {

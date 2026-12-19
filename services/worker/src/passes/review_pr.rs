@@ -3686,11 +3686,14 @@ async fn run_once(
     };
     // Lines a scan of the diff marks for a close look (`review_marks`):
     // empty on most pull requests.
-    let marks_context = super::review_marks::section(&super::review_marks::scan(
-        &super::review_marks::files_of(&compare),
-    ));
+    let patches = super::review_marks::files_of(&compare);
+    let marks_context = super::review_marks::section(&super::review_marks::scan(&patches));
+    // Code moved between files unchanged (`common::review_moves`): reviewed
+    // as a move, never as new code, and listed in the overview.
+    let moves = common::review_moves::detect(&patches);
+    let moves_context = common::review_moves::prompt_section(&moves);
     let extra_context = format!(
-        "{graph_context}{ci_context}{quality_context}{plan_context}{ticket_context}{acceptance_context}{round_context}{deviation_context}{machine_evidence}{marks_context}"
+        "{graph_context}{ci_context}{quality_context}{plan_context}{ticket_context}{acceptance_context}{round_context}{deviation_context}{machine_evidence}{marks_context}{moves_context}"
     );
 
     // CoderHelm's own threads from earlier reviews, with the replies under them.
@@ -4141,6 +4144,17 @@ async fn run_once(
     let live_evidence =
         live.as_ref().map(|l| l.evidence()).unwrap_or_default() + &web.evidence() + &plan_context;
     let drafted = output.findings.len();
+    // The code outside the diff each finding cites, read at the head, so the
+    // critic judges a cross-file break against that code (`review_evidence`).
+    let evidence = super::review_evidence::gather(
+        &github,
+        &msg.repo_owner,
+        &msg.repo_name,
+        &head_sha,
+        &output.findings,
+        &changed_files(&compare).into_iter().collect::<Vec<_>>(),
+    )
+    .await;
     let mut findings = review_agent::critique_findings(
         state,
         &provider,
@@ -4152,6 +4166,7 @@ async fn run_once(
             live_evidence: &live_evidence,
             team_instructions: &team_instructions,
             lessons: &critic_lessons,
+            evidence: &evidence,
         },
         &mut usage,
     )
@@ -5166,10 +5181,14 @@ async fn run_once(
         verdict_line
     };
     // The review leads with what the PR does, file by file.
-    let overview = common::review_overview::build(
+    let mut overview = common::review_overview::build(
         &output.overview,
         &common::review_overview::changed_files(&compare),
     );
+    overview.moves = moves
+        .iter()
+        .map(common::review_overview::Moved::from)
+        .collect();
     let overview_md = common::review_overview::markdown(&overview);
     // Short from the start (`review_supersede::fold`): the verdict, what
     // holds the merge and why stay in sight; the overview and its file

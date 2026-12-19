@@ -163,6 +163,16 @@ pub(crate) const NEXT_FIELD: &str = "local_follow_next";
 /// What the waiting round is for, in the server's words.
 pub(crate) const WHAT_FIELD: &str = "local_follow_what";
 
+/// A one-off machine for the next round (`local_fix_pending` holds the
+/// route `team_route::machine_route` made), as the CI row it stands in for.
+pub(crate) fn chosen_machine(pending: &str) -> Option<super::team::CiRow> {
+    common::local_runs::team_route::machine_of(pending).map(|(device, by)| super::team::CiRow {
+        device: device.to_string(),
+        by: by.to_string(),
+        by_id: String::new(),
+    })
+}
+
 /// Decide a code round of run `run_id` on its pull request (branch
 /// `pr_branch`) by sticky follow-through (`common::local_runs::follow`):
 /// it goes where the run started, by the order there. A trigger a waiting
@@ -188,18 +198,30 @@ pub(crate) async fn route_round(
     let team = &ticket.team_id;
     // A round a machine gave back (or the person sent to the cloud) runs
     // in the cloud, once.
-    if super::land::rec_text(state, team, run_id, "local_fix_pending").await == "cloud" {
+    let pending = super::land::rec_text(state, team, run_id, "local_fix_pending").await;
+    if pending == "cloud" {
         let _ = t
             .set_run(team, run_id, &[("local_fix_pending", s(""))])
             .await;
         return Routed::Cloud;
+    }
+    // "Run on" from For you's fix: one machine for this round, once (the
+    // gateway checked who chose it and the owner's consent).
+    let chosen = chosen_machine(&pending);
+    let chosen_now = chosen.is_some();
+    if chosen_now {
+        let _ = t
+            .set_run(team, run_id, &[("local_fix_pending", s(""))])
+            .await;
     }
     let Ok(Some(rec)) = t.run_local(team, run_id).await else {
         return Routed::Cloud;
     };
     // "Where work runs": a run that started in the cloud goes by the
     // team's row for CI fixes and review rounds when it names a machine.
-    let ci_row = if rec.team_kind.is_none()
+    let ci_row = if chosen.is_some() {
+        chosen
+    } else if rec.team_kind.is_none()
         && rec.origin_executor != "local"
         && rec.follow_choice.is_empty()
     {
@@ -231,7 +253,7 @@ pub(crate) async fn route_round(
     // Team work goes back to the machine that did it, as the same kind:
     // the owner's consent for the kind covers its follow-ups, and it is
     // never "reassigned" (its owner is not its assignee).
-    let team_work = match (rec.team_kind, &ci_row) {
+    let team_work = match (rec.team_kind.filter(|_| !chosen_now), &ci_row) {
         (Some(k), _) => Some(super::team::TeamTag {
             kind: k,
             what: rec.team_what.clone(),
@@ -431,8 +453,10 @@ pub(crate) async fn route_round(
             return Routed::Cloud;
         }
         Step::AssigneeRule(reason) => {
-            let a =
-                super::assign(state, github, team, owner, repo, &assignee, "", None, false).await;
+            let a = super::assign(
+                state, github, team, owner, repo, &assignee, "", None, None, false,
+            )
+            .await;
             let (mut d, Some(m)) = (a.decision.clone(), a.member.clone()) else {
                 return Routed::Cloud;
             };
@@ -957,6 +981,22 @@ pub(crate) async fn landed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chosen_machine_stands_in_for_the_ci_row_once() {
+        let r = common::local_runs::team_route::machine_route("dev-sam", "Alex Kim");
+        assert_eq!(
+            chosen_machine(&r),
+            Some(super::super::team::CiRow {
+                device: "dev-sam".into(),
+                by: "Alex Kim".into(),
+                by_id: String::new(),
+            })
+        );
+        assert_eq!(chosen_machine("cloud"), None);
+        assert_eq!(chosen_machine("local"), None);
+        assert_eq!(chosen_machine(""), None);
+    }
 
     #[test]
     fn the_daily_cap_counts_rounds_on_both_executors() {

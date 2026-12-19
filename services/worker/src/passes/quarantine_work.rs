@@ -554,13 +554,15 @@ pub(crate) async fn start_removal(
     let evidence = quarantine::removal_evidence(&r, &stats(&r, now), now, &peers);
     let ticket_id = format!("{REMOVE_TICKET_PREFIX}{}", r.id);
     let run_id = ulid::Ulid::new().to_string();
-    let ticket = internal_ticket(
+    let mut ticket = internal_ticket(
         msg,
         &ticket_id,
         common::truncate_str(&format!("Remove quarantined test: {}", r.title), 200),
         quarantine::removal_ticket(&r, &evidence, by),
         &run_id,
     );
+    // "Run on": the asking person's choice, for this run only.
+    ticket.route_override = r.care.run_where.take();
     enqueue(state, WorkerMessage::Ticket(ticket)).await?;
     r.care.removal = Some(Removal {
         status: "running".into(),

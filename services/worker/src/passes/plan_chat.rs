@@ -39,6 +39,10 @@ pub struct Request {
     /// chat's first message only).
     #[serde(default)]
     pub record_applied: bool,
+    /// A run on a person's machine whose tool call this is: its lookups,
+    /// AWS reads and refused reads are kept with that run, as a cloud run's.
+    #[serde(default)]
+    pub run_id: String,
     /// For `call`: the tool and its input.
     #[serde(default)]
     pub name: String,
@@ -80,7 +84,11 @@ struct Loaded {
 }
 
 async fn load(state: &WorkerState, req: &Request) -> Loaded {
-    let origin = origin(&req.chat_id);
+    let origin = if req.run_id.is_empty() {
+        origin(&req.chat_id)
+    } else {
+        format!("local run {}", common::truncate_str(req.run_id.trim(), 40))
+    };
     let skills = TeamSkills::load(
         state,
         &req.team_id,
@@ -95,10 +103,10 @@ async fn load(state: &WorkerState, req: &Request) -> Loaded {
     });
     let live = LiveSources::load(state, Role::Planner, &req.team_id, &req.repo, 0)
         .await
-        .map(|l| l.with_run("", origin.clone()));
+        .map(|l| l.with_run(&req.run_id, origin.clone()));
     let ops = OpsTools::load(state, &req.team_id, &req.repo, "planner", 0)
         .await
-        .map(|o| o.with_run("", origin.clone()));
+        .map(|o| o.with_run(&req.run_id, origin.clone()));
     let graphs = if req.repo.contains('/') {
         let others = super::plan::fetch_team_repos(state, &req.team_id).await;
         Some(
@@ -454,6 +462,23 @@ mod tests {
         assert_eq!((r.reads_used, r.asks_used, r.record_applied), (0, 0, false));
         assert_eq!(r.feature, "");
         assert_eq!(origin(" c1 "), "plan chat c1");
+    }
+
+    /// A local run's call through the same path keeps its lookups with
+    /// that run.
+    #[test]
+    fn a_local_runs_call_carries_its_run() {
+        let r: Request = serde_json::from_value(json!({
+            "op": "call", "team_id": "t", "chat_id": "run-RUN1", "run_id": "RUN1",
+            "name": "metrics_list", "input": {"namespace": "AWS/ECS"}
+        }))
+        .unwrap();
+        assert_eq!(r.run_id, "RUN1");
+        let plain: Request = serde_json::from_value(json!({
+            "op": "call", "team_id": "t", "chat_id": "c1"
+        }))
+        .unwrap();
+        assert_eq!(plain.run_id, "");
     }
 
     #[test]

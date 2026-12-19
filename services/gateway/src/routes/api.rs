@@ -727,7 +727,7 @@ pub async fn remove_from_allowlist(
     Ok(Json(json!({ "status": "removed", "email": email })))
 }
 
-#[derive(serde::Deserialize, utoipa::IntoParams)]
+#[derive(serde::Deserialize, utoipa::IntoParams, Default)]
 #[into_params(parameter_in = Query)]
 pub struct RunsQuery {
     /// Only runs from this source, such as `github`, `jira` or `alert`.
@@ -3033,7 +3033,7 @@ pub struct RetryWhere {
 }
 
 /// The retry's assignee (kept from the run) and one-off route.
-async fn retry_route(
+pub(crate) async fn retry_route(
     state: &AppState,
     claims: &Claims,
     item: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>,
@@ -3192,7 +3192,7 @@ pub(crate) async fn retry_message_as(
         String::new()
     };
 
-    Ok(TicketMessage {
+    let mut m = TicketMessage {
         team_id: team_id.to_string(),
         installation_id,
         source,
@@ -3225,7 +3225,18 @@ pub(crate) async fn retry_message_as(
         attempt: None,
         voyage_item: common::voyage_run::voyage_item_of(item),
         ..Default::default()
-    })
+    };
+    // The run routes as the one it follows did: its assignee, an unsettled
+    // Jira link, and the give's one-off route (without them the hand-off
+    // reads the run as unassigned and it never reaches the assignee's
+    // machine).
+    common::local_runs::route::carry_route(&mut m, |k| {
+        item.get(k)
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_default()
+    });
+    Ok(m)
 }
 
 /// How Resume picks up a run's unfinished fix round.

@@ -1,6 +1,6 @@
 [package]
 name = "coderhelm-runner"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 license.workspace = true
 description = "The CoderHelm runner: takes the tickets CoderHelm offers this machine and works them with the person's own Claude Code, under a locked profile."

@@ -142,7 +142,10 @@ const PERMISSION_EVERY: Duration = Duration::from_secs(300);
 
 /// What this runner can do beyond the protocol's base, for the poll.
 pub fn can() -> Vec<String> {
-    let mut v = vec![runner_api::handed::CAN_HAND_OVER.to_string()];
+    let mut v = vec![
+        runner_api::handed::CAN_HAND_OVER.to_string(),
+        runner_api::steer::CAN_STEER.to_string(),
+    ];
     if cfg!(target_os = "macos") || std::env::var_os("CODERHELM_SETTINGS_OPENER").is_some() {
         v.push(runner_api::notify::CAN_OPEN_NOTIFY_SETTINGS.to_string());
     }
@@ -533,6 +536,9 @@ pub fn daemon(once: bool) -> i32 {
                         *h.shared.token.lock().unwrap_or_else(|e| e.into_inner()) =
                             l.run_token.clone();
                     }
+                    // What people told the run: the round puts it into its
+                    // session at once (`runner_api::steer`).
+                    h.shared.hear(&l.steer);
                 }
                 LeaseVerdict::EpochMoved => {
                     h.shared.signal(Signal::EpochMoved);
@@ -670,6 +676,8 @@ pub fn daemon(once: bool) -> i32 {
                         started: Instant::now(),
                         task: Mutex::new(String::new()),
                         checkpoint_now: AtomicBool::new(false),
+                        inbox: Mutex::new(Vec::new()),
+                        heard: Mutex::new(std::collections::HashSet::new()),
                     });
                     let total_tasks = claimed.brief.plan.len();
                     let ctx = run::Ctx {

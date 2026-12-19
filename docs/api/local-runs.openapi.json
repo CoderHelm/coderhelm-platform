@@ -693,6 +693,191 @@
         }
       }
     },
+    "/api/runner/team-runs": {
+      "get": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`GET /api/runner/team-runs`.",
+        "operationId": "team_runs",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunRows"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/runs/{run_id}/say": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`POST /api/runner/runs/{run_id}/say`.",
+        "operationId": "say",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SayPost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SayAnswer"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/runs/{run_id}/conversation": {
+      "get": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`GET /api/runner/runs/{run_id}/conversation`.",
+        "operationId": "conversation",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Conversation"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/runs/{run_id}/steer": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`POST /api/runner/runs/{run_id}/steer`.",
+        "operationId": "taken",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Taken"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": ""
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/runner/signout": {
       "post": {
         "tags": [
@@ -1634,6 +1819,57 @@
             }
           },
           "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/local-runs/run-on": {
+      "get": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`GET /api/local-runs/run-on?kind=&repo=` (members): the \"Run on\" choice\non an action that starts work of one kind (a security Fix, a log\nfinding's fix, a test's fix, For you's fix): where the team's \"Where\nwork runs\" row sends it, and the places this person may pick instead.\nOnly an admin, or a machine's owner, may pick a machine; everyone else\nsees the default only.",
+        "operationId": "run_on",
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "The kind of work, as in Where work runs.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "`owner/name`; left out for a selection across repositories.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunOn"
+                }
+              }
+            }
+          },
+          "400": {
             "description": "",
             "content": {
               "application/json": {
@@ -3983,6 +4219,59 @@
           }
         }
       },
+      "Conversation": {
+        "type": "object",
+        "description": "`GET /api/runner/runs/{run_id}/conversation?after=`.",
+        "required": [
+          "run_id",
+          "status"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "step": {
+            "type": "string"
+          },
+          "ticket": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "pr_url": {
+            "type": "string"
+          },
+          "continued_run_id": {
+            "type": "string"
+          },
+          "working": {
+            "type": "boolean"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Said"
+            }
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Note"
+            }
+          },
+          "cursor": {
+            "type": "string",
+            "description": "The next `after`."
+          }
+        }
+      },
       "CopyFrom": {
         "type": "string",
         "description": "Where a run's copy comes from.",
@@ -5628,6 +5917,13 @@
           "reason": {
             "type": "string",
             "description": "Why, for `epoch_moved` and `stop`."
+          },
+          "steer": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Steer"
+            },
+            "description": "Messages people sent the run that its session hasn't taken yet, for\na held round of a runner that named [`crate::steer::CAN_STEER`]."
           }
         }
       },
@@ -6701,6 +6997,22 @@
           },
           "github_token": {
             "type": "boolean"
+          }
+        }
+      },
+      "Note": {
+        "type": "object",
+        "description": "One progress line.",
+        "required": [
+          "at",
+          "text"
+        ],
+        "properties": {
+          "at": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
           }
         }
       },
@@ -8951,6 +9263,8 @@
           "runner_not_ready",
           "policy_denied",
           "unassigned",
+          "jira_link_contested",
+          "jira_name_mismatch",
           "override_cloud",
           "override_local",
           "coderhelm_assignee",
@@ -9220,6 +9534,94 @@
           }
         }
       },
+      "RunOn": {
+        "type": "object",
+        "description": "`GET /api/local-runs/run-on`: the \"Run on\" choice on an action that\nstarts work of one kind (a security Fix, a log finding's fix, a test's\nfix): where the team's row sends it, and the places this person may\npick instead.",
+        "required": [
+          "can_choose",
+          "default",
+          "default_label",
+          "options"
+        ],
+        "properties": {
+          "kind": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WorkKind"
+              }
+            ]
+          },
+          "can_choose": {
+            "type": "boolean",
+            "description": "The person may pick another place. False: `options` holds the\nteam's default only."
+          },
+          "default": {
+            "type": "string",
+            "description": "`cloud` or `machine:<device id>`: where the team's row sends it."
+          },
+          "default_label": {
+            "type": "string"
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunOnOption"
+            }
+          }
+        }
+      },
+      "RunOnOption": {
+        "type": "object",
+        "description": "One place on the \"Run on\" menu.",
+        "required": [
+          "value",
+          "label",
+          "group",
+          "default",
+          "disabled"
+        ],
+        "properties": {
+          "value": {
+            "type": "string",
+            "description": "`cloud` or `machine:<device id>`: the action's `where`."
+          },
+          "label": {
+            "type": "string"
+          },
+          "group": {
+            "type": "string",
+            "description": "`cloud`, `mine` (the person's own machine) or `team`."
+          },
+          "machine_name": {
+            "type": "string"
+          },
+          "person_name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "description": "`online`, `busy`, `paused` or `offline`; empty for the cloud."
+          },
+          "default": {
+            "type": "boolean",
+            "description": "The team's row picks it."
+          },
+          "disabled": {
+            "type": "boolean"
+          },
+          "why": {
+            "type": "string",
+            "description": "Why it can't be picked."
+          },
+          "can_allow": {
+            "type": "boolean",
+            "description": "The caller's own machine, held back only because they haven't\nallowed this kind there: they can allow it from the menu (the same\nsettings Your machine saves) and then pick it."
+          }
+        }
+      },
       "RunRef": {
         "type": "object",
         "description": "A run named by its ticket.",
@@ -9287,6 +9689,53 @@
           }
         }
       },
+      "RunRow": {
+        "type": "object",
+        "description": "One run in `coderhelm runs`.",
+        "required": [
+          "run_id",
+          "status"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "ticket": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "description": "RFC 3339."
+          },
+          "pr_url": {
+            "type": "string"
+          }
+        }
+      },
+      "RunRows": {
+        "type": "object",
+        "description": "`GET /api/runner/team-runs`.",
+        "required": [
+          "runs"
+        ],
+        "properties": {
+          "runs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunRow"
+            }
+          }
+        }
+      },
       "RunnerNotify": {
         "type": "object",
         "description": "The person's notification choices a machine follows for its own\nnotifications (asking before a start, started, moved, can't run).",
@@ -9345,6 +9794,85 @@
           "own_mcp": {
             "$ref": "#/components/schemas/OwnMcpPolicy",
             "description": "The team's bounds on them."
+          }
+        }
+      },
+      "Said": {
+        "type": "object",
+        "description": "One message as the conversation shows it.",
+        "required": [
+          "id",
+          "at",
+          "text"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string"
+          },
+          "by_name": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "route": {
+            "type": "string"
+          },
+          "picked_at": {
+            "type": "string"
+          },
+          "picked_by": {
+            "type": "string"
+          },
+          "reply": {
+            "type": "string"
+          },
+          "followup_run": {
+            "type": "string"
+          }
+        }
+      },
+      "SayAnswer": {
+        "type": "object",
+        "description": "The answer to [`SayPost`].",
+        "required": [
+          "run_id",
+          "route",
+          "said"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "description": "The run that keeps the message."
+          },
+          "route": {
+            "type": "string",
+            "description": "`live`, `fix_round` or `retry`."
+          },
+          "followup_run_id": {
+            "type": "string"
+          },
+          "said": {
+            "type": "string",
+            "description": "What happens next."
+          }
+        }
+      },
+      "SayPost": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/say`.",
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "text": {
+            "type": "string"
           }
         }
       },
@@ -9949,6 +10477,35 @@
           }
         }
       },
+      "Steer": {
+        "type": "object",
+        "description": "A message for the running session.",
+        "required": [
+          "id",
+          "at",
+          "text"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string",
+            "description": "RFC 3339."
+          },
+          "by_name": {
+            "type": "string",
+            "description": "The person's name."
+          },
+          "source": {
+            "type": "string",
+            "description": "`page`, `cli`, `mcp`, `api` or `pr_comment`."
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
       "StepStatus": {
         "type": "string",
         "description": "A plan task's state, from `report_step`.",
@@ -10417,6 +10974,44 @@
           }
         ],
         "description": "One summary. `kind` names the variant on the wire."
+      },
+      "Taken": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/steer`: messages put into the session,\nand the reply to earlier ones.",
+        "required": [
+          "round",
+          "epoch"
+        ],
+        "properties": {
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "taken": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ids now in the session's input."
+          },
+          "replied": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ids the reply answers."
+          },
+          "reply": {
+            "type": "string",
+            "description": "Claude's first words after them."
+          }
+        }
       },
       "TakeoverAnswer": {
         "type": "object",
@@ -10970,6 +11565,8 @@
           "not_assigned",
           "jira_not_linked",
           "jira_link_unconfirmed",
+          "jira_link_contested",
+          "jira_name_mismatch",
           "github_not_linked",
           "no_repo_access",
           "team_cloud_repo",

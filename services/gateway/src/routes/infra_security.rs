@@ -526,20 +526,41 @@ pub async fn check(
     Ok((StatusCode::ACCEPTED, Json(json!({ "status": "queued" }))))
 }
 
+/// `POST /api/security/infrastructure/findings/{id}/fix` body: "Run on".
+#[derive(Debug, serde::Deserialize, Default)]
+pub struct FixBody {
+    /// `cloud`, or `machine:<device id>` (an admin's pick, or the
+    /// machine's owner's, where its owner allows AWS vulnerability fixes).
+    /// Left out: the team's "Where work runs".
+    #[serde(default, rename = "where")]
+    pub run_where: Option<String>,
+}
+
 /// POST /api/security/infrastructure/findings/{id}/fix
 pub async fn fix(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
     Path(id): Path<String>,
-) -> Result<Json<Value>, StatusCode> {
-    claims.require_role(3)?;
+    body: Option<Json<FixBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let code = |c: StatusCode| (c, Json(json!({ "error": c.canonical_reason() })));
+    claims.require_role(3).map_err(code)?;
+    let run_where = body.and_then(|b| b.0.run_where);
     if id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(code(StatusCode::BAD_REQUEST));
     }
-    let found = load_records(&state, &claims.team_id).await?;
+    let found = load_records(&state, &claims.team_id).await.map_err(code)?;
     let Some(r) = found.iter().find(|r| r.finding.id == id) else {
-        return Err(StatusCode::NOT_FOUND);
+        return Err(code(StatusCode::NOT_FOUND));
     };
+    let chosen = super::local_runs::route_of_where(
+        &state,
+        &claims,
+        run_where.as_deref(),
+        runner_api::team_work::WorkKind::AwsVulnerability,
+    )
+    .await
+    .map_err(|e| super::security::refused_where(&e))?;
     let skip = match (
         r.finding.fix.kind,
         r.status,
@@ -560,9 +581,23 @@ pub async fn fix(
     if let Some(reason) = skip {
         return Ok(Json(json!({ "status": "skipped", "reason": reason })));
     }
-    queue(&state, &claims, "infrastructure_fix", &id).await?;
+    let msg = WorkerMessage::SecurityEvent(SecurityEventMessage {
+        team_id: claims.team_id.clone(),
+        kind: "infrastructure_fix".into(),
+        repo: id.clone(),
+        requested_by: claims.email.clone(),
+        route_override: chosen.as_ref().map(|c| c.route.clone()),
+        ..Default::default()
+    });
+    super::github_webhook::send_to_queue(&state, &state.config.ticket_queue_url, &msg)
+        .await
+        .map_err(code)?;
     tracing::info!(team = %claims.team_id, finding = %id, by = %claims.email, "Infrastructure fix requested");
-    Ok(Json(json!({ "status": "queued", "reason": null })))
+    Ok(Json(json!({
+        "status": "queued",
+        "reason": null,
+        "runs_on": chosen.as_ref().map(|c| c.label.clone()),
+    })))
 }
 
 #[derive(Debug, serde::Deserialize, Default)]

@@ -19,6 +19,8 @@ pub mod dash;
 pub mod dash_brain;
 pub mod data;
 #[cfg(test)]
+mod data_tests;
+#[cfg(test)]
 mod e2e;
 pub mod evidence;
 #[cfg(test)]
@@ -27,18 +29,24 @@ pub mod follow;
 pub mod handed;
 #[cfg(test)]
 mod handed_tests;
+#[cfg(test)]
+mod jira_rows_tests;
 pub mod mcp;
 #[cfg(test)]
 mod notify_e2e;
 #[cfg(test)]
 pub mod openapi;
+pub mod ops;
 pub mod placement;
 pub mod plan_on;
 pub mod review_rules;
+#[cfg(test)]
+mod run_on_tests;
 pub mod runner;
 pub mod session;
 #[cfg(test)]
 mod session_tests;
+pub mod steer;
 #[cfg(test)]
 mod team_work_tests;
 #[cfg(test)]
@@ -84,6 +92,14 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "handed::runner_takeover",
     ),
     ("POST", "/runner/runs/:run_id/handed", "handed::handed"),
+    ("GET", "/runner/team-runs", "steer::team_runs"),
+    ("POST", "/runner/runs/:run_id/say", "steer::say"),
+    (
+        "GET",
+        "/runner/runs/:run_id/conversation",
+        "steer::conversation",
+    ),
+    ("POST", "/runner/runs/:run_id/steer", "steer::taken"),
     ("POST", "/runner/signout", "runner::signout"),
     ("POST", "/runner/report", "runner::report"),
     ("POST", "/runner/runs/:run_id/asks", "asks::ask"),
@@ -123,6 +139,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("PUT", "/local-runs/policy", "dash::save_policy"),
     ("GET", "/local-runs/work-routes", "dash::work_routes_get"),
     ("PUT", "/local-runs/work-routes", "dash::work_routes_save"),
+    ("GET", "/local-runs/run-on", "dash::run_on"),
     ("POST", "/local-runs/kill", "dash::kill"),
     ("GET", "/runs/:run_id/local", "dash::run_local"),
     ("POST", "/runs/:run_id/local/where", "dash::run_where"),
@@ -517,22 +534,27 @@ pub async fn take_give_route(
     (ttl >= now()).then(|| (g("owner"), g("route"), g("plan_on")))
 }
 
-/// The ticket's assignee as a member, the give's one-off route (a
-/// `local` choice only when the giver is the assignee) and its one-off
-/// choice of where the plan is written (`plan_on_for`).
+/// The ticket's assignee (the member, or why their Jira link doesn't
+/// settle it), the give's one-off route (a `local` choice only when the
+/// giver is the assignee) and its one-off choice of where the plan is
+/// written (`plan_on_for`).
 pub async fn ticket_route(
     state: &AppState,
     team: &str,
     ticket: &str,
     assignee_account: &str,
-) -> (Option<String>, Option<String>, Option<String>) {
-    let assignee = crate::identity::member_of_jira_account(state, team, assignee_account).await;
+) -> (
+    common::foryou::AssigneeStanding,
+    Option<String>,
+    Option<String>,
+) {
+    let standing = crate::identity::assignee_of_jira_account(state, team, assignee_account).await;
     let Some((owner, route, plan_on)) = take_give_route(state, team, ticket).await else {
-        return (assignee, None, None);
+        return (standing, None, None);
     };
-    let over = route_override_for(&owner, &route, assignee.as_deref());
-    let plan = plan_on_for(&owner, &plan_on, assignee.as_deref());
-    (assignee, over, plan)
+    let over = route_override_for(&owner, &route, standing.member());
+    let plan = plan_on_for(&owner, &plan_on, standing.member());
+    (standing, over, plan)
 }
 
 /// A give's plan choice as the run takes it: `cloud` from anyone, `mac`
@@ -601,6 +623,92 @@ pub async fn where_for(
         &name,
         dash::is_admin(claims),
     )
+}
+
+/// What `where` on an action asks for, before any check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhereAsked<'a> {
+    /// Left out (or the team's default picked): the team's row decides.
+    Default,
+    Cloud,
+    /// `machine:<device id>`.
+    Machine(&'a str),
+}
+
+/// `where` as an action that starts work sends it: absent, `default`
+/// (the team's row), `cloud`, or `machine:<device id>`.
+pub fn where_asked(run_where: Option<&str>) -> Result<WhereAsked<'_>, String> {
+    match run_where.map(str::trim) {
+        None | Some("") | Some("default") | Some("assignee") => Ok(WhereAsked::Default),
+        Some("cloud") => Ok(WhereAsked::Cloud),
+        Some(w) => match w.strip_prefix("machine:").map(str::trim) {
+            Some(d) if !d.is_empty() => Ok(WhereAsked::Machine(d)),
+            _ => Err("Where is cloud, or machine:<machine id>.".into()),
+        },
+    }
+}
+
+/// A place a person chose for one run: the run message's
+/// `route_override`, and its words ("Sam's Mac Studio").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chosen {
+    pub route: String,
+    pub label: String,
+}
+
+impl Chosen {
+    /// " on Sam's Mac Studio", for the item's history and the reply.
+    pub fn on(c: Option<&Chosen>) -> String {
+        c.map(|c| format!(" on {}", c.label)).unwrap_or_default()
+    }
+}
+
+/// The route an action's `where` gives its run: `None` for the team's
+/// row, the cloud, or a one-off route to one machine, checked now: only an
+/// admin or the machine's owner, and only where its owner allows `kind`
+/// (`team_route::one_off`).
+pub async fn route_of_where(
+    state: &AppState,
+    claims: &crate::models::Claims,
+    run_where: Option<&str>,
+    kind: runner_api::team_work::WorkKind,
+) -> Result<Option<Chosen>, String> {
+    match where_asked(run_where)? {
+        WhereAsked::Default => Ok(None),
+        WhereAsked::Cloud => Ok(Some(Chosen {
+            route: "cloud".into(),
+            label: common::local_runs::team_route::CLOUD_LABEL.into(),
+        })),
+        WhereAsked::Machine(d) => {
+            let machines = dash::team_machines(state, &claims.team_id)
+                .await
+                .map_err(|_| "The team's machines weren't read. Try again.".to_string())?;
+            let name = dash::caller_name(state, claims).await;
+            let route = common::local_runs::team_route::one_off(
+                &machines,
+                d,
+                kind,
+                &claims.sub,
+                &name,
+                dash::is_admin(claims),
+            )?;
+            let label = machines
+                .iter()
+                .find(|m| m.device_id == d)
+                .map(|m| {
+                    if m.person_id == claims.sub {
+                        m.machine_name.clone()
+                    } else {
+                        common::local_runs::team_route::machine_words(
+                            &m.person_name,
+                            &m.machine_name,
+                        )
+                    }
+                })
+                .unwrap_or_default();
+            Ok(Some(Chosen { route, label }))
+        }
+    }
 }
 
 /// A give's route as the run takes it: `cloud` from anyone who gave it,

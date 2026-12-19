@@ -872,6 +872,12 @@ pub struct SecurityEventMessage {
     /// `run` and `retry`: the fix run's ticket (`SEC-...`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ticket: String,
+    /// `fix` and `infrastructure_fix`: where the person chose to run it
+    /// ("Run on"), as the run message's `route_override` (`cloud` or a
+    /// one-off machine route the gateway checked); `None`: the team's
+    /// "Where work runs".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_override: Option<String>,
 }
 
 /// One pull request whose CoderHelm reviews and threads are tidied
@@ -1637,6 +1643,11 @@ pub struct TicketMessage {
     /// account is linked to one (local runs route to their machine).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee_id: Option<String>,
+    /// Why the ticket's Jira assignee isn't a member though somebody's link
+    /// names their account (`foryou::ASSIGNEE_CONTESTED` or
+    /// `foryou::ASSIGNEE_NAME_MISMATCH`): the run's route reason says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee_link: Option<String>,
     /// The tracker's account the ticket is assigned to (a Jira account id),
     /// linked to a member or not: the run page says when it isn't linked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1796,6 +1807,7 @@ impl Default for TicketMessage {
             related: Vec::new(),
             new_run_id: None,
             assignee_id: None,
+            assignee_link: None,
             assignee_account: None,
             route_override: None,
             plan_on: None,

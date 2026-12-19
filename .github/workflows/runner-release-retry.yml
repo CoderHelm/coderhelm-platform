@@ -1,0 +1,49 @@
+name: Runner release retry
+
+# Re-runs a Runner release run's failed jobs when the only jobs that went
+# wrong are ones no machine took: GitHub ends such a job cancelled ("The
+# job was not acquired by Runner of type hosted even after multiple
+# attempts") before any step runs, which happens to macOS jobs when Macs
+# are scarce. runner-release.yml's retry job dispatches this, on main, with
+# the run's id; .github/scripts/release_retry.py waits for that run to
+# finish, checks it, and re-runs its failed jobs, at most twice per run.
+# A re-run of failed jobs keeps every job that passed and its artifacts.
+# A build or test that failed, or a run someone cancelled, is left for a
+# person.
+#
+# Every action is pinned by commit SHA (.github/scripts/check_workflows.py
+# fails CI otherwise).
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: The Runner release run to look at
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: runner-release-retry-${{ inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Re-run the jobs no machine took
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      actions: write # re-run the release run's failed jobs
+      checks: read # the jobs' annotations
+      contents: read # the script, from main
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/release_retry.py
+          sparse-checkout-cone-mode: false
+      - name: Re-run when no machine took the jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: python3 .github/scripts/release_retry.py
