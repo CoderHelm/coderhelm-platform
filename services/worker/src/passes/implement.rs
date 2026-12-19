@@ -984,6 +984,7 @@ pub async fn run(
             explore,
             live: live_guard,
             run_id: run_id.map(|s| s.to_string()),
+            move_gate: super::move_gate::MoveGate::new(&msg.team_id, run_id),
             node_version,
             terraform_version,
             check_budget: std::sync::atomic::AtomicUsize::new(0),
@@ -2343,6 +2344,9 @@ struct WriteToolExecutor<'a> {
     /// no Terraform).
     terraform_version: Option<String>,
     run_id: Option<String>,
+    /// The first write is when the run's coding starts in the cloud; a run
+    /// moved to a machine before it stops the coder (`move_gate`).
+    move_gate: super::move_gate::MoveGate,
     /// Bounds sandbox runs per pass; also the S3 key nonce per attempt.
     check_budget: std::sync::atomic::AtomicUsize,
     /// `bash` commands run in the sandbox in this pass.
@@ -2389,6 +2393,11 @@ impl<'a> ToolExecutor for WriteToolExecutor<'a> {
         name: &str,
         input: &serde_json::Value,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        if is_write_tool(name) || name == "run_codegen" {
+            self.move_gate.before_write(self.state).await?;
+        } else {
+            self.move_gate.look(self.state).await?;
+        }
         self.explore.saw(name, input);
         if name == "bash" {
             return Box::pin(self.bash(input)).await;
@@ -3310,6 +3319,9 @@ impl<'a> WriteToolExecutor<'a> {
     /// Commits a probe's record at its path on the branch. A failure is
     /// logged: the record is still in the round's guard.
     async fn commit_probe(&self, record: &common::e2e::probe::ProbeRecord) {
+        if self.move_gate.before_write(self.state).await.is_err() {
+            return;
+        }
         let message = self.commit_message(&format!("record the probe of {}", record.origin));
         match super::live_guard::commit_record(
             self.github,
