@@ -41,9 +41,10 @@ use sha2::{Digest, Sha256};
 
 use crate::{home, profile};
 
-/// The person's own Claude folder (never the run's).
+/// The person's own Claude folder (never the run's): the one
+/// `CLAUDE_CONFIG_DIR` names, as recorded at setup, else `~/.claude`.
 pub fn person_claude_dir() -> PathBuf {
-    home::user_home().join(".claude")
+    home::PersonClaude::current().dir
 }
 
 fn read_small(p: &Path, max: u64) -> Option<String> {
@@ -267,9 +268,10 @@ fn hash16(parts: &[(String, String)]) -> String {
     hex::encode(h.finalize())[..16].to_string()
 }
 
-/// The person's MCP servers (user scope), as `~/.claude.json` has them.
-pub fn mcp_entries(user_home: &Path) -> BTreeMap<String, Value> {
-    let v: Value = read_small(&user_home.join(".claude.json"), 8 << 20)
+/// The person's MCP servers (user scope), as their `.claude.json` has them
+/// (`~/.claude.json`, or inside the folder `CLAUDE_CONFIG_DIR` names).
+pub fn mcp_entries(claude_json: &Path) -> BTreeMap<String, Value> {
+    let v: Value = read_small(claude_json, 32 << 20)
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
     v["mcpServers"]
@@ -397,12 +399,13 @@ fn description_of(text: &str) -> String {
 /// What the machine has, for "Use my setup". Local servers on the team's
 /// list are asked for their tools.
 pub fn inventory(policy: &SetupPolicy) -> SetupInventory {
-    inventory_at(&person_claude_dir(), &home::user_home(), policy, true)
+    let pc = home::PersonClaude::current();
+    inventory_at(&pc.dir, &pc.json, policy, true)
 }
 
 pub fn inventory_at(
     claude: &Path,
-    user_home: &Path,
+    claude_json: &Path,
     policy: &SetupPolicy,
     ask_servers: bool,
 ) -> SetupInventory {
@@ -440,7 +443,7 @@ pub fn inventory_at(
             refused,
         });
     }
-    for (name, entry) in mcp_entries(user_home).into_iter().take(30) {
+    for (name, entry) in mcp_entries(claude_json).into_iter().take(30) {
         let place = place_of(&entry);
         let tools = if ask_servers && place == McpPlace::Local && policy.server_listed(&name) {
             list_tools(&entry, Duration::from_secs(10)).unwrap_or_default()
@@ -601,9 +604,10 @@ pub fn mirror(
     policy: &SetupPolicy,
     run_allow: &[String],
 ) -> Mirrored {
+    let pc = home::PersonClaude::current();
     mirror_at(
-        &person_claude_dir(),
-        &home::user_home(),
+        &pc.dir,
+        &pc.json,
         run_dir,
         repo,
         pick,
@@ -616,7 +620,7 @@ pub fn mirror(
 #[allow(clippy::too_many_arguments)]
 pub fn mirror_at(
     claude: &Path,
-    user_home: &Path,
+    claude_json: &Path,
     run_dir: &Path,
     repo: &str,
     pick: &RepoSetup,
@@ -740,7 +744,7 @@ pub fn mirror_at(
     }
 
     // MCP servers: local ones, re-listed now, read-only tools only.
-    let entries = mcp_entries(user_home);
+    let entries = mcp_entries(claude_json);
     let mut servers = serde_json::Map::new();
     let mut listed: Vec<InvMcp> = Vec::new();
     for McpPick { server, tools } in &pick.mcp {
@@ -1110,7 +1114,7 @@ mod tests {
         let _h = home::testenv::home("setup-inv");
         let dir = home::root();
         let (claude, home) = person(&dir);
-        let inv = inventory_at(&claude, &home, &policy(), false);
+        let inv = inventory_at(&claude, &home.join(".claude.json"), &policy(), false);
         let names: Vec<&str> = inv.skills.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["acme-migrations", "hooky", "sneaky"]);
         assert_eq!(inv.skills[0].description, "Our migration steps");
@@ -1171,7 +1175,7 @@ mod tests {
         };
         let m = mirror_at(
             &claude,
-            &home_dir,
+            &home_dir.join(".claude.json"),
             &run,
             "acme/web",
             &pick,
@@ -1205,7 +1209,7 @@ mod tests {
         };
         let m = mirror_at(
             &claude,
-            &home_dir,
+            &home_dir.join(".claude.json"),
             &run,
             "acme/web",
             &pick2,
@@ -1294,7 +1298,7 @@ mod tests {
         let pick = asked.unwrap();
         let m = mirror_at(
             &claude,
-            &home_dir,
+            &home_dir.join(".claude.json"),
             &dir.join("run/r2"),
             "acme/web",
             &pick,
@@ -1322,7 +1326,7 @@ mod tests {
         };
         let m = mirror_at(
             &claude,
-            &home_dir,
+            &home_dir.join(".claude.json"),
             &dir.join("run/r3"),
             "acme/web",
             &pick,

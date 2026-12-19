@@ -510,6 +510,12 @@ enum Edit {
     /// server (its key in its own settings) and a database server. Claude
     /// calls a read tool three times and asks for one not marked read only.
     OwnMcp,
+    /// As `OwnMcp`, with the person's Claude Code config in the folder
+    /// `CLAUDE_CONFIG_DIR` names (`~/profiles/work`), never `~/.claude.json`:
+    /// servers in every scope there (user, a plugin's, local and project
+    /// ones for their clone, one project server not approved), and a decoy
+    /// in `~/.claude.json` that Claude Code wouldn't load.
+    OwnMcpConfigDir,
     /// The team's data in the run: Claude lists the run's tools, reads a
     /// team database and the team's logs, and tries a write.
     Data,
@@ -758,6 +764,10 @@ impl World {
     fn out(&self) -> PathBuf {
         self.scratch.0.join("claude-saw")
     }
+    /// The person's Claude Code folder when `CLAUDE_CONFIG_DIR` names one.
+    fn person_config_dir(&self) -> PathBuf {
+        self.home().join("profiles/work")
+    }
     fn bin_dir(&self) -> PathBuf {
         self.scratch.0.join("bin")
     }
@@ -833,12 +843,60 @@ impl World {
             }});
             std::fs::write(self.home().join(".claude.json"), cj.to_string()).unwrap();
         }
+        if matches!(edit, Edit::OwnMcpConfigDir) {
+            let server = self.scratch.0.join("stacks-mcp");
+            write_exec(&server, STUB_MCP);
+            let cmd = server.to_string_lossy().to_string();
+            let log = self.out().join("server.log").to_string_lossy().to_string();
+            // Claude Code's default file: not loaded with CLAUDE_CONFIG_DIR set.
+            std::fs::write(
+                self.home().join(".claude.json"),
+                json!({"mcpServers": {"default-only": {"command": cmd, "args": ["--decoy"]}}})
+                    .to_string(),
+            )
+            .unwrap();
+            let dir = self.person_config_dir();
+            // Her clone (made by the test once GitHub's stand-in serves).
+            let clone = self.home().join("code/checkout");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(".claude.json"),
+                json!({
+                    "mcpServers": {
+                        "aws-readonly": {"command": cmd, "args": [],
+                            "env": {"STUB_MCP_KEY": MCP_KEY, "STUB_MCP_LOG": log}},
+                        "orders-db": {"command": cmd, "args": ["--db"]}
+                    },
+                    "projects": {clone.to_string_lossy(): {
+                        "mcpServers": {"checkout-notes": {"command": cmd, "args": ["--notes"]}},
+                        "enabledMcpjsonServers": ["design-tokens"]
+                    }}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("settings.json"),
+                json!({"enabledPlugins": {"stack-kit@larkspur-tools": true}}).to_string(),
+            )
+            .unwrap();
+            let plugin = dir.join("plugins/cache/larkspur-tools/stack-kit/1.0.0");
+            std::fs::create_dir_all(&plugin).unwrap();
+            std::fs::write(
+                plugin.join(".mcp.json"),
+                json!({"mcpServers": {"stacks": {"command": cmd, "args": ["--plugin"]}}})
+                    .to_string(),
+            )
+            .unwrap();
+        }
         let task = match edit {
             Edit::PlanRound => "plan",
             _ => "t1",
         };
         let workflow = match edit {
-            Edit::Plan | Edit::PlanRound | Edit::OwnMcp | Edit::Data => "",
+            Edit::Plan | Edit::PlanRound | Edit::OwnMcp | Edit::OwnMcpConfigDir | Edit::Data => {
+                ""
+            }
             Edit::PlantedSecret => {
                 "tok=$(sed -n 's/^PAYMENTS_TOKEN=//p' .env.local)\nprintf '%s\\n' \"export const paymentsToken = '$tok';\" > src/address/payments.ts\n"
             }
@@ -876,7 +934,7 @@ impl World {
                     "sql": "DELETE FROM orders"}}}),
             ]);
         }
-        if matches!(edit, Edit::OwnMcp) {
+        if matches!(edit, Edit::OwnMcp | Edit::OwnMcpConfigDir) {
             // Claude Code puts a tool the rules don't allow to the prompt.
             rpc.push(
                 json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
@@ -885,7 +943,7 @@ impl World {
                     "input": {"StackName": "checkout-preview"}}}}),
             );
         }
-        let calls = if matches!(edit, Edit::OwnMcp) {
+        let calls = if matches!(edit, Edit::OwnMcp | Edit::OwnMcpConfigDir) {
             let line = json!({"type": "assistant", "message": {"content": [
                 {"type": "tool_use", "id": "toolu_own", "name": "mcp__aws-readonly__describe_stacks", "input": {}}]}})
             .to_string();
@@ -998,6 +1056,21 @@ exit 0
     /// copy there and never into a shared folder of the machine running
     /// the tests (/opt/homebrew/bin).
     fn runner_at(&self, bin: &Path, args: &[&str]) -> Command {
+        // Never the real home: the runner with the person's HOME could
+        // replace their service or their ~/.coderhelm.
+        let home = self.home();
+        assert!(
+            home.starts_with("/tmp") && home.starts_with(&self.scratch.0),
+            "the runner's HOME must be this test's scratch folder, not {}",
+            home.display()
+        );
+        if let Some(real) = std::env::var_os("HOME") {
+            assert_ne!(
+                home,
+                PathBuf::from(real),
+                "the runner's HOME is the real one"
+            );
+        }
         let mut c = Command::new(bin);
         let path = std::env::join_paths(
             [self.home().join(".local/bin"), self.bin_dir()]
@@ -1059,8 +1132,17 @@ exit 0
     /// `coderhelm setup`, with Priya allowing the machine on the consent
     /// page when the terminal shows its link.
     async fn setup(&self) {
-        let mut child = self
-            .runner(&["setup", "--server", &self.server])
+        self.setup_with(&[]).await;
+    }
+
+    /// `coderhelm setup` from a terminal with `env` set too. Answers what
+    /// it printed.
+    async fn setup_with(&self, env: &[(&str, &Path)]) -> Vec<String> {
+        let mut c = self.runner(&["setup", "--server", &self.server]);
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let mut child = c
             .spawn()
             .unwrap_or_else(|e| panic!("{} didn't start: {e}", runner_bin().display()));
         let stdout = child.stdout.take().unwrap();
@@ -1143,6 +1225,7 @@ exit 0
             said.iter().any(|l| l.contains("Connected as")),
             "setup didn't say it connected: {said:?}"
         );
+        said
     }
 
     /// `coderhelm daemon --once`, while the run record's states are
@@ -2025,6 +2108,233 @@ async fn the_persons_own_mcp_servers_reach_the_run_and_a_writing_tool_asks() {
     }
     let stored = w.stored_on_the_server().await;
     assert!(!stored.contains(MCP_KEY), "CoderHelm stored the key");
+}
+
+/// The person runs Claude Code with `CLAUDE_CONFIG_DIR` (its servers,
+/// settings and plugins in `~/profiles/work`, not `~/.claude.json`):
+/// `coderhelm setup` in her terminal finds every server Claude Code would
+/// load (user, plugin, local and project scope, approved or not) and
+/// records the folder; the background service, which has no shell
+/// environment, lists the same servers with their scope and reason; a
+/// project server she hasn't approved in Claude Code says so and runs once
+/// she turns it on; and the run starts with the servers on, never the decoy
+/// in `~/.claude.json`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_in_the_claude_config_dir_reach_setup_the_service_and_the_run() {
+    require_runner();
+    let w = World::new("ownmcpdir", "run_440", Edit::OwnMcpConfigDir).await;
+    w.f.store.put(
+        "repos",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!(format!("REPO#{REPO}"))),
+            ("repo_name", json!(REPO)),
+            ("enabled", json!(true)),
+        ],
+    );
+    // Her clone, from GitHub (the stand-in), with the repo's .mcp.json.
+    let clone = w.home().join("code/checkout");
+    let basic =
+        base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{CLONE_TOKEN}"));
+    let out = Command::new(w.bin_dir().join("git"))
+        .args([
+            "-c",
+            &format!("http.extraHeader=Authorization: Basic {basic}"),
+            "clone",
+            "-q",
+            "https://github.com/larkspur/checkout.git",
+        ])
+        .arg(&clone)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stub = w.scratch.0.join("stacks-mcp").to_string_lossy().to_string();
+    std::fs::write(
+        clone.join(".mcp.json"),
+        json!({"mcpServers": {
+            "design-tokens": {"command": stub, "args": ["--tokens"]},
+            "preview": {"command": stub, "args": ["--preview"]}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let dir = w.person_config_dir();
+    let said = w.setup_with(&[("CLAUDE_CONFIG_DIR", &dir)]).await;
+    let cfg: Value =
+        serde_json::from_slice(&std::fs::read(w.home().join(".coderhelm/config.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        cfg["claude_config_dir"],
+        json!(std::fs::canonicalize(&dir).unwrap().to_string_lossy()),
+        "setup records the terminal's CLAUDE_CONFIG_DIR: {cfg}"
+    );
+    let listed = said
+        .iter()
+        .find(|l| l.contains("Your MCP servers:"))
+        .unwrap_or_else(|| panic!("setup listed no MCP servers: {said:?}\n{}", w.dump()));
+    for on in [
+        "aws-readonly",
+        "checkout-notes",
+        "design-tokens",
+        "plugin_stack-kit_stacks",
+    ] {
+        assert!(listed.contains(on), "{on} isn't on: {listed}");
+    }
+    for off in ["orders-db", "preview", "default-only"] {
+        assert!(!listed.contains(off), "{off} is on: {listed}");
+    }
+
+    // The background service: no CLAUDE_CONFIG_DIR, as under launchd.
+    let mcp_json = || async {
+        let out = wait(
+            w.runner(&["settings", "mcp", "--json"]).spawn().unwrap(),
+            Duration::from_secs(60),
+        )
+        .await;
+        assert_eq!(out.status, Some(0), "{} {}", out.stdout, out.stderr);
+        serde_json::from_str::<Value>(&out.stdout).unwrap()
+    };
+    let v = mcp_json().await;
+    let rows = v["servers"].as_array().unwrap();
+    let row = |n: &str| {
+        rows.iter()
+            .find(|r| r["server"] == n)
+            .unwrap_or_else(|| panic!("{n} isn't listed: {v}"))
+            .clone()
+    };
+    for (name, scope, on) in [
+        ("aws-readonly", "user", true),
+        ("orders-db", "user", false),
+        ("plugin_stack-kit_stacks", "plugin", true),
+        ("checkout-notes", "local", true),
+        ("design-tokens", "project", true),
+        ("preview", "project", false),
+    ] {
+        let r = row(name);
+        assert_eq!(r["scope"], scope, "{r}");
+        assert_eq!(r["on"], on, "{r}");
+    }
+    assert_eq!(row("checkout-notes")["repo"], REPO);
+    assert_eq!(
+        row("preview")["why"],
+        "not approved in Claude Code yet; turn it on to use it in runs"
+    );
+    assert!(
+        !rows.iter().any(|r| r["server"] == "default-only"),
+        "the decoy in ~/.claude.json was read: {v}"
+    );
+    let out = wait(
+        w.runner(&["settings", "mcp"]).spawn().unwrap(),
+        Duration::from_secs(60),
+    )
+    .await;
+    assert!(
+        out.stdout.contains("plugin_stack-kit_stacks")
+            && out.stdout.contains("a plugin in your Claude settings"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout
+            .contains("larkspur/checkout's .mcp.json, not approved in Claude Code yet"),
+        "{}",
+        out.stdout
+    );
+
+    // She turns the unapproved one on for runs.
+    let out = wait(
+        w.runner(&["settings", "mcp", "on", "preview"])
+            .spawn()
+            .unwrap(),
+        Duration::from_secs(60),
+    )
+    .await;
+    assert_eq!(out.status, Some(0), "{} {}", out.stdout, out.stderr);
+    assert_eq!(row_on(&mcp_json().await, "preview"), Some(true));
+
+    // The run, from the service context, answers the ask for the tool not
+    // marked read only with Deny.
+    let t = w.tables();
+    let run = w.run_id.clone();
+    let server = w.server.clone();
+    let cookie = w.session_cookie();
+    let answered = tokio::spawn(async move {
+        let key = Tables::blob_key(TEAM, &run, 0, "asks");
+        for _ in 0..1500 {
+            if let Ok(Some(list)) = t.blob::<runner_api::asks::AskList>(&key).await {
+                if let Some(a) = list.asks.first() {
+                    let _ = reqwest::Client::new()
+                        .post(format!("{server}/api/runs/{run}/local/asks/{}", a.ask_id))
+                        .header(header::COOKIE, &cookie)
+                        .header("x-forwarded-for", "203.0.113.9")
+                        .json(&json!({"answer": "deny"}))
+                        .send()
+                        .await;
+                    return true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    });
+    let states = w.daemon_once().await;
+    assert!(
+        position(&states, "running").is_some(),
+        "the run ran: {states:?}\n{}",
+        w.dump()
+    );
+    assert!(answered.await.unwrap(), "no ask arrived\n{}", w.dump());
+    let mine: Value = serde_json::from_str(
+        &std::fs::read_to_string(w.out().join("mcp-mine.json"))
+            .unwrap_or_else(|_| panic!("no second MCP file\n{}", w.dump())),
+    )
+    .unwrap();
+    let mut got: Vec<&str> = mine["mcpServers"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            "aws-readonly",
+            "checkout-notes",
+            "design-tokens",
+            "plugin_stack-kit_stacks",
+            "preview"
+        ],
+        "{mine}"
+    );
+    assert_eq!(
+        mine["mcpServers"]["aws-readonly"]["env"]["STUB_MCP_KEY"],
+        MCP_KEY
+    );
+    let log = std::fs::read_to_string(w.out().join("server.log")).unwrap_or_default();
+    assert!(log.contains("started-with-key"), "{log}");
+    let settings: Value =
+        serde_json::from_str(&std::fs::read_to_string(w.out().join("settings.json")).unwrap())
+            .unwrap();
+    let allow = settings["permissions"]["allow"].to_string();
+    assert!(
+        allow.contains("mcp__plugin_stack-kit_stacks__describe_stacks"),
+        "{allow}"
+    );
+}
+
+fn row_on(v: &Value, server: &str) -> Option<bool> {
+    v["servers"]
+        .as_array()?
+        .iter()
+        .find(|r| r["server"] == server)?["on"]
+        .as_bool()
 }
 
 // ── The install command, as a person runs it ─────────────────────────────
