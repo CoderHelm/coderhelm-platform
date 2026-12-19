@@ -1,4 +1,4 @@
-// CoderHelm's Floorplan driver on the made-up harbor app in fixtures/harbor
+// CoderHelm's Floorplan driver on the made-up fernway app in fixtures/fernway
 // (a web app and an API in two repositories), with the vendored release:
 // - a first map, given the architecture and description answers the worker's
 //   model jobs would send, builds clean;
@@ -10,7 +10,7 @@
 //   calls, infra, webhooks and data links, each with its evidence;
 // - journeys kept from the last map are re-checked and drawn, and a large
 //   output comes back in parts the worker joins;
-// - fixtures/harbor-graph.json (what the Rust adapter's tests read) still has
+// - fixtures/fernway-graph.json (what the Rust adapter's tests read) still has
 //   the shape this release writes, so a bump that changes the format fails
 //   here (regenerate with make-fixture.mjs, then fix the adapter);
 // - on the made-up library website in fixtures/library, each page its catch-all
@@ -29,27 +29,27 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { drive, galleryAnswers, harborAnswers, libraryAnswers, output, read, run, shape, workdir } from './harness.mjs';
+import { drive, galleryAnswers, fernwayAnswers, libraryAnswers, output, read, run, shape, workdir } from './harness.mjs';
 import * as flows from './coderhelm/flows.mjs';
 
 test('a first map builds, and the screen reaches the endpoint and the service behind it', () => {
-  const dir = workdir(harborAnswers(), 'start');
+  const dir = workdir(fernwayAnswers(), 'start');
   const { result, graph } = drive(dir);
   assert.equal(result.build.ok, true, JSON.stringify(result.build.errors));
   assert.equal(result.build.descriptions.complete, true);
   assert.equal(graph.schema, 'floorplan/graph@1');
-  assert.ok(graph.links.some((l) => l.k === 'http' && l.a === 'f:harbor-web/lib/slots.ts' && l.b === 'f:harbor-api/src/bookings.js'));
-  const screen = graph.screens.find((s) => s.url === '/slots/:id');
+  assert.ok(graph.links.some((l) => l.k === 'http' && l.a === 'f:fernway-web/lib/products.ts' && l.b === 'f:fernway-api/src/reservations.js'));
+  const screen = graph.screens.find((s) => s.url === '/products/:id');
   const behind = screen.behind.map((b) => b.id);
-  assert.ok(behind.includes('f:harbor-api/src/bookings.js'), behind.join(', '));
-  assert.ok(graph.links.some((l) => l.a === 'f:harbor-api/src/billing.js' && l.b === 'n:stripe'));
-  assert.equal(graph.routes[0].name, 'Book a slot');
+  assert.ok(behind.includes('f:fernway-api/src/reservations.js'), behind.join(', '));
+  assert.ok(graph.links.some((l) => l.a === 'f:fernway-api/src/billing.js' && l.b === 'n:stripe'));
+  assert.equal(graph.routes[0].name, 'Reserve a product');
   assert.ok(fs.existsSync(path.join(dir, 'out', 'state.b64')));
-  assert.deepEqual(shape(read('fixtures/harbor-graph.json')), shape(graph));
+  assert.deepEqual(shape(read('fixtures/fernway-graph.json')), shape(graph));
 });
 
 test("CoderHelm's detectors add screens, services, calls, infra, webhooks and data links", () => {
-  const { result, graph } = drive(workdir(harborAnswers(), 'start'));
+  const { result, graph } = drive(workdir(fernwayAnswers(), 'start'));
   assert.equal(result.coderhelm.ok, true, result.coderhelm.error);
   const link = (k, a, b) => graph.links.find((l) => l.k === k && l.a === a && l.b === b);
   const added = (l) => l && l.evidence?.length && typeof l.inferred === 'boolean' && l.evidence.every((e) => e.file && e.line && ['code', 'inferred'].includes(e.how) && e.confidence > 0);
@@ -57,36 +57,36 @@ test("CoderHelm's detectors add screens, services, calls, infra, webhooks and da
   assert.ok(graph.nodes.every((n) => ['system', 'part', 'code'].includes(n.level)));
   // screens: React Navigation in an app/ folder, with sign-in gates; Floorplan's fake Expo screens are gone
   const mobile = graph.screens.filter((s) => s.app === 'mobile');
-  assert.deepEqual(mobile.map((s) => [s.url, s.nav.gate]).sort(), [['/(Stack)/SignIn', 'signed_out'], ['/(Stack)/SlotDetail', 'signed_in'], ['/(Stack)/Slots', 'signed_in']]);
+  assert.deepEqual(mobile.map((s) => [s.url, s.nav.gate]).sort(), [['/(Stack)/ProductDetail', 'signed_in'], ['/(Stack)/Products', 'signed_in'], ['/(Stack)/SignIn', 'signed_out']]);
   assert.ok(!graph.screens.some((s) => s.fw === 'expo'), 'fake expo screens');
-  assert.ok(mobile.every((s) => s.nav.evidence[0].file === 'harbor-mobile/app/navigation/RootNavigator.tsx'));
+  assert.ok(mobile.every((s) => s.nav.evidence[0].file === 'fernway-mobile/app/navigation/RootNavigator.tsx'));
   // Floorplan's own buildScreens filled what is behind the screen: the request, the server code, Stripe
-  const detail = mobile.find((s) => s.url.endsWith('/SlotDetail'));
-  for (const id of ['f:harbor-mobile/app/lib/api.ts', 'f:harbor-api/src/bookings.js', 'n:stripe']) assert.ok(detail.behind.some((b) => b.id === id), id);
-  assert.ok(added(link('nav', 'f:harbor-mobile/app/screens/Slots.tsx', 'f:harbor-mobile/app/screens/SlotDetail.tsx')));
+  const detail = mobile.find((s) => s.url.endsWith('/ProductDetail'));
+  for (const id of ['f:fernway-mobile/app/lib/api.ts', 'f:fernway-api/src/reservations.js', 'n:stripe']) assert.ok(detail.behind.some((b) => b.id === id), id);
+  assert.ok(added(link('nav', 'f:fernway-mobile/app/screens/Products.tsx', 'f:fernway-mobile/app/screens/ProductDetail.tsx')));
   // calls through a wrapper reach the endpoint in the other repository
-  assert.ok(link('http', 'f:harbor-mobile/app/screens/SlotDetail.tsx', 'f:harbor-api/src/bookings.js'));
+  assert.ok(link('http', 'f:fernway-mobile/app/screens/ProductDetail.tsx', 'f:fernway-api/src/reservations.js'));
   // outside services: the architecture's Stripe gains its evidence; an env-only service is named; AWS SDK found
   const node = (id) => graph.nodes.find((n) => n.id === id);
   assert.equal(node('stripe').how, 'catalog');
-  assert.equal(node('ext-tidewatch').how, 'env');
-  assert.equal(node('ext-tidewatch').inferred, true);
+  assert.equal(node('ext-parcelway').how, 'env');
+  assert.equal(node('ext-parcelway').inferred, true);
   assert.equal(node('ext-s3').how, 'sdk');
-  assert.ok(!graph.nodes.some((n) => /harbor/i.test(n.vendor || '')), 'the team\'s own endpoint is not an outside service');
-  assert.ok(added(link('http', 'f:harbor-api/src/tides.js', 'n:ext-tidewatch')));
+  assert.ok(!graph.nodes.some((n) => /fernway/i.test(n.vendor || '')), 'the team\'s own endpoint is not an outside service');
+  assert.ok(added(link('http', 'f:fernway-api/src/parcels.js', 'n:ext-parcelway')));
   // infra joined to code: the bucket triggers the function's code; the function deploys from its folder and workflow
-  assert.equal(node('infra-harbor-receipts-function').parent, 'cloud');
-  const trig = link('trigger', 'n:infra-bucket-uploads', 'f:harbor-api/src/receipts/index.js');
+  assert.equal(node('infra-fernway-receipts-function').parent, 'cloud');
+  const trig = link('trigger', 'n:infra-bucket-uploads', 'f:fernway-api/src/receipts/index.js');
   assert.ok(added(trig));
   assert.equal(trig.inferred, false);
-  const dep = link('deploy', 'n:infra-harbor-receipts-function', 'f:harbor-api/src/receipts/index.js');
+  const dep = link('deploy', 'n:infra-fernway-receipts-function', 'f:fernway-api/src/receipts/index.js');
   assert.ok(added(dep));
-  assert.ok(dep.evidence.some((e) => e.file === 'harbor-api/.github/workflows/deploy-receipts.yml'));
+  assert.ok(dep.evidence.some((e) => e.file === 'fernway-api/.github/workflows/deploy-receipts.yml'));
   // a vendor's callback and a nightly load into a table an entity holds
-  const hook = link('webhook', 'n:stripe', 'f:harbor-api/src/webhooks.js');
+  const hook = link('webhook', 'n:stripe', 'f:fernway-api/src/webhooks.js');
   assert.ok(added(hook));
   assert.deepEqual(hook.labels, ['POST /webhooks/stripe']);
-  assert.ok(added(link('data', 'f:harbor-infra/dags/nightly_slots.py', 'f:harbor-api/src/entities/slot.entity.ts')));
+  assert.ok(added(link('data', 'f:fernway-infra/dags/nightly_products.py', 'f:fernway-api/src/entities/product.entity.ts')));
   // nothing added comes from a test file
   assert.ok(graph.links.filter((l) => l.evidence).every((l) => l.evidence.every((e) => !/(^|\/)(tests?|__tests__)\/|\.(test|spec)\./.test(e.file))));
 });
@@ -94,13 +94,13 @@ test("CoderHelm's detectors add screens, services, calls, infra, webhooks and da
 test('a first run with no architecture scans and asks for one', () => {
   const { result, graph } = drive(workdir({}, 'start'));
   assert.equal(result.scan.ok, true);
-  assert.match(result.scan.summary, /harbor-api/);
+  assert.match(result.scan.summary, /fernway-api/);
   assert.equal(result.build, undefined);
   assert.equal(graph, null);
 });
 
 test('a refresh with nothing changed carries every description over', () => {
-  const first = workdir(harborAnswers(), 'start');
+  const first = workdir(fernwayAnswers(), 'start');
   drive(first);
   // The next run starts from the state the first one handed back.
   const second = workdir({}, 'refresh');
@@ -109,11 +109,11 @@ test('a refresh with nothing changed carries every description over', () => {
   const { result, graph } = drive(second);
   assert.equal(result.refresh.ok, true, JSON.stringify(result.refresh.errors));
   assert.equal(result.build.descriptions.complete, true);
-  assert.equal(graph.routes[0].name, 'Book a slot');
+  assert.equal(graph.routes[0].name, 'Reserve a product');
 });
 
 test("a map made by another extractor is scanned again in full, keeping the parts and descriptions", () => {
-  const first = workdir(harborAnswers(), 'start');
+  const first = workdir(fernwayAnswers(), 'start');
   drive(first);
   // The worker's `scan` mode, from the state the last map handed back: a
   // whole new scan (not Floorplan's refresh), and nothing for the model.
@@ -126,7 +126,7 @@ test("a map made by another extractor is scanned again in full, keeping the part
   assert.equal(result.build.ok, true, JSON.stringify(result.build.errors));
   assert.equal(result.build.descriptions.complete, true);
   assert.equal(result.coderhelm.ok, true, result.coderhelm.error);
-  assert.equal(graph.routes[0].name, 'Book a slot');
+  assert.equal(graph.routes[0].name, 'Reserve a product');
   assert.ok(graph.screens.some((s) => s.app === 'mobile'));
 });
 
@@ -137,24 +137,24 @@ test("answers can only become the map's own files", () => {
 });
 
 test('journeys kept from the last map are re-checked and drawn on it', () => {
-  const first = workdir(harborAnswers(), 'start');
+  const first = workdir(fernwayAnswers(), 'start');
   const { result, graph } = drive(first);
   // The mobile app's sign-in screen (from the detectors) starts a journey,
-  // and so does the slot screen, whose own code books a slot: the model is
+  // and so does the product screen, whose own code reserves a product: the model is
   // asked about both, with the candidates around each.
-  assert.deepEqual(result.flows.todo.entries.map((e) => e.key), ['screen:mobile:/(Stack)/SignIn', 'screen:mobile:/(Stack)/SlotDetail'], JSON.stringify(result.flows.report));
+  assert.deepEqual(result.flows.todo.entries.map((e) => e.key), ['screen:mobile:/(Stack)/SignIn', 'screen:mobile:/(Stack)/ProductDetail'], JSON.stringify(result.flows.report));
   assert.deepEqual(result.flows.todo.groups.map((g) => [g.family, g.app]), [["sign-in", "mobile"], ["booking", "mobile"]]);
-  // One navigation hop: the screen it lands on, not the booking further on.
-  assert.match(result.flows.todo.groups[0].list, /screen mobile \/\(Stack\)\/Slots/);
-  assert.doesNotMatch(result.flows.todo.groups[0].list, /bookings/);
+  // One navigation hop: the screen it lands on, not the reservation further on.
+  assert.match(result.flows.todo.groups[0].list, /screen mobile \/\(Stack\)\/Products/);
+  assert.doesNotMatch(result.flows.todo.groups[0].list, /reservations/);
   assert.ok(result.flows.report.candidates >= 3);
   // A journey as the worker's model step would have stored it.
   const c = flows.candidates(graph, flows.reader(path.join(first, 'root')));
   const step = (key, note) => { const x = c.list.find((y) => y.key === key); assert.ok(x, key); return { key, kind: x.kind, view: x.view, note, evidence: x.evidence, linked: true }; };
   const request = c.list.find((x) => x.kind === 'request');
-  const store = { schema: flows.SCHEMA, asked: {}, flows: [{ id: 'book-a-slot', title: 'Book a slot', entry: 'screen:web:/slots/:id', origin: 'model', steps: [
-    step('screen:web:/slots/:id', 'The guest opens a slot.'),
-    step(request.key, 'The page asks the API to book it.'),
+  const store = { schema: flows.SCHEMA, asked: {}, flows: [{ id: 'reserve-a-product', title: 'Reserve a product', entry: 'screen:web:/products/:id', origin: 'model', steps: [
+    step('screen:web:/products/:id', 'The shopper opens a product.'),
+    step(request.key, 'The page asks the API to reserve it.'),
     step('n:stripe', 'Stripe charges the card.'),
   ] }] };
   const second = workdir({}, 'refresh', { flows: 'visible' });
@@ -165,10 +165,10 @@ test('journeys kept from the last map are re-checked and drawn on it', () => {
   // Parts: every output larger than 2,000 characters comes back split.
   const again = drive(second, { CODERHELM_OUT_PART: '2000' });
   assert.ok(fs.readdirSync(path.join(second, 'out')).includes('graph.b64.000'));
-  const drawn = again.graph.flows.find((f) => f.id === 'book-a-slot');
-  assert.deepEqual(drawn.steps.map((s) => s.ref), ['f:harbor-web/app/slots/[id]/page.tsx', 'r:0', 'n:stripe']);
+  const drawn = again.graph.flows.find((f) => f.id === 'reserve-a-product');
+  assert.deepEqual(drawn.steps.map((s) => s.ref), ['f:fernway-web/app/products/[id]/page.tsx', 'r:0', 'n:stripe']);
   // The request cites a call site and the handler that answers it.
-  assert.equal(drawn.steps[1].evidence[1].file, 'harbor-api/src/bookings.js');
+  assert.equal(drawn.steps[1].evidence[1].file, 'fernway-api/src/reservations.js');
   assert.equal(again.result.flows.kept.length, 1);
   // Hidden (the default): kept and re-checked, not drawn.
   const third = workdir({}, 'refresh');

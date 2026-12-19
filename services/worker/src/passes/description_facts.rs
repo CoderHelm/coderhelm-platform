@@ -935,7 +935,7 @@ mod tests {
         )]
     }
 
-    const BODY: &str = "Source ticket: HARBOR-57\n\n1. **Summary** — The export poller retries a timed-out poll three times before it gives up.\n\n2. **Changes**\n\n* `src/export/poller.rs`: the retry loop.\n* `src/export/writer.rs`: flushes after each batch.\n\n3. **Risk** — **Low**, contract unchanged.\n\n4. **Verification**\n\n1. Run `cargo test -p export`.\n\n<!-- coderhelm:unverified -->\n## Open items\n- The export against the live bucket was not run.\n- Lint has not run yet. <!-- coderhelm:ci -->\n<!-- /coderhelm:unverified -->\n\n<sub>Consulted: the platform agent</sub>";
+    const BODY: &str = "Source ticket: FWY-57\n\n1. **Summary** — The export poller retries a timed-out poll three times before it gives up.\n\n2. **Changes**\n\n* `src/export/poller.rs`: the retry loop.\n* `src/export/writer.rs`: flushes after each batch.\n\n3. **Risk** — **Low**, contract unchanged.\n\n4. **Verification**\n\n1. Run `cargo test -p export`.\n\n<!-- coderhelm:unverified -->\n## Open items\n- The export against the live bucket was not run.\n- Lint has not run yet. <!-- coderhelm:ci -->\n<!-- /coderhelm:unverified -->\n\n<sub>Consulted: the platform agent</sub>";
 
     fn inputs<'a>(
         files: &'a [(String, String, String)],
@@ -949,7 +949,7 @@ mod tests {
             floor,
             checks: Some(checks),
             why: Some(Why {
-                reference: "HARBOR-57".into(),
+                reference: "FWY-57".into(),
                 title: "Export poller gives up on the first timeout".into(),
                 url: String::new(),
             }),
@@ -974,16 +974,14 @@ mod tests {
         let f = facts(&inputs(&files, &floor, &checks));
         assert_eq!(f.open.len(), 2);
         assert_eq!(f.open[1].closer, Closer::Ci);
-        let s = shape(BODY, "HARBOR-57: Export poller gives up", f.clone(), None);
+        let s = shape(BODY, "FWY-57: Export poller gives up", f.clone(), None);
         // The phantom file and the unsupported word were corrected.
         assert_eq!(s.corrections.len(), 2, "{:?}", s.corrections);
         assert!(!s.body.contains("writer.rs"), "{}", s.body);
         assert!(!s.body.contains("contract unchanged"), "{}", s.body);
         let seen = common::pr_layout::visible(&s.body);
         assert!(
-            seen.starts_with(
-                "### Problem\nExport poller gives up on the first timeout (HARBOR-57)."
-            ),
+            seen.starts_with("### Problem\nExport poller gives up on the first timeout (FWY-57)."),
             "{seen}"
         );
         assert!(
@@ -1009,12 +1007,12 @@ mod tests {
             "{seen}"
         );
         // The ticket line and the walkthrough are the run page's.
-        for gone in ["Source ticket: HARBOR-57", "the retry loop"] {
+        for gone in ["Source ticket: FWY-57", "the retry loop"] {
             assert!(!s.body.contains(gone), "{gone}: {}", s.body);
         }
         assert_eq!(common::pr_layout::rubric(&s.body, &s.facts), vec![]);
         // Shaping what was shaped changes nothing.
-        let again = shape(&s.body, "HARBOR-57: Export poller gives up", f, None);
+        let again = shape(&s.body, "FWY-57: Export poller gives up", f, None);
         assert_eq!(again.body, s.body);
         assert!(again.corrections.is_empty());
     }
@@ -1033,14 +1031,14 @@ mod tests {
         // One that reaches customers and nothing settles is a yes/no.
         let refund = body.replace(
             "Should the card link open in a new tab?",
-            "Should cancelled bookings be refunded to customers?",
+            "Should cancelled reservations be refunded to customers?",
         );
         let open = open_of(&refund);
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].closer, Closer::Person);
         assert_eq!(
             open[0].text,
-            "Answer: Should cancelled bookings be refunded to customers?"
+            "Answer: Should cancelled reservations be refunded to customers?"
         );
         let asked = shape(
             &refund,
@@ -1053,7 +1051,7 @@ mod tests {
         );
         assert!(
             common::pr_layout::visible(&asked.body).contains(
-                "### Needed from you\n- [ ] <!-- ch:should-cancelled-bookings-be-refunded-to --> **Ticket's owner**, before merge: Yes or no: Should cancelled bookings be refunded to customers? If nobody answers: going ahead as built."
+                "### Needed from you\n- [ ] <!-- ch:should-cancelled-reservations-be-refunde --> **Ticket's owner**, before merge: Yes or no: Should cancelled reservations be refunded to customers? If nobody answers: going ahead as built."
             ),
             "{}",
             asked.body

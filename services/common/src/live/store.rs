@@ -952,11 +952,11 @@ mod tests {
     #[test]
     fn fixed_headers_are_shown_saved_and_reach_the_reader() {
         let mut src = source();
-        src.fixed_headers = vec![("X-Camp-Initials".into(), "ABCD".into())];
+        src.fixed_headers = vec![("X-Shop-Initials".into(), "ABCD".into())];
         let v = src.public_json();
         assert_eq!(
             v["fixed_headers"],
-            json!([{"name": "X-Camp-Initials", "value": "ABCD"}])
+            json!([{"name": "X-Shop-Initials", "value": "ABCD"}])
         );
         assert_eq!(Source::from_item(&src.to_item("TEAM#1")).unwrap(), src);
         assert_eq!(src.reader().fixed_headers, src.fixed_headers);

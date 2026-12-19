@@ -955,10 +955,10 @@ mod tests {
 
     #[test]
     fn the_pull_request_note_names_the_keeper_and_keeps_the_branch() {
-        let n = pr_close_note("ABC-1", "Retry export", "harbor/web#12", "coderhelm/abc-3");
+        let n = pr_close_note("ABC-1", "Retry export", "fernway/web#12", "coderhelm/abc-3");
         assert_eq!(
             n,
-            "Closed by CoderHelm as a duplicate follow-up (Retry export): ABC-1 carries this work in harbor/web#12. \
+            "Closed by CoderHelm as a duplicate follow-up (Retry export): ABC-1 carries this work in fernway/web#12. \
              Its branch `coderhelm/abc-3` is kept."
         );
         assert!(!n.contains('\u{2192}'));

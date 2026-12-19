@@ -1,0 +1,96 @@
+{
+  "floorplan/descriptions/api.json": {
+    "files": {
+      "fernway-api/src/billing.js": {
+        "name": "Card charges",
+        "description": "Charges a shopper's card through Stripe for a product reservation."
+      },
+      "fernway-api/src/reservations.js": {
+        "name": "Product reservations",
+        "description": "Takes a reservation for a product and charges for it."
+      },
+      "fernway-api/src/server.js": {
+        "name": "Reservation service start",
+        "description": "Starts the reservation service and sends product requests to the reservations code."
+      },
+      "fernway-api/src/webhooks.js": {
+        "name": "Payment callbacks",
+        "description": "Takes Stripe's payment events after it checks their signature."
+      },
+      "fernway-api/src/parcels.js": {
+        "name": "Parcel lookup",
+        "description": "Asks the parcel service when a product can be delivered."
+      },
+      "fernway-api/src/entities/product.entity.ts": {
+        "name": "Product record",
+        "description": "The stored product: its id and name."
+      },
+      "fernway-api/src/receipts/index.js": {
+        "name": "Receipt handler",
+        "description": "Reads each receipt uploaded to the receipts bucket."
+      }
+    },
+    "routes": {
+      "POST /products/:id/reservations": {
+        "name": "Reserve a product",
+        "description": "Reserves the product and charges the shopper's card."
+      },
+      "POST /webhooks/stripe": {
+        "name": "Stripe payment events",
+        "description": "Stripe calls this when a payment changes."
+      }
+    }
+  },
+  "floorplan/descriptions/web.json": {
+    "files": {
+      "fernway-web/app/products/[id]/page.tsx": {
+        "name": "Product page",
+        "description": "Shows one product with a button to reserve it."
+      },
+      "fernway-web/lib/products.ts": {
+        "name": "Reservation request",
+        "description": "Sends the reservation for a product to the reservation service."
+      }
+    }
+  },
+  "floorplan/descriptions/mobile.json": {
+    "files": {
+      "fernway-mobile/app/navigation/RootNavigator.tsx": {
+        "name": "App screens",
+        "description": "Lists the app's screens: sign in when signed out, the products when signed in."
+      },
+      "fernway-mobile/app/lib/session.ts": {
+        "name": "Signed-in shopper",
+        "description": "Says who is signed in, if anyone."
+      },
+      "fernway-mobile/app/lib/api.ts": {
+        "name": "Server requests",
+        "description": "Sends the app's requests to the reservation service."
+      },
+      "fernway-mobile/app/screens/SignIn.tsx": {
+        "name": "Sign in",
+        "description": "Signs the shopper in and opens the products."
+      },
+      "fernway-mobile/app/screens/Products.tsx": {
+        "name": "Products",
+        "description": "Lists products; tapping one opens it."
+      },
+      "fernway-mobile/app/screens/ProductDetail.tsx": {
+        "name": "Product",
+        "description": "Shows one product with a button to reserve it."
+      }
+    }
+  },
+  "floorplan/descriptions/cloud.json": {
+    "files": {
+      "fernway-infra/main.tf": {
+        "name": "Receipts setup",
+        "description": "The receipts bucket and the function that runs when a receipt is uploaded."
+      },
+      "fernway-infra/dags/nightly_products.py": {
+        "name": "Nightly product load",
+        "description": "Copies the day's products into the reservation database each night."
+      }
+    }
+  }
+}

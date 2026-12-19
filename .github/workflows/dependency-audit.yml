@@ -47,9 +47,9 @@ jobs:
           python3 .github/scripts/dep_audit.py npm \
             infra coderhelm-jira coderhelm-jira/resources/admin lambda/mcp-proxy \
             services/worker/floorplan/fixtures/gallery/gallery-web \
-            services/worker/floorplan/fixtures/harbor/harbor-api \
-            services/worker/floorplan/fixtures/harbor/harbor-mobile \
-            services/worker/floorplan/fixtures/harbor/harbor-web \
+            services/worker/floorplan/fixtures/fernway/fernway-api \
+            services/worker/floorplan/fixtures/fernway/fernway-mobile \
+            services/worker/floorplan/fixtures/fernway/fernway-web \
             services/worker/floorplan/fixtures/library/library-web
 
   cargo:

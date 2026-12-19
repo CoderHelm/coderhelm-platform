@@ -142,7 +142,7 @@ mod tests {
         // Anything that could say who runs it is refused outright.
         for extra in [
             r#","team":"t""#,
-            r#","repo":"harbor/harbor""#,
+            r#","repo":"fernway/fernway""#,
             r#","text":"x""#,
         ] {
             let j = format!(

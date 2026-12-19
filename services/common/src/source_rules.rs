@@ -2,8 +2,8 @@
 //! never after a page of results came back.
 //!
 //! A ticket asked to stop a vendor's "gift card" item from showing in a
-//! website's class list. The run hid it by guessing from its schedule's
-//! shape (it had no sessions), in the website, after the API had already
+//! website's product list. The run hid it by guessing from its shape (it had
+//! no delivery slots), in the website, after the API had already
 //! paginated the list, so a page could show nine items of ten and the
 //! count was wrong. Its plan named a change in the data sync that brings
 //! the vendor's items in, and that change was never made. The rules:
@@ -38,12 +38,12 @@ pub const GUIDANCE: &str = "How CoderHelm fixes data (built in, for every reposi
      - Fix a data problem where the data comes from. When a record from another system should \
      not show anywhere, exclude it in the sync or import that brings it in, by its ID, not with \
      a filter in the website. Filter in the website only when the ticket is about how the \
-     website shows something. Example: a vendor's \"Gift card\" item shows in the class list: \
+     website shows something. Example: a vendor's \"Gift card\" item shows in the product list: \
      exclude its ID in the vendor sync, not `items.filter(...)` in the page.\n\
      - Hide a record by its stable ID, never by a guess from its shape: not by its schedule, \
      its duration, a name pattern or a missing field, which also match real items. Example: \
      `EXCLUDED_ITEM_IDS = [\"itm_4821\"] // the vendor's gift card`, not \
-     `items.filter(i => i.sessions.length > 0)`.\n\
+     `items.filter(i => i.variants.length > 0)`.\n\
      - Never filter results after the API paginated them: page one then shows nine of ten and \
      the counts and page numbers are wrong. Hide in the query (a WHERE clause, an API \
      parameter) or upstream, so counts and pages stay right.\n\
@@ -768,11 +768,11 @@ pub fn check(files: &[(String, String, String)], ticket: &str, plan: &str) -> Fo
 mod tests {
     use super::*;
 
-    const PAGE_PATCH: &str = "@@ -10,6 +10,7 @@ export async function loadClasses(page) {\n   const res = await fetch(`/api/classes?page=${page}&per_page=10`);\n   const data = await res.json();\n-  return data.items;\n+  return data.items.filter((c) => c.kind !== \"gift_card\");\n }\n";
+    const PAGE_PATCH: &str = "@@ -10,6 +10,7 @@ export async function loadProducts(page) {\n   const res = await fetch(`/api/products?page=${page}&per_page=10`);\n   const data = await res.json();\n-  return data.items;\n+  return data.items.filter((c) => c.kind !== \"gift_card\");\n }\n";
 
     #[test]
     fn a_filter_on_a_fetched_page_is_found() {
-        let hits = page_filters("web/src/pages/classes.tsx", PAGE_PATCH);
+        let hits = page_filters("web/src/pages/products.tsx", PAGE_PATCH);
         assert_eq!(hits.len(), 1);
         assert!(hits[0].contains("data.items.filter("));
     }
@@ -780,7 +780,7 @@ mod tests {
     #[test]
     fn a_filter_in_a_file_that_fetches_everything_is_not_a_page_filter() {
         let patch = "@@ -1,3 +1,3 @@\n const all = await fetchAll();\n-return all;\n+return all.items.filter((c) => c.active);\n";
-        assert!(page_filters("web/src/pages/classes.tsx", patch).is_empty());
+        assert!(page_filters("web/src/pages/products.tsx", patch).is_empty());
     }
 
     #[test]
@@ -791,14 +791,14 @@ mod tests {
 
     #[test]
     fn tests_are_never_read() {
-        assert!(page_filters("web/src/pages/classes.test.tsx", PAGE_PATCH).is_empty());
+        assert!(page_filters("web/src/pages/products.test.tsx", PAGE_PATCH).is_empty());
     }
 
-    const SHAPE_PATCH: &str = "@@ -4,3 +4,4 @@\n const items = await vendor.items();\n+const shown = items.filter((i) => i.schedule.sessions.length > 0);\n";
+    const SHAPE_PATCH: &str = "@@ -4,3 +4,4 @@\n const items = await vendor.items();\n+const shown = items.filter((i) => i.delivery.slots.length > 0);\n";
 
     #[test]
     fn a_hide_by_schedule_shape_is_found() {
-        let hits = pattern_hides("web/src/components/ClassList.tsx", SHAPE_PATCH);
+        let hits = pattern_hides("web/src/components/ProductList.tsx", SHAPE_PATCH);
         assert_eq!(hits.len(), 1);
     }
 
@@ -821,12 +821,14 @@ mod tests {
     #[test]
     fn a_ticket_that_names_a_record_to_hide_is_known() {
         assert!(names_a_record(
-            "The \"Gift card\" item shows up in the class list. It should not show."
+            "The \"Gift card\" item shows up in the product list. It should not show."
         ));
-        assert!(names_a_record("Hide vendor item 48213 from the schedule"));
-        assert!(!names_a_record("Show only classes that still have seats"));
+        assert!(names_a_record("Hide vendor item 48213 from the catalog"));
         assert!(!names_a_record(
-            "Add a \"Book now\" button to the class card"
+            "Show only products that are still in stock"
+        ));
+        assert!(!names_a_record(
+            "Add an \"Add to cart\" button to the product card"
         ));
     }
 
@@ -834,12 +836,12 @@ mod tests {
     fn a_website_filter_for_an_upstream_problem_is_a_note() {
         let f = check(
             &[(
-                "web/src/components/ClassList.tsx".into(),
+                "web/src/components/ProductList.tsx".into(),
                 "modified".into(),
-                "@@ -1,2 +1,3 @@\n+const shown = classes.filter((c) => c.visible);\n".into(),
+                "@@ -1,2 +1,3 @@\n+const shown = products.filter((c) => c.visible);\n".into(),
             )],
-            "Classes from the vendor show twice",
-            "The vendor sync imports each class twice; the fix belongs in the data sync.",
+            "Products from the vendor show twice",
+            "The vendor sync imports each product twice; the fix belongs in the data sync.",
         );
         assert!(f.page_filters.is_empty());
         assert_eq!(f.upstream.len(), 1);
@@ -848,13 +850,13 @@ mod tests {
     /// A pull request that memoizes a list to cut re-renders: its
     /// description says "remove" and carries a heading and a reference, and
     /// its diff filters by what a person types.
-    const MEMO_BODY: &str = "## Summary\nWrap `RosterTable` in `React.memo` and memoize the visible rows to remove extra re-renders when the parent ticks.\n\n## Testing\n- Profiled before and after (#4821)\n- Closes ENG-2041\n";
-    const MEMO_PATCH: &str = "@@ -12,9 +12,14 @@ export function RosterTable({ members, query, page }) {\n-  const rows = members.filter((m) => m.name.toLowerCase().includes(query.toLowerCase()));\n+  const rows = useMemo(\n+    () => members.filter((m) => m.name.toLowerCase().includes(query.toLowerCase())),\n+    [members, query],\n+  );\n+  const upcoming = useMemo(() => rows.filter((m) => m.schedule.length > 0), [rows]);\n   return <Table rows={upcoming} page={page} limit={25} />;\n }\n";
+    const MEMO_BODY: &str = "## Summary\nWrap `OrderTable` in `React.memo` and memoize the visible rows to remove extra re-renders when the parent ticks.\n\n## Testing\n- Profiled before and after (#4821)\n- Closes ENG-2041\n";
+    const MEMO_PATCH: &str = "@@ -12,9 +12,14 @@ export function OrderTable({ orders, query, page }) {\n-  const rows = orders.filter((m) => m.name.toLowerCase().includes(query.toLowerCase()));\n+  const rows = useMemo(\n+    () => orders.filter((m) => m.name.toLowerCase().includes(query.toLowerCase())),\n+    [orders, query],\n+  );\n+  const upcoming = useMemo(() => rows.filter((m) => m.shipments.length > 0), [rows]);\n   return <Table rows={upcoming} page={page} limit={25} />;\n }\n";
 
     /// A pull request that cleans word-processor markup out of
     /// descriptions while mapping records.
-    const SANITIZE_BODY: &str = "Descriptions pasted from a word processor carry \"MsoNormal\" classes and empty paragraphs. Strip that markup while mapping lessons so the page renders clean text.";
-    const SANITIZE_PATCH: &str = "@@ -30,6 +30,15 @@ def to_lesson(raw):\n+def clean_description(html):\n+    if not html:\n+        return \"\"\n+    html = re.sub(r'\\sclass=\"?Mso[^\" >]*\"?', \"\", html)\n+    html = re.sub(r\"<o:p>\\s*</o:p>\", \"\", html, flags=re.I)\n+    return html.strip()\n+\n+def keep_classes(node):\n+    return [c for c in node[\"class\"] if not c.lower().startswith(\"mso\")]\n+\n def to_lesson(raw):\n     return {\n-        \"description\": raw[\"description\"],\n+        \"description\": clean_description(raw[\"description\"]),\n     }\n";
+    const SANITIZE_BODY: &str = "Descriptions pasted from a word processor carry \"MsoNormal\" classes and empty paragraphs. Strip that markup while mapping products so the page renders clean text.";
+    const SANITIZE_PATCH: &str = "@@ -30,6 +30,15 @@ def to_product(raw):\n+def clean_description(html):\n+    if not html:\n+        return \"\"\n+    html = re.sub(r'\\sclass=\"?Mso[^\" >]*\"?', \"\", html)\n+    html = re.sub(r\"<o:p>\\s*</o:p>\", \"\", html, flags=re.I)\n+    return html.strip()\n+\n+def keep_classes(node):\n+    return [c for c in node[\"class\"] if not c.lower().startswith(\"mso\")]\n+\n def to_product(raw):\n     return {\n-        \"description\": raw[\"description\"],\n+        \"description\": clean_description(raw[\"description\"]),\n     }\n";
 
     fn diff(path: &str, patch: &str) -> Vec<(String, String, String)> {
         vec![(path.to_string(), "modified".to_string(), patch.to_string())]
@@ -865,7 +867,7 @@ mod tests {
         assert_eq!(named_record(MEMO_BODY), None);
         assert_eq!(
             check(
-                &diff("web/src/components/RosterTable.tsx", MEMO_PATCH),
+                &diff("web/src/components/OrderTable.tsx", MEMO_PATCH),
                 MEMO_BODY,
                 ""
             ),
@@ -878,20 +880,20 @@ mod tests {
         // It quotes a class name, but no sentence asks to hide a record.
         assert_eq!(named_record(SANITIZE_BODY), None);
         assert_eq!(
-            check(&diff("sync/lessons.py", SANITIZE_PATCH), SANITIZE_BODY, ""),
+            check(&diff("sync/products.py", SANITIZE_PATCH), SANITIZE_BODY, ""),
             Found::default()
         );
         // Rewriting text hides no record, under any ticket.
         let rewrite =
             "@@ -1,2 +1,3 @@\n+    html = re.sub(r\"<o:p>\\s*</o:p>\", \"\", html, flags=re.I)\n";
-        assert!(pattern_hides("sync/lessons.py", rewrite).is_empty());
+        assert!(pattern_hides("sync/products.py", rewrite).is_empty());
     }
 
     #[test]
     fn a_pattern_hide_in_a_hunk_about_another_thing_is_out_of_scope() {
         // The ticket names a record, and the diff has a pattern filter, but
         // not on that record.
-        let ticket = "The \"Gift card\" item shows up in the class list. It should not show.";
+        let ticket = "The \"Gift card\" item shows up in the product list. It should not show.";
         let patch =
             "@@ -1,2 +1,3 @@\n+const staff = people.filter((p) => !/contractor/i.test(p.role));\n";
         assert_eq!(
@@ -902,7 +904,7 @@ mod tests {
 
     #[test]
     fn a_named_record_hidden_by_a_name_regex_is_in_scope() {
-        let ticket = "The \"Gift card\" item shows up in the class list. It should not show.";
+        let ticket = "The \"Gift card\" item shows up in the product list. It should not show.";
         let patch =
             "@@ -1,2 +1,3 @@\n+const shown = items.filter((i) => !/gift card/i.test(i.name));\n";
         let f = check(&diff("web/src/list.tsx", patch), ticket, "");
@@ -918,7 +920,7 @@ mod tests {
     #[test]
     fn what_names_a_record_and_what_does_not() {
         assert_eq!(
-            named_record("Hide vendor item 48213 from the schedule"),
+            named_record("Hide vendor item 48213 from the catalog"),
             Some(NamedRecord {
                 name: None,
                 id: Some("48213".into())
@@ -932,11 +934,11 @@ mod tests {
         );
         // "remove" in one sentence and a quote in another: no record.
         assert_eq!(
-            named_record("Remove extra re-renders. The header says \"Roster\"."),
+            named_record("Remove extra re-renders. The header says \"Orders\"."),
             None
         );
         // A quote inside inline code is code.
-        assert_eq!(named_record("Remove the `\"Roster\"` re-render"), None);
+        assert_eq!(named_record("Remove the `\"Orders\"` re-render"), None);
     }
 
     #[test]

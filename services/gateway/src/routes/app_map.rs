@@ -1081,14 +1081,14 @@ async fn health(state: &AppState, team_id: &str, days: u32) -> Vec<HealthItem> {
 mod tests {
     use super::*;
 
-    fn harbor() -> Value {
+    fn fernway() -> Value {
         let mut g: Value = serde_json::from_str(include_str!(
-            "../../../worker/floorplan/fixtures/harbor-graph.json"
+            "../../../worker/floorplan/fixtures/fernway-graph.json"
         ))
         .unwrap();
         am::stamp_repos(
             &mut g,
-            &am::folders(&["harbor/harbor-web".into(), "harbor/harbor-api".into()]),
+            &am::folders(&["fernway/fernway-web".into(), "fernway/fernway-api".into()]),
         );
         g
     }
@@ -1099,7 +1099,7 @@ mod tests {
     #[test]
     fn the_knowledge_card_says_where_the_map_stands() {
         let now = 1_000_000;
-        let cov = am::MapIndex::of(&harbor()).coverage;
+        let cov = am::MapIndex::of(&fernway()).coverage;
         let map = MapFacts {
             has_map: true,
             written_at: now - 3600,
@@ -1116,7 +1116,7 @@ mod tests {
         assert_eq!(v["built_at"], now - 3600);
         assert_eq!(
             v["coverage"]["screens"],
-            json!({"harbor-mobile": 3, "web": 1})
+            json!({"fernway-mobile": 3, "web": 1})
         );
         assert_eq!(v["coverage"]["outside_services"], 4);
         assert_eq!(v["coverage"]["cloud_links"], 2);
@@ -1174,7 +1174,7 @@ mod tests {
 
     #[test]
     fn a_team_reads_only_its_own_map() {
-        let mine = harbor();
+        let mine = fernway();
         let q = |id: &str| MapQuery {
             id: id.into(),
             ..Default::default()
@@ -1192,7 +1192,7 @@ mod tests {
         )
         .is_none());
         assert!(view(&mine, "screen", &q("screen:bookshop:/authors")).is_none());
-        assert!(view(&mine, "screen", &q("/slots/:id")).is_some());
+        assert!(view(&mine, "screen", &q("/products/:id")).is_some());
         // Each team's map has its own keys.
         assert_ne!(am::graph_key("team-a"), am::graph_key("team-b"));
         assert_eq!(am::map_pk("team-a"), "AM#team-a");
@@ -1280,9 +1280,9 @@ mod tests {
 
     fn admin(team: &str) -> Claims {
         Claims {
-            sub: "USER#harbor-admin".into(),
+            sub: "USER#fernway-admin".into(),
             team_id: team.into(),
-            email: "admin@harbor.example".into(),
+            email: "admin@fernway.example".into(),
             role: "admin".into(),
             github_login: None,
             aud: "coderhelm-dashboard".into(),
@@ -1359,13 +1359,13 @@ mod tests {
             async move { record(&d, "settings", team, ev).await }
         };
         put(
-            "TEAM#harbor",
+            "TEAM#fernway",
             MapUse::lookup(agent::CHAT, "map_overview", &json!({}), "{}", &now)
-                .by("ada@harbor.example", "th1"),
+                .by("ada@fernway.example", "th1"),
         )
         .await;
         put(
-            "TEAM#harbor",
+            "TEAM#fernway",
             MapUse::lookup(
                 agent::PLANNER,
                 "map_impact",
@@ -1373,7 +1373,7 @@ mod tests {
                 "{}",
                 &now,
             )
-            .at_work("run1", "harbor/api", 0, "CPM-1"),
+            .at_work("run1", "fernway/api", 0, "CPM-1"),
         )
         .await;
         put(
@@ -1385,17 +1385,17 @@ mod tests {
             let state = state.clone();
             async move { usage(State(state), Extension(claims)).await.unwrap().0 }
         };
-        let ben = read(member("TEAM#harbor", "ben@harbor.example")).await;
+        let ben = read(member("TEAM#fernway", "ben@fernway.example")).await;
         assert_eq!(ben["week_total"], 2, "the team's uses, not another team's");
         let text = ben.to_string();
         assert!(
-            !text.contains("ada@harbor.example"),
+            !text.contains("ada@fernway.example"),
             "a member never sees who: {text}"
         );
-        let ada = read(member("TEAM#harbor", "ada@harbor.example")).await;
-        assert!(ada.to_string().contains("ada@harbor.example"));
-        let boss = read(admin("TEAM#harbor")).await;
-        assert!(boss.to_string().contains("ada@harbor.example"));
+        let ada = read(member("TEAM#fernway", "ada@fernway.example")).await;
+        assert!(ada.to_string().contains("ada@fernway.example"));
+        let boss = read(admin("TEAM#fernway")).await;
+        assert!(boss.to_string().contains("ada@fernway.example"));
         let empty = read(admin("TEAM#nobody")).await;
         assert_eq!(empty["empty"], true);
         assert!(sees_people(&admin("t")) && !sees_people(&member("t", "x")));
@@ -1424,7 +1424,7 @@ mod tests {
     async fn a_second_build_is_refused_while_one_is_queued_or_running() {
         let f = crate::fake_aws::start().await;
         let state = crate::fake_aws::state(&f.url);
-        let team = "TEAM#harbor";
+        let team = "TEAM#fernway";
         // Three presses of "Build the map again" within seconds: one build.
         let (first, body) = press(&state, team).await;
         assert_eq!(first, StatusCode::ACCEPTED);
@@ -1493,7 +1493,7 @@ mod tests {
     async fn presses_at_the_same_moment_still_start_one_build() {
         let f = crate::fake_aws::start().await;
         let state = crate::fake_aws::state(&f.url);
-        let team = "TEAM#harbor";
+        let team = "TEAM#fernway";
         let presses = (0..6).map(|_| press(&state, team));
         let codes: Vec<StatusCode> = futures::future::join_all(presses)
             .await
@@ -1512,7 +1512,7 @@ mod tests {
     async fn a_release_queues_one_build_for_a_map_another_extractor_made() {
         let f = crate::fake_aws::start().await;
         let state = crate::fake_aws::state(&f.url);
-        let team = "TEAM#harbor";
+        let team = "TEAM#fernway";
         let now = chrono::Utc::now().timestamp();
         let made_by = |extractor: &'static str| {
             let dynamo = state.dynamo.clone();
@@ -1686,12 +1686,12 @@ mod tests {
         // A repository the journeys couldn't read: one plain line, gone
         // once it can be read again.
         let mut waiting = done.clone();
-        waiting.unread = vec!["harbor/harbor-etl".into()];
+        waiting.unread = vec!["fernway/fernway-etl".into()];
         let v = status_view(Some(&waiting), facts, 0, now);
         assert_eq!(v["state"], "ready");
         let line = v["journeys_note"].as_str().unwrap();
         assert!(
-            line.starts_with("harbor-etl couldn't be read from GitHub just now"),
+            line.starts_with("fernway-etl couldn't be read from GitHub just now"),
             "{line}"
         );
         assert!(line.contains("every other journey goes on"));
@@ -1719,45 +1719,48 @@ mod tests {
         let f = am::failed(
             Some(&running),
             "b1",
-            "GitHub didn't answer for harbor-api.",
+            "GitHub didn't answer for fernway-api.",
             now,
         )
         .unwrap();
         let v = status_view(Some(&f), MapFacts::default(), 0, now);
         assert_eq!(
             (v["state"].as_str(), v["note"].as_str()),
-            (Some("failed"), Some("GitHub didn't answer for harbor-api."))
+            (
+                Some("failed"),
+                Some("GitHub didn't answer for fernway-api.")
+            )
         );
     }
 
     #[test]
     fn findings_and_plans_read_into_overlay_items() {
-        let f = json!({"id": "f1", "repo": "harbor/harbor-api", "manifest": "package.json", "tier": "P1",
-            "advisory": {"title": "Prototype pollution"}, "evidence": {"lines": [{"file": "src/bookings.js", "line": 5}]}});
+        let f = json!({"id": "f1", "repo": "fernway/fernway-api", "manifest": "package.json", "tier": "P1",
+            "advisory": {"title": "Prototype pollution"}, "evidence": {"lines": [{"file": "src/reservations.js", "line": 5}]}});
         let it = security_item(&f);
         assert_eq!(
             it.files,
             vec![
                 ("package.json".to_string(), 0),
-                ("src/bookings.js".to_string(), 5)
+                ("src/reservations.js".to_string(), 5)
             ]
         );
         assert_eq!(it.link, "/security/detail?id=f1");
-        let r = json!({"id": "i1", "title": "Open bucket", "severity": "important", "fix": {"location": {"repo": "harbor/harbor-api", "file": "infra/main.tf"}}});
+        let r = json!({"id": "i1", "title": "Open bucket", "severity": "important", "fix": {"location": {"repo": "fernway/fernway-api", "file": "infra/main.tf"}}});
         assert_eq!(
             infra_item(&r).unwrap().files,
             vec![("infra/main.tf".to_string(), 0)]
         );
         assert!(infra_item(&json!({"id": "i2"})).is_none());
-        assert_eq!(why_of("# Proposal\n\n## Why\nGuests can't book a slot twice.\nIt double charges.\n\n## What\nx"), "Guests can't book a slot twice. It double charges.");
+        assert_eq!(why_of("# Proposal\n\n## Why\nShoppers can't reserve a product twice.\nIt double charges.\n\n## What\nx"), "Shoppers can't reserve a product twice. It double charges.");
         // Placed on the map, in Floorplan's own Health field.
-        let g = am::with_overlays(harbor(), None, Some(&[it]));
+        let g = am::with_overlays(fernway(), None, Some(&[it]));
         assert!(g["health"]["issues"]
             .as_array()
             .unwrap()
             .iter()
             .any(|i| i["source"] == "coderhelm"
-                && i["items"] == json!(["f:harbor-api/src/bookings.js"])));
+                && i["items"] == json!(["f:fernway-api/src/reservations.js"])));
     }
 
     /// A made-up map the size of a large team's: `files` files in 12 parts
@@ -1805,7 +1808,7 @@ mod tests {
     async fn the_page_gets_an_address_for_the_map_and_small_overlays() {
         let f = crate::fake_aws::start().await;
         let state = crate::fake_aws::state(&f.url);
-        let team = "TEAM#harbor";
+        let team = "TEAM#fernway";
         // No map yet: no address.
         let first = read_map(&state, "TEAM#bookshop").await;
         assert!(first["graph_url"].is_null() && first["graph"].is_null());
@@ -1814,14 +1817,14 @@ mod tests {
         f.store.put_object(
             "bucket",
             &am::graph_key(team),
-            am::gzip(harbor().to_string().as_bytes()),
+            am::gzip(fernway().to_string().as_bytes()),
         );
         let body = read_map(&state, team).await;
         assert_eq!(body["status"]["state"], "ready");
         assert!(body["graph"].is_null(), "the map itself is never sent");
         let url = body["graph_url"].as_str().unwrap();
         assert!(
-            url.contains("/bucket/app-map/TEAM_harbor/view.json.gz?")
+            url.contains("/bucket/app-map/TEAM_fernway/view.json.gz?")
                 && url.contains("X-Amz-Signature=")
                 && url.contains(&format!("X-Amz-Expires={VIEW_URL_SECS}")),
             "{url}"
@@ -1875,8 +1878,8 @@ mod tests {
     async fn an_earlier_releases_copy_is_named_by_repository_without_a_build() {
         let f = crate::fake_aws::start().await;
         let state = crate::fake_aws::state(&f.url);
-        let team = "TEAM#harbor";
-        let g = harbor();
+        let team = "TEAM#fernway";
+        let g = fernway();
         f.store.put_object(
             "bucket",
             &am::graph_key(team),
@@ -1908,8 +1911,8 @@ mod tests {
             .iter()
             .find(|n| n["id"] == "api")
             .unwrap();
-        assert_eq!(api["label"], "harbor-api");
-        assert_eq!(api["role"], "Booking service");
+        assert_eq!(api["label"], "fernway-api");
+        assert_eq!(api["role"], "Reservation service");
         let (idx, _) = am::load_index(&state.s3, "bucket", team).await.unwrap();
         assert_eq!(idx.copy, am::COPY_VERSION);
         // Read again: not written again.
@@ -1926,8 +1929,8 @@ mod tests {
         let Json(p) = part(State(state.clone()), Extension(admin(team)), Query(q))
             .await
             .unwrap();
-        assert_eq!(p["part"]["label"], "harbor-api");
-        assert_eq!(p["part"]["role"], "Booking service");
+        assert_eq!(p["part"]["label"], "fernway-api");
+        assert_eq!(p["part"]["role"], "Reservation service");
     }
 
     /// A page view at a large team's map size, through the real handler: the

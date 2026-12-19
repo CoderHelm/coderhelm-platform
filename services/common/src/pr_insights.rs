@@ -1190,33 +1190,33 @@ mod tests {
 
     #[test]
     fn a_repository_whose_first_review_wait_grew_fires() {
-        let v = waits("acme/harbor", 10, 2 * HOUR, 20 * HOUR);
+        let v = waits("acme/fernway", 10, 2 * HOUR, 20 * HOUR);
         let got = repo_review_wait(&refs(&v), NOW);
         assert_eq!(got.len(), 1);
         assert_eq!(
             got[0].headline,
-            "Pull requests in harbor now wait 20 hours for a first review, up from 2 hours."
+            "Pull requests in fernway now wait 20 hours for a first review, up from 2 hours."
         );
         assert_eq!(got[0].count, 10);
         assert!(got[0].prs[0]["url"]
             .as_str()
             .unwrap()
-            .starts_with("https://github.com/acme/harbor/pull/"));
+            .starts_with("https://github.com/acme/fernway/pull/"));
     }
 
     #[test]
     fn a_small_or_short_move_in_first_review_wait_says_nothing() {
         // Doubled, but by only an hour.
-        let v = waits("acme/harbor", 10, HOUR, 2 * HOUR);
+        let v = waits("acme/fernway", 10, HOUR, 2 * HOUR);
         assert!(repo_review_wait(&refs(&v), NOW).is_empty());
         // Large, but on too few pull requests.
-        let v = waits("acme/harbor", 5, 2 * HOUR, 20 * HOUR);
+        let v = waits("acme/fernway", 5, 2 * HOUR, 20 * HOUR);
         assert!(repo_review_wait(&refs(&v), NOW).is_empty());
     }
 
     #[test]
     fn a_first_reviewer_who_stopped_is_the_driver_and_never_named() {
-        let mut v = waits("acme/harbor", 10, 2 * HOUR, 20 * HOUR);
+        let mut v = waits("acme/fernway", 10, 2 * HOUR, 20 * HOUR);
         for h in v.iter_mut().filter(|h| h.number < 100) {
             h.review_log[0].who = "carla".into();
         }
@@ -1235,28 +1235,28 @@ mod tests {
     fn the_orgs_merge_time_names_the_repository_that_moved_it() {
         let mut v = Vec::new();
         for i in 0..15 {
-            v.push(pr("acme/harbor", i, 45 * DAY, Some(HOUR), 2 * HOUR));
-            v.push(pr("acme/dock", 50 + i, 45 * DAY, Some(HOUR), 2 * HOUR));
+            v.push(pr("acme/fernway", i, 45 * DAY, Some(HOUR), 2 * HOUR));
+            v.push(pr("acme/depot", 50 + i, 45 * DAY, Some(HOUR), 2 * HOUR));
         }
         for i in 0..20 {
-            v.push(pr("acme/harbor", 100 + i, 10 * DAY, Some(HOUR), 30 * HOUR));
+            v.push(pr("acme/fernway", 100 + i, 10 * DAY, Some(HOUR), 30 * HOUR));
         }
         for i in 0..10 {
-            v.push(pr("acme/dock", 150 + i, 10 * DAY, Some(HOUR), 2 * HOUR));
+            v.push(pr("acme/depot", 150 + i, 10 * DAY, Some(HOUR), 2 * HOUR));
         }
         let got = merge_time(&refs(&v), NOW).expect("fires");
         assert!(
-            got.headline.ends_with("harbor accounts for most of it."),
+            got.headline.ends_with("fernway accounts for most of it."),
             "{}",
             got.headline
         );
-        assert!(got.prs.iter().all(|p| p["repo"] == "acme/harbor"));
+        assert!(got.prs.iter().all(|p| p["repo"] == "acme/fernway"));
         // The same on both sides: nothing.
         let same: Vec<History> = (0..30)
             .flat_map(|i| {
                 [
-                    pr("acme/harbor", i, 45 * DAY, None, 3 * HOUR),
-                    pr("acme/harbor", 100 + i, 10 * DAY, None, 4 * HOUR),
+                    pr("acme/fernway", i, 45 * DAY, None, 3 * HOUR),
+                    pr("acme/fernway", 100 + i, 10 * DAY, None, 4 * HOUR),
                 ]
             })
             .collect();
@@ -1271,7 +1271,7 @@ mod tests {
 
     fn open_pr(n: u64, author: &str, age: i64) -> PrRecord {
         PrRecord {
-            repo: "acme/harbor".into(),
+            repo: "acme/fernway".into(),
             number: n,
             title: format!("Open {n}"),
             author: author.into(),
@@ -1284,11 +1284,11 @@ mod tests {
     #[test]
     fn coderhelms_long_wait_against_peoples_fires_with_the_unasked_open_ones() {
         let mut v: Vec<History> = (0..10)
-            .map(|i| pr("acme/harbor", i, 10 * DAY, Some(2 * HOUR), 3 * HOUR))
+            .map(|i| pr("acme/fernway", i, 10 * DAY, Some(2 * HOUR), 3 * HOUR))
             .collect();
         v.extend((0..10).map(|i| {
             ch(pr(
-                "acme/harbor",
+                "acme/fernway",
                 100 + i,
                 10 * DAY,
                 Some(30 * HOUR),
@@ -1305,15 +1305,15 @@ mod tests {
             got.headline,
             "CoderHelm's pull requests wait 30 hours for a first review; people's wait 2 hours."
         );
-        assert!(got.evidence.contains("1 of its open ones has waited over a day with nobody asked to review, all in harbor."), "{}", got.evidence);
+        assert!(got.evidence.contains("1 of its open ones has waited over a day with nobody asked to review, all in fernway."), "{}", got.evidence);
         assert_eq!(got.prs[0]["number"], 7);
         // A short gap: nothing.
         let mut v: Vec<History> = (0..10)
-            .map(|i| pr("acme/harbor", i, 10 * DAY, Some(2 * HOUR), 3 * HOUR))
+            .map(|i| pr("acme/fernway", i, 10 * DAY, Some(2 * HOUR), 3 * HOUR))
             .collect();
         v.extend((0..10).map(|i| {
             ch(pr(
-                "acme/harbor",
+                "acme/fernway",
                 100 + i,
                 10 * DAY,
                 Some(4 * HOUR),
@@ -1325,7 +1325,7 @@ mod tests {
 
     fn closed_unmerged(n: u64, reviewed: bool) -> History {
         let mut h = ch(pr(
-            "acme/harbor",
+            "acme/fernway",
             n,
             20 * DAY,
             reviewed.then_some(HOUR),
@@ -1344,14 +1344,14 @@ mod tests {
     #[test]
     fn coderhelms_unreviewed_closes_fire_and_name_the_repository() {
         let mut v: Vec<History> = (0..8).map(|i| closed_unmerged(i, false)).collect();
-        v.extend((0..4).map(|i| ch(pr("acme/harbor", 50 + i, 10 * DAY, Some(HOUR), 2 * HOUR))));
+        v.extend((0..4).map(|i| ch(pr("acme/fernway", 50 + i, 10 * DAY, Some(HOUR), 2 * HOUR))));
         v[0].request_log = vec![RequestEvent {
             who: "ben".into(),
             at: 1,
             removed_at: 0,
         }];
         let got = coderhelm_unreviewed(&refs(&v), NOW).expect("fires");
-        assert_eq!(got.headline, "8 of CoderHelm's pull requests closed without merging, and no person had reviewed them, all in harbor.");
+        assert_eq!(got.headline, "8 of CoderHelm's pull requests closed without merging, and no person had reviewed them, all in fernway.");
         assert!(
             got.evidence.ends_with("1 of the 8 had a reviewer asked."),
             "{}",
@@ -1380,10 +1380,16 @@ mod tests {
     #[test]
     fn big_pull_requests_taking_much_longer_fire() {
         let mut v: Vec<History> = (0..20)
-            .map(|i| pr("acme/harbor", i, 10 * DAY, Some(HOUR), 2 * HOUR))
+            .map(|i| pr("acme/fernway", i, 10 * DAY, Some(HOUR), 2 * HOUR))
             .collect();
         v.extend((0..10).map(|i| {
-            let mut h = pr("acme/harbor", 100 + i, 10 * DAY, Some(10 * HOUR), 20 * HOUR);
+            let mut h = pr(
+                "acme/fernway",
+                100 + i,
+                10 * DAY,
+                Some(10 * HOUR),
+                20 * HOUR,
+            );
             h.additions = 900;
             h
         }));
@@ -1409,7 +1415,7 @@ mod tests {
             .map(|i| {
                 let w = if i < 10 { 20 * HOUR } else { 2 * HOUR };
                 pr(
-                    "acme/harbor",
+                    "acme/fernway",
                     i,
                     (2 + 3 * i as i64) * DAY,
                     Some(w),
@@ -1440,7 +1446,7 @@ mod tests {
         let got = stale_pile(&o, NOW).expect("fires");
         assert_eq!(
             got.headline,
-            "6 pull requests in harbor have sat untouched for over three months, all drafts."
+            "6 pull requests in fernway have sat untouched for over three months, all drafts."
         );
         for (i, r) in open.iter_mut().enumerate() {
             r.repo = format!("acme/r{i}");
@@ -1464,15 +1470,15 @@ mod tests {
         let calm: Vec<History> = (0..30)
             .flat_map(|i| {
                 [
-                    pr("acme/harbor", i, 45 * DAY, Some(HOUR), 2 * HOUR),
-                    pr("acme/harbor", 100 + i, 10 * DAY, Some(HOUR), 2 * HOUR),
+                    pr("acme/fernway", i, 45 * DAY, Some(HOUR), 2 * HOUR),
+                    pr("acme/fernway", 100 + i, 10 * DAY, Some(HOUR), 2 * HOUR),
                 ]
             })
             .collect();
         let b = build(&refs(&calm), &[], NOW);
         assert_eq!(b["items"].as_array().unwrap().len(), 0);
         assert_eq!(b["empty"], "Nothing unusual in the last 30 days.");
-        let v = waits("acme/harbor", 30, 2 * HOUR, 20 * HOUR);
+        let v = waits("acme/fernway", 30, 2 * HOUR, 20 * HOUR);
         let got = all(&refs(&v), &[], NOW);
         assert!(got.len() <= MAX_SHOWN);
         assert!(got.windows(2).all(|w| w[0].score >= w[1].score));

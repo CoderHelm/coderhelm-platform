@@ -2284,11 +2284,11 @@ mod tests {
     #[test]
     fn extra_headers_are_saved_checked_and_kept_when_left_out() {
         let mut s = rest_source();
-        let body = json!({"fixed_headers": [{"name": "X-Camp-Initials", "value": "ABCD"}]});
+        let body = json!({"fixed_headers": [{"name": "X-Shop-Initials", "value": "ABCD"}]});
         apply_reader_fields(&mut s, &body).unwrap();
         assert_eq!(
             s.fixed_headers,
-            vec![("X-Camp-Initials".to_string(), "ABCD".to_string())]
+            vec![("X-Shop-Initials".to_string(), "ABCD".to_string())]
         );
         // Left out: kept. An empty list: cleared.
         apply_reader_fields(&mut s, &json!({"name": "x"})).unwrap();
@@ -2310,10 +2310,10 @@ mod tests {
         let mut s = rest_source();
         apply_reader_fields(
             &mut s,
-            &json!({"fixed_headers": [{"name": "X-Camp", "value": "A"}]}),
+            &json!({"fixed_headers": [{"name": "X-Shop", "value": "A"}]}),
         )
         .unwrap();
-        assert!(apply_reader_fields(&mut s, &json!({"header_name": "x-camp"})).is_err());
+        assert!(apply_reader_fields(&mut s, &json!({"header_name": "x-shop"})).is_err());
     }
 
     #[test]

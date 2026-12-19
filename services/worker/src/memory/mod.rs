@@ -877,7 +877,7 @@ mod tests {
         // Ordinary learnings, enough to fill a recall on their own.
         for i in 0..12 {
             let text = format!(
-                "Sync job learning {i}: classes and programs are loaded by the nightly sync from the site tables."
+                "Sync job learning {i}: categories and collections are loaded by the nightly sync from the site tables."
             );
             let mut n = MemoryNode::new(
                 AgentId::nil(),
