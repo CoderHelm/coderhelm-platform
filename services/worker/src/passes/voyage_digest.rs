@@ -171,15 +171,28 @@ async fn one_voyage(
         return sent;
     }
     let today = super::local_run::digest::local_date(&f.tz, now);
-    let _ = state
-        .dynamo
-        .put_item()
-        .table_name(&state.config.settings_table_name)
-        .item("pk", s(team))
-        .item("sk", s(&format!("{SENT_PREFIX}{}", v.id)))
-        .item("data", s(&today))
-        .send()
-        .await;
+    // Today's mark is taken first, and only if no other tick took it
+    // (two ticks at once send one digest); it is given back below if no
+    // email went, so the next tick tries again.
+    let mark = |value: String, only_new: bool| {
+        let mut put = state
+            .dynamo
+            .put_item()
+            .table_name(&state.config.settings_table_name)
+            .item("pk", s(team))
+            .item("sk", s(&format!("{SENT_PREFIX}{}", v.id)))
+            .item("data", s(&value));
+        if only_new {
+            put = put
+                .condition_expression("attribute_not_exists(#d) OR #d <> :today")
+                .expression_attribute_names("#d", "data")
+                .expression_attribute_values(":today", s(&value));
+        }
+        put.send()
+    };
+    if mark(today.clone(), true).await.is_err() {
+        return sent;
+    }
     let since = pm::since_yesterday(&f.events, f.now);
     let mut off = std::collections::BTreeSet::new();
     for person in pm::digest_to(&v) {
@@ -187,7 +200,9 @@ async fn one_voyage(
             off.insert(person);
         }
     }
-    for person in pm::digest_recipients(&v, &off) {
+    let to = pm::digest_recipients(&v, &off);
+    let (recipients, mut digests) = (to.len(), 0usize);
+    for person in to {
         let reason = if person == v.owner { "owner" } else { "chosen" };
         let settings = format!("{link}&tab=settings");
         let ok = send(state, team, &person, |unsubscribe| {
@@ -206,7 +221,12 @@ async fn one_voyage(
         .await;
         if ok {
             sent += 1;
+            digests += 1;
         }
+    }
+    let keep = pm::digest_mark(&last, &today, digests, recipients);
+    if keep != today {
+        let _ = mark(keep, false).await;
     }
     sent
 }

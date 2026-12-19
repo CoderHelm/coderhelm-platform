@@ -401,12 +401,14 @@ impl Ports for Live<'_> {
         .map_err(|e| e.to_string())
     }
 
-    async fn claim_start(&self, team: &str, voyage_id: &str, item_id: &str) -> bool {
+    async fn claim_start(&self, team: &str, voyage_id: &str, item_id: &str, at: &str) -> bool {
         // Revision-checked: of two passes, only one sees it still startable.
         store::patch_item(&self.store, team, voyage_id, item_id, |i| {
             if common::voyage_run::startable(i.state) {
                 i.state = ItemState::Running;
                 i.status_line = "Starting".into();
+                i.started_at = at.to_string();
+                i.run_id = String::new();
                 true
             } else {
                 false

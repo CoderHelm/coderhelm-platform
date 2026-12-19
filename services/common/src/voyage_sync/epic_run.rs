@@ -522,8 +522,34 @@ async fn apply(
             None => after.items.push(i.clone()),
         }
     }
+    // Each item as the store has it now: only what this read changed is
+    // written, so a run that started meanwhile, or a person's answer, stays.
     for i in &o.items {
-        if let Err(e) = p.rows.save_item(p.team, &v.id, i).await {
+        let r = match v.items.iter().find(|x| x.id == i.id) {
+            Some(base) => {
+                let (base, ours) = (base.clone(), i.clone());
+                p.rows
+                    .update_item(p.team, &v.id, &i.id, &move |cur: &mut Item| {
+                        *cur = merge_item(&base, &ours, cur);
+                    })
+                    .await
+                    .map(|_| ())
+            }
+            // New: its id comes from its issue key, so two reads that both
+            // add it write the same item once.
+            // (Already there from another read: what that read wrote stays.)
+            None => {
+                let there = p
+                    .rows
+                    .update_item(p.team, &v.id, &i.id, &|_: &mut Item| {})
+                    .await;
+                match there {
+                    Ok(true) => Ok(()),
+                    _ => p.rows.save_item(p.team, &v.id, i).await,
+                }
+            }
+        };
+        if let Err(e) = r {
             tracing::warn!(item = %i.id, "epic sync item not saved: {e}");
         }
     }
@@ -650,9 +676,97 @@ async fn apply(
         };
     }
     report.conflicts = o.sync.conflicts.len();
-    let _ = p.rows.save_sync(p.team, &v.id, &o.sync).await;
+    let (base, ours) = (v.sync.clone(), o.sync.clone());
+    let _ = p
+        .rows
+        .update_sync(p.team, &v.id, &move |cur: &mut SyncState| {
+            *cur = merge_sync(&base, &ours, cur);
+        })
+        .await;
     report.sync = o.sync;
     Ok(report)
+}
+
+/// Fields a run owns: when the store's item changed one of them since the
+/// read (a run started, a pull request opened, a person answered), the
+/// store's value stands over the sync's.
+const RUN_OWNED: &[&str] = &[
+    "state",
+    "status_line",
+    "run_id",
+    "runner",
+    "pr_url",
+    "pr_number",
+    "started_at",
+    "tokens",
+    "failed_checks",
+    "failed_runs",
+    "accept",
+    "accept_print",
+    "answered_at",
+    "decline_reason",
+    "run_where",
+    "run_where_by",
+];
+
+/// The item the sync writes: `current` (the store's now) with what the sync
+/// changed from `base` (what it read) applied, field by field. A field the
+/// sync didn't change keeps the store's value; a run-owned field changed in
+/// the store since the read keeps the store's value too.
+pub fn merge_item(base: &Item, ours: &Item, current: &Item) -> Item {
+    let (
+        Ok(serde_json::Value::Object(b)),
+        Ok(serde_json::Value::Object(o)),
+        Ok(serde_json::Value::Object(mut c)),
+    ) = (
+        serde_json::to_value(base),
+        serde_json::to_value(ours),
+        serde_json::to_value(current),
+    )
+    else {
+        return current.clone();
+    };
+    let keys: std::collections::BTreeSet<String> = b.keys().chain(o.keys()).cloned().collect();
+    for k in keys {
+        let (bv, ov) = (b.get(&k), o.get(&k));
+        if bv == ov {
+            continue;
+        }
+        if RUN_OWNED.contains(&k.as_str()) && c.get(&k) != bv {
+            continue;
+        }
+        match ov {
+            Some(x) => {
+                c.insert(k, x.clone());
+            }
+            None => {
+                c.remove(&k);
+            }
+        }
+    }
+    serde_json::from_value(serde_json::Value::Object(c)).unwrap_or_else(|_| current.clone())
+}
+
+/// The sync state the read writes: its own, without a clash a person
+/// settled while it read, and with one another read raised meanwhile.
+pub fn merge_sync(base: &SyncState, ours: &SyncState, current: &SyncState) -> SyncState {
+    let mut out = ours.clone();
+    let had = |id: &str| base.conflicts.iter().any(|c| c.id == id);
+    let has_now = |id: &str| current.conflicts.iter().any(|c| c.id == id);
+    out.conflicts.retain(|c| !(had(&c.id) && !has_now(&c.id)));
+    for c in &current.conflicts {
+        if !had(&c.id) && !out.conflicts.iter().any(|x| x.id == c.id) {
+            out.conflicts.push(c.clone());
+        }
+    }
+    out.status = if out.conflicts.iter().any(|c| c.kept.is_empty()) {
+        "conflict".into()
+    } else if out.status == "conflict" {
+        "in_sync".into()
+    } else {
+        out.status
+    };
+    out
 }
 
 /// Only the run-state moves the tickets owe (after a run started, opened

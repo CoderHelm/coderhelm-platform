@@ -807,6 +807,9 @@ async fn answer(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
 // ── The breakdown ───────────────────────────────────────────────────
 
 /// The outline: milestones and their items, in order.
+/// The most items an outline lists (the rest are counted).
+pub const OUTLINE_MAX: usize = 60;
+
 pub fn outline(v: &Value) -> Value {
     let items: Vec<&Value> = v["items"]
         .as_array()
@@ -842,6 +845,9 @@ pub fn outline(v: &Value) -> Value {
             "open_questions": i["open_questions"],
         })
     };
+    // A large voyage (an epic of 200+ issues) is cut to OUTLINE_MAX items,
+    // open ones first in their order; each milestone says how many more.
+    let mut left = OUTLINE_MAX;
     let milestones: Vec<Value> = v["milestones"]
         .as_array()
         .map(|ms| {
@@ -851,15 +857,26 @@ pub fn outline(v: &Value) -> Value {
                         .iter()
                         .filter(|i| i["milestone_id"] == m["id"])
                         .collect();
-                    its.sort_by_key(|i| i["order"].as_u64().unwrap_or(0));
-                    json!({
+                    its.sort_by_key(|i| {
+                        (
+                            matches!(s(i, "state"), "merged" | "dropped"),
+                            i["order"].as_u64().unwrap_or(0),
+                        )
+                    });
+                    let shown = its.len().min(left);
+                    left -= shown;
+                    let mut out = json!({
                         "id": m["id"],
                         "n": m["n"],
                         "title": data(s(m, "title"), 160),
                         "state": m["state"],
                         "end_check": data(s(&m["end_check"], "detail"), 160),
-                        "items": its.iter().map(|i| item_line(i)).collect::<Vec<_>>(),
-                    })
+                        "items": its.iter().take(shown).map(|i| item_line(i)).collect::<Vec<_>>(),
+                    });
+                    if its.len() > shown {
+                        out["more_items"] = json!(its.len() - shown);
+                    }
+                    out
                 })
                 .collect()
         })
@@ -877,12 +894,20 @@ pub fn outline(v: &Value) -> Value {
         }
         size.push_str(&format!("about {}", tokens_text(t)));
     }
-    json!({
+    let mut out = json!({
         "milestones": milestones,
         "items": items.len(),
         "size": size,
         "open_questions": open_questions(v),
-    })
+    });
+    if items.len() > OUTLINE_MAX {
+        out["note"] = json!(format!(
+            "{} of {} items listed, open ones first. Ask about an item by its key to see it.",
+            OUTLINE_MAX,
+            items.len()
+        ));
+    }
+    out
 }
 
 /// The edits sent: only the ones this tool makes, each an object.

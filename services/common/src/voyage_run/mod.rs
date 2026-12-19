@@ -818,6 +818,27 @@ pub fn next_to_start(voyages: &[&Voyage], team: &Team<'_>, trigger: &Trigger) ->
     out
 }
 
+/// How long a started item may wait for its run to begin before a person
+/// is told.
+pub const START_WAIT_SECS: i64 = 2 * 3600;
+
+/// A started item whose run never began (no run after [`START_WAIT_SECS`]):
+/// why, in words, or `None` while it may still begin.
+pub fn start_stalled(it: &Item, now: i64) -> Option<String> {
+    if it.state != ItemState::Running || !it.run_id.is_empty() {
+        return None;
+    }
+    let at = chrono::DateTime::parse_from_rfc3339(&it.started_at).ok()?;
+    if now - at.timestamp() < START_WAIT_SECS {
+        return None;
+    }
+    Some(match it.ticket.as_ref().map(|t| t.tracker.as_str()) {
+        Some("jira") => "No run began within 2 hours of its start. Check that the CoderHelm Jira app is connected and that this issue's project leads to a repository, then start it again.".into(),
+        Some("github") => "No run began within 2 hours of its start. Check that CoderHelm's GitHub app can see this issue's repository, then start it again.".into(),
+        _ => "No run began within 2 hours of its start. Start it again, or give it to a person.".into(),
+    })
+}
+
 /// A voyage item's run as its record reads now.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunRead {

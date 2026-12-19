@@ -159,7 +159,7 @@ pub fn card_of(row: &Row) -> Option<Voyage> {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Progress {
     pub counts: StateCounts,
-    /// Every item but the dropped ones.
+    /// Every item but the dropped ones and those done in Jira.
     pub total: u32,
     /// Items re-split from another.
     pub split: u32,
@@ -172,6 +172,7 @@ pub struct Progress {
 /// The counter each part of an item's state adds to.
 fn names_of(i: &Item) -> Vec<&'static str> {
     let mut out = vec![match i.state {
+        ItemState::Merged if i.done_in_jira() => "n_done_in_jira",
         ItemState::Merged => "n_merged",
         ItemState::Running | ItemState::InReview => "n_running",
         ItemState::Stuck | ItemState::Failed | ItemState::Reverted => "n_stuck",
@@ -180,7 +181,9 @@ fn names_of(i: &Item) -> Vec<&'static str> {
         ItemState::Draft | ItemState::NotStarted => "n_not_started",
         ItemState::Dropped => "n_dropped",
     }];
-    if i.state != ItemState::Dropped {
+    // Done in Jira without CoderHelm isn't CoderHelm's to finish: it's left
+    // out of the total, as dropped items are.
+    if i.state != ItemState::Dropped && !i.done_in_jira() {
         out.push("n_total");
     }
     if i.origin == "split" {
@@ -235,6 +238,7 @@ fn progress_from(n: &HashMap<String, i64>) -> Progress {
     Progress {
         counts: StateCounts {
             merged: g("n_merged"),
+            done_in_jira: g("n_done_in_jira"),
             running: g("n_running"),
             stuck: g("n_stuck"),
             needs_answer: g("n_needs_answer"),
@@ -275,6 +279,7 @@ pub fn progress_row(voyage_id: &str, p: &Progress) -> Row {
         rev: 1,
         attrs: vec![
             n("n_merged", c.merged),
+            n("n_done_in_jira", c.done_in_jira),
             n("n_running", c.running),
             n("n_stuck", c.stuck),
             n("n_needs_answer", c.needs_answer),
@@ -604,6 +609,39 @@ mod tests {
         assert_eq!(
             (p.counts.merged, p.total, p.done_outside, p.counts.dropped),
             (2, 2, 1, 1)
+        );
+    }
+
+    #[test]
+    fn done_in_jira_is_counted_on_its_own_and_left_out_of_the_total() {
+        let mut jira = item(1, "merged");
+        jira.status_line = crate::voyage_sync::epic::DONE_IN_JIRA.into();
+        let mut ours = item(2, "merged");
+        ours.pr_url = "https://github.com/acme/web/pull/7".into();
+        ours.pr_number = 7;
+        let p = progress_of(&[jira.clone(), ours, item(3, "waiting")]);
+        assert_eq!(
+            (
+                p.counts.done_in_jira,
+                p.counts.merged,
+                p.counts.waiting,
+                p.total
+            ),
+            (1, 1, 1, 2)
+        );
+        let row = progress_row("V00001", &p);
+        assert_eq!(progress_of_row(&row), p);
+        let mut back = jira.clone();
+        back.state = ItemState::Waiting;
+        back.status_line.clear();
+        assert_eq!(
+            item_delta(Some(&jira), Some(&back)),
+            vec![
+                ("n_done_in_jira".to_string(), -1),
+                ("n_done_outside".to_string(), -1),
+                ("n_total".to_string(), 1),
+                ("n_waiting".to_string(), 1)
+            ]
         );
     }
 
