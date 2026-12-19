@@ -110,6 +110,9 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
                 to_cloud(state, &m.team_id, &m.run_id, reason_of(reason), None).await;
             }
         }
+        Tick::Move => {
+            super::move_run::run(state, &m.team_id, &m.run_id).await?;
+        }
         Tick::Check { epoch } => {
             let work = t.work(&m.team_id, &rec.person, &m.run_id).await?;
             let lapse = match super::team_policy(state, &m.team_id).await {
@@ -168,6 +171,11 @@ pub(crate) async fn to_cloud(
     let _ = t
         .release(team, run_id, &holder, rec.lease.epoch + 1, &[])
         .await;
+    // A move before coding is over once the cloud has the run again: its
+    // coder writes from here on.
+    if rec.move_ask.is_some() {
+        let _ = t.settle_move(team, run_id).await;
+    }
     let work = t.work(team, &rec.person, run_id).await.ok().flatten();
     let _ = t.delete_work(team, &rec.person, run_id).await;
     t.audit(

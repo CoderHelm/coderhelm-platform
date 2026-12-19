@@ -4,6 +4,7 @@
 //! - [`route`]: where a started run goes (the assignee decides).
 //! - [`fix_router`]: where each round after the pull request goes.
 //! - [`follow`]: sticky follow-through, a round goes where its run started.
+//! - [`move_run`]: a cloud-routed run moved to a machine before coding.
 //! - [`lease`]: the fenced lease every write under a run carries.
 //! - [`gate`]: the upload gate.
 //! - [`store`]: where it is all kept.
@@ -24,6 +25,7 @@ pub mod inbox;
 pub mod learning;
 pub mod lease;
 pub mod links;
+pub mod move_run;
 pub mod notify;
 pub mod proposals;
 pub mod push;
@@ -69,6 +71,10 @@ pub enum Tick {
     /// claimed (or its lease lapsed), move it to the cloud; otherwise check
     /// again later. Self-scheduled.
     Check { epoch: u64 },
+    /// A person asked to move the cloud-routed run to a machine before its
+    /// coding starts (the run's `move_ask`): route it again and offer the
+    /// round, or say why it stays in the cloud (`move_run`).
+    Move,
 }
 
 /// `WorkerMessage::LocalTick`.

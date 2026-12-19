@@ -242,9 +242,10 @@ pub async fn for_run(
     }
     let t = tables(state);
     let policy = super::team_policy(state, team).await.ok()?.local_runs;
-    let settings = t.settings_of(team, &rec.person).await.unwrap_or_default();
-    let devices = t.devices(team).await.unwrap_or_default();
-    let works = t.team_works(team).await.unwrap_or_default();
+    // A failed read shows no card rather than one built on an empty view.
+    let settings = t.settings_of(team, &rec.person).await.ok()?;
+    let devices = t.devices(team).await.ok()?;
+    let works = t.team_works(team).await.ok()?;
     let today = person_today(state, team, &rec.person).await;
     view(
         rec,

@@ -72,7 +72,71 @@ pub const IMPORT_ENV: &[&str] = &[
     "XDG_RUNTIME_DIR",
 ];
 
+/// Whether the user's CoderHelm service may be stopped, started or
+/// replaced from here. launchd's and systemd's user domains are one per
+/// OS user, whatever `HOME` says: a `coderhelm` set up in a throwaway home
+/// (a test, a second install) would otherwise stop the person's real one.
+/// Refused in a development build or test unless `CODERHELM_ALLOW_REAL_HOME`
+/// is `1`; everywhere, refused when the loaded service is another home's.
+pub fn may_touch_service() -> Result<(), String> {
+    if cfg!(test) {
+        // Tests never reach the user's real service.
+        return Err("a test reached the user's CoderHelm service".into());
+    }
+    home::guard_dev("Changing the CoderHelm background item", false)?;
+    if cfg!(target_os = "macos") {
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        let a =
+            crate::unknown::probe_args("/bin/launchctl", &["print", &format!("gui/{uid}/{LABEL}")])
+                .map_err(|why| {
+                    format!("couldn't check which CoderHelm runs for this user: {why}")
+                })?;
+        return service_is_ours(a.code, &a.stdout, &plist_path());
+    }
+    Ok(())
+}
+
+/// `launchctl print`'s answer about the loaded service: none (113), or one
+/// whose plist is `ours`. A service loaded from another home's plist is
+/// refused.
+pub fn service_is_ours(
+    code: Option<i32>,
+    print: &str,
+    ours: &std::path::Path,
+) -> Result<(), String> {
+    match code {
+        Some(113) => Ok(()),
+        Some(0) => {
+            let loaded = print
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("path = "))
+                .map(str::trim);
+            match loaded {
+                Some(p) if std::path::Path::new(p) == ours => Ok(()),
+                Some(p) => Err(format!(
+                    "the CoderHelm running for this user was set up from another home ({p}); this one ({}) leaves it alone",
+                    ours.display()
+                )),
+                None => Err("couldn't tell which home the running CoderHelm belongs to".into()),
+            }
+        }
+        Some(n) => Err(format!(
+            "couldn't check which CoderHelm runs for this user (launchctl exited with code {n})"
+        )),
+        None => Err("couldn't check which CoderHelm runs for this user".into()),
+    }
+}
+
+/// Runs a launchctl or systemctl command that changes the user's service.
+/// A test never gets here, whatever the guards above say.
 fn quiet(c: &mut Command) -> bool {
+    if cfg!(test) {
+        panic!(
+            "a test reached the user's service: {:?}",
+            c.get_args().collect::<Vec<_>>()
+        );
+    }
     c.stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -81,6 +145,7 @@ fn quiet(c: &mut Command) -> bool {
 
 /// Installs and starts the unit for `bin`.
 pub fn install(bin: &str) -> Result<(), String> {
+    may_touch_service()?;
     let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
     if cfg!(target_os = "macos") {
         let p = plist_path();
@@ -122,8 +187,12 @@ pub fn install(bin: &str) -> Result<(), String> {
     }
 }
 
-/// Restarts the unit (after an update).
+/// Restarts the unit (after an update), only when it is this home's.
 pub fn restart() {
+    if let Err(why) = may_touch_service() {
+        eprintln!("Not restarting the background item: {why}.");
+        return;
+    }
     if cfg!(target_os = "macos") {
         // SAFETY: getuid has no preconditions.
         let uid = unsafe { libc::getuid() };
@@ -141,6 +210,10 @@ pub fn restart() {
 /// it beside a real runner).
 pub fn uninstall() {
     if std::env::var_os("CODERHELM_NO_UNIT").is_some() {
+        return;
+    }
+    if let Err(why) = may_touch_service() {
+        eprintln!("Not removing the background item: {why}.");
         return;
     }
     if cfg!(target_os = "macos") {
@@ -178,5 +251,31 @@ mod tests {
                 && IMPORT_ENV.contains(&"WAYLAND_DISPLAY")
         );
         assert_eq!(xml("a<b&"), "a&lt;b&amp;");
+    }
+
+    #[test]
+    fn another_homes_service_is_left_alone() {
+        let ours = std::path::Path::new("/tmp/h1/Library/LaunchAgents/com.coderhelm.runner.plist");
+        assert!(service_is_ours(Some(113), "", ours).is_ok());
+        let print = "gui/501/com.coderhelm.runner = {\n\tactive count = 1\n\tpath = /tmp/h1/Library/LaunchAgents/com.coderhelm.runner.plist\n";
+        assert!(service_is_ours(Some(0), print, ours).is_ok());
+        let real = print.replace("/tmp/h1", "/Users/ana");
+        let e = service_is_ours(Some(0), &real, ours).unwrap_err();
+        assert!(e.contains("another home"), "{e}");
+        assert!(service_is_ours(Some(5), "", ours).is_err());
+        assert!(service_is_ours(Some(0), "no path line", ours).is_err());
+    }
+
+    #[test]
+    fn no_test_reaches_the_users_service() {
+        // Not even with CODERHELM_NO_UNIT unset and a home that looks real.
+        let e = may_touch_service().unwrap_err();
+        assert_eq!(e, "a test reached the user's CoderHelm service");
+        let _h = home::testenv::home("unitg");
+        std::env::remove_var("CODERHELM_NO_UNIT");
+        assert!(install("/nonexistent/coderhelm").is_err());
+        // uninstall and restart return without running launchctl.
+        uninstall();
+        restart();
     }
 }

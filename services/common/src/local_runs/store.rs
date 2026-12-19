@@ -436,12 +436,7 @@ impl Tables {
             .send()
             .await
             .map_err(err)?;
-        Ok(r.item()
-            .and_then(|i| {
-                serde_json::from_str::<runner_api::machines::PersonSettings>(&gs(i, "data")).ok()
-            })
-            .map(runner_api::machines::PersonSettings::upgraded)
-            .unwrap_or_default())
+        settings_from(r.item())
     }
 
     /// Save, only over the version read (`expect`); the saved one is
@@ -1080,6 +1075,7 @@ impl Tables {
 
 /// The audit actions local runs write.
 pub mod action {
+    pub const MOVE_ASKED: &str = "local_run_move_asked";
     pub const RUNNER_REGISTERED: &str = "runner_registered";
     pub const RUNNER_REVOKED: &str = "runner_revoked";
     pub const LOCAL_RUN_OFFERED: &str = "local_run_offered";
@@ -1358,10 +1354,20 @@ pub struct RunRecord {
     pub team_what: String,
     pub team_by: String,
     pub team_by_id: String,
+    /// A person's move of a cloud-routed run to a machine before coding
+    /// starts (`move_ask`), while it is on its way or once it took
+    /// (`super::move_run`).
+    pub move_ask: Option<super::move_run::MoveAsk>,
+    /// When the cloud's coder first wrote to the run's branch
+    /// (`cloud_code_started_at`): from then on the run stays in the cloud.
+    pub cloud_code_started_at: i64,
+    /// Where the run may still move before coding (`can_move`, kept at
+    /// the hand-off): `any`, `machine` (only a chosen machine) or empty.
+    pub can_move: String,
 }
 
 impl RunRecord {
-    /// "Team work: Security fix for ..., routed by ...", for team work.
+    /// "Team work": Security fix for ..., routed by ...", for team work.
     pub fn team_line(&self) -> Option<String> {
         self.team_kind
             .map(|k| runner_api::team_work::line(k, &self.team_what, &self.team_by))
@@ -1428,6 +1434,44 @@ impl RunRecord {
             team_what: gs(i, "team_what"),
             team_by: gs(i, "team_by"),
             team_by_id: gs(i, "team_by_id"),
+            move_ask: serde_json::from_str(&gs(i, "move_ask")).ok(),
+            cloud_code_started_at: gn(i, "cloud_code_started_at"),
+            can_move: gs(i, "can_move"),
         }
+    }
+}
+
+/// A person's saved settings: none saved reads as the defaults; a saved
+/// record that doesn't read is an error, never "everything off" (a default
+/// here turns team work, MCP servers and allowed commands off and a later
+/// save writes that over the person's choices).
+pub(crate) fn settings_from(
+    item: Option<&Item>,
+) -> Result<runner_api::machines::PersonSettings, String> {
+    let Some(i) = item else {
+        return Ok(Default::default());
+    };
+    let data = gs(i, "data");
+    if data.is_empty() {
+        return Ok(Default::default());
+    }
+    serde_json::from_str::<runner_api::machines::PersonSettings>(&data)
+        .map(runner_api::machines::PersonSettings::upgraded)
+        .map_err(|e| format!("saved settings don't read: {e}"))
+}
+
+#[cfg(test)]
+mod settings_read {
+    use super::*;
+
+    #[test]
+    fn saved_settings_that_dont_read_are_an_error_not_defaults() {
+        assert_eq!(settings_from(None).unwrap(), Default::default());
+        let mut i: Item = HashMap::new();
+        i.insert("data".into(), AttributeValue::S("{\"team_work\": ".into()));
+        let e = settings_from(Some(&i)).unwrap_err();
+        assert!(e.contains("saved settings don't read"), "{e}");
+        i.insert("data".into(), AttributeValue::S("{}".into()));
+        assert_eq!(settings_from(Some(&i)).unwrap(), Default::default());
     }
 }

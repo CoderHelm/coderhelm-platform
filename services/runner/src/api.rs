@@ -181,7 +181,21 @@ impl Api {
     }
 
     fn refresh(&self, device_id: &str) -> Result<String, ApiError> {
-        let rt = keystore::get(keystore::REFRESH).ok_or(ApiError::NotEnrolled)?;
+        // A keychain that can't be read now (locked after a restart) isn't
+        // "not enrolled": the poll fails and is tried again, and says why.
+        let rt = match keystore::try_get(keystore::REFRESH) {
+            Ok(Some(rt)) => {
+                crate::unknown::set(crate::unknown::Check::Keychain, "", None);
+                rt
+            }
+            Ok(None) => return Err(ApiError::NotEnrolled),
+            Err(why) => {
+                crate::unknown::set(crate::unknown::Check::Keychain, "", Some(&why));
+                return Err(ApiError::Net(format!(
+                    "CoderHelm's sign-in couldn't be read: {why}"
+                )));
+            }
+        };
         let t: Tokens = self.post_open(
             "/api/runner/token/refresh",
             &Refresh {

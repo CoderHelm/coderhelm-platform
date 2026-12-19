@@ -227,7 +227,15 @@ pub fn machine_view(d: &Device, member_live: bool, works: &[Work], t_now: i64) -
         own_mcp: beat.own_mcp.clone(),
         suggestions: beat.suggestions.clone(),
         projects: beat.projects.clone(),
-        notes: beat.notes.iter().cloned().map(|n| n.said()).collect(),
+        // What the runner noticed, then the checks it couldn't make (shown
+        // as "couldn't check", never as a "no").
+        notes: beat
+            .notes
+            .iter()
+            .cloned()
+            .map(|n| n.said())
+            .chain(beat.unchecked.iter().map(|u| u.note()))
+            .collect(),
         plan_folder: beat.plan_folder.clone(),
         team_work: Vec::new(),
     }
@@ -274,9 +282,11 @@ async fn machines_of(
     // "Run team work here", as each owner set it for each machine.
     let owners: BTreeSet<String> = out.iter().map(|m| m.person_id.clone()).collect();
     for p in owners {
-        let Ok(set) = t.settings_of(team, &p).await else {
-            continue;
-        };
+        // A failed read shows an error, never "team work off".
+        let set = t
+            .settings_of(team, &p)
+            .await
+            .map_err(|e| unavailable("Person settings not read", e))?;
         for m in out.iter_mut().filter(|m| m.person_id == p) {
             m.team_work = set.team_work.get(&m.device_id).cloned().unwrap_or_default();
         }
@@ -550,10 +560,12 @@ pub async fn me(State(state): State<Shared>, Extension(claims): Extension<Claims
         Err(r) => return r,
     };
     let t = tables(&state);
-    let settings = t
-        .settings_of(&claims.team_id, &claims.sub)
-        .await
-        .unwrap_or_default();
+    let settings = t.settings_of(&claims.team_id, &claims.sub).await;
+    // A failed read shows an error, never the person's choices as all off.
+    let settings = match settings {
+        Ok(s) => s,
+        Err(e) => return unavailable("Person settings not read", e),
+    };
     let machines = match machines_of(&state, &claims.team_id, Some(&claims.sub)).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -811,10 +823,12 @@ pub async fn save_settings(
         || !set.plan_folder.is_empty()
         || !set.team_work.is_empty()
     {
-        let mine: BTreeSet<String> = tables(&state)
-            .devices(&claims.team_id)
-            .await
-            .unwrap_or_default()
+        // A failed read would clear every machine's choices on save.
+        let devices = match tables(&state).devices(&claims.team_id).await {
+            Ok(d) => d,
+            Err(e) => return unavailable("Machines not read for a settings save", e),
+        };
+        let mine: BTreeSet<String> = devices
             .into_iter()
             .filter(|d| d.person_id == claims.sub && d.active())
             .map(|d| d.device_id)
@@ -1597,6 +1611,18 @@ pub async fn run_local(
     }
 }
 
+/// The run as the page reads it, as a response.
+pub(crate) async fn run_answer_response(
+    state: &AppState,
+    claims: &Claims,
+    run_id: &str,
+) -> Response {
+    match run_answer(state, claims, run_id).await {
+        Ok(v) => ok(v),
+        Err(r) => r,
+    }
+}
+
 async fn run_answer(
     state: &AppState,
     claims: &Claims,
@@ -1627,19 +1653,44 @@ pub async fn run_where(
     Path(run_id): Path<String>,
     Json(body): Json<WhereRequest>,
 ) -> Response {
+    // Checked here for the route (the team page's table reads it) and
+    // again in `where_as` for the MCP's and the terminal's paths.
     if let Err(r) = claims.require_role(1).map_err(role_refused) {
         return r;
     }
+    where_as(&state, &claims, &run_id, body).await
+}
+
+/// Where a run goes, as `claims` asks: the run page's choice, the MCP's
+/// `move_run` and the terminal's `coderhelm move` take this one path.
+pub(crate) async fn where_as(
+    state: &AppState,
+    claims: &Claims,
+    run_id: &str,
+    body: WhereRequest,
+) -> Response {
+    if let Err(r) = claims.require_role(1).map_err(role_refused) {
+        return r;
+    }
+    let (state, claims, run_id) = (state, claims.clone(), run_id.to_string());
     let team = claims.team_id.clone();
-    let item = match run_item(&state, &team, &run_id).await {
+    let item = match run_item(state, &team, &run_id).await {
         Ok(i) => i,
         Err(r) => return r,
     };
     let rec = RunRecord::from_item(&item);
-    let t = tables(&state);
+    let t = tables(state);
     // Still planning: the choice is kept for the hand-off after the plan.
     if !local_ever(&rec) && super::placement::still_planning(&rec, &gs(&item, "status")) {
-        return choose_while_planning(&state, &claims, &item, &rec, body.to).await;
+        if body.to == Where::Machine {
+            return conflict("Pick a machine once its plan is ready; until then, choose your machine or the cloud.");
+        }
+        return choose_while_planning(state, &claims, &item, &rec, body.to).await;
+    }
+    // In the cloud, and never on a machine: it moves to one until the
+    // cloud's coding starts (`move_run`).
+    if super::move_run::is_move(&rec, body.to) {
+        return super::move_run::ask(state, &claims, &item, &rec, &body).await;
     }
     let assignee = assignee_of(&rec).to_string();
     match body.to {
@@ -1650,7 +1701,7 @@ pub async fn run_where(
                 return conflict("It already runs in CoderHelm's cloud.");
             }
             if let Err(e) = super::send_to_cloud(
-                &state,
+                state,
                 &team,
                 &run_id,
                 rec.round,
@@ -1660,6 +1711,26 @@ pub async fn run_where(
             {
                 return unavailable("Run not moved to the cloud", e);
             }
+            let name = caller_name(state, &claims).await;
+            let _ = t
+                .note(
+                    &team,
+                    &run_id,
+                    &format!(
+                        "Moving to CoderHelm's cloud, asked by {}.",
+                        if name.trim().is_empty() {
+                            "a teammate"
+                        } else {
+                            name.trim()
+                        }
+                    ),
+                )
+                .await;
+        }
+        Where::Machine => {
+            return conflict(
+                "It's already on a machine. Move it to the cloud first to pick another.",
+            );
         }
         Where::Local | Where::WaitForMachine => {
             if assignee != claims.sub {
@@ -1670,7 +1741,7 @@ pub async fn run_where(
                 Ok(None) => return conflict("It already went on in CoderHelm's cloud."),
                 Err(e) => return unavailable("Waiting round not read", e),
             };
-            let pol = match super::team_policy(&state, &team).await {
+            let pol = match super::team_policy(state, &team).await {
                 Ok(p) => p,
                 Err(e) => return unavailable("Team policy not read", e),
             };
@@ -1703,7 +1774,7 @@ pub async fn run_where(
         &format!("{:?}", body.to),
     )
     .await;
-    match run_view(&state, &claims, &team, &run_id).await {
+    match run_view(state, &claims, &team, &run_id).await {
         Ok(v) => ok(v),
         Err(r) => r,
     }
@@ -1730,6 +1801,7 @@ async fn choose_while_planning(
         Where::Local | Where::WaitForMachine => {
             return conflict("Your machine can't take this run now.")
         }
+        Where::Machine => return conflict("Pick a machine once its plan is ready."),
     };
     let t = tables(state);
     if let Err(e) = t
@@ -1923,7 +1995,10 @@ pub async fn run_start(
         Ok(None) => return not_found("There's no such run on your team."),
         Err(e) => return unavailable("Run not read", e),
     };
-    let settings = t.settings_of(&team, &claims.sub).await.unwrap_or_default();
+    let settings = match t.settings_of(&team, &claims.sub).await {
+        Ok(s) => s,
+        Err(e) => return unavailable("Person settings not read", e),
+    };
     let waiting = rec.state == Some(LocalState::AwaitingStart)
         || (matches!(w.state.as_str(), "queued" | "offered") && settings.ask_before_start);
     if !waiting || w.state == "claimed" {
@@ -3231,6 +3306,35 @@ pub async fn push_forget(
 #[cfg(test)]
 mod unit {
     use super::*;
+
+    #[test]
+    fn a_check_the_runner_couldnt_make_is_a_note_not_not_ready() {
+        use runner_api::unchecked::{Check, Unchecked};
+        let d = Device {
+            device_id: "dev_maple".into(),
+            state: "active".into(),
+            last_seen: 1_000,
+            beat: Some(runner_api::poll::PollRequest {
+                unchecked: vec![Unchecked::new(
+                    Check::DiskEncryption,
+                    "",
+                    "fdesetup didn't answer within 10 seconds",
+                )],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let m = machine_view(&d, true, &[], 1_010);
+        assert_eq!(m.state, "ready");
+        let n = m.notes.last().unwrap();
+        assert_eq!(n.kind, runner_api::machines::MachineNoteKind::Unchecked);
+        assert!(n.warn);
+        assert_eq!(
+            n.line,
+            "CoderHelm couldn't check disk encryption: fdesetup didn't answer within 10 seconds."
+        );
+        assert!(!n.fix.is_empty());
+    }
 
     #[test]
     fn ratings_score_the_local_coder_and_self_ratings_at_half() {

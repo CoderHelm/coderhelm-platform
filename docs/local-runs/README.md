@@ -89,10 +89,12 @@ In that copy, Claude Code runs with a fixed safety profile built into the runner
 
 ### Use my MCP servers
 
-Runs on your machine can use the MCP servers you set up in Claude Code, so a ticket that needs, say, your read-only cloud or docs server can use it there. The runner finds them where Claude Code keeps them: user scope and local scope in `~/.claude.json`, and project scope in your clone's `.mcp.json` (only the ones you approved in Claude Code for that repo). Each one is on or off, with the reason shown on Your machine, in `coderhelm settings mcp` and in the setup screen:
+Runs on your machine can use the MCP servers you set up in Claude Code, so a ticket that needs, say, your read-only cloud or docs server can use it there. The runner finds them where Claude Code keeps them: user scope and local scope in `~/.claude.json`, project scope in your clone's `.mcp.json`, and the servers of the plugins you turned on in Claude Code. If you run Claude Code with `CLAUDE_CONFIG_DIR` set, Claude Code keeps `.claude.json`, its settings and its plugins in that folder instead, and so does the runner: `coderhelm setup` notes the folder your terminal uses, so the background service reads the same place without your shell's settings (run setup again from a terminal with the other folder to change it). claude.ai connectors sign in through your claude.ai account and aren't used in runs.
+
+Setup's "Your MCP servers" step lists each one with where it is (yours, a plugin, or a repo's `.mcp.json`) and ticks every one your team allows, except one whose settings look like production; untick any you don't want. A project server you haven't approved in Claude Code yet says so and is listed too: tick it to use it in runs. `coderhelm settings mcp` and Your machine show the defaults below with their reasons:
 
 - **On by default:** a server whose every tool is marked read only, a project server you approved for the repo, a server whose name says it only reads (such as `aws-readonly`), and any other server, since its tools that aren't marked read only ask you first.
-- **Off by default:** a server with a tool marked destructive; one that looks like it writes to live systems (a database, cloud administration, payments, email or chat) when nothing says it only reads; one whose settings look like production; a project server you haven't approved or turned off in Claude Code; and a remote server that signs in through Claude Code, since runs keep their own sign-ins.
+- **Off by default:** a server with a tool marked destructive; one that looks like it writes to live systems (a database, cloud administration, payments, email or chat) when nothing says it only reads; one whose settings look like production; a project server you haven't approved yet, or turned off, in Claude Code (user, local and plugin servers never wait for a repo's approval); and a remote server that signs in through Claude Code, since runs keep their own sign-ins.
 
 Turn any one on or off on Your machine or with `coderhelm settings mcp on <server>` and `coderhelm settings mcp off <server>` (`reset` puts it back to its default). Your team can turn the feature off, or allow only named servers.
 
@@ -135,6 +137,10 @@ With "Run my tickets on my machine" on, the plan is written on your machine too 
 
 Turn it off with `coderhelm settings set plan-here off`, or on Your machine.
 
+## When a check can't be made
+
+The runner checks its machine at start, every 10 minutes and before each run: Claude Code's version and sign-in, free disk space, the toolchains your repositories need, and more. A check that gets no answer (the tool didn't start, hung past its limit, or printed something unreadable) is never read as "no". It shows on Your machine, and in `coderhelm status` and `coderhelm fix`, as "CoderHelm couldn't check ...", with why and what to do. Meanwhile it doesn't mark the machine not ready, turn anything off, or sign the machine out. Only a real answer does that, such as Claude saying it is signed out, or a tool that isn't on the PATH.
+
 ## When your machine is away
 
 A closed lid or a lost connection does not lose the ticket. Your team decides what happens: by default CoderHelm waits 10 minutes for your machine, then runs the ticket in its cloud. A run saves its work to CoderHelm every 10 minutes and the moment the machine wakes, so a run that moves continues in the cloud from its last save, and a restart sends what was on disk before the round goes on.
@@ -151,6 +157,12 @@ An admin can route a kind of work that has no assignee (security fixes, AWS vuln
 ### Run on, from the action
 
 The Fix (or Start) button on work that isn't a ticket carries a **Run on** choice: security findings (one or a selection), AWS vulnerabilities, log findings, flaky tests (fix or remove), and For you's red main and failing checks. The default is what the kind's **Where work runs** row picks, labelled "(team default)". An admin can pick CoderHelm cloud, their own machines or a teammate's machine; anyone else can pick the cloud or their own machines, or sees the default only when they have none. Each machine shows whether it is online, busy, paused or offline, and why it can't be picked (its owner hasn't allowed that kind there, or it has no repo picked for the work's repository). The server checks the choice again: only an admin or the machine's owner, and only with the owner's consent for the kind. The menu is `GET /api/local-runs/run-on?kind=&repo=`, and each action takes `where`: `cloud` or `machine:<id>`. In MCP, `run_on` lists the places and `start_fix` takes `where`.
+
+### Move a run before its coding starts
+
+A run the hand-off sent to CoderHelm's cloud (your machine was off, say) can still go to a machine until the cloud writes its first change. On the run page, the assignee sees **Run it on my machine instead**, and anyone who may pick a machine (an admin, or a machine's owner) sees **Move to a machine** with the same list and checks as **Run on**. From a terminal, `coderhelm move <ticket> --to here` moves it to that machine (`--to mine` for any of yours, `--to cloud`, or a machine's name). In MCP, `move_run` takes `mine`, `machine:<id or name>` or `cloud`.
+
+The run's Activity says who asked to move it where. The cloud's coder stops before its first write, keeping the plan and what it spent; the run is routed again from that plan and offered to the machine as at the hand-off. If the machine can't take it (offline, busy, no repo), or the cloud had already started coding, Activity says why and the cloud goes on. Moving the other way, a run still waiting for a machine goes to the cloud with **Run it in the cloud instead** or `coderhelm move <ticket> --to cloud`, and Activity says who moved it.
 
 ## Take a run over, and give it back
 
