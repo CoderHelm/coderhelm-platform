@@ -1,7 +1,8 @@
 //! The worker's side of local runs (`common::local_runs`): where a started
 //! run goes at the hand-off after the plan ([`hand_off`]), the wait for a
 //! machine and the move to the cloud ([`tick`]), the landing of a round a
-//! machine wrote ([`land`]), the merge rule for work written on a person's
+//! machine wrote ([`land`]), a cloud run moved to a machine before coding
+//! ([`move_run`]), the merge rule for work written on a person's
 //! machine ([`merge_rule`]) and where each fix round runs ([`fix_route`]).
 //!
 //! What a machine sends is file contents and commit messages, nothing more:
@@ -16,6 +17,7 @@ pub(crate) mod fix_route;
 pub(crate) mod hand_off;
 pub(crate) mod land;
 pub(crate) mod merge_rule;
+pub(crate) mod move_run;
 pub(crate) mod own_setup;
 pub(crate) mod plan_here;
 pub(crate) mod team;
