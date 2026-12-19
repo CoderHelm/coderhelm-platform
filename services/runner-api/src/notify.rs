@@ -590,6 +590,11 @@ pub struct Inbox {
     /// the moments can happen; with it off and nothing kept, the dashboard
     /// shows no bell.
     pub on: bool,
+    /// The person's answer to "can my machine run tickets" (none without a
+    /// machine), for the menu's status on every page
+    /// (`crate::verdict`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<crate::verdict::Verdict>,
 }
 
 /// `POST /api/local-runs/inbox/read`: marks lines read.

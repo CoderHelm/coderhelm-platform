@@ -146,7 +146,12 @@ pub async fn read(
 pub fn page(mut items: Vec<InboxItem>, on: bool) -> Inbox {
     let unread = items.iter().filter(|i| !i.read).count() as u32;
     items.truncate(INBOX_SHOWN);
-    Inbox { items, unread, on }
+    Inbox {
+        items,
+        unread,
+        on,
+        verdict: None,
+    }
 }
 
 /// Marks lines read (`ids` empty: every unread line). Answers the inbox

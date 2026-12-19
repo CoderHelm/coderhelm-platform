@@ -141,32 +141,22 @@ pub fn service_pid() -> Option<u32> {
 }
 
 /// The last line of setup: whether tickets run here now, and the one fix
-/// when they don't. `service` is false when setup installed no service.
-// verdict: the shared machine verdict (headline, reason, fix) replaces
-// these words once it is in runner-api.
+/// when they don't, in the words Your machine shows (the server's verdict
+/// from the service's first report). `service` is false when setup
+/// installed no service.
 pub fn final_line(status: Option<&Status>, service: bool, mac: &str) -> String {
     if !service {
         return format!(
             "Not running tickets yet: no background service was installed on this {mac} (CODERHELM_NO_UNIT is set). Fix: run coderhelm setup without it"
         );
     }
-    match status {
-        None => "Not running tickets yet: the service hasn't reported to CoderHelm. Check again in a minute: coderhelm status".to_string(),
-        Some(s) if !s.connected => {
-            "Not running tickets: the service can't reach CoderHelm. Fix: check the network, then coderhelm status".to_string()
-        }
-        Some(s) if s.team_paused => {
-            "Not running tickets: your team paused CoderHelm runs on machines.".to_string()
-        }
-        Some(s) if s.paused => {
-            format!("Not running tickets: paused on this {mac}. Fix: coderhelm resume")
-        }
-        Some(s) if !s.readiness.is_empty() => format!(
-            "Not running tickets: {} Fix: {}",
-            s.readiness[0].line(),
-            preflight::fix_line(s.readiness[0])
-        ),
-        Some(_) => format!("Ready: tickets run on this {mac}."),
+    let Some(s) = status else {
+        return "Not running tickets yet: the service hasn't reported to CoderHelm. Check again in a minute: coderhelm status".to_string();
+    };
+    let v = crate::follow::machine_verdict(Some(s), chrono::Utc::now().timestamp());
+    match crate::cli::fix_words(&v) {
+        Some(f) => format!("{} {f}", v.headline),
+        None => v.headline,
     }
 }
 
@@ -180,7 +170,7 @@ mod tests {
 
     fn status(readiness: Vec<Readiness>) -> Status {
         Status {
-            at: "2026-01-01T00:00:00Z".into(),
+            at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             machine: "Priya's MacBook".into(),
             team: "Larkspur".into(),
             readiness,
@@ -189,6 +179,7 @@ mod tests {
             team_paused: false,
             runs: Vec::new(),
             connected: true,
+            ..Default::default()
         }
     }
 
@@ -257,16 +248,14 @@ mod tests {
     #[test]
     fn the_last_line_never_says_ready_when_it_isnt() {
         let mac = "Mac";
-        assert_eq!(
-            final_line(Some(&status(Vec::new())), true, mac),
-            "Ready: tickets run on this Mac."
-        );
+        let ready = final_line(Some(&status(Vec::new())), true, mac);
+        assert!(ready.starts_with("Ready: tickets run on this "), "{ready}");
         let not = final_line(Some(&status(vec![Readiness::ClaudeSignedOut])), true, mac);
         assert!(
             not.starts_with("Not running tickets: Claude is signed out"),
             "{not}"
         );
-        assert!(not.contains("Fix: coderhelm claude-login"), "{not}");
+        assert!(not.contains("Run: coderhelm claude-login"), "{not}");
         assert!(final_line(None, true, mac).starts_with("Not running tickets yet"));
         assert!(final_line(None, false, mac).starts_with("Not running tickets yet"));
         let mut paused = status(Vec::new());
@@ -274,7 +263,7 @@ mod tests {
         assert!(final_line(Some(&paused), true, mac).contains("coderhelm resume"));
         let mut off = status(Vec::new());
         off.connected = false;
-        assert!(final_line(Some(&off), true, mac).contains("can't reach CoderHelm"));
+        assert!(final_line(Some(&off), true, mac).contains("isn't connected"));
         for l in [
             final_line(None, true, mac),
             final_line(Some(&paused), true, mac),

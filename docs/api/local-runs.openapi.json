@@ -3809,7 +3809,7 @@
             "items": {
               "$ref": "#/components/schemas/WorkKind"
             },
-            "description": "\"Run team work here\": the kinds of team work an admin may route to\nthis machine. Off (empty) unless the person turns it on: it uses\ntheir own Claude plan."
+            "description": "\"Run team work here\": the kinds of team work an admin may route to\nthis machine (empty: none). It uses their own Claude plan. Setup\nstarts a new machine on every kind ([`Choices::default`]); only what\nthe person saves counts."
           },
           "plan_here": {
             "type": "boolean",
@@ -5487,6 +5487,17 @@
           "on": {
             "type": "boolean",
             "description": "The team runs tickets on people's machines (local runs are on), so\nthe moments can happen; with it off and nothing kept, the dashboard\nshows no bell."
+          },
+          "verdict": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Verdict",
+                "description": "The person's answer to \"can my machine run tickets\" (none without a\nmachine), for the menu's status on every page\n(`crate::verdict`)."
+              }
+            ]
           }
         }
       },
@@ -6631,6 +6642,17 @@
               "$ref": "#/components/schemas/FolderAccess"
             },
             "description": "Whether the runner may read each macOS privacy folder a clone sits\nin, from its last heartbeat (`poll::PollRequest::folder_access`):\nchecked on the machine, never guessed from a path."
+          },
+          "verdict": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Verdict",
+                "description": "Can it run tickets now: the one answer, in the words `coderhelm\nstatus` prints (`crate::verdict`)."
+              }
+            ]
           }
         }
       },
@@ -6897,6 +6919,17 @@
           "email": {
             "type": "string",
             "description": "The person's email, for \"Send me the link\"."
+          },
+          "verdict": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Verdict",
+                "description": "The person's answer to \"can my machine run tickets\": their readiest\nmachine's verdict; none without a machine."
+              }
+            ]
           }
         }
       },
@@ -7566,7 +7599,7 @@
           },
           "team_work": {
             "$ref": "#/components/schemas/BTreeMap",
-            "description": "\"Run team work here\": per machine (device id), the kinds of team\nwork an admin may route to it (`crate::team_work`). It runs on the\nperson's own Claude plan, so it is off unless they turn it on."
+            "description": "\"Run team work here\": per machine (device id), the kinds of team\nwork an admin may route to it (`crate::team_work`). It runs on the\nperson's own Claude plan, so a machine with nothing saved takes\nnone; setup offers every kind, and the person can save fewer or none."
           }
         }
       },
@@ -8176,6 +8209,17 @@
               "type": "string"
             },
             "description": "Runs the person gave back on the dashboard whose copy this machine\nkeeps (`crate::handed`): send each copy as a give-back."
+          },
+          "verdict": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Verdict",
+                "description": "Can this machine run tickets now, as the dashboard says it\n(`crate::verdict`): `coderhelm status` prints these words."
+              }
+            ]
           }
         }
       },
@@ -11528,13 +11572,79 @@
         "additionalProperties": false
       },
       "Verdict": {
+        "type": "object",
+        "description": "The one answer.",
+        "required": [
+          "state",
+          "headline"
+        ],
+        "properties": {
+          "state": {
+            "$ref": "#/components/schemas/VerdictState"
+          },
+          "code": {
+            "$ref": "#/components/schemas/VerdictReason"
+          },
+          "readiness": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Readiness",
+                "description": "The machine's readiness code, when [`VerdictReason::Machine`]."
+              }
+            ]
+          },
+          "headline": {
+            "type": "string",
+            "description": "The first line, the same everywhere: \"Ready: tickets run on this\nMac.\" or \"Not running tickets: Claude is signed out.\""
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why, in one short sentence (empty when ready)."
+          },
+          "fix": {
+            "type": "string",
+            "description": "The one step that fixes it, in words (empty when ready)."
+          },
+          "fix_command": {
+            "type": "string",
+            "description": "The command for that step, when there is one (`coderhelm fix`)."
+          },
+          "os": {
+            "$ref": "#/components/schemas/Os",
+            "description": "The machine's system, so a page can say \"Your Mac\" or \"Your machine\"."
+          }
+        }
+      },
+      "VerdictReason": {
         "type": "string",
-        "description": "What a CI reproduction came to. The words are fixed and few\n([`Verdict::words`]).",
+        "description": "What stops tickets, one code each, for `coderhelm fix` to act on.",
         "enum": [
-          "reproduced_then_passed",
-          "reproduced_still_failing",
-          "didnt_reproduce",
-          "couldnt_run"
+          "none",
+          "team_off",
+          "team_paused",
+          "person_not_allowed",
+          "github_not_linked",
+          "person_off",
+          "offline",
+          "paused",
+          "machine",
+          "repos",
+          "service_stopped"
+        ]
+      },
+      "VerdictState": {
+        "type": "string",
+        "description": "The answer's kind.",
+        "enum": [
+          "ready",
+          "not_ready",
+          "couldnt_check",
+          "offline",
+          "paused",
+          "off"
         ]
       },
       "VersionNote": {

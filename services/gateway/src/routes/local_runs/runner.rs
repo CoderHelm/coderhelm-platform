@@ -1087,6 +1087,24 @@ pub async fn poll(
         )
         .await;
     }
+    // Can this machine run tickets: the same answer Your machine shows.
+    let verdict = {
+        let member = super::member(&state, &c.device.team_id, &c.device.person_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|m| super::dash::Person {
+                id: m.sub.clone(),
+                role: m.role.clone(),
+                email: String::new(),
+                name: String::new(),
+                github_login: m.github_login.clone().unwrap_or_default(),
+            });
+        let mut d = c.device.clone();
+        d.beat = Some(req.clone());
+        d.last_seen = now();
+        super::dash::verdict_of(&d, &team, member.as_ref(), &settings, now())
+    };
     let wait = req.wait_secs.min(runner_api::LONG_POLL_SECS);
     let started = std::time::Instant::now();
     let mut first = true;
@@ -1120,6 +1138,7 @@ pub async fn poll(
                 person: person.clone(),
                 notices,
                 give_back,
+                verdict: Some(verdict.clone()),
                 next_poll_ms: if req.held.is_empty() {
                     1000
                 } else {

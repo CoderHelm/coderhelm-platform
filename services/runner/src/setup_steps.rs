@@ -295,18 +295,20 @@ fn folder_question(
     Ok(if kept == "auto" { String::new() } else { kept })
 }
 
+/// Starts on what the machine has: every kind on a new one
+/// (`Screen::new`), or the answer saved before, No included.
 fn team_work_step(ui: &mut Ui, c: &mut Choices, mac: &str) -> Answer<()> {
-    let now = if c.team_work.is_empty() {
+    let now = if c.team_work.len() == WorkKind::ALL.len() {
         0
-    } else if c.team_work.len() == WorkKind::ALL.len() {
-        1
-    } else {
+    } else if c.team_work.is_empty() {
         2
+    } else {
+        1
     };
     let opts = [
-        Opt::new("No").hint(RECOMMENDED),
-        Opt::new("Yes, every kind"),
+        Opt::new("Yes, every kind").hint(RECOMMENDED),
         Opt::new("Yes, some kinds"),
+        Opt::new("No"),
     ];
     let pick = ui.select(
         &format!("Let your team send its work to this {mac}?"),
@@ -315,8 +317,8 @@ fn team_work_step(ui: &mut Ui, c: &mut Choices, mac: &str) -> Answer<()> {
         now,
     )?;
     c.team_work = match pick {
-        0 => Vec::new(),
-        1 => WorkKind::ALL.to_vec(),
+        0 => WorkKind::ALL.to_vec(),
+        2 => Vec::new(),
         _ => {
             let opts: Vec<Opt> = WorkKind::ALL.iter().map(|k| Opt::new(k.label())).collect();
             let ticked: Vec<bool> = WorkKind::ALL
@@ -647,7 +649,8 @@ mod tests {
         assert!(ran.asked_os);
         assert_eq!(s.repos(), vec!["larkspur/checkout", "larkspur/api"]);
         let c = &s.choices;
-        assert!(c.on && c.plan_here && c.notifications && c.team_work.is_empty());
+        assert!(c.on && c.plan_here && c.notifications);
+        assert_eq!(c.team_work, WorkKind::ALL.to_vec(), "Enter: every kind");
         assert!(c.plan_folder.is_empty());
         let o = &ran.out;
         // The order a person decides in.
@@ -686,13 +689,12 @@ mod tests {
             Char('c'),
             Enter,
             Down,
-            Down,
-            Enter, // some kinds
+            Enter, // some kinds: every kind ticked to start
             Space,
             Down,
             Down,
             Space,
-            Enter, // assigned, security
+            Enter, // untick assigned, security
             Down,
             Enter, // notifications off
             Enter, // save
@@ -702,11 +704,52 @@ mod tests {
         assert!(!ran.asked_os, "notifications off: macOS isn't asked");
         assert_eq!(s.repos(), vec!["larkspur/checkout"]);
         assert_eq!(s.choices.plan_folder, "~/src");
-        assert_eq!(
-            s.choices.team_work,
-            vec![WorkKind::ALL[0], WorkKind::ALL[2]]
-        );
+        let kept: Vec<WorkKind> = WorkKind::ALL
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 0 && *i != 2)
+            .map(|(_, k)| *k)
+            .collect();
+        assert_eq!(s.choices.team_work, kept);
         assert!(!s.choices.notifications);
+    }
+
+    #[test]
+    fn team_work_no_is_still_a_choice() {
+        let mut s = screen(&[]);
+        // Tickets, plans, team work: No (the third), notifications, save.
+        let ran = setup(
+            &mut s,
+            &[Enter, Enter, Down, Down, Enter, Enter, Enter],
+            &[],
+        );
+        assert_eq!(ran.r, Ok(Ending::SaveAsked), "{}", ran.out);
+        assert!(s.choices.team_work.is_empty());
+        assert!(
+            ran.out
+                .lines()
+                .any(|l| l.contains("Yes, every kind") && l.contains("recommended")),
+            "{}",
+            ran.out
+        );
+    }
+
+    #[test]
+    fn a_machine_that_chose_before_keeps_its_team_work_answer() {
+        let mut rs = RunnerSettings::default();
+        rs.choices.team_work.clear();
+        // Set up before, with No saved: Enter keeps No.
+        let mut s = Screen::new(&rs, Vec::new(), false, 1);
+        let ran = setup(&mut s, &[Enter, Enter, Enter, Enter, Enter], &[]);
+        assert_eq!(ran.r, Ok(Ending::SaveAsked), "{}", ran.out);
+        assert!(s.choices.team_work.is_empty());
+        // Some kinds saved, even on a new install: Enter keeps them.
+        let mut rs = RunnerSettings::default();
+        rs.choices.team_work = vec![WorkKind::Security];
+        let mut s = Screen::new(&rs, Vec::new(), true, 1);
+        let ran = setup(&mut s, &[Enter, Enter, Enter, Enter, Enter, Enter], &[]);
+        assert_eq!(ran.r, Ok(Ending::SaveAsked), "{}", ran.out);
+        assert_eq!(s.choices.team_work, vec![WorkKind::Security]);
     }
 
     #[test]

@@ -419,7 +419,6 @@ pub fn cmd_logs(key: &str, args: &[String]) -> i32 {
 
 /// What `coderhelm watch` shows: the machine's state first, then what
 /// runs now, what waits, and what ran lately.
-// verdict: the shared machine verdict line replaces `machine_line`.
 pub fn watch_text(rows: &[Row], status: Option<&Status>, now: i64) -> String {
     let mut s = format!("{}\n", machine_line(status, now));
     let running: Vec<&Row> = rows
@@ -460,22 +459,11 @@ pub fn watch_text(rows: &[Row], status: Option<&Status>, now: i64) -> String {
 
 /// The machine's state, as the first line of `coderhelm watch`.
 pub fn machine_line(status: Option<&Status>, now: i64) -> String {
-    let machine = status
-        .map(|s| s.machine.clone())
-        .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| format!("This {}", crate::repos_cli::machine_word()));
-    match crate::follow::machine_state(status, now) {
-        "ready" => format!("{machine}: ready, taking tickets."),
-        "paused" => format!("{machine}: paused, not taking tickets. Resume: coderhelm resume"),
-        "offline" => format!("{machine}: can't reach CoderHelm right now."),
-        "not_ready" => format!(
-            "{machine}: not taking tickets. {} Fix: coderhelm fix",
-            status
-                .and_then(|s| s.readiness.first())
-                .map(|r| r.line())
-                .unwrap_or("")
-        ),
-        _ => format!("{machine}: the CoderHelm service isn't running. Fix: coderhelm setup"),
+    // The same answer Your machine and `coderhelm status` give.
+    let v = crate::follow::machine_verdict(status, now);
+    match crate::cli::fix_words(&v) {
+        Some(f) => format!("{} {f}", v.headline),
+        None => v.headline,
     }
 }
 
@@ -698,6 +686,7 @@ mod tests {
             team_paused: false,
             runs: Vec::new(),
             connected: true,
+            ..Default::default()
         }
     }
 
@@ -717,7 +706,7 @@ mod tests {
         let rows = rows(&history, Some(&st), "https://api.coderhelm.com", NOW);
         let t = watch_text(&rows, Some(&st), NOW);
         let lines: Vec<&str> = t.lines().collect();
-        assert_eq!(lines[0], "Priya's MacBook: ready, taking tickets.", "{t}");
+        assert!(lines[0].starts_with("Ready: tickets run on this "), "{t}");
         let run = t.find("Running now").unwrap();
         let wait = t.find("Waiting for your yes").unwrap();
         let late = t.find("Lately").unwrap();
@@ -732,7 +721,7 @@ mod tests {
             NOW,
         );
         assert!(
-            none.starts_with("Priya's MacBook: not taking tickets. Claude is signed out"),
+            none.starts_with("Not running tickets: Claude is signed out"),
             "{none}"
         );
         assert!(
@@ -740,7 +729,10 @@ mod tests {
             "{none}"
         );
         let paused = watch_text(&[], Some(&status(Vec::new(), true)), NOW);
-        assert!(paused.contains("paused, not taking tickets"), "{paused}");
+        assert!(
+            paused.starts_with("Paused: new tickets run in CoderHelm's cloud."),
+            "{paused}"
+        );
         assert!(watch_text(&[], None, NOW).contains("service isn't running"));
     }
 }

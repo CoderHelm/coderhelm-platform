@@ -462,6 +462,10 @@ pub struct Machine {
     /// checked on the machine, never guessed from a path.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folder_access: Vec<crate::poll::FolderAccess>,
+    /// Can it run tickets now: the one answer, in the words `coderhelm
+    /// status` prints (`crate::verdict`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<crate::verdict::Verdict>,
 }
 
 /// One thing the runner noticed about its machine, as a kind and a short
@@ -760,7 +764,8 @@ pub struct PersonSettings {
     pub code_model: String,
     /// "Run team work here": per machine (device id), the kinds of team
     /// work an admin may route to it (`crate::team_work`). It runs on the
-    /// person's own Claude plan, so it is off unless they turn it on.
+    /// person's own Claude plan, so a machine with nothing saved takes
+    /// none; setup offers every kind, and the person can save fewer or none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub team_work: crate::team_work::Consent,
 }
@@ -899,6 +904,10 @@ pub struct Me {
     /// The person's email, for "Send me the link".
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub email: String,
+    /// The person's answer to "can my machine run tickets": their readiest
+    /// machine's verdict; none without a machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<crate::verdict::Verdict>,
 }
 
 /// One round in the person's queue.
