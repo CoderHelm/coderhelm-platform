@@ -204,6 +204,9 @@ pub enum Hold {
     TeamTokens(String),
     /// Work for a person by hand: never run.
     Person,
+    /// Someone works on it in Jira now (its status there, "In Progress"):
+    /// only a person starting this item runs it.
+    InTracker(String),
     /// Someone else assigned it, the assignee hasn't said yes, and the
     /// team's laptops wait rather than fall back to the cloud: it starts
     /// when the assignee accepts it.
@@ -225,6 +228,7 @@ impl Hold {
             Hold::SameFile { with, file } => format!("After {with}: both change {file}"),
             Hold::Budget => "The token budget is reached".into(),
             Hold::Person => "By hand".into(),
+            Hold::InTracker(status) => format!("{status} in Jira: someone works on it there"),
             Hold::AssigneeTakes { by, assignee } => format!(
                 "Assigned by {}: starts when {assignee} accepts it",
                 if by.is_empty() { "someone else" } else { by }
@@ -262,9 +266,14 @@ pub fn holds_files(s: ItemState) -> bool {
     )
 }
 
-/// An item that may start: made, and its run not begun.
+/// An item that may start: made, and its run not begun. One held for a
+/// question is read again each pass: once its question is answered (by a
+/// person or by its stated default) it starts like the rest.
 pub fn startable(s: ItemState) -> bool {
-    matches!(s, ItemState::Waiting | ItemState::Ready)
+    matches!(
+        s,
+        ItemState::Waiting | ItemState::Ready | ItemState::NeedsAnswer
+    )
 }
 
 /// Tokens the budget counts, and the budget (0: none).
@@ -662,6 +671,11 @@ pub fn next_to_start(voyages: &[&Voyage], team: &Team<'_>, trigger: &Trigger) ->
                 out.held.push(hold(Hold::Person));
                 continue;
             }
+            if !it.tracker_in_progress.is_empty() && !matches!(trigger, Trigger::Start { .. }) {
+                out.held
+                    .push(hold(Hold::InTracker(it.tracker_in_progress.clone())));
+                continue;
+            }
             let waits = order_waits(v, it, team);
             if !waits.is_empty() {
                 out.held.push(hold(Hold::Order(waits)));
@@ -770,6 +784,65 @@ pub fn next_to_start(voyages: &[&Voyage], team: &Team<'_>, trigger: &Trigger) ->
         }
     }
     out
+}
+
+/// A voyage item's run as its record reads now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunRead {
+    pub status: String,
+    pub error: String,
+    pub pr_url: String,
+    pub pr_number: u64,
+    /// `merged` or `closed` once the pull request is settled.
+    pub pr_outcome: String,
+}
+
+/// What a run's record means for its item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunMove {
+    /// Its pull request is open: the item is in review.
+    InReview { url: String, number: u64 },
+    /// Its pull request merged.
+    Merged { url: String, number: u64 },
+    /// Its pull request was closed without merging.
+    Closed,
+    /// The run failed, with what it said.
+    Failed(String),
+}
+
+/// How the item moves on from its run's record, or `None` when nothing
+/// changed. Only items CoderHelm runs (running or in review) move.
+pub fn run_move(it: &Item, r: &RunRead) -> Option<RunMove> {
+    if !matches!(it.state, ItemState::Running | ItemState::InReview) {
+        return None;
+    }
+    let url = if r.pr_url.is_empty() {
+        it.pr_url.clone()
+    } else {
+        r.pr_url.clone()
+    };
+    let number = if r.pr_number > 0 {
+        r.pr_number
+    } else {
+        it.pr_number
+    };
+    if r.pr_outcome == "merged" || r.status == crate::run_status::MERGED {
+        return Some(RunMove::Merged { url, number });
+    }
+    if r.pr_outcome == "closed" {
+        return Some(RunMove::Closed);
+    }
+    if r.status == "failed" && it.state == ItemState::Running {
+        return Some(RunMove::Failed(if r.error.trim().is_empty() {
+            "The run failed.".into()
+        } else {
+            r.error.clone()
+        }));
+    }
+    if it.state == ItemState::Running && !url.is_empty() {
+        return Some(RunMove::InReview { url, number });
+    }
+    None
 }
 
 /// What a local run of a voyage item is told about the voyage, through its

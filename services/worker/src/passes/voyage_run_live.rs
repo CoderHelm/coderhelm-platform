@@ -376,6 +376,47 @@ impl Ports for Live<'_> {
             .map_err(|e| e.to_string())
     }
 
+    async fn set_waiting(
+        &self,
+        team: &str,
+        voyage_id: &str,
+        item_id: &str,
+        state: ItemState,
+        line: &str,
+    ) -> Result<(), String> {
+        store::patch_item(&self.store, team, voyage_id, item_id, |i| {
+            // A start claimed in between, or a run under way: leave it be.
+            if i.state == ItemState::Running && i.status_line != "Starting" {
+                return;
+            }
+            if common::voyage_run::startable(i.state)
+                || matches!(i.state, ItemState::NotStarted | ItemState::Running)
+            {
+                i.state = state;
+                i.status_line = line.to_string();
+            }
+        })
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    async fn claim_start(&self, team: &str, voyage_id: &str, item_id: &str) -> bool {
+        // Revision-checked: of two passes, only one sees it still startable.
+        store::patch_item(&self.store, team, voyage_id, item_id, |i| {
+            if common::voyage_run::startable(i.state) {
+                i.state = ItemState::Running;
+                i.status_line = "Starting".into();
+                true
+            } else {
+                false
+            }
+        })
+        .await
+        .map(|(_, took)| took)
+        .unwrap_or(false)
+    }
+
     async fn save_milestone(
         &self,
         team: &str,
@@ -646,7 +687,7 @@ impl Ports for Live<'_> {
         }
     }
 
-    async fn read_run_state(&self, team: &str, run_id: &str) -> (String, String) {
+    async fn read_run_state(&self, team: &str, run_id: &str) -> common::voyage_run::RunRead {
         let item = self
             .state
             .dynamo
@@ -654,7 +695,7 @@ impl Ports for Live<'_> {
             .table_name(&self.state.config.runs_table_name)
             .key("team_id", AttributeValue::S(team.into()))
             .key("run_id", AttributeValue::S(run_id.into()))
-            .projection_expression("#s, error_message")
+            .projection_expression("#s, error_message, pr_url, pr_number, pr_outcome")
             .expression_attribute_names("#s", "status")
             .send()
             .await
@@ -667,7 +708,19 @@ impl Ports for Live<'_> {
                 .cloned()
                 .unwrap_or_default()
         };
-        (g("status"), g("error_message"))
+        let pr_number = item
+            .as_ref()
+            .and_then(|i| i.get("pr_number"))
+            .and_then(|v| v.as_n().ok().or_else(|| v.as_s().ok()))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        common::voyage_run::RunRead {
+            status: g("status"),
+            error: g("error_message"),
+            pr_url: g("pr_url"),
+            pr_number,
+            pr_outcome: g("pr_outcome"),
+        }
     }
 
     async fn stop_run(&self, team: &str, run_id: &str) {

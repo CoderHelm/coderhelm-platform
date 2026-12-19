@@ -292,7 +292,9 @@ fn key_names(o: &Obj) -> Vec<&'static str> {
         // The Jira events table.
         vec!["team_id", "event_id"]
     } else {
-        vec!["team_id", "sk"]
+        // The runs table's sort key is `run_id`: two runs of a team are
+        // two items.
+        vec!["team_id", "sk", "run_id"]
     }
 }
 

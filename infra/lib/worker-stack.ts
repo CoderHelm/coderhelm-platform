@@ -195,7 +195,10 @@ export class WorkerStack extends cdk.Stack {
 
     props.usersTable.grantReadData(this.workerFunction);
     props.plansTable.grantReadWriteData(this.workerFunction);
-    props.jiraConfigTable.grantReadData(this.workerFunction);
+    // Read/write: the Voyages sweep records on the team's Jira record when it
+    // last read the team's open epics (`epics_read_at`, `epics_state`), so the
+    // next sweep knows the read is not due yet.
+    props.jiraConfigTable.grantReadWriteData(this.workerFunction);
     props.reposTable.grantReadWriteData(this.workerFunction);
     props.settingsTable.grantReadWriteData(this.workerFunction);
     props.testsTable.grantReadWriteData(this.workerFunction);

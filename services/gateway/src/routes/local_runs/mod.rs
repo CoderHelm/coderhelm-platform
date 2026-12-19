@@ -19,6 +19,8 @@ pub mod dash;
 pub mod dash_brain;
 pub mod data;
 #[cfg(test)]
+mod data_tests;
+#[cfg(test)]
 mod e2e;
 pub mod evidence;
 #[cfg(test)]
@@ -37,6 +39,7 @@ mod move_run_tests;
 mod notify_e2e;
 #[cfg(test)]
 pub mod openapi;
+pub mod ops;
 pub mod placement;
 pub mod plan_on;
 pub mod review_rules;
@@ -46,6 +49,7 @@ pub mod runner;
 pub mod session;
 #[cfg(test)]
 mod session_tests;
+pub mod steer;
 #[cfg(test)]
 mod team_work_tests;
 #[cfg(test)]
@@ -92,6 +96,14 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ),
     ("POST", "/runner/runs/:run_id/move", "move_run::runner_move"),
     ("POST", "/runner/runs/:run_id/handed", "handed::handed"),
+    ("GET", "/runner/team-runs", "steer::team_runs"),
+    ("POST", "/runner/runs/:run_id/say", "steer::say"),
+    (
+        "GET",
+        "/runner/runs/:run_id/conversation",
+        "steer::conversation",
+    ),
+    ("POST", "/runner/runs/:run_id/steer", "steer::taken"),
     ("POST", "/runner/signout", "runner::signout"),
     ("POST", "/runner/report", "runner::report"),
     ("POST", "/runner/runs/:run_id/asks", "asks::ask"),
