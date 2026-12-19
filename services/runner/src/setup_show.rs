@@ -195,6 +195,7 @@ mod tests {
             disk_free_mb: 300 * 1024,
             toolchain: Vec::new(),
             on_battery: false,
+            unchecked: Vec::new(),
         };
         let l = check_lines(
             &p,
