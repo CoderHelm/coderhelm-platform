@@ -219,6 +219,10 @@ pub struct LeaseAnswer {
     /// Why, for `epoch_moved` and `stop`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
+    /// Messages people sent the run that its session hasn't taken yet, for
+    /// a held round of a runner that named [`crate::steer::CAN_STEER`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steer: Vec<crate::steer::Steer>,
 }
 
 /// What the machine must do, beyond its runs.

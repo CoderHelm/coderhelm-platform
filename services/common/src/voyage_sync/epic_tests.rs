@@ -903,3 +903,232 @@ fn an_order_rule_made_in_coderhelm_is_written_as_a_blocks_link() {
         }]
     );
 }
+
+// ── An epic brought in with many children ──────────────────────────────────
+
+#[test]
+fn the_first_read_logs_one_line_for_the_children_not_one_each() {
+    let v = blank(VoyageState::Breakdown);
+    let mut kids: Vec<Child> = (0..40)
+        .map(|n| {
+            kid(
+                &format!("ACME-{}", 600 + n),
+                &format!("Report {n}"),
+                &format!("0|i{n:04}:"),
+            )
+        })
+        .collect();
+    for k in kids.iter_mut().take(15) {
+        k.category = "done".into();
+        k.status = "Done".into();
+        k.resolution = "Done".into();
+    }
+    let o = decide(&v, &view(kids), &BTreeMap::new(), &src(""), true, SITE, NOW);
+    assert_eq!(o.items.len(), 40);
+    assert_eq!(
+        o.decisions.len(),
+        1,
+        "one line, not one per child: {:?}",
+        o.decisions
+    );
+    let (text, affects) = &o.decisions[0];
+    assert_eq!(
+        text,
+        "40 issues of the epic ACME-511 joined the voyage as items; 15 were already done in Jira."
+    );
+    assert!(
+        !text.contains("Someone in Jira"),
+        "CoderHelm read them in; no one in Jira did"
+    );
+    assert!(affects.is_empty());
+}
+
+#[test]
+fn a_child_someone_works_on_in_jira_comes_in_marked_and_clears_when_it_moves_back() {
+    let v = blank(VoyageState::Breakdown);
+    let mut busy = kid("ACME-620", "Rebuild the export", "0|i0001:");
+    busy.category = "indeterminate".into();
+    busy.status = "In Progress".into();
+    let o = decide(
+        &v,
+        &view(vec![
+            busy.clone(),
+            kid("ACME-621", "Export button", "0|i0002:"),
+        ]),
+        &BTreeMap::new(),
+        &src(""),
+        true,
+        SITE,
+        NOW,
+    );
+    let by = |k: &str| o.items.iter().find(|i| i.key == k).unwrap().clone();
+    assert_eq!(by("ACME-620").state, ItemState::Waiting);
+    assert_eq!(by("ACME-620").tracker_in_progress, "In Progress");
+    assert_eq!(by("ACME-621").tracker_in_progress, "");
+
+    // Moved back to To Do in Jira: CoderHelm may take it.
+    let mut v = v;
+    let mut snaps = BTreeMap::new();
+    written(&mut v, &mut snaps, &o);
+    let mut back = busy;
+    back.category = "new".into();
+    back.status = "To Do".into();
+    let o = decide(
+        &v,
+        &view(vec![
+            back.clone(),
+            kid("ACME-621", "Export button", "0|i0002:"),
+        ]),
+        &snaps,
+        &src("Sam Lee"),
+        false,
+        SITE,
+        NOW,
+    );
+    written(&mut v, &mut snaps, &o);
+    assert_eq!(item(&v, "ACME-620").tracker_in_progress, "");
+
+    // Into QA (in progress) later: marked again, with Jira's word for it.
+    let mut qa = back;
+    qa.category = "indeterminate".into();
+    qa.status = "QA".into();
+    let o = decide(
+        &v,
+        &view(vec![qa, kid("ACME-621", "Export button", "0|i0002:")]),
+        &snaps,
+        &src("Sam Lee"),
+        false,
+        SITE,
+        NOW,
+    );
+    written(&mut v, &mut snaps, &o);
+    assert_eq!(item(&v, "ACME-620").tracker_in_progress, "QA");
+}
+
+#[test]
+fn a_link_removed_in_jira_is_not_put_back_while_its_clash_is_open() {
+    let (mut v, mut snaps) = linked();
+    let kids = with(children_now(&v), "ACME-513", |c| c.blocked_by.clear());
+    let o = decide(
+        &v,
+        &view(kids.clone()),
+        &snaps,
+        &src("Sam Lee"),
+        false,
+        SITE,
+        NOW,
+    );
+    assert!(o.sync.conflicts.iter().any(|c| c.field == "link"));
+    assert!(o.writes.is_empty(), "{:?}", o.writes);
+    written(&mut v, &mut snaps, &o);
+    // The next read: Jira still has no link, and no one has picked a side.
+    let o = decide(&v, &view(kids), &snaps, &src(""), false, SITE, NOW);
+    assert!(
+        !o.writes.iter().any(|w| matches!(w, Write::Link { .. })),
+        "the link isn't made again until a person keeps CoderHelm's: {:?}",
+        o.writes
+    );
+    assert!(
+        o.sync.conflicts.iter().any(|c| c.field == "link"),
+        "the clash stays shown"
+    );
+}
+
+#[test]
+fn keeping_jiras_wont_do_close_of_a_running_item_drops_it() {
+    let (mut v, snaps) = linked();
+    set_state(&mut v, "ACME-512", ItemState::Running);
+    let kids = with(children_now(&v), "ACME-512", |c| {
+        c.category = "done".into();
+        c.status = "Closed".into();
+        c.resolution = "Won't Do".into();
+    });
+    let o = decide(&v, &view(kids), &snaps, &src("Sam Lee"), false, SITE, NOW);
+    let c = o
+        .sync
+        .conflicts
+        .iter()
+        .find(|c| c.field == "status")
+        .unwrap();
+    let s = settle(c, "jira", Some(item(&v, "ACME-512")), None).unwrap();
+    let it = s.item.unwrap();
+    assert_eq!(it.state, ItemState::Dropped);
+    assert_eq!(it.status_line, WONT_IN_JIRA);
+}
+
+#[test]
+fn an_issue_moved_out_of_the_epic_and_back_rejoins_the_voyage() {
+    let (mut v, mut snaps) = linked();
+    let mut vw = view(
+        children_now(&v)
+            .into_iter()
+            .filter(|c| c.key != "ACME-514")
+            .collect(),
+    );
+    vw.gone = vec![Gone {
+        key: "ACME-514".into(),
+        parent: "ACME-600".into(),
+        ..Gone::default()
+    }];
+    let o = decide(&v, &vw, &snaps, &src("Sam Lee"), false, SITE, NOW);
+    written(&mut v, &mut snaps, &o);
+    assert_eq!(item(&v, "ACME-514").state, ItemState::Dropped);
+    // Moved back into the epic while the voyage runs: proposed again, as
+    // the same item, so nothing new runs before someone says yes.
+    let o = decide(
+        &v,
+        &view(children_now(&v)),
+        &snaps,
+        &src("Sam Lee"),
+        false,
+        SITE,
+        NOW,
+    );
+    written(&mut v, &mut snaps, &o);
+    assert_eq!(item(&v, "ACME-514").state, ItemState::Draft);
+    assert_eq!(item(&v, "ACME-514").status_line, "");
+    assert_eq!(o.needs.len(), 1);
+    assert_eq!(o.needs[0].kind, "scope_proposal");
+    assert!(
+        o.sync.conflicts.is_empty(),
+        "no clash from the blank snapshot: {:?}",
+        o.sync.conflicts
+    );
+    assert_eq!(
+        v.items.iter().filter(|i| i.key == "ACME-514").count(),
+        1,
+        "the same item, not a second one"
+    );
+    assert!(o.decisions.iter().any(|d| {
+        d.0
+        == "Sam Lee in Jira put ACME-514 back in the epic ACME-511: its item is back in the voyage."
+    }));
+
+    // Before the voyage starts it simply waits again.
+    let (mut v, mut snaps) = linked();
+    v.state = VoyageState::Breakdown;
+    let mut vw = view(
+        children_now(&v)
+            .into_iter()
+            .filter(|c| c.key != "ACME-514")
+            .collect(),
+    );
+    vw.gone = vec![Gone {
+        key: "ACME-514".into(),
+        ..Gone::default()
+    }];
+    let o = decide(&v, &vw, &snaps, &src(""), false, SITE, NOW);
+    written(&mut v, &mut snaps, &o);
+    let o = decide(
+        &v,
+        &view(children_now(&v)),
+        &snaps,
+        &src(""),
+        false,
+        SITE,
+        NOW,
+    );
+    written(&mut v, &mut snaps, &o);
+    assert_eq!(item(&v, "ACME-514").state, ItemState::Waiting);
+    assert!(o.needs.is_empty());
+}

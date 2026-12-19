@@ -61,9 +61,15 @@ pub struct RunClaims {
     /// the person's role; every call checks them again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub live_sources: Vec<String>,
-    /// Infra tools this run may call (read only).
+    /// Infra tools this run may call (read only): the infra inventory and
+    /// findings, and the reads of the team's connected AWS accounts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub infra: Vec<String>,
+    /// The team's monitoring and docs connections' read tools this run may
+    /// call (New Relic, Confluence), fixed at claim time from what the team
+    /// connected for the repository.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connectors: Vec<String>,
     /// Team connections (MCP server ids) this run may call read tools of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub team_tools: Vec<String>,
@@ -135,6 +141,7 @@ pub fn read_runner(token: &str, secret: &str, now: u64) -> Option<RunnerClaims> 
 pub struct DataClaims {
     pub live_sources: Vec<String>,
     pub infra: Vec<String>,
+    pub connectors: Vec<String>,
     pub team_tools: Vec<String>,
 }
 
@@ -147,6 +154,11 @@ impl DataClaims {
         }
         for t in runner_api::data::INFRA_TOOLS {
             if self.infra.iter().any(|x| x == t) {
+                out.push(t);
+            }
+        }
+        for t in runner_api::data::CONNECTOR_TOOLS {
+            if self.connectors.iter().any(|x| x == t) {
                 out.push(t);
             }
         }
@@ -237,6 +249,7 @@ pub fn issue_run_with_repos(
                 .collect(),
             live_sources: data.live_sources.clone(),
             infra: data.infra.clone(),
+            connectors: data.connectors.clone(),
             team_tools: data.team_tools.clone(),
             aud: RUN_AUDIENCE.to_string(),
             iat: now,

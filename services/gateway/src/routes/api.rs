@@ -727,7 +727,7 @@ pub async fn remove_from_allowlist(
     Ok(Json(json!({ "status": "removed", "email": email })))
 }
 
-#[derive(serde::Deserialize, utoipa::IntoParams)]
+#[derive(serde::Deserialize, utoipa::IntoParams, Default)]
 #[into_params(parameter_in = Query)]
 pub struct RunsQuery {
     /// Only runs from this source, such as `github`, `jira` or `alert`.
@@ -3033,7 +3033,7 @@ pub struct RetryWhere {
 }
 
 /// The retry's assignee (kept from the run) and one-off route.
-async fn retry_route(
+pub(crate) async fn retry_route(
     state: &AppState,
     claims: &Claims,
     item: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>,

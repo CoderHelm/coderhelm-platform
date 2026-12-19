@@ -39,7 +39,9 @@ Settings
   coderhelm data add | show | test | remove   your own dev database, if your team allows it
 
 Runs
-  coderhelm runs [--json]       what runs here, what waits for your yes, what ran
+  coderhelm runs [--json] [--here]   what runs here, what waits for your yes, and your team's runs
+  coderhelm say <run> \"...\"   tell a run what to do differently; it reads it at its next step
+  coderhelm attach [run]        follow a run live and talk to it (Ctrl-C leaves; the run goes on)
   coderhelm start <ticket>      say yes to a ticket waiting to start here
   coderhelm asks                what runs are asking you to allow
   coderhelm allow <ask> once|always|deny   answer one
@@ -360,6 +362,11 @@ pub fn setup(args: &[String]) -> i32 {
     if cfg.machine_name.is_empty() {
         cfg.machine_name = machine_name();
     }
+    // The person's own Claude Code folder, as this terminal has it: the
+    // background service reads their MCP servers, plugins and settings
+    // from it later without the shell's environment.
+    cfg.claude_config_dir =
+        home::PersonClaude::to_record(std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref());
     if let Err(e) = cfg.save() {
         eprintln!("Can't write {}: {e}", home::config_file().display());
         return 1;
