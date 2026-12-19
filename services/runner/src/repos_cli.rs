@@ -179,6 +179,8 @@ pub struct McpRow {
     pub why: String,
     /// The team keeps it off; it can't be turned on here.
     pub locked: bool,
+    /// Where it is: "yours", "larkspur/checkout's .mcp.json", "plugin".
+    pub scope: String,
 }
 
 impl Screen {
@@ -188,6 +190,11 @@ impl Screen {
         let mut choices = rs.choices.clone();
         if first && choices.slots == 1 {
             choices.slots = slots.clamp(1, 3);
+        }
+        // A new machine starts on team work of every kind; one that set
+        // up before keeps what it saved, No included.
+        if first && choices.team_work.is_empty() {
+            choices.team_work = Choices::default().team_work;
         }
         let picked = vec![true; found.len()];
         let kept: Vec<String> = rs
@@ -240,8 +247,11 @@ impl Screen {
         format!("{} (picked)", project::label(&picked.folder))
     }
 
-    /// The person's MCP servers, each as it is now (their choice, else its
-    /// default; the team's bounds win).
+    /// The person's MCP servers, each as it is now: their choice when they
+    /// made one; else ticked, unless the team keeps it out or its settings
+    /// look like production (it would stop the round). Saving keeps what is
+    /// ticked, so a server ticked here that was off by its default is saved
+    /// as on.
     pub fn with_mcp(
         mut self,
         inv: &runner_api::own_mcp::OwnMcpInventory,
@@ -252,13 +262,21 @@ impl Screen {
             if self.mcp.iter().any(|r| r.name == srv.name) {
                 continue;
             }
-            let (on, why) = runner_api::own_mcp::decide(srv, chosen, policy);
+            let (was, why) = runner_api::own_mcp::decide(srv, chosen, policy);
+            let locked = policy.refuses(&srv.name).is_some();
+            let chose = chosen.iter().any(|c| c.server == srv.name);
+            let on = if locked || chose {
+                was
+            } else {
+                !srv.looks_like_production()
+            };
             self.mcp.push(McpRow {
                 name: srv.name.clone(),
                 on,
-                was: on,
+                was,
                 why,
-                locked: policy.refuses(&srv.name).is_some(),
+                locked,
+                scope: srv.scope_word(),
             });
         }
         self
@@ -502,7 +520,12 @@ pub fn setup_screen(
         }
         None => {
             // No one to ask (`--yes`, a script, CI): the choices as they
-            // are, with what flags changed, said before they're saved.
+            // are, with what flags changed, said before they're saved. A
+            // server is ticked only for a person who sees the list: here
+            // each keeps its default.
+            for r in &mut screen.mcp {
+                r.on = r.was;
+            }
             println!();
             println!("What runs on this {mac}:");
             for l in crate::setup_steps::review(&screen, mac).lines() {
@@ -1311,16 +1334,47 @@ mod tests {
             &OwnMcpPolicy::default(),
         );
         assert!(s.mcp[0].on && !s.mcp[0].locked);
-        assert!(!s.mcp[1].on);
-        assert!(s.mcp_changes().is_empty(), "Enter keeps the defaults");
-        s.mcp[0].on = false;
+        assert_eq!(s.mcp[0].scope, "yours");
+        // Ticked by default: only the team or a production setting keeps
+        // one unticked, and Enter saves what is ticked.
+        assert!(s.mcp[1].on);
         assert_eq!(
             s.mcp_changes(),
             vec![runner_api::own_mcp::McpChoice {
-                server: "aws-readonly".into(),
-                on: false
+                server: "orders-db".into(),
+                on: true
             }]
         );
+        s.mcp[0].on = false;
+        assert!(s.mcp_changes().contains(&runner_api::own_mcp::McpChoice {
+            server: "aws-readonly".into(),
+            on: false
+        }));
+        // A choice the person made before stays as they made it.
+        let chosen = [runner_api::own_mcp::McpChoice {
+            server: "orders-db".into(),
+            on: false,
+        }];
+        let s2 = Screen::new(&rs(&[], &[]), vec![], true, 1).with_mcp(
+            &inv,
+            &chosen,
+            &OwnMcpPolicy::default(),
+        );
+        assert!(!s2.mcp[1].on && s2.mcp_changes().is_empty());
+        // A production setting stays unticked.
+        let prod = OwnMcpInventory {
+            servers: vec![srv(
+                "billing",
+                false,
+                &format!("AWS_PROFILE {}", runner_api::own_mcp::PRODUCTION_WHY),
+            )],
+        };
+        let s3 = Screen::new(&rs(&[], &[]), vec![], true, 1).with_mcp(
+            &prod,
+            &[],
+            &OwnMcpPolicy::default(),
+        );
+        assert!(!s3.mcp[0].on && s3.mcp_changes().is_empty());
         // The team's list keeps a server off, and says why.
         let only = OwnMcpPolicy {
             on: true,
@@ -1456,7 +1510,12 @@ mod tests {
 
     #[test]
     fn settings_text_has_a_key_and_value_for_each() {
-        let t = settings_text(&Choices::default(), "");
+        // A machine whose owner saved No for team work.
+        let off = Choices {
+            team_work: Vec::new(),
+            ..Choices::default()
+        };
+        let t = settings_text(&off, "");
         assert!(t.contains("  keep-awake      on"), "{t}");
         assert!(t.contains("teammate-items  ask"), "{t}");
         assert!(t.contains("coderhelm settings set keep-awake off"));

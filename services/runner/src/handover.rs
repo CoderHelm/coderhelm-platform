@@ -99,12 +99,10 @@ pub fn find(key: &str) -> Option<Handed> {
 }
 
 /// The person's own Claude folder: `CLAUDE_CONFIG_DIR` when they set one
-/// (and it isn't CoderHelm's), else `~/.claude`.
+/// (and it isn't CoderHelm's), else the one `coderhelm setup` recorded,
+/// else `~/.claude`.
 pub fn person_claude_dir() -> PathBuf {
-    match std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from) {
-        Some(d) if !d.as_os_str().is_empty() && d != home::claude_dir() => d,
-        _ => home::user_home().join(".claude"),
-    }
+    home::PersonClaude::current().dir
 }
 
 /// Claude's saved conversation for `session_id` in a config folder, as

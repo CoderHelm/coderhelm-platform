@@ -3809,7 +3809,7 @@
             "items": {
               "$ref": "#/components/schemas/WorkKind"
             },
-            "description": "\"Run team work here\": the kinds of team work an admin may route to\nthis machine. Off (empty) unless the person turns it on: it uses\ntheir own Claude plan."
+            "description": "\"Run team work here\": the kinds of team work an admin may route to\nthis machine (empty: none). It uses their own Claude plan. Setup\nstarts a new machine on every kind ([`Choices::default`]); only what\nthe person saves counts."
           },
           "plan_here": {
             "type": "boolean",
@@ -6776,7 +6776,8 @@
         "enum": [
           "user",
           "project",
-          "local"
+          "local",
+          "plugin"
         ]
       },
       "McpTool": {
@@ -7539,7 +7540,7 @@
           },
           "team_work": {
             "$ref": "#/components/schemas/BTreeMap",
-            "description": "\"Run team work here\": per machine (device id), the kinds of team\nwork an admin may route to it (`crate::team_work`). It runs on the\nperson's own Claude plan, so it is off unless they turn it on."
+            "description": "\"Run team work here\": per machine (device id), the kinds of team\nwork an admin may route to it (`crate::team_work`). It runs on the\nperson's own Claude plan, so a machine with nothing saved takes\nnone; setup offers every kind, and the person can save fewer or none."
           }
         }
       },

@@ -295,18 +295,20 @@ fn folder_question(
     Ok(if kept == "auto" { String::new() } else { kept })
 }
 
+/// Starts on what the machine has: every kind on a new one
+/// (`Screen::new`), or the answer saved before, No included.
 fn team_work_step(ui: &mut Ui, c: &mut Choices, mac: &str) -> Answer<()> {
-    let now = if c.team_work.is_empty() {
+    let now = if c.team_work.len() == WorkKind::ALL.len() {
         0
-    } else if c.team_work.len() == WorkKind::ALL.len() {
-        1
-    } else {
+    } else if c.team_work.is_empty() {
         2
+    } else {
+        1
     };
     let opts = [
-        Opt::new("No").hint(RECOMMENDED),
-        Opt::new("Yes, every kind"),
+        Opt::new("Yes, every kind").hint(RECOMMENDED),
         Opt::new("Yes, some kinds"),
+        Opt::new("No"),
     ];
     let pick = ui.select(
         &format!("Let your team send its work to this {mac}?"),
@@ -315,8 +317,8 @@ fn team_work_step(ui: &mut Ui, c: &mut Choices, mac: &str) -> Answer<()> {
         now,
     )?;
     c.team_work = match pick {
-        0 => Vec::new(),
-        1 => WorkKind::ALL.to_vec(),
+        0 => WorkKind::ALL.to_vec(),
+        2 => Vec::new(),
         _ => {
             let opts: Vec<Opt> = WorkKind::ALL.iter().map(|k| Opt::new(k.label())).collect();
             let ticked: Vec<bool> = WorkKind::ALL
@@ -339,7 +341,12 @@ fn mcp_step(ui: &mut Ui, rows: &mut [McpRow], mac: &str) -> Answer<()> {
     let opts: Vec<Opt> = rows
         .iter()
         .map(|r| {
-            let o = Opt::new(&r.name).hint(&r.why);
+            let hint = if r.scope.is_empty() {
+                r.why.clone()
+            } else {
+                format!("{}: {}", r.scope, r.why)
+            };
+            let o = Opt::new(&r.name).hint(&hint);
             if r.locked {
                 o.locked(&r.why)
             } else {
@@ -647,7 +654,8 @@ mod tests {
         assert!(ran.asked_os);
         assert_eq!(s.repos(), vec!["larkspur/checkout", "larkspur/api"]);
         let c = &s.choices;
-        assert!(c.on && c.plan_here && c.notifications && c.team_work.is_empty());
+        assert!(c.on && c.plan_here && c.notifications);
+        assert_eq!(c.team_work, WorkKind::ALL.to_vec(), "Enter: every kind");
         assert!(c.plan_folder.is_empty());
         let o = &ran.out;
         // The order a person decides in.
@@ -686,13 +694,12 @@ mod tests {
             Char('c'),
             Enter,
             Down,
-            Down,
-            Enter, // some kinds
+            Enter, // some kinds: every kind ticked to start
             Space,
             Down,
             Down,
             Space,
-            Enter, // assigned, security
+            Enter, // untick assigned, security
             Down,
             Enter, // notifications off
             Enter, // save
@@ -702,11 +709,52 @@ mod tests {
         assert!(!ran.asked_os, "notifications off: macOS isn't asked");
         assert_eq!(s.repos(), vec!["larkspur/checkout"]);
         assert_eq!(s.choices.plan_folder, "~/src");
-        assert_eq!(
-            s.choices.team_work,
-            vec![WorkKind::ALL[0], WorkKind::ALL[2]]
-        );
+        let kept: Vec<WorkKind> = WorkKind::ALL
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 0 && *i != 2)
+            .map(|(_, k)| *k)
+            .collect();
+        assert_eq!(s.choices.team_work, kept);
         assert!(!s.choices.notifications);
+    }
+
+    #[test]
+    fn team_work_no_is_still_a_choice() {
+        let mut s = screen(&[]);
+        // Tickets, plans, team work: No (the third), notifications, save.
+        let ran = setup(
+            &mut s,
+            &[Enter, Enter, Down, Down, Enter, Enter, Enter],
+            &[],
+        );
+        assert_eq!(ran.r, Ok(Ending::SaveAsked), "{}", ran.out);
+        assert!(s.choices.team_work.is_empty());
+        assert!(
+            ran.out
+                .lines()
+                .any(|l| l.contains("Yes, every kind") && l.contains("recommended")),
+            "{}",
+            ran.out
+        );
+    }
+
+    #[test]
+    fn a_machine_that_chose_before_keeps_its_team_work_answer() {
+        let mut rs = RunnerSettings::default();
+        rs.choices.team_work.clear();
+        // Set up before, with No saved: Enter keeps No.
+        let mut s = Screen::new(&rs, Vec::new(), false, 1);
+        let ran = setup(&mut s, &[Enter, Enter, Enter, Enter, Enter], &[]);
+        assert_eq!(ran.r, Ok(Ending::SaveAsked), "{}", ran.out);
+        assert!(s.choices.team_work.is_empty());
+        // Some kinds saved, even on a new install: Enter keeps them.
+        let mut rs = RunnerSettings::default();
+        rs.choices.team_work = vec![WorkKind::Security];
+        let mut s = Screen::new(&rs, Vec::new(), true, 1);
+        let ran = setup(&mut s, &[Enter, Enter, Enter, Enter, Enter, Enter], &[]);
+        assert_eq!(ran.r, Ok(Ending::SaveAsked), "{}", ran.out);
+        assert_eq!(s.choices.team_work, vec![WorkKind::Security]);
     }
 
     #[test]
@@ -823,6 +871,7 @@ mod tests {
                 was: true,
                 why: "all 4 tools are marked read only".into(),
                 locked: false,
+                scope: "yours".into(),
             },
             McpRow {
                 name: "orders-db".into(),
@@ -830,6 +879,7 @@ mod tests {
                 was: false,
                 why: "your team allows only aws-readonly".into(),
                 locked: true,
+                scope: "yours".into(),
             },
         ];
         let mut script = Script::keys(&[Space, Down, Space, Enter]);
@@ -846,6 +896,85 @@ mod tests {
             out.contains("orders-db: your team allows only aws-readonly."),
             "{out}"
         );
+    }
+
+    #[test]
+    fn the_mcp_step_lists_every_server_in_the_claude_config_dir_with_its_scope() {
+        use runner_api::own_mcp::OwnMcpPolicy;
+        use serde_json::json;
+        let _h = crate::home::testenv::home("setup_steps_mcp_dir");
+        let root = std::env::temp_dir().join(format!(
+            "ch-mcp-step-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let put = |p: &std::path::Path, v: serde_json::Value| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, v.to_string()).unwrap();
+        };
+        let home = root.join("home");
+        let dir = home.join("profiles/work");
+        let clone = home.join("code/checkout");
+        put(
+            &home.join(".claude.json"),
+            json!({"mcpServers": {"default-only": {"command": "x"}}}),
+        );
+        put(
+            &dir.join(".claude.json"),
+            json!({"mcpServers": {"issue-tracker": {"command": "tracker-mcp"}},
+                "projects": {clone.to_string_lossy(): {
+                    "mcpServers": {"checkout-notes": {"command": "notes-mcp"}},
+                    "enabledMcpjsonServers": ["design-tokens"]}}}),
+        );
+        put(
+            &clone.join(".mcp.json"),
+            json!({"mcpServers": {"design-tokens": {"command": "tokens-mcp"},
+                "preview": {"command": "preview-mcp"}}}),
+        );
+        put(
+            &dir.join("settings.json"),
+            json!({"enabledPlugins": {"stack-kit@larkspur-tools": true}}),
+        );
+        put(
+            &dir.join("plugins/cache/larkspur-tools/stack-kit/1.0.0/.mcp.json"),
+            json!({"mcpServers": {"stacks": {"command": "stacks-mcp"}}}),
+        );
+        // The service's view: no CLAUDE_CONFIG_DIR, the folder setup kept.
+        let pc = crate::home::PersonClaude::resolve(None, &dir.to_string_lossy(), &home);
+        let inv = crate::own_mcp::inventory_at(
+            &pc,
+            &[("larkspur/checkout".into(), clone.clone())],
+            &[],
+            &OwnMcpPolicy::default(),
+            &|_| None,
+        );
+        let mut s = screen(&[]).with_mcp(&inv, &[], &OwnMcpPolicy::default());
+        let mut script = Script::keys(&[Enter]);
+        let mut out = Vec::new();
+        let r = {
+            let mut ui = Ui::new(&mut script, &mut out, Look::test());
+            mcp_step(&mut ui, &mut s.mcp, "Mac")
+        };
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(r, Ok(()));
+        let out = String::from_utf8_lossy(&out).to_string();
+        for line in [
+            "issue-tracker",
+            "yours: ",
+            "plugin_stack-kit_stacks",
+            "plugin: ",
+            "checkout-notes",
+            "yours, for larkspur/checkout: ",
+            "design-tokens",
+            "preview",
+            "larkspur/checkout's .mcp.json: not approved",
+        ] {
+            assert!(out.contains(line), "{line} isn't shown:\n{out}");
+        }
+        assert!(!out.contains("default-only"), "{out}");
+        // Every one ticked: none is the team's or production's to keep off.
+        assert!(s.mcp.iter().all(|r| r.on), "{:?}", s.mcp);
+        assert_eq!(s.mcp.len(), 5);
     }
 
     #[test]
@@ -966,6 +1095,7 @@ mod tests {
                 was: true,
                 why: "all 4 tools are marked read only".into(),
                 locked: false,
+                scope: "yours".into(),
             },
             McpRow {
                 name: "orders-db".into(),
@@ -973,6 +1103,7 @@ mod tests {
                 was: false,
                 why: "it looks like a database that can change live data".into(),
                 locked: false,
+                scope: "yours".into(),
             },
         ];
         let buf = std::cell::RefCell::new(Vec::new());
