@@ -1052,25 +1052,25 @@ pub async fn ask(
 mod tests {
     use super::*;
 
-    /// A candidate table as the sandbox writes it, for a made-up harbor
+    /// A candidate table as the sandbox writes it, for a made-up fernway
     /// app: the sign-in screen, its request and the service behind it, a
     /// second screen, and a step whose token is no longer on its line.
     fn todo() -> Value {
         let ev = |file: &str, line: u64, token: &str, window: &[&str]| json!({"file": file, "line": line, "token": token, "from": line.saturating_sub(3).max(1), "window": window});
         json!({
-            "list": "S1 screen web /login @ harbor-web/app/login/page.tsx:4 requests[R1]\nR1 request POST /api/session @ harbor-web/lib/session.ts:9 then harbor-web/app/api/session/route.ts:3 outside[X1]\nX1 outside Okta @ harbor-api/src/auth.js:1\nS2 screen web /orders @ harbor-web/app/orders/page.tsx:2",
+            "list": "S1 screen web /login @ fernway-web/app/login/page.tsx:4 requests[R1]\nR1 request POST /api/session @ fernway-web/lib/session.ts:9 then fernway-web/app/api/session/route.ts:3 outside[X1]\nX1 outside Okta @ fernway-api/src/auth.js:1\nS2 screen web /orders @ fernway-web/app/orders/page.tsx:2",
             "entries": [{"id": "S1", "key": "screen:web:/login", "hash": "h1"}],
             "keep": [{"id": "buy-a-book", "title": "Buy a book"}],
             "table": {
-                "S1": {"key": "screen:web:/login", "kind": "screen", "view": "f:harbor-web/app/login/page.tsx", "label": "web /login", "next": ["R1"],
-                       "evidence": [ev("harbor-web/app/login/page.tsx", 4, "LoginPage", &["", "", "", "export default function LoginPage() {"])]},
+                "S1": {"key": "screen:web:/login", "kind": "screen", "view": "f:fernway-web/app/login/page.tsx", "label": "web /login", "next": ["R1"],
+                       "evidence": [ev("fernway-web/app/login/page.tsx", 4, "LoginPage", &["", "", "", "export default function LoginPage() {"])]},
                 "R1": {"key": "req:POST /api/session", "kind": "request", "view": "r:2", "label": "POST /api/session", "next": ["X1"],
-                       "evidence": [ev("harbor-web/lib/session.ts", 9, "/api/session", &["a", "b", "c", "d", "e", "f", "  await fetch('/api/session', {"]),
-                                    ev("harbor-web/app/api/session/route.ts", 3, "POST", &["", "", "export async function POST(req) {"])]},
+                       "evidence": [ev("fernway-web/lib/session.ts", 9, "/api/session", &["a", "b", "c", "d", "e", "f", "  await fetch('/api/session', {"]),
+                                    ev("fernway-web/app/api/session/route.ts", 3, "POST", &["", "", "export async function POST(req) {"])]},
                 "X1": {"key": "n:okta", "kind": "outside", "view": "n:okta", "label": "Okta", "next": [],
-                       "evidence": [ev("harbor-api/src/auth.js", 1, "@okta/okta-auth-js", &["import { OktaAuth } from '@okta/okta-auth-js';"])]},
-                "S2": {"key": "screen:web:/orders", "kind": "screen", "view": "f:harbor-web/app/orders/page.tsx", "label": "web /orders", "next": [],
-                       "evidence": [ev("harbor-web/app/orders/page.tsx", 2, "Orders()", &["", "export default function Orders() {"])]},
+                       "evidence": [ev("fernway-api/src/auth.js", 1, "@okta/okta-auth-js", &["import { OktaAuth } from '@okta/okta-auth-js';"])]},
+                "S2": {"key": "screen:web:/orders", "kind": "screen", "view": "f:fernway-web/app/orders/page.tsx", "label": "web /orders", "next": [],
+                       "evidence": [ev("fernway-web/app/orders/page.tsx", 2, "Orders()", &["", "export default function Orders() {"])]},
             }
         })
     }
@@ -1153,7 +1153,7 @@ mod tests {
     fn the_code_orders_the_chosen_steps_and_the_model_places_only_what_it_cannot() {
         let mut t = todo();
         t["table"]["R2"] = json!({"key": "req:GET /me", "kind": "request", "view": "r:3", "label": "GET /me", "next": ["X1"],
-            "evidence": [{"file": "harbor-web/lib/me.ts", "line": 2, "token": "/me", "from": 1, "window": ["", "  fetch('/me')"]}]});
+            "evidence": [{"file": "fernway-web/lib/me.ts", "line": 2, "token": "/me", "from": 1, "window": ["", "  fetch('/me')"]}]});
         // Listed out of order, the service twice: the code puts the screen,
         // its request and the service behind it in order, once.
         let answer = json!({"flows": [{"id": "sign-in", "title": "Sign in", "steps": [
@@ -1200,7 +1200,7 @@ mod tests {
         let mut t = todo();
         t["table"]["S1"]["next"] = json!(["R2", "R1"]);
         t["table"]["R2"] = json!({"key": "req:GET /csrf", "kind": "request", "view": "r:4", "label": "GET /csrf", "next": [],
-            "evidence": [{"file": "harbor-web/lib/csrf.ts", "line": 1, "token": "/csrf", "from": 1, "window": ["fetch('/csrf')"]}]});
+            "evidence": [{"file": "fernway-web/lib/csrf.ts", "line": 1, "token": "/csrf", "from": 1, "window": ["fetch('/csrf')"]}]});
         let (o, l, m, _) = order(
             &["R1".into(), "X1".into(), "S1".into(), "R2".into()],
             &t["table"],
@@ -1212,9 +1212,9 @@ mod tests {
 
     fn request(key: &str, view: &str, next: Value, near: Value, all: bool) -> Value {
         let mut r = json!({"key": key, "kind": "request", "view": view, "label": key, "next": next, "near": near,
-            "evidence": [{"file": "harbor-web/lib/api.ts", "line": 1, "token": "fetch", "from": 1, "window": ["fetch()"]}]});
+            "evidence": [{"file": "fernway-web/lib/api.ts", "line": 1, "token": "fetch", "from": 1, "window": ["fetch()"]}]});
         if all {
-            r["all"] = json!("harbor-api/src/proxy.module.ts");
+            r["all"] = json!("fernway-api/src/proxy.module.ts");
         }
         r
     }
@@ -1275,7 +1275,7 @@ mod tests {
         );
         t["table"]["X1"]["next"] = json!(["A1"]);
         t["table"]["A1"] = json!({"key": "hook:POST /webhook", "kind": "async", "view": "r:9", "label": "webhook", "next": [],
-            "evidence": [{"file": "harbor-api/src/webhook.ts", "line": 1, "token": "webhook", "from": 1, "window": ["@Post('webhook')"]}]});
+            "evidence": [{"file": "fernway-api/src/webhook.ts", "line": 1, "token": "webhook", "from": 1, "window": ["@Post('webhook')"]}]});
         let refs: Vec<String> = ["S1", "R1", "X1", "A1", "R2"].map(String::from).to_vec();
         let (o, _, _, _) = order(&refs, &t["table"]);
         assert_eq!(o, ["S1", "R1", "X1", "R2", "A1"]);
@@ -1498,14 +1498,14 @@ mod tests {
         // An entry that names the files it stands on is remembered with
         // them, and what else the store keeps stays.
         let mut t = todo();
-        t["entries"][0]["files"] = json!(["harbor-web/app/login/page.tsx"]);
+        t["entries"][0]["files"] = json!(["fernway-web/app/login/page.tsx"]);
         let mut kept = store.clone();
-        kept["code"] = json!({"harbor-web/app/login/page.tsx": "c1"});
+        kept["code"] = json!({"fernway-web/app/login/page.tsx": "c1"});
         kept["screens"] = json!(["screen:web:/login"]);
         let m = merge(&kept, &t, Vec::new());
         assert_eq!(
             m["asked"]["screen:web:/login"],
-            json!({"hash": "h1", "files": ["harbor-web/app/login/page.tsx"]})
+            json!({"hash": "h1", "files": ["fernway-web/app/login/page.tsx"]})
         );
         assert_eq!(m["code"], kept["code"]);
         assert_eq!(m["screens"], kept["screens"]);
@@ -1520,7 +1520,7 @@ mod tests {
     #[test]
     fn the_viewer_gets_one_step_per_hop_and_floorplans_own_flows_stay() {
         let stored = json!({"flows": [{"id": "sign-in", "title": "Sign in", "entry": "screen:web:/login", "steps": [
-            {"view": "f:harbor-web/app/login/page.tsx", "note": "Opens the page.", "linked": true},
+            {"view": "f:fernway-web/app/login/page.tsx", "note": "Opens the page.", "linked": true},
             {"view": "r:2", "note": "Posts the email.", "linked": true},
             {"view": "r:2", "note": "Checks it.", "linked": true},
             {"view": "n:okta", "note": "Okta answers.", "linked": false},

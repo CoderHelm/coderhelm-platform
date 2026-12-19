@@ -247,7 +247,7 @@
       "description": "Searches the team's app map for parts, files, endpoints, screens and journeys whose names, descriptions or paths hold every word, with their ids for map_part, map_screen, map_file and map_flow.",
       "inputs": [
         {
-          "description": "A few words, like booking slot.",
+          "description": "A few words, like product reservation.",
           "name": "query",
           "required": true,
           "type": "string"
@@ -270,7 +270,7 @@
       "title": "Open a part of the app map"
     },
     {
-      "description": "Everything behind one screen of the app, step by step: the files it uses, the requests it makes, the server code that answers them and the outside services behind it. A page one route picks by type (a catch-all that renders a different component for each kind of page) is a screen of its own, with the type, its renderer's file:line and the route that picks it. Give the screen's id, its address (like /slots/:id) or its name.",
+      "description": "Everything behind one screen of the app, step by step: the files it uses, the requests it makes, the server code that answers them and the outside services behind it. A page one route picks by type (a catch-all that renders a different component for each kind of page) is a screen of its own, with the type, its renderer's file:line and the route that picks it. Give the screen's id, its address (like /products/:id) or its name.",
       "inputs": [
         {
           "description": "A screen's id, address or name, from map_overview or map_find.",
@@ -283,7 +283,7 @@
       "title": "Follow a screen on the app map"
     },
     {
-      "description": "One file on the team's app map by its path (the repository's folder first, like harbor-api/src/bookings.js): what it is, its endpoints and what it connects to. Read the file's lines with read_file.",
+      "description": "One file on the team's app map by its path (the repository's folder first, like fernway-api/src/reservations.js): what it is, its endpoints and what it connects to. Read the file's lines with read_file.",
       "inputs": [
         {
           "description": "The file's path on the map.",
@@ -309,10 +309,10 @@
       "title": "Walk through a journey on the app map"
     },
     {
-      "description": "Before changing shared code or an endpoint: everything on the app map that changing one thing reaches, in one answer. Give a file's path on the map (repository folder first, like harbor-api/src/bookings.js), an endpoint (method and path, like POST /slots/:id/bookings) or a part's id. Returns the callers in other repositories and in the same one, the screens that use it (their app and whether they need a signed-in user), the journeys that pass through it, the outside services it reaches or that call it, the cloud resources that start or deploy it, and the data links (tables), each with the file:line it rests on.",
+      "description": "Before changing shared code or an endpoint: everything on the app map that changing one thing reaches, in one answer. Give a file's path on the map (repository folder first, like fernway-api/src/reservations.js), an endpoint (method and path, like POST /products/:id/reservations) or a part's id. Returns the callers in other repositories and in the same one, the screens that use it (their app and whether they need a signed-in user), the journeys that pass through it, the outside services it reaches or that call it, the cloud resources that start or deploy it, and the data links (tables), each with the file:line it rests on.",
       "inputs": [
         {
-          "description": "A file's path on the map (like harbor-api/src/bookings.js), an endpoint (METHOD /path, like POST /slots/:id/bookings) or a part's id, from map_overview or map_find.",
+          "description": "A file's path on the map (like fernway-api/src/reservations.js), an endpoint (METHOD /path, like POST /products/:id/reservations) or a part's id, from map_overview or map_find.",
           "name": "target",
           "required": true,
           "type": "string"
@@ -3681,7 +3681,7 @@
       "description": "Searches the team's app map for parts, files, endpoints, screens and journeys whose names, descriptions or paths hold every word, with their ids for map_part, map_screen, map_file and map_flow.",
       "inputs": [
         {
-          "description": "A few words, like booking slot.",
+          "description": "A few words, like product reservation.",
           "name": "query",
           "required": true,
           "type": "string"
@@ -3720,7 +3720,7 @@
     {
       "access": "read",
       "capabilities": [],
-      "description": "Everything behind one screen of the app, step by step: the files it uses, the requests it makes, the server code that answers them and the outside services behind it. A page one route picks by type (a catch-all that renders a different component for each kind of page) is a screen of its own, with the type, its renderer's file:line and the route that picks it. Give the screen's id, its address (like /slots/:id) or its name.",
+      "description": "Everything behind one screen of the app, step by step: the files it uses, the requests it makes, the server code that answers them and the outside services behind it. A page one route picks by type (a catch-all that renders a different component for each kind of page) is a screen of its own, with the type, its renderer's file:line and the route that picks it. Give the screen's id, its address (like /products/:id) or its name.",
       "inputs": [
         {
           "description": "A screen's id, address or name, from map_overview or map_find.",
@@ -3741,7 +3741,7 @@
     {
       "access": "read",
       "capabilities": [],
-      "description": "One file on the team's app map by its path (the repository's folder first, like harbor-api/src/bookings.js): what it is, its endpoints and what it connects to. Read the file's lines with read_file.",
+      "description": "One file on the team's app map by its path (the repository's folder first, like fernway-api/src/reservations.js): what it is, its endpoints and what it connects to. Read the file's lines with read_file.",
       "inputs": [
         {
           "description": "The file's path on the map.",
@@ -3783,10 +3783,10 @@
     {
       "access": "read",
       "capabilities": [],
-      "description": "Before changing shared code or an endpoint: everything on the app map that changing one thing reaches, in one answer. Give a file's path on the map (repository folder first, like harbor-api/src/bookings.js), an endpoint (method and path, like POST /slots/:id/bookings) or a part's id. Returns the callers in other repositories and in the same one, the screens that use it (their app and whether they need a signed-in user), the journeys that pass through it, the outside services it reaches or that call it, the cloud resources that start or deploy it, and the data links (tables), each with the file:line it rests on.",
+      "description": "Before changing shared code or an endpoint: everything on the app map that changing one thing reaches, in one answer. Give a file's path on the map (repository folder first, like fernway-api/src/reservations.js), an endpoint (method and path, like POST /products/:id/reservations) or a part's id. Returns the callers in other repositories and in the same one, the screens that use it (their app and whether they need a signed-in user), the journeys that pass through it, the outside services it reaches or that call it, the cloud resources that start or deploy it, and the data links (tables), each with the file:line it rests on.",
       "inputs": [
         {
-          "description": "A file's path on the map (like harbor-api/src/bookings.js), an endpoint (METHOD /path, like POST /slots/:id/bookings) or a part's id, from map_overview or map_find.",
+          "description": "A file's path on the map (like fernway-api/src/reservations.js), an endpoint (METHOD /path, like POST /products/:id/reservations) or a part's id, from map_overview or map_find.",
           "name": "target",
           "required": true,
           "type": "string"

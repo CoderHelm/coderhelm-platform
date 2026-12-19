@@ -2,7 +2,7 @@
 //! runner sends to CoderHelm.
 //!
 //! The pattern scrubber (`runner_api::scan::scrub`) finds secrets by their
-//! shape. A password like `harbor-violet-42` has no shape, so the runner
+//! shape. A password like `fernway-violet-42` has no shape, so the runner
 //! also hides secrets by **value**: before a round's Claude starts, it reads
 //! the gitignored files in the run's copy (the `.env` and local config files
 //! the person's setup brought along) and the environment Claude gets, keeps
@@ -476,24 +476,24 @@ mod tests {
     #[test]
     fn env_files_become_pairs() {
         let p = pairs(
-            "# comment\nexport API_TOKEN=\"harbor-violet-42\"\nDATABASE_URL=postgres://app:tidal-moss-77@db.larkspur.example:5432/app\nPORT=3000 # local\n\n[section]\n//npm.larkspur.example/:_authToken=npm_tokenvalue123\nname: Larkspur\n",
+            "# comment\nexport API_TOKEN=\"fernway-violet-42\"\nDATABASE_URL=postgres://app:tidal-moss-77@db.larkspur.example:5432/app\nPORT=3000 # local\n\n[section]\n//npm.larkspur.example/:_authToken=npm_tokenvalue123\nname: Larkspur\n",
         );
         let names: Vec<&str> = p.iter().map(|x| x.name.as_str()).collect();
         assert_eq!(
             names,
             vec!["API_TOKEN", "DATABASE_URL", "PORT", "_authToken", "name"]
         );
-        assert_eq!(p[0].value, "harbor-violet-42");
+        assert_eq!(p[0].value, "fernway-violet-42");
         assert_eq!(p[2].value, "3000");
     }
 
     #[test]
     fn only_values_that_could_be_secrets_are_kept() {
         let v = Vault::new(&pairs(
-            "API_TOKEN=harbor-violet-42\nDATABASE_URL=postgres://app:tidal-moss-77@db.larkspur.example/app\nPORT=3000\nNODE_ENV=development\nAPP_NAME=larkspur-web\nSESSION_SECRET=x\nRANDOM_ID=q8Xr2LmZ7vNw4KpT9sYb3HcJ\nLOG_DIR=/var/log/app\n",
+            "API_TOKEN=fernway-violet-42\nDATABASE_URL=postgres://app:tidal-moss-77@db.larkspur.example/app\nPORT=3000\nNODE_ENV=development\nAPP_NAME=larkspur-web\nSESSION_SECRET=x\nRANDOM_ID=q8Xr2LmZ7vNw4KpT9sYb3HcJ\nLOG_DIR=/var/log/app\n",
         ));
         let s = v
-            .scrub("token harbor-violet-42 pw tidal-moss-77 port 3000 app larkspur-web id q8Xr2LmZ7vNw4KpT9sYb3HcJ in /var/log/app")
+            .scrub("token fernway-violet-42 pw tidal-moss-77 port 3000 app larkspur-web id q8Xr2LmZ7vNw4KpT9sYb3HcJ in /var/log/app")
             .unwrap();
         assert_eq!(
             s,
@@ -524,8 +524,8 @@ mod tests {
 
     #[test]
     fn held_values_reach_outgoing_bodies_and_uploads_until_released() {
-        hold("run_secrets_test", pairs("API_TOKEN=harbor-violet-42\n"));
-        let out = scrub_outgoing(serde_json::json!({"note": "harbor-violet-42"}));
+        hold("run_secrets_test", pairs("API_TOKEN=fernway-violet-42\n"));
+        let out = scrub_outgoing(serde_json::json!({"note": "fernway-violet-42"}));
         assert_eq!(out["note"], HIDDEN);
         let commit = runner_api::upload::UploadCommit {
             message: "Keep the postcode".into(),
@@ -533,7 +533,7 @@ mod tests {
                 path: "src/config.ts".into(),
                 mode: runner_api::upload::MODE_FILE.into(),
                 content_b64: Some(runner_api::upload::encode(
-                    b"export const a = 1;\nexport const t = 'harbor-violet-42';\n",
+                    b"export const a = 1;\nexport const t = 'fernway-violet-42';\n",
                 )),
             }],
         };
@@ -545,10 +545,10 @@ mod tests {
                 line: 2
             }
         );
-        assert!(!hit.said().contains("harbor"));
+        assert!(!hit.said().contains("fernway"));
         release("run_secrets_test");
         assert!(upload_hit(&[commit]).is_none());
-        let out = scrub_outgoing(serde_json::json!({"note": "harbor-violet-42"}));
-        assert_eq!(out["note"], "harbor-violet-42");
+        let out = scrub_outgoing(serde_json::json!({"note": "fernway-violet-42"}));
+        assert_eq!(out["note"], "fernway-violet-42");
     }
 }

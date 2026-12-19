@@ -389,7 +389,7 @@ mod tests {
             "walk me through the checkout service",
             "what's the architecture of billing",
             "where does signup live",
-            "What happens when someone books a slot?",
+            "What happens when someone reserves a product?",
         ] {
             let u = read(q, &[]);
             assert!(u.about_code(), "{q}");

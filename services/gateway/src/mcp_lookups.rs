@@ -357,7 +357,7 @@ pub const TOOLS: &[Tool] = &[
         title: "Search the app map",
         description: "Searches the team's app map for parts, files, endpoints, screens and journeys whose names, descriptions or paths hold every word, with their ids for map_part, map_screen, map_file and map_flow.",
         scopes: &[CODE_SCOPE],
-        schema: || obj(json!({ "query": { "type": "string", "description": "A few words, like booking slot." } }), &["query"]),
+        schema: || obj(json!({ "query": { "type": "string", "description": "A few words, like product reservation." } }), &["query"]),
         output: None,
     },
     Tool {
@@ -371,7 +371,7 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: MAP_SCREEN,
         title: "Follow a screen on the app map",
-        description: "Everything behind one screen of the app, step by step: the files it uses, the requests it makes, the server code that answers them and the outside services behind it. A page one route picks by type (a catch-all that renders a different component for each kind of page) is a screen of its own, with the type, its renderer's file:line and the route that picks it. Give the screen's id, its address (like /slots/:id) or its name.",
+        description: "Everything behind one screen of the app, step by step: the files it uses, the requests it makes, the server code that answers them and the outside services behind it. A page one route picks by type (a catch-all that renders a different component for each kind of page) is a screen of its own, with the type, its renderer's file:line and the route that picks it. Give the screen's id, its address (like /products/:id) or its name.",
         scopes: &[CODE_SCOPE],
         schema: || obj(json!({ "screen": { "type": "string", "description": "A screen's id, address or name, from map_overview or map_find." } }), &["screen"]),
         output: None,
@@ -379,7 +379,7 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: MAP_FILE,
         title: "Open a file on the app map",
-        description: "One file on the team's app map by its path (the repository's folder first, like harbor-api/src/bookings.js): what it is, its endpoints and what it connects to. Read the file's lines with read_file.",
+        description: "One file on the team's app map by its path (the repository's folder first, like fernway-api/src/reservations.js): what it is, its endpoints and what it connects to. Read the file's lines with read_file.",
         scopes: &[CODE_SCOPE],
         schema: || obj(json!({ "path": { "type": "string", "description": "The file's path on the map." } }), &["path"]),
         output: None,
@@ -397,7 +397,7 @@ pub const TOOLS: &[Tool] = &[
         title: "What a change reaches on the app map",
         description: common::app_map::IMPACT_DESCRIPTION,
         scopes: &[CODE_SCOPE],
-        schema: || obj(json!({ "target": { "type": "string", "description": "A file's path on the map (like harbor-api/src/bookings.js), an endpoint (METHOD /path, like POST /slots/:id/bookings) or a part's id, from map_overview or map_find." } }), &["target"]),
+        schema: || obj(json!({ "target": { "type": "string", "description": "A file's path on the map (like fernway-api/src/reservations.js), an endpoint (METHOD /path, like POST /products/:id/reservations) or a part's id, from map_overview or map_find." } }), &["target"]),
         output: None,
     },
 ];
@@ -1899,12 +1899,18 @@ mod tests {
             ),
             (HISTORY, json!({ "repo": "acme/web", "kind": "commits" })),
             (MAP_OVERVIEW, json!({})),
-            (MAP_FIND, json!({ "query": "booking" })),
+            (MAP_FIND, json!({ "query": "reservation" })),
             (MAP_PART, json!({ "id": "api" })),
-            (MAP_SCREEN, json!({ "screen": "/slots/:id" })),
-            (MAP_FILE, json!({ "path": "harbor-api/src/bookings.js" })),
-            (MAP_FLOW, json!({ "journey": "book a slot" })),
-            (MAP_IMPACT, json!({ "target": "POST /slots/:id/bookings" })),
+            (MAP_SCREEN, json!({ "screen": "/products/:id" })),
+            (
+                MAP_FILE,
+                json!({ "path": "fernway-api/src/reservations.js" }),
+            ),
+            (MAP_FLOW, json!({ "journey": "reserve a product" })),
+            (
+                MAP_IMPACT,
+                json!({ "target": "POST /products/:id/reservations" }),
+            ),
         ];
         for k in FINDING_KINDS {
             v.push((FIND_FINDINGS, json!({ "kind": k })));
@@ -2198,16 +2204,16 @@ mod tests {
         assert_eq!(two[1]["name"], FETCH);
     }
 
-    fn harbor(owner: &str) -> Value {
+    fn fernway(owner: &str) -> Value {
         let mut g: Value = serde_json::from_str(include_str!(
-            "../../worker/floorplan/fixtures/harbor-graph.json"
+            "../../worker/floorplan/fixtures/fernway-graph.json"
         ))
         .unwrap();
         common::app_map::stamp_repos(
             &mut g,
             &common::app_map::folders(&[
-                format!("{owner}/harbor-web"),
-                format!("{owner}/harbor-api"),
+                format!("{owner}/fernway-web"),
+                format!("{owner}/fernway-api"),
             ]),
         );
         g
@@ -2219,10 +2225,10 @@ mod tests {
     #[test]
     fn the_map_lookups_answer_from_the_signed_in_teams_map_only() {
         let member = Holder::builtin("member");
-        let read = read_of(MAP_SCREEN, &json!({ "screen": "/slots/:id" })).unwrap();
+        let read = read_of(MAP_SCREEN, &json!({ "screen": "/products/:id" })).unwrap();
         assert_eq!(scope_needed(MAP_SCREEN, &json!({})), None);
         assert_eq!(
-            scope_needed(MAP_SCREEN, &json!({ "screen": "/slots/:id" })),
+            scope_needed(MAP_SCREEN, &json!({ "screen": "/products/:id" })),
             Some(CODE_SCOPE)
         );
         assert!(decide(&BTreeSet::from([READ_SCOPE, CODE_SCOPE]), &member, &read).is_ok());
@@ -2238,7 +2244,7 @@ mod tests {
         assert!(decide_open(&all_scopes(), &member, &all_open(), &read).is_ok());
         // Answered from the team's own map, with Chat's lookup, as one source.
         let mut reg = Registry::default();
-        let (text, _) = map_read(Some(harbor("harbor")), &mut reg, &read).unwrap();
+        let (text, _) = map_read(Some(fernway("fernway")), &mut reg, &read).unwrap();
         assert!(
             text.starts_with("[S1] ") && text.contains("outside"),
             "{text}"
@@ -2253,7 +2259,7 @@ mod tests {
         );
         assert_eq!(
             found[0].title,
-            "Followed the screen /slots/:id on the app map"
+            "Followed the screen /products/:id on the app map"
         );
         // Its id reads the same lookup again.
         let t = decode_id(&found[0].id).unwrap();
@@ -2261,7 +2267,7 @@ mod tests {
         // Another team's part or screen isn't in this team's map, and a team
         // with no map gets a plain answer.
         let theirs = read_of(MAP_PART, &json!({ "id": "bookshop-shelves" })).unwrap();
-        assert!(map_read(Some(harbor("harbor")), &mut Registry::default(), &theirs).is_err());
+        assert!(map_read(Some(fernway("fernway")), &mut Registry::default(), &theirs).is_err());
         let err = map_read(None, &mut Registry::default(), &read).unwrap_err();
         assert!(err.contains("no app map yet"), "{err}");
         assert_ne!(
@@ -2273,7 +2279,7 @@ mod tests {
         let body = &src[src.find("l if common::app_map::is_tool(l) => {").unwrap()..];
         assert!(body[..400].contains("&env.claims.team_id"));
         assert!(
-            audit_detail(MAP_FILE, &json!({ "path": "harbor-api/src/x.js" }))
+            audit_detail(MAP_FILE, &json!({ "path": "fernway-api/src/x.js" }))
                 .contains("Code / app_map")
         );
     }
@@ -2285,7 +2291,7 @@ mod tests {
         let answer = |tool: &str, input: Value| -> Value {
             let read = read_of(tool, &input).unwrap();
             let (text, _) =
-                map_read(Some(harbor("harbor")), &mut Registry::default(), &read).unwrap();
+                map_read(Some(fernway("fernway")), &mut Registry::default(), &read).unwrap();
             let body = text.split_once("] ").unwrap().1;
             serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {body}"))
         };
@@ -2306,27 +2312,27 @@ mod tests {
                 part("api")["repos"].clone()
             ),
             (
-                json!("harbor-api"),
-                json!("Booking service"),
-                json!(["harbor-api"])
+                json!("fernway-api"),
+                json!("Reservation service"),
+                json!(["fernway-api"])
             )
         );
-        assert_eq!(part("web")["label"], "harbor-web");
-        assert_eq!(part("web")["role"], "Harbor website");
+        assert_eq!(part("web")["label"], "fernway-web");
+        assert_eq!(part("web")["role"], "Fernway website");
         // An outside service keeps its own name and has no role.
         assert_eq!(part("stripe")["label"], "Stripe");
         assert!(part("stripe").get("role").is_none());
         let p = answer(MAP_PART, json!({ "id": "api" }));
-        assert_eq!(p["part"]["label"], "harbor-api");
-        assert_eq!(p["part"]["role"], "Booking service");
-        assert_eq!(p["part"]["repos"], json!(["harbor-api"]));
-        let f = answer(MAP_FIND, json!({ "query": "harbor-api" }));
+        assert_eq!(p["part"]["label"], "fernway-api");
+        assert_eq!(p["part"]["role"], "Reservation service");
+        assert_eq!(p["part"]["repos"], json!(["fernway-api"]));
+        let f = answer(MAP_FIND, json!({ "query": "fernway-api" }));
         assert!(
             f["parts"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|p| p["id"] == "api" && p["label"] == "harbor-api"),
+                .any(|p| p["id"] == "api" && p["label"] == "fernway-api"),
             "{f}"
         );
     }
@@ -2381,16 +2387,16 @@ mod tests {
     /// file and line, cited back to the App map page.
     #[test]
     fn a_journey_is_walked_step_by_step_with_its_files() {
-        let mut g = harbor("harbor");
+        let mut g = fernway("fernway");
         g["flows"] = json!([{
-            "id": "book-a-slot", "title": "Book a slot", "custom": true, "coderhelm": {"linked": [true, true, true]},
+            "id": "reserve-a-product", "title": "Reserve a product", "custom": true, "coderhelm": {"linked": [true, true, true]},
             "steps": [
-                {"ref": "f:harbor-web/app/slots/[id]/page.tsx", "note": "The guest opens a slot.", "evidence": [{"file": "harbor-web/app/slots/[id]/page.tsx", "line": 3}]},
-                {"ref": "r:0", "note": "The page asks the booking service to book it.", "evidence": [{"file": "harbor-web/lib/slots.ts", "line": 2}, {"file": "harbor-api/src/bookings.js", "line": 5}]},
-                {"ref": "n:stripe", "note": "Stripe charges the card.", "evidence": [{"file": "harbor-api/src/billing.js", "line": 1}]},
+                {"ref": "f:fernway-web/app/products/[id]/page.tsx", "note": "The shopper opens a product.", "evidence": [{"file": "fernway-web/app/products/[id]/page.tsx", "line": 3}]},
+                {"ref": "r:0", "note": "The page asks the reservation service to reserve it.", "evidence": [{"file": "fernway-web/lib/products.ts", "line": 2}, {"file": "fernway-api/src/reservations.js", "line": 5}]},
+                {"ref": "n:stripe", "note": "Stripe charges the card.", "evidence": [{"file": "fernway-api/src/billing.js", "line": 1}]},
             ],
         }]);
-        let read = read_of(MAP_FLOW, &json!({ "journey": "book a slot" })).unwrap();
+        let read = read_of(MAP_FLOW, &json!({ "journey": "reserve a product" })).unwrap();
         assert_eq!(read.lookup, MAP_FLOW);
         assert_eq!(
             scope_needed(MAP_FLOW, &json!({ "journey": "x" })),
@@ -2399,12 +2405,12 @@ mod tests {
         assert!(read_of(MAP_FLOW, &json!({})).is_err());
         let mut reg = Registry::default();
         let (text, _) = map_read(Some(g.clone()), &mut reg, &read).unwrap();
-        assert!(text.contains("harbor-web/lib/slots.ts:2"), "{text}");
+        assert!(text.contains("fernway-web/lib/products.ts:2"), "{text}");
         assert!(text.contains("Stripe charges the card."), "{text}");
         let found = items(&reg, &read, "https://app.example");
         assert_eq!(
             found[0].title,
-            "Walked through the journey book a slot on the app map"
+            "Walked through the journey reserve a product on the app map"
         );
         assert_eq!(
             found[0].url,
@@ -2418,16 +2424,16 @@ mod tests {
         )
         .unwrap();
         assert!(
-            overview.contains("\"journeys\":[{\"id\":\"book-a-slot\""),
+            overview.contains("\"journeys\":[{\"id\":\"reserve-a-product\""),
             "{overview}"
         );
         let (found, _) = map_read(
             Some(g),
             &mut Registry::default(),
-            &read_of(MAP_FIND, &json!({ "query": "slot book" })).unwrap(),
+            &read_of(MAP_FIND, &json!({ "query": "product reserve" })).unwrap(),
         )
         .unwrap();
-        assert!(found.contains("\"title\":\"Book a slot\""), "{found}");
+        assert!(found.contains("\"title\":\"Reserve a product\""), "{found}");
     }
 
     #[test]

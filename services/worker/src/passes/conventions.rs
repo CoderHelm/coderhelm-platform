@@ -570,12 +570,12 @@ mod tests {
         );
         // With a real key, both carry it.
         let run = ForRun {
-            key: Key::Real("HARBOR-806".into()),
+            key: Key::Real("FWY-806".into()),
             ..run
         };
         assert_eq!(
             run.title("fix(deps): security updates for web").text,
-            "HARBOR-806: Security updates for web"
+            "FWY-806: Security updates for web"
         );
         // A Conventional Commits title takes the scope that fits the change.
         let conventional = ForRun {
@@ -590,7 +590,7 @@ mod tests {
         assert_eq!(
             conventional
                 .title_for(
-                    "HARBOR-806: Warns when the Listing summary is too long.",
+                    "FWY-806: Warns when the Listing summary is too long.",
                     &["apps/studio/schema.ts".to_string()]
                 )
                 .text,
@@ -598,7 +598,7 @@ mod tests {
         );
         assert_eq!(
             run.commit("KEY-1: fix(deps): glob-walk 2.1.0 to 2.1.4"),
-            "HARBOR-806: Glob-walk 2.1.0 to 2.1.4"
+            "FWY-806: Glob-walk 2.1.0 to 2.1.4"
         );
         assert_eq!(run.evidence(), keyed().evidence);
     }

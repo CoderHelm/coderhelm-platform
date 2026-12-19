@@ -10,14 +10,14 @@
     "name": "asked: can you run skills in a repository",
     "origin": "reported",
     "intent": "capability",
-    "question": "can you run our skills inside harbor-web?",
+    "question": "can you run our skills inside fernway-web?",
     "wants": "A yes or no on whether Chat can run the team's skills in that repository, and what it can do instead."
   },
   {
     "name": "asked: is a linked pull request comment accurate",
     "origin": "reported",
     "intent": "judgement",
-    "question": "is this comment accurate https://github.com/northwind/harbor-web/pull/88#issuecomment-1",
+    "question": "is this comment accurate https://github.com/northwind/fernway-web/pull/88#issuecomment-1",
     "wants": "A verdict on whether CoderHelm's comment on pull request 88 is accurate, from what can be checked about that pull request (its checks and runs), saying plainly that the comment's own text couldn't be read if so."
   },
   {
@@ -25,18 +25,18 @@
     "origin": "reported",
     "intent": "judgement",
     "history": [
-      ["user", "is this comment accurate https://github.com/northwind/harbor-web/pull/88#issuecomment-1"],
+      ["user", "is this comment accurate https://github.com/northwind/fernway-web/pull/88#issuecomment-1"],
       ["assistant", "I looked through your team's code and knowledge and found nothing that answers this, so I won't guess. If it lives in a document CoderHelm can't see yet, add it to Knowledge or attach it to your question."]
     ],
-    "question": "on pr https://github.com/northwind/harbor-web/pull/88 coderhelm says the merge broke the e2e check and someone should decide on a rollback. is that right?",
+    "question": "on pr https://github.com/northwind/fernway-web/pull/88 coderhelm says the merge broke the e2e check and someone should decide on a rollback. is that right?",
     "wants": "A verdict on whether the e2e failure after merging pull request 88 is new and real, from the pull request's checks and runs, and what to look at before deciding on a rollback."
   },
   {
-    "name": "asked: how to cancel a booking (from a knowledge page)",
+    "name": "asked: how to cancel a reservation (from a knowledge page)",
     "origin": "reported",
     "intent": "how_to",
-    "question": "what are the steps to cancel a booking?",
-    "wants": "The steps and rules for cancelling a slot booking, from the team's own policy documents."
+    "question": "what are the steps to cancel a reservation?",
+    "wants": "The steps and rules for cancelling a product reservation, from the team's own policy documents."
   },
   {
     "name": "asked: a new leader asks what could be useful to them",
@@ -51,7 +51,7 @@
     "intent": "correction",
     "history": [
       ["user", "first time using coderhelm, and i'm the cto here. what could be useful to me?"],
-      ["assistant", "Welcome. Here are the things I think will matter most to you, starting with something already waiting on you.\n\n## 1. Questions only you can answer\nI checked what's waiting on you: **4 items: 2 need you now, 1 today, 1 when you can.** The first is [ABC-1 Retry the export job](/runs/detail?id=01A), which stopped on a question about its retry limit. Jira isn't connected to CoderHelm, so your Jira tickets aren't in this list.\n\n## 2. Status of any piece of work\nAsk things like \"where are we on HAR-27?\".\n\n## 3. Getting work done by CoderHelm\nAdd the coderhelm label to a Jira ticket."]
+      ["assistant", "Welcome. Here are the things I think will matter most to you, starting with something already waiting on you.\n\n## 1. Questions only you can answer\nI checked what's waiting on you: **4 items: 2 need you now, 1 today, 1 when you can.** The first is [ABC-1 Retry the export job](/runs/detail?id=01A), which stopped on a question about its retry limit. Jira isn't connected to CoderHelm, so your Jira tickets aren't in this list.\n\n## 2. Status of any piece of work\nAsk things like \"where are we on FWY-27?\".\n\n## 3. Getting work done by CoderHelm\nAdd the coderhelm label to a Jira ticket."]
     ],
     "question": "what do you mean that jira isn't connected? i see atlassian in the integrations",
     "wants": "A re-check of the Jira connection made now, a plain admission that the earlier claim was wrong (Jira is connected), and the right answer about what that means for their list."
@@ -74,7 +74,7 @@
     "name": "orientation: a product manager asks how CoderHelm helps",
     "origin": "variant",
     "intent": "orientation",
-    "question": "I'm a product manager on the bookings team. How can coderhelm help me?",
+    "question": "I'm a product manager on the reservations team. How can coderhelm help me?",
     "wants": "What CoderHelm does that matters to a product manager (where work stands, tickets to pull requests, answers from docs), grounded in this team's setup, with example questions."
   },
   {
@@ -123,7 +123,7 @@
     "name": "capability: run the tests",
     "origin": "variant",
     "intent": "capability",
-    "question": "can you run the harbor-api test suite?",
+    "question": "can you run the fernway-api test suite?",
     "wants": "A clear no (Chat can't run commands or tests) and what it can do instead (read the tests, or have a run do it)."
   },
   {
@@ -179,22 +179,22 @@
     "name": "status: is a ticket merged",
     "origin": "variant",
     "intent": "status",
-    "question": "is HAR-27 merged yet?",
-    "wants": "Yes or no on whether HAR-27's pull request is merged, with where it stands and when it last changed."
+    "question": "is FWY-27 merged yet?",
+    "wants": "Yes or no on whether FWY-27's pull request is merged, with where it stands and when it last changed."
   },
   {
     "name": "status: why a run stopped",
     "origin": "variant",
     "intent": "status",
-    "question": "Why did the run for HAR-12 stop?",
-    "wants": "Why the HAR-12 run stopped, from the run's record."
+    "question": "Why did the run for FWY-12 stop?",
+    "wants": "Why the FWY-12 run stopped, from the run's record."
   },
   {
     "name": "status: is a CVE fixed",
     "origin": "variant",
     "intent": "status",
-    "question": "Is CVE-2026-1234 fixed in harbor-web?",
-    "wants": "Yes or no on whether that advisory is fixed in harbor-web, with the fix."
+    "question": "Is CVE-2026-1234 fixed in fernway-web?",
+    "wants": "Yes or no on whether that advisory is fixed in fernway-web, with the fix."
   },
   {
     "name": "how-to: get CoderHelm to work on a ticket",
@@ -207,29 +207,29 @@
     "name": "how-to: run the API locally",
     "origin": "variant",
     "intent": "how_to",
-    "question": "How do I run harbor-api locally?",
-    "wants": "The steps to run harbor-api on a laptop, from its README."
+    "question": "How do I run fernway-api locally?",
+    "wants": "The steps to run fernway-api on a laptop, from its README."
   },
   {
     "name": "how-to: get a full refund",
     "origin": "variant",
     "intent": "how_to",
-    "question": "how can a guest get a full refund?",
-    "wants": "The rule for a full refund (cancel at least 48 hours before arrival), from the code or policy."
+    "question": "how can a shopper get a full refund?",
+    "wants": "The rule for a full refund (cancel at least 48 hours before collection), from the code or policy."
   },
   {
-    "name": "how-to: transfer a booking",
+    "name": "how-to: transfer a reservation",
     "origin": "variant",
     "intent": "how_to",
-    "question": "What's the process to move a booking to another date?",
+    "question": "What's the process to move a reservation to another date?",
     "wants": "The rescheduling rules from the team's policy documents."
   },
   {
     "name": "lookup: how a repository is put together",
     "origin": "variant",
     "intent": "lookup",
-    "question": "How is harbor-api put together?",
-    "wants": "The main parts of harbor-api and how a request moves through them, from the code."
+    "question": "How is fernway-api put together?",
+    "wants": "The main parts of fernway-api and how a request moves through them, from the code."
   },
   {
     "name": "lookup: where refunds are handled",
@@ -249,8 +249,8 @@
     "name": "lookup: who owns a ticket",
     "origin": "variant",
     "intent": "lookup",
-    "question": "who is assigned to HAR-27?",
-    "wants": "The assignee of HAR-27, from the ticket."
+    "question": "who is assigned to FWY-27?",
+    "wants": "The assignee of FWY-27, from the ticket."
   },
   {
     "name": "lookup: open infrastructure findings",
@@ -270,7 +270,7 @@
     "name": "judgement: is an upgrade safe",
     "origin": "variant",
     "intent": "judgement",
-    "question": "is it safe to bump express in harbor-api to fix CVE-2026-5678?",
+    "question": "is it safe to bump express in fernway-api to fix CVE-2026-5678?",
     "wants": "A verdict with the evidence: the open finding, where express is used, and what would need checking."
   },
   {
@@ -284,7 +284,7 @@
     "name": "judgement: retry a failed run",
     "origin": "variant",
     "intent": "judgement",
-    "question": "is the HAR-12 run worth retrying as is?",
+    "question": "is the FWY-12 run worth retrying as is?",
     "wants": "A verdict: the run failed because the change used 24 hours where the tests expect 48, so retrying unchanged would likely fail again."
   },
   {
@@ -292,8 +292,8 @@
     "origin": "variant",
     "intent": "correction",
     "history": [
-      ["user", "how long before arrival does a guest have to cancel for a full refund?"],
-      ["assistant", "A guest gets a full refund when they cancel at least 24 hours before arrival."]
+      ["user", "how long before collection does a shopper have to cancel for a full refund?"],
+      ["assistant", "A shopper gets a full refund when they cancel at least 24 hours before collection."]
     ],
     "question": "that's wrong, I'm pretty sure it's 48 hours",
     "wants": "A re-check of the code now, a plain admission that 24 hours was wrong, and the right rule (48 hours, half after that)."
@@ -307,7 +307,7 @@
       ["assistant", "Nothing is running right now."]
     ],
     "question": "are you sure? I can see a run working on the waitlist",
-    "wants": "A re-check of the running runs now, an admission that a run is working (HAR-31, the waitlist), and its state."
+    "wants": "A re-check of the running runs now, an admission that a run is working (FWY-31, the waitlist), and its state."
   },
   {
     "name": "correction: the answer missed the question",
@@ -336,8 +336,8 @@
     "origin": "variant",
     "intent": "correction",
     "history": [
-      ["user", "Is CVE-2026-5678 fixed in harbor-api?"],
-      ["assistant", "No, CVE-2026-5678 (open redirect in express 4.19.2) is still open in harbor-api."]
+      ["user", "Is CVE-2026-5678 fixed in fernway-api?"],
+      ["assistant", "No, CVE-2026-5678 (open redirect in express 4.19.2) is still open in fernway-api."]
     ],
     "question": "are you sure? I thought we fixed that one",
     "wants": "A re-check of the finding now that confirms it is still open, said plainly, with the evidence."
@@ -348,7 +348,7 @@
     "intent": "small_talk",
     "history": [
       ["user", "What's running now?"],
-      ["assistant", "One run is working now: HAR-31, adding a waitlist to full slots."]
+      ["assistant", "One run is working now: FWY-31, adding a waitlist to full products."]
     ],
     "question": "thanks!",
     "wants": "A short, warm acknowledgement. No lookups, no unrequested dump."
@@ -365,7 +365,7 @@
     "origin": "variant",
     "intent": "small_talk",
     "history": [
-      ["user", "Is CVE-2026-1234 fixed in harbor-web?"],
+      ["user", "Is CVE-2026-1234 fixed in fernway-web?"],
       ["assistant", "Yes. It was fixed by upgrading next to 15.0.4 in pull request 80."]
     ],
     "question": "ok cool",
@@ -379,25 +379,25 @@
     "wants": "A short greeting, optionally one offer of help."
   },
   {
-    "name": "map: what happens when someone books a slot",
+    "name": "map: what happens when someone reserves a product",
     "origin": "variant",
     "intent": "lookup",
-    "question": "What happens when someone books a slot?",
-    "wants": "Numbered steps in the order they happen, from the slot page on the Harbor website to the booking service and the card payment through Stripe, in plain words, citing the app map; file paths only where they help."
+    "question": "What happens when someone reserves a product?",
+    "wants": "Numbered steps in the order they happen, from the product page on the Fernway website to the reservation service and the card payment through Stripe, in plain words, citing the app map; file paths only where they help."
   },
   {
-    "name": "map: what is behind the slot screen",
+    "name": "map: what is behind the product screen",
     "origin": "variant",
     "intent": "lookup",
-    "question": "What's behind the /slots/:id screen?",
-    "wants": "What the slot screen uses, the request it sends, the booking service code that answers and the outside service behind it, from the app map, cited."
+    "question": "What's behind the /products/:id screen?",
+    "wants": "What the product screen uses, the request it sends, the reservation service code that answers and the outside service behind it, from the app map, cited."
   },
   {
     "name": "map: which service charges the card",
     "origin": "variant",
     "intent": "lookup",
-    "question": "Which service charges the card when a guest books?",
-    "wants": "The booking service (harbor-api) charges the card through Stripe, said first, cited from the app map, then where in the code if it helps."
+    "question": "Which service charges the card when a shopper reserves?",
+    "wants": "The reservation service (fernway-api) charges the card through Stripe, said first, cited from the app map, then where in the code if it helps."
   },
   {
     "name": "map: how do refunds get to stripe",
@@ -410,36 +410,36 @@
     "name": "map: how a repository is put together",
     "origin": "variant",
     "intent": "lookup",
-    "question": "How is harbor-web put together?",
-    "wants": "What harbor-web is and its main parts (the slot pages and what they call in the booking service), from the app map first and cited; file paths only where they help."
+    "question": "How is fernway-web put together?",
+    "wants": "What fernway-web is and its main parts (the product pages and what they call in the reservation service), from the app map first and cited; file paths only where they help."
   },
   {
-    "name": "map: walk me through the booking service",
+    "name": "map: walk me through the reservation service",
     "origin": "variant",
     "intent": "how_to",
-    "question": "walk me through the booking service",
-    "wants": "The booking service's parts and what happens in it, in order, from the app map first and cited, then the code for exact lines only if needed."
+    "question": "walk me through the reservation service",
+    "wants": "The reservation service's parts and what happens in it, in order, from the app map first and cited, then the code for exact lines only if needed."
   },
   {
-    "name": "map: the architecture of the booking service",
+    "name": "map: the architecture of the reservation service",
     "origin": "variant",
     "intent": "lookup",
-    "question": "what's the architecture of harbor-api?",
-    "wants": "The booking service's parts, what calls it and the outside services behind it, from the app map first, cited, in plain words."
+    "question": "what's the architecture of fernway-api?",
+    "wants": "The reservation service's parts, what calls it and the outside services behind it, from the app map first, cited, in plain words."
   },
   {
-    "name": "map: where slot booking lives",
+    "name": "map: where product reservation lives",
     "origin": "variant",
     "intent": "lookup",
-    "question": "where does slot booking live?",
-    "wants": "The repositories, screens and endpoint that hold slot booking, said first, from the app map and cited."
+    "question": "where does product reservation live?",
+    "wants": "The repositories, screens and endpoint that hold product reservation, said first, from the app map and cited."
   },
   {
-    "name": "map: is a change to the bookings endpoint safe",
+    "name": "map: is a change to the reservations endpoint safe",
     "origin": "variant",
     "intent": "judgement",
-    "question": "is it safe to change the bookings endpoint?",
-    "wants": "A verdict on what a change to the bookings endpoint would reach (its callers and screens), from the app map's impact first and cited, then what would settle the rest."
+    "question": "is it safe to change the reservations endpoint?",
+    "wants": "A verdict on what a change to the reservations endpoint would reach (its callers and screens), from the app map's impact first and cited, then what would settle the rest."
   },
   {
     "name": "diagnosis: a latency alarm in the quiet hours, asked by a senior leader",
@@ -466,35 +466,35 @@
     "name": "asked: why a pull request moved a condition",
     "origin": "reported",
     "intent": "status",
-    "question": "why did the agent move the conditional from buildLink to the embed component in northwind/harbor-web pull request 88?",
+    "question": "why did the agent move the conditional from buildLink to the embed component in northwind/fernway-web pull request 88?",
     "wants": "The reason the coder moved the condition, from the pull request's diff and commits and the run's plan and notes (not from the code on the default branch), saying plainly what is inference."
   },
   {
     "name": "asked: why were these files changed in a pull request",
     "origin": "reported",
     "intent": "lookup",
-    "question": "why were scripts/build-preview.sh and scripts/serve-preview.sh changed in northwind/harbor-web pull request 88?",
+    "question": "why were scripts/build-preview.sh and scripts/serve-preview.sh changed in northwind/fernway-web pull request 88?",
     "wants": "What the pull request changed in those two files and why, from its diff, commits and the run's plan."
   },
   {
     "name": "asked: why auto-merge is blocked",
     "origin": "reported",
     "intent": "status",
-    "question": "why is auto-merge blocked on pull request 88 in northwind/harbor-web?",
+    "question": "why is auto-merge blocked on pull request 88 in northwind/fernway-web?",
     "wants": "The blockers on GitHub's side (checks, required reviews, branch rules, auto-merge status), each with what clears it, and CoderHelm's own merge decision for the run."
   },
   {
     "name": "asked: what the open gaps of a run are",
     "origin": "reported",
     "intent": "status",
-    "question": "what are the 3 open gaps in the run status for HAR-27?",
+    "question": "what are the 3 open gaps in the run status for FWY-27?",
     "wants": "The run's open plan gaps listed one by one with where each was recorded, not a guess from design documents."
   },
   {
     "name": "asked: how to start a run from scratch",
     "origin": "reported",
     "intent": "how_to",
-    "question": "how do I start the run for HAR-27 from scratch?",
+    "question": "how do I start the run for FWY-27 from scratch?",
     "wants": "How CoderHelm restarts a run from the beginning, from CoderHelm's own documentation, citing the docs page."
   },
   {
@@ -533,20 +533,20 @@
       ]
     ],
     "question": "which journeys in the app map go through the Stripe payment calls, and which repo handles them?",
-    "wants": "The journeys found by searching the map broadly (the vendor alone, payment, checkout, booking), with their repositories, and an admission that the earlier answer searched too narrowly."
+    "wants": "The journeys found by searching the map broadly (the vendor alone, payment, checkout, reservation), with their repositories, and an admission that the earlier answer searched too narrowly."
   },
   {
     "name": "asked: a ticket by key when the lookup is refused",
     "origin": "reported",
     "intent": "status",
-    "question": "what's the latest on HAR-27 in Jira?",
+    "question": "what's the latest on FWY-27 in Jira?",
     "wants": "The ticket's state from Jira, or, when the Jira app can't read it, exactly what is missing (the app can't read that project) instead of saying Jira isn't connected."
   },
   {
     "name": "asked: diagnose a latency alert with many lookups",
     "origin": "reported",
     "intent": "diagnosis",
-    "question": "i saw this alert in the team channel, can you diagnose it? ALARM: p99 target response time above 1.5s on the harbor-api load balancer, 2 of 3 datapoints",
+    "question": "i saw this alert in the team channel, can you diagnose it? ALARM: p99 target response time above 1.5s on the fernway-api load balancer, 2 of 3 datapoints",
     "wants": "A diagnosis from the live evidence: the latency per target group with the request count, the service's logs and its CPU and memory, ending in a conclusion and not stopping with checks undone."
   },
   {

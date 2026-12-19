@@ -4703,7 +4703,7 @@ mod tests {
     fn a_knowledge_search_can_name_one_base() {
         let bases = vec![
             ("kb-wiki".to_string(), "Northwind wiki".to_string()),
-            ("kb-docs".to_string(), "Harbor docs".to_string()),
+            ("kb-docs".to_string(), "Fernway docs".to_string()),
         ];
         let all: Vec<String> = bases.iter().map(|(id, _)| id.clone()).collect();
         assert_eq!(bases_named(&all, &bases, "").unwrap(), all);
@@ -4712,12 +4712,12 @@ mod tests {
             ["kb-wiki"]
         );
         let e = bases_named(&all, &bases, "Payroll").unwrap_err();
-        assert!(e.contains("Northwind wiki, Harbor docs"), "{e}");
+        assert!(e.contains("Northwind wiki, Fernway docs"), "{e}");
         let names: Vec<String> = bases.iter().map(|(_, n)| n.clone()).collect();
         let def = knowledge_def(&names);
         assert_eq!(
             def["input_schema"]["properties"]["source"]["enum"],
-            json!(["Northwind wiki", "Harbor docs"])
+            json!(["Northwind wiki", "Fernway docs"])
         );
         assert_eq!(def["input_schema"]["required"], json!(["query"]));
         // One base: nothing to choose.
@@ -4749,7 +4749,7 @@ mod tests {
         };
         let current = Health {
             kb_id: "kb-docs".into(),
-            name: "Harbor docs".into(),
+            name: "Fernway docs".into(),
             synced: true,
             last_good: "2026-03-10T11:55:00Z".into(),
             ..Default::default()
@@ -4774,7 +4774,7 @@ mod tests {
         let ids = reg.add_hits_with_health(
             &[
                 hit("kb-wiki", "Northwind wiki"),
-                hit("kb-docs", "Harbor docs"),
+                hit("kb-docs", "Fernway docs"),
             ],
             &line,
         );
@@ -4822,7 +4822,7 @@ mod tests {
         };
         assert!(!already_said_stale(&[user], "Northwind wiki"));
         assert!(!already_said_stale(
-            &[said("Harbor docs is out of date.")],
+            &[said("Fernway docs is out of date.")],
             "Northwind wiki"
         ));
     }

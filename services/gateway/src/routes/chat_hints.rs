@@ -392,7 +392,7 @@ mod tests {
     #[test]
     fn a_code_question_is_not_about_work() {
         for q in [
-            "How is harbor-api put together?",
+            "How is fernway-api put together?",
             "Where are refunds handled?",
             "What does src/jobs/expireHolds.ts do?",
             "Explain the metadata loader in `src/meta.ts`",
@@ -417,7 +417,7 @@ mod tests {
     #[test]
     fn a_journey_question_is_read_and_none_exists_is_told_apart() {
         assert!(read("which journeys go through the payment calls, and which repo?").journey);
-        assert!(read("what user flows touch booking").journey);
+        assert!(read("what user flows touch reservation").journey);
         assert!(!read("what is the journeyman wage").journey);
         assert!(says_none_exists("The app map shows no such journey."));
         assert!(says_none_exists("None exists on the map."));

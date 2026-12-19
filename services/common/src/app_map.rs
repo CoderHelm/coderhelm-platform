@@ -1164,7 +1164,7 @@ pub fn repo_title(names: &[String]) -> String {
 /// them, instead of a role a model gave them:
 ///
 /// - a card that is one repository: its name on GitHub, without the owner
-///   (`harbor-api`);
+///   (`fernway-api`);
 /// - a card that covers several: their names joined, or the first and how
 ///   many more when that is long ([`repo_title`]); "more" counts
 ///   repositories only, never paths;
@@ -2380,7 +2380,7 @@ pub fn search(graph: &Value, q: &str) -> Value {
 /// Most items [`impact`] lists in each of its groups; the rest are counted.
 pub const IMPACT_CAP: usize = 20;
 
-/// The methods an endpoint target may start with (`POST /slots/:id`).
+/// The methods an endpoint target may start with (`POST /products/:id`).
 const METHODS: [&str; 9] = [
     "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "ANY", "ALL",
 ];
@@ -2470,8 +2470,8 @@ fn capped(items: Vec<Value>, key: &str, more: &mut Map<String, Value>) -> Value 
 }
 
 /// What changing one thing reaches across the whole app, in one answer:
-/// `target` is a file on the map (`harbor-api/src/bookings.js`), an
-/// endpoint (`POST /slots/:id/bookings`, or `r:0`) or a part's id. Lists the
+/// `target` is a file on the map (`fernway-api/src/reservations.js`), an
+/// endpoint (`POST /products/:id/reservations`, or `r:0`) or a part's id. Lists the
 /// callers in other repositories and in the same one, the screens that use
 /// it (with their app and whether they need a signed-in user), the journeys
 /// that pass through it, the outside services it reaches (and those that
@@ -2974,7 +2974,7 @@ pub const TOOLS: [&str; 7] = [
 
 /// What `map_impact` is told to be for, the same words everywhere it is
 /// offered (runs, Chat and `/mcp`).
-pub const IMPACT_DESCRIPTION: &str = "Before changing shared code or an endpoint: everything on the app map that changing one thing reaches, in one answer. Give a file's path on the map (repository folder first, like harbor-api/src/bookings.js), an endpoint (method and path, like POST /slots/:id/bookings) or a part's id. Returns the callers in other repositories and in the same one, the screens that use it (their app and whether they need a signed-in user), the journeys that pass through it, the outside services it reaches or that call it, the cloud resources that start or deploy it, and the data links (tables), each with the file:line it rests on.";
+pub const IMPACT_DESCRIPTION: &str = "Before changing shared code or an endpoint: everything on the app map that changing one thing reaches, in one answer. Give a file's path on the map (repository folder first, like fernway-api/src/reservations.js), an endpoint (method and path, like POST /products/:id/reservations) or a part's id. Returns the callers in other repositories and in the same one, the screens that use it (their app and whether they need a signed-in user), the journeys that pass through it, the outside services it reaches or that call it, the cloud resources that start or deploy it, and the data links (tables), each with the file:line it rests on.";
 
 pub fn is_tool(name: &str) -> bool {
     TOOLS.contains(&name)
@@ -2987,8 +2987,8 @@ pub fn tool_defs() -> Vec<Value> {
         json!({"name": TOOLS[0], "description": "The app map in short: every part (id, name, kind, what it does), the screens, the journeys (user flows such as sign in or checkout), the Health counts and the repositories. Start here for how the app fits together.", "input_schema": obj(json!({}), &[])}),
         json!({"name": TOOLS[1], "description": "Search the app map: parts, files, endpoints, screens and journeys whose names, descriptions or paths hold every word.", "input_schema": obj(json!({"query": {"type": "string"}}), &["query"])}),
         json!({"name": TOOLS[2], "description": "One part of the app map by id: its sub-parts, files, endpoints, and the lines in and out (imports, web requests matched to endpoints, outside services).", "input_schema": obj(json!({"id": {"type": "string"}}), &["id"])}),
-        json!({"name": TOOLS[3], "description": "Everything behind one screen, by its id or its address (like /slots/:id), step by step: the files it uses, the requests it makes, the server code that answers and the outside services behind it.", "input_schema": obj(json!({"screen": {"type": "string"}}), &["screen"])}),
-        json!({"name": TOOLS[4], "description": "One file by its path on the app map (repository folder first, like harbor-api/src/bookings.js): what it is, its endpoints and what it connects to.", "input_schema": obj(json!({"path": {"type": "string"}}), &["path"])}),
+        json!({"name": TOOLS[3], "description": "Everything behind one screen, by its id or its address (like /products/:id), step by step: the files it uses, the requests it makes, the server code that answers and the outside services behind it.", "input_schema": obj(json!({"screen": {"type": "string"}}), &["screen"])}),
+        json!({"name": TOOLS[4], "description": "One file by its path on the app map (repository folder first, like fernway-api/src/reservations.js): what it is, its endpoints and what it connects to.", "input_schema": obj(json!({"path": {"type": "string"}}), &["path"])}),
         json!({"name": TOOLS[5], "description": "One journey on the app map (a user flow such as sign in, password reset or checkout), by its id or the words of its title (like \"mobile sign in\"): every step in order, from the screen through the requests, the server code and outside services to the next screen, each with what happens there and the file:line it cites. Use it to walk someone through a flow.", "input_schema": obj(json!({"journey": {"type": "string"}}), &["journey"])}),
         json!({"name": TOOLS[6], "description": IMPACT_DESCRIPTION, "input_schema": obj(json!({"target": {"type": "string", "description": "A file's path on the map, an endpoint (METHOD /path) or a part's id."}}), &["target"])}),
     ]
@@ -3106,7 +3106,7 @@ impl Lookups {
     }
 }
 
-/// What a lookup is shown as: "Searched the app map for slot".
+/// What a lookup is shown as: "Searched the app map for product".
 pub fn label(name: &str, input: &Value) -> String {
     let s = |k: &str| crate::truncate_str(input[k].as_str().unwrap_or("").trim(), 80).to_string();
     match name {
@@ -3430,22 +3430,22 @@ mod tests {
         assert!(low <= high && high <= STALE_SECS);
     }
 
-    /// The map Floorplan builds for the made-up harbor app (a web app and an
+    /// The map Floorplan builds for the made-up fernway app (a web app and an
     /// API in two repositories), written by
     /// services/worker/floorplan/make-fixture.mjs and checked against the
     /// vendored release by driver.test.mjs.
-    fn harbor() -> Value {
+    fn fernway() -> Value {
         let mut g: Value = serde_json::from_str(include_str!(
-            "../../worker/floorplan/fixtures/harbor-graph.json"
+            "../../worker/floorplan/fixtures/fernway-graph.json"
         ))
         .unwrap();
         stamp_repos(
             &mut g,
             &folders(&[
-                "harbor/harbor-web".into(),
-                "harbor/harbor-api".into(),
-                "harbor/harbor-mobile".into(),
-                "harbor/harbor-infra".into(),
+                "fernway/fernway-web".into(),
+                "fernway/fernway-api".into(),
+                "fernway/fernway-mobile".into(),
+                "fernway/fernway-infra".into(),
             ]),
         );
         g
@@ -3454,23 +3454,28 @@ mod tests {
     #[test]
     fn repositories_get_stable_folders() {
         let f = folders(&[
-            "harbor/web".into(),
+            "fernway/web".into(),
             "library/web".into(),
-            "harbor/api".into(),
+            "fernway/api".into(),
         ]);
-        assert_eq!(f["harbor/web"], "harbor-web");
+        assert_eq!(f["fernway/web"], "fernway-web");
         assert_eq!(f["library/web"], "library-web");
-        assert_eq!(f["harbor/api"], "api");
-        let g = harbor();
+        assert_eq!(f["fernway/api"], "api");
+        let g = fernway();
         assert_eq!(
-            map_path(&g, "harbor/harbor-api", "src/billing.js").as_deref(),
-            Some("harbor-api/src/billing.js")
+            map_path(&g, "fernway/fernway-api", "src/billing.js").as_deref(),
+            Some("fernway-api/src/billing.js")
         );
         assert_eq!(
-            map_path(&g, "harbor/harbor-web", "harbor/harbor-api/src/bookings.js").as_deref(),
-            Some("harbor-api/src/bookings.js")
+            map_path(
+                &g,
+                "fernway/fernway-web",
+                "fernway/fernway-api/src/reservations.js"
+            )
+            .as_deref(),
+            Some("fernway-api/src/reservations.js")
         );
-        assert_eq!(map_path(&g, "harbor/harbor-api", "src/missing.js"), None);
+        assert_eq!(map_path(&g, "fernway/fernway-api", "src/missing.js"), None);
         assert_eq!(map_path(&g, "other/repo", "src/billing.js"), None);
     }
 
@@ -3479,12 +3484,12 @@ mod tests {
         let runs = vec![
             WorkItem {
                 run_id: "r1".into(),
-                repo: "harbor/harbor-api".into(),
+                repo: "fernway/fernway-api".into(),
                 ticket: "WING-42".into(),
-                title: "Stop double bookings".into(),
-                why: "Two guests could book one slot.".into(),
-                pr_url: "https://github.example/harbor/harbor-api/pull/7".into(),
-                files: vec!["src/bookings.js".into(), "README.md".into()],
+                title: "Stop double reservations".into(),
+                why: "Two shoppers could reserve one product.".into(),
+                pr_url: "https://github.example/fernway/fernway-api/pull/7".into(),
+                files: vec!["src/reservations.js".into(), "README.md".into()],
                 ..Default::default()
             },
             WorkItem {
@@ -3494,10 +3499,10 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let g = with_overlays(harbor(), Some(&runs), None);
+        let g = with_overlays(fernway(), Some(&runs), None);
         let r = &g["recent"];
         assert_eq!(r["tasks"].as_array().unwrap().len(), 1);
-        assert_eq!(r["tasks"][0]["title"], "WING-42: Stop double bookings");
+        assert_eq!(r["tasks"][0]["title"], "WING-42: Stop double reservations");
         assert_eq!(r["tasks"][0]["request"], "");
         assert!(r["tasks"][0]["summary"]
             .as_str()
@@ -3505,10 +3510,10 @@ mod tests {
             .contains("pull/7"));
         assert_eq!(
             r["items"],
-            json!([{"id": "f:harbor-api/src/bookings.js", "task": 0, "change": "changed", "note": "Changed by CoderHelm's run for WING-42"}])
+            json!([{"id": "f:fernway-api/src/reservations.js", "task": 0, "change": "changed", "note": "Changed by CoderHelm's run for WING-42"}])
         );
         // No run on the map: no recent work at all.
-        assert!(with_overlays(harbor(), Some(&runs[1..]), None)
+        assert!(with_overlays(fernway(), Some(&runs[1..]), None)
             .get("recent")
             .is_none());
     }
@@ -3521,21 +3526,24 @@ mod tests {
                 id: "f1".into(),
                 title: "Prototype pollution in a parser".into(),
                 severity: "P1".into(),
-                repo: "harbor/harbor-api".into(),
-                files: vec![("package.json".into(), 0), ("src/bookings.js".into(), 5)],
+                repo: "fernway/fernway-api".into(),
+                files: vec![
+                    ("package.json".into(), 0),
+                    ("src/reservations.js".into(), 5),
+                ],
                 link: "/security/detail?id=f1".into(),
             },
             HealthItem {
                 kind: "logs".into(),
                 id: "l1".into(),
-                title: "Bookings time out".into(),
+                title: "Reservations time out".into(),
                 severity: "warning".into(),
-                repo: "harbor/harbor-web".into(),
+                repo: "fernway/fernway-web".into(),
                 files: vec![],
                 link: "/logs?finding=l1".into(),
             },
         ];
-        let base = with_overlays(harbor(), None, None);
+        let base = with_overlays(fernway(), None, None);
         let theirs = base["health"]["issues"].as_array().unwrap();
         assert!(!theirs.is_empty());
         assert!(theirs.iter().all(|i| i["source"] == "floorplan"
@@ -3543,7 +3551,7 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .starts_with("Floorplan check: ")));
-        let g = with_overlays(harbor(), None, Some(&found));
+        let g = with_overlays(fernway(), None, Some(&found));
         let issues = g["health"]["issues"].as_array().unwrap();
         let ours: Vec<&Value> = issues
             .iter()
@@ -3551,14 +3559,17 @@ mod tests {
             .collect();
         assert_eq!(ours.len(), 2);
         assert_eq!(ours[0]["severity"], "high");
-        assert_eq!(ours[0]["items"], json!(["f:harbor-api/src/bookings.js"]));
+        assert_eq!(
+            ours[0]["items"],
+            json!(["f:fernway-api/src/reservations.js"])
+        );
         assert_eq!(ours[0]["link"], "/security/detail?id=f1");
         // A finding with no file sits on the repository's part.
         assert_eq!(ours[1]["items"], json!(["n:web"]));
         // Floorplan's check at the same file and line is not shown twice.
         assert!(!issues
             .iter()
-            .any(|i| i["source"] == "floorplan" && i["id"] == "no-auth:harbor-api"));
+            .any(|i| i["source"] == "floorplan" && i["id"] == "no-auth:fernway-api"));
         assert_eq!(g["health"]["summary"]["high"], 1);
     }
 
@@ -3568,10 +3579,10 @@ mod tests {
     #[test]
     fn overlays_from_the_index_match_the_map_with_its_overlays() {
         let runs = [WorkItem {
-            repo: "harbor/harbor-api".into(),
+            repo: "fernway/fernway-api".into(),
             ticket: "WING-42".into(),
-            title: "Stop double bookings".into(),
-            files: vec!["src/bookings.js".into()],
+            title: "Stop double reservations".into(),
+            files: vec!["src/reservations.js".into()],
             ..Default::default()
         }];
         let found = [
@@ -3580,32 +3591,32 @@ mod tests {
                 id: "f1".into(),
                 title: "Prototype pollution".into(),
                 severity: "P1".into(),
-                repo: "harbor/harbor-api".into(),
-                files: vec![("src/bookings.js".into(), 5)],
+                repo: "fernway/fernway-api".into(),
+                files: vec![("src/reservations.js".into(), 5)],
                 link: "/security/detail?id=f1".into(),
             },
             HealthItem {
                 kind: "logs".into(),
                 id: "l1".into(),
-                title: "Bookings time out".into(),
+                title: "Reservations time out".into(),
                 severity: "warning".into(),
-                repo: "harbor/harbor-web".into(),
+                repo: "fernway/fernway-web".into(),
                 files: vec![],
                 link: "/logs?finding=l1".into(),
             },
         ];
         let now = "2026-11-21T00:00:00Z";
-        let (view, index) = derived(&harbor(), now);
+        let (view, index) = derived(&fernway(), now);
         let view: Value = serde_json::from_slice(&gunzip(&view, MAX_GRAPH_BYTES).unwrap()).unwrap();
         let idx: MapIndex =
             serde_json::from_slice(&gunzip(&index, MAX_GRAPH_BYTES).unwrap()).unwrap();
         // counted on the page's copy: screens by the card they are under
-        assert_eq!(idx, MapIndex::of(&viewer_copy(&harbor(), now)));
+        assert_eq!(idx, MapIndex::of(&viewer_copy(&fernway(), now)));
         assert_eq!(
             idx.coverage.screens,
             BTreeMap::from([
-                ("harbor-mobile".to_string(), 3),
-                ("harbor-web".to_string(), 1)
+                ("fernway-mobile".to_string(), 3),
+                ("fernway-web".to_string(), 1)
             ])
         );
         assert_eq!(view["meta"]["exported"]["by"], "Coderhelm"); // brand-spelling: allow: saved value
@@ -3617,7 +3628,7 @@ mod tests {
             (Some(&[][..]), Some(&[][..])),
         ] {
             let o = overlays(&idx, r, f);
-            let mut want = for_viewer(with_overlays(harbor(), r, f), now);
+            let mut want = for_viewer(with_overlays(fernway(), r, f), now);
             // the page's copy names System cards by their repositories
             name_by_repo(&mut want);
             let mut got = apply_overlays(view.clone(), &o);
@@ -3631,8 +3642,8 @@ mod tests {
         }
         // The Floorplan check at the same file and line is dropped by id.
         let o = overlays(&idx, None, Some(&found));
-        assert_eq!(o["health"]["drop"], json!(["no-auth:harbor-api"]));
-        assert_eq!(idx.repo_node("HARBOR/harbor-web").as_deref(), Some("web"));
+        assert_eq!(o["health"]["drop"], json!(["no-auth:fernway-api"]));
+        assert_eq!(idx.repo_node("FERNWAY/fernway-web").as_deref(), Some("web"));
     }
 
     /// A made-up map the size of a large team's: `files` files in 12 parts
@@ -3788,7 +3799,7 @@ mod tests {
 
     #[test]
     fn the_page_gets_a_read_only_copy_without_the_sandbox_folder() {
-        let g = for_viewer(harbor(), "2026-11-21T00:00:00Z");
+        let g = for_viewer(fernway(), "2026-11-21T00:00:00Z");
         assert!(g["meta"]["root"].is_null());
         assert_eq!(g["meta"]["agent"], "none");
         assert_eq!(g["meta"]["exported"]["by"], "Coderhelm"); // brand-spelling: allow: saved value
@@ -3796,26 +3807,26 @@ mod tests {
 
     #[test]
     fn lookups_follow_the_map() {
-        let g = harbor();
+        let g = fernway();
         let o = overview(&g);
         let parts = o["parts"].as_array().unwrap();
         assert_eq!(parts.iter().filter(|p| p["parent"].is_null()).count(), 8);
-        assert_eq!(o["screen_count"], json!({"harbor-mobile": 3, "web": 1}));
+        assert_eq!(o["screen_count"], json!({"fernway-mobile": 3, "web": 1}));
         let p = part_view(&g, "api").unwrap();
-        assert_eq!(p["endpoints"][0]["path"], "/slots/:id/bookings");
+        assert_eq!(p["endpoints"][0]["path"], "/products/:id/reservations");
         assert!(p["links"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|l| l["from"]["path"] == "harbor-web/lib/slots.ts" && l["kind"] == "http"));
+            .any(|l| l["from"]["path"] == "fernway-web/lib/products.ts" && l["kind"] == "http"));
         assert!(part_view(&g, "nope").is_none());
-        let f = file_view(&g, "harbor-api/src/billing.js").unwrap();
+        let f = file_view(&g, "fernway-api/src/billing.js").unwrap();
         assert!(f["links"]
             .as_array()
             .unwrap()
             .iter()
             .any(|l| l["to"]["label"] == "Stripe"));
-        let s = screen_view(&g, "/slots/:id").unwrap();
+        let s = screen_view(&g, "/products/:id").unwrap();
         let steps: Vec<&str> = s["behind"]
             .as_array()
             .unwrap()
@@ -3824,8 +3835,11 @@ mod tests {
             .collect();
         assert_eq!(steps.first(), Some(&"screen"));
         assert_eq!(steps.last(), Some(&"outside"));
-        assert_eq!(search(&g, "book slot")["endpoints"][0]["method"], "POST");
-        let parts = parts_of(&g, &["f:harbor-web/lib/slots.ts".into(), "r:0".into()]);
+        assert_eq!(
+            search(&g, "reserve product")["endpoints"][0]["method"],
+            "POST"
+        );
+        let parts = parts_of(&g, &["f:fernway-web/lib/products.ts".into(), "r:0".into()]);
         assert_eq!(
             parts,
             BTreeSet::from(["api".to_string(), "web".to_string()])
@@ -3836,7 +3850,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .all(|l| l["a"].as_str().unwrap().starts_with("f:harbor-api")));
+            .all(|l| l["a"].as_str().unwrap().starts_with("f:fernway-api")));
     }
 
     /// What CoderHelm's detectors add reads plainly in the lookups: outside
@@ -3844,15 +3858,18 @@ mod tests {
     /// say where they were found, screens say their app and sign-in gate.
     #[test]
     fn lookups_show_services_infra_screens_and_where_each_was_found() {
-        let g = harbor();
+        let g = fernway();
         // an outside service found only from env names: inferred, with its env and evidence
-        let t = part_view(&g, "ext-tidewatch").unwrap();
+        let t = part_view(&g, "ext-parcelway").unwrap();
         assert_eq!(t["part"]["how"], "env");
         assert_eq!(t["part"]["inferred"], true);
-        assert_eq!(t["part"]["env"], json!(["TIDEWATCH_API_URL"]));
-        assert_eq!(t["part"]["evidence"][0]["at"], "harbor-api/src/tides.js:1");
+        assert_eq!(t["part"]["env"], json!(["PARCELWAY_API_URL"]));
+        assert_eq!(
+            t["part"]["evidence"][0]["at"],
+            "fernway-api/src/parcels.js:1"
+        );
         let into = &t["links"][0];
-        assert_eq!(into["from"]["path"], "harbor-api/src/tides.js");
+        assert_eq!(into["from"]["path"], "fernway-api/src/parcels.js");
         assert_eq!(into["kind"], "http");
         assert_eq!(into["evidence"][0]["how"], "inferred");
         // Stripe, drawn by the architecture job, gains how it was found and its callback
@@ -3863,7 +3880,7 @@ mod tests {
             .unwrap()
             .iter()
             .any(|l| l["kind"] == "webhook"
-                && l["to"]["path"] == "harbor-api/src/webhooks.js"
+                && l["to"]["path"] == "fernway-api/src/webhooks.js"
                 && l["endpoint"]["path"] == "/webhooks/stripe"));
         // infra: the cloud part lists what runs, and the bucket starts the receipt code
         let c = part_view(&g, "cloud").unwrap();
@@ -3877,28 +3894,28 @@ mod tests {
             kids.contains(&"lambda") && kids.contains(&"bucket"),
             "{kids:?}"
         );
-        let f = file_view(&g, "harbor-api/src/receipts/index.js").unwrap();
+        let f = file_view(&g, "fernway-api/src/receipts/index.js").unwrap();
         let links = f["links"].as_array().unwrap();
         let trig = links.iter().find(|l| l["kind"] == "trigger").unwrap();
         assert_eq!(trig["from"]["resource"], "bucket");
-        assert_eq!(trig["runs"]["label"], "Harbor receipts function");
+        assert_eq!(trig["runs"]["label"], "Fernway receipts function");
         assert_eq!(trig["inferred"], false);
         assert!(links.iter().any(|l| l["kind"] == "deploy"
             && l["evidence"].as_array().unwrap().iter().any(|e| e["at"]
                 .as_str()
                 .unwrap()
-                .starts_with("harbor-api/.github/workflows/deploy-receipts.yml"))));
+                .starts_with("fernway-api/.github/workflows/deploy-receipts.yml"))));
         // a nightly load writes the table an entity holds
-        let e = file_view(&g, "harbor-api/src/entities/slot.entity.ts").unwrap();
+        let e = file_view(&g, "fernway-api/src/entities/product.entity.ts").unwrap();
         assert!(e["links"]
             .as_array()
             .unwrap()
             .iter()
             .any(|l| l["kind"] == "data"
-                && l["from"]["path"] == "harbor-infra/dags/nightly_slots.py"
-                && l["tables"] == json!(["slot"])));
+                && l["from"]["path"] == "fernway-infra/dags/nightly_products.py"
+                && l["tables"] == json!(["product"])));
         // screens: the navigator file lists the screens it registers, with their gates
-        let nav = file_view(&g, "harbor-mobile/app/navigation/RootNavigator.tsx").unwrap();
+        let nav = file_view(&g, "fernway-mobile/app/navigation/RootNavigator.tsx").unwrap();
         let gates: Vec<(&str, &str)> = nav["screens"]
             .as_array()
             .unwrap()
@@ -3908,31 +3925,31 @@ mod tests {
         assert_eq!(
             gates,
             vec![
-                ("SignIn", "signed_out"),
-                ("SlotDetail", "signed_in"),
-                ("Slots", "signed_in")
+                ("ProductDetail", "signed_in"),
+                ("Products", "signed_in"),
+                ("SignIn", "signed_out")
             ]
         );
-        let sv = screen_view(&g, "screen:mobile:/(Stack)/SlotDetail").unwrap();
-        assert_eq!(sv["screen"]["app"], "harbor-mobile");
+        let sv = screen_view(&g, "screen:mobile:/(Stack)/ProductDetail").unwrap();
+        assert_eq!(sv["screen"]["app"], "fernway-mobile");
         assert_eq!(
             sv["screen"]["evidence"][0]["at"],
-            "harbor-mobile/app/navigation/RootNavigator.tsx:18"
+            "fernway-mobile/app/navigation/RootNavigator.tsx:18"
         );
         let came_from = &sv["navigation"][0];
         assert_eq!(came_from["kind"], "nav");
         assert_eq!(
             came_from["from"]["path"],
-            "harbor-mobile/app/screens/Slots.tsx"
+            "fernway-mobile/app/screens/Products.tsx"
         );
-        assert_eq!(came_from["screen"]["name"], "SlotDetail");
+        assert_eq!(came_from["screen"]["name"], "ProductDetail");
         // search finds services by their env names and screens by their app
         assert_eq!(
-            search(&g, "tidewatch_api_url")["parts"][0]["id"],
-            "ext-tidewatch"
+            search(&g, "parcelway_api_url")["parts"][0]["id"],
+            "ext-parcelway"
         );
         assert_eq!(
-            search(&g, "harbor-mobile signin")["screens"][0]["gate"],
+            search(&g, "fernway-mobile signin")["screens"][0]["gate"],
             "signed_out"
         );
     }
@@ -3941,31 +3958,31 @@ mod tests {
     /// screens (routes, the pages a route dispatches to) off the overview.
     #[test]
     fn the_overview_lists_app_screens_before_editor_kinds() {
-        let mut g = harbor();
+        let mut g = fernway();
         let kinds: Vec<Value> = (0..90)
-            .map(|i| json!({"id": format!("screen:studio:/(structure)/k{i}"), "url": format!("/(structure)/k{i}"), "name": format!("Kind {i}"), "kind": "page-kind", "file": "harbor-web/lib/slots.ts", "behind": []}))
+            .map(|i| json!({"id": format!("screen:studio:/(structure)/k{i}"), "url": format!("/(structure)/k{i}"), "name": format!("Kind {i}"), "kind": "page-kind", "file": "fernway-web/lib/products.ts", "behind": []}))
             .collect();
         let mut all = kinds;
         all.extend(g["screens"].as_array().unwrap().iter().cloned());
-        all.push(json!({"id": "screen:web:/(notice)/*", "url": "/(notice)/*", "name": "Notice page", "kind": "screen", "fw": "dispatch", "file": "harbor-web/lib/slots.ts", "behind": [],
-            "nav": {"app": "harbor-web", "dispatcher": "harbor-web/app/slots/[id]/page.tsx", "type": "notice", "renderer": "NoticeRenderer", "urlFrom": "route", "evidence": [{"file": "harbor-web/lib/slots.ts", "line": 2}]}}));
+        all.push(json!({"id": "screen:web:/(notice)/*", "url": "/(notice)/*", "name": "Notice page", "kind": "screen", "fw": "dispatch", "file": "fernway-web/lib/products.ts", "behind": [],
+            "nav": {"app": "fernway-web", "dispatcher": "fernway-web/app/products/[id]/page.tsx", "type": "notice", "renderer": "NoticeRenderer", "urlFrom": "route", "evidence": [{"file": "fernway-web/lib/products.ts", "line": 2}]}}));
         g["screens"] = json!(all);
         let o = overview(&g);
         let listed = o["screens"].as_array().unwrap();
         assert_eq!(listed.len(), 80);
-        assert!(listed.iter().any(|s| s["url"] == "/slots/:id"));
+        assert!(listed.iter().any(|s| s["url"] == "/products/:id"));
         let notice = listed.iter().find(|s| s["name"] == "Notice page").unwrap();
         assert_eq!(
             notice["dispatch"]["renderer_at"],
-            "harbor-web/lib/slots.ts:2"
+            "fernway-web/lib/products.ts:2"
         );
         assert_eq!(
             notice["dispatch"]["route_file"],
-            "harbor-web/app/slots/[id]/page.tsx"
+            "fernway-web/app/products/[id]/page.tsx"
         );
         // a screen nothing dispatches carries no dispatch record
-        let slot = listed.iter().find(|s| s["url"] == "/slots/:id").unwrap();
-        assert!(slot.get("dispatch").is_none());
+        let product = listed.iter().find(|s| s["url"] == "/products/:id").unwrap();
+        assert!(product.get("dispatch").is_none());
     }
 
     /// A page a catch-all knows by a type it only falls back for, folded
@@ -3973,37 +3990,37 @@ mod tests {
     /// its renderer and its loader.
     #[test]
     fn a_route_screen_names_the_type_folded_into_it() {
-        let mut g = harbor();
-        let slot = g["screens"]
+        let mut g = fernway();
+        let product = g["screens"]
             .as_array_mut()
             .unwrap()
             .iter_mut()
-            .find(|s| s["url"] == "/slots/:id")
+            .find(|s| s["url"] == "/products/:id")
             .unwrap();
-        slot["byType"] = json!([{"type": "slot", "renderer": "SlotView", "file": "harbor-web/lib/slots.ts", "line": 2,
-            "route": "harbor-web/app/[...slug]/page.tsx", "loader": {"file": "harbor-web/lib/slots.ts", "symbol": "loadSlot", "line": 1},
-            "fallback": true, "was": "screen:web:/(slot)/*"}]);
-        let v = screen_view(&g, "/slots/:id").unwrap();
+        product["byType"] = json!([{"type": "product", "renderer": "ProductView", "file": "fernway-web/lib/products.ts", "line": 2,
+            "route": "fernway-web/app/[...slug]/page.tsx", "loader": {"file": "fernway-web/lib/products.ts", "symbol": "loadProduct", "line": 1},
+            "fallback": true, "was": "screen:web:/(product)/*"}]);
+        let v = screen_view(&g, "/products/:id").unwrap();
         let t = &v["screen"]["by_type"][0];
-        assert_eq!(t["type"], "slot");
-        assert_eq!(t["renderer_at"], "harbor-web/lib/slots.ts:2");
-        assert_eq!(t["loader"]["symbol"], "loadSlot");
+        assert_eq!(t["type"], "product");
+        assert_eq!(t["renderer_at"], "fernway-web/lib/products.ts:2");
+        assert_eq!(t["loader"]["symbol"], "loadProduct");
         assert_eq!(t["fallback"], true);
         // a screen with nothing folded into it says nothing
-        assert!(screen_view(&harbor(), "/slots/:id").unwrap()["screen"]
+        assert!(screen_view(&fernway(), "/products/:id").unwrap()["screen"]
             .get("by_type")
             .is_none());
     }
 
-    /// The harbor map with one journey through the booking.
-    pub(crate) fn harbor_with_journey() -> Value {
-        let mut g = harbor();
+    /// The fernway map with one journey through the reservation.
+    pub(crate) fn fernway_with_journey() -> Value {
+        let mut g = fernway();
         g["flows"] = json!([{
-            "id": "book-a-slot", "title": "Book a slot", "description": "",
+            "id": "reserve-a-product", "title": "Reserve a product", "description": "",
             "steps": [
-                {"ref": "f:harbor-web/app/slots/[id]/page.tsx", "note": "The guest opens a slot.", "evidence": [{"file": "harbor-web/app/slots/[id]/page.tsx", "line": 3}]},
-                {"ref": "r:0", "note": "The page asks to book it.", "evidence": [{"file": "harbor-web/lib/slots.ts", "line": 2}, {"file": "harbor-api/src/bookings.js", "line": 5}]},
-                {"ref": "n:stripe", "note": "Stripe charges the card.", "evidence": [{"file": "harbor-api/src/billing.js", "line": 1}]},
+                {"ref": "f:fernway-web/app/products/[id]/page.tsx", "note": "The shopper opens a product.", "evidence": [{"file": "fernway-web/app/products/[id]/page.tsx", "line": 3}]},
+                {"ref": "r:0", "note": "The page asks to reserve it.", "evidence": [{"file": "fernway-web/lib/products.ts", "line": 2}, {"file": "fernway-api/src/reservations.js", "line": 5}]},
+                {"ref": "n:stripe", "note": "Stripe charges the card.", "evidence": [{"file": "fernway-api/src/billing.js", "line": 1}]},
             ],
         }]);
         g
@@ -4037,10 +4054,10 @@ mod tests {
     /// it; every citation a real place on the map.
     #[test]
     fn impact_of_an_endpoint_names_its_callers_elsewhere() {
-        let g = harbor_with_journey();
-        let v = impact(&g, "POST /slots/:id/bookings").unwrap();
+        let g = fernway_with_journey();
+        let v = impact(&g, "POST /products/:id/reservations").unwrap();
         assert_eq!(v["target"]["kind"], "endpoint");
-        assert_eq!(v["target"]["at"], "harbor-api/src/bookings.js:5");
+        assert_eq!(v["target"]["at"], "fernway-api/src/reservations.js:5");
         let callers: Vec<(&str, &str)> = v["callers_elsewhere"]
             .as_array()
             .unwrap()
@@ -4051,30 +4068,35 @@ mod tests {
             callers,
             [
                 (
-                    "harbor-mobile/app/screens/SlotDetail.tsx",
-                    "harbor-mobile/app/screens/SlotDetail.tsx:6"
+                    "fernway-mobile/app/screens/ProductDetail.tsx",
+                    "fernway-mobile/app/screens/ProductDetail.tsx:6"
                 ),
-                ("harbor-web/lib/slots.ts", "harbor-web/lib/slots.ts:2"),
+                (
+                    "fernway-web/lib/products.ts",
+                    "fernway-web/lib/products.ts:2"
+                ),
             ]
         );
-        assert_eq!(v["other_repos"], json!(["harbor-mobile", "harbor-web"]));
+        assert_eq!(v["other_repos"], json!(["fernway-mobile", "fernway-web"]));
         // An import of the endpoint's file is not a call to it.
         assert_eq!(v["callers_here"], json!([]));
         let screens = v["screens"].as_array().unwrap();
         let detail = screens
             .iter()
-            .find(|s| s["id"] == "screen:mobile:/(Stack)/SlotDetail")
+            .find(|s| s["id"] == "screen:mobile:/(Stack)/ProductDetail")
             .unwrap();
-        assert_eq!(detail["app"], "harbor-mobile");
+        assert_eq!(detail["app"], "fernway-mobile");
         assert_eq!(detail["gate"], "signed_in");
         assert_eq!(
             detail["at"],
-            "harbor-mobile/app/navigation/RootNavigator.tsx:18"
+            "fernway-mobile/app/navigation/RootNavigator.tsx:18"
         );
-        assert!(screens.iter().any(|s| s["id"] == "screen:web:/slots/:id"));
-        assert_eq!(v["journeys"][0]["id"], "book-a-slot");
+        assert!(screens
+            .iter()
+            .any(|s| s["id"] == "screen:web:/products/:id"));
+        assert_eq!(v["journeys"][0]["id"], "reserve-a-product");
         assert_eq!(v["journeys"][0]["steps"], json!([2]));
-        // Stripe is reached through billing.js, which bookings.js imports.
+        // Stripe is reached through billing.js, which reservations.js imports.
         let stripe = v["outside_services"]
             .as_array()
             .unwrap()
@@ -4082,7 +4104,7 @@ mod tests {
             .find(|o| o["id"] == "n:stripe")
             .unwrap();
         assert_eq!(stripe["direction"], "reaches");
-        assert_eq!(stripe["at"], "harbor-api/src/billing.js:1");
+        assert_eq!(stripe["at"], "fernway-api/src/billing.js:1");
         for c in cites_in(&v) {
             assert!(real_cite(&g, "", &c), "{c} isn't a real place");
         }
@@ -4092,10 +4114,10 @@ mod tests {
             v["callers_elsewhere"]
         );
         assert_eq!(
-            impact(&g, "/slots/:id/bookings").unwrap()["target"]["kind"],
+            impact(&g, "/products/:id/reservations").unwrap()["target"]["kind"],
             "endpoint"
         );
-        assert!(impact(&g, "DELETE /slots/:id/bookings").is_none());
+        assert!(impact(&g, "DELETE /products/:id/reservations").is_none());
         assert!(impact(&g, "nowhere.js").is_none());
     }
 
@@ -4103,25 +4125,25 @@ mod tests {
     /// journey's step, and what the file reaches.
     #[test]
     fn impact_of_a_file_behind_a_screen_and_a_journey() {
-        let g = harbor_with_journey();
-        let v = impact(&g, "harbor-web/lib/slots.ts").unwrap();
+        let g = fernway_with_journey();
+        let v = impact(&g, "fernway-web/lib/products.ts").unwrap();
         assert_eq!(v["target"]["kind"], "file");
         let s = &v["screens"][0];
-        assert_eq!(s["id"], "screen:web:/slots/:id");
-        assert_eq!(s["at"], "harbor-web/app/slots/[id]/page.tsx:1");
-        assert_eq!(v["journeys"][0]["id"], "book-a-slot");
+        assert_eq!(s["id"], "screen:web:/products/:id");
+        assert_eq!(s["at"], "fernway-web/app/products/[id]/page.tsx:1");
+        assert_eq!(v["journeys"][0]["id"], "reserve-a-product");
         assert_eq!(v["journeys"][0]["steps"], json!([2]));
         assert!(v["journeys"][0]["at"]
             .as_array()
             .unwrap()
-            .contains(&json!("harbor-web/lib/slots.ts:2")));
+            .contains(&json!("fernway-web/lib/products.ts:2")));
         // The page that imports it is its caller in the same repository.
         assert_eq!(
             v["callers_here"][0]["from"],
-            "harbor-web/app/slots/[id]/page.tsx"
+            "fernway-web/app/products/[id]/page.tsx"
         );
         // The mobile sign-in screen is registered by the navigator file.
-        let nav = impact(&g, "harbor-mobile/app/navigation/RootNavigator.tsx").unwrap();
+        let nav = impact(&g, "fernway-mobile/app/navigation/RootNavigator.tsx").unwrap();
         let gates: Vec<(&str, &str)> = nav["screens"]
             .as_array()
             .unwrap()
@@ -4129,11 +4151,14 @@ mod tests {
             .map(|s| (s["name"].as_str().unwrap(), s["gate"].as_str().unwrap()))
             .collect();
         assert!(gates.contains(&("SignIn", "signed_out")));
-        assert!(gates.contains(&("Slots", "signed_in")));
+        assert!(gates.contains(&("Products", "signed_in")));
         // The table a nightly job writes.
-        let e = impact(&g, "harbor-api/src/entities/slot.entity.ts").unwrap();
-        assert_eq!(e["data"][0]["tables"], json!(["slot"]));
-        assert_eq!(e["data"][0]["at"], "harbor-infra/dags/nightly_slots.py:6");
+        let e = impact(&g, "fernway-api/src/entities/product.entity.ts").unwrap();
+        assert_eq!(e["data"][0]["tables"], json!(["product"]));
+        assert_eq!(
+            e["data"][0]["at"],
+            "fernway-infra/dags/nightly_products.py:6"
+        );
         for c in cites_in(&v)
             .into_iter()
             .chain(cites_in(&nav))
@@ -4147,18 +4172,18 @@ mod tests {
     /// whose uploads start it, each where the infrastructure says so.
     #[test]
     fn impact_of_a_lambda_names_what_deploys_and_starts_it() {
-        let g = harbor();
-        let v = impact(&g, "harbor-api/src/receipts/index.js").unwrap();
+        let g = fernway();
+        let v = impact(&g, "fernway-api/src/receipts/index.js").unwrap();
         let cloud = v["cloud"].as_array().unwrap();
         let deploy = cloud.iter().find(|c| c["how"] == "deploy").unwrap();
-        assert_eq!(deploy["id"], "n:infra-harbor-receipts-function");
+        assert_eq!(deploy["id"], "n:infra-fernway-receipts-function");
         assert_eq!(deploy["resource"], "lambda");
-        assert_eq!(deploy["at"], "harbor-infra/main.tf:5");
+        assert_eq!(deploy["at"], "fernway-infra/main.tf:5");
         let trigger = cloud.iter().find(|c| c["how"] == "trigger").unwrap();
         assert_eq!(trigger["id"], "n:infra-bucket-uploads");
         assert_eq!(trigger["labels"], json!(["s3:ObjectCreated:*"]));
-        assert_eq!(trigger["starts"], "Harbor receipts function");
-        assert_eq!(trigger["at"], "harbor-infra/main.tf:28");
+        assert_eq!(trigger["starts"], "Fernway receipts function");
+        assert_eq!(trigger["at"], "fernway-infra/main.tf:28");
         assert_eq!(v["outside_services"][0]["label"], "Amazon S3");
         // A webhook endpoint: the outside service that calls in.
         let w = impact(&g, "POST /webhooks/stripe").unwrap();
@@ -4170,14 +4195,17 @@ mod tests {
         let p = impact(&g, "api").unwrap();
         assert_eq!(p["target"]["kind"], "part");
         assert_eq!(p["endpoints"].as_array().unwrap().len(), 2);
-        assert_eq!(p["other_repos"], json!(["harbor-mobile", "harbor-web"]));
+        assert_eq!(p["other_repos"], json!(["fernway-mobile", "fernway-web"]));
         // The lookup, its label and its place among the tools.
         let mut l = Lookups::new(g);
-        let (found, label) = l.lookup("map_impact", &json!({"target": "POST /slots/:id/bookings"}));
+        let (found, label) = l.lookup(
+            "map_impact",
+            &json!({"target": "POST /products/:id/reservations"}),
+        );
         assert!(found.get("error").is_none());
         assert_eq!(
             label,
-            "Looked up what changing POST /slots/:id/bookings reaches on the app map"
+            "Looked up what changing POST /products/:id/reservations reaches on the app map"
         );
         assert!(l.parts().contains(&"api".to_string()));
         assert!(l.lookup("map_impact", &json!({"target": "x"})).0["error"].is_string());
@@ -4190,24 +4218,32 @@ mod tests {
     /// A citation is a file on the map and a line inside it.
     #[test]
     fn real_citations_are_files_and_lines_on_the_map() {
-        let g = harbor();
-        assert!(real_cite(&g, "", "harbor-api/src/bookings.js:5"));
-        assert!(real_cite(&g, "harbor/harbor-api", "src/bookings.js:5"));
-        assert!(real_cite(&g, "", "harbor/harbor-api/src/bookings.js:5"));
-        assert!(!real_cite(&g, "", "harbor-api/src/bookings.js:9999"));
-        assert!(!real_cite(&g, "", "harbor-api/src/nowhere.js:1"));
-        assert!(!real_cite(&g, "", "harbor-api/src/bookings.js"));
-        assert!(!real_cite(&g, "", "harbor-api/src/bookings.js:0"));
+        let g = fernway();
+        assert!(real_cite(&g, "", "fernway-api/src/reservations.js:5"));
+        assert!(real_cite(
+            &g,
+            "fernway/fernway-api",
+            "src/reservations.js:5"
+        ));
+        assert!(real_cite(
+            &g,
+            "",
+            "fernway/fernway-api/src/reservations.js:5"
+        ));
+        assert!(!real_cite(&g, "", "fernway-api/src/reservations.js:9999"));
+        assert!(!real_cite(&g, "", "fernway-api/src/nowhere.js:1"));
+        assert!(!real_cite(&g, "", "fernway-api/src/reservations.js"));
+        assert!(!real_cite(&g, "", "fernway-api/src/reservations.js:0"));
     }
 
     /// What the Knowledge page's card counts, from the map at build time.
     #[test]
     fn coverage_counts_screens_services_cloud_and_repos() {
-        let c = MapIndex::of(&harbor()).coverage;
+        let c = MapIndex::of(&fernway()).coverage;
         assert!(c.counted);
         assert_eq!(
             c.screens,
-            BTreeMap::from([("harbor-mobile".into(), 3), ("web".into(), 1)])
+            BTreeMap::from([("fernway-mobile".into(), 3), ("web".into(), 1)])
         );
         assert_eq!(c.outside_services, 4);
         assert_eq!(c.cloud_links, 2);
@@ -4225,42 +4261,48 @@ mod tests {
     /// and search; kept on a mini map that holds every step.
     #[test]
     fn a_journey_is_walked_step_by_step() {
-        let mut g = harbor();
+        let mut g = fernway();
         g["flows"] = json!([{
-            "id": "book-a-slot", "title": "Book a slot", "description": "", "custom": true,
+            "id": "reserve-a-product", "title": "Reserve a product", "description": "", "custom": true,
             "coderhelm": {"linked": [true, true, false]},
             "steps": [
-                {"ref": "f:harbor-web/app/slots/[id]/page.tsx", "note": "The guest opens a slot.", "evidence": [{"file": "harbor-web/app/slots/[id]/page.tsx", "line": 3}]},
-                {"ref": "r:0", "note": "The page asks to book it.", "evidence": [{"file": "harbor-web/lib/slots.ts", "line": 2}, {"file": "harbor-api/src/bookings.js", "line": 5}]},
-                {"ref": "n:stripe", "note": "Stripe charges the card.", "evidence": [{"file": "harbor-api/src/billing.js", "line": 1}]},
+                {"ref": "f:fernway-web/app/products/[id]/page.tsx", "note": "The shopper opens a product.", "evidence": [{"file": "fernway-web/app/products/[id]/page.tsx", "line": 3}]},
+                {"ref": "r:0", "note": "The page asks to reserve it.", "evidence": [{"file": "fernway-web/lib/products.ts", "line": 2}, {"file": "fernway-api/src/reservations.js", "line": 5}]},
+                {"ref": "n:stripe", "note": "Stripe charges the card.", "evidence": [{"file": "fernway-api/src/billing.js", "line": 1}]},
             ],
         }]);
-        for q in ["book-a-slot", "book slot", "Book a SLOT"] {
+        for q in ["reserve-a-product", "reserve product", "Reserve a PRODUCT"] {
             let v = flow_view(&g, q).unwrap();
-            assert_eq!(v["journey"]["title"], "Book a slot", "{q}");
+            assert_eq!(v["journey"]["title"], "Reserve a product", "{q}");
         }
         assert!(flow_view(&g, "sign in").is_none());
         assert!(flow_view(&g, "  ").is_none());
-        let v = flow_view(&g, "book-a-slot").unwrap();
+        let v = flow_view(&g, "reserve-a-product").unwrap();
         let steps = v["steps"].as_array().unwrap();
         assert_eq!(steps[1]["method"], "POST");
         assert_eq!(
             steps[1]["cites"],
-            json!(["harbor-web/lib/slots.ts:2", "harbor-api/src/bookings.js:5"])
+            json!([
+                "fernway-web/lib/products.ts:2",
+                "fernway-api/src/reservations.js:5"
+            ])
         );
         assert_eq!(steps[2]["label"], "Stripe");
         assert_eq!(steps[2]["inferred"], true);
         assert!(steps[1].get("inferred").is_none());
         assert_eq!(
             overview(&g)["journeys"],
-            json!([{"id": "book-a-slot", "title": "Book a slot", "steps": 3}])
+            json!([{"id": "reserve-a-product", "title": "Reserve a product", "steps": 3}])
         );
-        assert_eq!(search(&g, "slot")["journeys"][0]["id"], "book-a-slot");
+        assert_eq!(
+            search(&g, "product")["journeys"][0]["id"],
+            "reserve-a-product"
+        );
         let mut b = Lookups::new(g.clone());
-        let (_, label) = b.lookup("map_flow", &json!({"journey": "book a slot"}));
+        let (_, label) = b.lookup("map_flow", &json!({"journey": "reserve a product"}));
         assert_eq!(
             label,
-            "Walked through the journey book a slot on the app map"
+            "Walked through the journey reserve a product on the app map"
         );
         assert_eq!(b.parts(), vec!["api", "stripe", "web"]);
         // On a mini map that holds every step it stays; otherwise it goes.
@@ -4279,16 +4321,16 @@ mod tests {
     /// and draw the parts they touched.
     #[test]
     fn the_lookups_answer_from_the_map_cite_it_and_draw_what_they_touched() {
-        let mut b = Lookups::new(harbor());
+        let mut b = Lookups::new(fernway());
         let mut reg = crate::knowledge::answer::Registry::default();
         let (text, label, failed) =
-            b.cite(&mut reg, "map_screen", &json!({"screen": "/slots/:id"}));
+            b.cite(&mut reg, "map_screen", &json!({"screen": "/products/:id"}));
         assert!(!failed && text.starts_with("[S1] "), "{text}");
-        assert_eq!(label, "Followed the screen /slots/:id on the app map");
+        assert_eq!(label, "Followed the screen /products/:id on the app map");
         let s = reg.get("S1").unwrap();
         assert_eq!(s.kind, SOURCE_KIND);
         assert_eq!(s.href.as_deref(), Some("/app-map?focus=api,stripe,web"));
-        let (v, _) = b.lookup("map_screen", &json!({"screen": "/slots/:id"}));
+        let (v, _) = b.lookup("map_screen", &json!({"screen": "/products/:id"}));
         assert_eq!(
             v["behind"].as_array().unwrap().last().unwrap()["step"],
             "outside"
@@ -4308,9 +4350,9 @@ mod tests {
         assert_eq!(mini["parts"], json!(["api", "stripe", "web"]));
         assert_eq!(mini["graph"]["meta"]["exported"]["by"], "Coderhelm"); // brand-spelling: allow: saved value
                                                                           // The overview and a search touch no part: no mini map.
-        let mut b = Lookups::new(harbor());
+        let mut b = Lookups::new(fernway());
         b.lookup("map_overview", &json!({}));
-        b.lookup("map_find", &json!({"query": "slot"}));
+        b.lookup("map_find", &json!({"query": "product"}));
         assert!(b.mini_map("now").is_none());
         let names: Vec<String> = tool_defs()
             .iter()
@@ -4329,7 +4371,7 @@ mod tests {
     fn answers_are_checked_against_the_workflows_schemas() {
         let wf: Value = serde_json::from_str(WORKFLOW_JSON).unwrap();
         let arch: Value = serde_json::from_str(include_str!(
-            "../../worker/floorplan/architecture.harbor.json"
+            "../../worker/floorplan/architecture.fernway.json"
         ))
         .unwrap();
         assert_eq!(
@@ -4346,7 +4388,7 @@ mod tests {
         );
         assert!(problems.iter().any(|p| p.contains("extra is not allowed")));
         let desc: Value = serde_json::from_str(include_str!(
-            "../../worker/floorplan/descriptions.harbor.json"
+            "../../worker/floorplan/descriptions.fernway.json"
         ))
         .unwrap();
         for d in desc.as_object().unwrap().values() {
@@ -4354,9 +4396,9 @@ mod tests {
         }
         // CoderHelm's recent work fits Floorplan's recent-work answer.
         let g = with_overlays(
-            harbor(),
+            fernway(),
             Some(&[WorkItem {
-                repo: "harbor/harbor-api".into(),
+                repo: "fernway/fernway-api".into(),
                 title: "Tidy the server".into(),
                 files: vec!["src/server.js".into()],
                 ..Default::default()
@@ -4365,7 +4407,7 @@ mod tests {
         );
         let as_answer = json!({"tasks": g["recent"]["tasks"].as_array().unwrap().iter().map(|t| json!({
             "title": t["title"], "request": t["request"], "summary": t["summary"],
-            "items": [{"ref": "harbor-api/src/server.js", "change": "changed", "note": "Tidied."}]
+            "items": [{"ref": "fernway-api/src/server.js", "change": "changed", "note": "Tidied."}]
         })).collect::<Vec<_>>()});
         assert_eq!(
             check_answer(&wf["schemas"]["recent_work"], &as_answer),
@@ -4380,18 +4422,18 @@ mod tests {
         arr(g, "nodes").find(|n| n["id"] == id).unwrap()
     }
 
-    /// A map of the made-up harbor team's repositories with the cards given.
-    fn harbor_cards(nodes: Value) -> Value {
-        let mut g = json!({"schema": GRAPH_SCHEMA, "project": {"name": "Harbor"}, "nodes": nodes, "files": [], "links": []});
+    /// A map of the made-up fernway team's repositories with the cards given.
+    fn fernway_cards(nodes: Value) -> Value {
+        let mut g = json!({"schema": GRAPH_SCHEMA, "project": {"name": "Fernway"}, "nodes": nodes, "files": [], "links": []});
         stamp_repos(
             &mut g,
             &folders(&[
-                "harbor/harbor-web".into(),
-                "harbor/harbor-api".into(),
-                "harbor/harbor-mobile".into(),
-                "harbor/harbor-infra".into(),
-                "harbor/harbor-jobs".into(),
-                "harbor/site".into(),
+                "fernway/fernway-web".into(),
+                "fernway/fernway-api".into(),
+                "fernway/fernway-mobile".into(),
+                "fernway/fernway-infra".into(),
+                "fernway/fernway-jobs".into(),
+                "fernway/site".into(),
             ]),
         );
         g
@@ -4399,72 +4441,72 @@ mod tests {
 
     #[test]
     fn a_card_that_is_one_repository_is_titled_by_its_name() {
-        let mut g = harbor();
+        let mut g = fernway();
         name_by_repo(&mut g);
         let api = card(&g, "api");
-        assert_eq!(api["label"], "harbor-api");
-        assert_eq!(api["role"], "Booking service");
-        assert_eq!(api["repos"], json!(["harbor-api"]));
-        assert_eq!(api["summary"], "Takes bookings and charges for them.");
-        assert_eq!(card(&g, "web")["label"], "harbor-web");
-        assert_eq!(card(&g, "web")["role"], "Harbor website");
+        assert_eq!(api["label"], "fernway-api");
+        assert_eq!(api["role"], "Reservation service");
+        assert_eq!(api["repos"], json!(["fernway-api"]));
+        assert_eq!(api["summary"], "Takes reservations and charges for them.");
+        assert_eq!(card(&g, "web")["label"], "fernway-web");
+        assert_eq!(card(&g, "web")["role"], "Fernway website");
         // the repository's own name, not the owner
         assert!(!api["label"].as_str().unwrap().contains('/'));
         // A cloud setup made from a repository's folder is that repository.
-        assert_eq!(card(&g, "cloud")["label"], "harbor-infra");
+        assert_eq!(card(&g, "cloud")["label"], "fernway-infra");
         assert_eq!(card(&g, "cloud")["role"], "Cloud setup");
     }
 
     #[test]
     fn a_card_over_several_repositories_names_them_all() {
-        let mut g = harbor_cards(json!([
-            {"id": "apps", "parent": null, "label": "Apps people use", "kind": "ui", "paths": ["harbor-web", "harbor-mobile"]},
-            {"id": "back", "parent": null, "label": "Back office", "kind": "service", "paths": ["harbor-api", "harbor-jobs", "harbor-infra", "site"]},
+        let mut g = fernway_cards(json!([
+            {"id": "apps", "parent": null, "label": "Apps people use", "kind": "ui", "paths": ["fernway-web", "fernway-mobile"]},
+            {"id": "back", "parent": null, "label": "Back office", "kind": "service", "paths": ["fernway-api", "fernway-jobs", "fernway-infra", "site"]},
         ]));
         name_by_repo(&mut g);
-        assert_eq!(card(&g, "apps")["label"], "harbor-web, harbor-mobile");
+        assert_eq!(card(&g, "apps")["label"], "fernway-web, fernway-mobile");
         assert_eq!(card(&g, "apps")["role"], "Apps people use");
         // Long: the first and how many more, every name still kept.
-        assert_eq!(card(&g, "back")["label"], "harbor-api +3 more");
+        assert_eq!(card(&g, "back")["label"], "fernway-api +3 more");
         assert_eq!(
             card(&g, "back")["repos"],
-            json!(["harbor-api", "harbor-jobs", "harbor-infra", "site"])
+            json!(["fernway-api", "fernway-jobs", "fernway-infra", "site"])
         );
         assert_eq!(card(&g, "back")["role"], "Back office");
         assert_eq!(
-            repo_title(&["harbor-api-gateway".into(), "harbor-mobile-app".into()]),
-            "harbor-api-gateway +1 more"
+            repo_title(&["fernway-api-gateway".into(), "fernway-mobile-app".into()]),
+            "fernway-api-gateway +1 more"
         );
     }
 
     #[test]
     fn cards_split_from_one_repository_say_which_folder() {
-        let mut g = harbor_cards(json!([
+        let mut g = fernway_cards(json!([
             {"id": "web", "parent": null, "level": "system", "label": "Website", "kind": "ui", "paths": ["site/web"]},
             {"id": "admin", "parent": null, "level": "system", "label": "Store admin", "kind": "ui", "paths": ["site/admin"]},
-            {"id": "api", "parent": null, "level": "system", "label": "Main server", "kind": "service", "paths": ["harbor-api"]},
-            {"id": "api-src", "parent": "api", "level": "part", "label": "Bookings", "kind": "service", "paths": ["harbor-api/src"]},
+            {"id": "api", "parent": null, "level": "system", "label": "Main server", "kind": "service", "paths": ["fernway-api"]},
+            {"id": "api-src", "parent": "api", "level": "part", "label": "Reservations", "kind": "service", "paths": ["fernway-api/src"]},
         ]));
         name_by_repo(&mut g);
         assert_eq!(card(&g, "web")["label"], "site / web");
         assert_eq!(card(&g, "web")["role"], "Website");
         assert_eq!(card(&g, "admin")["label"], "site / admin");
         assert_eq!(card(&g, "admin")["role"], "Store admin");
-        assert_eq!(card(&g, "api")["label"], "harbor-api");
+        assert_eq!(card(&g, "api")["label"], "fernway-api");
         // A part inside a card keeps its own name.
-        assert_eq!(card(&g, "api-src")["label"], "Bookings");
+        assert_eq!(card(&g, "api-src")["label"], "Reservations");
         assert!(card(&g, "api-src").get("role").is_none());
     }
 
     /// A monorepo's cards as a model writes their paths: globs, the
     /// repository's shared folders beside the main app.
     fn site_monorepo() -> Value {
-        let mut g = harbor_cards(json!([
+        let mut g = fernway_cards(json!([
             {"id": "web", "parent": null, "level": "system", "label": "Website", "kind": "ui",
              "paths": ["site/apps/web/**", "site/packages/**", "site/e2e/**", "site/.github/**", "site/scripts/**"]},
             {"id": "admin", "parent": null, "level": "system", "label": "Store admin", "kind": "ui", "paths": ["site/apps/admin/**"]},
             {"id": "fns", "parent": null, "level": "system", "label": "Invoice workers", "kind": "worker", "paths": ["site/workers/**"]},
-            {"id": "api", "parent": null, "level": "system", "label": "Main server", "kind": "service", "paths": ["harbor-api/**"]},
+            {"id": "api", "parent": null, "level": "system", "label": "Main server", "kind": "service", "paths": ["fernway-api/**"]},
         ]));
         g["files"] = json!([
             {"p": "site/apps/web/app/page.tsx", "n": "web", "r": "site"},
@@ -4607,7 +4649,7 @@ mod tests {
                 ("web", "site / web"),
                 ("admin", "site / admin"),
                 ("fns", "site / workers"),
-                ("api", "harbor-api"),
+                ("api", "fernway-api"),
             ]
         );
         // One repository: no "+N more" for its several paths, and no globs anywhere.
@@ -4621,7 +4663,7 @@ mod tests {
 
     #[test]
     fn two_cards_with_the_same_folder_word_take_the_shortest_path_that_differs() {
-        let mut g = harbor_cards(json!([
+        let mut g = fernway_cards(json!([
             {"id": "a", "parent": null, "level": "system", "label": "Public site", "kind": "ui", "paths": ["site/apps/web/**"]},
             {"id": "b", "parent": null, "level": "system", "label": "Staff site", "kind": "ui", "paths": ["site/admin/web/**"]},
             {"id": "c", "parent": null, "level": "system", "label": "Shared code", "kind": "library", "paths": ["site/packages/**"]},
@@ -4667,15 +4709,15 @@ mod tests {
         let through: Vec<&str> = arr(&v, "steps")
             .map(|s| s["label"].as_str().unwrap())
             .collect();
-        // What the page's journey line reads: "3 steps: site / web, then harbor-api, then site / workers".
-        assert_eq!(through, vec!["site / web", "harbor-api", "site / workers"]);
+        // What the page's journey line reads: "3 steps: site / web, then fernway-api, then site / workers".
+        assert_eq!(through, vec!["site / web", "fernway-api", "site / workers"]);
     }
 
     #[test]
     fn a_card_that_is_no_repository_keeps_its_name() {
-        let mut g = harbor_cards(json!([
+        let mut g = fernway_cards(json!([
             {"id": "coderhelm-outside", "parent": null, "label": "Outside services", "kind": "external", "paths": []},
-            {"id": "stripe", "parent": null, "label": "Stripe", "kind": "external", "paths": [], "stats": {"repos": ["harbor-api"]}},
+            {"id": "stripe", "parent": null, "label": "Stripe", "kind": "external", "paths": [], "stats": {"repos": ["fernway-api"]}},
             {"id": "cloud", "parent": null, "label": "Cloud setup", "kind": "infra", "paths": []},
             {"id": "elsewhere", "parent": null, "label": "Shared config", "kind": "config", "paths": ["not-a-repo/config"]},
         ]));
@@ -4686,38 +4728,38 @@ mod tests {
 
     #[test]
     fn naming_a_map_twice_changes_nothing() {
-        let mut once = harbor();
+        let mut once = fernway();
         name_by_repo(&mut once);
         let mut twice = once.clone();
         name_by_repo(&mut twice);
         assert_eq!(once, twice);
         // A map without CoderHelm's folders names its folders from Floorplan's own list.
         let mut bare: Value = serde_json::from_str(include_str!(
-            "../../worker/floorplan/fixtures/harbor-graph.json"
+            "../../worker/floorplan/fixtures/fernway-graph.json"
         ))
         .unwrap();
         name_by_repo(&mut bare);
-        assert_eq!(card(&bare, "api")["label"], "harbor-api");
+        assert_eq!(card(&bare, "api")["label"], "fernway-api");
     }
 
     #[test]
     fn the_page_and_the_lookups_use_the_repository_names() {
-        let g = harbor();
+        let g = fernway();
         let view = viewer_copy(&g, "now");
-        assert_eq!(card(&view, "api")["label"], "harbor-api");
-        assert_eq!(card(&view, "api")["role"], "Booking service");
+        assert_eq!(card(&view, "api")["label"], "fernway-api");
+        assert_eq!(card(&view, "api")["role"], "Reservation service");
         assert_eq!(MapIndex::of(&g).copy, COPY_VERSION);
         let mut l = Lookups::new(g);
         let (o, _) = l.lookup("map_overview", &json!({}));
         let api = arr(&o, "parts").find(|p| p["id"] == "api").unwrap();
-        assert_eq!(api["label"], "harbor-api");
-        assert_eq!(api["role"], "Booking service");
-        assert_eq!(api["repos"], json!(["harbor-api"]));
+        assert_eq!(api["label"], "fernway-api");
+        assert_eq!(api["role"], "Reservation service");
+        assert_eq!(api["repos"], json!(["fernway-api"]));
         let (p, _) = l.lookup("map_part", &json!({"id": "api"}));
-        assert_eq!(p["part"]["label"], "harbor-api");
-        assert_eq!(p["part"]["role"], "Booking service");
+        assert_eq!(p["part"]["label"], "fernway-api");
+        assert_eq!(p["part"]["role"], "Reservation service");
         // Found by its repository's name and by its role.
-        for q in ["harbor-api", "booking service"] {
+        for q in ["fernway-api", "reservation service"] {
             let (f, _) = l.lookup("map_find", &json!({"query": q}));
             assert!(arr(&f, "parts").any(|p| p["id"] == "api"), "{q}: {f}");
         }

@@ -949,7 +949,7 @@ mod tests {
             (
                 RunEnd::Done(Done::Pr {
                     number: 12,
-                    url: "https://github.com/harbor/web/pull/12".into(),
+                    url: "https://github.com/fernway/web/pull/12".into(),
                 }),
                 st::COMPLETED,
                 "pr",
@@ -1080,7 +1080,7 @@ mod tests {
         let w = gate(
             "R1",
             &RunEnd::Done(Done::CoveredBy {
-                url: "https://github.com/harbor/web/pull/9".into(),
+                url: "https://github.com/fernway/web/pull/9".into(),
             }),
         );
         let mut expr = "SET #s = :s, status_run_id = :sri REMOVE x".to_string();

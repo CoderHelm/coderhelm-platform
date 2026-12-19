@@ -729,30 +729,30 @@ mod tests {
         );
     }
 
-    fn harbor() -> Value {
+    fn fernway() -> Value {
         let mut g: Value =
-            serde_json::from_str(include_str!("../../floorplan/fixtures/harbor-graph.json"))
+            serde_json::from_str(include_str!("../../floorplan/fixtures/fernway-graph.json"))
                 .unwrap();
         am::stamp_repos(
             &mut g,
             &am::folders(&[
-                "harbor/harbor-web".into(),
-                "harbor/harbor-api".into(),
-                "harbor/harbor-mobile".into(),
-                "harbor/harbor-infra".into(),
+                "fernway/fernway-web".into(),
+                "fernway/fernway-api".into(),
+                "fernway/fernway-mobile".into(),
+                "fernway/fernway-infra".into(),
             ]),
         );
         g
     }
 
     fn api() -> RunMap {
-        RunMap::of(harbor(), "harbor/harbor-api").unwrap()
+        RunMap::of(fernway(), "fernway/fernway-api").unwrap()
     }
 
     #[test]
     fn a_map_without_the_repository_offers_nothing() {
-        assert!(RunMap::of(harbor(), "harbor/elsewhere").is_none());
-        assert!(RunMap::of(json!({"schema": am::GRAPH_SCHEMA}), "harbor/harbor-api").is_none());
+        assert!(RunMap::of(fernway(), "fernway/elsewhere").is_none());
+        assert!(RunMap::of(json!({"schema": am::GRAPH_SCHEMA}), "fernway/fernway-api").is_none());
     }
 
     /// A journey traced through the code (a step the map has no node for,
@@ -761,31 +761,31 @@ mod tests {
     /// asked to check it still works.
     #[test]
     fn the_planner_and_the_reviewer_get_the_traced_journeys_a_file_is_on() {
-        let mut g = harbor();
+        let mut g = fernway();
         let store = json!({"flows": [{
-            "id": "book-a-slot", "title": "Book a slot", "entry": "screen:web:/slots", "origin": "trace",
+            "id": "reserve-a-product", "title": "Reserve a product", "entry": "screen:web:/products", "origin": "trace",
             "steps": [
-                {"key": "screen:web:/slots", "kind": "screen", "role": "screen", "view": "f:harbor-web/app/slots/page.tsx", "note": "Pick a slot.",
-                 "evidence": [{"file": "harbor-web/app/slots/page.tsx", "line": 1, "token": "Slots"}]},
-                {"key": "code:harbor-api/src/bookings.js#book", "kind": "request", "role": "handler", "view": "f:harbor-api/src/bookings.js", "note": "The API books it.",
-                 "evidence": [{"file": "harbor-api/src/bookings.js", "line": 3, "token": "book"}]},
+                {"key": "screen:web:/products", "kind": "screen", "role": "screen", "view": "f:fernway-web/app/products/page.tsx", "note": "Pick a product.",
+                 "evidence": [{"file": "fernway-web/app/products/page.tsx", "line": 1, "token": "Products"}]},
+                {"key": "code:fernway-api/src/reservations.js#reserve", "kind": "request", "role": "handler", "view": "f:fernway-api/src/reservations.js", "note": "The API reserves it.",
+                 "evidence": [{"file": "fernway-api/src/reservations.js", "line": 3, "token": "reserve"}]},
                 {"key": "n:stripe", "kind": "outside", "role": "outside", "view": "n:stripe", "note": "Stripe charges.",
-                 "evidence": [{"file": "harbor-api/src/bookings.js", "line": 5, "token": "stripe"}]}
+                 "evidence": [{"file": "fernway-api/src/reservations.js", "line": 5, "token": "stripe"}]}
             ]
         }]});
         super::super::app_map_flows::put_in_graph(&mut g, &store);
-        let m = RunMap::of(g, "harbor/harbor-api").unwrap();
-        let hits = m.reaches("harbor/harbor-api", "src/bookings.js");
+        let m = RunMap::of(g, "fernway/fernway-api").unwrap();
+        let hits = m.reaches("fernway/fernway-api", "src/reservations.js");
         let journey = hits
             .iter()
-            .find(|h| h.starts_with("journey Book a slot"))
+            .find(|h| h.starts_with("journey Reserve a product"))
             .unwrap_or_else(|| panic!("{hits:?}"));
         assert!(
-            journey.contains("harbor-api/src/bookings.js:3"),
+            journey.contains("fernway-api/src/reservations.js:3"),
             "{journey}"
         );
         let review = m.review_section(&[(
-            "src/bookings.js".to_string(),
+            "src/reservations.js".to_string(),
             "@@ -3 +3 @@\n-old\n+new".to_string(),
         )]);
         assert!(
@@ -793,7 +793,7 @@ mod tests {
             "{review}"
         );
         assert!(
-            review.contains("journey Book a slot at harbor-api/src/bookings.js:3"),
+            review.contains("journey Reserve a product at fernway-api/src/reservations.js:3"),
             "{review}"
         );
     }
@@ -803,10 +803,10 @@ mod tests {
     #[test]
     fn the_planner_overview_is_small_and_names_the_likely_parts() {
         let m = api();
-        let s = m.planner_section(&["src/bookings.js".into(), "src/nowhere.js".into()]);
-        assert!(s.contains("harbor/harbor-web (`harbor-web/`)"), "{s}");
+        let s = m.planner_section(&["src/reservations.js".into(), "src/nowhere.js".into()]);
+        assert!(s.contains("fernway/fernway-web (`fernway-web/`)"), "{s}");
         assert!(
-            s.contains("- harbor-api `api` (service, Booking service)"),
+            s.contains("- fernway-api `api` (service, Reservation service)"),
             "{s}"
         );
         assert!(
@@ -817,12 +817,12 @@ mod tests {
         assert!(s.len() <= OVERVIEW_CHARS);
         assert!(tokens(&s) <= 1_500);
         // A map with many parts stays within the cap and says how many more.
-        let mut g = harbor();
+        let mut g = fernway();
         let many: Vec<Value> = (0..400)
             .map(|i| json!({"id": format!("p{i}"), "parent": null, "label": format!("Part {i}"), "kind": "module", "summary": "x".repeat(120)}))
             .collect();
         g["nodes"] = json!(many);
-        let big = RunMap::of(g, "harbor/harbor-api")
+        let big = RunMap::of(g, "fernway/fernway-api")
             .unwrap()
             .planner_section(&[]);
         assert!(big.len() <= OVERVIEW_CHARS, "{}", big.len());
@@ -836,45 +836,52 @@ mod tests {
         let names: Vec<String> = m.tools().into_iter().map(|t| t.name).collect();
         assert_eq!(names, am::TOOLS.to_vec());
         let out = m
-            .handle("map_impact", &json!({"target": "POST /slots/:id/bookings"}))
+            .handle(
+                "map_impact",
+                &json!({"target": "POST /products/:id/reservations"}),
+            )
             .unwrap();
-        assert!(out.contains("harbor-web/lib/slots.ts:2"), "{out}");
+        assert!(out.contains("fernway-web/lib/products.ts:2"), "{out}");
         assert!(m.handle("read_file", &json!({})).is_none());
         assert!(m
             .prompt_line(super::super::code_graph::Role::Planner)
-            .contains("`harbor-api/`"));
+            .contains("`fernway-api/`"));
     }
 
-    /// A plan that changes the booking endpoint's file without saying what
+    /// A plan that changes the reservation endpoint's file without saying what
     /// it reaches goes back with what the map found; one that says so stays.
     #[test]
     fn a_plan_names_what_its_files_reach_elsewhere() {
         let m = api();
         let files = planned(
-            "harbor/harbor-api",
-            "- [ ] src/bookings.js: [modify] Take a promo code\n",
+            "fernway/fernway-api",
+            "- [ ] src/reservations.js: [modify] Take a promo code\n",
             &[],
         );
         assert_eq!(
             files,
             [(
-                "harbor/harbor-api".to_string(),
-                "src/bookings.js".to_string()
+                "fernway/fernway-api".to_string(),
+                "src/reservations.js".to_string()
             )]
         );
-        let gaps = m.plan_gaps(&files, "## Files\n- src/bookings.js\n");
+        let gaps = m.plan_gaps(&files, "## Files\n- src/reservations.js\n");
         assert_eq!(gaps.len(), 1);
-        assert!(gaps[0].contains("harbor-web/lib/slots.ts:2"), "{}", gaps[0]);
-        assert!(gaps[0].contains("harbor-mobile/app/screens/SlotDetail.tsx:6"));
+        assert!(
+            gaps[0].contains("fernway-web/lib/products.ts:2"),
+            "{}",
+            gaps[0]
+        );
+        assert!(gaps[0].contains("fernway-mobile/app/screens/ProductDetail.tsx:6"));
         assert!(m
             .plan_gaps(
                 &files,
-                &format!("{AFFECTED_HEADING}\n- harbor-web/lib/slots.ts:2\n")
+                &format!("{AFFECTED_HEADING}\n- fernway-web/lib/products.ts:2\n")
             )
             .is_empty());
         // A file nothing else uses needs no section.
         let quiet = planned(
-            "harbor/harbor-api",
+            "fernway/fernway-api",
             "- [ ] src/server.js: [modify] Log\n",
             &[],
         );
@@ -888,57 +895,57 @@ mod tests {
         let m = api();
         let design = format!(
             "## Approach\n- src/x.ts:99 is fine here\n\n{AFFECTED_HEADING}\n\
-             - harbor-web (Slot page) calls POST /slots/:id/bookings at harbor-web/lib/slots.ts:2\n\
-             - harbor-mobile calls it at harbor-mobile/app/screens/SlotDetail.tsx:600\n  continued\n\
+             - fernway-web (Product page) calls POST /products/:id/reservations at fernway-web/lib/products.ts:2\n\
+             - fernway-mobile calls it at fernway-mobile/app/screens/ProductDetail.tsx:600\n  continued\n\
              - Stripe, reached through src/billing.js:1\n\
-             - None found for the receipts\n\n## Risks\n- harbor-web/lib/slots.ts:999\n"
+             - None found for the receipts\n\n## Risks\n- fernway-web/lib/products.ts:999\n"
         );
         let (out, dropped) = m.checked_design(&design);
         assert_eq!(dropped, 1);
-        assert!(out.contains("harbor-web/lib/slots.ts:2"));
-        assert!(!out.contains("SlotDetail.tsx:600"));
+        assert!(out.contains("fernway-web/lib/products.ts:2"));
+        assert!(!out.contains("ProductDetail.tsx:600"));
         assert!(!out.contains("  continued"));
         assert!(out.contains("src/billing.js:1"));
         assert!(out.contains("None found for the receipts"));
         // Outside the section nothing is touched.
-        assert!(out.contains("src/x.ts:99") && out.contains("slots.ts:999"));
+        assert!(out.contains("src/x.ts:99") && out.contains("products.ts:999"));
     }
 
-    /// Review: a diff that rewrites the booking endpoint, which the web app
+    /// Review: a diff that rewrites the reservation endpoint, which the web app
     /// and the mobile app call, is flagged with both callers.
     #[test]
     fn review_flags_an_endpoint_change_with_external_callers() {
         let m = api();
-        let patch = "@@ -4,3 +4,3 @@\n const router = express.Router();\n-router.post('/:id/bookings', async (req, res) => {\n+router.post('/:id/reservations', async (req, res) => {\n   await charge(req.params.id);\n";
-        let changed = vec![("src/bookings.js".to_string(), patch.to_string())];
+        let patch = "@@ -4,3 +4,3 @@\n const router = express.Router();\n-router.post('/:id/reservations', async (req, res) => {\n+router.post('/:id/reservations', async (req, res) => {\n   await charge(req.params.id);\n";
+        let changed = vec![("src/reservations.js".to_string(), patch.to_string())];
         let flagged = m.endpoint_changes(&changed);
         assert_eq!(flagged.len(), 1);
         assert_eq!(flagged[0].method, "POST");
-        assert_eq!(flagged[0].at, "harbor-api/src/bookings.js:5");
+        assert_eq!(flagged[0].at, "fernway-api/src/reservations.js:5");
         assert_eq!(
             flagged[0].callers,
             [
-                "harbor-mobile/app/screens/SlotDetail.tsx:6 (harbor-mobile)",
-                "harbor-web/lib/slots.ts:2 (harbor-web)"
+                "fernway-mobile/app/screens/ProductDetail.tsx:6 (fernway-mobile)",
+                "fernway-web/lib/products.ts:2 (fernway-web)"
             ]
         );
         assert!(flagged[0]
             .screens
             .iter()
-            .any(|s| s.contains("SlotDetail in harbor-mobile (signed_in)")));
+            .any(|s| s.contains("ProductDetail in fernway-mobile (signed_in)")));
         let section = m.review_section(&changed);
         assert!(section.contains("## Cross-repository impact (from the app map)"));
         assert!(section.contains("raise a finding (a breaking change)"));
-        assert!(section.contains("called from harbor-web/lib/slots.ts:2 (harbor-web)"));
+        assert!(section.contains("called from fernway-web/lib/products.ts:2 (fernway-web)"));
         assert!(section.len() <= REVIEW_CHARS);
         // A change inside the handler that keeps the endpoint's line is not
         // flagged as an endpoint change; the file is still named as shared.
         let body = "@@ -7 +7 @@\n-  res.json({ ok: true });\n+  res.json({ ok: true, id });\n";
-        let inside = vec![("src/bookings.js".to_string(), body.to_string())];
+        let inside = vec![("src/reservations.js".to_string(), body.to_string())];
         assert!(m.endpoint_changes(&inside).is_empty());
         assert!(m
             .review_section(&inside)
-            .contains("src/bookings.js is called from other repositories"));
+            .contains("src/reservations.js is called from other repositories"));
         // A file nobody else calls: nothing to say.
         let quiet = vec![("src/server.js".to_string(), body.to_string())];
         assert_eq!(m.review_section(&quiet), "");
@@ -955,7 +962,7 @@ mod tests {
             let graphs = RepoGraphs::with(
                 "t",
                 1,
-                "harbor/harbor-api",
+                "fernway/fernway-api",
                 Avail::Building(common::code_graph::Shown::Queued),
                 Vec::new(),
                 "run",
@@ -978,7 +985,7 @@ mod tests {
         let off = RepoGraphs::with(
             "t",
             1,
-            "harbor/harbor-api",
+            "fernway/fernway-api",
             Avail::Off,
             Vec::new(),
             "coder",
@@ -997,7 +1004,7 @@ mod tests {
         let none = RepoGraphs::with(
             "t",
             1,
-            "harbor/harbor-api",
+            "fernway/fernway-api",
             Avail::Off,
             Vec::new(),
             "coder",
