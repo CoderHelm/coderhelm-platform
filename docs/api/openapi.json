@@ -1943,7 +1943,7 @@
         "description": "The breakdown after the edits.",
         "properties": {
           "notes": {
-            "description": "What CoderHelm changed by itself (\"merged 2 small items\").",
+            "description": "What CoderHelm changed by itself (\"merged 2 small items\"), and what\nJira or GitHub didn't take: the edit still stands here (\"WEB-43\nwaits on WEB-42 here; Jira didn't take the link: <why>.\").",
             "examples": [
               [
                 "Merged 2 small items."
@@ -2725,7 +2725,7 @@
             "type": "array"
           },
           "done_in_jira": {
-            "description": "Items closed in Jira with no pull request from CoderHelm.",
+            "description": "Of merged: how many were closed in Jira with no pull request from\nCoderHelm (informational only; already in merged and total).",
             "examples": [
               0
             ],
@@ -2752,7 +2752,7 @@
             ]
           },
           "merged": {
-            "description": "Merged.",
+            "description": "Merged: every finished item, whether CoderHelm merged it, a person\nmerged it, or it was closed in Jira.",
             "examples": [
               7
             ],
@@ -2789,7 +2789,7 @@
             "type": "string"
           },
           "total": {
-            "description": "Total: the items CoderHelm works, merged or not (dropped ones and\nones closed in Jira without its pull request left out).",
+            "description": "Total: every item but the dropped ones (those closed in Jira\nincluded).",
             "examples": [
               12
             ],
@@ -12106,7 +12106,7 @@
       "StateCounts": {
         "properties": {
           "done_in_jira": {
-            "description": "Closed in Jira with no pull request from CoderHelm: finished, but\nnot CoderHelm's work, so never counted as merged.",
+            "description": "Of merged: how many were closed in Jira with no pull request from\nCoderHelm (informational only; already in merged).",
             "examples": [
               0
             ],
@@ -12124,7 +12124,7 @@
             "type": "integer"
           },
           "merged": {
-            "description": "Merged.",
+            "description": "Merged: every finished item, those closed in Jira included.",
             "examples": [
               7
             ],
@@ -13843,7 +13843,7 @@
             "type": "string"
           },
           "merged": {
-            "description": "Merged.",
+            "description": "Merged: every finished item, whether CoderHelm merged it, a person\nmerged it, or it was closed in Jira.",
             "examples": [
               7
             ],
@@ -13925,7 +13925,7 @@
             "type": "string"
           },
           "total": {
-            "description": "Total.",
+            "description": "Total: every item but the dropped ones (those closed in Jira\nincluded).",
             "examples": [
               12
             ],

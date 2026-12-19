@@ -1193,3 +1193,86 @@ fn keeping_coderhelms_description_puts_its_whole_text_back() {
         "the whole text, not the cut one"
     );
 }
+
+#[test]
+fn a_rule_removed_here_whose_jira_link_was_deleted_is_not_added_back() {
+    let (mut v, mut snaps) = linked();
+    let me = item(&v, "ACME-513").id.clone();
+    v.items
+        .iter_mut()
+        .find(|i| i.id == me)
+        .unwrap()
+        .depends_on
+        .clear();
+    // CoderHelm deleted the link too: the next read has none.
+    let kids = with(children_now(&v), "ACME-513", |c| c.blocked_by.clear());
+    let o = decide(&v, &view(kids), &snaps, &src(""), false, SITE, NOW);
+    assert!(
+        !o.sync.conflicts.iter().any(|c| c.field == "link"),
+        "{:?}",
+        o.sync.conflicts
+    );
+    assert!(!o.writes.iter().any(|w| matches!(w, Write::Link { .. })));
+    written(&mut v, &mut snaps, &o);
+    assert!(item(&v, "ACME-513").depends_on.is_empty());
+}
+
+#[test]
+fn a_rule_removed_here_is_not_added_back_while_jira_still_has_the_link() {
+    let (mut v, mut snaps) = linked();
+    let me = item(&v, "ACME-513").id.clone();
+    v.items
+        .iter_mut()
+        .find(|i| i.id == me)
+        .unwrap()
+        .depends_on
+        .clear();
+    // Jira didn't take the delete: the link is still there, as last read.
+    let o = decide(
+        &v,
+        &view(children_now(&v)),
+        &snaps,
+        &src(""),
+        false,
+        SITE,
+        NOW,
+    );
+    written(&mut v, &mut snaps, &o);
+    assert!(item(&v, "ACME-513").depends_on.is_empty());
+}
+
+#[test]
+fn a_rule_added_here_before_jira_has_it_stays_and_its_link_is_owed() {
+    let (mut v, mut snaps) = linked();
+    let blocker = item(&v, "ACME-513").id.clone();
+    let me = item(&v, "ACME-514").id.clone();
+    v.items
+        .iter_mut()
+        .find(|i| i.id == me)
+        .unwrap()
+        .depends_on
+        .push(Dep {
+            item: blocker.clone(),
+            condition: crate::course_model::Condition::Merged,
+            why: String::new(),
+        });
+    let o = decide(
+        &v,
+        &view(children_now(&v)),
+        &snaps,
+        &src(""),
+        false,
+        SITE,
+        NOW,
+    );
+    assert!(!o.sync.conflicts.iter().any(|c| c.field == "link"));
+    assert!(o.writes.contains(&Write::Link {
+        blocker: "ACME-513".into(),
+        blocked: "ACME-514".into()
+    }));
+    written(&mut v, &mut snaps, &o);
+    assert!(item(&v, "ACME-514")
+        .depends_on
+        .iter()
+        .any(|d| d.item == blocker));
+}

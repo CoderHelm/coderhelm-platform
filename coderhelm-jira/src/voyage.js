@@ -5,7 +5,8 @@
  * CoderHelm plans work too big for one run as a list of items, each one a
  * story here. Before it makes anything it asks `check`; then `create` for
  * the epic and each story (with `parent`, never the old Epic Link field),
- * `link` for each "Blocks" link once both stories exist, and later
+ * `link` for each "Blocks" link once both stories exist (`unlink` takes one
+ * away when a person removes the rule in CoderHelm), and later
  * `transitions` and `transition` as each item's run starts, opens its pull
  * request and merges. `search` finds a story it already made (by its marker
  * label) or stories with the same titles; `get` reads stories a person
@@ -250,6 +251,21 @@ async function link(v, { requestJira, route }) {
   });
   if (!res.ok) return fromJira(res);
   return done({ existed: false });
+}
+
+// Takes away the "Blocks" link `blocker` -> `blocked`, when a person removes
+// the "starts after" rule in CoderHelm. The link's id is read from the
+// blocked issue's links; no link there means nothing to do.
+async function unlink(v, { requestJira, route }) {
+  const req = linkRequest(v);
+  if (!req) return refused(400, "the link needs two different issue keys");
+  const have = await requestJira(route`/rest/api/3/issue/${req.blocked}?fields=issuelinks`);
+  if (!have.ok) return fromJira(have);
+  const found = existingBlockLink(await have.json(), req.blocker);
+  if (!found || !ID.test(found.id)) return done({ existed: false });
+  const res = await requestJira(route`/rest/api/3/issueLink/${found.id}`, { method: "DELETE" });
+  if (!res.ok) return fromJira(res);
+  return done({ existed: true });
 }
 
 async function transitions(v, { requestJira, route }) {
@@ -528,7 +544,7 @@ async function epics(v, { requestJira, route }) {
   return done({ epics: list, next: body.isLast === false || body.nextPageToken ? body.nextPageToken || null : null });
 }
 
-const OPS = { check, search, get, create, link, transitions, transition, assign, epic, children, issues, edit, comment, epics };
+const OPS = { check, search, get, create, link, unlink, transitions, transition, assign, epic, children, issues, edit, comment, epics };
 
 /** Answers one `voyage` operation. */
 async function voyageOp(v, deps) {

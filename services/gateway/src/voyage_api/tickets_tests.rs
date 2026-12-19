@@ -912,3 +912,91 @@ async fn an_old_jira_app_event_still_syncs_by_comparing_text() {
         "Step one of saved addresses"
     );
 }
+
+fn with_ticket(mut i: Item, tracker: &str, key: &str) -> Item {
+    i.ticket = Some(common::voyage::TicketLink {
+        tracker: tracker.into(),
+        key: key.into(),
+        url: String::new(),
+        linked: true,
+    });
+    i
+}
+
+#[tokio::test]
+async fn a_reassign_writes_the_jira_and_github_assignee_and_unassigned_clears_it() {
+    let w = world(voyage(1, jira_tracker())).await;
+    w.github.0.lock().unwrap().issues.insert(
+        ("acme/web".into(), 7),
+        json!({ "number": 7, "state": "open", "assignees": [] }),
+    );
+    let mut sam = with_ticket(item("a", "1.1", "Table", &[]), "jira", "ACME-12");
+    sam.assignee = "Sam Lee".into();
+    sam.assignee_id = "USER#sam".into();
+    let nobody = with_ticket(item("b", "1.2", "API", &[]), "jira", "ACME-13");
+    let mut gh = with_ticket(item("c", "1.3", "Picker", &[]), "github", "acme/web#7");
+    gh.assignee = "Sam Lee".into();
+    gh.assignee_id = "USER#sam".into();
+    let logins: std::collections::BTreeMap<String, String> =
+        [("USER#sam".to_string(), "sam-lee".to_string())].into();
+    let accounts: std::collections::BTreeMap<String, Option<String>> =
+        [("USER#sam".to_string(), Some("acct-sam-0002".to_string()))].into();
+    let notes = push_assignees_with(&w.ctx, &[&sam, &nobody, &gh], &logins, &accounts).await;
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(
+        w.jira.0.lock().unwrap().assigns,
+        vec![
+            ("ACME-12".to_string(), Some("acct-sam-0002".to_string())),
+            ("ACME-13".to_string(), None),
+        ]
+    );
+    assert_eq!(
+        w.github.0.lock().unwrap().issues[&("acme/web".to_string(), 7)]["assignees"],
+        json!([{ "login": "sam-lee" }])
+    );
+    // Given to no one: GitHub's assignees are cleared too.
+    gh.assignee.clear();
+    gh.assignee_id.clear();
+    let notes = push_assignees_with(&w.ctx, &[&gh], &logins, &accounts).await;
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(
+        w.github.0.lock().unwrap().issues[&("acme/web".to_string(), 7)]["assignees"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn starts_after_rules_write_and_take_away_jira_links_and_a_refusal_is_a_note() {
+    use crate::voyage_api::edits::RuleLink;
+    let w = world(voyage(1, jira_tracker())).await;
+    let add = RuleLink {
+        add: true,
+        blocked: "ACME-5".into(),
+        blocker: "ACME-3".into(),
+    };
+    assert!(write_rule_links(&w.ctx, std::slice::from_ref(&add))
+        .await
+        .is_empty());
+    assert_eq!(
+        w.jira.0.lock().unwrap().links,
+        vec![("ACME-3".to_string(), "ACME-5".to_string())]
+    );
+    let remove = RuleLink {
+        add: false,
+        ..add.clone()
+    };
+    assert!(write_rule_links(&w.ctx, &[remove]).await.is_empty());
+    assert!(w.jira.0.lock().unwrap().links.is_empty());
+    w.jira.0.lock().unwrap().refuse_op.insert(
+        "link".into(),
+        (403, "You do not have permission to link issues.".into()),
+    );
+    let notes = write_rule_links(&w.ctx, &[add]).await;
+    assert_eq!(
+        notes,
+        vec![
+            "ACME-5 waits on ACME-3 here; Jira didn't take the link: You do not have permission to link issues."
+                .to_string()
+        ]
+    );
+}

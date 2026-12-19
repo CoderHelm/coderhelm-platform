@@ -54,10 +54,12 @@ pub struct VoyageSummary {
     /// "Jira ENG-142", "GitHub issues", "Jira and GitHub", "CoderHelm only".
     #[schema(example = json!("Jira ENG-142"))]
     pub tracker_text: String,
-    /// Merged.
+    /// Merged: every finished item, whether CoderHelm merged it, a person
+    /// merged it, or it was closed in Jira.
     #[schema(example = json!(7))]
     pub merged: u32,
-    /// Total.
+    /// Total: every item but the dropped ones (those closed in Jira
+    /// included).
     #[schema(example = json!(12))]
     pub total: u32,
     /// Counts per state, for the progress bar.
@@ -571,7 +573,9 @@ pub struct EditResult {
     /// Edits refused, with why ("That closes a loop: 2.1, 2.3, 2.1").
     #[schema(example = json!(["That closes a loop: 2.1, 2.3, 2.1."]))]
     pub refused: Vec<String>,
-    /// What CoderHelm changed by itself ("merged 2 small items").
+    /// What CoderHelm changed by itself ("merged 2 small items"), and what
+    /// Jira or GitHub didn't take: the edit still stands here ("WEB-43
+    /// waits on WEB-42 here; Jira didn't take the link: <why>.").
     #[schema(example = json!(["Merged 2 small items."]))]
     pub notes: Vec<String>,
 }

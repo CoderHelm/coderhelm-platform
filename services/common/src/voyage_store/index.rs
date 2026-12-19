@@ -158,8 +158,10 @@ pub fn card_of(row: &Row) -> Option<Voyage> {
 /// A voyage's items as the list counts them.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Progress {
+    /// `merged` counts every merged item, those closed in Jira too;
+    /// `done_in_jira` says how many of them were closed there.
     pub counts: StateCounts,
-    /// Every item but the dropped ones and those done in Jira.
+    /// Every item but the dropped ones (those closed in Jira included).
     pub total: u32,
     /// Items re-split from another.
     pub split: u32,
@@ -181,8 +183,9 @@ fn names_of(i: &Item) -> Vec<&'static str> {
         ItemState::Draft | ItemState::NotStarted => "n_not_started",
         ItemState::Dropped => "n_dropped",
     }];
-    // Done in Jira without CoderHelm isn't CoderHelm's to finish: it's left
-    // out of the total, as dropped items are.
+    // The stored counters keep the Jira closes apart (`n_merged` and
+    // `n_total` leave them out; rows written before done was done did too),
+    // and the read adds them back: see `progress_from`.
     if i.state != ItemState::Dropped && !i.done_in_jira() {
         out.push("n_total");
     }
@@ -235,10 +238,12 @@ pub fn progress_of(items: &[Item]) -> Progress {
 
 fn progress_from(n: &HashMap<String, i64>) -> Progress {
     let g = |k: &str| n.get(k).copied().unwrap_or(0).max(0) as u32;
+    // Done is done: a close in Jira is merged and in the total.
+    let jira = g("n_done_in_jira");
     Progress {
         counts: StateCounts {
-            merged: g("n_merged"),
-            done_in_jira: g("n_done_in_jira"),
+            merged: g("n_merged") + jira,
+            done_in_jira: jira,
             running: g("n_running"),
             stuck: g("n_stuck"),
             needs_answer: g("n_needs_answer"),
@@ -246,7 +251,7 @@ fn progress_from(n: &HashMap<String, i64>) -> Progress {
             not_started: g("n_not_started"),
             dropped: g("n_dropped"),
         },
-        total: g("n_total"),
+        total: g("n_total") + jira,
         split: g("n_split"),
         reverted: g("n_reverted"),
         done_outside: g("n_done_outside"),
@@ -278,7 +283,8 @@ pub fn progress_row(voyage_id: &str, p: &Progress) -> Row {
         doc: String::new(),
         rev: 1,
         attrs: vec![
-            n("n_merged", c.merged),
+            // Stored apart, as `names_of` counts them; the read adds them.
+            n("n_merged", c.merged.saturating_sub(c.done_in_jira)),
             n("n_done_in_jira", c.done_in_jira),
             n("n_running", c.running),
             n("n_stuck", c.stuck),
@@ -286,7 +292,7 @@ pub fn progress_row(voyage_id: &str, p: &Progress) -> Row {
             n("n_waiting", c.waiting),
             n("n_not_started", c.not_started),
             n("n_dropped", c.dropped),
-            n("n_total", p.total),
+            n("n_total", p.total.saturating_sub(c.done_in_jira)),
             n("n_split", p.split),
             n("n_reverted", p.reverted),
             n("n_done_outside", p.done_outside),
@@ -613,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn done_in_jira_is_counted_on_its_own_and_left_out_of_the_total() {
+    fn done_in_jira_is_merged_and_in_the_total_after_a_write_and_a_read() {
         let mut jira = item(1, "merged");
         jira.status_line = crate::voyage_sync::epic::DONE_IN_JIRA.into();
         let mut ours = item(2, "merged");
@@ -627,10 +633,36 @@ mod tests {
                 p.counts.waiting,
                 p.total
             ),
-            (1, 1, 1, 2)
+            (1, 2, 1, 3)
         );
         let row = progress_row("V00001", &p);
         assert_eq!(progress_of_row(&row), p);
+        // A row written before done was done (Jira closes apart) reads the
+        // same way.
+        let old: HashMap<String, i64> = [
+            ("n_merged", 1),
+            ("n_done_in_jira", 1),
+            ("n_waiting", 1),
+            ("n_total", 2),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let o = progress_from(&old);
+        assert_eq!((o.counts.merged, o.counts.done_in_jira, o.total), (2, 1, 3));
+        // Item writes move the stored counters; the read includes the close.
+        let mut sum: HashMap<String, i64> = HashMap::new();
+        let mut before = jira.clone();
+        before.state = ItemState::Waiting;
+        before.status_line.clear();
+        for (k, d) in item_delta(None, Some(&before)) {
+            *sum.entry(k).or_default() += d;
+        }
+        for (k, d) in item_delta(Some(&before), Some(&jira)) {
+            *sum.entry(k).or_default() += d;
+        }
+        let r = progress_from(&sum);
+        assert_eq!((r.counts.merged, r.counts.done_in_jira, r.total), (1, 1, 1));
         let mut back = jira.clone();
         back.state = ItemState::Waiting;
         back.status_line.clear();
