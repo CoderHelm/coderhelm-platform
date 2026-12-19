@@ -18,6 +18,15 @@
 //! earlier review of the pull request read is not read again
 //! (`common::review_parts::Checkpoint::reuse_unchanged`).
 //!
+//! A push after a review that did not approve is re-reviewed incrementally
+//! ([`incremental_scope`]): the files whose own change moved since that
+//! review, and the files CoderHelm's open findings sit on, each still read
+//! as its whole base...head change, with the earlier findings carried in to
+//! be checked at the new head. Such a review may ask for changes; it never
+//! approves. When it would, the whole pull request is reviewed in full in
+//! the same job ([`widen_to_full`]), so an approval, the gate to merging,
+//! always rests on a full review that checks effects across files.
+//!
 //! What a pull request changes is always its merge-base diff with the base
 //! branch, never the diff from a commit CoderHelm reviewed. A pull request
 //! once had the base branch merged in after an approval; the diff from the
@@ -143,6 +152,79 @@ pub fn since_last_review_section(since: Option<&SinceLastReview>) -> String {
         "\n## Since the last review\nCoderHelm reviewed `{short}` earlier and {verdict}. {what} \
          {WHOLE_PR_PASS}\n"
     )
+}
+
+/// The files an incremental re-review reads: `None` (a full review) for
+/// anything but a push after a review that didn't approve and moved some of
+/// the pull request's own change, a person's question, or a forced full
+/// review. Else the moved files and the changed files the open findings
+/// sit on (`finding_paths`), in the order of `changed` (the PR's files).
+pub fn incremental_scope(
+    trigger: &str,
+    is_question: bool,
+    full_review: bool,
+    since: Option<&SinceLastReview>,
+    finding_paths: &[String],
+    changed: &[String],
+) -> Option<Vec<String>> {
+    if trigger != TRIGGER_PUSH || is_question || full_review {
+        return None;
+    }
+    let s = since.filter(|s| !s.approved && !s.only_base && !s.moved.is_empty())?;
+    let scope: Vec<String> = changed
+        .iter()
+        .filter(|f| s.moved.contains(f) || finding_paths.contains(f))
+        .cloned()
+        .collect();
+    (!scope.is_empty() && scope.len() < changed.len()).then_some(scope)
+}
+
+/// The words an incremental re-review is held to.
+pub const INCREMENTAL_PASS: &str = "This review reads only these files: each one's whole change \
+     in the pull request is in the diff below. Check every earlier finding against the code at \
+     this head: one still true stays open, one the code now fixes is reported fixed. Raise a new \
+     problem only on these files. If nothing here holds the merge, say so: the whole pull \
+     request is then reviewed in full before any approval.";
+
+/// The "Since the last review" section of an incremental re-review: which
+/// files it reads and why, and [`INCREMENTAL_PASS`].
+pub fn incremental_section(since: &SinceLastReview, scope: &[String]) -> String {
+    let short = &since.reviewed[..since.reviewed.len().min(7)];
+    let list: Vec<String> = scope.iter().take(30).map(|f| format!("`{f}`")).collect();
+    let more = if scope.len() > 30 {
+        format!(" and {} more", scope.len() - 30)
+    } else {
+        String::new()
+    };
+    format!(
+        "\n## Since the last review\nCoderHelm reviewed `{short}` earlier and did not approve it. \
+         This is an incremental re-review of the files changed since then and the files its open \
+         findings sit on: {}{more}. {INCREMENTAL_PASS}\n",
+        list.join(", ")
+    )
+}
+
+/// An incremental re-review that would approve reviews the whole pull
+/// request in full first: an approval always rests on a full review.
+pub fn widen_to_full(incremental: bool, verdict: &str) -> bool {
+    incremental && verdict == "APPROVE"
+}
+
+/// The full review an incremental one hands over to: the same head, the
+/// whole pull request.
+pub fn full_review_message(
+    msg: &crate::models::ReviewMessage,
+    head: &str,
+) -> crate::models::ReviewMessage {
+    let mut next = msg.clone();
+    if !head.is_empty() {
+        next.head_sha = head.to_string();
+    }
+    next.full_review = true;
+    next.dedup_key = format!("full#{}", msg.dedup_key);
+    next.review_checkpoint = None;
+    next.wait_secs = 0;
+    next
 }
 
 /// The pull request's commits, oldest first, one headline each, from its
@@ -293,7 +375,6 @@ fn own_file_change(f: &Value) -> (Option<String>, String, Option<Vec<String>>) {
 }
 
 /// The paths a compare lists.
-#[cfg(test)]
 pub fn compare_paths(compare: &Value) -> Vec<String> {
     compare["files"]
         .as_array()
@@ -521,6 +602,93 @@ fn patch_changes_code(patch: &str, style: Option<CommentStyle>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    fn since_review(approved: bool, moved: &[&str]) -> SinceLastReview {
+        SinceLastReview {
+            reviewed: "1f2e3d4c5b6a7980".into(),
+            approved,
+            moved: moved.iter().map(|m| m.to_string()).collect(),
+            only_base: false,
+        }
+    }
+
+    #[test]
+    fn a_push_after_changes_were_asked_reads_what_moved_and_what_findings_cite() {
+        let changed: Vec<String> = ["api/cart.ts", "api/tax.ts", "web/Cart.tsx", "docs/cart.md"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let s = since_review(false, &["web/Cart.tsx"]);
+        let cited = vec!["api/tax.ts".to_string()];
+        assert_eq!(
+            incremental_scope(TRIGGER_PUSH, false, false, Some(&s), &cited, &changed),
+            Some(vec!["api/tax.ts".to_string(), "web/Cart.tsx".to_string()])
+        );
+        // After an approval, a question, a forced full review, another
+        // trigger, nothing moved, or everything moved: a full review.
+        let a = since_review(true, &["web/Cart.tsx"]);
+        assert_eq!(
+            incremental_scope(TRIGGER_PUSH, false, false, Some(&a), &cited, &changed),
+            None
+        );
+        assert_eq!(
+            incremental_scope(TRIGGER_PUSH, true, false, Some(&s), &cited, &changed),
+            None
+        );
+        assert_eq!(
+            incremental_scope(TRIGGER_PUSH, false, true, Some(&s), &cited, &changed),
+            None
+        );
+        assert_eq!(
+            incremental_scope("labeled", false, false, Some(&s), &cited, &changed),
+            None
+        );
+        assert_eq!(
+            incremental_scope(TRIGGER_PUSH, false, false, None, &cited, &changed),
+            None
+        );
+        let all = since_review(
+            false,
+            &["api/cart.ts", "api/tax.ts", "web/Cart.tsx", "docs/cart.md"],
+        );
+        assert_eq!(
+            incremental_scope(TRIGGER_PUSH, false, false, Some(&all), &[], &changed),
+            None
+        );
+    }
+
+    #[test]
+    fn an_incremental_review_carries_the_findings_and_never_approves_alone() {
+        let s = since_review(false, &["web/Cart.tsx"]);
+        let sec = incremental_section(&s, &["web/Cart.tsx".to_string()]);
+        assert!(sec.contains("`1f2e3d4`") && sec.contains("`web/Cart.tsx`"));
+        assert!(sec.contains("Check every earlier finding"));
+        assert!(sec.contains("reviewed in full before any approval"));
+        assert!(widen_to_full(true, "APPROVE"));
+        assert!(!widen_to_full(true, "REQUEST_CHANGES"));
+        assert!(!widen_to_full(false, "APPROVE"));
+        let msg = crate::models::ReviewMessage {
+            trigger: TRIGGER_PUSH.into(),
+            dedup_key: "head#abc".into(),
+            ..Default::default()
+        };
+        let full = full_review_message(&msg, "abc");
+        assert!(full.full_review);
+        assert_eq!(full.head_sha, "abc");
+        assert_eq!(full.dedup_key, "full#head#abc");
+        // The full review is never incremental again.
+        assert_eq!(
+            incremental_scope(
+                &full.trigger,
+                false,
+                full.full_review,
+                Some(&s),
+                &[],
+                &["web/Cart.tsx".into(), "x".into()]
+            ),
+            None
+        );
+    }
+
     use super::*;
     use serde_json::json;
 

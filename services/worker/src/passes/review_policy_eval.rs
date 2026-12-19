@@ -194,7 +194,7 @@ impl Sim {
     fn begin(&mut self, step: &ReviewStep, group: usize) -> Option<Job> {
         let head = self.head.clone();
         if let policy::Start::ReturnExisting { .. } =
-            policy::start(&step.trigger, &head, "", &self.records)
+            policy::start(&step.trigger, &head, &self.records)
         {
             self.skipped += 1;
             return None;

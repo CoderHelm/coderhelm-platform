@@ -344,11 +344,11 @@ fn a_verdict_another_build_wrote_is_reviewed_again_never_carried() {
     // a deploy never pays for a second review of a reviewed commit (a
     // person's ask does review it).
     assert!(matches!(
-        review_policy::start("push", MERGED, "", &records),
+        review_policy::start("push", MERGED, &records),
         Start::ReturnExisting { .. }
     ));
     assert_eq!(
-        review_policy::start("rerequest", MERGED, "", &records),
+        review_policy::start("rerequest", MERGED, &records),
         Start::Review
     );
     // The old verdict isn't held against the new review of that commit.
@@ -378,7 +378,7 @@ fn a_verdict_another_build_wrote_is_reviewed_again_never_carried() {
     );
     assert!(!review_build::latest_other_build(&fresh));
     assert!(matches!(
-        review_policy::start("push", MERGED, "", &fresh),
+        review_policy::start("push", MERGED, &fresh),
         Start::ReturnExisting { .. }
     ));
     let origin = carry_origin(&fresh, MERGED).expect("origin");

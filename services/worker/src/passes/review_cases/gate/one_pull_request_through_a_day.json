@@ -1,0 +1,25 @@
+{
+  "about": "Invented: the review triggers one person's pull request and one of CoderHelm's own received in a day, as the gateway and the worker sent them. Seconds from the first trigger. Each trigger once had its own dedup key, so each was a paid review.",
+  "person_pr": [
+    {"at": 0, "trigger": "labeled", "head": "a1f00d1", "job": "j1", "expect": "run"},
+    {"at": 1, "trigger": "synchronize", "head": "a1f00d1", "job": "j2", "expect": "same_head"},
+    {"at": 120, "trigger": "synchronize", "head": "b2e11c2", "job": "j3", "expect": "collapse"},
+    {"at": 150, "trigger": "synchronize", "head": "c3d22b3", "job": "j4", "expect": "folded"},
+    {"at": 200, "trigger": "description", "head": "c3d22b3", "job": "j5", "expect": "description"},
+    {"at": 300, "ends": "j1", "head": "a1f00d1"},
+    {"at": 420, "trigger": "sweep", "head": "c3d22b3", "job": "j6", "expect": "folded"},
+    {"at": 600, "trigger": "synchronize", "head": "c3d22b3", "job": "j7", "hop": 1, "expect": "run"},
+    {"at": 610, "trigger": "thread_reply", "head": "c3d22b3", "job": "j8", "person": true, "expect": "run"},
+    {"at": 900, "ends": "j7", "head": "c3d22b3"},
+    {"at": 1700, "trigger": "synchronize", "head": "d4c33a4", "job": "j9", "expect": "run"}
+  ],
+  "own_pr": [
+    {"at": 0, "trigger": "labeled", "head": "e5b44f5", "job": "o1", "run_active": true, "expect": "own_run"},
+    {"at": 30, "trigger": "opened", "head": "e5b44f5", "job": "o2", "run_active": true, "expect": "own_run"},
+    {"at": 90, "trigger": "description", "head": "e5b44f5", "job": "o3", "run_active": true, "expect": "description"},
+    {"at": 400, "trigger": "sweep", "head": "f6a55e6", "job": "o4", "run_active": true, "expect": "own_run"},
+    {"at": 700, "trigger": "run", "head": "f6a55e6", "job": "o5", "run_active": true, "expect": "run"},
+    {"at": 1500, "trigger": "ready_for_review", "head": "f6a55e6", "job": "o6", "run_active": true, "expect": "run"},
+    {"at": 1501, "trigger": "labeled", "head": "f6a55e6", "job": "o7", "run_active": false, "expect": "same_head"}
+  ]
+}

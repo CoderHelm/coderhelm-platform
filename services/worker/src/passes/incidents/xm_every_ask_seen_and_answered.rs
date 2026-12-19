@@ -274,11 +274,11 @@ fn a_persons_reask_is_a_fresh_review_even_when_nothing_changed() {
     // The commit was reviewed and nothing it rests on changed since.
     let done = vec![record(HEAD, "2030-05-02T10:06:00Z")];
     // A person asking, by comment or by GitHub's re-request: a fresh review.
-    assert_eq!(start("reply", HEAD, "", &done), Start::Review);
-    assert_eq!(start("rerequest", HEAD, "", &done), Start::Review);
+    assert_eq!(start("reply", HEAD, &done), Start::Review);
+    assert_eq!(start("rerequest", HEAD, &done), Start::Review);
     // An automatic trigger keeps the cheap path: the verdict stands.
     assert!(matches!(
-        start("synchronize", HEAD, "", &done),
+        start("synchronize", HEAD, &done),
         Start::ReturnExisting { .. }
     ));
     // No path in the review answers a person's ask from the standing

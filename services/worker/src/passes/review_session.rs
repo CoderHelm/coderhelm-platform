@@ -74,8 +74,14 @@ pub(crate) enum NotReviewed<'a> {
     /// The repository's guide pull request (lessons CoderHelm proposed):
     /// the team reviews it, CoderHelm does not review its own lessons.
     GuidePullRequest,
-    /// A description edit this commit was already reviewed with.
-    DescriptionSeen { head: &'a str },
+    /// An edit of the description alone (`review_gate`).
+    DescriptionOnly,
+    /// CoderHelm's own pull request while its run is active: the run's own
+    /// review and proof cover it (`review_gate`).
+    OwnRunActive,
+    /// Folded into the one review queued for the pull request's newest
+    /// commit (`review_gate`).
+    Folded,
     /// The commit already has CoderHelm's verdict.
     AlreadyReviewed { head: &'a str, verdict: &'a str },
     /// Another review of the same commit holds it.
@@ -109,12 +115,17 @@ pub(crate) fn not_reviewed(why: NotReviewed<'_>) -> (&'static str, String) {
             "neutral",
             "CoderHelm's own lessons for the guide file: for the team to review".into(),
         ),
-        NotReviewed::DescriptionSeen { head } => (
+        NotReviewed::DescriptionOnly => (
             "neutral",
-            format!(
-                "Already reviewed with this description at {}",
-                rc::short(head)
-            ),
+            "A description edit: the next review reads it".into(),
+        ),
+        NotReviewed::OwnRunActive => (
+            "neutral",
+            "CoderHelm's run is still active: its own review covers this".into(),
+        ),
+        NotReviewed::Folded => (
+            "neutral",
+            "Folded into the queued review of the newest commit".into(),
         ),
         NotReviewed::AlreadyReviewed { head, verdict } => (
             standing_conclusion(verdict),
@@ -466,9 +477,19 @@ mod tests {
                 "CoderHelm's own push during its run: reviewed when the run finishes",
             ),
             (
-                DescriptionSeen { head: HEAD },
+                DescriptionOnly,
                 "neutral",
-                "Already reviewed with this description at 9fceb02",
+                "A description edit: the next review reads it",
+            ),
+            (
+                OwnRunActive,
+                "neutral",
+                "CoderHelm's run is still active: its own review covers this",
+            ),
+            (
+                Folded,
+                "neutral",
+                "Folded into the queued review of the newest commit",
             ),
             (
                 AlreadyReviewed {
@@ -606,6 +627,9 @@ mod tests {
             },
             NotReviewed::UnchangedSinceApproval { approved: EARLIER },
             NotReviewed::HeldByAnotherReview { head: HEAD },
+            NotReviewed::DescriptionOnly,
+            NotReviewed::OwnRunActive,
+            NotReviewed::Folded,
         ] {
             let gh = FakeChecks::default();
             let id = queued(&gh).await;
