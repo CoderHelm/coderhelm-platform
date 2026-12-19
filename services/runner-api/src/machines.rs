@@ -331,6 +331,16 @@ pub struct Placement {
     pub can_local: bool,
     /// "Run it in the cloud instead" is open to the viewer.
     pub can_cloud: bool,
+    /// A run in CoderHelm's cloud whose coding hasn't started: the viewer
+    /// may move it to one machine they can pick ("Run on", for `kind`).
+    #[serde(default)]
+    pub can_move: bool,
+    /// The kind of work, for the machines the viewer may pick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<crate::team_work::WorkKind>,
+    /// A move to a machine asked and on its way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving: Option<Moving>,
 }
 
 /// `GET /api/runs/{run_id}/local` for a run local runs never touched: not
@@ -755,7 +765,8 @@ pub struct PersonSettings {
     pub code_model: String,
     /// "Run team work here": per machine (device id), the kinds of team
     /// work an admin may route to it (`crate::team_work`). It runs on the
-    /// person's own Claude plan, so it is off unless they turn it on.
+    /// person's own Claude plan, so a machine with nothing saved takes
+    /// none; setup offers every kind, and the person can save fewer or none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub team_work: crate::team_work::Consent,
 }
@@ -1064,6 +1075,10 @@ pub enum Where {
     Cloud,
     /// "Wait for my machine" (assignee only): the fallback waits.
     WaitForMachine,
+    /// One machine of the team, named by `machine` (an admin, or the
+    /// machine's owner where it allows that kind of work): a run in
+    /// CoderHelm's cloud moves there before its coding starts.
+    Machine,
 }
 
 /// Body of `POST /api/runs/{run_id}/local/where`.
@@ -1072,6 +1087,21 @@ pub enum Where {
 pub struct WhereRequest {
     #[serde(rename = "where")]
     pub to: Where,
+    /// With `machine`: the machine's id (its name works too when it is the
+    /// only one of that name the person may pick).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+}
+
+/// A move to a machine asked for a run in CoderHelm's cloud, on its way
+/// (the run page's line until the machine has it or the cloud goes on).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Moving {
+    /// The place in words: "your machine", "Priya's Mac Studio".
+    pub label: String,
+    /// Who asked.
+    pub by_name: String,
 }
 
 /// One round of a run, local or cloud.

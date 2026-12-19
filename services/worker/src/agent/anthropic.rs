@@ -1341,6 +1341,12 @@ pub async fn converse_tool_loop(
                     warn!(tool = %tool_name, "The push gate stopped a write; the agent loop ends");
                     return Err(e);
                 }
+                // The run moved to a machine before its coding started: the
+                // loop ends, and the step stops as for a cancel.
+                Err(e) if common::local_runs::move_run::is_moved(&e.to_string()) => {
+                    info!(tool = %tool_name, "The run moved to a machine; the agent loop ends");
+                    return Err(e);
+                }
                 Err(e) => {
                     warn!(tool = %tool_name, error = %e, duration_ms, "Tool execution failed");
                     // GitHub refusing for a while is not an answer to retry:
