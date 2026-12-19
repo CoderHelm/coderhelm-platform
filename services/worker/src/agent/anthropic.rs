@@ -242,37 +242,84 @@ fn tail_cache(another_turn_may_follow: bool) -> Option<CacheControl> {
 /// writing it again (each pass wrote its own 30k-67k token opener).
 pub const SHARED_PREFIX_END: &str = "\u{1f}";
 
-/// The system blocks of a request: with [`SHARED_PREFIX_END`], the shared
-/// prefix (1-hour cache) and the rest (5-minute cache); without it, one
-/// block cached for five minutes, as before.
-fn system_blocks(system: &str) -> Vec<SystemBlock> {
-    match system.split_once(SHARED_PREFIX_END) {
-        Some((shared, rest)) => {
-            let rest = rest.replace(SHARED_PREFIX_END, "");
-            let mut blocks = vec![SystemBlock::Text {
-                text: shared.to_string(),
-                cache_control: Some(CacheControl::one_hour()),
-            }];
-            if !rest.trim().is_empty() {
-                blocks.push(SystemBlock::Text {
-                    text: rest,
-                    cache_control: Some(CacheControl::five_minutes()),
-                });
-            }
-            blocks
+/// Where a single-shot pass's shared prefix ends: the same split as
+/// [`SHARED_PREFIX_END`], cached for five minutes instead of an hour. A
+/// review, its critic and a reply each finish within minutes and none
+/// resumes after a long wait, so the 1-hour write (2x input instead of
+/// 1.25x) was paid for a read that a 5-minute entry gets as well: reviews of
+/// one repository close together still share it. The 1-hour cache is kept
+/// for agent loops that resume after more than five minutes (the coder and
+/// the fix rounds, across a CI wait).
+pub const SHORT_PREFIX_END: &str = "\u{1e}";
+
+/// How long a prompt's shared prefix (and the tools before it) is cached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrefixLife {
+    /// No shared prefix: one block, five minutes.
+    None,
+    /// [`SHORT_PREFIX_END`]: a single-shot pass.
+    FiveMinutes,
+    /// [`SHARED_PREFIX_END`]: an agent loop that resumes after a long wait.
+    OneHour,
+}
+
+impl PrefixLife {
+    /// The prefix lifetime a system prompt asks for by its marker.
+    pub(crate) fn of(system: &str) -> Self {
+        if system.contains(SHARED_PREFIX_END) {
+            PrefixLife::OneHour
+        } else if system.contains(SHORT_PREFIX_END) {
+            PrefixLife::FiveMinutes
+        } else {
+            PrefixLife::None
         }
-        None => vec![SystemBlock::Text {
-            text: system.to_string(),
-            cache_control: Some(CacheControl::five_minutes()),
-        }],
+    }
+
+    fn shared_cache(self) -> CacheControl {
+        match self {
+            PrefixLife::OneHour => CacheControl::one_hour(),
+            _ => CacheControl::five_minutes(),
+        }
     }
 }
 
+/// The system blocks of a request: with a prefix marker, the shared prefix
+/// (cached for its [`PrefixLife`]) and the rest (5-minute cache); without
+/// one, one block cached for five minutes, as before.
+fn system_blocks(system: &str) -> Vec<SystemBlock> {
+    let life = PrefixLife::of(system);
+    let marker = match life {
+        PrefixLife::OneHour => SHARED_PREFIX_END,
+        PrefixLife::FiveMinutes => SHORT_PREFIX_END,
+        PrefixLife::None => {
+            return vec![SystemBlock::Text {
+                text: system.to_string(),
+                cache_control: Some(CacheControl::five_minutes()),
+            }]
+        }
+    };
+    let (shared, rest) = system.split_once(marker).unwrap_or((system, ""));
+    let rest = rest
+        .replace(SHARED_PREFIX_END, "")
+        .replace(SHORT_PREFIX_END, "");
+    let mut blocks = vec![SystemBlock::Text {
+        text: shared.replace(SHORT_PREFIX_END, ""),
+        cache_control: Some(life.shared_cache()),
+    }];
+    if !rest.trim().is_empty() {
+        blocks.push(SystemBlock::Text {
+            text: rest,
+            cache_control: Some(CacheControl::five_minutes()),
+        });
+    }
+    blocks
+}
+
 /// The tool definitions of a tool loop, the breakpoint on the last one. It
-/// is cached for an hour when the system prompt has a shared prefix (tools
-/// render before the system prompt, so the shared prefix is tools plus that
+/// is cached for as long as the system prompt's shared prefix (tools render
+/// before the system prompt, so the shared prefix is tools plus that
 /// block), else for five minutes.
-fn api_tools(tools: &[ToolDefinition], shared_prefix: bool) -> Vec<ApiTool> {
+fn api_tools(tools: &[ToolDefinition], life: PrefixLife) -> Vec<ApiTool> {
     tools
         .iter()
         .enumerate()
@@ -280,13 +327,7 @@ fn api_tools(tools: &[ToolDefinition], shared_prefix: bool) -> Vec<ApiTool> {
             name: t.name.clone(),
             description: t.description.clone(),
             input_schema: t.input_schema.clone(),
-            cache_control: (i == tools.len() - 1).then(|| {
-                if shared_prefix {
-                    CacheControl::one_hour()
-                } else {
-                    CacheControl::five_minutes()
-                }
-            }),
+            cache_control: (i == tools.len() - 1).then(|| life.shared_cache()),
         })
         .collect()
 }
@@ -824,7 +865,7 @@ pub async fn converse_tool_loop(
     let family = ModelFamily::of(model_id);
     // Cache breakpoint on the last tool: caches the tool definitions, which
     // render before the system prompt.
-    let api_tools = api_tools(tools, system_prompt.contains(SHARED_PREFIX_END));
+    let api_tools = api_tools(tools, PrefixLife::of(system_prompt));
 
     let mut turns: usize = 0;
     let mut deadline_warned = false;
@@ -1619,7 +1660,7 @@ pub(crate) fn shared_prefix_bytes(
         16384,
         system_prompt,
         &messages,
-        &api_tools(tools, system_prompt.contains(SHARED_PREFIX_END)),
+        &api_tools(tools, PrefixLife::of(system_prompt)),
         false,
         None,
     );
@@ -3413,7 +3454,7 @@ mod shared_prefix_tests {
             1024,
             &system,
             &messages,
-            &api_tools(&tools, true),
+            &api_tools(&tools, PrefixLife::OneHour),
             false,
             None,
         );
@@ -3446,7 +3487,7 @@ mod shared_prefix_tests {
             1024,
             "one prompt",
             &messages,
-            &api_tools(&tools, false),
+            &api_tools(&tools, PrefixLife::None),
             false,
             None,
         );
@@ -3499,11 +3540,13 @@ mod shared_prefix_tests {
         );
         let pb = shared_prefix_bytes("claude-opus-5-5", &b, "PR: Add a cache\n(diff b)", &tools);
         assert_eq!(pa, pb, "tools and the repository's prompt are identical");
+        // A review is one pass: its prefix is cached for five minutes, never
+        // written at the 1-hour price.
         assert!(
-            pa.0.contains("\"ttl\":\"1h\""),
-            "the tools are cached for an hour"
+            !pa.0.contains("\"ttl\"") && pa.0.contains("ephemeral"),
+            "the tools are cached for five minutes"
         );
-        assert!(pa.1.contains("\"ttl\":\"1h\""));
+        assert!(!pa.1.contains("\"ttl\"") && pa.1.contains("ephemeral"));
         assert!(pa.1.contains("Every migration is reversible"));
         for part in [pr_a, pr_b, "When done exploring"] {
             assert!(
@@ -3511,7 +3554,7 @@ mod shared_prefix_tests {
                 "{part} is after the shared prefix"
             );
         }
-        assert!(!pa.1.contains(SHARED_PREFIX_END));
+        assert!(!pa.1.contains(SHARED_PREFIX_END) && !pa.1.contains(SHORT_PREFIX_END));
         // The text the model reads is what it read before the split.
         for this_pr in [pr_a, pr_b] {
             let before = review_agent::review_system_prompt(
@@ -3559,6 +3602,35 @@ mod shared_prefix_tests {
         // Joined, the blocks are the prompt as it was before the marker.
         assert_eq!(system_texts(&a).concat(), a.replace(SHARED_PREFIX_END, ""),);
         assert_eq!(a.matches(SHARED_PREFIX_END).count(), 1);
+    }
+
+    /// The cache lifetime of each pass: one hour only for the loops that
+    /// resume after a long wait (the coder, the fix rounds); five minutes for
+    /// single-shot passes (the review, its critic, a reply).
+    #[test]
+    fn each_pass_caches_its_prefix_for_as_long_as_it_is_read() {
+        use crate::passes::{feedback::feedback_system_prompt, review_pr};
+        let review = review_pr::review_instructions_block("repo rules", "this PR");
+        assert_eq!(PrefixLife::of(&review), PrefixLife::FiveMinutes);
+        let fix_round = feedback_system_prompt("acme", "web", "", "", "", "memory");
+        assert_eq!(PrefixLife::of(&fix_round), PrefixLife::OneHour);
+        assert_eq!(PrefixLife::of("a critic's one prompt"), PrefixLife::None);
+        let blocks = |p: &str| serde_json::to_value(system_blocks(p)).unwrap();
+        assert_eq!(
+            blocks(&review)[0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(blocks(&review)[0]["text"], "repo rules");
+        assert_eq!(
+            blocks(&fix_round)[0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        let tools = vec![tool("read_file")];
+        let t = serde_json::to_value(api_tools(&tools, PrefixLife::of(&review))).unwrap();
+        assert_eq!(t[0]["cache_control"], json!({"type": "ephemeral"}));
+        // The coder's loop keeps the hour: it resumes after a CI wait.
+        let src = include_str!("../passes/implement.rs");
+        assert!(src.contains("crate::agent::anthropic::SHARED_PREFIX_END"));
     }
 
     /// The review and feedback passes build their prompts through the

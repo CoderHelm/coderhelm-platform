@@ -12,6 +12,15 @@
 //! the app may not resolve it, the reply says so in one line). A settled
 //! finding while CoderHelm's standing verdict requests changes re-runs the
 //! formal review, so the verdict follows the answer.
+//!
+//! The answer is a light pass ([`answer_light`]): the finding, its thread,
+//! the reply and the code around the finding's line at the head, on the
+//! team's light model with a few read-only lookups. It was once a full
+//! re-read of the pull request (every diff, every tool, the strongest
+//! model) for what is a one-paragraph answer. A reply produces a new
+//! verdict only when it changes a finding (it settles it while the verdict
+//! requests changes); otherwise the standing verdict stays
+//! ([`needs_new_verdict`]).
 
 use crate::clients::github::{BotReviewThread, GitHubClient};
 use crate::models::ReviewMessage;
@@ -361,5 +370,173 @@ mod tests {
         assert!(is_answer_trigger("quote_reply"));
         assert!(!is_answer_trigger("reply"));
         assert!(!is_answer_trigger("label"));
+    }
+}
+
+/// Lines shown on each side of the finding's line in the light answer.
+pub const EXCERPT_RADIUS: u64 = 30;
+
+/// The longest a light answer may look around: a reply is one paragraph.
+pub const LIGHT_MAX_TURNS: usize = 4;
+
+/// The code around `line` of `content`, numbered: what the light answer
+/// reads with the thread. Empty when the file is empty.
+pub fn code_excerpt(content: &str, line: u64) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let line = line.max(1);
+    let from = line.saturating_sub(EXCERPT_RADIUS).max(1);
+    let to = (line + EXCERPT_RADIUS).min(lines.len() as u64);
+    (from..=to)
+        .filter_map(|n| lines.get(n as usize - 1).map(|l| format!("{n:>5}  {l}")))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The light answer's prompt: [`answer_prompt`] and the code around the
+/// finding at this head.
+pub fn light_prompt(asked: &str, path: &str, head: &str, excerpt: &str) -> String {
+    if path.is_empty() || excerpt.is_empty() {
+        return asked.to_string();
+    }
+    format!(
+        "{asked}\n\n## The code at {} (`{path}`)\n```\n{excerpt}\n```",
+        common::review_check::short(head)
+    )
+}
+
+/// Pure: whether a reply to a finding must be followed by a new formal
+/// verdict. Only when it changes a finding: the answer settled it while the
+/// standing verdict requests changes. How the reply reads otherwise never
+/// starts a review by itself.
+pub fn needs_new_verdict(settled: bool, standing_requests_changes: bool) -> bool {
+    settled && standing_requests_changes
+}
+
+/// Answers a person's reply to one of CoderHelm's findings: the light pass.
+/// `asked` is [`answer_prompt`]'s text. Fails only when the model does.
+#[allow(clippy::too_many_arguments)]
+pub async fn answer_light(
+    state: &WorkerState,
+    provider: &crate::agent::provider::ModelProvider,
+    github: &GitHubClient,
+    msg: &ReviewMessage,
+    f: &AnsweredFinding,
+    asked: &str,
+    head: &str,
+    usage: &mut crate::models::TokenUsage,
+) -> Result<String, String> {
+    let (path, line) = f
+        .thread
+        .as_ref()
+        .map(|t| (t.path.clone(), t.line))
+        .unwrap_or_default();
+    let excerpt = if path.is_empty() || head.is_empty() {
+        String::new()
+    } else {
+        match github
+            .read_file(&msg.repo_owner, &msg.repo_name, &path, head)
+            .await
+        {
+            Ok(c) => code_excerpt(&c, line),
+            Err(e) => {
+                warn!(pr = msg.pr_number, path = %path, error = %e, "Light answer: couldn't read the finding's file");
+                String::new()
+            }
+        }
+    };
+    let system = super::review_pr::reply_system_prompt(&msg.repo_owner, &msg.repo_name, "", "", "");
+    let executor = super::review_agent::PrReviewToolExecutor {
+        github,
+        owner: &msg.repo_owner,
+        repo: &msg.repo_name,
+        head_sha: head,
+        state,
+        graph: None,
+        history: None,
+        ops: None,
+        live: None,
+        skills: None,
+        web: None,
+        mcp: None,
+        knowledge: None,
+    };
+    let mut messages = vec![(
+        "user".to_string(),
+        vec![
+            serde_json::json!({"type": "text", "text": light_prompt(asked, &path, head, &excerpt)}),
+        ],
+    )];
+    info!(pr = msg.pr_number, path = %path, "Reviewer: answering a reply to its finding (light pass)");
+    crate::agent::provider::converse(
+        state,
+        provider,
+        common::agent_policy::Agent::Reviewer,
+        provider.primary_model_id(),
+        &system,
+        &mut messages,
+        &super::review_agent::review_tools(),
+        &executor,
+        usage,
+        crate::agent::llm::ConverseOptions {
+            max_turns: LIGHT_MAX_TURNS,
+            max_tokens: 1024,
+            deadline: None,
+            effort: None,
+        },
+        None,
+        None,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod light_tests {
+    use super::*;
+
+    #[test]
+    fn the_excerpt_is_the_code_around_the_finding() {
+        let file: String = (1..=100).map(|n| format!("line {n}\n")).collect();
+        let ex = code_excerpt(&file, 50);
+        assert!(ex.starts_with("   20  line 20"));
+        assert!(ex.ends_with("   80  line 80"));
+        assert_eq!(ex.lines().count(), 61);
+        // Near the ends it stops at the file's edges.
+        assert!(code_excerpt(&file, 2).starts_with("    1  line 1"));
+        assert!(code_excerpt(&file, 99).ends_with("  100  line 100"));
+        assert_eq!(code_excerpt("", 3), "");
+    }
+
+    #[test]
+    fn the_light_prompt_is_the_thread_and_its_code_never_the_diff() {
+        let f = AnsweredFinding {
+            finding: "**Retry loses the order id** when the queue times out.".into(),
+            thread: None,
+        };
+        let asked = answer_prompt(&f, "dana", "The id is re-read from the outbox on retry.");
+        let p = light_prompt(
+            &asked,
+            "src/orders/retry.ts",
+            "4b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c",
+            "   12  const id = outbox.read(orderKey);",
+        );
+        assert!(p.contains("Retry loses the order id"));
+        assert!(p.contains("re-read from the outbox"));
+        assert!(p.contains("## The code at 4b1c2d3 (`src/orders/retry.ts`)"));
+        assert!(p.contains("outbox.read(orderKey)"));
+        assert!(!p.contains("Diff (base...head)"));
+        // No file to show: the thread alone.
+        assert_eq!(light_prompt(&asked, "", "h", ""), asked);
+    }
+
+    #[test]
+    fn a_reply_gives_a_new_verdict_only_when_it_changes_a_finding() {
+        assert!(needs_new_verdict(true, true));
+        assert!(!needs_new_verdict(true, false));
+        assert!(!needs_new_verdict(false, true));
+        assert!(!needs_new_verdict(false, false));
     }
 }

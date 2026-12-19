@@ -22,6 +22,13 @@
 //! status (`review_parts::Checkpoint::reuse_unchanged`): the cost comes down,
 //! the scope does not.
 //!
+//! A push after a request for changes may be reviewed incrementally
+//! (`review_scope::incremental_scope`): the files that moved and every file
+//! an open finding sits on, each as its whole change, so an earlier finding
+//! on a file no later commit touched is still read and still holds. Such a
+//! review never approves: a would-be approval reviews the whole pull
+//! request in full first (`review_scope::widen_to_full`).
+//!
 //! The replay: an invented bookstore's gift-wrap pull request in three
 //! commits. Commit 1 adds the wrap fee and subtracts it from the total (the
 //! bug). Commit 2 prints the receipt without the wrap line. CoderHelm reviews
@@ -174,6 +181,43 @@ fn the_review_after_commit_3_still_blocks_on_commit_1s_bug() {
     assert!(since.contains(&format!("`{RECEIPT}`")) && since.contains(&format!("`{SHELF}`")));
     assert!(!since.contains(WRAP), "{since}");
     assert!(since.contains(review_scope::WHOLE_PR_PASS));
+    // An incremental re-review would read commit 1's file too: its finding
+    // is open. Here that is every file, so the review is a full one.
+    let since_c2 = SinceLastReview {
+        reviewed: C2.into(),
+        approved: false,
+        moved: vec![RECEIPT.into(), SHELF.into()],
+        only_base: false,
+    };
+    let finding_paths: Vec<String> = threads().iter().map(|t| t.path.clone()).collect();
+    assert_eq!(
+        review_scope::incremental_scope(
+            TRIGGER_PUSH,
+            false,
+            false,
+            Some(&since_c2),
+            &finding_paths,
+            &parts
+        ),
+        None
+    );
+    let only_shelf = SinceLastReview {
+        moved: vec![SHELF.into()],
+        ..since_c2
+    };
+    let scope = review_scope::incremental_scope(
+        TRIGGER_PUSH,
+        false,
+        false,
+        Some(&only_shelf),
+        &[WRAP.to_string()],
+        &parts,
+    )
+    .expect("incremental");
+    assert!(
+        scope.contains(&WRAP.to_string()),
+        "an open finding's file is always read"
+    );
 
     // The model checks each earlier finding at this head: the wrap bug is
     // still there, the receipt is fixed.
@@ -286,7 +330,9 @@ fn an_approval_after_a_tiny_final_commit_reflects_the_whole_pr() {
     assert!(!src.contains("rest of the PR was reviewed and approved"));
     assert!(!src.contains("review_agent::format_diff(&own, 40_000)"));
     assert!(src.contains("diff_compare: &compare,"));
-    assert!(src.contains("common::review_parts::Changed::from_compare(&compare)"));
+    assert!(src.contains("common::review_parts::Changed::from_compare(&scoped_compare)"));
+    // An incremental re-review never approves alone.
+    assert!(src.contains("super::review_scope::widen_to_full(incremental.is_some(), verdict)"));
     // A comment-only final commit is no review: the full review's approval
     // is carried as it stands.
     let comment_only = json!({"status": "ahead", "files": [file(SHELF, "modified", "s5",

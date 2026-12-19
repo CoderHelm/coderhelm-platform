@@ -759,6 +759,8 @@ pub(crate) struct LiveJob {
     pub started_at: i64,
     /// What this job showed and decided so far.
     session: std::sync::Mutex<Session>,
+    /// The job holds its pull request's review lease (`review_gate`).
+    leased: std::sync::atomic::AtomicBool,
 }
 
 /// What a job's session knows besides the stored record.
@@ -867,7 +869,40 @@ impl LiveJob {
             id: uuid::Uuid::new_v4().to_string(),
             started_at: chrono::Utc::now().timestamp(),
             session: Default::default(),
+            leased: Default::default(),
         }
+    }
+
+    /// The gate let this job review; `leased` when it holds the pull
+    /// request's lease, which it gives up when it ends.
+    fn hold_lease(&self, leased: bool) {
+        if leased {
+            self.leased
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The job ends: the pull request's lease goes, so the next trigger
+    /// reviews. A review going on from its checkpoint ends the lease its
+    /// first invocation took (same commit).
+    async fn give_up_lease(&self, state: &WorkerState, msg: &ReviewMessage, head: &str) {
+        let resuming = msg.review_checkpoint.is_some() && !head.is_empty();
+        if !self.leased.load(std::sync::atomic::Ordering::Relaxed) && !resuming {
+            return;
+        }
+        use super::review_gate::GateStore;
+        let store = super::review_gate::DynamoGate {
+            dynamo: &state.dynamo,
+            table: &state.config.settings_table_name,
+        };
+        store
+            .give_up(
+                &msg.team_id,
+                &super::review_gate::running_sk(&msg.repo_owner, &msg.repo_name, msg.pr_number),
+                &self.id,
+                if resuming { head } else { "" },
+            )
+            .await;
     }
 
     /// This invocation's budget starts now: `budget` in all, the reading
@@ -1493,7 +1528,21 @@ pub async fn run(
     // What the job spends is added to its session as it ends (the caller
     // holds the tally); what it spent after that, such as a reply posted
     // after the review, is added here.
-    let out = match run_budgeted(state, msg.clone(), &mut reviewed_head, &job).await {
+    let mut first = run_budgeted(state, msg.clone(), &mut reviewed_head, &job).await;
+    // An incremental re-review that would approve: the full review of the
+    // head runs now, in this job, with its own budget.
+    let mut msg = msg;
+    if let Ok(Outcome::Widen { review }) = &first {
+        let full = (**review).clone();
+        first = run_budgeted(state, full.clone(), &mut reviewed_head, &job).await;
+        msg = full;
+    }
+    let out = match first {
+        Ok(Outcome::Widen { .. }) => {
+            job.finished(state, &msg, common::review_live::Finished::Done)
+                .await;
+            Ok(())
+        }
         Ok(Outcome::Done { posted, .. }) => {
             job.finished(state, &msg, common::review_live::Finished::Done)
                 .await;
@@ -1521,9 +1570,9 @@ pub async fn run(
             let mut head = review.head_sha.clone();
             let formal = match run_budgeted(state, (*review).clone(), &mut head, &job).await {
                 Ok(Outcome::Done { posted, .. }) => FormalResult::Posted(posted),
-                Ok(Outcome::ReviewThenReply { .. }) | Ok(Outcome::Skipped { .. }) => {
-                    FormalResult::Posted(None)
-                }
+                Ok(Outcome::ReviewThenReply { .. })
+                | Ok(Outcome::Skipped { .. })
+                | Ok(Outcome::Widen { .. }) => FormalResult::Posted(None),
                 Ok(Outcome::Continue { checkpoint, head }) => {
                     continue_review(state, &review, &head, *checkpoint, &job).await;
                     FormalResult::Continuing
@@ -1546,7 +1595,10 @@ pub async fn run(
         }
         Ok(Outcome::Continue { checkpoint, head }) => {
             continue_review(state, &msg, &head, *checkpoint, &job).await;
-            Ok(())
+            // The review goes on in the next invocation: the lease stays
+            // with it until that one ends.
+            job.add_cost(state, &team_id).await;
+            return Ok(());
         }
         Err(e) => {
             let limit = limit_wait_of(&*e, msg.installation_id);
@@ -1556,6 +1608,7 @@ pub async fn run(
             Ok(())
         }
     };
+    job.give_up_lease(state, &msg, &reviewed_head).await;
     job.add_cost(state, &team_id).await;
     out
 }
@@ -1649,6 +1702,10 @@ pub(crate) enum Outcome {
         checkpoint: Box<common::review_parts::Checkpoint>,
         head: String,
     },
+    /// An incremental re-review found nothing holding the merge: `review`,
+    /// the full review of the same head, runs next in this job
+    /// (`review_scope::widen_to_full`).
+    Widen { review: Box<ReviewMessage> },
 }
 
 /// A reply waiting for the formal review it depends on.
@@ -2313,71 +2370,9 @@ async fn run_once(
         }
     }
 
-    // A review started by a description edit reads the description as it is
-    // now. When later edits left text this commit was already reviewed with
-    // (an edit after the queued review read it queues its own), it doesn't
-    // run again; the text it reviews is marked so the same text isn't.
-    // A review going on from its checkpoint already took these claims in
-    // its first step: they are its own, not another review's.
+    // A review going on from its checkpoint already took its claims in its
+    // first step: they are its own, not another review's.
     let resuming = msg.review_checkpoint.is_some();
-    if msg.trigger == common::review_description::TRIGGER && !resuming {
-        if let Some(fresh) = description_to_mark(&msg, pr_body) {
-            let sk = common::review_description::seen_sk(
-                &msg.repo_owner,
-                &msg.repo_name,
-                msg.pr_number,
-                &head_sha,
-                &fresh,
-            );
-            let claim = common::claim::claim(
-                &state.dynamo,
-                &state.config.settings_table_name,
-                &msg.team_id,
-                &sk,
-                common::review_description::SEEN_TTL_SECS,
-            )
-            .await;
-            if claim == common::claim::Claim::Held {
-                info!(pr = msg.pr_number, head = %head_sha, "Description already reviewed at this commit — not reviewed again");
-                live_job.settle(NotReviewed::DescriptionSeen { head: &head_sha });
-                return Ok(Outcome::Skipped {
-                    reason: "This description was already reviewed at this commit.".into(),
-                });
-            }
-            // A commit gets only so many description reviews, whatever the
-            // edits say: the next push or a re-review ask reviews it again.
-            let mut taken = false;
-            for n in 1..=common::review_description::MAX_PER_HEAD {
-                let slot = common::review_description::cap_sk(
-                    &msg.repo_owner,
-                    &msg.repo_name,
-                    msg.pr_number,
-                    &head_sha,
-                    n,
-                );
-                if common::claim::claim(
-                    &state.dynamo,
-                    &state.config.settings_table_name,
-                    &msg.team_id,
-                    &slot,
-                    common::review_description::SEEN_TTL_SECS,
-                )
-                .await
-                    != common::claim::Claim::Held
-                {
-                    taken = true;
-                    break;
-                }
-            }
-            if !taken {
-                info!(pr = msg.pr_number, head = %head_sha, "Description reviews of this commit are used up — not reviewed again");
-                live_job.settle(NotReviewed::DescriptionSeen { head: &head_sha });
-                return Ok(Outcome::Skipped {
-                    reason: "This commit has had its description reviews; a push or a re-review ask reviews it again.".into(),
-                });
-            }
-        }
-    }
 
     // One review per head commit: a push, label or ready event for a commit
     // CoderHelm already reviewed returns that verdict, with no model work.
@@ -2386,12 +2381,9 @@ async fn run_once(
         super::review_sweep::review_records(state, &msg.team_id, &repo_slug, msg.pr_number, 10)
             .await;
     if msg.question.is_none() {
-        if let super::review_policy::Start::ReturnExisting { verdict } = super::review_policy::start(
-            &msg.trigger,
-            &head_sha,
-            &super::review_fingerprint::description_part(pr_body),
-            &records,
-        ) {
+        if let super::review_policy::Start::ReturnExisting { verdict } =
+            super::review_policy::start(&msg.trigger, &head_sha, &records)
+        {
             info!(pr = msg.pr_number, head = %head_sha, trigger = %msg.trigger, verdict = %verdict, "Commit already reviewed — its verdict stands, not reviewed again");
             live_job.settle(NotReviewed::AlreadyReviewed {
                 head: &head_sha,
@@ -2404,15 +2396,81 @@ async fn run_once(
                 ),
             });
         }
-        if super::review_policy::start(
-            &msg.trigger,
-            &head_sha,
-            &super::review_fingerprint::description_part(pr_body),
-            &records,
-        ) == super::review_policy::Start::DescriptionChanged
-        {
-            info!(pr = msg.pr_number, head = %head_sha, trigger = %msg.trigger, "Commit already reviewed, but its description changed — reviewed as a description edit");
-            msg.trigger = common::review_description::TRIGGER.to_string();
+    }
+
+    // One review of a pull request at a time and never two of one commit; a
+    // burst of triggers folds into one review of the newest commit; nothing
+    // on CoderHelm's own pull request while its run is active; nothing for a
+    // description edit alone (`review_gate`).
+    if msg.question.is_none() {
+        let own_run_active = match &own_run {
+            Some(run_id) if msg.trigger != super::review_scope::TRIGGER_PUSH => {
+                own_run_in_flight(state, &msg.team_id, run_id).await
+            }
+            _ => false,
+        };
+        let gate_job = super::review_gate::Job {
+            team: &msg.team_id,
+            owner: &msg.repo_owner,
+            name: &msg.repo_name,
+            pr: msg.pr_number,
+            head: &head_sha,
+            trigger: &msg.trigger,
+            dedup_key: &msg.dedup_key,
+            job_id: &live_job.id,
+            person_ask: person_asked(&msg),
+            resuming,
+            own_run_active,
+        };
+        let store = super::review_gate::DynamoGate {
+            dynamo: &state.dynamo,
+            table: &state.config.settings_table_name,
+        };
+        let now = chrono::Utc::now().timestamp();
+        match super::review_gate::admit(&store, &gate_job, now).await {
+            super::review_gate::Admission::Run { leased } => {
+                live_job.hold_lease(leased);
+            }
+            super::review_gate::Admission::Skip(why) => {
+                let reason = why.reason();
+                info!(pr = msg.pr_number, head = %head_sha, trigger = %msg.trigger, why = ?why, "Review gate: not reviewed");
+                live_job.settle(match &why {
+                    super::review_gate::Skip::DescriptionOnly => NotReviewed::DescriptionOnly,
+                    super::review_gate::Skip::OwnRunActive => NotReviewed::OwnRunActive,
+                    super::review_gate::Skip::SameHeadRunning { .. } => {
+                        NotReviewed::HeldByAnotherReview { head: &head_sha }
+                    }
+                    super::review_gate::Skip::Folded => NotReviewed::Folded,
+                });
+                return Ok(Outcome::Skipped { reason });
+            }
+            super::review_gate::Admission::Collapse { delay_secs, hop } => {
+                let next = super::review_gate::collapsed_message(&msg, hop, now);
+                if enqueue_review(state, &next, delay_secs).await {
+                    note_queued(state, &next, delay_secs).await;
+                    info!(pr = msg.pr_number, head = %head_sha, trigger = %msg.trigger, delay_secs, hop, "Review gate: folded into one review of the newest commit");
+                    live_job.settle(NotReviewed::Folded);
+                    return Ok(Outcome::Skipped {
+                        reason: super::review_gate::Skip::Folded.reason(),
+                    });
+                }
+                // Not queued: this job reviews now, as before.
+                use super::review_gate::GateStore;
+                store
+                    .release(
+                        &msg.team_id,
+                        &super::review_gate::pending_sk(
+                            &msg.repo_owner,
+                            &msg.repo_name,
+                            msg.pr_number,
+                        ),
+                    )
+                    .await;
+                warn!(
+                    pr = msg.pr_number,
+                    "Review gate: the folded review couldn't be queued; reviewing now"
+                );
+            }
         }
     }
 
@@ -2665,204 +2723,218 @@ async fn run_once(
             None => question.clone(),
         };
         let question = &asked;
-        let review_section = super::review_thread_reply::review_section(&records, &head_sha);
-        let prompt = format!(
+        // A reply to one of CoderHelm's findings: the light pass, the thread
+        // and the code around it (`review_thread_reply::answer_light`), never
+        // a full re-read of the pull request.
+        let (answer, skills) = if let Some(f) = &answered {
+            (
+                super::review_thread_reply::answer_light(
+                    state, &provider, &github, &msg, f, question, &head_sha, &mut usage,
+                )
+                .await,
+                None,
+            )
+        } else {
+            let review_section = super::review_thread_reply::review_section(&records, &head_sha);
+            let prompt = format!(
             "PR #{}: {title}\n\n{pr_body}{earlier_section}{review_section}\n\n## Question from a reviewer\n{question}\n\n## Diff (base...head)\n{diff}",
             msg.pr_number,
         );
-        // The same read-only tools a review has, so an answer rests on the code
-        // instead of on what the diff happens to show.
-        let live = super::live_sources::LiveSources::load(
-            state,
-            super::live_sources::Role::Reviewer,
-            &msg.team_id,
-            &format!("{}/{}", msg.repo_owner, msg.repo_name),
-            msg.pr_number,
-        )
-        .await;
-        let system = match &live {
-            Some(l) => format!("{system}{}", l.prompt_section()),
-            None => system,
-        };
-        let mcp = super::remote_mcp::RemoteMcp::load(
-            state,
-            &msg.team_id,
-            None,
-            format!(
-                "reviewer, {}/{}#{}",
-                msg.repo_owner, msg.repo_name, msg.pr_number
-            ),
-        )
-        .await;
-        let system = match &mcp {
-            Some(m) => format!("{system}{}", m.prompt_section()),
-            None => system,
-        };
-        let history = super::github_history::GithubHistory::new(
-            &msg.team_id,
-            &format!("{}/{}", msg.repo_owner, msg.repo_name),
-            super::plan::fetch_team_repos(state, &msg.team_id).await,
-            "reviewer",
-            msg.pr_number,
-        );
-        let system = format!(
-            "{system}{}{}",
-            super::github_history::prompt_line(),
-            common::host_steps::section(
-                &super::review_agent::REVIEW_READERS,
-                &super::skill_run::standard_caps(),
+            // The same read-only tools a review has, so an answer rests on the code
+            // instead of on what the diff happens to show.
+            let live = super::live_sources::LiveSources::load(
+                state,
+                super::live_sources::Role::Reviewer,
+                &msg.team_id,
+                &format!("{}/{}", msg.repo_owner, msg.repo_name),
+                msg.pr_number,
             )
-        );
-        // Reviewing CoderHelm's own pull request: a refused AWS read is the
-        // run's, asked with a grant button like the other steps'.
-        let ops = super::ops_tools::OpsTools::load(
-            state,
-            &msg.team_id,
-            &format!("{}/{}", msg.repo_owner, msg.repo_name),
-            "reviewer",
-            msg.pr_number,
-        )
-        .await
-        .map(|o| match &own_run {
-            Some(run_id) => o.with_run(
-                run_id,
+            .await;
+            let system = match &live {
+                Some(l) => format!("{system}{}", l.prompt_section()),
+                None => system,
+            };
+            let mcp = super::remote_mcp::RemoteMcp::load(
+                state,
+                &msg.team_id,
+                None,
+                format!(
+                    "reviewer, {}/{}#{}",
+                    msg.repo_owner, msg.repo_name, msg.pr_number
+                ),
+            )
+            .await;
+            let system = match &mcp {
+                Some(m) => format!("{system}{}", m.prompt_section()),
+                None => system,
+            };
+            let history = super::github_history::GithubHistory::new(
+                &msg.team_id,
+                &format!("{}/{}", msg.repo_owner, msg.repo_name),
+                super::plan::fetch_team_repos(state, &msg.team_id).await,
+                "reviewer",
+                msg.pr_number,
+            );
+            let system = format!(
+                "{system}{}{}",
+                super::github_history::prompt_line(),
+                common::host_steps::section(
+                    &super::review_agent::REVIEW_READERS,
+                    &super::skill_run::standard_caps(),
+                )
+            );
+            // Reviewing CoderHelm's own pull request: a refused AWS read is the
+            // run's, asked with a grant button like the other steps'.
+            let ops = super::ops_tools::OpsTools::load(
+                state,
+                &msg.team_id,
+                &format!("{}/{}", msg.repo_owner, msg.repo_name),
+                "reviewer",
+                msg.pr_number,
+            )
+            .await
+            .map(|o| match &own_run {
+                Some(run_id) => o.with_run(
+                    run_id,
+                    format!("{}/{}#{}", msg.repo_owner, msg.repo_name, msg.pr_number),
+                ),
+                None => o,
+            });
+            let system = match &ops {
+                Some(o) => format!("{system}{}", o.prompt_section()),
+                None => system,
+            };
+            let skills = super::skills::TeamSkills::load(
+                state,
+                &msg.team_id,
+                super::skills::Reader::Reviewer,
                 format!("{}/{}#{}", msg.repo_owner, msg.repo_name, msg.pr_number),
-            ),
-            None => o,
-        });
-        let system = match &ops {
-            Some(o) => format!("{system}{}", o.prompt_section()),
-            None => system,
-        };
-        let skills = super::skills::TeamSkills::load(
-            state,
-            &msg.team_id,
-            super::skills::Reader::Reviewer,
-            format!("{}/{}#{}", msg.repo_owner, msg.repo_name, msg.pr_number),
-            super::skills::Work::new(
-                format!("{}/{}", msg.repo_owner, msg.repo_name),
-                // An answer to a question is a reply about the code.
-                &["reviewer", "replies"],
-                changed_files(&compare).into_iter().collect(),
-            ),
-        )
-        .await
-        .map(|s| {
-            s.with_task(&format!(
-                "Answering a question on the pull request: {question}"
-            ))
-        });
-        let system = match &skills {
-            Some(s) => {
-                s.record_applied(state).await;
-                format!("{system}{}", s.prompt_section())
-            }
-            None => system,
-        };
-        let web = super::web_check::WebCheck::load(
-            state,
-            &msg.team_id,
-            &format!("{}/{}", msg.repo_owner, msg.repo_name),
-            "reviewer",
-            msg.pr_number,
-            &format!("{pr_body}\n{question}"),
-        )
-        .await;
-        let system = format!("{system}{}", web.prompt_section());
-        // Every repository of the installation, never this one alone.
-        let graphs = super::code_graph::RepoGraphs::load(
-            state,
-            &msg.team_id,
-            msg.installation_id,
-            &format!("{}/{}", msg.repo_owner, msg.repo_name),
-            super::plan::fetch_team_repos(state, &msg.team_id).await,
-            "reviewer",
-            msg.pr_number,
-        )
-        .await
-        .load_map(state)
-        .await;
-        let graph_tools = graphs.tools();
-        let system = if graphs.has_graph_tools() {
-            format!(
-                "{system}{}",
-                super::code_graph::prompt_line(super::code_graph::Role::Reviewer)
+                super::skills::Work::new(
+                    format!("{}/{}", msg.repo_owner, msg.repo_name),
+                    // An answer to a question is a reply about the code.
+                    &["reviewer", "replies"],
+                    changed_files(&compare).into_iter().collect(),
+                ),
             )
-        } else {
-            system
+            .await
+            .map(|s| {
+                s.with_task(&format!(
+                    "Answering a question on the pull request: {question}"
+                ))
+            });
+            let system = match &skills {
+                Some(s) => {
+                    s.record_applied(state).await;
+                    format!("{system}{}", s.prompt_section())
+                }
+                None => system,
+            };
+            let web = super::web_check::WebCheck::load(
+                state,
+                &msg.team_id,
+                &format!("{}/{}", msg.repo_owner, msg.repo_name),
+                "reviewer",
+                msg.pr_number,
+                &format!("{pr_body}\n{question}"),
+            )
+            .await;
+            let system = format!("{system}{}", web.prompt_section());
+            // Every repository of the installation, never this one alone.
+            let graphs = super::code_graph::RepoGraphs::load(
+                state,
+                &msg.team_id,
+                msg.installation_id,
+                &format!("{}/{}", msg.repo_owner, msg.repo_name),
+                super::plan::fetch_team_repos(state, &msg.team_id).await,
+                "reviewer",
+                msg.pr_number,
+            )
+            .await
+            .load_map(state)
+            .await;
+            let graph_tools = graphs.tools();
+            let system = if graphs.has_graph_tools() {
+                format!(
+                    "{system}{}",
+                    super::code_graph::prompt_line(super::code_graph::Role::Reviewer)
+                )
+            } else {
+                system
+            };
+            let system = match graphs.map() {
+                Some(m) => format!(
+                    "{system}{}",
+                    m.prompt_line(super::code_graph::Role::Reviewer)
+                ),
+                None => system,
+            };
+            let knowledge =
+                super::knowledge::KnowledgeTools::load(state, &msg.team_id, "reviewer", None).await;
+            let system = match &knowledge {
+                Some(k) => format!("{system}{}", k.prompt_section()),
+                None => system,
+            };
+            let executor = review_agent::PrReviewToolExecutor {
+                github: &github,
+                owner: &msg.repo_owner,
+                repo: &msg.repo_name,
+                head_sha: &head_sha,
+                state,
+                graph: Some(&graphs),
+                history: Some(&history),
+                ops: ops.as_ref(),
+                live: live.as_ref(),
+                skills: skills.as_ref(),
+                web: Some(&web),
+                mcp: mcp.as_ref(),
+                knowledge: knowledge.as_ref(),
+            };
+            let mut tools = review_agent::review_tools();
+            if let Some(k) = &knowledge {
+                tools.extend(k.tools());
+            }
+            tools.push(super::github_history::tool());
+            tools.push(super::web_check::tool());
+            tools.extend(graph_tools);
+            if let Some(o) = &ops {
+                tools.extend(o.tools());
+            }
+            if let Some(l) = &live {
+                tools.extend(l.tools());
+            }
+            if let Some(m) = &mcp {
+                tools.extend(m.tools());
+            }
+            if let Some(s) = &skills {
+                tools.extend(s.tools());
+                s.offer(&tools);
+            }
+            let mut messages = vec![(
+                "user".to_string(),
+                vec![serde_json::json!({"type": "text", "text": prompt})],
+            )];
+            let answer = provider::converse(
+                state,
+                &provider,
+                common::agent_policy::Agent::Reviewer,
+                provider.heavy_model_id(),
+                &system,
+                &mut messages,
+                &tools,
+                &executor,
+                &mut usage,
+                crate::agent::llm::ConverseOptions {
+                    max_turns: 12,
+                    max_tokens: 2048,
+                    deadline: None,
+                    effort: None,
+                },
+                None,
+                None,
+            )
+            .await;
+            (answer.map_err(|e| e.to_string()), skills)
         };
-        let system = match graphs.map() {
-            Some(m) => format!(
-                "{system}{}",
-                m.prompt_line(super::code_graph::Role::Reviewer)
-            ),
-            None => system,
-        };
-        let knowledge =
-            super::knowledge::KnowledgeTools::load(state, &msg.team_id, "reviewer", None).await;
-        let system = match &knowledge {
-            Some(k) => format!("{system}{}", k.prompt_section()),
-            None => system,
-        };
-        let executor = review_agent::PrReviewToolExecutor {
-            github: &github,
-            owner: &msg.repo_owner,
-            repo: &msg.repo_name,
-            head_sha: &head_sha,
-            state,
-            graph: Some(&graphs),
-            history: Some(&history),
-            ops: ops.as_ref(),
-            live: live.as_ref(),
-            skills: skills.as_ref(),
-            web: Some(&web),
-            mcp: mcp.as_ref(),
-            knowledge: knowledge.as_ref(),
-        };
-        let mut tools = review_agent::review_tools();
-        if let Some(k) = &knowledge {
-            tools.extend(k.tools());
-        }
-        tools.push(super::github_history::tool());
-        tools.push(super::web_check::tool());
-        tools.extend(graph_tools);
-        if let Some(o) = &ops {
-            tools.extend(o.tools());
-        }
-        if let Some(l) = &live {
-            tools.extend(l.tools());
-        }
-        if let Some(m) = &mcp {
-            tools.extend(m.tools());
-        }
-        if let Some(s) = &skills {
-            tools.extend(s.tools());
-            s.offer(&tools);
-        }
-        let mut messages = vec![(
-            "user".to_string(),
-            vec![serde_json::json!({"type": "text", "text": prompt})],
-        )];
-        let answer = provider::converse(
-            state,
-            &provider,
-            common::agent_policy::Agent::Reviewer,
-            provider.heavy_model_id(),
-            &system,
-            &mut messages,
-            &tools,
-            &executor,
-            &mut usage,
-            crate::agent::llm::ConverseOptions {
-                max_turns: 12,
-                max_tokens: 2048,
-                deadline: None,
-                effort: None,
-            },
-            None,
-            None,
-        )
-        .await;
         if let Some(s) = &skills {
             s.drain_usage_into(&mut usage);
         }
@@ -2900,7 +2972,13 @@ async fn run_once(
         // A reading of a comment never adds or clears a block by itself:
         // the formal review does, after a reply that clears a block or
         // something other than people's words changed.
-        let more_than_words = match conclusion.as_ref().map(|c| c.verdict_change) {
+        // A reply to a finding gives a new verdict only when it changes the
+        // finding (below); how it reads otherwise never reviews again.
+        let more_than_words = match conclusion
+            .as_ref()
+            .filter(|_| answered.is_none())
+            .map(|c| c.verdict_change)
+        {
             // A reply that clears a block always runs the formal review: it
             // re-judges every finding the reply answers with the reply in
             // front of it, so a required rule is never immune to a person's
@@ -2935,6 +3013,9 @@ async fn run_once(
         let mut settle_reason = String::new();
         if let Some(f) = &answered {
             let settled = conclusion.as_ref().is_some_and(|c| c.settles_finding);
+            if decision == Some(super::review_verdict::Decision::Review) {
+                decision = None;
+            }
             let mut resolved = f.thread.as_ref().is_some_and(|t| t.resolved);
             if settled {
                 // A finding a person's reasoned answer settled is a
@@ -2972,7 +3053,7 @@ async fn run_once(
                 let holds = standing
                     .as_ref()
                     .is_some_and(|s| s.verdict == "REQUEST_CHANGES");
-                if holds && decision != Some(super::review_verdict::Decision::Review) {
+                if super::review_thread_reply::needs_new_verdict(settled, holds) {
                     decision = Some(super::review_verdict::Decision::Review);
                     settle_reason =
                         "A person's answer settled a finding while the review requested changes."
@@ -3148,7 +3229,7 @@ async fn run_once(
     // onto it), is not reviewed at all and that full review's approval
     // stands. Any other push is reviewed in full, with what moved since the
     // previous review named as a highlight, never as the scope.
-    let review_diff = diff.clone();
+    let mut review_diff = diff.clone();
     // The PR's own change is the one CoderHelm reviewed: every commit since
     // brought in only the base branch (merges of work already merged there,
     // or a rebase onto it).
@@ -3806,7 +3887,34 @@ async fn run_once(
         super::review_policy::prompt_section(same_head_before.as_ref(), &review_round);
     // What changed since the previous review is a highlight; the PR's
     // commits, all of them, are what the overview describes.
-    let since_context = super::review_scope::since_last_review_section(since_last.as_ref());
+    // A push after a review that didn't approve: the files that moved
+    // since, and the ones the open findings sit on, with those findings
+    // carried in (`review_scope::incremental_scope`). It never approves
+    // alone: a would-be approval is reviewed in full first.
+    let incremental = super::review_scope::incremental_scope(
+        &msg.trigger,
+        msg.question.is_some(),
+        msg.full_review,
+        since_last.as_ref(),
+        &prior_threads
+            .iter()
+            .map(|t| t.path.clone())
+            .collect::<Vec<_>>(),
+        &super::review_scope::compare_paths(&compare),
+    );
+    let scoped_compare = match &incremental {
+        Some(scope) => {
+            info!(pr = msg.pr_number, head = %head_sha, files = scope.len(), "Incremental re-review: the files changed since the last review and those its findings sit on");
+            let scoped = compare_of(&compare, scope);
+            review_diff = review_agent::format_diff(&scoped, 40_000);
+            scoped
+        }
+        None => compare.clone(),
+    };
+    let since_context = match (&incremental, since_last.as_ref()) {
+        (Some(scope), Some(since)) => super::review_scope::incremental_section(since, scope),
+        _ => super::review_scope::since_last_review_section(since_last.as_ref()),
+    };
     let commits_context = super::review_scope::commits_section(&compare);
     let prior_context = format!(
         "{prior_context}{label_context}{tests_context}{reconcile_context}{history_context}{commits_context}{since_context}"
@@ -3945,7 +4053,7 @@ async fn run_once(
     // that fits one pass is read in one, as always; a larger one in parts,
     // across as many invocations as it needs, from the checkpoint the job
     // carries. One review and one verdict come out of it either way.
-    let part_files = common::review_parts::Changed::from_compare(&compare);
+    let part_files = common::review_parts::Changed::from_compare(&scoped_compare);
     // The changed files CoderHelm's open findings stand on: whichever part
     // checks a finding again sees them, whatever files it reads itself.
     let changed_now: Vec<String> = part_files.iter().map(|f| f.path.clone()).collect();
@@ -5016,6 +5124,22 @@ async fn run_once(
         review_judged = Some(judged);
     }
     let verdict = final_verdict.event();
+    // An incremental re-review never approves alone: the whole pull request
+    // is reviewed in full, in this job, before the approval is posted.
+    if super::review_scope::widen_to_full(incremental.is_some(), verdict) {
+        info!(pr = msg.pr_number, head = %head_sha, "Incremental re-review found nothing holding the merge — the whole pull request is reviewed in full before approving");
+        live_job
+            .step(
+                state,
+                &msg,
+                "Nothing holds the merge in what changed: reviewing the whole pull request before approving",
+                "",
+            )
+            .await;
+        return Ok(Outcome::Widen {
+            review: Box::new(super::review_scope::full_review_message(&msg, &head_sha)),
+        });
+    }
     // What the review says never contradicts what it decided.
     let (said, contradicted) = super::review_standards::reconcile_summary(verdict, &output.summary);
     for s in &contradicted {
@@ -6252,7 +6376,7 @@ pub async fn review_for_run(
             job.finished(state, &msg, Finished::Done).await;
             run_review
         }
-        Ok(Ok(Outcome::ReviewThenReply { .. })) => {
+        Ok(Ok(Outcome::ReviewThenReply { .. } | Outcome::Widen { .. })) => {
             settle_job_claim(state, &msg, true).await;
             job.finished(state, &msg, Finished::Done).await;
             None
@@ -6917,7 +7041,10 @@ fn stopped_at_budget(
 pub(crate) fn keeps_job_claim<E>(out: &Result<Outcome, E>) -> bool {
     matches!(
         out,
-        Ok(Outcome::Done { .. } | Outcome::ReviewThenReply { .. } | Outcome::Continue { .. })
+        Ok(Outcome::Done { .. }
+            | Outcome::ReviewThenReply { .. }
+            | Outcome::Continue { .. }
+            | Outcome::Widen { .. })
     )
 }
 
@@ -7036,12 +7163,14 @@ async fn feed_review_back_to_run(state: &WorkerState, msg: &ReviewMessage, revie
 /// prompt variant, the memories recalled for it). The text is the two joined,
 /// unchanged; the marker between them lets the reviewer's system prompt be
 /// sent as two blocks, so the repository's part (with the tools before it) is
-/// cached once and read by the next review of any pull request in the
-/// repository instead of written again with every review.
+/// cached once and read by the next review of a pull request in the
+/// repository instead of written again with every review. A review is one
+/// pass, so the cache lasts five minutes
+/// (`crate::agent::anthropic::SHORT_PREFIX_END`), never an hour.
 pub(crate) fn review_instructions_block(repo_wide: &str, this_pr: &str) -> String {
     format!(
         "{repo_wide}{}{this_pr}",
-        crate::agent::anthropic::SHARED_PREFIX_END
+        crate::agent::anthropic::SHORT_PREFIX_END
     )
 }
 
@@ -7368,6 +7497,40 @@ pub(crate) async fn lookup_run_by_pr(
         .await
         .ok()
         .flatten()
+}
+
+/// A person asked for this job: a question, a reply, a re-review ask or
+/// the re-request button. The gate never folds or skips it for another
+/// review (`review_gate`); a person's ask has its own wait
+/// (`review_policy::deferred_ask`).
+pub(crate) fn person_asked(msg: &ReviewMessage) -> bool {
+    msg.question.is_some()
+        || !msg.requested_by.is_empty()
+        || matches!(msg.trigger.as_str(), "reply" | "rerequest")
+}
+
+/// Whether the run that owns CoderHelm's pull request is still in flight
+/// (`common::run_status::IN_FLIGHT`): its own review and proof cover the
+/// pull request until it hands it over. Unreadable: not in flight.
+async fn own_run_in_flight(state: &WorkerState, team_id: &str, run_id: &str) -> bool {
+    let item = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .projection_expression("#s")
+        .expression_attribute_names("#s", "status")
+        .send()
+        .await;
+    item.ok()
+        .and_then(|i| {
+            i.item()
+                .and_then(|i| i.get("status"))
+                .and_then(|v| v.as_s().ok())
+                .cloned()
+        })
+        .is_some_and(|s| common::run_status::IN_FLIGHT.contains(&s.as_str()))
 }
 
 /// Why a push to CoderHelm's own PR isn't reviewed now, when it isn't: the
@@ -8857,17 +9020,6 @@ fn moved_on(msg: &ReviewMessage, reviewed_head: &str, latest_head: &str) -> bool
 /// was enqueued for; that commit's own review covers the latest code. Reviews
 /// that answer a question, or that resolve the head themselves (empty
 /// head_sha), always speak.
-/// For a review started by a description edit: the hash of the description
-/// the review reads, when it isn't the one the edit's webhook carried (that
-/// one the gateway already marked). `None` for every other trigger.
-fn description_to_mark(msg: &ReviewMessage, pr_body: &str) -> Option<String> {
-    if msg.trigger != common::review_description::TRIGGER {
-        return None;
-    }
-    let fresh = common::review_description::body_hash(pr_body);
-    (msg.description_hash.as_deref() != Some(fresh.as_str())).then_some(fresh)
-}
-
 fn superseded(msg: &ReviewMessage, current_head: &str) -> bool {
     msg.question.is_none()
         && !msg.head_sha.is_empty()
@@ -8901,7 +9053,7 @@ mod overview_tests {
 
 #[cfg(test)]
 mod superseded_tests {
-    use super::{description_to_mark, moved_on, superseded};
+    use super::{moved_on, superseded};
     use crate::models::ReviewMessage;
 
     fn msg(head: &str, question: Option<&str>) -> ReviewMessage {
@@ -8931,27 +9083,6 @@ mod superseded_tests {
             ack: None,
             review_checkpoint: None,
         }
-    }
-
-    #[test]
-    fn a_description_review_marks_the_text_it_reads_when_it_is_newer() {
-        use common::review_description::{body_hash, TRIGGER};
-        let mut m = msg("cc15ab8", None);
-        m.trigger = TRIGGER.into();
-        m.description_hash = Some(body_hash("ran it on a restore: 4,210 rows"));
-        // The text the webhook carried: the gateway already marked it.
-        assert_eq!(
-            description_to_mark(&m, "ran it on a restore:  4,210 rows"),
-            None
-        );
-        // A later edit: the review reads and marks that text.
-        assert_eq!(
-            description_to_mark(&m, "ran it on a restore: 4,210 rows, 0 errors"),
-            Some(body_hash("ran it on a restore: 4,210 rows, 0 errors"))
-        );
-        // Other triggers never mark a description.
-        m.trigger = "synchronize".into();
-        assert_eq!(description_to_mark(&m, "anything"), None);
     }
 
     #[test]
