@@ -567,6 +567,31 @@ pub async fn worked<F: std::future::Future>(
     }
     let allowance = Arc::new(allowance);
     let team = team_of(message);
+    // The coding work of a run reads the messages people send it while it
+    // works (`common::steer`): its tool loops look before each turn.
+    let watch = team
+        .as_deref()
+        .filter(|_| {
+            matches!(
+                message,
+                WorkerMessage::Ticket(_) | WorkerMessage::Feedback(_) | WorkerMessage::Resume(_)
+            )
+        })
+        .map(|t| {
+            Arc::new(common::steer::Watch::new(Arc::new(
+                common::steer::RunInbox {
+                    dynamo: state.dynamo.clone(),
+                    table: state.config.runs_table_name.clone(),
+                    team: t.to_string(),
+                },
+            )))
+        });
+    let fut = async move {
+        match watch {
+            Some(w) => common::steer::with_watch(w, fut).await,
+            None => fut.await,
+        }
+    };
     let out = common::usage::with_run_allowance(allowance.clone(), async {
         // The run's earned budget holds the message's calls (a run that has
         // none, or that has not written its record yet, binds it when its

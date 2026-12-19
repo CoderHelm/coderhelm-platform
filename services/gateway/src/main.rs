@@ -573,6 +573,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         )
         .route("/runs/:run_id/retry", post(routes::api::retry_run))
         .route("/runs/:run_id/answer", post(routes::run_answer::answer_run))
+        .route(
+            "/runs/:run_id/messages",
+            get(routes::run_messages::get_messages).post(routes::run_messages::post_message),
+        )
         .route("/runs/:run_id/reset", post(routes::api::reset_and_rerun))
         .route("/runs/:run_id/re-review", post(routes::api::re_review_run))
         .route("/runs/:run_id/cancel", post(routes::api::cancel_run))
@@ -2612,6 +2616,16 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/runs/:run_id/handed",
             post(routes::local_runs::handed::handed),
+        )
+        .route("/team-runs", get(routes::local_runs::steer::team_runs))
+        .route("/runs/:run_id/say", post(routes::local_runs::steer::say))
+        .route(
+            "/runs/:run_id/conversation",
+            get(routes::local_runs::steer::conversation),
+        )
+        .route(
+            "/runs/:run_id/steer",
+            post(routes::local_runs::steer::taken),
         )
         .route("/signout", post(routes::local_runs::runner::signout))
         // The runner's install script, for a self-hosted install's one-line
