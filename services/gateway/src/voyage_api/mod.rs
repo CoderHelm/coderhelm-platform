@@ -974,18 +974,19 @@ pub async fn edit(
             }
         }
     }
-    // Items given to someone: their tickets name the new assignee too.
-    let given: Vec<&Item> = v
-        .items
-        .iter()
-        .filter(|i| {
-            decisions
-                .iter()
-                .any(|(k, _, a)| *k == DecisionKind::Assignment && a.contains(&i.id))
-        })
-        .collect();
-    if !planning && !given.is_empty() {
+    // Items given to someone (or to no one): their tickets name the new
+    // assignee too, while planning as well, once the item has a ticket (a
+    // voyage brought in from a Jira epic plans with real tickets).
+    let given = edits::reassigned(&before, &v, &decisions);
+    if !given.is_empty() {
         notes.extend(tickets::push_assignees(state, claims, &given, &logins).await);
+    }
+    // "Starts after" rules between items with Jira tickets: a "Blocks" link
+    // there too. A link Jira doesn't take never undoes the rule here.
+    let changes = edits::rule_links(&before, &v, &ops);
+    if !changes.is_empty() {
+        let ctx = tickets::ctx_for(state, claims).await;
+        notes.extend(tickets::write_rule_links(&ctx, &changes).await);
     }
     for (kind, text, affects) in decisions {
         if kind == DecisionKind::Assignment {

@@ -27,7 +27,10 @@
 //! never run: CoderHelm writes the brief and tracks their pull request.
 //!
 //! Priority: a higher voyage gets free team slots first; inside a voyage,
-//! the longest chain first, then milestone order, then the item's place.
+//! milestone order, then a person's order inside the milestone (the item's
+//! place, set by dragging it); among items in the same place, the longest
+//! chain first.
+//! An item closed in Jira is done: what waits on it may start.
 
 pub mod gates;
 pub mod replan;
@@ -368,8 +371,30 @@ fn item_keys(it: &Item) -> impl Iterator<Item = &str> {
 
 /// What the item waits on now, in words; empty when its order holds.
 pub fn order_waits(v: &Voyage, it: &Item, team: &Team<'_>) -> Vec<String> {
+    // Done is done: an item of this voyage that is merged (by CoderHelm, by
+    // a person, or closed in Jira) is merged for the order rules too, even
+    // when the team's facts don't know its key yet.
+    let state_of = |k: &str| {
+        let mut st = (team.state_of)(k);
+        let done = v.items.iter().find(|o| {
+            o.state == ItemState::Merged
+                && !k.is_empty()
+                && (item_keys(o).any(|x| x.eq_ignore_ascii_case(k))
+                    || o.ticket
+                        .as_ref()
+                        .is_some_and(|t| t.key.eq_ignore_ascii_case(k)))
+        });
+        if let Some(o) = done {
+            st.merged = Tri::Yes;
+            if o.done_in_jira() {
+                // Closed in Jira with no code: nothing more to wait for.
+                st.out = Tri::Yes;
+            }
+        }
+        st
+    };
     let ctx = Ctx {
-        state_of: team.state_of,
+        state_of: &state_of,
         sprint: None,
     };
     let mut out = Vec::new();
@@ -683,11 +708,15 @@ pub fn next_to_start(voyages: &[&Voyage], team: &Team<'_>, trigger: &Trigger) ->
                 _ => true,
             })
             .collect();
+        // Milestone order, then a person's order inside the milestone
+        // (`order` is a place in its milestone; a drag sets both); the
+        // longest chain only breaks a tie (an item with no place yet, 0,
+        // comes after those with one).
         cands.sort_by_key(|i| {
             (
-                std::cmp::Reverse(chain.get(&i.id).copied().unwrap_or(1)),
                 ms_n(&i.milestone_id),
-                i.order,
+                if i.order == 0 { u32::MAX } else { i.order },
+                std::cmp::Reverse(chain.get(&i.id).copied().unwrap_or(1)),
                 i.n.clone(),
             )
         });

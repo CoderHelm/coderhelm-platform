@@ -579,6 +579,17 @@ impl ForgeJira {
             .map(|_| ())
     }
 
+    /// Takes away the "Blocks" link `blocker` -> `blocked`: the app finds
+    /// the link's id in `blocked`'s issue links and deletes it
+    /// (`DELETE /rest/api/3/issueLink/{id}`). `Ok(false)` when there was no
+    /// such link.
+    pub async fn unlink(&self, blocker: &str, blocked: &str) -> Result<bool, TrackerError> {
+        let v = self
+            .op(json!({ "op": "unlink", "blocker": blocker, "blocked": blocked }))
+            .await?;
+        Ok(v["existed"] != false)
+    }
+
     /// Sets `key`'s assignee to a Jira account, or clears it.
     pub async fn set_assignee(
         &self,
@@ -776,6 +787,8 @@ pub mod fake {
         pub archived: bool,
         /// `epics` pages from this position on are refused with a 429.
         pub epics_refused_from: Option<usize>,
+        /// Assignees set: (key, the account, none when cleared).
+        pub assigns: Vec<(String, Option<String>)>,
     }
 
     impl State {
@@ -1080,6 +1093,23 @@ pub mod fake {
                         200,
                         json!({ "voyage": 1, "ok": true, "key": key, "id": "1" }),
                     )
+                }
+                "assign" => {
+                    s.assigns.push((
+                        op["key"].as_str().unwrap_or("").to_string(),
+                        op["account_id"].as_str().map(str::to_string),
+                    ));
+                    answer(200, json!({ "voyage": 1, "ok": true }))
+                }
+                "unlink" => {
+                    let pair = (
+                        op["blocker"].as_str().unwrap_or("").to_string(),
+                        op["blocked"].as_str().unwrap_or("").to_string(),
+                    );
+                    let had = s.links.len();
+                    s.links.retain(|l| *l != pair);
+                    let existed = s.links.len() != had;
+                    answer(200, json!({ "voyage": 1, "ok": true, "existed": existed }))
                 }
                 "link" => {
                     s.links.push((

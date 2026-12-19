@@ -243,7 +243,14 @@ pub fn size_from_points(p: f64) -> Size {
 }
 
 /// The status line an item closed in Jira carries.
-pub const DONE_IN_JIRA: &str = "Done in Jira: no pull request from CoderHelm";
+pub const DONE_IN_JIRA: &str = "Closed in Jira";
+/// The line items closed in Jira carried before; stored items keep it.
+pub const DONE_IN_JIRA_BEFORE: &str = "Done in Jira: no pull request from CoderHelm";
+
+/// A status line that says the item was closed in Jira (either wording).
+pub fn is_done_in_jira_line(l: &str) -> bool {
+    l == DONE_IN_JIRA || l == DONE_IN_JIRA_BEFORE
+}
 pub const WONT_IN_JIRA: &str = "Closed in Jira as not to be done";
 
 /// Dropped because its issue left the epic in Jira (not by a person here).
@@ -261,7 +268,7 @@ fn left_the_epic(i: &Item) -> bool {
 }
 
 fn closed_by_jira(i: &Item) -> bool {
-    i.status_line == DONE_IN_JIRA || i.status_line == WONT_IN_JIRA
+    is_done_in_jira_line(&i.status_line) || i.status_line == WONT_IN_JIRA
 }
 
 fn state_words(s: ItemState) -> &'static str {

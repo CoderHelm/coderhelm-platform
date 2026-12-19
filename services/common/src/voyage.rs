@@ -981,13 +981,13 @@ fn breakdown() -> String {
 }
 
 impl Item {
-    /// Closed in Jira with no pull request from CoderHelm: done, but never
-    /// counted as CoderHelm's merge.
+    /// Closed in Jira with no pull request from CoderHelm. Done is done:
+    /// it counts as merged everywhere; this only says where it was closed.
     pub fn done_in_jira(&self) -> bool {
         self.state == ItemState::Merged
             && self.pr_number == 0
             && self.pr_url.is_empty()
-            && self.status_line == crate::voyage_sync::epic::DONE_IN_JIRA
+            && crate::voyage_sync::epic::is_done_in_jira_line(&self.status_line)
     }
 
     /// Where it runs: its own choice or the voyage's.
@@ -1259,14 +1259,16 @@ pub struct Forecast {
     #[serde(default)]
     #[schema(example = json!("From this voyage's own pace: 7 items in 6 working days."))]
     pub basis_text: String,
-    /// Merged.
+    /// Merged: every finished item, whether CoderHelm merged it, a person
+    /// merged it, or it was closed in Jira.
     #[schema(example = json!(7))]
     pub merged: u32,
-    /// Total: the items CoderHelm works, merged or not (dropped ones and
-    /// ones closed in Jira without its pull request left out).
+    /// Total: every item but the dropped ones (those closed in Jira
+    /// included).
     #[schema(example = json!(12))]
     pub total: u32,
-    /// Items closed in Jira with no pull request from CoderHelm.
+    /// Of merged: how many were closed in Jira with no pull request from
+    /// CoderHelm (informational only; already in merged and total).
     #[serde(default)]
     #[schema(example = json!(0))]
     pub done_in_jira: u32,
@@ -1315,7 +1317,7 @@ pub struct Slip {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, ToSchema)]
 pub struct StateCounts {
-    /// Merged.
+    /// Merged: every finished item, those closed in Jira included.
     #[schema(example = json!(7))]
     pub merged: u32,
     /// Running.
@@ -1336,8 +1338,8 @@ pub struct StateCounts {
     /// Dropped.
     #[schema(example = json!(0))]
     pub dropped: u32,
-    /// Closed in Jira with no pull request from CoderHelm: finished, but
-    /// not CoderHelm's work, so never counted as merged.
+    /// Of merged: how many were closed in Jira with no pull request from
+    /// CoderHelm (informational only; already in merged).
     #[serde(default)]
     #[schema(example = json!(0))]
     pub done_in_jira: u32,

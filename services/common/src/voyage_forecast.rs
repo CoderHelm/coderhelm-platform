@@ -266,8 +266,14 @@ pub fn counts(items: &[Item]) -> StateCounts {
     let mut c = StateCounts::default();
     for i in items {
         match i.state {
-            ItemState::Merged if i.done_in_jira() => c.done_in_jira += 1,
-            ItemState::Merged => c.merged += 1,
+            // Done is done: closed in Jira counts as merged too; done_in_jira
+            // only says how many of the merged ones were closed there.
+            ItemState::Merged => {
+                c.merged += 1;
+                if i.done_in_jira() {
+                    c.done_in_jira += 1;
+                }
+            }
             ItemState::Running | ItemState::InReview => c.running += 1,
             ItemState::Stuck | ItemState::Failed | ItemState::Reverted => c.stuck += 1,
             ItemState::NeedsAnswer | ItemState::AwaitingApproval => c.needs_answer += 1,
@@ -643,18 +649,20 @@ pub fn split_rate(items: &[Item], at_start: u32, merged: u32) -> f64 {
 /// The forecast.
 pub fn forecast(inp: &Inputs) -> Forecast {
     let c = counts(inp.items);
-    // Items closed in Jira without CoderHelm's pull request are finished
-    // but not CoderHelm's work: neither merged nor still to do.
-    let total = inp
+    // Done is done: an item closed in Jira counts as merged and in the
+    // total shown. The date math keeps to CoderHelm's own merges (its pace),
+    // so the Jira closes are taken out of both sides for it.
+    let shown_total = inp
         .items
         .iter()
-        .filter(|i| i.state != ItemState::Dropped && !i.done_in_jira())
+        .filter(|i| i.state != ItemState::Dropped)
         .count() as u32;
-    let merged = c.merged;
+    let total = shown_total.saturating_sub(c.done_in_jira);
+    let merged = c.merged.saturating_sub(c.done_in_jira);
     let working_day = working_between(inp.start, inp.today, &inp.quiet);
     let mut f = Forecast {
-        merged,
-        total,
+        merged: c.merged,
+        total: shown_total,
         done_in_jira: c.done_in_jira,
         working_day,
         counts: c,
@@ -980,7 +988,7 @@ mod tests {
     }
 
     #[test]
-    fn items_closed_in_jira_are_counted_apart_from_merged() {
+    fn items_closed_in_jira_count_as_merged_and_in_the_total() {
         let mut done = item("j", "ACME-9", ItemState::Merged, &[]);
         done.status_line = crate::voyage_sync::epic::DONE_IN_JIRA.into();
         let mut ours = item("a", "ACME-1", ItemState::Merged, &[]);
@@ -988,14 +996,27 @@ mod tests {
         ours.pr_url = "https://github.com/acme/web/pull/846".into();
         let items = vec![done, ours, item("b", "ACME-2", ItemState::Waiting, &[])];
         let c = counts(&items);
-        assert_eq!((c.merged, c.done_in_jira, c.waiting), (1, 1, 1));
+        assert_eq!((c.merged, c.done_in_jira, c.waiting), (2, 1, 1));
         let team = samples(40, 2.0);
         let f = forecast(&base(&items, &team));
         assert_eq!(
             (f.merged, f.total, f.done_in_jira),
-            (1, 2, 1),
-            "1 of 2 merged; the Jira close is neither merged nor still to do"
+            (2, 3, 1),
+            "done is done: 2 of 3 merged, 1 of them closed in Jira"
         );
+    }
+
+    #[test]
+    fn an_item_stored_with_the_old_jira_line_is_still_closed_in_jira() {
+        let mut old = item("j", "ACME-9", ItemState::Merged, &[]);
+        old.status_line = crate::voyage_sync::epic::DONE_IN_JIRA_BEFORE.into();
+        assert!(old.done_in_jira());
+        let mut new = old.clone();
+        new.status_line = crate::voyage_sync::epic::DONE_IN_JIRA.into();
+        assert_eq!(new.status_line, "Closed in Jira");
+        assert!(new.done_in_jira());
+        let c = counts(&[old, new]);
+        assert_eq!((c.merged, c.done_in_jira), (2, 2));
     }
 
     #[test]
