@@ -266,6 +266,7 @@ pub fn counts(items: &[Item]) -> StateCounts {
     let mut c = StateCounts::default();
     for i in items {
         match i.state {
+            ItemState::Merged if i.done_in_jira() => c.done_in_jira += 1,
             ItemState::Merged => c.merged += 1,
             ItemState::Running | ItemState::InReview => c.running += 1,
             ItemState::Stuck | ItemState::Failed | ItemState::Reverted => c.stuck += 1,
@@ -642,16 +643,19 @@ pub fn split_rate(items: &[Item], at_start: u32, merged: u32) -> f64 {
 /// The forecast.
 pub fn forecast(inp: &Inputs) -> Forecast {
     let c = counts(inp.items);
+    // Items closed in Jira without CoderHelm's pull request are finished
+    // but not CoderHelm's work: neither merged nor still to do.
     let total = inp
         .items
         .iter()
-        .filter(|i| i.state != ItemState::Dropped)
+        .filter(|i| i.state != ItemState::Dropped && !i.done_in_jira())
         .count() as u32;
     let merged = c.merged;
     let working_day = working_between(inp.start, inp.today, &inp.quiet);
     let mut f = Forecast {
         merged,
         total,
+        done_in_jira: c.done_in_jira,
         working_day,
         counts: c,
         target: inp.target.map(|d| d.to_string()).unwrap_or_default(),
@@ -973,6 +977,25 @@ mod tests {
         items.push(item("i10", "ACME-522", ItemState::Waiting, &["i7", "i8"]));
         items.push(item("i11", "ACME-523", ItemState::NotStarted, &["i10"]));
         (items, merged)
+    }
+
+    #[test]
+    fn items_closed_in_jira_are_counted_apart_from_merged() {
+        let mut done = item("j", "ACME-9", ItemState::Merged, &[]);
+        done.status_line = crate::voyage_sync::epic::DONE_IN_JIRA.into();
+        let mut ours = item("a", "ACME-1", ItemState::Merged, &[]);
+        ours.pr_number = 846;
+        ours.pr_url = "https://github.com/acme/web/pull/846".into();
+        let items = vec![done, ours, item("b", "ACME-2", ItemState::Waiting, &[])];
+        let c = counts(&items);
+        assert_eq!((c.merged, c.done_in_jira, c.waiting), (1, 1, 1));
+        let team = samples(40, 2.0);
+        let f = forecast(&base(&items, &team));
+        assert_eq!(
+            (f.merged, f.total, f.done_in_jira),
+            (1, 2, 1),
+            "1 of 2 merged; the Jira close is neither merged nor still to do"
+        );
     }
 
     #[test]

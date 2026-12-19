@@ -69,6 +69,22 @@ pub fn status_path() -> std::path::PathBuf {
     home::state_dir().join("status.json")
 }
 
+/// Asks the running agent to check the machine again now (`coderhelm
+/// fix`), instead of at its next 10-minute check.
+pub fn ask_recheck() {
+    let _ = home::write_private(&home::state_dir().join("recheck"), b"now");
+}
+
+/// Whether a check was asked for since the last loop (the flag goes).
+fn recheck_asked() -> bool {
+    let f = home::state_dir().join("recheck");
+    if f.exists() {
+        home::remove(&f);
+        return true;
+    }
+    false
+}
+
 pub fn read_status() -> Option<Status> {
     try_read_status().ok().flatten()
 }
@@ -404,7 +420,7 @@ fn daemon_run(once: bool) -> i32 {
         if once && claimed_once && held.is_empty() {
             return 0;
         }
-        if last_check.elapsed() > Duration::from_secs(600) {
+        if recheck_asked() || last_check.elapsed() > Duration::from_secs(600) {
             picture = preflight::check(&team, &checked_repos(&cfg, &person));
             suggestions = crate::suggest::all(&repos_for(&cfg, &person));
             last_check = Instant::now();

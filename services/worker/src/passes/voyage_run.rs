@@ -67,7 +67,7 @@ pub(crate) trait Ports: Send + Sync {
     /// Takes the item for one start: it is still waiting or ready in the
     /// store, and is marked running now. `false` when another pass (the
     /// sweep, a second press) took it first.
-    async fn claim_start(&self, team: &str, voyage_id: &str, item_id: &str) -> bool;
+    async fn claim_start(&self, team: &str, voyage_id: &str, item_id: &str, at: &str) -> bool;
     async fn save_milestone(
         &self,
         team: &str,
@@ -362,11 +362,32 @@ pub async fn sweep(state: &crate::WorkerState) {
 
 /// Teams with a voyage running, paused or over budget: a scan of the plans
 /// table's voyage rows (`kind = voyage`).
+type ScanKey = std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>;
+
+/// Every page of a scan, however many there are: `page` reads one page from
+/// a start key and gives its team keys and the next start key. It stops at
+/// the last page, or if a page hands back the key it was given.
+pub(crate) async fn all_pages<F, Fut>(mut page: F) -> Result<Vec<String>, String>
+where
+    F: FnMut(Option<ScanKey>) -> Fut,
+    Fut: std::future::Future<Output = Result<(Vec<String>, Option<ScanKey>), String>>,
+{
+    let mut out = std::collections::BTreeSet::new();
+    let mut start: Option<ScanKey> = None;
+    loop {
+        let (pks, next) = page(start.clone()).await?;
+        out.extend(pks);
+        match next {
+            Some(k) if !k.is_empty() && Some(&k) != start.as_ref() => start = Some(k),
+            _ => break,
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
 async fn teams_with_voyages(state: &crate::WorkerState) -> Result<Vec<String>, String> {
     use aws_sdk_dynamodb::types::AttributeValue;
-    let mut out = std::collections::BTreeSet::new();
-    let mut start = None;
-    for _ in 0..50 {
+    all_pages(|start| async move {
         let r = state
             .dynamo
             .scan()
@@ -378,21 +399,18 @@ async fn teams_with_voyages(state: &crate::WorkerState) -> Result<Vec<String>, S
             .expression_attribute_values(":p", AttributeValue::S("paused".into()))
             .expression_attribute_values(":o", AttributeValue::S("over_budget".into()))
             .projection_expression("pk")
-            .set_exclusive_start_key(start.take())
+            .set_exclusive_start_key(start)
             .send()
             .await
             .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())?;
-        for i in r.items() {
-            if let Some(pk) = i.get("pk").and_then(|v| v.as_s().ok()) {
-                out.insert(pk.clone());
-            }
-        }
-        match r.last_evaluated_key() {
-            Some(k) => start = Some(k.clone()),
-            None => break,
-        }
-    }
-    Ok(out.into_iter().collect())
+        let pks = r
+            .items()
+            .iter()
+            .filter_map(|i| i.get("pk").and_then(|v| v.as_s().ok()).cloned())
+            .collect();
+        Ok((pks, r.last_evaluated_key().cloned()))
+    })
+    .await
 }
 
 pub(crate) fn trigger_of(m: &common::messages::VoyageAdvanceMessage) -> Trigger {
@@ -476,6 +494,44 @@ pub(crate) async fn advance(p: &dyn Ports, team: &str, trigger: &Trigger, now: i
             v.state = VoyageState::Done;
             let _ = p.save_state(team, &v.id, VoyageState::Done).await;
             report.done.push(v.id.clone());
+        }
+    }
+
+    // Started, but no run ever began (the hand-off went nowhere): a person
+    // is told why instead of the item showing Running for ever.
+    let stalled: Vec<(String, Item, String)> = voyages
+        .iter()
+        .flat_map(|v| {
+            v.items.iter().filter_map(move |i| {
+                vr::start_stalled(i, now).map(|w| (v.id.clone(), i.clone(), w))
+            })
+        })
+        .collect();
+    for (vid, it, why) in stalled {
+        let mut s = it.clone();
+        s.state = ItemState::Stuck;
+        s.status_line = why.clone();
+        let _ = p.save_item(team, &vid, &s).await;
+        p.event(
+            team,
+            &vid,
+            ev(
+                "stuck",
+                &format!("{} never started", it.key),
+                &why,
+                &s,
+                None,
+                &at,
+            ),
+        )
+        .await;
+        if let Some(v) = voyages.iter_mut().find(|v| v.id == vid) {
+            if let Some(x) = v.items.iter_mut().find(|i| i.id == it.id) {
+                *x = s;
+            }
+            let v = v.clone();
+            p.tell(team, &v, &v.owner, &format!("{} is stuck: {why}", it.key))
+                .await;
         }
     }
 
@@ -614,7 +670,7 @@ pub(crate) async fn advance(p: &dyn Ports, team: &str, trigger: &Trigger, now: i
             continue;
         };
         // One start per item: a sweep and a press at once both pick it.
-        if !p.claim_start(team, &v.id, &it.id).await {
+        if !p.claim_start(team, &v.id, &it.id, &at).await {
             info!(team, voyage = %v.id, item = %it.key, "Voyage item already taken by another pass");
             continue;
         }
@@ -624,6 +680,8 @@ pub(crate) async fn advance(p: &dyn Ports, team: &str, trigger: &Trigger, now: i
                 let runner = runner_of(&s.placement, &facts.people);
                 it.state = ItemState::Running;
                 it.status_line = line;
+                it.started_at = at.clone();
+                it.run_id = String::new();
                 it.runner = Some(runner.clone());
                 if let Err(e) = p.save_item(team, &v.id, &it).await {
                     warn!(team, item = %it.id, error = %e, "Started item not saved");

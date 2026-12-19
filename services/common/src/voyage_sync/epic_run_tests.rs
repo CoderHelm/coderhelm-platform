@@ -412,3 +412,142 @@ fn the_sweep_reads_an_epic_every_fifteen_minutes() {
     v.state = VoyageState::Archived;
     assert!(!due(&v, now), "an archived voyage isn't read");
 }
+
+#[tokio::test]
+async fn a_read_never_overwrites_a_run_that_started_while_it_read() {
+    let w = world(2);
+    link(&ports(&w), "v1", "ACME-511").await.unwrap();
+    // The read sees the voyage as it was...
+    let before = v(&w);
+    let snaps = snapshots(&ports(&w), &before).await;
+    w.fake.0.lock().unwrap().get_mut("ACME-600").unwrap()["summary"] =
+        json!("Step 0, renamed in Jira");
+    let mut view = EpicView {
+        epic: epic::EpicInfo {
+            key: "ACME-511".into(),
+            ..Default::default()
+        },
+        partial: true,
+        ..EpicView::default()
+    };
+    view.children = vec![epic::Child {
+        key: "ACME-600".into(),
+        summary: "Step 0, renamed in Jira".into(),
+        description: "Step 0, for signed-in shoppers.".into(),
+        status: "To Do".into(),
+        category: "new".into(),
+        issue_type: "Story".into(),
+        parent: "ACME-511".into(),
+        ..epic::Child::default()
+    }];
+    let o = epic::decide(
+        &before,
+        &view,
+        &snaps,
+        &Source::default(),
+        false,
+        "https://acme.atlassian.net",
+        "2026-12-16T14:05:00Z",
+    );
+    assert!(!o.items.is_empty(), "the rename changes the item");
+    // ...a run starts on that item before the read writes...
+    {
+        let mut m = w.mem.voyages.lock().unwrap();
+        let vv = m.get_mut(&(TEAM.to_string(), "v1".to_string())).unwrap();
+        let it = vv.items.iter_mut().find(|i| i.key == "ACME-600").unwrap();
+        it.state = ItemState::Running;
+        it.run_id = "run-7".into();
+        it.status_line = "Planning".into();
+    }
+    apply(&ports(&w), &before, o, &snaps, &Source::default())
+        .await
+        .unwrap();
+    // ...and the write keeps the run, with Jira's new summary.
+    let it = v(&w)
+        .items
+        .into_iter()
+        .find(|i| i.key == "ACME-600")
+        .unwrap();
+    assert_eq!(it.state, ItemState::Running);
+    assert_eq!(it.run_id, "run-7");
+    assert_eq!(it.status_line, "Planning");
+    assert_eq!(it.title, "Step 0, renamed in Jira");
+}
+
+#[tokio::test]
+async fn two_reads_that_both_see_a_new_issue_add_it_once() {
+    let w = world(1);
+    link(&ports(&w), "v1", "ACME-511").await.unwrap();
+    {
+        let mut s = w.fake.0.lock().unwrap();
+        s.put(json!({ "key": "ACME-650", "summary": "A new step", "description": "", "status": "To Do", "category": "new",
+            "issue_type": "Story", "hierarchy": 0, "parent": "ACME-511", "rank": "0|i09999:", "assignee": null, "points": null, "blocked_by": [] }));
+    }
+    // Two reads from the same stale voyage (a webhook and the sweep at once).
+    let stale = v(&w);
+    for _ in 0..2 {
+        let snaps = snapshots(&ports(&w), &stale).await;
+        let mut kid = epic::Child {
+            key: "ACME-650".into(),
+            summary: "A new step".into(),
+            status: "To Do".into(),
+            category: "new".into(),
+            parent: "ACME-511".into(),
+            ..epic::Child::default()
+        };
+        kid.issue_type = "Story".into();
+        let view = EpicView {
+            epic: epic::EpicInfo {
+                key: "ACME-511".into(),
+                ..Default::default()
+            },
+            children: vec![kid],
+            partial: true,
+            ..EpicView::default()
+        };
+        let o = epic::decide(
+            &stale,
+            &view,
+            &snaps,
+            &Source::default(),
+            false,
+            "https://acme.atlassian.net",
+            "2026-12-16T14:05:00Z",
+        );
+        apply(&ports(&w), &stale, o, &snaps, &Source::default())
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        v(&w).items.iter().filter(|i| i.key == "ACME-650").count(),
+        1
+    );
+}
+
+#[test]
+fn a_clash_settled_while_a_read_ran_does_not_come_back() {
+    let c = |id: &str, kept: &str| crate::voyage::SyncConflict {
+        id: id.into(),
+        kept: kept.into(),
+        ..Default::default()
+    };
+    let base = SyncState {
+        status: "conflict".into(),
+        conflicts: vec![c("c1", ""), c("c2", "jira")],
+        ..Default::default()
+    };
+    // A person kept a side for c1 while the read ran; another read raised c3.
+    let current = SyncState {
+        conflicts: vec![c("c2", "jira"), c("c3", "")],
+        ..base.clone()
+    };
+    let ours = SyncState {
+        last_synced_at: "2026-12-16T14:05:00Z".into(),
+        ..base.clone()
+    };
+    let out = merge_sync(&base, &ours, &current);
+    let ids: Vec<&str> = out.conflicts.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["c2", "c3"]);
+    assert_eq!(out.status, "conflict");
+    assert_eq!(out.last_synced_at, "2026-12-16T14:05:00Z");
+}

@@ -1968,6 +1968,17 @@ pub fn weekly_people(v: &Voyage) -> (Vec<String>, Vec<String>) {
     (ids, names)
 }
 
+/// What the voyage's "digest sent" mark keeps after a send: today when an
+/// email went (or there was no one to send to), else the mark it had, so the
+/// next tick sends today's digest again.
+pub fn digest_mark(previous: &str, today: &str, sent: usize, recipients: usize) -> String {
+    if recipients > 0 && sent == 0 {
+        previous.to_string()
+    } else {
+        today.to_string()
+    }
+}
+
 /// The weekly summary's lines for one voyage (in the team's weekly email):
 /// progress, the forecast, and what waits.
 pub fn weekly_lines(v: &Voyage, needs: &[NeedsYou]) -> Vec<String> {

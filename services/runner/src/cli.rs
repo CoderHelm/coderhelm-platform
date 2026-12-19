@@ -782,6 +782,81 @@ pub fn update_cmd(args: &[String]) -> i32 {
     }
 }
 
+/// The codes this machine can check again by itself, with no team setting
+/// it doesn't hold (`preflight::check`); the others are the server's word
+/// (`coderhelm fix` shows them with their fix).
+fn checkable_here(code: Readiness) -> bool {
+    matches!(
+        code,
+        Readiness::ClaudeMissing
+            | Readiness::ClaudeSignedOut
+            | Readiness::SandboxUnavailable
+            | Readiness::DiskLow
+            | Readiness::DiskNotEncrypted
+            | Readiness::RunningAsRoot
+    )
+}
+
+/// What `coderhelm fix` says, from what the agent last reported to
+/// CoderHelm (`reported`, what the dashboard shows) and what this machine
+/// finds now (`here`): the lines, and whether the agent should check again
+/// at once. "Nothing to fix" only when both are clear; a check that
+/// couldn't be made is said apart, and holds nothing back.
+pub fn fix_lines(reported: &[Readiness], here: &preflight::Picture) -> (Vec<String>, bool) {
+    let mut lines: Vec<String> = crate::unknown::lines(&here.unchecked)
+        .into_iter()
+        .map(|l| format!("Couldn't check: {l}"))
+        .collect();
+    let unchecked = lines.len();
+    let mut recheck = false;
+    for code in &here.readiness {
+        lines.push(format!(
+            "{} Fix: {}",
+            code.line(),
+            preflight::fix_line(*code)
+        ));
+    }
+    let disk_unchecked = here
+        .unchecked
+        .iter()
+        .any(|u| u.check == crate::unknown::Check::DiskEncryption);
+    for code in reported.iter().filter(|c| !here.readiness.contains(c)) {
+        if *code == Readiness::DiskNotEncrypted && disk_unchecked {
+            lines.push(format!(
+                "CoderHelm last heard: {} Checked again here: couldn't tell (above).",
+                code.line()
+            ));
+        } else if checkable_here(*code) {
+            let what = match code {
+                Readiness::DiskNotEncrypted => "disk encryption is on",
+                _ => "it passes",
+            };
+            lines.push(format!(
+                "CoderHelm last heard: {} Checked again here: {what}. The CoderHelm agent checks again now and tells CoderHelm.",
+                code.line()
+            ));
+            recheck = true;
+        } else {
+            lines.push(format!(
+                "CoderHelm says: {} Fix: {}",
+                code.line(),
+                preflight::fix_line(*code)
+            ));
+        }
+    }
+    for r in here.repos.iter().filter(|r| !r.ready) {
+        lines.push(format!("{} needs {}.", r.repo, r.tool));
+    }
+    if lines.len() == unchecked {
+        lines.push(if unchecked == 0 {
+            "Nothing to fix.".into()
+        } else {
+            "Nothing else to fix.".into()
+        });
+    }
+    (lines, recheck)
+}
+
 pub fn fix() -> i32 {
     let cfg = home::Config::load();
     if !cfg.enrolled() {
@@ -789,10 +864,8 @@ pub fn fix() -> i32 {
         return 1;
     }
     // The answer Your machine and `coderhelm status` give: fix that first.
-    let v = crate::follow::machine_verdict(
-        daemon::read_status().as_ref(),
-        chrono::Utc::now().timestamp(),
-    );
+    let status = daemon::read_status();
+    let v = crate::follow::machine_verdict(status.as_ref(), chrono::Utc::now().timestamp());
     let ask_run =
         |what: &str| interactive(&[]) && ask(&format!("{what} [y/N] ")).eq_ignore_ascii_case("y");
     println!("{}", v.headline);
@@ -822,22 +895,48 @@ pub fn fix() -> i32 {
         }
         _ => {}
     }
-    // Everything this machine can check from here, with the team's last
-    // rules (FileVault, versions, sign-in kinds), not the defaults.
-    let team = daemon::read_status()
-        .map(|s| s.team_state)
+    // What the agent last told CoderHelm: the dashboard's "Not ready" is
+    // this list, so fix answers it too. Checked with the team's last rules
+    // (FileVault, versions, sign-in kinds), and the disk encryption check
+    // whenever the agent reported it or couldn't make it.
+    let reported = status
+        .as_ref()
+        .map(|s| s.readiness.clone())
         .unwrap_or_default();
+    let mut team = status
+        .as_ref()
+        .map(|s| s.team_state.clone())
+        .unwrap_or_default();
+    if reported.contains(&Readiness::DiskNotEncrypted)
+        || status.as_ref().is_some_and(|s| {
+            s.unchecked
+                .iter()
+                .any(|u| u.check == crate::unknown::Check::DiskEncryption)
+        })
+    {
+        team.require_disk_encryption = true;
+    }
     let p = preflight::check(&team, &cfg.repos);
-    // Checks that couldn't be made are said apart from problems: they
-    // aren't a "no", and they hold nothing back.
-    for l in crate::unknown::lines(&p.unchecked) {
-        println!("Couldn't check: {l}");
+    let (lines, recheck) = fix_lines(&reported, &p);
+    let ready = v.state == runner_api::verdict::VerdictState::Ready;
+    let said = v
+        .readiness
+        .map(|r| format!("{} Fix: {}", r.line(), preflight::fix_line(r)));
+    for l in &lines {
+        // The verdict's own reason is already said above; "Nothing to
+        // fix" only when the verdict is ready too.
+        if said.as_deref() == Some(l.as_str())
+            || (!ready && (l == "Nothing to fix." || l == "Nothing else to fix."))
+        {
+            continue;
+        }
+        println!("{l}");
+    }
+    if recheck {
+        daemon::ask_recheck();
     }
     for code in &p.readiness {
-        if v.readiness != Some(*code) {
-            println!("{} Fix: {}", code.line(), preflight::fix_line(*code));
-        }
-        if preflight::fix_is_safe(*code) && ask_run("Run it now?") {
+        if preflight::fix_is_safe(*code) && ask_run(&format!("{} Run the fix now?", code.line())) {
             match code {
                 Readiness::ClaudeSignedOut | Readiness::ClaudePlanNotAllowed => {
                     claude_login();
@@ -852,19 +951,6 @@ pub fn fix() -> i32 {
                 }
                 _ => {}
             }
-        }
-    }
-    for r in p.repos.iter().filter(|r| !r.ready) {
-        println!("{} needs {}.", r.repo, r.tool);
-    }
-    if v.state == runner_api::verdict::VerdictState::Ready
-        && p.readiness.is_empty()
-        && p.repos.iter().all(|r| r.ready)
-    {
-        if p.unchecked.is_empty() {
-            println!("Nothing to fix.");
-        } else {
-            println!("Nothing else to fix.");
         }
     }
     0
@@ -1337,5 +1423,97 @@ mod tests {
             include_str!("../../../scripts/runner/install.sh").contains(PATH_LINE),
             "the installer writes the same line"
         );
+    }
+
+    fn picture(
+        readiness: Vec<Readiness>,
+        unchecked: Vec<crate::unknown::Unchecked>,
+    ) -> preflight::Picture {
+        preflight::Picture {
+            claude: Default::default(),
+            readiness,
+            repos: vec![],
+            disk_free_mb: 100_000,
+            toolchain: vec![],
+            on_battery: false,
+            unchecked,
+        }
+    }
+
+    #[test]
+    fn fix_never_says_nothing_to_fix_while_coderhelm_says_not_ready() {
+        // The agent told CoderHelm "not encrypted"; checked again here it is on.
+        let (lines, recheck) = fix_lines(&[Readiness::DiskNotEncrypted], &picture(vec![], vec![]));
+        assert_eq!(
+            lines,
+            vec![format!(
+                "CoderHelm last heard: {} Checked again here: disk encryption is on. The CoderHelm agent checks again now and tells CoderHelm.",
+                Readiness::DiskNotEncrypted.line()
+            )]
+        );
+        assert!(recheck);
+
+        // A reason only the server holds: said with its fix.
+        let (lines, recheck) = fix_lines(&[Readiness::RunnerTooOld], &picture(vec![], vec![]));
+        assert_eq!(
+            lines,
+            vec![format!(
+                "CoderHelm says: {} Fix: coderhelm update",
+                Readiness::RunnerTooOld.line()
+            )]
+        );
+        assert!(!recheck);
+
+        // Both clear.
+        let (lines, recheck) = fix_lines(&[], &picture(vec![], vec![]));
+        assert_eq!(lines, vec!["Nothing to fix.".to_string()]);
+        assert!(!recheck);
+    }
+
+    #[test]
+    fn fix_says_why_encryption_couldnt_be_checked() {
+        let u = crate::unknown::Unchecked::new(
+            crate::unknown::Check::DiskEncryption,
+            "",
+            "fdesetup didn't answer within 300 seconds",
+        );
+        let first = format!(
+            "Couldn't check: {}",
+            crate::unknown::lines(std::slice::from_ref(&u))[0]
+        );
+        let (lines, recheck) = fix_lines(
+            &[Readiness::DiskNotEncrypted],
+            &picture(vec![], vec![u.clone()]),
+        );
+        assert_eq!(
+            lines,
+            vec![
+                first.clone(),
+                format!(
+                    "CoderHelm last heard: {} Checked again here: couldn't tell (above).",
+                    Readiness::DiskNotEncrypted.line()
+                ),
+            ]
+        );
+        assert!(!recheck);
+        let (lines, _) = fix_lines(&[], &picture(vec![], vec![u]));
+        assert_eq!(lines, vec![first, "Nothing else to fix.".to_string()]);
+    }
+
+    #[test]
+    fn fix_reads_what_the_agent_reported() {
+        let _h = home::testenv::home("fix-reported");
+        home::ensure().unwrap();
+        std::fs::write(
+            daemon::status_path(),
+            r#"{"at":"2026-01-01T00:00:00Z","machine":"m","team":"t","readiness":["disk_not_encrypted"],"repos":[],"paused":false,"team_paused":false,"runs":[],"connected":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            daemon::read_status().unwrap().readiness,
+            vec![Readiness::DiskNotEncrypted]
+        );
+        daemon::ask_recheck();
+        assert!(home::state_dir().join("recheck").exists());
     }
 }

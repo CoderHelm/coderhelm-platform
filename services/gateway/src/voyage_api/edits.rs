@@ -317,6 +317,7 @@ fn new_item(v: &Voyage, ctx: &Ctx, milestone: &str, title: &str, origin: &str) -
         pr_number: 0,
         status_line: String::new(),
         tracker_in_progress: String::new(),
+        started_at: String::new(),
         tokens: 0,
         failed_checks: 0,
         failed_runs: 0,
