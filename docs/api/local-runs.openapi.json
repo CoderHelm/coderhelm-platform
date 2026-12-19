@@ -6776,7 +6776,8 @@
         "enum": [
           "user",
           "project",
-          "local"
+          "local",
+          "plugin"
         ]
       },
       "McpTool": {
