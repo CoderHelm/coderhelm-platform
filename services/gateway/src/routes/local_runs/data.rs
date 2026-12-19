@@ -1201,6 +1201,17 @@ async fn team_tool(
 mod tests {
     use super::*;
 
+    /// A team whose admin turned every data switch off.
+    fn all_off() -> DataPolicy {
+        DataPolicy {
+            team_sources: false,
+            infra_tools: false,
+            team_tools: false,
+            own_databases: false,
+            ..Default::default()
+        }
+    }
+
     fn source(id: &str, kind: Kind, repos: &[&str]) -> Source {
         Source {
             id: id.into(),
@@ -1256,7 +1267,7 @@ mod tests {
 
     #[test]
     fn nothing_is_on_the_token_while_the_team_has_it_off() {
-        let p = DataPolicy::default();
+        let p = all_off();
         let s = source("orders_staging", Kind::Database, &[]);
         let d = claims_of(&p, true, &[&s], "acme/web", &["linear".into()]);
         assert_eq!(d, DataClaims::default());
@@ -1329,7 +1340,7 @@ mod tests {
         // The wrong tool for the source.
         assert!(allowed(&p, &c, "db_query", Some(&logs), true).is_some());
         // The admin turned it off since.
-        let off = DataPolicy::default();
+        let off = all_off();
         assert!(allowed(&off, &c, "db_query", Some(&a), true).is_some());
         // The source was switched off since.
         let mut gone = a.clone();
@@ -1358,7 +1369,7 @@ mod tests {
         assert!(c.tools.iter().any(|t| t == "team_tool"));
         assert!(!c.tools.iter().any(|t| t == "db_query"));
         assert_eq!(allowed(&p, &c, "find_findings", None, false), None);
-        let off = DataPolicy::default();
+        let off = all_off();
         assert!(allowed(&off, &c, "find_findings", None, false).is_some());
         assert!(allowed(&off, &c, TEAM_TOOL, None, false).is_some());
         let l = listing(&c, &[]);

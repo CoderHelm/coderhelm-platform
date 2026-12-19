@@ -60,7 +60,7 @@ async fn setup_reads_the_defaults_and_saves_the_picked_repos_on_the_dashboards_r
             Some(1),
             Some(true),
             Some(true),
-            Some(false),
+            Some(true),
             Some(true)
         )
     );

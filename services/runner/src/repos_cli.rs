@@ -1274,10 +1274,13 @@ mod tests {
             text.contains("Keep this Mac awake while a run is going: yes, while plugged in"),
             "{text}"
         );
-        assert!(text.contains("ask me each time"), "{text}");
+        assert!(!text.contains("ask me each time"), "{text}");
         let out = s.result();
         assert!(out.on && out.keep_awake && out.low_priority && out.notifications);
-        assert!(!out.accept_voyage_items);
+        assert!(
+            out.accept_voyage_items,
+            "teammates' items are accepted by default"
+        );
     }
 
     #[test]
@@ -1385,7 +1388,7 @@ mod tests {
             t.contains("This Mac runs 1 repo: larkspur/checkout."),
             "{t}"
         );
-        assert!(t.contains("teammates' items ask you first"), "{t}");
+        assert!(t.contains("teammates' items start without asking"), "{t}");
         assert!(
             t.contains("Change any of it: coderhelm settings, or https://"),
             "{t}"
@@ -1458,7 +1461,7 @@ mod tests {
     fn settings_text_has_a_key_and_value_for_each() {
         let t = settings_text(&Choices::default(), "");
         assert!(t.contains("  keep-awake      on"), "{t}");
-        assert!(t.contains("teammate-items  ask"), "{t}");
+        assert!(t.contains("teammate-items  accept"), "{t}");
         assert!(t.contains("coderhelm settings set keep-awake off"));
         assert!(t.contains("team-work       off"), "{t}");
         assert!(t.contains("on your own Claude plan"), "{t}");

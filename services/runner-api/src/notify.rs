@@ -712,6 +712,7 @@ pub fn phrase(kind: &str) -> &'static str {
         "ci_failed_local" | "ci_failed_cloud" => "CI failed",
         "fixed" => "a fix was pushed",
         "machine_off" => "waiting for your machine",
+        k if k.starts_with("waiting_") => "waiting for your machine",
         "limit" => "waiting for your Claude plan to reset",
         "moved_to_cloud" => "moved to CoderHelm's cloud",
         "failed" => "stopped",
@@ -739,6 +740,10 @@ pub const KINDS: &[&str] = &[
     "ci_failed_cloud",
     "fixed",
     "machine_off",
+    "waiting_off",
+    "waiting_busy",
+    "waiting_paused",
+    "waiting_not_ready",
     "limit",
     "moved_to_cloud",
     "failed",
@@ -761,6 +766,7 @@ pub fn moment_of(kind: &str) -> Option<Moment> {
         "ci_failed_local" | "ci_failed_cloud" => Moment::CiFailed,
         "fixed" => Moment::Fixed,
         "machine_off" => Moment::MachineOff,
+        k if k.starts_with("waiting_") => Moment::MachineOff,
         "limit" => Moment::Limit,
         "moved_to_cloud" => Moment::MovedToCloud,
         "failed" | "upload_refused" | "check_failed" => Moment::Failed,
@@ -772,6 +778,45 @@ pub fn moment_of(kind: &str) -> Option<Moment> {
 /// and nothing else from the ticket.
 pub fn words(kind: &str, ticket_key: &str) -> (String, String) {
     let k = shown_key(ticket_key);
+    // Waiting for the machine, with why: `waiting_not_ready:<code>` says the
+    // readiness code's own line.
+    if let Some(why) = kind.strip_prefix("waiting_") {
+        const ACTS: &str =
+            "It waits for it. On the run page: Run in the cloud now, or Pick another machine.";
+        let (title, reason) = match why.split_once(':') {
+            Some(("not_ready", code)) => (
+                format!("{k} is waiting for your machine: not ready"),
+                serde_json::from_value::<crate::Readiness>(serde_json::Value::String(
+                    code.to_string(),
+                ))
+                .map(|r| {
+                    r.line()
+                        .replace("{repo}", "the repo")
+                        .replace("{tool}", "a tool")
+                })
+                .unwrap_or_else(|_| "Your machine isn't ready for it.".into()),
+            ),
+            _ => match why {
+                "busy" => (
+                    format!("{k} is waiting for your machine: busy"),
+                    "Your machine is busy with other tickets.".into(),
+                ),
+                "paused" => (
+                    format!("{k} is waiting for your machine: paused"),
+                    "Your machine is paused.".into(),
+                ),
+                "not_ready" => (
+                    format!("{k} is waiting for your machine: not ready"),
+                    "Your machine isn't ready for it.".into(),
+                ),
+                _ => (
+                    format!("{k} is waiting for your machine: asleep or off"),
+                    "Your machine is asleep or off.".into(),
+                ),
+            },
+        };
+        return (title, format!("{reason} {ACTS}"));
+    }
     let (t, b): (String, &str) = match kind {
         "plan_ready" => (
             format!("Plan ready: {k}"),

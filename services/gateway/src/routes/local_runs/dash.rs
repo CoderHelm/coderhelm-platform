@@ -413,7 +413,7 @@ fn team_side(team: &super::Team) -> TeamSide {
             .map(|p| p.by.clone())
             .unwrap_or_default(),
         fallback_minutes: p.wait_minutes(),
-        data: runner_api::machines::DataSide::of(&p.data),
+        data: runner_api::machines::DataSide::of(p),
         plan_model: String::new(),
         code_model: String::new(),
     }
@@ -1317,13 +1317,7 @@ pub(crate) async fn work_routes(
     } else {
         Vec::new()
     };
-    let name = people(state, &claims.team_id)
-        .await
-        .ok()
-        .and_then(|v| v.into_iter().find(|p| p.id == claims.sub))
-        .map(|p| p.name)
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| claims.email.clone());
+    let name = saver_name(state, claims).await;
     let at = Utc::now().to_rfc3339();
     common::local_runs::team_route::stamp(
         rows,
@@ -1336,6 +1330,17 @@ pub(crate) async fn work_routes(
         },
     )
     .map_err(|why| invalid(&why))
+}
+
+/// The saving admin's name, their email when they have none.
+async fn saver_name(state: &AppState, claims: &Claims) -> String {
+    people(state, &claims.team_id)
+        .await
+        .ok()
+        .and_then(|v| v.into_iter().find(|p| p.id == claims.sub))
+        .map(|p| p.name)
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| claims.email.clone())
 }
 
 /// `PUT /api/local-runs/policy` (admins).
@@ -1368,8 +1373,21 @@ pub async fn save_policy(
         Ok(rows) => p.work_routes = rows,
         Err(r) => return r,
     }
+    // Who turned each capability off is the server's to say: a new off
+    // gets this admin, an off kept from before keeps its record.
+    let name = saver_name(&state, &claims).await;
+    let at = Utc::now().to_rfc3339();
     let saved = match change_policy(&state, &claims.team_id, &claims.email, |tp| {
-        tp.local_runs = p.clone()
+        let mut next = p.clone();
+        next.stamp(
+            &tp.local_runs,
+            runner_api::policy::Saver {
+                name: &name,
+                id: &claims.sub,
+                at: &at,
+            },
+        );
+        tp.local_runs = next
     })
     .await
     {

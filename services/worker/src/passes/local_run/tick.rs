@@ -429,13 +429,20 @@ mod tests {
     #[test]
     fn the_lapse_wait_follows_the_policy() {
         use common::local_runs::api::policy::{Fallback, LocalRunsPolicy};
+        // Nobody chose: wait for the machine, up to the longest hold.
         let p = LocalRunsPolicy::default();
-        assert_eq!(lapse_wait_secs(&p), 600);
+        assert_eq!(lapse_wait_secs(&p), 16 * 3600);
         let hold = LocalRunsPolicy {
             fallback: Fallback::Wait,
             max_hold_hours: 2,
             ..Default::default()
         };
         assert_eq!(lapse_wait_secs(&hold), 7200);
+        // The team's saved 10 minutes is kept.
+        let ten = LocalRunsPolicy {
+            fallback: Fallback::WaitThenCloud,
+            ..Default::default()
+        };
+        assert_eq!(lapse_wait_secs(&ten), 600);
     }
 }

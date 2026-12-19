@@ -437,7 +437,10 @@ impl Tables {
             .await
             .map_err(err)?;
         Ok(r.item()
-            .and_then(|i| serde_json::from_str(&gs(i, "data")).ok())
+            .and_then(|i| {
+                serde_json::from_str::<runner_api::machines::PersonSettings>(&gs(i, "data")).ok()
+            })
+            .map(runner_api::machines::PersonSettings::upgraded)
             .unwrap_or_default())
     }
 
@@ -452,6 +455,8 @@ impl Tables {
     ) -> Result<Write, String> {
         let mut v = set.clone();
         v.version = expect + 1;
+        // Saved under today's defaults: a `false` from now on is a choice.
+        v.defaults = runner_api::policy::DEFAULTS;
         let data = serde_json::to_string(&v).map_err(err)?;
         let mut q = self
             .dynamo

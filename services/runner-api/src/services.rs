@@ -111,18 +111,20 @@ pub enum PullChoice {
     Never,
 }
 
-/// The team's block, `local_runs.services`. Off until an admin turns it on.
+/// The team's block, `local_runs.services`. On unless an admin turns it off;
+/// the runner owns Docker and Claude never gets it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ServicesPolicy {
-    #[serde(default)]
+    #[serde(default = "yes")]
     pub on: bool,
     /// Image patterns (`docker.io/library/*`, `ghcr.io/acme/*`). An image
     /// outside them is refused.
     #[serde(default = "default_registries")]
     pub registries: Vec<String>,
     /// Builds from the repository's Dockerfiles. Off: pulled images only.
-    #[serde(default)]
+    /// On unless an admin turns it off.
+    #[serde(default = "yes")]
     pub builds: bool,
     #[serde(default = "four")]
     pub max_cpus: u32,
@@ -144,9 +146,9 @@ pub struct ServicesPolicy {
     pub require_isolated_engine: bool,
     /// "Run job steps in the job's own container": a CI reproduction runs
     /// the failing step inside `jobs.<id>.container`'s image (or the
-    /// repository's dev container) on the services' network. Off by
-    /// default.
-    #[serde(default)]
+    /// repository's dev container) on the services' network. On unless
+    /// an admin turns it off.
+    #[serde(default = "yes")]
     pub job_container: bool,
 }
 
@@ -160,6 +162,9 @@ fn default_engines() -> Vec<Engine> {
         Engine::Orbstack,
         Engine::Podman,
     ]
+}
+fn yes() -> bool {
+    true
 }
 fn four() -> u32 {
     4
@@ -228,8 +233,9 @@ impl ServicesPolicy {
 pub struct RepoServices {
     /// `owner/name`.
     pub repo: String,
-    /// "Start this repo's services for tests". Off unless set.
-    #[serde(default)]
+    /// "Start this repo's services for tests". On unless the person
+    /// turned it off.
+    #[serde(default = "yes")]
     pub on: bool,
     #[serde(default)]
     pub engine: EngineChoice,
@@ -244,6 +250,20 @@ pub struct RepoServices {
 }
 
 impl RepoServices {
+    /// A repository the person never chose for: on, with the usual
+    /// numbers (clamped to the team's when granted).
+    pub fn unset(repo: &str) -> RepoServices {
+        RepoServices {
+            repo: repo.to_string(),
+            on: true,
+            engine: EngineChoice::default(),
+            cpus: 2,
+            memory_gb: 2,
+            disk_gb: 5,
+            pull: PullChoice::default(),
+        }
+    }
+
     pub fn invalid(&self) -> Option<&'static str> {
         if self.repo.len() > 200 || !self.repo.contains('/') {
             return Some("Repositories are written as owner/name.");
@@ -758,11 +778,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_new_team_has_services_off_and_safe_bounds() {
+    fn a_new_team_has_services_on_with_safe_bounds_and_an_off_is_kept() {
         let p = ServicesPolicy::default();
-        assert!(!p.on);
-        assert!(!p.builds);
-        assert!(!p.job_container);
+        assert!(p.on);
+        assert!(p.builds);
+        assert!(p.job_container);
+        assert!(!p.require_isolated_engine);
+        let off: ServicesPolicy =
+            serde_json::from_str(r#"{"on":false,"builds":false,"job_container":false}"#).unwrap();
+        assert!(!off.on && !off.builds && !off.job_container);
         assert_eq!(p.registries, vec!["docker.io/library/*"]);
         assert_eq!(
             (p.max_cpus, p.max_memory_gb, p.max_disk_gb, p.max_minutes),
@@ -809,15 +833,20 @@ mod tests {
         assert_eq!((g.cpus, g.memory_gb, g.disk_gb), (4, 2, 10));
         assert_eq!(g.max_minutes, 30);
         // Either side off: no grant.
-        assert!(grant(&ServicesPolicy::default(), &mine).is_none());
+        let team_off = ServicesPolicy {
+            on: false,
+            ..Default::default()
+        };
+        assert!(grant(&team_off, &mine).is_none());
         let off = RepoServices {
             on: false,
             ..mine.clone()
         };
         assert!(grant(&team, &off).is_none());
-        // A person's default is off.
+        // A person who never chose is on.
         let d: RepoServices = serde_json::from_str(r#"{"repo":"acme/web"}"#).unwrap();
-        assert!(!d.on);
+        assert!(d.on);
+        assert_eq!(RepoServices::unset("acme/web"), d);
         assert_eq!((d.cpus, d.memory_gb, d.disk_gb), (2, 2, 5));
     }
 

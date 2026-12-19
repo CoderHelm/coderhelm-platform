@@ -651,23 +651,29 @@ pub fn trim_inventory(inv: &mut runner_api::setup::SetupInventory) {
 
 /// Local services this machine may start: the team's block and the
 /// person's choice for each repository on this machine, the person's
-/// numbers clamped to the team's. Empty when either side is off.
+/// numbers clamped to the team's. A repository the machine reports with no
+/// choice is on (`RepoServices::unset`). Empty when either side is off.
 pub fn services_grants(
     set: &runner_api::machines::PersonSettings,
     device: &Device,
     team: &super::Team,
 ) -> Vec<runner_api::services::Grant> {
     let policy = &team.policy.local_runs;
-    set.services
+    let mut mine: Vec<runner_api::services::RepoServices> = set
+        .services
         .get(&device.device_id)
-        .map(|v| {
-            v.iter()
-                .filter(|c| policy.repo_allowed(&c.repo))
-                .filter_map(|c| runner_api::services::grant(&policy.services, c))
-                .take(200)
-                .collect()
-        })
-        .unwrap_or_default()
+        .cloned()
+        .unwrap_or_default();
+    for r in device.beat.iter().flat_map(|b| b.repos.iter()) {
+        if !mine.iter().any(|c| c.repo.eq_ignore_ascii_case(&r.repo)) {
+            mine.push(runner_api::services::RepoServices::unset(&r.repo));
+        }
+    }
+    mine.iter()
+        .filter(|c| policy.repo_allowed(&c.repo))
+        .filter_map(|c| runner_api::services::grant(&policy.services, c))
+        .take(200)
+        .collect()
 }
 
 async fn renew_held(
@@ -2405,7 +2411,8 @@ mod services_tests {
             policy: Default::default(),
         };
         team.policy.local_runs.repos = vec!["acme/web".into(), "acme/api".into()];
-        // The team hasn't turned services on: nothing.
+        // An admin turned services off: nothing.
+        team.policy.local_runs.services.on = false;
         assert!(services_grants(&set, &device, &team).is_empty());
         team.policy.local_runs.services = ServicesPolicy {
             on: true,
