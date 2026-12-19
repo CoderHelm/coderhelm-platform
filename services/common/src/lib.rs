@@ -509,6 +509,7 @@ pub mod spend_view;
 pub mod stale_prs;
 /// Who may ask CoderHelm for work from a GitHub comment or review.
 pub mod standing;
+pub mod steer;
 pub mod stop_judge;
 pub mod stop_rules;
 /// A team's run and PR-reviewed counts, each added exactly once.

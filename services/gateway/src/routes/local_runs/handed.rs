@@ -45,9 +45,15 @@ fn s(v: &str) -> AttributeValue {
     AttributeValue::S(v.to_string())
 }
 
-/// A run's own text field.
+/// A run's own text field; empty when unset or not read.
 async fn field(state: &AppState, team: &str, run: &str, k: &str) -> String {
-    state
+    try_field(state, team, run, k).await.unwrap_or_default()
+}
+
+/// A run's own text field, empty when unset, or the read's error (a failed
+/// read is never "no machine keeps a copy" or "nothing kept").
+async fn try_field(state: &AppState, team: &str, run: &str, k: &str) -> Result<String, String> {
+    let o = state
         .dynamo
         .get_item()
         .table_name(&state.config.runs_table_name)
@@ -56,10 +62,11 @@ async fn field(state: &AppState, team: &str, run: &str, k: &str) -> String {
         .consistent_read(true)
         .send()
         .await
-        .ok()
-        .and_then(|o| o.item().and_then(|i| i.get(k)).cloned())
+        .map_err(|e| e.to_string())?;
+    Ok(o.item()
+        .and_then(|i| i.get(k))
         .and_then(|v| v.as_s().ok().cloned())
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 /// Whether `rec` is taken over by `person`, read with the takeover's own
@@ -393,11 +400,17 @@ pub async fn give_back(
             "Only the person who took this run over can give it back.",
         );
     }
-    let device = field(&state, &team, &run_id, "local_handed_device").await;
+    let device = match try_field(&state, &team, &run_id, "local_handed_device").await {
+        Ok(d) => d,
+        Err(e) => return unavailable("Run's machine not read for a give-back", e),
+    };
     let machine = if device.is_empty() {
         None
     } else {
-        t.device(&team, &device).await.ok().flatten()
+        match t.device(&team, &device).await {
+            Ok(d) => d,
+            Err(e) => return unavailable("Machine not read for a give-back", e),
+        }
     };
     match machine.filter(|d| d.state == "active") {
         Some(d) => {
@@ -417,7 +430,10 @@ pub async fn give_back(
         None => {
             // No machine keeps a copy: the run goes on from its branch and
             // the last work CoderHelm kept for it.
-            let kept = field(&state, &team, &run_id, "local_checkpoint").await;
+            let kept = match try_field(&state, &team, &run_id, "local_checkpoint").await {
+                Ok(k) => k,
+                Err(e) => return unavailable("Kept work not read for a give-back", e),
+            };
             match resume(&state, &team, &run_id, &rec, &kept, &claims.email).await {
                 Ok(()) => ok(json!({ "waiting_for": "", "message": back_words(!kept.is_empty()) })),
                 Err(r) => r,

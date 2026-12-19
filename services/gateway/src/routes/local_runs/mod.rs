@@ -32,6 +32,9 @@ mod handed_tests;
 #[cfg(test)]
 mod jira_rows_tests;
 pub mod mcp;
+pub mod move_run;
+#[cfg(test)]
+mod move_run_tests;
 #[cfg(test)]
 mod notify_e2e;
 #[cfg(test)]
@@ -46,6 +49,7 @@ pub mod runner;
 pub mod session;
 #[cfg(test)]
 mod session_tests;
+pub mod steer;
 #[cfg(test)]
 mod team_work_tests;
 #[cfg(test)]
@@ -90,7 +94,16 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "/runner/runs/:run_id/takeover",
         "handed::runner_takeover",
     ),
+    ("POST", "/runner/runs/:run_id/move", "move_run::runner_move"),
     ("POST", "/runner/runs/:run_id/handed", "handed::handed"),
+    ("GET", "/runner/team-runs", "steer::team_runs"),
+    ("POST", "/runner/runs/:run_id/say", "steer::say"),
+    (
+        "GET",
+        "/runner/runs/:run_id/conversation",
+        "steer::conversation",
+    ),
+    ("POST", "/runner/runs/:run_id/steer", "steer::taken"),
     ("POST", "/runner/signout", "runner::signout"),
     ("POST", "/runner/report", "runner::report"),
     ("POST", "/runner/runs/:run_id/asks", "asks::ask"),

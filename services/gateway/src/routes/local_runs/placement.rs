@@ -11,11 +11,12 @@
 use std::collections::HashMap;
 
 use aws_sdk_dynamodb::types::AttributeValue;
+use common::local_runs::move_run::{self, MoveTo};
 use common::local_runs::route::{self, Decision, Override};
 use common::local_runs::store::{Device, RunRecord};
 use common::local_runs::team_route;
 use runner_api::machines::{
-    Executor, LocalState, Placement, PlacementStage, RouteReason, WhereWhy,
+    Executor, LocalState, Moving, Placement, PlacementStage, RouteReason, WhereWhy,
 };
 
 use super::tables;
@@ -174,6 +175,20 @@ pub async fn of_run(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
             } else {
                 String::new()
             };
+            // A run in the cloud whose coding hasn't started may still move
+            // to a machine (`move_run`).
+            let status = gs(item, "status");
+            let open = |to| move_run::may_move(rec, &status, to).is_ok();
+            let acts = claims.role_level() >= 1 && executor == Executor::Cloud;
+            let (can_local, can_move) = if acts && open(MoveTo::Machine("")) {
+                let devices = t.devices(team).await.unwrap_or_default();
+                let has_own = devices
+                    .iter()
+                    .any(|d| d.person_id == claims.sub && d.active());
+                (mine && has_own && open(MoveTo::Assignee), has_own || admin)
+            } else {
+                (false, false)
+            };
             Placement {
                 stage: PlacementStage::Decided,
                 executor,
@@ -190,13 +205,36 @@ pub async fn of_run(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
                 waits: rec.state == Some(LocalState::WaitingForMachine),
                 viewer_jira_unlinked,
                 chosen_by_viewer: false,
-                // The run's own panel offers the moves once it is routed.
-                can_local: false,
+                // The run's own panel offers the moves once it is on a
+                // machine; a cloud run moves here until its coding starts.
+                can_local,
                 can_cloud: false,
+                can_move,
+                kind: can_move.then(|| kind_of(item, rec, &assignee)),
+                moving: rec
+                    .move_ask
+                    .as_ref()
+                    .filter(|_| executor == Executor::Cloud)
+                    .map(|a| Moving {
+                        label: a.label.clone(),
+                        by_name: a.by_name.clone(),
+                    }),
             }
         }
         Known::AfterPlan => after_plan(state, claims, item, rec).await,
     }
+}
+
+/// A preview built while a read failed: said as "not checked", with no
+/// move offered on it.
+pub fn not_checked(mut p: Placement, failed: &[&str]) -> Placement {
+    if !failed.is_empty() {
+        tracing::warn!(reads = ?failed, "Placement preview: reads failed, shown as not checked");
+        p.why = WhereWhy::NotChecked;
+        p.can_local = false;
+        p.can_cloud = false;
+    }
+    p
 }
 
 /// Where the coding step goes if the hand-off were now.
@@ -217,17 +255,36 @@ async fn after_plan(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
         }
     }
     let over = override_of(rec, &assignee);
+    // A read that fails is kept apart from a real answer: the preview is
+    // marked "not checked" and offers no move (never "local runs off",
+    // "no machine" or "can't read the repo" from a failed read).
+    let mut failed: Vec<&'static str> = Vec::new();
     let member = match assignee.as_str() {
         "" => None,
-        id => super::member(state, team, id).await.ok().flatten(),
+        id => super::member(state, team, id).await.unwrap_or_else(|_| {
+            failed.push("the assignee");
+            None
+        }),
     };
-    let policy = super::team(state, team).await.ok();
+    let policy = super::team(state, team)
+        .await
+        .map_err(|_| failed.push("the team's policy"))
+        .ok();
     let settings = match &member {
-        Some(m) => t.settings_of(team, &m.sub).await.unwrap_or_default(),
+        Some(m) => t.settings_of(team, &m.sub).await.unwrap_or_else(|_| {
+            failed.push("the assignee's settings");
+            Default::default()
+        }),
         None => Default::default(),
     };
-    let devices = t.devices(team).await.unwrap_or_default();
-    let works = t.team_works(team).await.unwrap_or_default();
+    let devices = t.devices(team).await.unwrap_or_else(|_| {
+        failed.push("the machines");
+        Vec::new()
+    });
+    let works = t.team_works(team).await.unwrap_or_else(|_| {
+        failed.push("the waiting rounds");
+        Vec::new()
+    });
     let machines: Vec<route::Machine> = match &member {
         Some(m) => devices
             .iter()
@@ -255,7 +312,10 @@ async fn after_plan(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
             let login = m.github_login.clone().unwrap_or_default();
             let perm = super::github_permission(state, installation, &repo, &login)
                 .await
-                .unwrap_or_else(|_| "none".into());
+                .unwrap_or_else(|_| {
+                    failed.push("GitHub access");
+                    "none".into()
+                });
             Some(route::Assignee {
                 user_id: m.sub.clone(),
                 role: m.role.clone(),
@@ -299,18 +359,7 @@ async fn after_plan(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
             .as_ref()
             .map(|p| p.policy.local_runs.work_routes.clone())
             .unwrap_or_default();
-        let source = match gs(item, "ticket_source").as_str() {
-            "jira" => common::messages::TicketSource::Jira,
-            "alert" => common::messages::TicketSource::Alert,
-            _ => common::messages::TicketSource::Github,
-        };
-        let kind = team_route::kind_of_fields(
-            &source,
-            !gs(item, "voyage_item").is_empty(),
-            &assignee,
-            &rec.ticket_key,
-            &gs(item, "title"),
-        );
+        let kind = kind_of(item, rec, &assignee);
         let choice = match over {
             Some(Override::Cloud) => team_route::RunChoice::Cloud,
             Some(Override::Local) => team_route::RunChoice::Assignee,
@@ -326,7 +375,10 @@ async fn after_plan(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
             team_route::Pick::Machine { device, .. } => {
                 let dev = devices.iter().find(|x| x.device_id == device).cloned();
                 let owner_settings = match &dev {
-                    Some(x) => t.settings_of(team, &x.person_id).await.unwrap_or_default(),
+                    Some(x) => t.settings_of(team, &x.person_id).await.unwrap_or_else(|_| {
+                        failed.push("the machine owner's settings");
+                        Default::default()
+                    }),
                     None => Default::default(),
                 };
                 let machine = dev.as_ref().map(|x| {
@@ -384,7 +436,7 @@ async fn after_plan(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
         None => name.clone(),
     };
     let acts = claims.role_level() >= 1;
-    Placement {
+    let p = Placement {
         stage: PlacementStage::AfterPlan,
         executor: d.executor,
         why,
@@ -405,12 +457,62 @@ async fn after_plan(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
             && d.executor == Executor::Cloud
             && decide(Some(Override::Local)).executor == Executor::Local,
         can_cloud: acts && d.executor == Executor::Local,
+        can_move: false,
+        kind: None,
+        moving: None,
+    };
+    not_checked(p, &failed)
+}
+
+/// The run's kind of work ("Where work runs"), from its record.
+pub fn kind_of(item: &Item, rec: &RunRecord, assignee: &str) -> runner_api::team_work::WorkKind {
+    let source = match gs(item, "ticket_source").as_str() {
+        "jira" => common::messages::TicketSource::Jira,
+        "alert" => common::messages::TicketSource::Alert,
+        _ => common::messages::TicketSource::Github,
+    };
+    if let Some(k) = rec.team_kind {
+        return k;
     }
+    team_route::kind_of_fields(
+        &source,
+        !gs(item, "voyage_item").is_empty(),
+        assignee,
+        &rec.ticket_key,
+        &gs(item, "title"),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_built_on_a_failed_read_offers_nothing() {
+        let p = Placement {
+            stage: PlacementStage::AfterPlan,
+            executor: Executor::Cloud,
+            why: WhereWhy::LocalRunsOff,
+            person_name: String::new(),
+            machine_name: String::new(),
+            machine_os: None,
+            mine: true,
+            wait_minutes: None,
+            waits: false,
+            viewer_jira_unlinked: false,
+            chosen_by_viewer: false,
+            can_local: true,
+            can_cloud: true,
+            can_move: false,
+            kind: None,
+            moving: None,
+        };
+        let same = not_checked(p.clone(), &[]);
+        assert_eq!(same, p);
+        let n = not_checked(p, &["the team's policy"]);
+        assert_eq!(n.why, WhereWhy::NotChecked);
+        assert!(!n.can_local && !n.can_cloud);
+    }
 
     fn rec() -> RunRecord {
         RunRecord {

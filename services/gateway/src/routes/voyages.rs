@@ -89,6 +89,15 @@ pub struct VoyageSummary {
     /// The Jira epic the voyage is synced with, when it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epic: Option<EpicLine>,
+    /// Of `merged`: items done with no CoderHelm run or pull request (done
+    /// in Jira, before or beside CoderHelm).
+    #[serde(default)]
+    #[schema(example = json!(0))]
+    pub done_outside: u32,
+    /// CoderHelm started the voyage (it left Planning at least once).
+    #[serde(default)]
+    #[schema(example = json!(true))]
+    pub started: bool,
 }
 
 /// The Jira epic a voyage in the list is synced with.
@@ -161,17 +170,25 @@ pub struct ListCounts {
     pub archived: u32,
 }
 
-/// The voyages list.
+/// The voyages list: one page of a tab.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct VoyageList {
-    /// In priority order.
+    /// One page of the tab, in its order: priority on Active and Planning,
+    /// the newest first on Done and Archived.
     pub voyages: Vec<VoyageSummary>,
-    /// Done in the last 30 days.
+    /// Done in the last 30 days (Active, first page, no search only).
     pub done_recently: Vec<VoyageSummary>,
-    /// Capacity.
+    /// Who has room this week, only with `capacity=true`
+    /// (`GET /api/voyages/capacity` reads it on its own).
+    #[serde(default)]
     pub capacity: Vec<CapacityTile>,
-    /// Counts.
+    /// How many voyages each tab has (all of them, not this page).
     pub counts: ListCounts,
+    /// Pass as `cursor` for the next page; missing on the last one. With a
+    /// search a page can come back short (or empty) and still have more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = json!("VkxJU1QjYWN0aXZlIzAwMDAwMDAwMDIj"))]
+    pub next_cursor: Option<String>,
     /// Whether the caller may reorder voyages and turn on auto-run.
     #[schema(example = json!(true))]
     pub can_reorder: bool,
@@ -181,12 +198,50 @@ pub struct VoyageList {
     pub jira_epics: common::voyage_sync::epic_discover::EpicDiscovery,
 }
 
-#[derive(Debug, Clone, Deserialize, IntoParams)]
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct ListQuery {
     /// `active` (default), `planning`, `done` or `archived`.
     #[param(example = "active")]
     pub tab: Option<String>,
+    /// From the last page's `next_cursor`.
+    pub cursor: Option<String>,
+    /// Voyages per page, 1 to 50 (25 when missing).
+    #[param(example = 25)]
+    pub limit: Option<u32>,
+    /// Only voyages whose title has these words.
+    #[param(example = "checkout")]
+    pub q: Option<String>,
+    /// Also answer the capacity strip (slower; prefer `GET /api/voyages/capacity`).
+    pub capacity: Option<bool>,
+}
+
+/// Who has room this week.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CapacityList {
+    /// The cloud, each laptop, people and tokens.
+    pub capacity: Vec<CapacityTile>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ItemsQuery {
+    /// From the last page's `next_cursor`.
+    pub cursor: Option<String>,
+    /// Items per page, 1 to 100 (50 when missing).
+    #[param(example = 50)]
+    pub limit: Option<u32>,
+}
+
+/// One page of a voyage's items.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ItemPage {
+    /// In the order they are stored (by id); the voyage page sorts them.
+    pub items: Vec<Item>,
+    /// Pass as `cursor` for the next page; missing on the last one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = json!("UExBTiMwMUpCOFYwSzNNI1RBU0sjMDFKQjhWMVo"))]
+    pub next_cursor: Option<String>,
 }
 
 /// A voyage template: milestones, item shapes, checks and gates.
@@ -453,6 +508,11 @@ pub enum EditOp {
         to: Option<String>,
         #[serde(default)]
         how: Option<RunWhere>,
+        /// A run going on a machine, for an item that now goes to the
+        /// cloud, moves at once instead of finishing there
+        /// (`POST /api/voyages/{id}/handover` says which can).
+        #[serde(default)]
+        move_now: bool,
     },
     Update {
         item: String,
@@ -972,7 +1032,7 @@ type Res<T> = Result<Json<T>, StatusCode>;
 
 /// GET /api/voyages
 #[utoipa::path(get, path = "/api/voyages", tag = "Voyages", operation_id = "listVoyages",
-    description = "The team's voyages in priority order (a higher voyage gets free slots first), with the capacity strip: the cloud, each laptop, people and tokens this week. `tab` picks active, planning, done or archived.",
+    description = "One page of the team's voyages on a tab (`active`, `planning`, `done` or `archived`): priority order on Active and Planning (a higher voyage gets free slots first), the newest first on Done and Archived. Pass `next_cursor` back as `cursor` for the next page; `q` searches titles; `counts` are every voyage on each tab.",
     summary = "List voyages", params(ListQuery),
     responses((status = 200, description = "The team's voyages in priority order, with capacity.", body = VoyageList),
         (status = 404, description = "No such voyage, or not on your team.", body = crate::openapi::ErrorBody)),
@@ -983,6 +1043,35 @@ pub async fn list_voyages(
     Query(q): Query<ListQuery>,
 ) -> Res<VoyageList> {
     crate::voyage_api::list(&state, &claims, q).await
+}
+
+/// GET /api/voyages/capacity
+#[utoipa::path(get, path = "/api/voyages/capacity", tag = "Voyages", operation_id = "voyageCapacity",
+    description = "Who has room this week for voyage work: the cloud, each laptop, people and the tokens spent.",
+    summary = "Voyage capacity",
+    responses((status = 200, description = "The capacity strip.", body = CapacityList)),
+    security(("api_key" = ["view"])))]
+pub async fn capacity(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+) -> Res<CapacityList> {
+    crate::voyage_api::capacity(&state, &claims).await
+}
+
+/// GET /api/voyages/:voyage_id/items
+#[utoipa::path(get, path = "/api/voyages/{voyage_id}/items", tag = "Voyages", operation_id = "listVoyageItems",
+    description = "A voyage's items a page at a time (at most 100), for voyages with many items (an epic with thousands of issues). Pass `next_cursor` back as `cursor`.",
+    summary = "List a voyage's items", params(("voyage_id" = String, Path, description = "The voyage."), ItemsQuery),
+    responses((status = 200, description = "One page of items.", body = ItemPage),
+        (status = 404, description = "No such voyage, or not on your team.", body = crate::openapi::ErrorBody)),
+    security(("api_key" = ["view"])))]
+pub async fn list_items(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Path(voyage_id): Path<String>,
+    Query(q): Query<ItemsQuery>,
+) -> Res<ItemPage> {
+    crate::voyage_api::items_page(&state, &claims, &voyage_id, q).await
 }
 
 /// GET /api/voyages/templates
@@ -1001,7 +1090,7 @@ pub async fn list_templates(
 
 /// PUT /api/voyages/priority
 #[utoipa::path(put, path = "/api/voyages/priority", tag = "Voyages", operation_id = "setVoyagePriority",
-    description = "Sets the order of the team's active voyages. A higher voyage gets free slots first. Send every active voyage id.",
+    description = "Reorders voyages: send the ids in their new order (the pages you have open, at most 200). They take the places they held among themselves; voyages you leave out keep theirs. A higher voyage gets free slots first.",
     summary = "Reorder voyages", request_body = PriorityOrder,
     responses((status = 200, description = "The list in its new order.", body = VoyageList),
         (status = 403, description = "Only maintainers and admins reorder voyages.", body = crate::openapi::ErrorBody)),
@@ -1300,6 +1389,92 @@ pub async fn update_settings(
 ) -> Res<Voyage> {
     claims.require_role(1)?;
     crate::voyage_api::update_settings(&state, &claims, &voyage_id, body).await
+}
+
+fn refusal_response(r: crate::voyage_api::hands::Refusal) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let code = match r.0 {
+        StatusCode::FORBIDDEN => "forbidden",
+        StatusCode::NOT_FOUND => "not_found",
+        StatusCode::CONFLICT => "conflict",
+        _ => "bad_request",
+    };
+    (r.0, Json(serde_json::json!({ "error": r.1, "code": code }))).into_response()
+}
+
+fn hands_answer<T: Serialize>(
+    r: Result<Json<T>, crate::voyage_api::hands::Refusal>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match r {
+        Ok(j) => j.into_response(),
+        Err(e) => refusal_response(e),
+    }
+}
+
+/// PUT /api/voyages/:voyage_id/owner
+#[utoipa::path(put, path = "/api/voyages/{voyage_id}/owner", tag = "Voyages", operation_id = "changeVoyageOwner",
+    summary = "Change who owns a voyage",
+    description = "The owner answers for the voyage: its needs-you lines and the digest go to them, and their own machine counts as theirs for its items. The owner, or someone who may run voyages (`voyages.autorun`), can change it, to any member who isn't read-only. Logged as a decision and in the team's audit log.",
+    params(("voyage_id" = String, Path, description = "The voyage id.")),
+    request_body = crate::voyage_api::hands::OwnerChange,
+    responses((status = 200, description = "The voyage.", body = Voyage),
+        (status = 400, description = "Not a member, read-only, already the owner, or the voyage is finished.", body = crate::openapi::ErrorBody),
+        (status = 403, description = "Not the owner and may not run voyages.", body = crate::openapi::ErrorBody)),
+    security(("api_key" = ["plans"])))]
+pub async fn change_owner(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Path(voyage_id): Path<String>,
+    Json(body): Json<crate::voyage_api::hands::OwnerChange>,
+) -> axum::response::Response {
+    if let Err(c) = claims.require_role(1) {
+        return refusal_response((c, "Your role can't do that.".into()));
+    }
+    hands_answer(crate::voyage_api::hands::change_owner(&state, &claims, &voyage_id, body).await)
+}
+
+/// PUT /api/voyages/:voyage_id/run-on
+#[utoipa::path(put, path = "/api/voyages/{voyage_id}/run-on", tag = "Voyages", operation_id = "setVoyageRunOn",
+    summary = "Choose where a voyage's items run",
+    description = "\"Run on\" for the voyage (with no `items`: the default for every item without its own) or for the named items: `default` (the team's \"Where work runs\" row; for an item, the voyage's choice), `cloud`, or `machine:<device id>`. A machine is checked as every \"Run on\" is: only an admin or the machine's owner may pick it, and its owner must allow voyage items there (the Run on menu lists the places). When the run is handed off, the machine is checked again and an offline, paused or busy machine sends it to the cloud with why. With `move_now`, runs going on a machine for items that now go to the cloud move at once instead of finishing there.",
+    params(("voyage_id" = String, Path, description = "The voyage id.")),
+    request_body = crate::voyage_api::hands::RunOnChange,
+    responses((status = 200, description = "The voyage.", body = Voyage),
+        (status = 400, description = "Not a place it can run, a finished item, or no such item.", body = crate::openapi::ErrorBody),
+        (status = 403, description = "Only an admin or the machine's owner can pick a machine.", body = crate::openapi::ErrorBody)),
+    security(("api_key" = ["plans"])))]
+pub async fn set_run_on(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Path(voyage_id): Path<String>,
+    Json(body): Json<crate::voyage_api::hands::RunOnChange>,
+) -> axum::response::Response {
+    if let Err(c) = claims.require_role(1) {
+        return refusal_response((c, "Your role can't do that.".into()));
+    }
+    hands_answer(crate::voyage_api::hands::set_run_on(&state, &claims, &voyage_id, body).await)
+}
+
+/// POST /api/voyages/:voyage_id/handover
+#[utoipa::path(post, path = "/api/voyages/{voyage_id}/handover", tag = "Voyages", operation_id = "previewVoyageHandover",
+    summary = "What a change of hands does to runs going now",
+    description = "Before giving items to someone (`to`, `how`, as the `assign` edit) or moving where they run (`where`, as `run-on`): for each item, whether a run is going and where, and what happens if you confirm. A run finishes where it is and the next round follows the change; a run on a machine for an item that now goes to the cloud can move now instead (`move_now`). Changes nothing.",
+    params(("voyage_id" = String, Path, description = "The voyage id.")),
+    request_body = crate::voyage_api::hands::HandoverAsk,
+    responses((status = 200, description = "What happens to each item's run.", body = crate::voyage_api::hands::HandoverPreview),
+        (status = 400, description = "No such item or person, or not a place it can run.", body = crate::openapi::ErrorBody)),
+    security(("api_key" = ["plans"])))]
+pub async fn preview_handover(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Path(voyage_id): Path<String>,
+    Json(body): Json<crate::voyage_api::hands::HandoverAsk>,
+) -> axum::response::Response {
+    if let Err(c) = claims.require_role(1) {
+        return refusal_response((c, "Your role can't do that.".into()));
+    }
+    hands_answer(crate::voyage_api::hands::handover(&state, &claims, &voyage_id, body).await)
 }
 
 /// POST /api/voyages/:voyage_id/tracker

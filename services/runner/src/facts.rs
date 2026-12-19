@@ -14,6 +14,7 @@ use runner_api::machines::{MachineNote, MachineNoteKind as K};
 use runner_api::AuthKind;
 
 use crate::preflight::run_text;
+use crate::unknown::{self, Check};
 use crate::{home, unit};
 
 /// What the probes found.
@@ -146,8 +147,54 @@ fn ssh_locked(user_home: &Path) -> bool {
         .filter(|p| p.is_file())
         .any(|p| {
             let p = p.to_string_lossy().to_string();
-            run_text("ssh-keygen", &["-y", "-P", "", "-f", &p]).is_none()
+            // Only ssh-keygen's own refusal means a passphrase; one that
+            // didn't run says nothing about the key.
+            match unknown::probe_args("ssh-keygen", &["-y", "-P", "", "-f", &p]) {
+                Ok(a) => {
+                    unknown::set(Check::SshKeys, "", None);
+                    !a.ok()
+                }
+                Err(why) => {
+                    unknown::set(Check::SshKeys, "", Some(&why));
+                    false
+                }
+            }
         })
+}
+
+/// `launchctl print gui/<uid>/<label>`: the item isn't loaded only when
+/// launchctl says it can't find it (exit 113); any other failure is
+/// "couldn't check" and isn't shown as off.
+pub fn login_item_from(a: Result<unknown::Answer, String>) -> (bool, Option<String>) {
+    match a {
+        Ok(a) if a.ok() => (false, None),
+        Ok(a) if a.code == Some(113) => (true, None),
+        Ok(a) => (
+            false,
+            Some(format!(
+                "launchctl exited with code {}",
+                a.code.unwrap_or_default()
+            )),
+        ),
+        Err(why) => (false, Some(why)),
+    }
+}
+
+/// `git config --global --get commit.gpgsign`: exit 1 is "not set"; any
+/// other failure is "couldn't check".
+pub fn gpgsign_from(a: Result<unknown::Answer, String>) -> (bool, Option<String>) {
+    match a {
+        Ok(a) if a.ok() => (a.stdout.trim().eq_ignore_ascii_case("true"), None),
+        Ok(a) if a.code == Some(1) => (false, None),
+        Ok(a) => (
+            false,
+            Some(format!(
+                "git config exited with code {}",
+                a.code.unwrap_or_default()
+            )),
+        ),
+        Err(why) => (false, Some(why)),
+    }
 }
 
 /// Probes the machine.
@@ -156,13 +203,21 @@ pub fn gather(cfg: &home::Config, auth: AuthKind, keep_awake: bool) -> Seen {
     let user_home = home::user_home();
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
-    let login_item_off = mac
-        && unit::plist_path().is_file()
-        && run_text(
+    let login_item_off = if mac && unit::plist_path().is_file() {
+        let (off, why) = login_item_from(unknown::probe_args(
             "/bin/launchctl",
             &["print", &format!("gui/{uid}/{}", unit::LABEL)],
-        )
-        .is_none();
+        ));
+        unknown::set(Check::LoginItem, "", why.as_deref());
+        off
+    } else {
+        false
+    };
+    let (gpgsign, why) = gpgsign_from(unknown::probe_args(
+        "git",
+        &["config", "--global", "--get", "commit.gpgsign"],
+    ));
+    unknown::set(Check::GitSigning, "", why.as_deref());
     Seen {
         mac,
         env_proxy: env_any(&["HTTPS_PROXY", "https_proxy"]),
@@ -179,8 +234,7 @@ pub fn gather(cfg: &home::Config, auth: AuthKind, keep_awake: bool) -> Seen {
         claude_keychain: matches!(auth, AuthKind::PersonalPlan | AuthKind::OrgPlan),
         privacy_folder: privacy_folder(&home::root(), &user_home),
         ssh_locked: ssh_locked(&user_home),
-        gpgsign: run_text("git", &["config", "--global", "--get", "commit.gpgsign"])
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true")),
+        gpgsign,
         keep_awake: keep_awake && crate::awake::keep_awake_command(1).is_some(),
     }
 }
@@ -188,6 +242,36 @@ pub fn gather(cfg: &home::Config, auth: AuthKind, keep_awake: bool) -> Seen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn answer(code: i32, out: &str) -> Result<unknown::Answer, String> {
+        Ok(unknown::Answer {
+            code: Some(code),
+            stdout: out.into(),
+        })
+    }
+
+    #[test]
+    fn a_login_item_is_off_only_when_launchctl_says_so() {
+        assert_eq!(login_item_from(answer(0, "gui/501/x = {")), (false, None));
+        assert_eq!(login_item_from(answer(113, "")), (true, None));
+        // A launchctl that hung, failed some other way or didn't start
+        // says nothing about the item.
+        let (off, why) = login_item_from(Err("launchctl didn't answer within 10 seconds".into()));
+        assert!(!off);
+        assert!(why.unwrap().contains("didn't answer"));
+        let (off, why) = login_item_from(answer(5, ""));
+        assert!(!off);
+        assert_eq!(why.as_deref(), Some("launchctl exited with code 5"));
+    }
+
+    #[test]
+    fn git_signing_unset_is_not_unchecked() {
+        assert_eq!(gpgsign_from(answer(0, "true\n")), (true, None));
+        assert_eq!(gpgsign_from(answer(1, "")), (false, None));
+        let (on, why) = gpgsign_from(Err("git isn't on the runner's PATH".into()));
+        assert!(!on);
+        assert!(why.is_some());
+    }
 
     #[test]
     fn a_proxy_is_named_by_its_host_only() {

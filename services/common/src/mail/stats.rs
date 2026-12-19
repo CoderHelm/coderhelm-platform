@@ -78,7 +78,7 @@ pub fn kind_of(template: &str) -> &'static str {
         // Billing emails (hosted only): notices about the team's plan.
         t if crate::billing::Template::parse(t).is_some() => "notices",
         "run_complete" | "run_failed" | "review" | "review_complete" | "plugin_approval"
-        | "skill_run_result" | "support_update" | "update_notice" => "notices",
+        | "skill_run_result" | "support_update" | "update_notice" | "whats_new" => "notices",
         // Runs on people's machines: their moments and daily digest.
         t if t.starts_with("local_") => "notices",
         // A voyage's daily digest.

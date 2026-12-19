@@ -489,6 +489,28 @@ fn cases() -> Vec<(&'static str, &'static str, Value, Option<&'static str>)> {
             Some("Acme"),
         ),
         (
+            "whats_new",
+            "whats_new",
+            json!({
+                "version": "v1.4.0", "link": sys, "update_link": format!("{APP}/settings/system/#version"),
+                "ids": "2030-03-08-plan-on-your-mac,2030-03-07-epics-in-voyages,2030-03-06-voyage-templates,2030-03-05-faster-reviews,2030-03-04-test-email",
+                "current": "v1.3.2", "newest": "v1.4.0", "on_latest": "no",
+                "since": "Mar 1", "checked_at": "Mar 8, 9:05 AM (Europe/Madrid)",
+            }),
+            Some("Acme"),
+        ),
+        (
+            "whats_new_up_to_date",
+            "whats_new",
+            json!({
+                "version": "v1.4.0", "link": sys,
+                "ids": "2030-03-08-plan-on-your-mac",
+                "current": "v1.4.0", "newest": "v1.4.0", "on_latest": "yes",
+                "since": "Mar 1", "checked_at": "Mar 8, 9:05 AM (UTC)",
+            }),
+            Some("Acme"),
+        ),
+        (
             "domain_live",
             "update_notice",
             json!({"what": "domain_live", "link": format!("{APP}/settings/system/#domain"), "checked_at": "2026-10-31 15:00 UTC"}),
@@ -571,6 +593,11 @@ fn written(
         t.install_may_send,
     )
     .unwrap_or_else(|e| panic!("{template}: {e:?}"));
+    let mut v = v;
+    if t.id == "whats_new" {
+        // The relay's words, from the release's notes; links only to the install.
+        super::whats_new::fill(&mut v, &super::whats_new::fixtures::sample(), APP, false);
+    }
     // As the relay names it: the organization, else the install's domain.
     let label = naming::label(org, Some(HOST), None, "coderhelm.com");
     let from = if t.install_may_send {
@@ -613,8 +640,11 @@ fn every_relayed_email_matches_its_golden_file() {
             // As the install (or the hosted deployment) sends it itself.
             let t = super::templates::get(template).unwrap();
             let hosts = vec![HOST.to_string()];
-            let (t, v) = check(t.id, params.as_object().unwrap(), &hosts, false).unwrap();
-            let own = super::templates::render_own(t, &v, HOST, true);
+            let (t, mut v) = check(t.id, params.as_object().unwrap(), &hosts, false).unwrap();
+            if t.id == "whats_new" {
+                super::whats_new::fill(&mut v, &super::whats_new::fixtures::sample(), APP, true);
+            }
+            let own = super::templates::render_own(t, &v, HOST, t.id != "whats_new");
             let page = format!(
                 "<!-- {name} -->\n<div style=\"font:13px/1.5 Menlo,monospace;background:#f4f4f4;padding:12px 24px;border-bottom:1px solid #ddd\">From: CoderHelm<br>Subject: {}</div>\n{}",
                 escape(&own.subject),

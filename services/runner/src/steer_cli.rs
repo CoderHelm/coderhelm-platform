@@ -1,0 +1,876 @@
+//! Talking to runs from the terminal: `coderhelm runs` lists the team's
+//! newest runs beside this machine's, `coderhelm say <run> "..."` sends a
+//! run a message, and `coderhelm attach [run]` follows a run live and
+//! sends what the person types, back and forth. Ctrl-C (or Ctrl-D) leaves;
+//! the run goes on. For a run working on this machine, attach shows its
+//! Claude session's lines too.
+//!
+//! Every message goes through the run page's own path on the server
+//! (`POST /api/runner/runs/{run}/say`), checked as the person's own click:
+//! a working run reads it at its next step, a finished run starts a round
+//! with it. On a terminal the questions use the arrow-key look of setup
+//! (`crate::form`); without one, attach prints a plain stream and reads
+//! nothing.
+
+use std::collections::HashMap;
+use std::io::{IsTerminal, Write};
+use std::sync::Arc;
+use std::time::Duration;
+
+use runner_api::steer::{Conversation, RunRow, RunRows, SayAnswer, SayPost};
+
+use crate::api::{Api, ApiError};
+use crate::form::{Keys, Look, Opt, Ui};
+use crate::home;
+
+/// What the commands need from the server.
+pub trait Talk: Send + Sync {
+    fn runs(&self) -> Result<Vec<RunRow>, String>;
+    fn say(&self, run: &str, text: &str) -> Result<SayAnswer, String>;
+    fn conversation(&self, run: &str, after: &str) -> Result<Conversation, String>;
+}
+
+/// The server, as this machine's person.
+#[derive(Clone)]
+pub struct Remote {
+    pub api: Arc<Api>,
+    pub dev: String,
+}
+
+fn words(e: ApiError) -> String {
+    match e {
+        ApiError::Refused { body, .. } => body.message,
+        other => format!(
+            "CoderHelm couldn't be reached ({}). Try again.",
+            other.code()
+        ),
+    }
+}
+
+fn clean(id: &str) -> String {
+    id.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
+        .collect()
+}
+
+fn q(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+impl Talk for Remote {
+    fn runs(&self) -> Result<Vec<RunRow>, String> {
+        self.api
+            .get::<RunRows>(&self.dev, "/api/runner/team-runs")
+            .map(|r| r.runs)
+            .map_err(words)
+    }
+    fn say(&self, run: &str, text: &str) -> Result<SayAnswer, String> {
+        self.api
+            .call(
+                &self.dev,
+                &format!("/api/runner/runs/{}/say", clean(run)),
+                &SayPost {
+                    text: text.to_string(),
+                },
+            )
+            .map_err(words)
+    }
+    fn conversation(&self, run: &str, after: &str) -> Result<Conversation, String> {
+        let mut path = format!("/api/runner/runs/{}/conversation", clean(run));
+        if !after.is_empty() {
+            path.push_str(&format!("?after={}", q(after)));
+        }
+        self.api.get(&self.dev, &path).map_err(words)
+    }
+}
+
+fn remote() -> Result<Remote, i32> {
+    let cfg = home::Config::load();
+    if !cfg.enrolled() {
+        eprintln!("This machine isn't set up for CoderHelm. Run: coderhelm setup");
+        return Err(1);
+    }
+    match Api::new(&cfg) {
+        Ok(a) => Ok(Remote {
+            api: Arc::new(a),
+            dev: cfg.device_id.clone(),
+        }),
+        Err(e) => {
+            eprintln!("{e}");
+            Err(1)
+        }
+    }
+}
+
+/// A status in words.
+pub fn status_word(s: &str) -> String {
+    match s {
+        "running" => "working".into(),
+        "awaiting_ci" => "waiting for CI".into(),
+        "needs_input" => "needs you".into(),
+        "completed" | "success" => "done".into(),
+        other => other.replace('_', " "),
+    }
+}
+
+/// The team's runs, one line each.
+pub fn rows_text(rows: &[RunRow]) -> String {
+    if rows.is_empty() {
+        return "No runs on your team yet.\n".into();
+    }
+    let tw = rows
+        .iter()
+        .map(|r| r.ticket.chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(4, 14);
+    let mut s = String::new();
+    for r in rows {
+        let title: String = r.title.chars().take(48).collect();
+        s.push_str(&format!(
+            "{:<tw$}  {:<15}  {:<48}  {}\n",
+            r.ticket.chars().take(14).collect::<String>(),
+            status_word(&r.status),
+            title,
+            r.run_id
+        ));
+    }
+    s
+}
+
+/// The run a word names among `rows`: its id, a ticket key, or the start
+/// of an id (six characters at least, one run only). Anything else is
+/// taken as a run id as typed.
+pub fn resolve(rows: &[RunRow], key: &str) -> String {
+    let k = key.trim();
+    if let Some(r) = rows.iter().find(|r| r.run_id == k) {
+        return r.run_id.clone();
+    }
+    if let Some(r) = rows.iter().find(|r| r.ticket.eq_ignore_ascii_case(k)) {
+        return r.run_id.clone();
+    }
+    if k.len() >= 6 {
+        let m: Vec<&RunRow> = rows
+            .iter()
+            .filter(|r| r.run_id.to_lowercase().starts_with(&k.to_lowercase()))
+            .collect();
+        if m.len() == 1 {
+            return m[0].run_id.clone();
+        }
+    }
+    crate::runs::find(&crate::runs::list(), k)
+        .map(|e| e.run_id)
+        .unwrap_or_else(|| k.to_string())
+}
+
+/// What attach has shown, so each line shows once.
+#[derive(Debug, Default)]
+pub struct Follow {
+    pub cursor: String,
+    status: String,
+    /// Per message: (taken shown, reply shown).
+    seen: HashMap<String, (bool, bool)>,
+}
+
+fn hhmm(at: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(at)
+        .map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .unwrap_or_default()
+}
+
+impl Follow {
+    /// The lines new in `c`, oldest first.
+    pub fn lines(&mut self, c: &Conversation) -> Vec<String> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for n in &c.notes {
+            if n.at.as_str() > self.cursor.as_str() {
+                out.push((n.at.clone(), format!("{}  {}", hhmm(&n.at), n.text)));
+            }
+        }
+        for m in &c.messages {
+            let who = if m.by_name.is_empty() {
+                "A teammate"
+            } else {
+                &m.by_name
+            };
+            let e = self.seen.entry(m.id.clone()).or_insert_with(|| {
+                out.push((m.at.clone(), format!("{}  {who}: {}", hhmm(&m.at), m.text)));
+                (false, false)
+            });
+            if !m.picked_at.is_empty() && !e.0 {
+                e.0 = true;
+                let what = match m.picked_by.as_str() {
+                    "fix_round" => {
+                        "CoderHelm started a round on the pull request with it".to_string()
+                    }
+                    "retry" => {
+                        format!("CoderHelm went on in a new run with it: {}", m.followup_run)
+                    }
+                    "pr_round" => String::new(),
+                    _ => "CoderHelm read it".to_string(),
+                };
+                if !what.is_empty() {
+                    out.push((
+                        m.picked_at.clone(),
+                        format!("{}  {what}", hhmm(&m.picked_at)),
+                    ));
+                }
+            }
+            if !m.reply.is_empty() && !e.1 {
+                e.1 = true;
+                out.push((
+                    m.picked_at.clone() + "~",
+                    format!("{}  CoderHelm: {}", hhmm(&m.picked_at), m.reply),
+                ));
+            }
+        }
+        if !self.status.is_empty() && c.status != self.status {
+            out.push(("~".into(), format!("Now {}", status_word(&c.status))));
+        }
+        self.status.clone_from(&c.status);
+        if c.cursor > self.cursor {
+            self.cursor.clone_from(&c.cursor);
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.into_iter().map(|(_, l)| l).collect()
+    }
+}
+
+/// `coderhelm runs`: this machine's runs as before, then the team's.
+pub fn cmd_runs(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--here") {
+        return crate::runs::cmd_runs(args);
+    }
+    let json = args.iter().any(|a| a == "--json");
+    let local = crate::runs::current_rows();
+    let team = remote().ok().map(|r| r.runs());
+    if json {
+        let team = match &team {
+            Some(Ok(rows)) => serde_json::to_value(rows).unwrap_or_default(),
+            _ => serde_json::Value::Null,
+        };
+        println!("{}", serde_json::json!({ "runs": local, "team": team }));
+        return 0;
+    }
+    if !local.is_empty() {
+        println!("On this machine");
+        print!("{}", crate::runs::text(&local));
+        println!();
+    }
+    match team {
+        Some(Ok(rows)) => {
+            println!("Your team's runs");
+            print!("{}", rows_text(&rows));
+            println!();
+            println!("coderhelm attach <run> follows one and talks to it; coderhelm say <run> \"...\" sends one message.");
+        }
+        Some(Err(e)) => eprintln!("{e}"),
+        None if local.is_empty() => print!("{}", crate::runs::text(&local)),
+        None => {}
+    }
+    0
+}
+
+/// `coderhelm say <run> "message"`.
+pub fn cmd_say(args: &[String]) -> i32 {
+    let Some(key) = args.first().filter(|a| !a.starts_with('-')) else {
+        eprintln!("Which run? coderhelm say <run> \"Use the existing helper\"");
+        return 2;
+    };
+    let r = match remote() {
+        Ok(r) => r,
+        Err(c) => return c,
+    };
+    let text: Vec<&str> = args[1..]
+        .iter()
+        .filter(|a| !a.starts_with("--"))
+        .map(String::as_str)
+        .collect();
+    let mut out = std::io::stdout();
+    let rows = r.runs().unwrap_or_default();
+    let run = resolve(&rows, key);
+    if text.is_empty() {
+        let Some(mut tty) = crate::form::Tty::open() else {
+            eprintln!("Say what? coderhelm say {key} \"Use the existing helper\"");
+            return 2;
+        };
+        let look = Look::detect(args.iter().any(|a| a == "--plain"), tty.width());
+        return say_with(&r, &mut tty, &mut out, look, &run, None);
+    }
+    let look = Look::detect(true, None);
+    let mut none = crate::form::Script::default();
+    say_with(&r, &mut none, &mut out, look, &run, Some(&text.join(" ")))
+}
+
+/// `say` with its question on `keys` when no text was given.
+pub fn say_with(
+    t: &dyn Talk,
+    keys: &mut dyn Keys,
+    out: &mut dyn Write,
+    look: Look,
+    run: &str,
+    text: Option<&str>,
+) -> i32 {
+    let text = match text {
+        Some(t) => t.to_string(),
+        None => {
+            let mut ui = Ui::new(keys, out, look);
+            match ui.text(
+                "What should CoderHelm do?",
+                "It reads it at its next step, or starts a round with it if the run has ended.",
+                "",
+                &runner_api::steer::check,
+            ) {
+                Ok(t) => t,
+                Err(_) => {
+                    ui.cancelled("Nothing sent.");
+                    return 1;
+                }
+            }
+        }
+    };
+    if let Err(e) = runner_api::steer::check(&text) {
+        let _ = writeln!(out, "{e}");
+        return 2;
+    }
+    match t.say(run, &text) {
+        Ok(a) => {
+            let _ = writeln!(out, "{}", a.said);
+            if !a.followup_run_id.is_empty() {
+                let _ = writeln!(out, "Follow it: coderhelm attach {}", a.followup_run_id);
+            } else {
+                let _ = writeln!(out, "Follow it: coderhelm attach {}", a.run_id);
+            }
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(out, "{e}");
+            1
+        }
+    }
+}
+
+/// `coderhelm attach [run]`.
+pub fn cmd_attach(args: &[String]) -> i32 {
+    let r = match remote() {
+        Ok(r) => r,
+        Err(c) => return c,
+    };
+    let key = args.first().filter(|a| !a.starts_with('-')).cloned();
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let mut out = std::io::stdout();
+    if !interactive {
+        let Some(key) = key else {
+            eprintln!("Which run? coderhelm attach <run> (coderhelm runs lists them)");
+            return 2;
+        };
+        let run = resolve(&r.runs().unwrap_or_default(), &key);
+        return stream_plain(&r, &mut out, &run, Duration::from_secs(3), usize::MAX);
+    }
+    let Some(mut tty) = crate::form::Tty::open() else {
+        return 1;
+    };
+    let look = Look::detect(args.iter().any(|a| a == "--plain"), tty.width());
+    attach_with(
+        &r,
+        &mut tty,
+        &mut out,
+        look,
+        key.as_deref(),
+        Live::Terminal(r.clone()),
+    )
+}
+
+/// How attach follows the run between what the person types.
+pub enum Live {
+    /// A thread prints what is new every two seconds, beside the typing.
+    Terminal(Remote),
+    /// Read once after each line typed (tests).
+    Between,
+}
+
+/// Prints the run's progress and conversation until it stops working.
+pub fn stream_plain(
+    t: &dyn Talk,
+    out: &mut dyn Write,
+    run: &str,
+    every: Duration,
+    max_reads: usize,
+) -> i32 {
+    let mut f = Follow::default();
+    for i in 0..max_reads {
+        match t.conversation(run, &f.cursor) {
+            Ok(c) => {
+                if i == 0 {
+                    let _ = writeln!(out, "{} {} · {}", c.ticket, c.title, status_word(&c.status));
+                }
+                for l in f.lines(&c) {
+                    if writeln!(out, "{l}").is_err() {
+                        return 0;
+                    }
+                }
+                let _ = out.flush();
+                if !c.working {
+                    return 0;
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(out, "{e}");
+                return 1;
+            }
+        }
+        std::thread::sleep(every);
+    }
+    0
+}
+
+/// The interactive session.
+pub fn attach_with(
+    t: &dyn Talk,
+    keys: &mut dyn Keys,
+    out: &mut dyn Write,
+    look: Look,
+    key: Option<&str>,
+    live: Live,
+) -> i32 {
+    let rows = t.runs().unwrap_or_default();
+    let mut ui = Ui::new(keys, out, look);
+    ui.intro("coderhelm attach");
+    let run = match key {
+        Some(k) => resolve(&rows, k),
+        None => {
+            if rows.is_empty() {
+                ui.outro("No runs on your team yet.");
+                return 0;
+            }
+            let opts: Vec<Opt> = rows
+                .iter()
+                .map(|r| {
+                    Opt::new(format!(
+                        "{} {}",
+                        r.ticket,
+                        r.title.chars().take(50).collect::<String>()
+                    ))
+                    .hint(status_word(&r.status))
+                })
+                .collect();
+            match ui.select(
+                "Which run?",
+                "Arrow keys to move, Enter to follow it.",
+                &opts,
+                0,
+            ) {
+                Ok(i) => rows[i].run_id.clone(),
+                Err(_) => {
+                    ui.cancelled("Nothing followed.");
+                    return 1;
+                }
+            }
+        }
+    };
+    let mut follow = Follow::default();
+    let first = match t.conversation(&run, "") {
+        Ok(c) => c,
+        Err(e) => {
+            ui.warn(&e);
+            return 1;
+        }
+    };
+    ui.done(
+        &format!("{} {}", first.ticket, first.title),
+        &format!("{} · {}", status_word(&first.status), first.run_id),
+    );
+    for l in follow.lines(&first) {
+        ui.note(&l);
+    }
+    ui.note("");
+    ui.note("Type what CoderHelm should do and press Enter; it reads it at its next step. Ctrl-C leaves, and the run goes on.");
+    let local = crate::runs::find(&crate::runs::list(), &run).map(|e| e.run_id);
+    let printer = match live {
+        Live::Terminal(remote) => Some(spawn_printer(remote, run.clone(), follow, local, look)),
+        Live::Between => None,
+    };
+    let mut between = Follow::default();
+    if printer.is_none() {
+        between.cursor = first.cursor.clone();
+        let _ = between.lines(&first);
+    }
+    loop {
+        let _ = ui
+            .out
+            .write_all(format!("{}  ", look.paint("36", look.sym("›", ">"))).as_bytes());
+        let _ = ui.out.flush();
+        let line = match ui.keys.line() {
+            Ok(Some(l)) => l,
+            _ => {
+                let _ = ui.out.write_all(b"\n");
+                ui.outro("Left. The run goes on.");
+                return 0;
+            }
+        };
+        let text = line.trim();
+        if text.is_empty() {
+            continue;
+        }
+        match runner_api::steer::check(text).and_then(|t2| t.say(&run, &t2)) {
+            Ok(a) => ui.note(&a.said),
+            Err(e) => ui.warn(&e),
+        }
+        if printer.is_none() {
+            if let Ok(c) = t.conversation(&run, &between.cursor) {
+                for l in between.lines(&c) {
+                    ui.note(&l);
+                }
+            }
+        }
+    }
+}
+
+fn spawn_printer(
+    r: Remote,
+    run: String,
+    mut f: Follow,
+    local: Option<String>,
+    look: Look,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut at = 0u64;
+        if let Some(id) = &local {
+            // Only what the session writes from now on.
+            at = crate::runlog::read_from(id, 0).1;
+        }
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let mut lines = Vec::new();
+            if let Ok(c) = r.conversation(&run, &f.cursor) {
+                lines.extend(f.lines(&c));
+            }
+            if let Some(id) = &local {
+                let (ls, next) = crate::runlog::read_from(id, at);
+                at = next;
+                lines.extend(
+                    ls.iter()
+                        .map(|l| format!("claude  {}", crate::runlog::render(l))),
+                );
+            }
+            if lines.is_empty() {
+                continue;
+            }
+            let mut s = String::from("\r\x1b[K");
+            for l in lines {
+                s.push_str(&format!("{}  {}\n", look.bar(), l));
+            }
+            s.push_str(&format!("{}  ", look.paint("36", look.sym("›", ">"))));
+            let mut o = std::io::stdout();
+            let _ = o.write_all(s.as_bytes());
+            let _ = o.flush();
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::form::{Key, Script};
+    use runner_api::steer::{Note, Said};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Fake {
+        said: Mutex<Vec<(String, String)>>,
+    }
+
+    fn row(id: &str, ticket: &str, status: &str) -> RunRow {
+        RunRow {
+            run_id: id.into(),
+            ticket: ticket.into(),
+            title: "Keep the postcode on the address form".into(),
+            status: status.into(),
+            ..Default::default()
+        }
+    }
+
+    impl Talk for Fake {
+        fn runs(&self) -> Result<Vec<RunRow>, String> {
+            Ok(vec![
+                row("01JRUNAAAAAA", "SHOP-411", "completed"),
+                row("01JRUNBBBBBB", "SHOP-412", "running"),
+            ])
+        }
+        fn say(&self, run: &str, text: &str) -> Result<SayAnswer, String> {
+            self.said.lock().unwrap().push((run.into(), text.into()));
+            Ok(SayAnswer {
+                run_id: run.into(),
+                route: "live".into(),
+                said: "CoderHelm reads it at its next step and replies here.".into(),
+                ..Default::default()
+            })
+        }
+        fn conversation(&self, run: &str, _after: &str) -> Result<Conversation, String> {
+            let said = self.said.lock().unwrap().clone();
+            Ok(Conversation {
+                run_id: run.into(),
+                status: "running".into(),
+                ticket: "SHOP-412".into(),
+                title: "Keep the postcode".into(),
+                working: true,
+                notes: vec![Note {
+                    at: "2026-12-18T15:00:00.000Z".into(),
+                    text: "Editing src/address/Form.tsx".into(),
+                }],
+                messages: said
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, t))| Said {
+                        id: format!("m{i}"),
+                        at: "2026-12-18T15:00:05.000Z".into(),
+                        by_name: "Priya Raman".into(),
+                        text: t.clone(),
+                        picked_at: "2026-12-18T15:00:09.000Z".into(),
+                        picked_by: "local:dev-1".into(),
+                        reply: "I'll leave the migration alone and use parse_postcode.".into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                cursor: "2026-12-18T15:00:09.000Z".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn attach_picks_a_run_with_the_arrows_and_talks_back_and_forth() {
+        let fake = Fake::default();
+        let mut keys = Script::keys(&[Key::Down, Key::Enter]);
+        keys.lines = ["Don't touch the migration; use the existing helper\n"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut out = Vec::new();
+        let code = attach_with(
+            &fake,
+            &mut keys,
+            &mut out,
+            Look::test(),
+            None,
+            Live::Between,
+        );
+        let out = String::from_utf8_lossy(&out);
+        assert_eq!(code, 0);
+        assert_eq!(
+            fake.said.lock().unwrap()[0],
+            (
+                "01JRUNBBBBBB".to_string(),
+                "Don't touch the migration; use the existing helper".to_string()
+            )
+        );
+        assert!(out.contains("Which run?"), "{out}");
+        assert!(out.contains("SHOP-412 Keep the postcode"), "{out}");
+        assert!(out.contains("Editing src/address/Form.tsx"), "{out}");
+        assert!(
+            out.contains("Priya Raman: Don't touch the migration"),
+            "{out}"
+        );
+        assert!(out.contains("CoderHelm read it"), "{out}");
+        assert!(
+            out.contains("CoderHelm: I'll leave the migration alone"),
+            "{out}"
+        );
+        assert!(out.contains("Left. The run goes on."), "{out}");
+    }
+
+    #[test]
+    fn escape_at_the_pick_sends_nothing() {
+        let fake = Fake::default();
+        let mut keys = Script::keys(&[Key::Esc]);
+        let mut out = Vec::new();
+        let code = attach_with(
+            &fake,
+            &mut keys,
+            &mut out,
+            Look::test(),
+            None,
+            Live::Between,
+        );
+        assert_eq!(code, 1);
+        assert!(fake.said.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn say_asks_for_the_words_when_none_were_given() {
+        let fake = Fake::default();
+        let mut keys = Script::keys(&[
+            Key::Char('u'),
+            Key::Char('s'),
+            Key::Char('e'),
+            Key::Char(' '),
+            Key::Char('i'),
+            Key::Char('t'),
+            Key::Enter,
+        ]);
+        let mut out = Vec::new();
+        let code = say_with(
+            &fake,
+            &mut keys,
+            &mut out,
+            Look::test(),
+            "01JRUNBBBBBB",
+            None,
+        );
+        let out = String::from_utf8_lossy(&out);
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(fake.said.lock().unwrap()[0].1, "use it");
+        assert!(out.contains("What should CoderHelm do?"));
+        assert!(out.contains("reads it at its next step"));
+        assert!(out.contains("coderhelm attach 01JRUNBBBBBB"));
+    }
+
+    #[test]
+    fn say_with_words_and_the_plain_look() {
+        let fake = Fake::default();
+        let mut keys = Script::default();
+        let mut out = Vec::new();
+        let code = say_with(
+            &fake,
+            &mut keys,
+            &mut out,
+            Look::plain_test(),
+            "r1",
+            Some("keep the helper"),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(fake.said.lock().unwrap()[0].1, "keep the helper");
+        let mut empty = Vec::new();
+        assert_eq!(
+            say_with(
+                &fake,
+                &mut keys,
+                &mut empty,
+                Look::plain_test(),
+                "r1",
+                Some("  ")
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn without_a_terminal_attach_is_a_plain_stream() {
+        let fake = Fake::default();
+        fake.said
+            .lock()
+            .unwrap()
+            .push(("r".into(), "use the helper".into()));
+        let mut out = Vec::new();
+        stream_plain(&fake, &mut out, "01JRUNBBBBBB", Duration::ZERO, 2);
+        let out = String::from_utf8_lossy(&out);
+        assert!(
+            out.starts_with("SHOP-412 Keep the postcode · working\n"),
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("Editing src/address/Form.tsx").count(),
+            1,
+            "each line once: {out}"
+        );
+        assert!(!out.contains('\u{1b}'), "no escapes: {out}");
+    }
+
+    #[test]
+    fn a_ticket_key_or_an_id_start_names_a_run() {
+        let rows = Fake::default().runs().unwrap();
+        assert_eq!(resolve(&rows, "shop-411"), "01JRUNAAAAAA");
+        assert_eq!(resolve(&rows, "01JRUNB"), "01JRUNBBBBBB");
+        assert_eq!(resolve(&rows, "01JRUNBBBBBB"), "01JRUNBBBBBB");
+        assert!(rows_text(&rows).contains("SHOP-412  working"));
+    }
+
+    /// Terminal captures for the pull request:
+    /// `CODERHELM_SHOTS=<dir> cargo test -p coderhelm-runner --lib steer_cli::tests::shots -- --ignored`.
+    #[test]
+    #[ignore]
+    fn shots() {
+        let Ok(dir) = std::env::var("CODERHELM_SHOTS") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let look = Look {
+            plain: false,
+            color: false,
+            unicode: true,
+            width: 96,
+        };
+        let fake = Fake::default();
+        let mut keys = Script::keys(&[Key::Down, Key::Enter]);
+        keys.lines = ["Don't touch the migration; use the existing helper\n"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut out = Vec::new();
+        attach_with(&fake, &mut keys, &mut out, look, None, Live::Between);
+        // The picker redraws in place: keep the settled screen.
+        let text = String::from_utf8_lossy(&out)
+            .replace("\u{1b}[?25l", "")
+            .replace("\u{1b}[?25h", "");
+        let text: String = text
+            .split("\u{1b}[")
+            .enumerate()
+            .map(|(i, p)| {
+                if i == 0 {
+                    p.to_string()
+                } else {
+                    p.split_once(|c: char| c.is_ascii_alphabetic())
+                        .map(|x| x.1.to_string())
+                        .unwrap_or_default()
+                }
+            })
+            .collect();
+        std::fs::write(
+            dir.join("attach.txt"),
+            format!("$ coderhelm attach\n{text}"),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        say_with(
+            &fake,
+            &mut Script::default(),
+            &mut out,
+            Look::plain_test(),
+            "SHOP-412",
+            Some("Keep the old label text"),
+        );
+        std::fs::write(
+            dir.join("say.txt"),
+            format!(
+                "$ coderhelm say SHOP-412 \"Keep the old label text\"\n{}",
+                String::from_utf8_lossy(&out)
+            ),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        stream_plain(&fake, &mut out, "01JRUNBBBBBB", Duration::ZERO, 1);
+        std::fs::write(
+            dir.join("attach-plain.txt"),
+            format!(
+                "$ coderhelm attach SHOP-412 | cat\n{}",
+                String::from_utf8_lossy(&out)
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("runs.txt"),
+            format!(
+                "$ coderhelm runs\nYour team's runs\n{}",
+                rows_text(&fake.runs().unwrap())
+            ),
+        )
+        .unwrap();
+    }
+}

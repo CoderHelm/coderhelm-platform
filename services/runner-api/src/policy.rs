@@ -1,7 +1,15 @@
 //! The team's `local_runs` policy block (in the team's agent policy, so it
 //! is versioned and audited with it). Admins edit it on the "Runs on
-//! people's machines" page. Off until an admin turns it on, and the team's
-//! `local_runs` feature flag must be on as well.
+//! people's machines" page.
+//!
+//! **Capabilities are on by default** ([`Capability`]): team data sources,
+//! infra tools, team connections, people's own dev databases, local
+//! services (and their builds and job containers), people's own setup and
+//! their own MCP servers. A team that never chose reads on; an admin who
+//! turns one off is kept, with who and when ([`TurnedOff`]). Safety guards
+//! (disk encryption, kept sessions, command shapes, limits) keep their own
+//! defaults. Blocks saved before this ([`DEFAULTS`] 0) held `false` as the
+//! old default, never as a choice, so they read on ([`LocalRunsPolicy::upgraded`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +30,8 @@ pub enum Mode {
     Prefer,
 }
 
-/// What happens when the assignee's machine isn't ready.
+/// What happens when the assignee's machine is asleep, off, busy or not
+/// ready.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -30,9 +39,10 @@ pub enum Fallback {
     /// CoderHelm's cloud at once.
     CloudNow,
     /// Wait `fallback_minutes`, then the cloud.
-    #[default]
     WaitThenCloud,
-    /// Wait for the machine (bounded by `max_hold_hours`).
+    /// Wait for the machine (bounded by `max_hold_hours`). The default: a
+    /// person who set a machine up wants their work on it.
+    #[default]
     Wait,
 }
 
@@ -210,6 +220,83 @@ pub struct LocalRunsPolicy {
     /// (`crate::team_work`). A kind with no row runs where it did before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub work_routes: Vec<crate::team_work::KindRoute>,
+    /// The defaults the block was saved under: 0 before capabilities were
+    /// on by default, [`DEFAULTS`] since. Set by the server on every save.
+    #[serde(default)]
+    pub defaults: u32,
+    /// Capabilities an admin turned off, with who and when. Set by the
+    /// server on save ([`LocalRunsPolicy::stamp`]), never by the client.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turned_off: Vec<TurnedOff>,
+}
+
+/// The defaults [`LocalRunsPolicy::defaults`] names now.
+pub const DEFAULTS: u32 = 2;
+
+/// A switch that lets runs do more. On unless an admin turns it off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    /// `data.team_sources`.
+    TeamSources,
+    /// `data.infra_tools`.
+    InfraTools,
+    /// `data.team_tools`.
+    TeamTools,
+    /// `data.own_databases`.
+    OwnDatabases,
+    /// `services.on`.
+    Services,
+    /// `services.builds`.
+    ServiceBuilds,
+    /// `services.job_container`.
+    JobContainer,
+    /// `own_setup.on`.
+    OwnSetup,
+    /// `own_mcp.on` (on by default before [`DEFAULTS`] 2 as well).
+    OwnMcp,
+}
+
+impl Capability {
+    pub const ALL: [Capability; 9] = [
+        Capability::TeamSources,
+        Capability::InfraTools,
+        Capability::TeamTools,
+        Capability::OwnDatabases,
+        Capability::Services,
+        Capability::ServiceBuilds,
+        Capability::JobContainer,
+        Capability::OwnSetup,
+        Capability::OwnMcp,
+    ];
+
+    /// Off was the default before [`DEFAULTS`] 2, so a stored `false`
+    /// from then is no choice.
+    fn was_off_by_default(self) -> bool {
+        self != Capability::OwnMcp
+    }
+}
+
+/// Who turned a capability off, and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct TurnedOff {
+    pub what: Capability,
+    /// The admin's name (their email when they have none).
+    pub by: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub by_id: String,
+    /// RFC 3339.
+    pub at: String,
+}
+
+/// Who saves a block.
+#[derive(Debug, Clone, Copy)]
+pub struct Saver<'a> {
+    pub name: &'a str,
+    pub id: &'a str,
+    pub at: &'a str,
 }
 
 fn default_evidence_mb() -> u32 {
@@ -249,11 +336,124 @@ fn default_stall_minutes() -> u32 {
 
 impl Default for LocalRunsPolicy {
     fn default() -> Self {
-        serde_json::from_str("{}").expect("every field has a default")
+        serde_json::from_str::<LocalRunsPolicy>("{}")
+            .expect("every field has a default")
+            .upgraded()
     }
 }
 
+/// Reads a stored block with [`LocalRunsPolicy::upgraded`]: use it as
+/// `#[serde(default, deserialize_with = "...")]` where the block is stored.
+pub fn deserialize_stored<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<LocalRunsPolicy, D::Error> {
+    LocalRunsPolicy::deserialize(d).map(LocalRunsPolicy::upgraded)
+}
+
 impl LocalRunsPolicy {
+    /// The capability's switch.
+    pub fn capability(&self, c: Capability) -> bool {
+        match c {
+            Capability::TeamSources => self.data.team_sources,
+            Capability::InfraTools => self.data.infra_tools,
+            Capability::TeamTools => self.data.team_tools,
+            Capability::OwnDatabases => self.data.own_databases,
+            Capability::Services => self.services.on,
+            Capability::ServiceBuilds => self.services.builds,
+            Capability::JobContainer => self.services.job_container,
+            Capability::OwnSetup => self.own_setup.on,
+            Capability::OwnMcp => self.own_mcp.on,
+        }
+    }
+
+    fn set_capability(&mut self, c: Capability, on: bool) {
+        match c {
+            Capability::TeamSources => self.data.team_sources = on,
+            Capability::InfraTools => self.data.infra_tools = on,
+            Capability::TeamTools => self.data.team_tools = on,
+            Capability::OwnDatabases => self.data.own_databases = on,
+            Capability::Services => self.services.on = on,
+            Capability::ServiceBuilds => self.services.builds = on,
+            Capability::JobContainer => self.services.job_container = on,
+            Capability::OwnSetup => self.own_setup.on = on,
+            Capability::OwnMcp => self.own_mcp.on = on,
+        }
+    }
+
+    /// Who turned the capability off, when it is off by an admin's choice.
+    pub fn turned_off_by(&self, c: Capability) -> Option<&TurnedOff> {
+        if self.capability(c) {
+            return None;
+        }
+        self.turned_off.iter().find(|t| t.what == c)
+    }
+
+    /// A stored block read under today's defaults. A block saved before
+    /// [`DEFAULTS`] 2 held `false` as the old default, never as a choice:
+    /// each such capability reads on, unless a record says an admin turned
+    /// it off, or turning it on would make the block unsaveable (own dev
+    /// databases with no host listed, services with no engine). The old
+    /// "wait 10 minutes, then the cloud" was the old default too: it reads
+    /// as waiting for the machine. Idempotent.
+    pub fn upgraded(mut self) -> Self {
+        if self.defaults < DEFAULTS {
+            for c in Capability::ALL {
+                if !c.was_off_by_default()
+                    || self.capability(c)
+                    || self.turned_off.iter().any(|t| t.what == c)
+                {
+                    continue;
+                }
+                let can = match c {
+                    Capability::OwnDatabases => !self.data.allowed_hosts.is_empty(),
+                    Capability::Services | Capability::ServiceBuilds | Capability::JobContainer => {
+                        !self.services.engines.is_empty()
+                    }
+                    _ => true,
+                };
+                if can {
+                    self.set_capability(c, true);
+                }
+            }
+            if self.fallback == Fallback::WaitThenCloud
+                && self.fallback_minutes == default_fallback_minutes()
+            {
+                self.fallback = Fallback::Wait;
+            }
+            self.defaults = DEFAULTS;
+        }
+        let on: Vec<Capability> = Capability::ALL
+            .into_iter()
+            .filter(|c| self.capability(*c))
+            .collect();
+        self.turned_off.retain(|t| !on.contains(&t.what));
+        self
+    }
+
+    /// Records, on a block about to be saved over `before`, who turned
+    /// each capability off: a new off gets the saver, an off kept from
+    /// before keeps its record, an on drops it. What the client sent in
+    /// `turned_off` is never trusted.
+    pub fn stamp(&mut self, before: &LocalRunsPolicy, who: Saver<'_>) {
+        let mut out = Vec::new();
+        for c in Capability::ALL {
+            if self.capability(c) {
+                continue;
+            }
+            match before.turned_off_by(c) {
+                Some(t) => out.push(t.clone()),
+                None => out.push(TurnedOff {
+                    what: c,
+                    by: who.name.to_string(),
+                    by_id: who.id.to_string(),
+                    at: who.at.to_string(),
+                }),
+            }
+        }
+        self.turned_off = out;
+        self.defaults = DEFAULTS;
+    }
+
     /// Local runs are on in the policy.
     pub fn on(&self) -> bool {
         self.mode != Mode::Off
@@ -366,8 +566,9 @@ mod tests {
     fn a_new_team_allows_with_safe_defaults() {
         let p = LocalRunsPolicy::default();
         assert!(p.on());
-        assert_eq!(p.fallback, Fallback::WaitThenCloud);
-        assert_eq!(p.wait_minutes(), Some(10));
+        // Work waits for the person's machine by default.
+        assert_eq!(p.fallback, Fallback::Wait);
+        assert_eq!(p.wait_minutes(), None);
         assert!(!p.keep_sessions);
         assert!(p.keep_clones);
         assert!(p.require_disk_encryption);
@@ -382,9 +583,163 @@ mod tests {
         }
         .invalid()
         .is_some());
-        // The local review is on; people's own setup is off.
+        // The local review is on, and so is every capability.
         assert!(p.local_review);
-        assert!(!p.own_setup.on);
+        for c in Capability::ALL {
+            assert!(p.capability(c), "{c:?} is on for a new team");
+        }
+        assert!(p.turned_off.is_empty());
+        assert_eq!(p.defaults, DEFAULTS);
+    }
+
+    /// How the team's policy is stored: inside the agent policy, read with
+    /// `deserialize_stored`.
+    #[derive(Deserialize)]
+    struct Stored {
+        #[serde(default, deserialize_with = "deserialize_stored")]
+        local_runs: LocalRunsPolicy,
+    }
+
+    fn stored(json: &str) -> LocalRunsPolicy {
+        serde_json::from_str::<Stored>(json).unwrap().local_runs
+    }
+
+    const ADMIN: Saver<'static> = Saver {
+        name: "Dana Reyes",
+        id: "USER#dana",
+        at: "2026-12-03T15:00:00Z",
+    };
+
+    #[test]
+    fn a_team_that_never_chose_reads_every_capability_on() {
+        // No block at all, an empty block, and a block saved before the
+        // defaults changed with `false` written for every switch (the old
+        // admin page saved the whole block).
+        let old = r#"{"local_runs":{"mode":"allow",
+            "data":{"team_sources":false,"infra_tools":false,"team_tools":false,"own_databases":false},
+            "services":{"on":false,"builds":false,"job_container":false},
+            "own_setup":{"on":false},
+            "fallback":"wait_then_cloud","fallback_minutes":10}}"#;
+        for json in ["{}", r#"{"local_runs":{}}"#, old] {
+            let p = stored(json);
+            for c in Capability::ALL {
+                assert!(p.capability(c), "{c:?} reads on from {json}");
+                assert!(p.turned_off_by(c).is_none());
+            }
+            assert_eq!(p.fallback, Fallback::Wait, "{json}");
+            assert_eq!(p.invalid(), None);
+        }
+        // The fresh team's API answer says on, field by field.
+        let v = serde_json::to_value(stored("{}")).unwrap();
+        assert_eq!(v["data"]["team_sources"], true);
+        assert_eq!(v["data"]["infra_tools"], true);
+        assert_eq!(v["data"]["team_tools"], true);
+        assert_eq!(v["data"]["own_databases"], true);
+        assert_eq!(v["services"]["on"], true);
+        assert_eq!(v["own_setup"]["on"], true);
+        assert_eq!(v["own_mcp"]["on"], true);
+        assert_eq!(v["fallback"], "wait");
+    }
+
+    #[test]
+    fn an_admin_who_turns_one_off_is_kept_with_who_and_when() {
+        let before = LocalRunsPolicy::default();
+        let mut next = before.clone();
+        next.data.team_sources = false;
+        next.services.on = false;
+        // What a client sends in `turned_off` is never trusted.
+        next.turned_off = vec![TurnedOff {
+            what: Capability::OwnSetup,
+            by: "someone else".into(),
+            by_id: String::new(),
+            at: "x".into(),
+        }];
+        next.stamp(&before, ADMIN);
+        assert_eq!(next.turned_off.len(), 2);
+        let t = next.turned_off_by(Capability::TeamSources).unwrap();
+        assert_eq!(
+            (t.by.as_str(), t.at.as_str()),
+            ("Dana Reyes", "2026-12-03T15:00:00Z")
+        );
+        assert!(next.own_setup.on);
+
+        // Saved and read back: the off is kept, the rest stay on.
+        let json = format!(
+            r#"{{"local_runs":{}}}"#,
+            serde_json::to_string(&next).unwrap()
+        );
+        let back = stored(&json);
+        assert!(!back.data.team_sources);
+        assert!(!back.services.on);
+        assert!(back.data.infra_tools && back.own_setup.on);
+        assert_eq!(
+            back.turned_off_by(Capability::TeamSources).unwrap().by,
+            "Dana Reyes"
+        );
+
+        // A later save by someone else keeps who turned it off first.
+        let mut again = back.clone();
+        again.stamp(
+            &back,
+            Saver {
+                name: "Sam Ortiz",
+                id: "USER#sam",
+                at: "2026-12-05T09:00:00Z",
+            },
+        );
+        assert_eq!(
+            again.turned_off_by(Capability::TeamSources).unwrap().by,
+            "Dana Reyes"
+        );
+
+        // Turned back on: the record goes.
+        let mut on = again.clone();
+        on.data.team_sources = true;
+        on.stamp(&again, ADMIN);
+        assert!(on.turned_off_by(Capability::TeamSources).is_none());
+        assert!(on
+            .turned_off
+            .iter()
+            .all(|t| t.what != Capability::TeamSources));
+    }
+
+    #[test]
+    fn an_explicit_timed_choice_is_kept() {
+        let mut p = LocalRunsPolicy {
+            fallback: Fallback::WaitThenCloud,
+            ..Default::default()
+        };
+        p.stamp(&LocalRunsPolicy::default(), ADMIN);
+        let json = format!(r#"{{"local_runs":{}}}"#, serde_json::to_string(&p).unwrap());
+        let back = stored(&json);
+        assert_eq!(back.fallback, Fallback::WaitThenCloud);
+        assert_eq!(back.wait_minutes(), Some(10));
+        // An old block with a wait other than the old default was a choice.
+        let old = stored(r#"{"local_runs":{"fallback":"wait_then_cloud","fallback_minutes":30}}"#);
+        assert_eq!(old.wait_minutes(), Some(30));
+        let old = stored(r#"{"local_runs":{"fallback":"cloud_now"}}"#);
+        assert_eq!(old.wait_minutes(), Some(0));
+    }
+
+    #[test]
+    fn an_old_block_is_never_made_unsaveable() {
+        // Own dev databases with no host, services with no engine: left as
+        // they were, so the next save isn't refused.
+        let p = stored(
+            r#"{"local_runs":{"data":{"own_databases":false,"allowed_hosts":[]},
+            "services":{"on":false,"engines":[]}}}"#,
+        );
+        assert!(!p.data.own_databases && !p.services.on);
+        assert!(p.data.team_sources);
+        assert_eq!(p.invalid(), None);
+    }
+
+    #[test]
+    fn own_mcp_off_from_before_was_a_choice() {
+        // People's own MCP servers were on by default already: an old off is
+        // an admin's choice and stays.
+        let p = stored(r#"{"local_runs":{"own_mcp":{"on":false}}}"#);
+        assert!(!p.own_mcp.on);
     }
 
     #[test]

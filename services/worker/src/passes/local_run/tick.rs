@@ -110,6 +110,9 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
                 to_cloud(state, &m.team_id, &m.run_id, reason_of(reason), None).await;
             }
         }
+        Tick::Move => {
+            super::move_run::run(state, &m.team_id, &m.run_id).await?;
+        }
         Tick::Check { epoch } => {
             let work = t.work(&m.team_id, &rec.person, &m.run_id).await?;
             let lapse = match super::team_policy(state, &m.team_id).await {
@@ -168,6 +171,11 @@ pub(crate) async fn to_cloud(
     let _ = t
         .release(team, run_id, &holder, rec.lease.epoch + 1, &[])
         .await;
+    // A move before coding is over once the cloud has the run again: its
+    // coder writes from here on.
+    if rec.move_ask.is_some() {
+        let _ = t.settle_move(team, run_id).await;
+    }
     let work = t.work(team, &rec.person, run_id).await.ok().flatten();
     let _ = t.delete_work(team, &rec.person, run_id).await;
     t.audit(
@@ -429,13 +437,20 @@ mod tests {
     #[test]
     fn the_lapse_wait_follows_the_policy() {
         use common::local_runs::api::policy::{Fallback, LocalRunsPolicy};
+        // Nobody chose: wait for the machine, up to the longest hold.
         let p = LocalRunsPolicy::default();
-        assert_eq!(lapse_wait_secs(&p), 600);
+        assert_eq!(lapse_wait_secs(&p), 16 * 3600);
         let hold = LocalRunsPolicy {
             fallback: Fallback::Wait,
             max_hold_hours: 2,
             ..Default::default()
         };
         assert_eq!(lapse_wait_secs(&hold), 7200);
+        // The team's saved 10 minutes is kept.
+        let ten = LocalRunsPolicy {
+            fallback: Fallback::WaitThenCloud,
+            ..Default::default()
+        };
+        assert_eq!(lapse_wait_secs(&ten), 600);
     }
 }

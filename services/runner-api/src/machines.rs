@@ -155,6 +155,10 @@ pub enum WhereWhy {
     MachineNotReady,
     /// The assignee has no machine connected.
     NotSetUp,
+    /// The assignee's machines haven't been heard from in
+    /// [`MACHINE_GONE_DAYS`] days: treated as gone (uninstalled without
+    /// telling CoderHelm), so nothing waits for them.
+    MachineGone,
     /// The assignee's "Run my tickets on my machine" is off or paused.
     SwitchedOff,
     /// The assignee didn't pick this repository on their machine.
@@ -198,6 +202,11 @@ pub enum WhereWhy {
     /// The work never codes on a machine (more than one repository, a
     /// security fix, a dependency run, nothing to change).
     CloudOnlyWork,
+    /// Something the preview needs couldn't be read just now (a policy,
+    /// a person's settings, their machines or GitHub access): the place
+    /// shown is a guess, read again on the next look, and no move is
+    /// offered on it.
+    NotChecked,
     /// Decided before reasons were recorded: `route_reason` says it.
     #[default]
     Other,
@@ -212,6 +221,7 @@ impl WhereWhy {
             WhereWhy::MachinePaused => "machine_paused",
             WhereWhy::MachineNotReady => "machine_not_ready",
             WhereWhy::NotSetUp => "not_set_up",
+            WhereWhy::MachineGone => "machine_gone",
             WhereWhy::SwitchedOff => "switched_off",
             WhereWhy::RepoNotPicked => "repo_not_picked",
             WhereWhy::NotAssigned => "not_assigned",
@@ -231,6 +241,7 @@ impl WhereWhy {
             WhereWhy::AssignedByOther => "assigned_by_other",
             WhereWhy::TooManyWaiting => "too_many_waiting",
             WhereWhy::CloudOnlyWork => "cloud_only_work",
+            WhereWhy::NotChecked => "not_checked",
             WhereWhy::Other => "other",
         }
     }
@@ -331,6 +342,16 @@ pub struct Placement {
     pub can_local: bool,
     /// "Run it in the cloud instead" is open to the viewer.
     pub can_cloud: bool,
+    /// A run in CoderHelm's cloud whose coding hasn't started: the viewer
+    /// may move it to one machine they can pick ("Run on", for `kind`).
+    #[serde(default)]
+    pub can_move: bool,
+    /// The kind of work, for the machines the viewer may pick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<crate::team_work::WorkKind>,
+    /// A move to a machine asked and on its way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving: Option<Moving>,
 }
 
 /// `GET /api/runs/{run_id}/local` for a run local runs never touched: not
@@ -507,6 +528,9 @@ pub enum MachineNoteKind {
     CommitsUnsigned,
     /// The Mac stays awake while a run goes (on power).
     KeptAwake,
+    /// A check the runner couldn't make (`crate::unchecked`): the server
+    /// writes its words from the runner's `unchecked` list.
+    Unchecked,
 }
 
 impl MachineNote {
@@ -575,6 +599,11 @@ impl MachineNote {
                 "A closed lid still sleeps most Macs; the run picks up when it wakes.",
                 false,
             ),
+            K::Unchecked => (
+                format!("CoderHelm couldn't check {}.", if d.is_empty() { "something on this machine" } else { d.as_str() }),
+                "CoderHelm checks again within 10 minutes.",
+                true,
+            ),
         };
         self.line = line;
         self.fix = fix.into();
@@ -642,6 +671,10 @@ pub enum LimitChoice {
     Ask,
 }
 
+/// A machine not heard from in this many days is treated as gone for
+/// routing: work never waits for it, and the run page says so.
+pub const MACHINE_GONE_DAYS: i64 = 7;
+
 /// The person's own settings ("Run on my machine" card).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -690,12 +723,12 @@ pub struct PersonSettings {
     #[serde(default)]
     pub preferred_machine: PreferredMachine,
     /// "Docker and local services" on each machine (device id to one
-    /// choice per repository), clamped to the team's bounds. Off unless
-    /// set.
+    /// choice per repository), clamped to the team's bounds. A repository
+    /// with no choice is on (`RepoServices::unset`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub services: BTreeMap<String, Vec<crate::services::RepoServices>>,
     /// "My own dev database" on each machine (device id to on), within
-    /// what the team allows. Off unless set.
+    /// what the team allows. On unless the person turned it off.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub my_dev_database: BTreeMap<String, bool>,
     /// "Follow-ups on my runs".
@@ -733,8 +766,8 @@ pub struct PersonSettings {
     pub low_priority: bool,
     /// "Accept voyage items others give me": a standing yes to items a
     /// teammate assigns them, so they don't answer each one. Their machine
-    /// settings still decide where and when. Off unless they turn it on.
-    #[serde(default)]
+    /// settings still decide where and when. On unless they turn it off.
+    #[serde(default = "yes")]
     pub accept_voyage_items: bool,
     /// "Plan on this Mac too": a run that comes to this person's machine
     /// is planned there as well (`crate::plan_here`). On unless they turn
@@ -755,9 +788,15 @@ pub struct PersonSettings {
     pub code_model: String,
     /// "Run team work here": per machine (device id), the kinds of team
     /// work an admin may route to it (`crate::team_work`). It runs on the
-    /// person's own Claude plan, so it is off unless they turn it on.
+    /// person's own Claude plan, so a machine with nothing saved takes
+    /// none; setup offers every kind, and the person can save fewer or none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub team_work: crate::team_work::Consent,
+    /// The defaults the settings were saved under: 0 before capabilities
+    /// were on by default, [`crate::policy::DEFAULTS`] since. Set by the
+    /// server on every save.
+    #[serde(default)]
+    pub defaults: u32,
 }
 
 /// A command shape a person allows on one machine, for one repository.
@@ -797,7 +836,9 @@ fn one() -> u32 {
 
 impl Default for PersonSettings {
     fn default() -> Self {
-        serde_json::from_str("{}").expect("every field has a default")
+        serde_json::from_str::<PersonSettings>("{}")
+            .expect("every field has a default")
+            .upgraded()
     }
 }
 
@@ -836,6 +877,13 @@ pub struct DataSide {
     /// "People's own dev databases" is on.
     #[serde(default)]
     pub own_databases: bool,
+    /// Who turned "Team data sources in local runs" off, and when; absent
+    /// while it is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_sources_off: Option<crate::policy::TurnedOff>,
+    /// Who turned "People's own dev databases" off, and when.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_databases_off: Option<crate::policy::TurnedOff>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_hosts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -843,10 +891,14 @@ pub struct DataSide {
 }
 
 impl DataSide {
-    pub fn of(p: &crate::data::DataPolicy) -> Self {
+    pub fn of(policy: &crate::policy::LocalRunsPolicy) -> Self {
+        use crate::policy::Capability;
+        let p = &policy.data;
         DataSide {
             team_sources: p.team_sources,
             own_databases: p.own_databases,
+            team_sources_off: policy.turned_off_by(Capability::TeamSources).cloned(),
+            own_databases_off: policy.turned_off_by(Capability::OwnDatabases).cloned(),
             allowed_hosts: if p.own_databases {
                 p.allowed_hosts.clone()
             } else {
@@ -862,9 +914,21 @@ impl DataSide {
 }
 
 impl PersonSettings {
-    /// The person turned their own dev database on for this machine.
+    /// The person's own dev database is on for this machine: on unless
+    /// they turned it off (within what the team allows).
     pub fn my_db_on(&self, device: &str) -> bool {
-        self.my_dev_database.get(device).copied().unwrap_or(false)
+        self.my_dev_database.get(device).copied().unwrap_or(true)
+    }
+
+    /// Stored settings read under today's defaults. Saved before
+    /// [`crate::policy::DEFAULTS`] 2, `accept_voyage_items: false` was the
+    /// old default, never a choice: it reads on. Idempotent.
+    pub fn upgraded(mut self) -> Self {
+        if self.defaults < crate::policy::DEFAULTS {
+            self.accept_voyage_items = true;
+            self.defaults = crate::policy::DEFAULTS;
+        }
+        self
     }
 }
 
@@ -1064,6 +1128,10 @@ pub enum Where {
     Cloud,
     /// "Wait for my machine" (assignee only): the fallback waits.
     WaitForMachine,
+    /// One machine of the team, named by `machine` (an admin, or the
+    /// machine's owner where it allows that kind of work): a run in
+    /// CoderHelm's cloud moves there before its coding starts.
+    Machine,
 }
 
 /// Body of `POST /api/runs/{run_id}/local/where`.
@@ -1072,6 +1140,21 @@ pub enum Where {
 pub struct WhereRequest {
     #[serde(rename = "where")]
     pub to: Where,
+    /// With `machine`: the machine's id (its name works too when it is the
+    /// only one of that name the person may pick).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+}
+
+/// A move to a machine asked for a run in CoderHelm's cloud, on its way
+/// (the run page's line until the machine has it or the cloud goes on).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Moving {
+    /// The place in words: "your machine", "Priya's Mac Studio".
+    pub label: String,
+    /// Who asked.
+    pub by_name: String,
 }
 
 /// One round of a run, local or cloud.
@@ -1267,4 +1350,37 @@ pub enum FollowAction {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct FollowRequest {
     pub action: FollowAction,
+}
+
+#[cfg(test)]
+mod defaults_tests {
+    use super::*;
+
+    #[test]
+    fn a_person_who_never_chose_reads_on_and_an_explicit_off_is_kept() {
+        // Never saved, and saved before the defaults changed with the old
+        // default written out: both read on.
+        for json in ["{}", r#"{"accept_voyage_items":false,"version":4}"#] {
+            let set = serde_json::from_str::<PersonSettings>(json)
+                .unwrap()
+                .upgraded();
+            assert!(set.accept_voyage_items, "{json}");
+            assert!(set.my_db_on("dev_mac"), "{json}");
+        }
+        assert!(PersonSettings::default().accept_voyage_items);
+        // Saved since (the server writes `defaults` on every save): the
+        // person's off is kept, for both.
+        let mut mine = PersonSettings {
+            accept_voyage_items: false,
+            ..Default::default()
+        };
+        mine.my_dev_database.insert("dev_mac".into(), false);
+        let json = serde_json::to_string(&mine).unwrap();
+        let back = serde_json::from_str::<PersonSettings>(&json)
+            .unwrap()
+            .upgraded();
+        assert!(!back.accept_voyage_items);
+        assert!(!back.my_db_on("dev_mac"));
+        assert!(back.my_db_on("dev_other"));
+    }
 }

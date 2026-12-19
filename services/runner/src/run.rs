@@ -66,6 +66,10 @@ pub struct Shared {
     pub task: Mutex<String>,
     /// Checkpoint now (the machine just woke).
     pub checkpoint_now: AtomicBool,
+    /// Messages people sent the run, not yet put into the session.
+    pub inbox: Mutex<Vec<runner_api::steer::Steer>>,
+    /// Every message id this round was given, so each goes in once.
+    pub heard: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Shared {
@@ -81,6 +85,24 @@ impl Shared {
     }
     fn current(&self) -> Option<Signal> {
         *self.signal.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Messages from the lease: each new one waits for the round's loop.
+    pub fn hear(&self, msgs: &[runner_api::steer::Steer]) {
+        if msgs.is_empty() {
+            return;
+        }
+        let mut heard = self.heard.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        for m in msgs.iter().take(20) {
+            if heard.insert(m.id.clone()) {
+                inbox.push(m.clone());
+            }
+        }
+    }
+
+    fn take_inbox(&self) -> Vec<runner_api::steer::Steer> {
+        std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
@@ -382,6 +404,24 @@ fn send_evidence(
 }
 
 /// Everything a round needs from the daemon.
+/// Tells the server the session took messages, or replied to them, off
+/// the round's loop.
+fn steer_post(ctx: &Ctx, c: &Claimed, t: &runner_api::steer::Taken) {
+    let (api, dev, run, t) = (
+        ctx.api.clone(),
+        ctx.device_id.clone(),
+        c.run_id.clone(),
+        t.clone(),
+    );
+    std::thread::spawn(move || {
+        let r: Result<serde_json::Value, ApiError> =
+            api.call(&dev, &format!("/api/runner/runs/{run}/steer"), &t);
+        if let Err(e) = r {
+            log::event("steer_post", &[("run", &run), ("error", &e.code())]);
+        }
+    });
+}
+
 pub struct Ctx {
     pub api: Arc<Api>,
     pub device_id: String,
@@ -631,10 +671,19 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     };
     if let (Some(p), Some(t)) = (&choice, &theirs) {
         if !theirs_ok {
-            ready.used.notes.push(format!(
-                "Your clone at {} wasn't there or points at another repo now; this run used CoderHelm's own copy.",
-                p.clone
-            ));
+            // Said as it is: a clone macOS keeps from a background item is
+            // not "gone".
+            let note = match crate::project::clone_state(t, &b.repo) {
+                crate::project::CloneState::Unreadable(why) => format!(
+                    "CoderHelm couldn't read your clone at {}: {why}. This run used CoderHelm's own copy.",
+                    p.clone
+                ),
+                _ => format!(
+                    "Your clone at {} wasn't there or points at another repo now; this run used CoderHelm's own copy.",
+                    p.clone
+                ),
+            };
+            ready.used.notes.push(note);
         }
         if let (Some(folder), true) = (crate::project::privacy_folder_of(t), theirs_ok) {
             ready.used.notes.push(format!(
@@ -1110,7 +1159,8 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
         text
     };
-    type Started = (Child, mpsc::Receiver<String>, Arc<Mutex<String>>);
+    type Input = Arc<Mutex<Option<std::process::ChildStdin>>>;
+    type Started = (Child, mpsc::Receiver<String>, Arc<Mutex<String>>, Input);
     let start = |model: &str| -> Option<Started> {
         let mut p = prof.clone();
         p.limits.model = model.to_string();
@@ -1119,6 +1169,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         } else {
             profile::ask_args(p.args(&settings_file, &mcp_file, prompt::PROMPT_LINE))
         };
+        // Stream-json input: the prompt is the first turn and stdin stays
+        // open for what people tell the run while it works (`steer_io`).
+        let (args, line) = crate::steer_io::args(args);
         let mut cmd = Command::new(&bin);
         cmd.args(args);
         if !plan_round {
@@ -1135,11 +1188,23 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             .process_group(0);
         crate::awake::lower_priority(&mut cmd, ctx.person.low_priority);
         let mut child = cmd.spawn().ok()?;
+        let input: Input = Arc::new(Mutex::new(None));
         if let Some(mut stdin) = child.stdin.take() {
-            let text = prompt_text.clone();
-            std::thread::spawn(move || {
-                let _ = stdin.write_all(text.as_bytes());
+            let first = runner_api::steer::prompt_line(&if line.is_empty() {
+                prompt_text.clone()
+            } else {
+                format!("{line}\n\n{prompt_text}")
             });
+            let keep = input.clone();
+            // Held while the prompt is written, so a message waits behind it.
+            let mut slot = keep.lock().unwrap_or_else(|e| e.into_inner());
+            let wrote = stdin
+                .write_all(first.as_bytes())
+                .and_then(|_| stdin.write_all(b"\n"))
+                .and_then(|_| stdin.flush());
+            if wrote.is_ok() {
+                *slot = Some(stdin);
+            }
         }
         let (line_tx, line_rx) = mpsc::channel::<String>();
         if let Some(out) = child.stdout.take() {
@@ -1170,9 +1235,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 }
             });
         }
-        Some((child, line_rx, stderr_buf))
+        Some((child, line_rx, stderr_buf, input))
     };
-    let Some((mut child, mut line_rx, mut stderr_buf)) = start(&ladder[rung]) else {
+    let Some((mut child, mut line_rx, mut stderr_buf, mut input)) = start(&ladder[rung]) else {
         cleanup(&worktree);
         let mut e = End::new(Outcome::NotReady, "R-CLAUDE-MISSING", None);
         e.readiness = Some(Readiness::ClaudeMissing);
@@ -1209,11 +1274,36 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     let mut asks_waiting = 0u32;
     let mut checkpoints = crate::checkpoint::Clock::new(Instant::now());
     let mut disk_checked = Instant::now();
+    // The turns sent to the session: the prompt, then people's messages.
+    let mut turns = crate::steer_io::Turns::default();
+    turns.prompt();
 
     loop {
         let minutes = (started.elapsed().as_secs() / 60) as u32;
         match line_rx.recv_timeout(Duration::from_millis(500)) {
             Ok(line) => {
+                match turns.on_line(&line) {
+                    crate::steer_io::Heard::Close => {
+                        // The turn ended with nothing sent waiting: the
+                        // session ends as a one-shot run does.
+                        input.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    }
+                    crate::steer_io::Heard::Reply(ids, reply) => {
+                        crate::runlog::write(&c.run_id, "reply", &reply);
+                        steer_post(
+                            ctx,
+                            c,
+                            &runner_api::steer::Taken {
+                                round: c.round,
+                                epoch: c.epoch,
+                                replied: ids,
+                                reply,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    crate::steer_io::Heard::Nothing => {}
+                }
                 own_usage.feed(&line);
                 crate::runlog::raw(&c.run_id, &line);
                 // A host the sandbox refused becomes an ask for later runs.
@@ -1296,6 +1386,52 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 }
             }
         }
+        // What people told the run: one more user turn for the session,
+        // which Claude reads at its next step.
+        let new = shared.take_inbox();
+        if !new.is_empty() {
+            let mut slot = input.lock().unwrap_or_else(|e| e.into_inner());
+            if let (Some(stdin), false) = (slot.as_mut(), turns.closed) {
+                let mut ids = Vec::new();
+                for m in &new {
+                    let line = runner_api::steer::input_line(m) + "\n";
+                    if stdin
+                        .write_all(line.as_bytes())
+                        .and_then(|_| stdin.flush())
+                        .is_ok()
+                    {
+                        ids.push(m.id.clone());
+                        turns.sent(vec![m.id.clone()]);
+                        crate::runlog::write(
+                            &c.run_id,
+                            "said",
+                            &format!(
+                                "{}: {}",
+                                if m.by_name.is_empty() {
+                                    "A teammate"
+                                } else {
+                                    &m.by_name
+                                },
+                                m.text
+                            ),
+                        );
+                    }
+                }
+                if !ids.is_empty() {
+                    last_progress = Instant::now();
+                    steer_post(
+                        ctx,
+                        c,
+                        &runner_api::steer::Taken {
+                            round: c.round,
+                            epoch: c.epoch,
+                            taken: ids,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
         // Signals from the daemon.
         if let Some(sig) = shared.current() {
             kill_group(&mut child);
@@ -1343,7 +1479,10 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 return None;
             }
             disk_checked = Instant::now();
-            disk_low_midrun(crate::preflight::disk_free_mb(&home::root()))
+            // A disk that doesn't say how full it is never stops a run.
+            crate::preflight::try_disk_free_mb(&home::root())
+                .ok()
+                .and_then(disk_low_midrun)
         });
         if let Some(e) = lim {
             kill_group(&mut child);
@@ -1420,10 +1559,13 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                         &[("run", &c.run_id), ("to", &ladder[rung])],
                     );
                     match start(&ladder[rung]) {
-                        Some((ch, rx, eb)) => {
+                        Some((ch, rx, eb, inp)) => {
                             child = ch;
                             line_rx = rx;
                             stderr_buf = eb;
+                            input = inp;
+                            turns = crate::steer_io::Turns::default();
+                            turns.prompt();
                             journal.pgid = child.id() as i32;
                             journal.session_id.clear();
                             write_journal(&journal);

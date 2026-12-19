@@ -242,9 +242,10 @@ pub async fn for_run(
     }
     let t = tables(state);
     let policy = super::team_policy(state, team).await.ok()?.local_runs;
-    let settings = t.settings_of(team, &rec.person).await.unwrap_or_default();
-    let devices = t.devices(team).await.unwrap_or_default();
-    let works = t.team_works(team).await.unwrap_or_default();
+    // A failed read shows no card rather than one built on an empty view.
+    let settings = t.settings_of(team, &rec.person).await.ok()?;
+    let devices = t.devices(team).await.ok()?;
+    let works = t.team_works(team).await.ok()?;
     let today = person_today(state, team, &rec.person).await;
     view(
         rec,
@@ -481,8 +482,9 @@ mod unit {
         assert_eq!(v.goes_to, "origin_machine");
         assert_eq!(v.machine, "Dana's MacBook");
         assert_eq!(v.machine_state, "asleep");
-        assert_eq!(v.if_off, Fallback::WaitThenCloud);
-        assert_eq!(v.if_off_minutes, 10);
+        // Nobody chose: wait for the machine.
+        assert_eq!(v.if_off, Fallback::Wait);
+        assert_eq!(v.if_off_minutes, 16 * 60);
         assert_eq!((v.max_pr_rounds, v.person_rounds_today), (3, 4));
         assert!(v.can_act);
         let p = v.pending.unwrap();

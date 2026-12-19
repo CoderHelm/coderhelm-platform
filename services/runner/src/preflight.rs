@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use runner_api::poll::{ClaudeInfo, RepoReadiness, TeamState};
 use runner_api::{AuthKind, Os, Readiness};
 
+use crate::unknown::{self, Check};
 use crate::{claude, home, keystore};
 
 /// The oldest Claude Code this runner's profile works with
@@ -46,55 +47,40 @@ pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-/// Free space where the runner keeps its clones, in MB.
+/// Free space where the runner keeps its clones, in MB; 0 when it can't be
+/// read (use [`try_disk_free_mb`] where 0 would read as "disk full").
 pub fn disk_free_mb(p: &Path) -> u64 {
+    try_disk_free_mb(p).unwrap_or(0)
+}
+
+/// Free space where the runner keeps its clones, in MB, or why it couldn't
+/// be read.
+pub fn try_disk_free_mb(p: &Path) -> Result<u64, String> {
     use std::ffi::CString;
-    let Ok(c) = CString::new(p.to_string_lossy().as_bytes()) else {
-        return 0;
-    };
+    let c = CString::new(p.to_string_lossy().as_bytes())
+        .map_err(|_| "the runner's folder has an unusable name".to_string())?;
     // SAFETY: statvfs fills the zeroed struct for a valid C string path.
     unsafe {
         let mut s: libc::statvfs = std::mem::zeroed();
         if libc::statvfs(c.as_ptr(), &mut s) != 0 {
-            return 0;
+            return Err(format!(
+                "the disk didn't say ({})",
+                std::io::Error::last_os_error()
+            ));
         }
-        (s.f_bavail as u64).saturating_mul(s.f_frsize as u64) / (1024 * 1024)
+        Ok((s.f_bavail as u64).saturating_mul(s.f_frsize as u64) / (1024 * 1024))
     }
 }
 
 /// A probe's stdout when it succeeds within 10 seconds (a probe never
-/// holds up a poll or setup; one that hangs is killed).
+/// holds up a poll or setup; one that hangs is killed). `None` mixes "no"
+/// with "no answer": a check that gates anything uses
+/// [`unknown::probe`] instead.
 pub fn run_text(cmd: &str, args: &[&str]) -> Option<String> {
-    use std::io::Read;
-    let mut child = Command::new(cmd)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut out = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
-        s
-    });
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) if std::time::Instant::now() < until => {
-                std::thread::sleep(std::time::Duration::from_millis(50))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    };
-    let text = reader.join().ok()?;
-    status.success().then_some(text)
+    unknown::probe_args(cmd, args)
+        .ok()
+        .filter(|a| a.ok())
+        .map(|a| a.stdout)
 }
 
 /// What a probe did: its exit code (None when a signal ended it), its
@@ -293,10 +279,20 @@ static IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// can't say is Unknown with its reason, never Off.
 pub fn disk_encryption() -> Encryption {
     let now = waited(probe_now, ENCRYPTION_WAIT, &IN_FLIGHT, &LAST_KNOWN);
-    if let Encryption::Unknown(why) = &now {
-        crate::log::event("disk_encryption_unknown", &[("why", why)]);
-    }
+    record(&now);
     settle(now, &LAST_KNOWN)
+}
+
+/// Says how this check went in the shared "couldn't check" list: the
+/// reason when it couldn't answer, cleared when it did.
+pub fn record(now: &Encryption) {
+    match now {
+        Encryption::Unknown(why) => {
+            crate::log::event("disk_encryption_unknown", &[("why", why)]);
+            unknown::set(Check::DiskEncryption, "", Some(why));
+        }
+        _ => unknown::set(Check::DiskEncryption, "", None),
+    }
 }
 
 fn probe_now() -> Encryption {
@@ -371,8 +367,9 @@ fn linux_encryption() -> Encryption {
 
 /// The readiness code for a team that requires encryption. Only a check
 /// that answered Off makes the machine not ready; one that couldn't answer
-/// is said as "couldn't check" with its reason (`Picture::encryption`, the
-/// status file, `coderhelm status` and `fix`), never as not encrypted.
+/// is "couldn't check" with its reason (`unknown::set` with
+/// `Check::DiskEncryption`: the poll, the status file, `coderhelm status`
+/// and `fix`), never not encrypted.
 pub fn encryption_readiness(e: &Encryption) -> Option<Readiness> {
     match e {
         Encryption::Off => Some(Readiness::DiskNotEncrypted),
@@ -380,18 +377,13 @@ pub fn encryption_readiness(e: &Encryption) -> Option<Readiness> {
     }
 }
 
-/// The "couldn't check" line for an Unknown answer.
-pub fn unchecked_line(why: &str) -> String {
-    format!(
-        "CoderHelm couldn't check disk encryption: {why}. It checks again every 10 minutes and before each run; coderhelm fix checks now."
-    )
-}
-
-/// The machine runs on battery now.
+/// The machine runs on battery now. When `pmset` gives no answer it counts
+/// as plugged in (nothing is held back) and says it couldn't check.
 pub fn on_battery() -> bool {
     if cfg!(target_os = "macos") {
-        return run_text("/usr/bin/pmset", &["-g", "batt"])
-            .is_some_and(|s| s.contains("'Battery Power'"));
+        let (on, why) = battery_from(unknown::probe_args("/usr/bin/pmset", &["-g", "batt"]));
+        unknown::set(Check::Battery, "", why.as_deref());
+        return on;
     }
     std::fs::read_dir("/sys/class/power_supply")
         .map(|rd| {
@@ -401,6 +393,21 @@ pub fn on_battery() -> bool {
             })
         })
         .unwrap_or(false)
+}
+
+/// `pmset -g batt`'s answer: on battery, and why it couldn't tell.
+pub fn battery_from(a: Result<unknown::Answer, String>) -> (bool, Option<String>) {
+    match a {
+        Ok(a) if a.ok() => (a.stdout.contains("'Battery Power'"), None),
+        Ok(a) => (
+            false,
+            Some(format!(
+                "pmset exited with code {}",
+                a.code.unwrap_or_default()
+            )),
+        ),
+        Err(why) => (false, Some(why)),
+    }
 }
 
 /// The sandbox's own needs (sandboxing.md: macOS Seatbelt; Linux and WSL2
@@ -413,16 +420,27 @@ pub fn sandbox_ok() -> bool {
     keystore::which("bwrap").is_some() && keystore::which("socat").is_some()
 }
 
-/// The versions of the common toolchains, as `(tool, version)`.
+/// The versions of the common toolchains, as `(tool, version)`. A tool on
+/// the PATH that gives no answer (it hangs, or is stopped) is recorded as
+/// "couldn't check" ([`unchecked_tools`]) rather than missing.
 pub fn toolchain() -> Vec<(String, String)> {
     let mut v = Vec::new();
+    unknown::clear(Check::Toolchain);
     for (tool, args) in [
         ("node", &["--version"][..]),
         ("python3", &["--version"][..]),
         ("go", &["version"][..]),
         ("cargo", &["--version"][..]),
     ] {
-        if let Some(out) = run_text(tool, args) {
+        let out = match tool_answer(tool, unknown::probe_args(tool, args)) {
+            ToolAnswer::Version(out) => out,
+            ToolAnswer::Absent => continue,
+            ToolAnswer::Unchecked(why) => {
+                unknown::set(Check::Toolchain, tool, Some(&why));
+                continue;
+            }
+        };
+        {
             let ver = out
                 .split_whitespace()
                 .find(|w| {
@@ -443,7 +461,39 @@ pub fn toolchain() -> Vec<(String, String)> {
     v
 }
 
-/// What a clone needs that this machine lacks: `(tool)` or `None`.
+/// What a toolchain probe said.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ToolAnswer {
+    /// It answered: its output.
+    Version(String),
+    /// Not on the PATH, or it ran and refused (the macOS `python3` stub
+    /// without the developer tools): a real "not here".
+    Absent,
+    /// It is there and gave no answer (hung, stopped, couldn't start).
+    Unchecked(String),
+}
+
+pub fn tool_answer(tool: &str, a: Result<unknown::Answer, String>) -> ToolAnswer {
+    match a {
+        Ok(a) if a.ok() => ToolAnswer::Version(a.stdout),
+        Ok(_) => ToolAnswer::Absent,
+        Err(why) if why == format!("{tool} isn't on the runner's PATH") => ToolAnswer::Absent,
+        Err(why) => ToolAnswer::Unchecked(why),
+    }
+}
+
+/// The tools the last [`toolchain`] couldn't check.
+pub fn unchecked_tools() -> Vec<String> {
+    unknown::all()
+        .into_iter()
+        .filter(|u| u.check == Check::Toolchain)
+        .map(|u| u.detail)
+        .collect()
+}
+
+/// What a clone needs that this machine lacks: `(tool)` or `None`. A tool
+/// in `tools` with an empty version was there but gave no answer: it isn't
+/// missing.
 pub fn repo_tool_missing(clone: &Path, tools: &[(String, String)]) -> Option<String> {
     let has = |t: &str| tools.iter().any(|(n, _)| n == t);
     let major = |t: &str| {
@@ -490,8 +540,8 @@ pub struct Picture {
     pub disk_free_mb: u64,
     pub toolchain: Vec<(String, String)>,
     pub on_battery: bool,
-    /// What the disk encryption check found, when the team requires it.
-    pub encryption: Option<Encryption>,
+    /// The checks that couldn't be made, each with why.
+    pub unchecked: Vec<runner_api::unchecked::Unchecked>,
 }
 
 pub fn check(team: &TeamState, repos: &[String]) -> Picture {
@@ -503,44 +553,70 @@ pub fn check(team: &TeamState, repos: &[String]) -> Picture {
     match claude::bin() {
         None => r.push(Readiness::ClaudeMissing),
         Some(bin) => {
-            info.version = claude::version(&bin).unwrap_or_default();
-            if info.version.is_empty() {
-                r.push(Readiness::ClaudeMissing);
-            } else if !runner_api::at_least(&info.version, MIN_CLAUDE)
-                || !runner_api::at_least(&info.version, &team.min_claude_version)
-            {
-                r.push(Readiness::ClaudeTooOld);
+            // A `claude` that is there but gives no version is "couldn't
+            // check", never "not installed".
+            match claude::try_version(&bin) {
+                Ok(v) => {
+                    unknown::set(Check::ClaudeVersion, "", None);
+                    if !runner_api::at_least(&v, MIN_CLAUDE)
+                        || !runner_api::at_least(&v, &team.min_claude_version)
+                    {
+                        r.push(Readiness::ClaudeTooOld);
+                    }
+                    info.version = v;
+                }
+                Err(why) => unknown::set(Check::ClaudeVersion, "", Some(&why)),
             }
-            let auth = claude::auth_status(&bin, Some(&home::claude_dir()));
-            info.auth = auth.kind;
-            if !auth.signed_in {
-                r.push(Readiness::ClaudeSignedOut);
-            } else if !team.allowed_auth.is_empty() && !team.allowed_auth.contains(&auth.kind) {
-                r.push(Readiness::ClaudePlanNotAllowed);
+            // Only Claude's own answer is "signed out".
+            match claude::try_auth_status(&bin, Some(&home::claude_dir())) {
+                Ok(auth) => {
+                    unknown::set(Check::ClaudeSignIn, "", None);
+                    info.auth = auth.kind;
+                    if !auth.signed_in {
+                        r.push(Readiness::ClaudeSignedOut);
+                    } else if !team.allowed_auth.is_empty()
+                        && !team.allowed_auth.contains(&auth.kind)
+                    {
+                        r.push(Readiness::ClaudePlanNotAllowed);
+                    }
+                }
+                Err(why) => unknown::set(Check::ClaudeSignIn, "", Some(&why)),
             }
         }
     }
     if !sandbox_ok() {
         r.push(Readiness::SandboxUnavailable);
     }
-    let free = disk_free_mb(&home::root());
-    if free < MIN_DISK_MB {
-        r.push(Readiness::DiskLow);
-    }
-    let mut encryption = None;
+    // A disk that doesn't say how full it is isn't "low".
+    let free = match try_disk_free_mb(&home::root()) {
+        Ok(f) => {
+            unknown::set(Check::DiskSpace, "", None);
+            if f < MIN_DISK_MB {
+                r.push(Readiness::DiskLow);
+            }
+            f
+        }
+        Err(why) => {
+            unknown::set(Check::DiskSpace, "", Some(&why));
+            0
+        }
+    };
     if team.require_disk_encryption {
-        let e = disk_encryption();
-        if let Some(code) = encryption_readiness(&e) {
+        if let Some(code) = encryption_readiness(&disk_encryption()) {
             r.push(code);
         }
-        encryption = Some(e);
+    } else {
+        unknown::set(Check::DiskEncryption, "", None);
     }
     let tools = toolchain();
+    // A tool that gave no answer counts as there for a repo's readiness.
+    let mut known = tools.clone();
+    known.extend(unchecked_tools().into_iter().map(|t| (t, String::new())));
     let repos = repos
         .iter()
         .map(|repo| {
             let clone = home::clone_dir(repo);
-            match repo_tool_missing(&clone, &tools) {
+            match repo_tool_missing(&clone, &known) {
                 Some(tool) => RepoReadiness {
                     repo: repo.clone(),
                     ready: false,
@@ -558,14 +634,15 @@ pub fn check(team: &TeamState, repos: &[String]) -> Picture {
         .collect();
     r.sort();
     r.dedup();
+    let on_battery = on_battery();
     Picture {
         claude: info,
         readiness: r,
         repos,
         disk_free_mb: free,
         toolchain: tools,
-        on_battery: on_battery(),
-        encryption,
+        on_battery,
+        unchecked: unknown::all(),
     }
 }
 
@@ -636,6 +713,106 @@ mod tests {
         assert_eq!(repo_tool_missing(&d, &tools), None);
         assert_eq!(repo_tool_missing(&d, &[]).as_deref(), Some("node"));
         assert!(disk_free_mb(&home::root()) > 0);
+    }
+
+    fn answer(code: i32, out: &str) -> Result<unknown::Answer, String> {
+        Ok(unknown::Answer {
+            code: Some(code),
+            stdout: out.into(),
+        })
+    }
+
+    #[test]
+    fn a_tool_that_hangs_is_unchecked_and_its_repo_stays_ready() {
+        assert_eq!(
+            tool_answer("node", answer(0, "v22.11.0\n")),
+            ToolAnswer::Version("v22.11.0\n".into())
+        );
+        // Not on the PATH, or the macOS python3 stub refusing: not here.
+        assert_eq!(
+            tool_answer("node", Err("node isn't on the runner's PATH".into())),
+            ToolAnswer::Absent
+        );
+        assert_eq!(tool_answer("python3", answer(1, "")), ToolAnswer::Absent);
+        // There, and no answer: couldn't check.
+        assert_eq!(
+            tool_answer("node", Err("node didn't answer within 10 seconds".into())),
+            ToolAnswer::Unchecked("node didn't answer within 10 seconds".into())
+        );
+        let _h = home::testenv::home("pre-unk");
+        let d = home::root().join("c");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("package.json"), "{}").unwrap();
+        std::fs::write(d.join(".nvmrc"), "20\n").unwrap();
+        // How check() counts an unchecked tool: there, version unknown.
+        let known = vec![("node".to_string(), String::new())];
+        assert_eq!(repo_tool_missing(&d, &known), None);
+    }
+
+    #[test]
+    fn pmset_without_an_answer_is_plugged_in_and_unchecked() {
+        assert_eq!(
+            battery_from(answer(0, "Now drawing from 'Battery Power'\n")),
+            (true, None)
+        );
+        assert_eq!(
+            battery_from(answer(0, "Now drawing from 'AC Power'\n")),
+            (false, None)
+        );
+        let (on, why) = battery_from(Err("pmset didn't answer within 10 seconds".into()));
+        assert!(!on);
+        assert_eq!(
+            why.as_deref(),
+            Some("pmset didn't answer within 10 seconds")
+        );
+    }
+
+    #[test]
+    fn a_disk_that_cant_be_read_is_not_low() {
+        let _g = unknown::testing::lock();
+        let _h = home::testenv::home("pre-disk");
+        // A root that isn't there: statvfs fails.
+        std::env::set_var("CODERHELM_HOME", "/nonexistent/coderhelm-check");
+        // No real claude is asked anything in this test.
+        std::env::set_var("CODERHELM_CLAUDE_BIN", "/nonexistent/claude");
+        assert!(try_disk_free_mb(&home::root()).is_err());
+        let p = check(&TeamState::default(), &[]);
+        std::env::remove_var("CODERHELM_CLAUDE_BIN");
+        assert!(
+            !p.readiness.contains(&Readiness::DiskLow),
+            "{:?}",
+            p.readiness
+        );
+        assert!(p
+            .unchecked
+            .iter()
+            .any(|u| u.check == Check::DiskSpace && u.reason.contains("the disk didn't say")));
+    }
+
+    #[test]
+    fn a_claude_that_hangs_is_not_missing_or_signed_out() {
+        let _g = unknown::testing::lock();
+        let _h = home::testenv::home("pre-cl");
+        let stub = home::root().join("claude");
+        std::fs::write(&stub, "#!/bin/sh\nexit 7\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("CODERHELM_CLAUDE_BIN", &stub);
+        let p = check(&TeamState::default(), &[]);
+        std::env::remove_var("CODERHELM_CLAUDE_BIN");
+        assert!(
+            !p.readiness.contains(&Readiness::ClaudeMissing),
+            "{:?}",
+            p.readiness
+        );
+        assert!(
+            !p.readiness.contains(&Readiness::ClaudeSignedOut),
+            "{:?}",
+            p.readiness
+        );
+        let checks: Vec<Check> = p.unchecked.iter().map(|u| u.check).collect();
+        assert!(checks.contains(&Check::ClaudeVersion), "{checks:?}");
+        assert!(checks.contains(&Check::ClaudeSignIn), "{checks:?}");
     }
 
     fn out(code: i32, stdout: &str) -> Result<ProbeOut, String> {
@@ -845,5 +1022,24 @@ mod tests {
             settle(Encryption::Unknown("busy".into()), &LAST),
             Encryption::On
         );
+    }
+
+    #[test]
+    fn a_check_that_cant_answer_is_in_the_shared_couldnt_check_list() {
+        let _l = unknown::testing::lock();
+        let _h = home::testenv::home("fde-record");
+        record(&Encryption::Unknown(
+            "fdesetup didn't answer within 60 seconds".into(),
+        ));
+        let u = unknown::all();
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].check, Check::DiskEncryption);
+        assert!(
+            u[0].line().contains("fdesetup didn't answer"),
+            "{}",
+            u[0].line()
+        );
+        record(&Encryption::On);
+        assert!(unknown::all().is_empty());
     }
 }

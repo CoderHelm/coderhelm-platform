@@ -89,10 +89,6 @@ pub const LOOKUP_SCOPES: &[&str] = &[
     SECURITY_SCOPE,
     DATA_SCOPE,
 ];
-/// The lookup scopes granted when the consent page doesn't say otherwise:
-/// code and work. Infrastructure, logs and security only when asked for and
-/// allowed.
-pub const DEFAULT_LOOKUP_SCOPES: &[&str] = &[CODE_SCOPE, WORK_SCOPE];
 
 /// What a scope lets an app do, in plain words, as the consent page says it.
 pub fn scope_label(scope: &str) -> &'static str {
@@ -862,37 +858,19 @@ pub fn granted_scopes(
     s
 }
 
-/// The lookup scopes a consent grants. `allowed`: what the consent page
-/// ticked, when it sends that. Otherwise the defaults (code and work) and
-/// security findings only when the app asked for them, which is what the
-/// page lists ([`listed_scopes`]).
-pub fn lookup_grant(allowed: Option<&[String]>, requested: &[String]) -> BTreeSet<&'static str> {
-    match allowed {
-        Some(a) => LOOKUP_SCOPES
-            .iter()
-            .copied()
-            .filter(|s| a.iter().any(|x| x == s))
-            .collect(),
-        None => LOOKUP_SCOPES
-            .iter()
-            .copied()
-            .filter(|s| DEFAULT_LOOKUP_SCOPES.contains(s) || requested.iter().any(|r| r == s))
-            .collect(),
-    }
-}
-
-/// The scopes the consent page lists for a request: every scope but an
-/// optional lookup scope the app didn't ask for (security findings), so a
-/// page that shows each listed reading scope as granted is right.
-pub fn listed_scopes(requested: &[String]) -> Vec<&'static str> {
-    SCOPES
+/// The lookup scopes a consent grants: those the consent page ticked
+/// (`allowed`), or every one when it doesn't say, and only ever ones the
+/// person's role can use (`usable`). Every call is still checked against
+/// the role; this keeps the grant honest about what the app can reach.
+pub fn lookup_grant(
+    allowed: Option<&[String]>,
+    usable: &BTreeSet<&'static str>,
+) -> BTreeSet<&'static str> {
+    LOOKUP_SCOPES
         .iter()
         .copied()
-        .filter(|s| {
-            !LOOKUP_SCOPES.contains(s)
-                || DEFAULT_LOOKUP_SCOPES.contains(s)
-                || requested.iter().any(|r| r == s)
-        })
+        .filter(|s| usable.contains(s))
+        .filter(|s| allowed.is_none_or(|a| a.iter().any(|x| x == s)))
         .collect()
 }
 
@@ -2586,11 +2564,22 @@ pub(crate) mod tests {
             assert!(!scope_plain(s).is_empty(), "{s}");
             assert!(SCOPES.contains(s));
         }
-        // Infrastructure, logs and security are asked for, never given by default.
-        for s in [INFRA_SCOPE, LOGS_SCOPE, SECURITY_SCOPE, DATA_SCOPE] {
-            assert!(!DEFAULT_LOOKUP_SCOPES.contains(&s));
-            assert!(lookup_grant(None, &[]).iter().all(|g| *g != s));
-            assert!(lookup_grant(None, &[s.to_string()]).contains(s));
-        }
+        // Every lookup scope the role can use is granted when the page
+        // doesn't say; one the role can't use never is; an unticked one isn't.
+        let usable: BTreeSet<&'static str> = LOOKUP_SCOPES.iter().copied().collect();
+        assert_eq!(lookup_grant(None, &usable), usable);
+        let no_data: BTreeSet<&'static str> = usable
+            .iter()
+            .copied()
+            .filter(|s| *s != DATA_SCOPE)
+            .collect();
+        assert!(!lookup_grant(None, &no_data).contains(DATA_SCOPE));
+        assert!(!lookup_grant(Some(&[DATA_SCOPE.to_string()]), &no_data).contains(DATA_SCOPE));
+        let ticked = [CODE_SCOPE.to_string(), DATA_SCOPE.to_string()];
+        assert_eq!(
+            lookup_grant(Some(&ticked), &usable),
+            BTreeSet::from([CODE_SCOPE, DATA_SCOPE])
+        );
+        assert!(lookup_grant(Some(&[]), &usable).is_empty());
     }
 }

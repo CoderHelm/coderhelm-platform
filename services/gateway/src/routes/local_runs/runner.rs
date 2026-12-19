@@ -651,23 +651,29 @@ pub fn trim_inventory(inv: &mut runner_api::setup::SetupInventory) {
 
 /// Local services this machine may start: the team's block and the
 /// person's choice for each repository on this machine, the person's
-/// numbers clamped to the team's. Empty when either side is off.
+/// numbers clamped to the team's. A repository the machine reports with no
+/// choice is on (`RepoServices::unset`). Empty when either side is off.
 pub fn services_grants(
     set: &runner_api::machines::PersonSettings,
     device: &Device,
     team: &super::Team,
 ) -> Vec<runner_api::services::Grant> {
     let policy = &team.policy.local_runs;
-    set.services
+    let mut mine: Vec<runner_api::services::RepoServices> = set
+        .services
         .get(&device.device_id)
-        .map(|v| {
-            v.iter()
-                .filter(|c| policy.repo_allowed(&c.repo))
-                .filter_map(|c| runner_api::services::grant(&policy.services, c))
-                .take(200)
-                .collect()
-        })
-        .unwrap_or_default()
+        .cloned()
+        .unwrap_or_default();
+    for r in device.beat.iter().flat_map(|b| b.repos.iter()) {
+        if !mine.iter().any(|c| c.repo.eq_ignore_ascii_case(&r.repo)) {
+            mine.push(runner_api::services::RepoServices::unset(&r.repo));
+        }
+    }
+    mine.iter()
+        .filter(|c| policy.repo_allowed(&c.repo))
+        .filter_map(|c| runner_api::services::grant(&policy.services, c))
+        .take(200)
+        .collect()
 }
 
 async fn renew_held(
@@ -713,6 +719,7 @@ async fn renew_held(
                 lease_until: String::new(),
                 run_token: String::new(),
                 reason: "Your team paused runs on people's machines.".into(),
+                steer: Vec::new(),
             });
             continue;
         }
@@ -724,9 +731,15 @@ async fn renew_held(
                 let until = t_now + runner_api::LEASE_SECS;
                 // The data claims are worked out again: an admin who turned
                 // a source off, or a person who lost access, is seen here.
+                // A failed read renews with no data claims for this lease
+                // only (said in the log); the next renewal reads again.
                 let (data, _) =
                     super::data::scope(state, &team.policy.local_runs.data, &rec.repo, &c.member)
-                        .await;
+                        .await
+                        .unwrap_or_else(|e| {
+                            tracing::warn!(error = %e, run = %h.run_id, "Data claims not read at a renewal");
+                            Default::default()
+                        });
                 out.push(LeaseAnswer {
                     run_id: h.run_id.clone(),
                     verdict: LeaseVerdict::Held,
@@ -734,6 +747,13 @@ async fn renew_held(
                     lease_until: rfc(until),
                     run_token: run_token(state, c, &rec, team, &data, until, &rec.repos),
                     reason: String::new(),
+                    // What people told the run since, for a runner that
+                    // puts it into its session (`runner_api::steer`).
+                    steer: if req.can.iter().any(|w| w == runner_api::steer::CAN_STEER) {
+                        super::steer::waiting_for(state, &c.device.team_id, &h.run_id).await
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
             Ok(Write::Refused) => out.push(moved(h, "The run moved on.")),
@@ -763,6 +783,7 @@ fn moved(h: &runner_api::poll::HeldRun, why: &str) -> LeaseAnswer {
         lease_until: String::new(),
         run_token: String::new(),
         reason: why.into(),
+        steer: Vec::new(),
     }
 }
 
@@ -1026,6 +1047,10 @@ pub async fn poll(
         n.line.clear();
         n.fix.clear();
     }
+    beat.unchecked.truncate(16);
+    for u in beat.unchecked.iter_mut() {
+        *u = runner_api::unchecked::Unchecked::new(u.check, &u.detail, &u.reason);
+    }
     beat.docker = beat
         .docker
         .take()
@@ -1059,13 +1084,23 @@ pub async fn poll(
             ..Default::default()
         });
     }
-    let settings = t
-        .settings_of(&c.device.team_id, &c.device.person_id)
-        .await
-        .unwrap_or_default();
+    // A failed read never sends the machine empty choices (team work off,
+    // MCP servers and allowed commands gone): the poll fails and the
+    // runner keeps what it last had.
+    let settings = match t.settings_of(&c.device.team_id, &c.device.person_id).await {
+        Ok(s) => s,
+        Err(e) => return unavailable("Person settings not read for a poll", e),
+    };
     let mut person = person_state(&settings, &c.device, &team);
-    person.team_repos = team_repos(&state, &c.device.team_id, &team).await;
-    let choices = super::dash::notify_of(&state, &c.device.team_id, &c.device.person_id).await;
+    person.team_repos = match team_repos(&state, &c.device.team_id, &team).await {
+        Ok(r) => r,
+        Err(e) => return unavailable("Team repositories not read for a poll", e),
+    };
+    let choices = match super::dash::notify_of(&state, &c.device.team_id, &c.device.person_id).await
+    {
+        Ok(n) => n,
+        Err(e) => return unavailable("Notification choices not read for a poll", e),
+    };
     person.notify = common::local_runs::notify::for_runner(&choices, chrono::Utc::now());
     if let Some(h) = &req.desktop {
         common::local_runs::send::desktop_health(
@@ -1194,12 +1229,12 @@ pub async fn claim(
     // Team work: its owner still allows the kind on this machine (they may
     // have turned it off since the offer).
     if let Some(kind) = w.team_kind {
-        let allowed = t
-            .settings_of(&team_id, &c.device.person_id)
-            .await
-            .is_ok_and(|set| {
-                runner_api::team_work::allows(&set.team_work, &c.device.device_id, kind)
-            });
+        // A failed read isn't a withdrawn yes: the claim fails and is tried
+        // again; only a read that says no sends the round to the cloud.
+        let allowed = match t.settings_of(&team_id, &c.device.person_id).await {
+            Ok(set) => runner_api::team_work::allows(&set.team_work, &c.device.device_id, kind),
+            Err(e) => return unavailable("Person settings not read for a claim", e),
+        };
         if !allowed {
             let _ = super::send_to_cloud(
                 &state,
@@ -1229,12 +1264,17 @@ pub async fn claim(
     // The team's data block: the run token's data claims, and the rules
     // for the person's own dev database when the team allows it and the
     // person turned it on for this machine.
+    // Never a claim with an empty list of fields to hide: a failed read
+    // fails the claim and it is tried again.
     let (data, hidden) =
-        super::data::scope(&state, &team.policy.local_runs.data, &w.repo, &c.member).await;
-    let person_set = t
-        .settings_of(&team_id, &c.device.person_id)
-        .await
-        .unwrap_or_default();
+        match super::data::scope(&state, &team.policy.local_runs.data, &w.repo, &c.member).await {
+            Ok(s) => s,
+            Err(e) => return unavailable("Data scope not read for a claim", e),
+        };
+    let person_set = match t.settings_of(&team_id, &c.device.person_id).await {
+        Ok(s) => s,
+        Err(e) => return unavailable("Person settings not read for a claim", e),
+    };
     let my_db_on = person_set.my_db_on(&c.device.device_id);
     // The models the round runs on: the team's (its planning model for a
     // plan, its coding model otherwise) unless the person chose their own,
@@ -1885,7 +1925,15 @@ pub async fn finish(
         },
         Outcome::Parked => ("waiting", LocalState::NeedsAnswer, None),
         Outcome::Limit => {
-            let set = t.settings_of(&team_id, &person).await.unwrap_or_default();
+            // A failed read keeps the round waiting (nothing is lost), and
+            // says so, rather than reading the person's choice as unset.
+            let set = t
+                .settings_of(&team_id, &person)
+                .await
+                .inspect_err(|e| {
+                    tracing::warn!(error = %e, "Person settings not read at a plan limit: the round waits")
+                })
+                .unwrap_or_default();
             match set.limit {
                 runner_api::machines::LimitChoice::Cloud => {
                     ("cloud", LocalState::MovedToCloud, Some("plan_limit"))
@@ -2087,7 +2135,13 @@ pub async fn save_project(
 
 /// The team's repositories the person may run on a machine: the enabled
 /// ones the local runs policy allows, sorted, names only.
-pub async fn team_repos(state: &AppState, team_id: &str, team: &super::Team) -> Vec<String> {
+/// The team's repositories a machine may pick, or why they couldn't be
+/// read (never "none" from a failed read).
+pub async fn team_repos(
+    state: &AppState,
+    team_id: &str,
+    team: &super::Team,
+) -> Result<Vec<String>, String> {
     let out = match state
         .dynamo
         .query()
@@ -2100,11 +2154,10 @@ pub async fn team_repos(state: &AppState, team_id: &str, team: &super::Team) -> 
     {
         Ok(o) => o,
         Err(e) => {
-            warn!(
+            return Err(format!(
                 "team repos not read: {}",
                 aws_sdk_dynamodb::error::DisplayErrorContext(&e)
-            );
-            return Vec::new();
+            ))
         }
     };
     let mut repos: Vec<String> = out
@@ -2117,7 +2170,7 @@ pub async fn team_repos(state: &AppState, team_id: &str, team: &super::Team) -> 
     repos.sort_by_key(|r| r.to_ascii_lowercase());
     repos.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     repos.truncate(500);
-    repos
+    Ok(repos)
 }
 
 /// The desktop column of the person's notification choices has a moment
@@ -2160,7 +2213,11 @@ pub async fn settings(
         Ok(t) => t,
         Err(e) => return unavailable("Team policy not read", e),
     };
-    let repos = team_repos(&state, &c.device.team_id, &team).await;
+    // A failed read is never "not one of your team's repos".
+    let repos = match team_repos(&state, &c.device.team_id, &team).await {
+        Ok(r) => r,
+        Err(e) => return unavailable("Team repositories not read", e),
+    };
     if let Some(r) = patch
         .add_repos
         .iter()
@@ -2217,7 +2274,10 @@ pub async fn settings(
             "Your settings kept changing somewhere else. Try again.",
         );
     };
-    let mut n = super::dash::notify_of(&state, &team_id, &person).await;
+    let mut n = match super::dash::notify_of(&state, &team_id, &person).await {
+        Ok(n) => n,
+        Err(e) => return unavailable("Notification choices not read", e),
+    };
     if let Some(on) = patch.notifications {
         let mut done = false;
         for _ in 0..3 {
@@ -2230,7 +2290,10 @@ pub async fn settings(
                     done = true;
                     break;
                 }
-                Err(None) => n = super::dash::notify_of(&state, &team_id, &person).await,
+                Err(None) => match super::dash::notify_of(&state, &team_id, &person).await {
+                    Ok(again) => n = again,
+                    Err(e) => return unavailable("Notification choices not read", e),
+                },
                 Err(Some(e)) => return unavailable("Notification choices not saved", e),
             }
         }
@@ -2405,7 +2468,8 @@ mod services_tests {
             policy: Default::default(),
         };
         team.policy.local_runs.repos = vec!["acme/web".into(), "acme/api".into()];
-        // The team hasn't turned services on: nothing.
+        // An admin turned services off: nothing.
+        team.policy.local_runs.services.on = false;
         assert!(services_grants(&set, &device, &team).is_empty());
         team.policy.local_runs.services = ServicesPolicy {
             on: true,

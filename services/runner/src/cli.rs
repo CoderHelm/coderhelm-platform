@@ -39,13 +39,16 @@ Settings
   coderhelm data add | show | test | remove   your own dev database, if your team allows it
 
 Runs
-  coderhelm runs [--json]       what runs here, what waits for your yes, what ran
+  coderhelm runs [--json] [--here]   what runs here, what waits for your yes, and your team's runs
+  coderhelm say <run> \"...\"   tell a run what to do differently; it reads it at its next step
+  coderhelm attach [run]        follow a run live and talk to it (Ctrl-C leaves; the run goes on)
   coderhelm start <ticket>      say yes to a ticket waiting to start here
   coderhelm asks                what runs are asking you to allow
   coderhelm allow <ask> once|always|deny   answer one
   coderhelm start <ticket> --from-here   start it from your branch and uncommitted changes here
   coderhelm takeover <ticket>   take your run over: its copy opens here, Claude resumes there
   coderhelm giveback <ticket>   give it back: your changes go back and CoderHelm goes on
+  coderhelm move <ticket> [--to here|mine|cloud|<machine>]   move a run before its coding starts
   coderhelm logs <ticket> [-f] [--full]   one run's log (followed while it runs)
   coderhelm watch               every run here, live
   coderhelm logs                the runner's own log
@@ -360,6 +363,11 @@ pub fn setup(args: &[String]) -> i32 {
     if cfg.machine_name.is_empty() {
         cfg.machine_name = machine_name();
     }
+    // The person's own Claude Code folder, as this terminal has it: the
+    // background service reads their MCP servers, plugins and settings
+    // from it later without the shell's environment.
+    cfg.claude_config_dir =
+        home::PersonClaude::to_record(std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref());
     if let Err(e) = cfg.save() {
         eprintln!("Can't write {}: {e}", home::config_file().display());
         return 1;
@@ -371,7 +379,18 @@ pub fn setup(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if !cfg.enrolled() || keystore::get(keystore::REFRESH).is_none() {
+    // A keychain that can't be read isn't "no sign-in": connecting again
+    // would make a second machine.
+    let signed_in = match keystore::try_get(keystore::REFRESH) {
+        Ok(rt) => rt.is_some(),
+        Err(why) => {
+            eprintln!(
+                "CoderHelm couldn't read its sign-in from your keychain: {why}. Unlock the keychain and run coderhelm setup again."
+            );
+            return 1;
+        }
+    };
+    if !cfg.enrolled() || !signed_in {
         if let Err(e) = connect(&api, &mut cfg) {
             eprintln!("{e}");
             return 1;
@@ -427,7 +446,13 @@ pub fn setup(args: &[String]) -> i32 {
         .map(|d| d.choices.repos.clone())
         .unwrap_or_else(|| cfg.repos.clone());
     println!();
-    let tools = preflight::toolchain();
+    let mut tools = preflight::toolchain();
+    // A tool that gave no answer isn't "needs": it is said below.
+    tools.extend(
+        preflight::unchecked_tools()
+            .into_iter()
+            .map(|t| (t, String::new())),
+    );
     for r in &repos {
         match preflight::repo_tool_missing(&home::clone_dir(r), &tools) {
             Some(t) => println!("Checking {r}... needs {t}."),
@@ -437,6 +462,9 @@ pub fn setup(args: &[String]) -> i32 {
     let p = preflight::check(&TeamState::default(), &repos);
     for code in &p.readiness {
         println!("{} Fix: {}", code.line(), preflight::fix_line(*code));
+    }
+    for l in crate::unknown::lines(&p.unchecked) {
+        println!("Couldn't check: {l}");
     }
     crate::completion::install();
 
@@ -495,8 +523,45 @@ pub fn setup(args: &[String]) -> i32 {
     0
 }
 
-/// The machine's state in a few words, from the agent's last report.
+/// How old a report may be before it is said with its age: the agent
+/// writes one after every poll (at most 25 seconds apart, more under load).
+const STALE_SECS: i64 = 180;
+
+/// The machine's state in a few words, from the agent's last report; a
+/// report older than a few minutes is said with its age, never as "now".
 pub(crate) fn state_words(s: Option<&daemon::Status>) -> String {
+    state_words_at(s, chrono::Utc::now())
+}
+
+pub(crate) fn state_words_at(
+    s: Option<&daemon::Status>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let words = state_now(s);
+    let Some(s) = s else {
+        return words;
+    };
+    let age = chrono::DateTime::parse_from_rfc3339(&s.at)
+        .map(|at| (now - at.with_timezone(&chrono::Utc)).num_seconds());
+    match age {
+        Ok(a) if a > STALE_SECS => format!(
+            "Last heard from the CoderHelm agent {} ago, so it may have stopped (it said then: {words}). Run coderhelm diagnose",
+            age_words(a)
+        ),
+        Ok(_) => words,
+        Err(_) => format!("{words} (the report's time doesn't read, so it may be old)"),
+    }
+}
+
+fn age_words(secs: i64) -> String {
+    match secs {
+        s if s < 3600 => format!("{} minutes", s / 60),
+        s if s < 2 * 86_400 => format!("{} hours", s / 3600),
+        s => format!("{} days", s / 86_400),
+    }
+}
+
+fn state_now(s: Option<&daemon::Status>) -> String {
     match s {
         None => "Not running (the CoderHelm agent hasn't reported yet)".to_string(),
         Some(s) if !s.connected => "Can't reach CoderHelm".into(),
@@ -524,7 +589,16 @@ fn first_report(since: &str, limit: Duration) -> Option<daemon::Status> {
 pub fn status() -> i32 {
     // Fixed first, said last: the first line stays the machine's state.
     let fixed = heal_path("status");
-    let cfg = home::Config::load();
+    let cfg = match home::Config::try_load() {
+        Ok(c) => c,
+        Err(why) => {
+            // Not "not set up": the file is there and didn't read.
+            println!(
+                "CoderHelm couldn't read its settings: {why}. A running CoderHelm keeps the settings it last read. To write them again: coderhelm setup"
+            );
+            return 1;
+        }
+    };
     if !cfg.enrolled() {
         println!("Not set up. Run: coderhelm setup");
         for l in &fixed {
@@ -532,7 +606,15 @@ pub fn status() -> i32 {
         }
         return 1;
     }
-    let s = daemon::read_status();
+    let s = match daemon::try_read_status() {
+        Ok(s) => s,
+        Err(why) => {
+            println!(
+                "CoderHelm couldn't read the agent's last report: {why}. Run coderhelm diagnose"
+            );
+            None
+        }
+    };
     println!(
         "On: {} · {} · {}",
         cfg.machine_name,
@@ -540,15 +622,18 @@ pub fn status() -> i32 {
         cfg.team_name
     );
     if let Some(bin) = claude::bin() {
-        let a = claude::auth_status(&bin, Some(&home::claude_dir()));
-        if a.signed_in {
-            println!("Claude: runs use {}", plan_words(&a));
-        } else {
-            println!("Claude: signed out for runs. Run: coderhelm claude-login");
+        match claude::try_auth_status(&bin, Some(&home::claude_dir())) {
+            Ok(a) if a.signed_in => println!("Claude: runs use {}", plan_words(&a)),
+            Ok(_) => println!("Claude: signed out for runs. Run: coderhelm claude-login"),
+            Err(why) => println!(
+                "Claude: couldn't check the sign-in for runs ({why}). Try again, or run: claude auth status"
+            ),
         }
     }
-    if let Some(why) = s.as_ref().and_then(|s| s.encryption_unchecked.as_deref()) {
-        println!("{}", preflight::unchecked_line(why));
+    if let Some(s) = &s {
+        for l in crate::unknown::lines(&s.unchecked) {
+            println!("Couldn't check: {l}");
+        }
     }
     if let Some(s) = s {
         for r in &s.runs {
@@ -699,9 +784,14 @@ fn checkable_here(code: Readiness) -> bool {
 /// What `coderhelm fix` says, from what the agent last reported to
 /// CoderHelm (`reported`, what the dashboard shows) and what this machine
 /// finds now (`here`): the lines, and whether the agent should check again
-/// at once. "Nothing to fix" only when both are clear.
+/// at once. "Nothing to fix" only when both are clear; a check that
+/// couldn't be made is said apart, and holds nothing back.
 pub fn fix_lines(reported: &[Readiness], here: &preflight::Picture) -> (Vec<String>, bool) {
-    let mut lines = Vec::new();
+    let mut lines: Vec<String> = crate::unknown::lines(&here.unchecked)
+        .into_iter()
+        .map(|l| format!("Couldn't check: {l}"))
+        .collect();
+    let unchecked = lines.len();
     let mut recheck = false;
     for code in &here.readiness {
         lines.push(format!(
@@ -710,15 +800,14 @@ pub fn fix_lines(reported: &[Readiness], here: &preflight::Picture) -> (Vec<Stri
             preflight::fix_line(*code)
         ));
     }
-    let unchecked = match &here.encryption {
-        Some(preflight::Encryption::Unknown(w)) => Some(w.as_str()),
-        _ => None,
-    };
+    let disk_unchecked = here
+        .unchecked
+        .iter()
+        .any(|u| u.check == crate::unknown::Check::DiskEncryption);
     for code in reported.iter().filter(|c| !here.readiness.contains(c)) {
-        if *code == Readiness::DiskNotEncrypted && unchecked.is_some() {
-            // Said once below, with why.
+        if *code == Readiness::DiskNotEncrypted && disk_unchecked {
             lines.push(format!(
-                "CoderHelm last heard: {} Checked again here: couldn't tell.",
+                "CoderHelm last heard: {} Checked again here: couldn't tell (above).",
                 code.line()
             ));
         } else if checkable_here(*code) {
@@ -739,14 +828,15 @@ pub fn fix_lines(reported: &[Readiness], here: &preflight::Picture) -> (Vec<Stri
             ));
         }
     }
-    if let Some(w) = unchecked {
-        lines.push(preflight::unchecked_line(w));
-    }
     for r in here.repos.iter().filter(|r| !r.ready) {
         lines.push(format!("{} needs {}.", r.repo, r.tool));
     }
-    if lines.is_empty() {
-        lines.push("Nothing to fix.".into());
+    if lines.len() == unchecked {
+        lines.push(if unchecked == 0 {
+            "Nothing to fix.".into()
+        } else {
+            "Nothing else to fix.".into()
+        });
     }
     (lines, recheck)
 }
@@ -754,8 +844,8 @@ pub fn fix_lines(reported: &[Readiness], here: &preflight::Picture) -> (Vec<Stri
 pub fn fix() -> i32 {
     let cfg = home::Config::load();
     // What the agent last told CoderHelm: the dashboard's "Not ready" is
-    // this list, so fix answers it too (team settings such as required disk
-    // encryption are checked here when the agent reported them).
+    // this list, so fix answers it too (the team's disk encryption check
+    // runs here when the agent reported it, or couldn't make it).
     let status = daemon::read_status();
     let reported = status
         .as_ref()
@@ -763,9 +853,11 @@ pub fn fix() -> i32 {
         .unwrap_or_default();
     let team = TeamState {
         require_disk_encryption: reported.contains(&Readiness::DiskNotEncrypted)
-            || status
-                .as_ref()
-                .is_some_and(|s| s.encryption_unchecked.is_some()),
+            || status.as_ref().is_some_and(|s| {
+                s.unchecked
+                    .iter()
+                    .any(|u| u.check == crate::unknown::Check::DiskEncryption)
+            }),
         ..TeamState::default()
     };
     let p = preflight::check(&team, &cfg.repos);
@@ -864,6 +956,12 @@ fn remove_path_lines() {
 }
 
 pub fn uninstall() -> i32 {
+    // A development build never uninstalls the person's real CoderHelm
+    // (its folder, login item, PATH lines): only a throwaway home.
+    if let Err(why) = home::guard_dev("coderhelm uninstall", true) {
+        eprintln!("{why}.");
+        return 1;
+    }
     unit::uninstall();
     if let Some(place) = crate::onpath::Place::here() {
         for l in crate::onpath::remove_links(&place) {
@@ -873,14 +971,26 @@ pub fn uninstall() -> i32 {
     remove_path_lines();
     crate::completion::uninstall();
     let cfg = home::Config::load();
-    if cfg.enrolled() {
-        if let Ok(api) = Api::new(&cfg) {
-            let _ = api.signout(&cfg.device_id);
-        }
-    }
+    // Tell CoderHelm the machine is gone, so no work waits for it. When
+    // that can't be said now, CoderHelm stops waiting for a machine it
+    // hasn't heard from in a week; removing it on Your machine does it now.
+    let told = !cfg.enrolled()
+        || Api::new(&cfg)
+            .ok()
+            .is_some_and(|api| api.signout(&cfg.device_id).is_ok());
     wipe::wipe("uninstall", true);
     println!("This machine no longer takes tickets. Repo copies and CoderHelm's Claude folder were deleted.");
+    if !told {
+        println!("{}", not_told_line(runner_api::machines::MACHINE_GONE_DAYS));
+    }
     0
+}
+
+/// What `coderhelm uninstall` says when CoderHelm couldn't be told.
+fn not_told_line(days: i64) -> String {
+    format!(
+        "CoderHelm couldn't be told this machine is gone. Remove it on Your machine so no work waits for it; after {days} days without a word CoderHelm stops waiting for it anyway."
+    )
 }
 
 pub fn diagnose(args: &[String]) -> i32 {
@@ -1072,19 +1182,30 @@ pub fn data(args: &[String]) -> i32 {
             }
         }
         Some("show") => match mydb::load(&Keychain) {
-            Some(c) => {
+            Ok(Some(c)) => {
                 println!("{}", c.line());
                 0
             }
-            None => {
+            Ok(None) => {
                 println!("No dev database on this machine. Add one with: coderhelm data add");
                 0
             }
+            Err(why) => {
+                println!("CoderHelm couldn't read the dev database's connection: {why}. Unlock your keychain and try again.");
+                1
+            }
         },
         Some("test") => {
-            let Some(c) = mydb::load(&Keychain) else {
-                println!("No dev database on this machine. Add one with: coderhelm data add");
-                return 1;
+            let c = match mydb::load(&Keychain) {
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    println!("No dev database on this machine. Add one with: coderhelm data add");
+                    return 1;
+                }
+                Err(why) => {
+                    println!("CoderHelm couldn't read the dev database's connection: {why}. Unlock your keychain and try again.");
+                    return 1;
+                }
             };
             use crate::mydb::{Opener, Resolver};
             let r = match mydb::SystemResolver.resolve(&c.host) {
@@ -1185,12 +1306,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_old_report_is_said_with_its_age() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-18T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let at = |t: &str| daemon::Status {
+            at: t.into(),
+            connected: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            state_words_at(Some(&at("2026-12-18T11:59:40Z")), now),
+            "Ready"
+        );
+        let old = state_words_at(Some(&at("2026-12-18T09:00:00Z")), now);
+        assert!(
+            old.starts_with("Last heard from the CoderHelm agent 3 hours ago"),
+            "{old}"
+        );
+        assert!(old.contains("it said then: Ready"));
+        let bad = state_words_at(Some(&at("yesterday")), now);
+        assert!(bad.contains("may be old"), "{bad}");
+    }
+
+    #[test]
     fn an_unknown_command_names_the_nearest() {
         assert!(unknown_command("stauts").contains("Did you mean: coderhelm status?"));
         assert!(unknown_command("setings").contains("coderhelm settings"));
         assert_eq!(
             unknown_command("zzzzzzzzzz"),
             "coderhelm: no command zzzzzzzzzz. All commands: coderhelm help"
+        );
+    }
+
+    #[test]
+    fn uninstall_says_when_coderhelm_couldnt_be_told() {
+        assert_eq!(
+            not_told_line(7),
+            "CoderHelm couldn't be told this machine is gone. Remove it on Your machine so no work waits for it; after 7 days without a word CoderHelm stops waiting for it anyway."
         );
     }
 
@@ -1210,7 +1363,7 @@ mod tests {
 
     fn picture(
         readiness: Vec<Readiness>,
-        enc: Option<preflight::Encryption>,
+        unchecked: Vec<crate::unknown::Unchecked>,
     ) -> preflight::Picture {
         preflight::Picture {
             claude: Default::default(),
@@ -1219,17 +1372,14 @@ mod tests {
             disk_free_mb: 100_000,
             toolchain: vec![],
             on_battery: false,
-            encryption: enc,
+            unchecked,
         }
     }
 
     #[test]
     fn fix_never_says_nothing_to_fix_while_coderhelm_says_not_ready() {
         // The agent told CoderHelm "not encrypted"; checked again here it is on.
-        let (lines, recheck) = fix_lines(
-            &[Readiness::DiskNotEncrypted],
-            &picture(vec![], Some(preflight::Encryption::On)),
-        );
+        let (lines, recheck) = fix_lines(&[Readiness::DiskNotEncrypted], &picture(vec![], vec![]));
         assert_eq!(
             lines,
             vec![format!(
@@ -1240,7 +1390,7 @@ mod tests {
         assert!(recheck);
 
         // A reason only the server holds: said with its fix.
-        let (lines, recheck) = fix_lines(&[Readiness::RunnerTooOld], &picture(vec![], None));
+        let (lines, recheck) = fix_lines(&[Readiness::RunnerTooOld], &picture(vec![], vec![]));
         assert_eq!(
             lines,
             vec![format!(
@@ -1251,35 +1401,39 @@ mod tests {
         assert!(!recheck);
 
         // Both clear.
-        let (lines, recheck) = fix_lines(&[], &picture(vec![], None));
+        let (lines, recheck) = fix_lines(&[], &picture(vec![], vec![]));
         assert_eq!(lines, vec!["Nothing to fix.".to_string()]);
         assert!(!recheck);
     }
 
     #[test]
     fn fix_says_why_encryption_couldnt_be_checked() {
-        let why = "fdesetup isactive didn't answer within 300 seconds";
+        let u = crate::unknown::Unchecked::new(
+            crate::unknown::Check::DiskEncryption,
+            "",
+            "fdesetup didn't answer within 300 seconds",
+        );
+        let first = format!(
+            "Couldn't check: {}",
+            crate::unknown::lines(std::slice::from_ref(&u))[0]
+        );
         let (lines, recheck) = fix_lines(
             &[Readiness::DiskNotEncrypted],
-            &picture(vec![], Some(preflight::Encryption::Unknown(why.into()))),
+            &picture(vec![], vec![u.clone()]),
         );
         assert_eq!(
             lines,
             vec![
+                first.clone(),
                 format!(
-                    "CoderHelm last heard: {} Checked again here: couldn't tell.",
+                    "CoderHelm last heard: {} Checked again here: couldn't tell (above).",
                     Readiness::DiskNotEncrypted.line()
                 ),
-                preflight::unchecked_line(why),
             ]
         );
         assert!(!recheck);
-        // Couldn't check, nothing reported: still said, never "Nothing to fix".
-        let (lines, _) = fix_lines(
-            &[],
-            &picture(vec![], Some(preflight::Encryption::Unknown(why.into()))),
-        );
-        assert_eq!(lines, vec![preflight::unchecked_line(why)]);
+        let (lines, _) = fix_lines(&[], &picture(vec![], vec![u]));
+        assert_eq!(lines, vec![first, "Nothing else to fix.".to_string()]);
     }
 
     #[test]
@@ -1288,12 +1442,13 @@ mod tests {
         home::ensure().unwrap();
         std::fs::write(
             daemon::status_path(),
-            r#"{"at":"2026-01-01T00:00:00Z","machine":"m","team":"t","readiness":["disk_not_encrypted"],"repos":[],"paused":false,"team_paused":false,"runs":[],"connected":true,"encryption_unchecked":"x"}"#,
+            r#"{"at":"2026-01-01T00:00:00Z","machine":"m","team":"t","readiness":["disk_not_encrypted"],"repos":[],"paused":false,"team_paused":false,"runs":[],"connected":true}"#,
         )
         .unwrap();
-        let s = daemon::read_status().unwrap();
-        assert_eq!(s.readiness, vec![Readiness::DiskNotEncrypted]);
-        assert_eq!(s.encryption_unchecked.as_deref(), Some("x"));
+        assert_eq!(
+            daemon::read_status().unwrap().readiness,
+            vec![Readiness::DiskNotEncrypted]
+        );
         daemon::ask_recheck();
         assert!(home::state_dir().join("recheck").exists());
     }
