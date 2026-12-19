@@ -1330,7 +1330,10 @@ mod tests {
             &dir.join("run/r3"),
             "acme/web",
             &pick,
-            &SetupPolicy::default(),
+            &SetupPolicy {
+                on: false,
+                ..Default::default()
+            },
             &[],
             &lister,
         );

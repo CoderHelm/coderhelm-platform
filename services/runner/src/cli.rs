@@ -524,13 +524,60 @@ pub fn setup(args: &[String]) -> i32 {
     0
 }
 
-/// The machine's state in a few words, from the agent's last report.
 /// The verdict's fix as one line, or none when ready.
 pub(crate) fn fix_words(v: &runner_api::verdict::Verdict) -> Option<String> {
     match (v.fix.as_str(), v.fix_command.as_str()) {
         ("", _) => None,
         (f, "") => Some(format!("Fix: {f}")),
         (f, c) => Some(format!("Fix: {f} Run: {c}")),
+    }
+}
+
+/// How old a report may be before it is said with its age: the agent
+/// writes one after every poll (at most 25 seconds apart, more under load).
+const STALE_SECS: i64 = 180;
+
+/// The machine's state in a few words, from the agent's last report; a
+/// report older than a few minutes is said with its age, never as "now".
+pub(crate) fn state_words(s: Option<&daemon::Status>) -> String {
+    state_words_at(s, chrono::Utc::now())
+}
+
+pub(crate) fn state_words_at(
+    s: Option<&daemon::Status>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let words = state_now(s);
+    let Some(s) = s else {
+        return words;
+    };
+    let age = chrono::DateTime::parse_from_rfc3339(&s.at)
+        .map(|at| (now - at.with_timezone(&chrono::Utc)).num_seconds());
+    match age {
+        Ok(a) if a > STALE_SECS => format!(
+            "Last heard from the CoderHelm agent {} ago, so it may have stopped (it said then: {words}). Run coderhelm diagnose",
+            age_words(a)
+        ),
+        Ok(_) => words,
+        Err(_) => format!("{words} (the report's time doesn't read, so it may be old)"),
+    }
+}
+
+fn age_words(secs: i64) -> String {
+    match secs {
+        s if s < 3600 => format!("{} minutes", s / 60),
+        s if s < 2 * 86_400 => format!("{} hours", s / 3600),
+        s => format!("{} days", s / 86_400),
+    }
+}
+
+fn state_now(s: Option<&daemon::Status>) -> String {
+    match s {
+        None => "Not running (the CoderHelm agent hasn't reported yet)".to_string(),
+        Some(s) if !s.connected => "Can't reach CoderHelm".into(),
+        Some(s) if s.paused || s.team_paused => "Paused".into(),
+        Some(s) if !s.readiness.is_empty() => format!("Not ready: {}", s.readiness[0].line()),
+        Some(_) => "Ready".into(),
     }
 }
 
@@ -569,12 +616,25 @@ pub fn status() -> i32 {
         }
         return 1;
     }
-    let s = daemon::read_status();
+    let s = match daemon::try_read_status() {
+        Ok(s) => s,
+        Err(why) => {
+            println!(
+                "CoderHelm couldn't read the agent's last report: {why}. Run coderhelm diagnose"
+            );
+            None
+        }
+    };
     // The first line is the same answer Your machine gives, in its words.
     let v = crate::follow::machine_verdict(s.as_ref(), chrono::Utc::now().timestamp());
     println!("{}", v.headline);
     if let Some(f) = fix_words(&v) {
         println!("{f}");
+    }
+    // A report that is old, or whose time doesn't read, is said as such.
+    let said = state_words(s.as_ref());
+    if said != state_now(s.as_ref()) {
+        println!("{said}");
     }
     println!("Machine: {} · {}", cfg.machine_name, cfg.team_name);
     if let Some(bin) = claude::bin() {
@@ -889,14 +949,26 @@ pub fn uninstall() -> i32 {
     remove_path_lines();
     crate::completion::uninstall();
     let cfg = home::Config::load();
-    if cfg.enrolled() {
-        if let Ok(api) = Api::new(&cfg) {
-            let _ = api.signout(&cfg.device_id);
-        }
-    }
+    // Tell CoderHelm the machine is gone, so no work waits for it. When
+    // that can't be said now, CoderHelm stops waiting for a machine it
+    // hasn't heard from in a week; removing it on Your machine does it now.
+    let told = !cfg.enrolled()
+        || Api::new(&cfg)
+            .ok()
+            .is_some_and(|api| api.signout(&cfg.device_id).is_ok());
     wipe::wipe("uninstall", true);
     println!("This machine no longer takes tickets. Repo copies and CoderHelm's Claude folder were deleted.");
+    if !told {
+        println!("{}", not_told_line(runner_api::machines::MACHINE_GONE_DAYS));
+    }
     0
+}
+
+/// What `coderhelm uninstall` says when CoderHelm couldn't be told.
+fn not_told_line(days: i64) -> String {
+    format!(
+        "CoderHelm couldn't be told this machine is gone. Remove it on Your machine so no work waits for it; after {days} days without a word CoderHelm stops waiting for it anyway."
+    )
 }
 
 pub fn diagnose(args: &[String]) -> i32 {
@@ -1088,19 +1160,30 @@ pub fn data(args: &[String]) -> i32 {
             }
         }
         Some("show") => match mydb::load(&Keychain) {
-            Some(c) => {
+            Ok(Some(c)) => {
                 println!("{}", c.line());
                 0
             }
-            None => {
+            Ok(None) => {
                 println!("No dev database on this machine. Add one with: coderhelm data add");
                 0
             }
+            Err(why) => {
+                println!("CoderHelm couldn't read the dev database's connection: {why}. Unlock your keychain and try again.");
+                1
+            }
         },
         Some("test") => {
-            let Some(c) = mydb::load(&Keychain) else {
-                println!("No dev database on this machine. Add one with: coderhelm data add");
-                return 1;
+            let c = match mydb::load(&Keychain) {
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    println!("No dev database on this machine. Add one with: coderhelm data add");
+                    return 1;
+                }
+                Err(why) => {
+                    println!("CoderHelm couldn't read the dev database's connection: {why}. Unlock your keychain and try again.");
+                    return 1;
+                }
             };
             use crate::mydb::{Opener, Resolver};
             let r = match mydb::SystemResolver.resolve(&c.host) {
@@ -1201,12 +1284,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_old_report_is_said_with_its_age() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-18T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let at = |t: &str| daemon::Status {
+            at: t.into(),
+            connected: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            state_words_at(Some(&at("2026-12-18T11:59:40Z")), now),
+            "Ready"
+        );
+        let old = state_words_at(Some(&at("2026-12-18T09:00:00Z")), now);
+        assert!(
+            old.starts_with("Last heard from the CoderHelm agent 3 hours ago"),
+            "{old}"
+        );
+        assert!(old.contains("it said then: Ready"));
+        let bad = state_words_at(Some(&at("yesterday")), now);
+        assert!(bad.contains("may be old"), "{bad}");
+    }
+
+    #[test]
     fn an_unknown_command_names_the_nearest() {
         assert!(unknown_command("stauts").contains("Did you mean: coderhelm status?"));
         assert!(unknown_command("setings").contains("coderhelm settings"));
         assert_eq!(
             unknown_command("zzzzzzzzzz"),
             "coderhelm: no command zzzzzzzzzz. All commands: coderhelm help"
+        );
+    }
+
+    #[test]
+    fn uninstall_says_when_coderhelm_couldnt_be_told() {
+        assert_eq!(
+            not_told_line(7),
+            "CoderHelm couldn't be told this machine is gone. Remove it on Your machine so no work waits for it; after 7 days without a word CoderHelm stops waiting for it anyway."
         );
     }
 

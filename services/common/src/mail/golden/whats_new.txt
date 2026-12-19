@@ -1,0 +1,34 @@
+From: "Acme CoderHelm" <notifications@notify.coderhelm.com>
+Subject: Acme CoderHelm: Planning on your Mac, Jira epics in Voyages and 3 more
+
+Planning on your Mac, Jira epics in Voyages and 3 more
+New in CoderHelm since Mar 1
+
+Your machine
+- Plans can run on your own Mac
+  A run that codes on your Mac can now write its plan there too.
+  https://helm.example.org/machine/
+
+Voyages
+- Your open Jira epics show up in Voyages, each kept in sync
+  Each open epic becomes a voyage kept in sync with it, and nothing runs until you press Start.
+  https://helm.example.org/voyages/
+- Start a voyage from a template
+  Pick a template and the voyage starts with its milestones laid out.
+  https://helm.example.org/voyages/
+
+Reviews
+- Reviews finish in half the time
+  Reviews of large pull requests now finish in half the time.
+
+More changes
+- Send a test says what happened to the email it sent
+  Send a test now says whether the email arrived, bounced or is still on its way.
+
+This install runs v1.3.2, and v1.4.0 is ready to install. Checked Mar 8, 9:05 AM (Europe/Madrid).
+Update now: https://helm.example.org/settings/system/#version
+
+--
+You get this because you're an admin of the CoderHelm install at helm.example.org.
+Change how often it comes, or turn it off: https://helm.example.org/settings/system/
+Sent for the self-hosted CoderHelm install at helm.example.org; its links go only there. Questions go to its admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.

@@ -3765,6 +3765,21 @@
           }
         }
       },
+      "Capability": {
+        "type": "string",
+        "description": "A switch that lets runs do more. On unless an admin turns it off.",
+        "enum": [
+          "team_sources",
+          "infra_tools",
+          "team_tools",
+          "own_databases",
+          "services",
+          "service_builds",
+          "job_container",
+          "own_setup",
+          "own_mcp"
+        ]
+      },
       "Channel": {
         "type": "string",
         "description": "Where a person is told. Slack direct messages would need a Slack app of\nCoderHelm's own; until they are sent, they are not offered.",
@@ -4382,7 +4397,7 @@
       },
       "DataPolicy": {
         "type": "object",
-        "description": "The team's data block of the `local_runs` policy. Everything is off\nuntil an admin turns it on.",
+        "description": "The team's data block of the `local_runs` policy. Every switch is on\nunless an admin turns it off: reads go through CoderHelm with the team's\nread-only connections, and no secret reaches the machine.",
         "properties": {
           "team_sources": {
             "type": "boolean",
@@ -4448,6 +4463,28 @@
           "own_databases": {
             "type": "boolean",
             "description": "\"People's own dev databases\" is on."
+          },
+          "team_sources_off": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TurnedOff",
+                "description": "Who turned \"Team data sources in local runs\" off, and when; absent\nwhile it is on."
+              }
+            ]
+          },
+          "own_databases_off": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TurnedOff",
+                "description": "Who turned \"People's own dev databases\" off, and when."
+              }
+            ]
           },
           "allowed_hosts": {
             "type": "array",
@@ -5007,7 +5044,7 @@
       },
       "Fallback": {
         "type": "string",
-        "description": "What happens when the assignee's machine isn't ready.",
+        "description": "What happens when the assignee's machine is asleep, off, busy or not\nready.",
         "enum": [
           "cloud_now",
           "wait_then_cloud",
@@ -6522,6 +6559,19 @@
               "$ref": "#/components/schemas/KindRoute"
             },
             "description": "\"Where work runs\": for each kind of work, CoderHelm's cloud, the\nassignee's machine or one machine of the team\n(`crate::team_work`). A kind with no row runs where it did before."
+          },
+          "defaults": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The defaults the block was saved under: 0 before capabilities were\non by default, [`DEFAULTS`] since. Set by the server on every save.",
+            "minimum": 0
+          },
+          "turned_off": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TurnedOff"
+            },
+            "description": "Capabilities an admin turned off, with who and when. Set by the\nserver on save ([`LocalRunsPolicy::stamp`]), never by the client."
           }
         }
       },
@@ -7569,7 +7619,7 @@
           },
           "services": {
             "type": "object",
-            "description": "\"Docker and local services\" on each machine (device id to one\nchoice per repository), clamped to the team's bounds. Off unless\nset.",
+            "description": "\"Docker and local services\" on each machine (device id to one\nchoice per repository), clamped to the team's bounds. A repository\nwith no choice is on (`RepoServices::unset`).",
             "additionalProperties": {
               "type": "array",
               "items": {
@@ -7582,7 +7632,7 @@
           },
           "my_dev_database": {
             "type": "object",
-            "description": "\"My own dev database\" on each machine (device id to on), within\nwhat the team allows. Off unless set.",
+            "description": "\"My own dev database\" on each machine (device id to on), within\nwhat the team allows. On unless the person turned it off.",
             "additionalProperties": {
               "type": "boolean"
             },
@@ -7666,7 +7716,7 @@
           },
           "accept_voyage_items": {
             "type": "boolean",
-            "description": "\"Accept voyage items others give me\": a standing yes to items a\nteammate assigns them, so they don't answer each one. Their machine\nsettings still decide where and when. Off unless they turn it on."
+            "description": "\"Accept voyage items others give me\": a standing yes to items a\nteammate assigns them, so they don't answer each one. Their machine\nsettings still decide where and when. On unless they turn it off."
           },
           "plan_here": {
             "type": "boolean",
@@ -7693,6 +7743,12 @@
           "team_work": {
             "$ref": "#/components/schemas/BTreeMap",
             "description": "\"Run team work here\": per machine (device id), the kinds of team\nwork an admin may route to it (`crate::team_work`). It runs on the\nperson's own Claude plan, so a machine with nothing saved takes\nnone; setup offers every kind, and the person can save fewer or none."
+          },
+          "defaults": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The defaults the settings were saved under: 0 before capabilities\nwere on by default, [`crate::policy::DEFAULTS`] since. Set by the\nserver on every save.",
+            "minimum": 0
           }
         }
       },
@@ -9102,7 +9158,7 @@
           },
           "on": {
             "type": "boolean",
-            "description": "\"Start this repo's services for tests\". Off unless set."
+            "description": "\"Start this repo's services for tests\". On unless the person\nturned it off."
           },
           "engine": {
             "$ref": "#/components/schemas/EngineChoice"
@@ -10194,7 +10250,7 @@
       },
       "ServicesPolicy": {
         "type": "object",
-        "description": "The team's block, `local_runs.services`. Off until an admin turns it on.",
+        "description": "The team's block, `local_runs.services`. On unless an admin turns it off;\nthe runner owns Docker and Claude never gets it.",
         "properties": {
           "on": {
             "type": "boolean"
@@ -10208,7 +10264,7 @@
           },
           "builds": {
             "type": "boolean",
-            "description": "Builds from the repository's Dockerfiles. Off: pulled images only."
+            "description": "Builds from the repository's Dockerfiles. Off: pulled images only.\nOn unless an admin turns it off."
           },
           "max_cpus": {
             "type": "integer",
@@ -10244,7 +10300,7 @@
           },
           "job_container": {
             "type": "boolean",
-            "description": "\"Run job steps in the job's own container\": a CI reproduction runs\nthe failing step inside `jobs.<id>.container`'s image (or the\nrepository's dev container) on the services' network. Off by\ndefault."
+            "description": "\"Run job steps in the job's own container\": a CI reproduction runs\nthe failing step inside `jobs.<id>.container`'s image (or the\nrepository's dev container) on the services' network. On unless\nan admin turns it off."
           }
         }
       },
@@ -10420,7 +10476,7 @@
       },
       "SetupPolicy": {
         "type": "object",
-        "description": "The team's bounds: \"People may use parts of their own Claude setup\".\nOff until an admin turns it on.",
+        "description": "The team's bounds: \"People may use parts of their own Claude setup\".\nOn unless an admin turns it off; each person still picks each item.",
         "properties": {
           "on": {
             "type": "boolean"
@@ -11502,6 +11558,31 @@
           "server_verified"
         ]
       },
+      "TurnedOff": {
+        "type": "object",
+        "description": "Who turned a capability off, and when.",
+        "required": [
+          "what",
+          "by",
+          "at"
+        ],
+        "properties": {
+          "what": {
+            "$ref": "#/components/schemas/Capability"
+          },
+          "by": {
+            "type": "string",
+            "description": "The admin's name (their email when they have none)."
+          },
+          "by_id": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string",
+            "description": "RFC 3339."
+          }
+        }
+      },
       "Unchecked": {
         "type": "object",
         "description": "One check the runner couldn't make, and why.",
@@ -11852,6 +11933,7 @@
           "machine_paused",
           "machine_not_ready",
           "not_set_up",
+          "machine_gone",
           "switched_off",
           "repo_not_picked",
           "not_assigned",
@@ -11871,6 +11953,7 @@
           "assigned_by_other",
           "too_many_waiting",
           "cloud_only_work",
+          "not_checked",
           "other"
         ]
       },

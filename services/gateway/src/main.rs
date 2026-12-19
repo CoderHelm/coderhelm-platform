@@ -25,6 +25,9 @@ mod mcp_data;
 mod mcp_knowledge;
 mod mcp_lookups;
 mod mcp_oauth;
+/// The MCP reference the docs render (`docs/api/mcp-tools.json`).
+#[cfg(test)]
+mod mcp_reference;
 mod mcp_server;
 mod member_access;
 mod middleware;
@@ -1331,6 +1334,18 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/voyages/:voyage_id/settings",
             put(routes::voyages::update_settings),
+        )
+        .route(
+            "/voyages/:voyage_id/owner",
+            put(routes::voyages::change_owner),
+        )
+        .route(
+            "/voyages/:voyage_id/run-on",
+            put(routes::voyages::set_run_on),
+        )
+        .route(
+            "/voyages/:voyage_id/handover",
+            post(routes::voyages::preview_handover),
         )
         .route(
             "/voyages/:voyage_id/tracker",

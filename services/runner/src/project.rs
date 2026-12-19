@@ -193,20 +193,25 @@ pub fn remotes_of(clone: &Path) -> Vec<String> {
 
 /// The GitHub repos a git config file's remotes point at.
 fn remotes_in(cfg: &Path) -> Vec<String> {
-    let cfg = cfg.to_path_buf();
-    let Ok(m) = std::fs::symlink_metadata(&cfg) else {
-        return Vec::new();
-    };
-    if !m.is_file() || m.len() > 256 * 1024 {
-        return Vec::new();
+    try_remotes_in(cfg).unwrap_or_default()
+}
+
+/// The GitHub repos a git config file's remotes point at (an SSH host
+/// alias from `~/.ssh/config`, as `git@work:owner/name.git`, counts by its
+/// `owner/name`), or why the file couldn't be read.
+fn try_remotes_in(cfg: &Path) -> Result<Vec<String>, String> {
+    let m = std::fs::symlink_metadata(cfg).map_err(|e| read_reason(&e))?;
+    if !m.is_file() {
+        return Err("its git settings aren't a file".into());
     }
-    let text = std::fs::read_to_string(&cfg).unwrap_or_default();
+    let text = std::fs::read(cfg).map_err(|e| read_reason(&e))?;
+    let text = String::from_utf8_lossy(&text);
     let mut out = Vec::new();
     for line in text.lines() {
         let l = line.trim();
         if let Some(v) = l.strip_prefix("url").map(str::trim_start) {
             if let Some(v) = v.strip_prefix('=') {
-                if let Some(r) = pj::github_repo(v.trim()) {
+                if let Some(r) = pj::github_repo(v.trim()).or_else(|| alias_repo(v.trim())) {
                     if !out.contains(&r) {
                         out.push(r);
                     }
@@ -214,7 +219,96 @@ fn remotes_in(cfg: &Path) -> Vec<String> {
             }
         }
     }
-    out
+    Ok(out)
+}
+
+/// Why a file or folder couldn't be read, in words (macOS's "Operation not
+/// permitted" is its privacy guard).
+fn read_reason(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(libc::EPERM) => {
+            "macOS didn't let CoderHelm open it (Files and Folders in Privacy & Security)".into()
+        }
+        Some(libc::EACCES) => "its permissions don't let CoderHelm read it".into(),
+        _ => format!("it couldn't be read ({e})"),
+    }
+}
+
+/// `owner/name` of an SSH remote through a host alias:
+/// `[user@]alias:owner/name(.git)` or `ssh://[user@]alias[:port]/owner/name`.
+pub fn alias_repo(url: &str) -> Option<String> {
+    let u = url.trim();
+    let path = if let Some(r) = u.strip_prefix("ssh://") {
+        r.split_once('/')?.1
+    } else if !u.contains("://") {
+        let (host, p) = u.split_once(':')?;
+        if host.is_empty() || host.contains('/') {
+            return None;
+        }
+        p
+    } else {
+        return None;
+    };
+    let p = path.trim_matches('/');
+    let p = p.strip_suffix(".git").unwrap_or(p);
+    let mut parts = p.split('/');
+    let (o, n) = (parts.next()?, parts.next()?);
+    if parts.next().is_some() || o.is_empty() || n.is_empty() {
+        return None;
+    }
+    let ok = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    (ok(o) && ok(n)).then(|| format!("{o}/{n}").to_ascii_lowercase())
+}
+
+/// What a chosen clone is now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloneState {
+    /// That repo's clone.
+    Ok,
+    /// Not there any more, or not a git clone.
+    Gone,
+    /// A clone of another repository.
+    OtherRepo,
+    /// There, and couldn't be read (macOS's privacy guard for a
+    /// background item, permissions): not "gone".
+    Unreadable(String),
+}
+
+/// What the clone a person chose is now, telling "can't read it" apart
+/// from "it isn't there".
+pub fn clone_state(path: &Path, repo: &str) -> CloneState {
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CloneState::Gone,
+        Err(e) => return CloneState::Unreadable(read_reason(&e)),
+        Ok(m) if !m.is_dir() => return CloneState::Gone,
+        Ok(_) => {}
+    }
+    let git = path.join(".git");
+    let cfg = match std::fs::symlink_metadata(&git) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CloneState::Gone,
+        Err(e) => return CloneState::Unreadable(read_reason(&e)),
+        Ok(m) if m.is_dir() => git.join("config"),
+        Ok(_) => match std::fs::read_to_string(&git) {
+            // A worktree: the clone it belongs to holds the remotes.
+            Ok(t) => match t.trim().strip_prefix("gitdir:").and_then(|g| {
+                g.trim()
+                    .find("/.git/worktrees/")
+                    .map(|i| g.trim()[..i].to_string())
+            }) {
+                Some(common) => PathBuf::from(common).join(".git").join("config"),
+                None => return CloneState::Gone,
+            },
+            Err(e) => return CloneState::Unreadable(read_reason(&e)),
+        },
+    };
+    match try_remotes_in(&cfg) {
+        Ok(r) if r.contains(&repo.to_ascii_lowercase()) => CloneState::Ok,
+        Ok(_) => CloneState::OtherRepo,
+        Err(why) => CloneState::Unreadable(why),
+    }
 }
 
 /// The clone `dir` is in (`dir` or a folder above it) and the GitHub
@@ -348,15 +442,27 @@ impl Links {
     }
 }
 
-/// The clone a person chose still is that repo's clone.
+/// The clone a person chose still is that repo's clone and can be read now.
 pub fn clone_ok(path: &Path, repo: &str) -> bool {
-    path.join(".git").is_dir() && remotes_of(path).contains(&repo.to_ascii_lowercase())
+    clone_state(path, repo) == CloneState::Ok
 }
 
 fn clone_found(path: &Path, repo: &str, deep: bool) -> CloneFound {
     let l = label(path);
-    let protected = privacy_folder_of(path).is_some();
-    let gone = !clone_ok(path, repo);
+    let state = clone_state(path, repo);
+    // Only a clone that isn't there, or is another repo's, is "gone". One
+    // macOS keeps from a background item is shown as guarded, and said.
+    let unreadable = match &state {
+        CloneState::Unreadable(why) => Some(why.clone()),
+        _ => None,
+    };
+    crate::unknown::set(
+        crate::unknown::Check::Other,
+        &format!("your clone of {repo}"),
+        unreadable.as_deref(),
+    );
+    let protected = privacy_folder_of(path).is_some() || unreadable.is_some();
+    let gone = matches!(state, CloneState::Gone | CloneState::OtherRepo);
     let mut c = CloneFound {
         path: l,
         branch: String::new(),
@@ -1839,6 +1945,53 @@ pub fn owner_clone(worktree: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_guarded_or_aliased_clone_is_not_gone() {
+        let d = std::env::temp_dir().join(format!("chr-clone-{:08x}", rand::random::<u32>()));
+        let c = d.join("web");
+        std::fs::create_dir_all(c.join(".git")).unwrap();
+        let cfg = |url: &str| {
+            std::fs::write(
+                c.join(".git/config"),
+                format!("[remote \"origin\"]\n\turl = {url}\n"),
+            )
+            .unwrap()
+        };
+        cfg("https://github.com/acme/web.git");
+        assert_eq!(clone_state(&c, "acme/web"), CloneState::Ok);
+        // An SSH host alias from ~/.ssh/config.
+        cfg("git@work-github:acme/web.git");
+        assert_eq!(clone_state(&c, "acme/web"), CloneState::Ok);
+        cfg("ssh://git@work-github:2222/acme/web");
+        assert_eq!(clone_state(&c, "Acme/Web"), CloneState::Ok);
+        cfg("git@work-github:acme/api.git");
+        assert_eq!(clone_state(&c, "acme/web"), CloneState::OtherRepo);
+        // Its git settings can't be read: not gone.
+        use std::os::unix::fs::PermissionsExt;
+        cfg("https://github.com/acme/web.git");
+        std::fs::set_permissions(
+            c.join(".git/config"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        let readable = std::fs::read(c.join(".git/config")).is_ok(); // root reads anything
+        if !readable {
+            assert!(matches!(
+                clone_state(&c, "acme/web"),
+                CloneState::Unreadable(_)
+            ));
+            assert!(!clone_ok(&c, "acme/web"));
+        }
+        std::fs::set_permissions(
+            c.join(".git/config"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        // Not there: gone.
+        assert_eq!(clone_state(&d.join("nope"), "acme/web"), CloneState::Gone);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     /// A home folder of the test's own, beside its runner folder (the
     /// runner never looks inside its own), removed when the test ends.

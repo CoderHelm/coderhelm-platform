@@ -24,7 +24,6 @@ use common::live::connectors::{ConnKind, Connector};
 use common::live::jira_app;
 use runner_api::data::{CONNECTOR_TOOLS, INFRA_TOOLS};
 use serde_json::{json, Value};
-use tracing::warn;
 
 use crate::AppState;
 
@@ -146,7 +145,9 @@ pub fn have(conns: &[Connector], aws: &Aws) -> Have {
 }
 
 /// What the team connected for `repo`, for the run token's claims.
-pub async fn have_for(state: &AppState, team_id: &str, repo: &str) -> Have {
+/// The infrastructure tools `repo` may use, or why they couldn't be read
+/// (never "none" from a failed read).
+pub async fn have_for(state: &AppState, team_id: &str, repo: &str) -> Result<Have, String> {
     let conns: Vec<Connector> = match jira_app::list_connectors(
         &state.dynamo,
         &state.config.settings_table_name,
@@ -156,10 +157,7 @@ pub async fn have_for(state: &AppState, team_id: &str, repo: &str) -> Have {
     .await
     {
         Ok((list, _)) => list.into_iter().filter(|c| c.usable_for(repo)).collect(),
-        Err(e) => {
-            warn!(error = %e, "Connections not listed for a local run");
-            Vec::new()
-        }
+        Err(e) => return Err(format!("connections not read: {e}")),
     };
     let table = &state.config.aws_insights_table_name;
     let accounts = if table.is_empty() {
@@ -167,10 +165,7 @@ pub async fn have_for(state: &AppState, team_id: &str, repo: &str) -> Have {
     } else {
         aws_account::list(&state.dynamo, table, team_id)
             .await
-            .unwrap_or_else(|e| {
-                warn!(error = %e, "AWS accounts not read for a local run");
-                Vec::new()
-            })
+            .map_err(|e| format!("AWS accounts not read: {e}"))?
     };
     let legacy: Vec<Connector> = conns
         .iter()
@@ -181,7 +176,7 @@ pub async fn have_for(state: &AppState, team_id: &str, repo: &str) -> Have {
         .into_iter()
         .filter(|c| matches!(c.kind(), ConnKind::NewRelic | ConnKind::Confluence))
         .collect();
-    have(&keyed, &Aws::from_parts(accounts, &legacy))
+    Ok(have(&keyed, &Aws::from_parts(accounts, &legacy)))
 }
 
 /// Runs one of these tools (or a GraphQL or search source's read) in the

@@ -554,10 +554,10 @@ pub(crate) async fn write_round(
         None => w,
     };
     t.put_work(&w).await?;
-    let st = if d.device.is_some() {
-        LocalState::Queued
-    } else {
+    let st = if waits_for_machine(d) {
         LocalState::WaitingForMachine
+    } else {
+        LocalState::Queued
     };
     t.set_route(team, run_id, Executor::Local, d.reason, Some(st))
         .await?;
@@ -600,6 +600,40 @@ pub(crate) async fn write_round(
     Ok(())
 }
 
+/// The round waits for a machine that can't take it now: no machine is
+/// ready, or the team's machine it is routed to is off, busy, paused or not
+/// ready.
+pub(crate) fn waits_for_machine(d: &Decision) -> bool {
+    d.device.is_none()
+        || matches!(
+            d.why,
+            WhereWhy::MachineOffline
+                | WhereWhy::MachineBusy
+                | WhereWhy::MachinePaused
+                | WhereWhy::MachineNotReady
+        )
+}
+
+/// The notification kind of a round waiting for the person's machine,
+/// with why (`runner_api::notify::words` says it).
+pub(crate) fn waiting_kind(
+    why: WhereWhy,
+    code: Option<common::local_runs::api::Readiness>,
+) -> String {
+    match why {
+        WhereWhy::MachineBusy => "waiting_busy".into(),
+        WhereWhy::MachinePaused => "waiting_paused".into(),
+        WhereWhy::MachineNotReady => match code
+            .and_then(|c| serde_json::to_value(c).ok())
+            .and_then(|v| v.as_str().map(str::to_string))
+        {
+            Some(c) => format!("waiting_not_ready:{c}"),
+            None => "waiting_not_ready".into(),
+        },
+        _ => "waiting_off".into(),
+    }
+}
+
 /// What the person hears about a round offered to their machines: a fix
 /// round's cause, and when no machine of theirs is on, that work waits.
 #[allow(clippy::too_many_arguments)]
@@ -621,10 +655,25 @@ async fn tell_round(
         RoundKind::CiFix => Some((Moment::CiFailed, "ci_failed_local")),
         _ => None,
     };
-    let off = d
-        .device
-        .is_none()
-        .then_some((Moment::MachineOff, "machine_off"));
+    // Waiting for the machine: one notification when the wait starts, with
+    // why (asleep or off, busy, paused, or not ready and what is missing).
+    let waiting = if waits_for_machine(d) {
+        let code = if d.why == WhereWhy::MachineNotReady {
+            tables(state)
+                .devices(&msg.team_id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|v| v.person_id == person.user_id && v.state != "removed")
+                .find_map(|v| v.beat.and_then(|b| b.readiness.first().copied()))
+        } else {
+            None
+        };
+        Some(waiting_kind(d.why, code))
+    } else {
+        None
+    };
+    let off = waiting.as_deref().map(|k| (Moment::MachineOff, k));
     for (moment, words) in cause.into_iter().chain(off) {
         super::notice(
             state,
@@ -665,6 +714,44 @@ mod tests {
                 "src/cart/total.test.ts".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn the_waiting_notification_says_why() {
+        use common::local_runs::api::notify::words;
+        use common::local_runs::api::Readiness;
+        assert_eq!(waiting_kind(WhereWhy::MachineOffline, None), "waiting_off");
+        assert_eq!(waiting_kind(WhereWhy::MachineBusy, None), "waiting_busy");
+        assert_eq!(
+            waiting_kind(WhereWhy::MachinePaused, None),
+            "waiting_paused"
+        );
+        let k = waiting_kind(WhereWhy::MachineNotReady, Some(Readiness::DiskNotEncrypted));
+        assert_eq!(k, "waiting_not_ready:disk_not_encrypted");
+        assert_eq!(
+            words(&k, "SHOP-412"),
+            (
+                "SHOP-412 is waiting for your machine: not ready".to_string(),
+                "Your team requires disk encryption. It waits for it. On the run page: Run in the cloud now, or Pick another machine.".to_string()
+            )
+        );
+        assert_eq!(
+            common::local_runs::api::notify::moment_of(&k),
+            Some(common::local_runs::api::machines::Moment::MachineOff)
+        );
+        // A team machine that is off waits too; a ready one doesn't.
+        let team_off = Decision {
+            executor: Executor::Local,
+            reason: RouteReason::TeamMachine,
+            device: Some("desk".into()),
+            wait_minutes: Some(None),
+            why: WhereWhy::MachineOffline,
+        };
+        assert!(waits_for_machine(&team_off));
+        assert!(!waits_for_machine(&Decision {
+            why: WhereWhy::MachineReady,
+            ..team_off.clone()
+        }));
     }
 
     #[test]

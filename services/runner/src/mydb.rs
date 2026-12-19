@@ -104,7 +104,9 @@ impl Connection {
 /// Where the connection is kept. The OS keychain on a machine; a map in
 /// tests.
 pub trait Secrets: Send + Sync {
-    fn get(&self, name: &str) -> Option<String>;
+    /// `Ok(None)` when there is none; `Err` when the store couldn't be
+    /// read (a locked keychain is not "no database").
+    fn get(&self, name: &str) -> Result<Option<String>, String>;
     fn set(&self, name: &str, value: &str) -> Result<(), String>;
     fn delete(&self, name: &str);
 }
@@ -113,8 +115,8 @@ pub trait Secrets: Send + Sync {
 pub struct Keychain;
 
 impl Secrets for Keychain {
-    fn get(&self, name: &str) -> Option<String> {
-        keystore::get(name)
+    fn get(&self, name: &str) -> Result<Option<String>, String> {
+        keystore::try_get(name)
     }
     fn set(&self, name: &str, value: &str) -> Result<(), String> {
         keystore::set(name, value)
@@ -124,8 +126,15 @@ impl Secrets for Keychain {
     }
 }
 
-pub fn load(s: &dyn Secrets) -> Option<Connection> {
-    serde_json::from_str(&s.get(KEY)?).ok()
+/// The connection: `Ok(None)` when none is set up; `Err` when the keychain
+/// couldn't be read or what it holds doesn't read.
+pub fn load(s: &dyn Secrets) -> Result<Option<Connection>, String> {
+    match s.get(KEY)? {
+        None => Ok(None),
+        Some(t) => serde_json::from_str(&t).map(Some).map_err(|_| {
+            "the saved connection doesn't read; add it again with: coderhelm data add".into()
+        }),
+    }
 }
 
 pub fn save(s: &dyn Secrets, c: &Connection) -> Result<(), String> {
@@ -709,8 +718,14 @@ impl MyDb {
                 "All {MY_DB_QUERIES_PER_ROUND} queries of this round are used. Finish with what you have."
             ));
         }
-        let Some(conn) = load(self.secrets.as_ref()) else {
-            return Err("No dev database is set up on this machine. The person adds one with `coderhelm data add`.".into());
+        let conn = match load(self.secrets.as_ref()) {
+            Ok(Some(c)) => c,
+            Ok(None) => return Err("No dev database is set up on this machine. The person adds one with `coderhelm data add`.".into()),
+            Err(why) => {
+                return Err(format!(
+                    "The dev database's connection couldn't be read from this machine's keychain just now ({why}). Try again in a moment; don't treat the database as missing."
+                ))
+            }
         };
         if !self.rules.engines.contains(&conn.engine) {
             self.logged(Some(&conn), sql, "refused", 0, 0);
@@ -900,8 +915,8 @@ mod tests {
     #[derive(Default)]
     struct MapSecrets(Mutex<HashMap<String, String>>);
     impl Secrets for MapSecrets {
-        fn get(&self, name: &str) -> Option<String> {
-            self.0.lock().unwrap().get(name).cloned()
+        fn get(&self, name: &str) -> Result<Option<String>, String> {
+            Ok(self.0.lock().unwrap().get(name).cloned())
         }
         fn set(&self, name: &str, value: &str) -> Result<(), String> {
             self.0.lock().unwrap().insert(name.into(), value.into());
@@ -1059,14 +1074,33 @@ mod tests {
     #[test]
     fn the_keychain_holds_the_connection_and_nothing_prints_the_password() {
         let s = MapSecrets::default();
-        assert!(load(&s).is_none());
+        assert!(load(&s).unwrap().is_none());
         save(&s, &conn("localhost")).unwrap();
-        let c = load(&s).unwrap();
+        let c = load(&s).unwrap().unwrap();
         assert_eq!(c.password, "pw-acme-example");
         assert!(!format!("{c:?}").contains("pw-acme"));
         assert!(!c.line().contains("pw-acme"));
         forget(&s);
-        assert!(load(&s).is_none());
+        assert!(load(&s).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_locked_keychain_is_not_no_database() {
+        struct Locked;
+        impl Secrets for Locked {
+            fn get(&self, _: &str) -> Result<Option<String>, String> {
+                Err("the keychain didn't open (security exited with code 36)".into())
+            }
+            fn set(&self, _: &str, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete(&self, _: &str) {}
+        }
+        let e = load(&Locked).unwrap_err();
+        assert!(e.contains("code 36"), "{e}");
+        let s = MapSecrets::default();
+        s.set(KEY, "not json").unwrap();
+        assert!(load(&s).is_err());
     }
 
     #[test]

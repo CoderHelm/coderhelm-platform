@@ -68,26 +68,57 @@ pub struct GitError {
 }
 
 fn run(mut c: Command) -> Result<Output, GitError> {
-    let out = c.output().map_err(|_| GitError {
-        class: "git_missing",
+    let out = c.output().map_err(|e| GitError {
+        // Only a git that isn't there is "missing"; one that didn't start
+        // for another reason is a plain failure.
+        class: if e.kind() == std::io::ErrorKind::NotFound {
+            "git_missing"
+        } else {
+            "failed"
+        },
     })?;
     if out.status.success() {
         Ok(out)
     } else {
-        let err = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-        let class = if err.contains("403") || err.contains("sso") {
-            "clone_403"
-        } else if err.contains("not found") || err.contains("404") {
-            "clone_404"
-        } else if err.contains("could not resolve")
-            || err.contains("timed out")
-            || err.contains("unable to access")
-        {
-            "network"
-        } else {
-            "failed"
-        };
+        let class = classify(&String::from_utf8_lossy(&out.stderr));
         Err(GitError { class })
+    }
+}
+
+/// What git's error output says, by GitHub's and git's own phrases. A
+/// number or word inside something else (a commit id with "403" in it,
+/// "templates not found") is no access verdict: that reads as `failed`.
+pub fn classify(stderr: &str) -> &'static str {
+    let err = stderr.to_ascii_lowercase();
+    let any = |ps: &[&str]| ps.iter().any(|p| err.contains(p));
+    if any(&[
+        "returned error: 403",
+        "http 403",
+        "error: 403",
+        "403 forbidden",
+        "saml sso",
+        "saml single sign-on",
+        "permission to ",
+    ]) {
+        "clone_403"
+    } else if any(&[
+        "repository not found",
+        "returned error: 404",
+        "http 404",
+        "error: 404",
+        "404 not found",
+    ]) {
+        "clone_404"
+    } else if any(&[
+        "could not resolve",
+        "timed out",
+        "unable to access",
+        "connection refused",
+        "network is unreachable",
+    ]) {
+        "network"
+    } else {
+        "failed"
     }
 }
 
@@ -381,6 +412,33 @@ pub fn message(worktree: &Path, commit: &str) -> Result<String, GitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_githubs_own_words_are_an_access_verdict() {
+        assert_eq!(
+            classify("remote: Write access to repository not granted.\nfatal: unable to access 'https://github.com/acme/web/': The requested URL returned error: 403"),
+            "clone_403"
+        );
+        assert_eq!(
+            classify("remote: The 'acme' organization has enabled or enforced SAML SSO."),
+            "clone_403"
+        );
+        assert_eq!(classify("remote: Repository not found.\nfatal: repository 'https://github.com/acme/web/' not found"), "clone_404");
+        assert_eq!(
+            classify("fatal: unable to access: Could not resolve host: github.com"),
+            "network"
+        );
+        // A commit id with 403 in it, templates not found: no verdict.
+        assert_eq!(
+            classify("fatal: remote error: upload-pack: not our ref 4031a2b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e403"),
+            "failed"
+        );
+        assert_eq!(
+            classify("warning: templates not found in /usr/share/git-core/templates"),
+            "failed"
+        );
+        assert_eq!(classify("error: pathspec 'lasso' did not match"), "failed");
+    }
 
     #[test]
     fn every_command_carries_the_safe_flags() {

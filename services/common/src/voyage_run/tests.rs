@@ -504,11 +504,22 @@ fn an_online_machine_of_the_assignee_takes_it() {
 
 #[test]
 fn an_asleep_machine_is_waited_for_the_teams_wait_then_the_cloud() {
+    // Nobody chose: it waits for her machine, with no timer to the cloud.
     let (w, v) = on_dana(vec![laptop("dana-mbp", 20 * 60)]);
     let a = w.auto(&[&v]);
     assert!(matches!(
         &a.starts[0].placement,
-        Placement::WaitForMachine { user_id, wait_minutes: Some(_), .. } if user_id == "USER#dana"
+        Placement::WaitForMachine { user_id, wait_minutes: None, .. } if user_id == "USER#dana"
+    ));
+    // The team's saved 10 minutes is kept.
+    let (mut w, v) = on_dana(vec![laptop("dana-mbp", 20 * 60)]);
+    w.policy.fallback = Fallback::WaitThenCloud;
+    assert!(matches!(
+        &w.auto(&[&v]).starts[0].placement,
+        Placement::WaitForMachine {
+            wait_minutes: Some(10),
+            ..
+        }
     ));
     // A team that sends asleep work to the cloud at once.
     let (mut w, v) = on_dana(vec![laptop("dana-mbp", 20 * 60)]);
@@ -519,6 +530,23 @@ fn an_asleep_machine_is_waited_for_the_teams_wait_then_the_cloud() {
             reason: RouteReason::AssigneeOfflineWaited
         }
     );
+}
+
+/// Nobody chose anything: items a teammate gives are accepted, so a
+/// manager's assignment runs on the assignee's ready machine.
+#[test]
+fn by_default_a_teammates_item_is_accepted_and_runs_on_her_machine() {
+    let mut w = World::new();
+    w.people = vec![dana(vec![laptop("dana-mbp", 5)]), sam()];
+    let mut a1 = item("a", "ACME-1", "m1", 1);
+    a1.assignee = "Dana Ortiz".into();
+    a1.assigned_by = "Sam Lee".into();
+    let mut v = voyage(vec![a1]);
+    v.owner = "USER#sam".into();
+    assert!(matches!(
+        w.auto(&[&v]).starts[0].placement,
+        Placement::Machine { .. }
+    ));
 }
 
 #[test]
@@ -1124,6 +1152,10 @@ fn a_persons_look_at_an_end_check() {
 fn an_item_a_manager_assigns_never_routes_to_the_assignees_machine() {
     let mut w = World::new();
     w.people = vec![dana(vec![laptop("dana-mbp", 5)]), sam()];
+    // She asks to be asked each time, on a team whose laptops fall back to
+    // the cloud.
+    w.people[0].settings.accept_voyage_items = false;
+    w.policy.fallback = Fallback::WaitThenCloud;
     let mut a1 = item("a", "ACME-1", "m1", 1);
     a1.assignee = "Dana Ortiz".into();
     a1.assigned_by = "Sam Lee".into();
@@ -1171,6 +1203,7 @@ fn an_item_a_manager_assigns_never_routes_to_the_assignees_machine() {
 fn with_laptops_that_wait_a_managers_assignment_waits_for_the_assignee() {
     let mut w = World::new();
     w.people = vec![dana(vec![laptop("dana-mbp", 5)]), sam()];
+    w.people[0].settings.accept_voyage_items = false;
     w.policy.fallback = runner_api::policy::Fallback::Wait;
     let mut a1 = item("a", "ACME-1", "m1", 1);
     a1.assignee = "Dana Ortiz".into();
@@ -1202,6 +1235,8 @@ fn the_assignees_yes_is_what_lets_her_laptop_take_it() {
     let now = "2026-12-15T09:00:00Z";
     let mut w = World::new();
     w.people = vec![dana(vec![laptop("dana-mbp", 5)]), sam()];
+    w.people[0].settings.accept_voyage_items = false;
+    w.policy.fallback = Fallback::WaitThenCloud;
     let mut a1 = item("a", "ACME-1", "m1", 1);
     a1.touches = vec!["src/checkout/ShippingStep.tsx".into()];
     let sam_a = Actor {
@@ -1244,6 +1279,35 @@ fn the_assignees_yes_is_what_lets_her_laptop_take_it() {
     assert!(!w.auto(&[&v]).starts[0].placement.is_cloud());
     voyage_assign::answer(&mut v.items[0], &dana_a, false, "Too much on now", now).unwrap();
     assert!(w.auto(&[&v]).starts[0].placement.is_cloud());
+}
+
+#[test]
+fn run_on_a_chosen_machine_goes_with_the_run_and_an_item_choice_wins() {
+    let (w, mut v) = on_dana(vec![laptop("dana-mbp", 5)]);
+    let desk = crate::local_runs::team_route::machine_route("sam-desk", "Priya Shah");
+    v.settings.run_on = desk.clone();
+    v.settings.run_on_label = "Sam's workstation".into();
+    let p = &w.auto(&[&v]).starts[0].placement;
+    assert_eq!(
+        p,
+        &Placement::Chosen {
+            route: desk.clone(),
+            device_id: "sam-desk".into(),
+            label: "Sam's workstation".into(),
+        }
+    );
+    assert_eq!(p.route_override(&v.items[0]), Some(desk));
+
+    // The item's own "cloud" wins over the voyage's machine.
+    v.items[0].run_on = "cloud".into();
+    let p = &w.auto(&[&v]).starts[0].placement;
+    assert_eq!(
+        p,
+        &Placement::Cloud {
+            reason: RouteReason::OverrideCloud
+        }
+    );
+    assert_eq!(p.route_override(&v.items[0]).as_deref(), Some("cloud"));
 }
 
 #[test]
