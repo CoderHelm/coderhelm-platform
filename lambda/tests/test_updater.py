@@ -133,6 +133,8 @@ class Handler(unittest.TestCase):
         self.db = FakeDynamo()
         self.store = u.Store(self.db, "t")
         self.builds, self.notices = [], []
+        self.addCleanup(setattr, u, "start_build", u.start_build)
+        self.addCleanup(setattr, u, "notify", u.notify)
         u.start_build = lambda env, version, actor, mode, hid, extra=None: self.builds.append((version, actor, mode, hid)) or f"b-{len(self.builds)}"
         u.notify = lambda subject, text, env=None, **kw: self.notices.append(subject) or 1
         # Releases checked by the build and listing no models: nothing to check.
@@ -672,6 +674,8 @@ class NoDowngrade(unittest.TestCase):
         self.db = FakeDynamo()
         self.store = u.Store(self.db, "t")
         self.builds = []
+        self.addCleanup(setattr, u, "start_build", u.start_build)
+        self.addCleanup(setattr, u, "notify", u.notify)
         u.start_build = lambda env, version, actor, mode, hid, extra=None: self.builds.append((version, mode)) or "b"
         u.notify = lambda subject, text, env=None, **kw: 1
         self.env = {"CODERHELM_VERSION": "v1.2.0", "APP_URL": "https://helm.example.org", "UPDATE_PROJECT_NAME": "p"}

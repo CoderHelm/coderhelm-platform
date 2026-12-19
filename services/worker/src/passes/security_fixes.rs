@@ -2061,6 +2061,9 @@ struct Ctx<'a> {
     osv: tokio::sync::Mutex<HashMap<String, Value>>,
     /// The runtime advisories, read once a tick when a repository needs them.
     runtime: tokio::sync::OnceCell<Vec<common::runtime_vuln::advisories::RuntimeAdvisory>>,
+    /// "Run on": where a person chose to run the fixes they asked for this
+    /// tick, by ticket (the run message's `route_override`).
+    asked_routes: std::sync::Mutex<HashMap<String, String>>,
 }
 
 impl Ctx<'_> {
@@ -3057,10 +3060,16 @@ async fn start_asked(
     ids: &[String],
     by: &str,
     combine: sec::Combine,
+    route: Option<&str>,
 ) -> usize {
     let (units, _) = sec::manual_units_as(findings, ids, cx.cfg, Utc::now(), combine);
     let mut started = 0;
     for unit in units {
+        if let Some(r) = route {
+            if let Ok(mut m) = cx.asked_routes.lock() {
+                m.insert(unit.ticket.clone(), r.to_string());
+            }
+        }
         let members: Vec<usize> = unit
             .finding_ids
             .iter()
@@ -3742,6 +3751,14 @@ async fn issue_only(
     }
 }
 
+/// Where the person who asked for this ticket's fix chose to run it.
+fn asked_route(cx: &Ctx<'_>, ticket: &str) -> Option<String> {
+    cx.asked_routes
+        .lock()
+        .ok()
+        .and_then(|m| m.get(ticket).cloned())
+}
+
 async fn enqueue(
     cx: &Ctx<'_>,
     unit: &FixUnit,
@@ -3803,6 +3820,7 @@ async fn enqueue(
             common::requester::SECURITY,
         )),
         base_branch: base,
+        route_override: asked_route(cx, &unit.ticket),
         ..Default::default()
     });
     cx.state
@@ -3960,6 +3978,7 @@ async fn team_tick(
         started,
         osv: Default::default(),
         runtime: Default::default(),
+        asked_routes: Default::default(),
     };
     let mut report = TeamReport::default();
     let mut findings = load_findings(state, team_id).await;
@@ -4450,6 +4469,7 @@ async fn event_for_team(
         started: Instant::now(),
         osv: Default::default(),
         runtime: Default::default(),
+        asked_routes: Default::default(),
     };
     let mut findings = load_findings(state, team_id).await;
     let mut report = TeamReport::default();
@@ -4566,6 +4586,7 @@ async fn event_for_team(
                 &msg.finding_ids,
                 &msg.requested_by,
                 msg.combine,
+                msg.route_override.as_deref(),
             )
             .await;
         }

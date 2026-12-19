@@ -225,7 +225,7 @@ async fn wake_one(state: &AppState, team_id: &str, item: &Item, what: &str) -> b
     let run_id = text(item, "run_id").to_string();
     let ticket_id = text(item, "ticket_id").to_string();
     let start = match super::security::retry_event(state, team_id, &ticket_id, "CoderHelm").await {
-        Some(event) => Start::Security(event),
+        Some(event) => Start::Security(Box::new(event)),
         None => {
             let mut ticket = match super::api::retry_message_as(
                 state,
@@ -283,7 +283,7 @@ async fn wake_one(state: &AppState, team_id: &str, item: &Item, what: &str) -> b
         return false;
     }
     let queued = match start {
-        Start::Security(event) => super::security::queue_retry(state, event).await.is_ok(),
+        Start::Security(event) => super::security::queue_retry(state, *event).await.is_ok(),
         Start::Ticket(body) => {
             super::api::delete_ticket_lock(state, team_id, &ticket_id).await;
             match state
@@ -321,7 +321,7 @@ async fn wake_one(state: &AppState, team_id: &str, item: &Item, what: &str) -> b
 /// What a woken run is started again with.
 enum Start {
     /// A security fix run's new request for its unit's findings.
-    Security(crate::models::SecurityEventMessage),
+    Security(Box<crate::models::SecurityEventMessage>),
     /// The ticket message, serialized for the queue.
     Ticket(String),
 }

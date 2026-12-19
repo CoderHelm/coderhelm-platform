@@ -228,6 +228,46 @@ impl LinkMethod {
     }
 }
 
+/// Whose a ticket's Jira assignee is, for where its run goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssigneeStanding {
+    /// This member (`USER#<id>`).
+    Member(String),
+    /// Another member links or fits the account, or its own row names
+    /// someone else (`identity::JiraState::Contested`): nobody's until one
+    /// of them proves it with the code.
+    Contested,
+    /// The person who confirmed it has another name than Jira shows for it
+    /// (`identity::JiraState::NameMismatch`): theirs once they prove it.
+    NameMismatch,
+    /// Nobody links it, or only a match nobody confirmed.
+    Nobody,
+}
+
+impl AssigneeStanding {
+    pub fn member(&self) -> Option<&str> {
+        match self {
+            AssigneeStanding::Member(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// What the run carries when the account is somebody's but not
+    /// settled (`TicketMessage::assignee_link`).
+    pub fn problem(&self) -> Option<&'static str> {
+        match self {
+            AssigneeStanding::Contested => Some(ASSIGNEE_CONTESTED),
+            AssigneeStanding::NameMismatch => Some(ASSIGNEE_NAME_MISMATCH),
+            _ => None,
+        }
+    }
+}
+
+/// [`AssigneeStanding::Contested`] as a run carries it.
+pub const ASSIGNEE_CONTESTED: &str = "contested";
+/// [`AssigneeStanding::NameMismatch`] as a run carries it.
+pub const ASSIGNEE_NAME_MISMATCH: &str = "name_mismatch";
+
 /// The person being matched, from their own CoderHelm user.
 #[derive(Debug, Clone, Copy)]
 pub struct Person<'a> {

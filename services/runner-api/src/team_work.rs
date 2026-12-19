@@ -240,6 +240,52 @@ pub struct MachineChoice {
     pub team_work: Vec<WorkKind>,
 }
 
+/// `GET /api/local-runs/run-on`: the "Run on" choice on an action that
+/// starts work of one kind (a security Fix, a log finding's fix, a test's
+/// fix): where the team's row sends it, and the places this person may
+/// pick instead.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RunOn {
+    pub kind: Option<WorkKind>,
+    /// The person may pick another place. False: `options` holds the
+    /// team's default only.
+    pub can_choose: bool,
+    /// `cloud` or `machine:<device id>`: where the team's row sends it.
+    pub default: String,
+    pub default_label: String,
+    pub options: Vec<RunOnOption>,
+}
+
+/// One place on the "Run on" menu.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RunOnOption {
+    /// `cloud` or `machine:<device id>`: the action's `where`.
+    pub value: String,
+    pub label: String,
+    /// `cloud`, `mine` (the person's own machine) or `team`.
+    pub group: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub machine_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub person_name: String,
+    /// `online`, `busy`, `paused` or `offline`; empty for the cloud.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
+    /// The team's row picks it.
+    pub default: bool,
+    pub disabled: bool,
+    /// Why it can't be picked.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
+    /// The caller's own machine, held back only because they haven't
+    /// allowed this kind there: they can allow it from the menu (the same
+    /// settings Your machine saves) and then pick it.
+    #[serde(default)]
+    pub can_allow: bool,
+}
+
 /// `PUT /api/local-runs/work-routes`: the rows to save (kinds left out run
 /// where they run by default).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

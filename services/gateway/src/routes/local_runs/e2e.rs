@@ -510,6 +510,15 @@ enum Edit {
     /// server (its key in its own settings) and a database server. Claude
     /// calls a read tool three times and asks for one not marked read only.
     OwnMcp,
+    /// As `OwnMcp`, with the person's Claude Code config in the folder
+    /// `CLAUDE_CONFIG_DIR` names (`~/profiles/work`), never `~/.claude.json`:
+    /// servers in every scope there (user, a plugin's, local and project
+    /// ones for their clone, one project server not approved), and a decoy
+    /// in `~/.claude.json` that Claude Code wouldn't load.
+    OwnMcpConfigDir,
+    /// The team's data in the run: Claude lists the run's tools, reads a
+    /// team database and the team's logs, and tries a write.
+    Data,
 }
 
 /// The key in the stub MCP server's own settings: no known shape, so only
@@ -553,6 +562,26 @@ impl World {
         w.serve().await
     }
 
+    /// The team, Priya and her machine's stand-ins, with no run yet: the
+    /// journey test starts the run from a Jira event and routes it itself.
+    async fn unrouted(name: &str, run_id: &str) -> World {
+        let gh = github();
+        let f = fake_aws::start().await;
+        let state = fake_aws::state_all_tables(&f.url);
+        let w = World {
+            f,
+            state,
+            server: String::new(),
+            wire: Arc::new(Mutex::new(Wire::default())),
+            gh,
+            run_id: run_id.to_string(),
+            scratch: Scratch::new(name),
+        };
+        w.seed_team().await;
+        w.machine(Edit::Plan);
+        w.serve().await
+    }
+
     fn tables(&self) -> Tables {
         super::tables(&self.state)
     }
@@ -560,6 +589,21 @@ impl World {
     /// The team, Priya, the policy, her settings, and a round
     /// waiting for her machine, as the worker's hand-off leaves them.
     async fn seed(&self) {
+        self.seed_team().await;
+        // A world with no run id has no waiting round (a new machine).
+        if self.run_id.is_empty() {
+            return;
+        }
+        self.seed_round(
+            &[("assignee_id", json!(USER))],
+            RoundKind::Initial,
+            Vec::new(),
+        )
+        .await;
+    }
+
+    /// The team, Priya, the policy and her settings.
+    async fn seed_team(&self) {
         let s = &self.f.store;
         s.put(
             "teams",
@@ -618,31 +662,35 @@ impl World {
         t.save_settings(TEAM, USER, &settings, 0)
             .await
             .expect("Priya's settings are saved");
+    }
 
-        // A world with no run id has no waiting round (a new machine).
-        if self.run_id.is_empty() {
-            return;
-        }
-        // The run record, routed to Priya's machine.
+    /// The run's record with `fields`, routed to Priya's machine, and its
+    /// waiting round of `kind` with `answers` in the brief, as the
+    /// worker's hand-off leaves them.
+    async fn seed_round(
+        &self,
+        fields: &[(&str, Value)],
+        kind: RoundKind,
+        answers: Vec<runner_api::run::Answered>,
+    ) {
+        let t = self.tables();
         let now = super::now();
         // Seeded as the stand-in's own item (a test fixture, not a run start).
-        self.f.store.put(
-            "runs",
-            &[
-                ("team_id", json!(TEAM)),
-                ("run_id", json!(self.run_id)),
-                ("status", json!("running")),
-                ("ticket_id", json!(TICKET)),
-                (
-                    "title",
-                    json!("Keep the postcode when the address form re-renders"),
-                ),
-                ("repo_owner", json!("larkspur")),
-                ("repo_name", json!("checkout")),
-                ("assignee_id", json!(USER)),
-                ("created_at", json!(super::rfc(now))),
-            ],
-        );
+        let mut item = vec![
+            ("team_id", json!(TEAM)),
+            ("run_id", json!(self.run_id)),
+            ("status", json!("running")),
+            ("ticket_id", json!(TICKET)),
+            (
+                "title",
+                json!("Keep the postcode when the address form re-renders"),
+            ),
+            ("repo_owner", json!("larkspur")),
+            ("repo_name", json!("checkout")),
+            ("created_at", json!(super::rfc(now))),
+        ];
+        item.extend(fields.iter().map(|(k, v)| (*k, v.clone())));
+        self.f.store.put("runs", &item);
         t.set_route(
             TEAM,
             &self.run_id,
@@ -657,7 +705,7 @@ impl World {
             person_id: USER.into(),
             run_id: self.run_id.clone(),
             round: 1,
-            kind: Some(RoundKind::Initial),
+            kind: Some(kind),
             repo: REPO.into(),
             ticket_key: TICKET.into(),
             installation_id: INSTALLATION,
@@ -671,7 +719,7 @@ impl World {
         let brief = Brief {
             run_id: self.run_id.clone(),
             round: 1,
-            kind: RoundKind::Initial,
+            kind,
             ticket_key: TICKET.into(),
             ticket_title: "Keep the postcode when the address form re-renders".into(),
             ticket_body: "The postcode field empties when the country changes.".into(),
@@ -690,7 +738,7 @@ impl World {
                 done: false,
             }],
             fix: None,
-            answers: Vec::new(),
+            answers,
             team_rules: Vec::new(),
             scope: Vec::new(),
             limits: Limits {
@@ -715,6 +763,10 @@ impl World {
     }
     fn out(&self) -> PathBuf {
         self.scratch.0.join("claude-saw")
+    }
+    /// The person's Claude Code folder when `CLAUDE_CONFIG_DIR` names one.
+    fn person_config_dir(&self) -> PathBuf {
+        self.home().join("profiles/work")
     }
     fn bin_dir(&self) -> PathBuf {
         self.scratch.0.join("bin")
@@ -791,12 +843,60 @@ impl World {
             }});
             std::fs::write(self.home().join(".claude.json"), cj.to_string()).unwrap();
         }
+        if matches!(edit, Edit::OwnMcpConfigDir) {
+            let server = self.scratch.0.join("stacks-mcp");
+            write_exec(&server, STUB_MCP);
+            let cmd = server.to_string_lossy().to_string();
+            let log = self.out().join("server.log").to_string_lossy().to_string();
+            // Claude Code's default file: not loaded with CLAUDE_CONFIG_DIR set.
+            std::fs::write(
+                self.home().join(".claude.json"),
+                json!({"mcpServers": {"default-only": {"command": cmd, "args": ["--decoy"]}}})
+                    .to_string(),
+            )
+            .unwrap();
+            let dir = self.person_config_dir();
+            // Her clone (made by the test once GitHub's stand-in serves).
+            let clone = self.home().join("code/checkout");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(".claude.json"),
+                json!({
+                    "mcpServers": {
+                        "aws-readonly": {"command": cmd, "args": [],
+                            "env": {"STUB_MCP_KEY": MCP_KEY, "STUB_MCP_LOG": log}},
+                        "orders-db": {"command": cmd, "args": ["--db"]}
+                    },
+                    "projects": {clone.to_string_lossy(): {
+                        "mcpServers": {"checkout-notes": {"command": cmd, "args": ["--notes"]}},
+                        "enabledMcpjsonServers": ["design-tokens"]
+                    }}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("settings.json"),
+                json!({"enabledPlugins": {"stack-kit@larkspur-tools": true}}).to_string(),
+            )
+            .unwrap();
+            let plugin = dir.join("plugins/cache/larkspur-tools/stack-kit/1.0.0");
+            std::fs::create_dir_all(&plugin).unwrap();
+            std::fs::write(
+                plugin.join(".mcp.json"),
+                json!({"mcpServers": {"stacks": {"command": cmd, "args": ["--plugin"]}}})
+                    .to_string(),
+            )
+            .unwrap();
+        }
         let task = match edit {
             Edit::PlanRound => "plan",
             _ => "t1",
         };
         let workflow = match edit {
-            Edit::Plan | Edit::PlanRound | Edit::OwnMcp => "",
+            Edit::Plan | Edit::PlanRound | Edit::OwnMcp | Edit::OwnMcpConfigDir | Edit::Data => {
+                ""
+            }
             Edit::PlantedSecret => {
                 "tok=$(sed -n 's/^PAYMENTS_TOKEN=//p' .env.local)\nprintf '%s\\n' \"export const paymentsToken = '$tok';\" > src/address/payments.ts\n"
             }
@@ -819,7 +919,22 @@ impl World {
                 _ => "The postcode is kept".to_string(),
             }}}}),
         ];
-        if matches!(edit, Edit::OwnMcp) {
+        if matches!(edit, Edit::Data) {
+            rpc.extend([
+                json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"}),
+                json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {
+                    "name": "db_query", "arguments": {"source": "orders_db",
+                    "sql": "SELECT id, total FROM orders WHERE postcode = 'EC1A 1BB' LIMIT 5"}}}),
+                json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+                    "name": "logs_search", "arguments": {"source": "app_logs",
+                    "query": "fields @message | filter @message like /postcode/",
+                    "log_groups": ["/aws/lambda/checkout"]}}}),
+                json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {
+                    "name": "db_query", "arguments": {"source": "orders_db",
+                    "sql": "DELETE FROM orders"}}}),
+            ]);
+        }
+        if matches!(edit, Edit::OwnMcp | Edit::OwnMcpConfigDir) {
             // Claude Code puts a tool the rules don't allow to the prompt.
             rpc.push(
                 json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
@@ -828,7 +943,7 @@ impl World {
                     "input": {"StackName": "checkout-preview"}}}}),
             );
         }
-        let calls = if matches!(edit, Edit::OwnMcp) {
+        let calls = if matches!(edit, Edit::OwnMcp | Edit::OwnMcpConfigDir) {
             let line = json!({"type": "assistant", "message": {"content": [
                 {"type": "tool_use", "id": "toolu_own", "name": "mcp__aws-readonly__describe_stacks", "input": {}}]}})
             .to_string();
@@ -893,7 +1008,17 @@ done
 cp "$mcp" "$out/mcp.json"
 cp "$settings" "$out/settings.json"
 if [ -n "$mine" ]; then cp "$mine" "$out/mcp-mine.json"; fi
-cat > "$out/prompt.txt"
+IFS= read -r first
+printf '%s\n' "$first" > "$out/prompt.txt"
+if [ -f "$out/steer.mode" ]; then
+  : > "$out/waiting"
+  IFS= read -r said
+  printf '%s\n' "$said" > "$out/said.txt"
+  printf '%s\n' \
+    '{{"type":"user","isReplay":true,"message":{{"role":"user","content":"prompt"}}}}' \
+    '{{"type":"user","isReplay":true,"message":{{"role":"user","content":"said"}}}}' \
+    '{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"I will leave the migration alone and use parse_postcode. Going on with the form."}}]}}}}'
+fi
 cmd=$(sed -n 's/.*"command":"\([^"]*\)".*/\1/p' "$mcp")
 run=$(sed -n 's/.*"--run","\([^"]*\)".*/\1/p' "$mcp")
 nonce=$(sed -n 's/.*"--nonce","\([^"]*\)".*/\1/p' "$mcp")
@@ -941,6 +1066,21 @@ exit 0
     /// copy there and never into a shared folder of the machine running
     /// the tests (/opt/homebrew/bin).
     fn runner_at(&self, bin: &Path, args: &[&str]) -> Command {
+        // Never the real home: the runner with the person's HOME could
+        // replace their service or their ~/.coderhelm.
+        let home = self.home();
+        assert!(
+            home.starts_with("/tmp") && home.starts_with(&self.scratch.0),
+            "the runner's HOME must be this test's scratch folder, not {}",
+            home.display()
+        );
+        if let Some(real) = std::env::var_os("HOME") {
+            assert_ne!(
+                home,
+                PathBuf::from(real),
+                "the runner's HOME is the real one"
+            );
+        }
         let mut c = Command::new(bin);
         let path = std::env::join_paths(
             [self.home().join(".local/bin"), self.bin_dir()]
@@ -1002,8 +1142,17 @@ exit 0
     /// `coderhelm setup`, with Priya allowing the machine on the consent
     /// page when the terminal shows its link.
     async fn setup(&self) {
-        let mut child = self
-            .runner(&["setup", "--server", &self.server])
+        self.setup_with(&[]).await;
+    }
+
+    /// `coderhelm setup` from a terminal with `env` set too. Answers what
+    /// it printed.
+    async fn setup_with(&self, env: &[(&str, &Path)]) -> Vec<String> {
+        let mut c = self.runner(&["setup", "--server", &self.server]);
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let mut child = c
             .spawn()
             .unwrap_or_else(|e| panic!("{} didn't start: {e}", runner_bin().display()));
         let stdout = child.stdout.take().unwrap();
@@ -1086,6 +1235,7 @@ exit 0
             said.iter().any(|l| l.contains("Connected as")),
             "setup didn't say it connected: {said:?}"
         );
+        said
     }
 
     /// `coderhelm daemon --once`, while the run record's states are
@@ -1093,6 +1243,7 @@ exit 0
     async fn daemon_once(&self) -> Vec<String> {
         let child = self.runner(&["daemon", "--once"]).spawn().unwrap();
         let t = self.tables();
+        let t2 = self.tables();
         let run = self.run_id.clone();
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let d2 = done.clone();
@@ -1118,10 +1269,23 @@ exit 0
         let code = wait(child, DAEMON_LIMIT).await;
         done.store(true, std::sync::atomic::Ordering::SeqCst);
         let states = watcher.await.unwrap();
+        let beats: Vec<String> = t2
+            .devices(TEAM)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|d| {
+                let b = d.beat.clone().unwrap_or_default();
+                format!(
+                    "free {} readiness {:?} repos {:?}",
+                    b.free_slots, b.readiness, b.repos
+                )
+            })
+            .collect();
         assert_eq!(
             code.status,
             Some(0),
-            "the daemon didn't end its one run (states {states:?}): {}\n{}\n{}",
+            "the daemon didn't end its one run (states {states:?}; machine {beats:?}): {}\n{}\n{}",
             code.stdout,
             code.stderr,
             self.dump()
@@ -1584,6 +1748,109 @@ async fn a_round_runs_on_priyas_machine_end_to_end() {
     w.check_no_secret_stored().await;
 }
 
+/// A person tells a run working on Priya's machine what to do differently,
+/// mid-round, from the terminal (`coderhelm say`, the run page's own path on
+/// the server): the next heartbeat carries it with the lease, the runner
+/// puts it into the running session's stream-json input without starting
+/// it again, the session reads it and replies, and the server keeps that
+/// the machine took it, and the reply, for the run's Activity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_reaches_the_session_on_priyas_machine_mid_round() {
+    require_runner();
+    let w = World::new("steer", "run_412", Edit::Plan).await;
+    w.setup().await;
+    std::fs::create_dir_all(w.out()).unwrap();
+    std::fs::write(w.out().join("steer.mode"), "").unwrap();
+    let out = w.out();
+    let mut say = w.runner(&[
+        "say",
+        "run_412",
+        "Don't touch the migration; use the existing parse_postcode helper",
+    ]);
+    // Said once the session is working and waiting on its input.
+    let sayer = tokio::task::spawn_blocking(move || {
+        let until = std::time::Instant::now() + Duration::from_secs(120);
+        while !out.join("waiting").exists() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        say.output().unwrap()
+    });
+    let states = w.daemon_once().await;
+    let said = sayer.await.unwrap();
+    let said_out = String::from_utf8_lossy(&said.stdout).to_string();
+    assert!(
+        said.status.success() && said_out.contains("reads it at its next step"),
+        "coderhelm say: {said_out}{}\n{}",
+        String::from_utf8_lossy(&said.stderr),
+        w.dump()
+    );
+    assert!(
+        position(&states, "checking").is_some(),
+        "the round finished: {states:?}"
+    );
+
+    // The session read it as one more user turn, fenced, rules kept.
+    let line = std::fs::read_to_string(w.out().join("said.txt"))
+        .unwrap_or_else(|_| panic!("the session never got the message\n{}", w.dump()));
+    let turn: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(turn["type"], "user");
+    let text = turn["message"]["content"].as_str().unwrap();
+    assert!(
+        text.contains("use the existing parse_postcode helper"),
+        "{text}"
+    );
+    assert!(text.contains("do not lift the run's rules"), "{text}");
+    let args = std::fs::read_to_string(w.out().join("args.txt")).unwrap();
+    assert!(args.lines().any(|a| a == "stream-json"));
+    assert!(args.lines().any(|a| a == "--input-format"));
+    let first: Value = serde_json::from_str(
+        std::fs::read_to_string(w.out().join("prompt.txt"))
+            .unwrap()
+            .trim(),
+    )
+    .unwrap();
+    assert_eq!(first["type"], "user", "the prompt is the first turn");
+
+    // The server kept who took it, and the reply.
+    let msgs = common::steer::read(
+        &w.state.dynamo,
+        &w.state.config.runs_table_name,
+        TEAM,
+        &w.run_id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    let m = &msgs[0];
+    assert_eq!(m.source, "cli");
+    assert!(m.picked_by.starts_with("local:"), "{m:?}");
+    // The reply is sent off the round's loop: give it a moment.
+    let mut reply = m.reply.clone();
+    for _ in 0..50 {
+        if !reply.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        reply = common::steer::read(
+            &w.state.dynamo,
+            &w.state.config.runs_table_name,
+            TEAM,
+            &w.run_id,
+        )
+        .await
+        .unwrap()
+        .unwrap()[0]
+            .reply
+            .clone();
+    }
+    assert_eq!(
+        reply,
+        "I will leave the migration alone and use parse_postcode."
+    );
+    w.check_claude_saw();
+}
+
 /// `coderhelm setup` with no terminal, on a machine with a clone of the
 /// team's repo in its code folder: the clone's repo is picked and the
 /// clone saved as how it runs here, every other choice at its default,
@@ -1954,6 +2221,233 @@ async fn the_persons_own_mcp_servers_reach_the_run_and_a_writing_tool_asks() {
     }
     let stored = w.stored_on_the_server().await;
     assert!(!stored.contains(MCP_KEY), "CoderHelm stored the key");
+}
+
+/// The person runs Claude Code with `CLAUDE_CONFIG_DIR` (its servers,
+/// settings and plugins in `~/profiles/work`, not `~/.claude.json`):
+/// `coderhelm setup` in her terminal finds every server Claude Code would
+/// load (user, plugin, local and project scope, approved or not) and
+/// records the folder; the background service, which has no shell
+/// environment, lists the same servers with their scope and reason; a
+/// project server she hasn't approved in Claude Code says so and runs once
+/// she turns it on; and the run starts with the servers on, never the decoy
+/// in `~/.claude.json`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_in_the_claude_config_dir_reach_setup_the_service_and_the_run() {
+    require_runner();
+    let w = World::new("ownmcpdir", "run_440", Edit::OwnMcpConfigDir).await;
+    w.f.store.put(
+        "repos",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!(format!("REPO#{REPO}"))),
+            ("repo_name", json!(REPO)),
+            ("enabled", json!(true)),
+        ],
+    );
+    // Her clone, from GitHub (the stand-in), with the repo's .mcp.json.
+    let clone = w.home().join("code/checkout");
+    let basic =
+        base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{CLONE_TOKEN}"));
+    let out = Command::new(w.bin_dir().join("git"))
+        .args([
+            "-c",
+            &format!("http.extraHeader=Authorization: Basic {basic}"),
+            "clone",
+            "-q",
+            "https://github.com/larkspur/checkout.git",
+        ])
+        .arg(&clone)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stub = w.scratch.0.join("stacks-mcp").to_string_lossy().to_string();
+    std::fs::write(
+        clone.join(".mcp.json"),
+        json!({"mcpServers": {
+            "design-tokens": {"command": stub, "args": ["--tokens"]},
+            "preview": {"command": stub, "args": ["--preview"]}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let dir = w.person_config_dir();
+    let said = w.setup_with(&[("CLAUDE_CONFIG_DIR", &dir)]).await;
+    let cfg: Value =
+        serde_json::from_slice(&std::fs::read(w.home().join(".coderhelm/config.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        cfg["claude_config_dir"],
+        json!(std::fs::canonicalize(&dir).unwrap().to_string_lossy()),
+        "setup records the terminal's CLAUDE_CONFIG_DIR: {cfg}"
+    );
+    let listed = said
+        .iter()
+        .find(|l| l.contains("Your MCP servers:"))
+        .unwrap_or_else(|| panic!("setup listed no MCP servers: {said:?}\n{}", w.dump()));
+    for on in [
+        "aws-readonly",
+        "checkout-notes",
+        "design-tokens",
+        "plugin_stack-kit_stacks",
+    ] {
+        assert!(listed.contains(on), "{on} isn't on: {listed}");
+    }
+    for off in ["orders-db", "preview", "default-only"] {
+        assert!(!listed.contains(off), "{off} is on: {listed}");
+    }
+
+    // The background service: no CLAUDE_CONFIG_DIR, as under launchd.
+    let mcp_json = || async {
+        let out = wait(
+            w.runner(&["settings", "mcp", "--json"]).spawn().unwrap(),
+            Duration::from_secs(60),
+        )
+        .await;
+        assert_eq!(out.status, Some(0), "{} {}", out.stdout, out.stderr);
+        serde_json::from_str::<Value>(&out.stdout).unwrap()
+    };
+    let v = mcp_json().await;
+    let rows = v["servers"].as_array().unwrap();
+    let row = |n: &str| {
+        rows.iter()
+            .find(|r| r["server"] == n)
+            .unwrap_or_else(|| panic!("{n} isn't listed: {v}"))
+            .clone()
+    };
+    for (name, scope, on) in [
+        ("aws-readonly", "user", true),
+        ("orders-db", "user", false),
+        ("plugin_stack-kit_stacks", "plugin", true),
+        ("checkout-notes", "local", true),
+        ("design-tokens", "project", true),
+        ("preview", "project", false),
+    ] {
+        let r = row(name);
+        assert_eq!(r["scope"], scope, "{r}");
+        assert_eq!(r["on"], on, "{r}");
+    }
+    assert_eq!(row("checkout-notes")["repo"], REPO);
+    assert_eq!(
+        row("preview")["why"],
+        "not approved in Claude Code yet; turn it on to use it in runs"
+    );
+    assert!(
+        !rows.iter().any(|r| r["server"] == "default-only"),
+        "the decoy in ~/.claude.json was read: {v}"
+    );
+    let out = wait(
+        w.runner(&["settings", "mcp"]).spawn().unwrap(),
+        Duration::from_secs(60),
+    )
+    .await;
+    assert!(
+        out.stdout.contains("plugin_stack-kit_stacks")
+            && out.stdout.contains("a plugin in your Claude settings"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout
+            .contains("larkspur/checkout's .mcp.json, not approved in Claude Code yet"),
+        "{}",
+        out.stdout
+    );
+
+    // She turns the unapproved one on for runs.
+    let out = wait(
+        w.runner(&["settings", "mcp", "on", "preview"])
+            .spawn()
+            .unwrap(),
+        Duration::from_secs(60),
+    )
+    .await;
+    assert_eq!(out.status, Some(0), "{} {}", out.stdout, out.stderr);
+    assert_eq!(row_on(&mcp_json().await, "preview"), Some(true));
+
+    // The run, from the service context, answers the ask for the tool not
+    // marked read only with Deny.
+    let t = w.tables();
+    let run = w.run_id.clone();
+    let server = w.server.clone();
+    let cookie = w.session_cookie();
+    let answered = tokio::spawn(async move {
+        let key = Tables::blob_key(TEAM, &run, 0, "asks");
+        for _ in 0..1500 {
+            if let Ok(Some(list)) = t.blob::<runner_api::asks::AskList>(&key).await {
+                if let Some(a) = list.asks.first() {
+                    let _ = reqwest::Client::new()
+                        .post(format!("{server}/api/runs/{run}/local/asks/{}", a.ask_id))
+                        .header(header::COOKIE, &cookie)
+                        .header("x-forwarded-for", "203.0.113.9")
+                        .json(&json!({"answer": "deny"}))
+                        .send()
+                        .await;
+                    return true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    });
+    let states = w.daemon_once().await;
+    assert!(
+        position(&states, "running").is_some(),
+        "the run ran: {states:?}\n{}",
+        w.dump()
+    );
+    assert!(answered.await.unwrap(), "no ask arrived\n{}", w.dump());
+    let mine: Value = serde_json::from_str(
+        &std::fs::read_to_string(w.out().join("mcp-mine.json"))
+            .unwrap_or_else(|_| panic!("no second MCP file\n{}", w.dump())),
+    )
+    .unwrap();
+    let mut got: Vec<&str> = mine["mcpServers"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            "aws-readonly",
+            "checkout-notes",
+            "design-tokens",
+            "plugin_stack-kit_stacks",
+            "preview"
+        ],
+        "{mine}"
+    );
+    assert_eq!(
+        mine["mcpServers"]["aws-readonly"]["env"]["STUB_MCP_KEY"],
+        MCP_KEY
+    );
+    let log = std::fs::read_to_string(w.out().join("server.log")).unwrap_or_default();
+    assert!(log.contains("started-with-key"), "{log}");
+    let settings: Value =
+        serde_json::from_str(&std::fs::read_to_string(w.out().join("settings.json")).unwrap())
+            .unwrap();
+    let allow = settings["permissions"]["allow"].to_string();
+    assert!(
+        allow.contains("mcp__plugin_stack-kit_stacks__describe_stacks"),
+        "{allow}"
+    );
+}
+
+fn row_on(v: &Value, server: &str) -> Option<bool> {
+    v["servers"]
+        .as_array()?
+        .iter()
+        .find(|r| r["server"] == server)?["on"]
+        .as_bool()
 }
 
 // ── The install command, as a person runs it ─────────────────────────────
@@ -2608,6 +3102,453 @@ async fn send_a_test_reaches_the_real_runner_and_says_what_macos_did() {
     );
 }
 
+// ── The journey: from a Jira event to Priya's machine, and back again ────
+
+/// Priya's Jira account, as the Jira app sends it.
+const PRIYA_JIRA: &str = "712020:priya-raman";
+
+impl World {
+    /// The claims of Priya's signed-in session.
+    fn priya(&self) -> crate::models::Claims {
+        let t = jwt::create_session_token(
+            USER,
+            TEAM,
+            EMAIL,
+            "member",
+            Some(LOGIN),
+            &SignInProof::new(false, "password"),
+            &self.state.secrets.jwt_secret,
+            SESSION_TTL_SECS,
+        )
+        .unwrap();
+        jwt::validate_token(&t, &self.state.secrets.jwt_secret).unwrap()
+    }
+
+    /// `user`'s link to Priya's Jira account, made with `method`, and the
+    /// account's own row naming `holder`, with the name Jira shows for it.
+    fn link_jira(&self, user: &str, method: &str, holder: &str, jira_name: &str) {
+        super::jira_rows_tests::link(&self.f, TEAM, user, PRIYA_JIRA, method, holder, jira_name);
+    }
+
+    /// A Jira event for `key`, labelled for CoderHelm and assigned to the
+    /// Jira account shown as `shown`, as CoderHelm's relay hands it over;
+    /// returns the ticket it queued.
+    async fn jira_label_event(&self, key: &str, shown: &str) -> common::messages::TicketMessage {
+        let before = self.f.store.sent().len();
+        let payload = json!({
+            "webhookEvent": "jira:issue_updated",
+            "issue": {
+                "key": key,
+                "fields": {
+                    "summary": "Keep the postcode when the address form re-renders",
+                    "description": "The postcode field empties when the country changes.",
+                    "labels": ["coderhelm"],
+                    "project": {"key": "SHOP"},
+                    "assignee": {"accountId": PRIYA_JIRA, "displayName": shown},
+                },
+            },
+            "user": {"accountId": PRIYA_JIRA, "displayName": shown},
+            "coderhelm": {"repo_owner": "larkspur", "repo_name": "checkout"},
+        });
+        let r = crate::routes::jira_webhook::process_relayed(&self.state, TEAM, &payload).await;
+        assert!(r.is_ok(), "the event was taken: {r:?}");
+        if self.f.store.sent().len() == before {
+            // What the event log says became of it, for the failure.
+            let log = self
+                .state
+                .dynamo
+                .query()
+                .table_name(&self.state.config.jira_events_table_name)
+                .key_condition_expression("team_id = :t")
+                .expression_attribute_values(":t", s_attr(TEAM))
+                .send()
+                .await
+                .map(|o| {
+                    o.items()
+                        .iter()
+                        .map(|i| {
+                            let g = |k: &str| {
+                                i.get(k)
+                                    .and_then(|v| v.as_s().ok())
+                                    .cloned()
+                                    .unwrap_or_default()
+                            };
+                            format!("{} {}", g("ticket_key"), g("status"))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            panic!("{key} queued nothing; the event log: {log:?}");
+        }
+        self.queued_ticket(before)
+    }
+
+    /// The one ticket queued since `before` messages.
+    #[track_caller]
+    fn queued_ticket(&self, before: usize) -> common::messages::TicketMessage {
+        let sent = self.f.store.sent();
+        let tickets: Vec<_> = sent[before..]
+            .iter()
+            .filter_map(|b| match serde_json::from_str(b) {
+                Ok(WorkerMessage::Ticket(t)) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tickets.len(), 1, "one ticket queued: {:?}", &sent[before..]);
+        tickets.into_iter().next().unwrap()
+    }
+
+    /// Where the worker's hand-off sends `t` after its plan: the same
+    /// router, fed what the worker reads (the policy, the assignee as a
+    /// member, their settings and machines, the one-off route).
+    async fn hand_off(
+        &self,
+        t: &common::messages::TicketMessage,
+    ) -> common::local_runs::route::Decision {
+        use common::local_runs::route;
+        let store = common::agent_policy::store::DynamoStore::new(
+            self.state.dynamo.clone(),
+            self.state.config.settings_table_name.clone(),
+        );
+        let policy = store.load(TEAM).await.expect("the policy reads");
+        let tables = self.tables();
+        let person = t.assignee_id.clone().unwrap_or_default();
+        let settings = tables.settings_of(TEAM, &person).await.unwrap_or_default();
+        let devices = tables.devices(TEAM).await.unwrap_or_default();
+        let machines: Vec<route::Machine> = devices
+            .iter()
+            .filter(|d| d.person_id == person)
+            .map(|d| d.for_route(0))
+            .collect();
+        let over = route::run_override("", "", t.route_override.as_deref().unwrap_or(""), &person);
+        route::decide(&route::Input {
+            policy: Some(&policy.local_runs),
+            repo: REPO,
+            assignee_name: "",
+            // Priya, as the users table has her: a member whose GitHub
+            // login can write the repository (the GitHub stand-in's answer).
+            assignee: t.assignee_id.as_ref().map(|id| route::Assignee {
+                user_id: id.clone(),
+                role: "member".into(),
+                github_linked: true,
+                can_read: true,
+            }),
+            unlinked: route::unlinked_reason(t.assignee_link.as_deref()),
+            settings: Some(&settings),
+            machines: &machines,
+            over,
+            override_by_assignee: over == Some(route::Override::Local)
+                && t.assignee_id.as_deref() == Some(USER),
+            now: super::now(),
+            ..Default::default()
+        })
+    }
+
+    /// The run's record and waiting round for `t`, as the worker writes
+    /// them (`create_run_record` keeps how it routes; the hand-off writes
+    /// the round), then the real runner takes the round.
+    async fn run_on_the_machine(&self, t: &common::messages::TicketMessage, kind: RoundKind) {
+        let mut fields: Vec<(&str, Value)> = common::local_runs::route::carried_fields(t)
+            .into_iter()
+            .map(|(k, v)| (k, json!(v)))
+            .collect();
+        fields.push(("assignee_id", json!(USER)));
+        fields.push(("ticket_source", json!("jira")));
+        fields.push(("repo", json!(REPO)));
+        fields.push(("installation_id", json!(INSTALLATION)));
+        let answers = t
+            .answers
+            .iter()
+            .map(|a| runner_api::run::Answered {
+                question: a.question.clone(),
+                answer: a.answer.clone(),
+            })
+            .collect();
+        self.seed_round(&fields, kind, answers).await;
+        // Each `daemon --once` here is a deliberate start, not a crash loop:
+        // the runner counts starts within ten minutes as one.
+        let _ = std::fs::remove_file(self.home().join(".coderhelm/state/starts"));
+        let states = self.daemon_once().await;
+        assert!(
+            position(&states, "running").is_some() && position(&states, "checking").is_some(),
+            "the round ran on Priya's machine: {states:?}\n{}",
+            self.dump()
+        );
+        // The server's check passed and the work is pushed, as the worker's
+        // landing leaves it: the machine lets the run go at its next poll.
+        self.tables()
+            .set_run(
+                TEAM,
+                &self.run_id,
+                &[
+                    ("lease_holder", s_attr("")),
+                    (
+                        "lease_until",
+                        aws_sdk_dynamodb::types::AttributeValue::N("0".into()),
+                    ),
+                    ("local_state", s_attr("pushed")),
+                ],
+            )
+            .await
+            .expect("the run is landed");
+    }
+
+    /// The run as the next step leaves it: `status`, with `extra`.
+    async fn end_run(&self, status: &str, extra: &[(&str, &str)]) {
+        let mut q = self
+            .state
+            .dynamo
+            .update_item()
+            .table_name(&self.state.config.runs_table_name)
+            .key("team_id", s_attr(TEAM))
+            .key("run_id", s_attr(&self.run_id));
+        let mut sets = vec!["#k0 = :v0".to_string()];
+        q = q
+            .expression_attribute_names("#k0", "status")
+            .expression_attribute_values(":v0", s_attr(status));
+        for (n, (k, v)) in extra.iter().enumerate() {
+            let n = n + 1;
+            sets.push(format!("#k{n} = :v{n}"));
+            q = q
+                .expression_attribute_names(format!("#k{n}"), *k)
+                .expression_attribute_values(format!(":v{n}"), s_attr(v));
+        }
+        q.update_expression(format!("SET {}", sets.join(", ")))
+            .send()
+            .await
+            .expect("the run's end is written");
+    }
+
+    /// One text field of the run's record.
+    async fn run_text(&self, field: &str) -> String {
+        self.state
+            .dynamo
+            .get_item()
+            .table_name(&self.state.config.runs_table_name)
+            .key("team_id", s_attr(TEAM))
+            .key("run_id", s_attr(&self.run_id))
+            .send()
+            .await
+            .ok()
+            .and_then(|r| {
+                r.item()
+                    .and_then(|i| i.get(field))
+                    .and_then(|v| v.as_s().ok())
+                    .cloned()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// The whole local-runs journey, the way a person meets it: a Jira event
+/// (the label, then Give to CoderHelm) is resolved to its assignee through
+/// their Jira link, routed after the plan by the hand-off's router, offered
+/// to the real runner binary against this gateway and run there; then the
+/// run's question is answered and a later run is retried, and both next
+/// runs still go to Priya's machine. Two links that don't settle the
+/// account (two claimants; a pick under another name) stay in the cloud
+/// with a reason the run page can act on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_jira_ticket_reaches_priyas_machine_and_answers_and_retries_stay_there() {
+    use common::local_runs::route::{FIELD_ASSIGNEE, FIELD_OVERRIDE};
+    require_runner();
+    let mut w = World::unrouted("journey", "run_journey_1").await;
+    w.setup().await;
+    // Priya proved her Jira account with the code.
+    w.link_jira(USER, "code", USER, "Priya Raman");
+
+    // 1. The label: the event names her account; the run is hers.
+    let t = w.jira_label_event(TICKET, "Priya Raman").await;
+    assert_eq!(
+        (
+            t.assignee_id.as_deref(),
+            t.assignee_link.as_deref(),
+            t.route_override.as_deref()
+        ),
+        (Some(USER), None, None),
+        "the label's run carries Priya as its assignee"
+    );
+    let d = w.hand_off(&t).await;
+    assert_eq!(
+        (d.executor, d.reason),
+        (Executor::Local, RouteReason::AssigneeRunner),
+        "after the plan her machine takes it: {d:?}"
+    );
+    w.run_on_the_machine(&t, RoundKind::Initial).await;
+
+    // 2. The run asked a question; Priya answers it. The next run keeps
+    //    her as its assignee and goes to her machine again.
+    let asked = common::run_questions::Asked {
+        questions: vec![common::run_questions::Question {
+            id: "q1".into(),
+            question: "Keep the postcode for every country, or only where it is required?".into(),
+            ..Default::default()
+        }],
+        asked_at: super::rfc(super::now()),
+        comment_url: None,
+    };
+    w.end_run(
+        "needs_input",
+        &[(
+            common::run_questions::FIELD_QUESTIONS,
+            &serde_json::to_string(&asked).unwrap(),
+        )],
+    )
+    .await;
+    let before = w.f.store.sent().len();
+    crate::routes::run_answer::answer(
+        &w.state,
+        &w.priya(),
+        &w.run_id,
+        crate::routes::run_answer::AnswerRun {
+            answers: vec![crate::routes::run_answer::GivenAnswer {
+                question_id: "q1".into(),
+                answer: "Every country.".into(),
+            }],
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the answer was taken: {e:?}"));
+    let answered = w.queued_ticket(before);
+    assert_eq!(
+        answered.assignee_id.as_deref(),
+        Some(USER),
+        "the answer's run keeps the assignee"
+    );
+    assert_eq!(answered.answers.len(), 1);
+    let d = w.hand_off(&answered).await;
+    assert_eq!(
+        (d.executor, d.reason),
+        (Executor::Local, RouteReason::AssigneeRunner),
+        "{d:?}"
+    );
+    w.run_id = answered
+        .new_run_id
+        .clone()
+        .expect("the answer names the next run");
+    w.run_on_the_machine(&answered, RoundKind::Answer).await;
+
+    // 3. That run failed later; Priya presses Retry. The retried run goes
+    //    to her machine too.
+    w.end_run("failed", &[("current_pass", "implement")]).await;
+    let before = w.f.store.sent().len();
+    let r = crate::routes::api::retry_run(
+        State(w.state.clone()),
+        axum::Extension(w.priya()),
+        axum::extract::Path(w.run_id.clone()),
+        axum::extract::Query(crate::routes::api::RetryWhere { run_where: None }),
+    )
+    .await;
+    assert!(r.is_ok(), "the retry was taken: {:?}", r.err());
+    let retried = w.queued_ticket(before);
+    assert_eq!(
+        retried.assignee_id.as_deref(),
+        Some(USER),
+        "the retried run keeps the assignee"
+    );
+    let d = w.hand_off(&retried).await;
+    assert_eq!(
+        (d.executor, d.reason),
+        (Executor::Local, RouteReason::AssigneeRunner),
+        "{d:?}"
+    );
+
+    // 4. Give to CoderHelm with "Run on my machine": the give's route
+    //    reaches the run, and a Retry of it keeps that route.
+    crate::routes::local_runs::remember_give_route(&w.state, TEAM, "SHOP-415", USER, "local", None)
+        .await;
+    let given = w.jira_label_event("SHOP-415", "Priya Raman").await;
+    assert_eq!(
+        (
+            given.assignee_id.as_deref(),
+            given.route_override.as_deref()
+        ),
+        (Some(USER), Some("local"))
+    );
+    let d = w.hand_off(&given).await;
+    assert_eq!(
+        (d.executor, d.reason),
+        (Executor::Local, RouteReason::OverrideLocal),
+        "{d:?}"
+    );
+    w.run_id = "run_journey_given".into();
+    w.run_on_the_machine(&given, RoundKind::Initial).await;
+    assert_eq!(
+        (
+            w.run_text(FIELD_ASSIGNEE).await,
+            w.run_text(FIELD_OVERRIDE).await
+        ),
+        (USER.to_string(), "local".to_string()),
+        "the run's record keeps how it routes"
+    );
+    w.end_run("failed", &[("current_pass", "implement")]).await;
+    let before = w.f.store.sent().len();
+    let r = crate::routes::api::retry_run(
+        State(w.state.clone()),
+        axum::Extension(w.priya()),
+        axum::extract::Path(w.run_id.clone()),
+        axum::extract::Query(crate::routes::api::RetryWhere { run_where: None }),
+    )
+    .await;
+    assert!(r.is_ok(), "the retry was taken: {:?}", r.err());
+    let again = w.queued_ticket(before);
+    assert_eq!(
+        (
+            again.assignee_id.as_deref(),
+            again.route_override.as_deref()
+        ),
+        (Some(USER), Some("local")),
+        "Retry keeps the give's choice"
+    );
+    assert_eq!(w.hand_off(&again).await.reason, RouteReason::OverrideLocal);
+
+    // 5. Priya confirmed the account by picking it, and nobody else claims
+    //    it, under the name Jira shows: hers.
+    w.link_jira(USER, "manual", USER, "Priya Raman");
+    let t = w.jira_label_event("SHOP-416", "Priya Raman").await;
+    assert_eq!(
+        (t.assignee_id.as_deref(), t.assignee_link.as_deref()),
+        (Some(USER), None)
+    );
+
+    // 6. Jira shows another name for the account she picked: nobody's yet,
+    //    and the run says why.
+    w.link_jira(USER, "manual", USER, "Theo Vance");
+    let t = w.jira_label_event("SHOP-417", "Theo Vance").await;
+    assert_eq!(
+        (t.assignee_id.as_deref(), t.assignee_link.as_deref()),
+        (None, Some(common::foryou::ASSIGNEE_NAME_MISMATCH))
+    );
+    let d = w.hand_off(&t).await;
+    assert_eq!(
+        (d.executor, d.reason),
+        (Executor::Cloud, RouteReason::JiraNameMismatch)
+    );
+
+    // 7. Sam picked the same account too: two claimants, nobody's.
+    w.link_jira(USER, "manual", USER, "Priya Raman");
+    w.link_jira("USER#sam", "manual", USER, "Priya Raman");
+    let t = w.jira_label_event("SHOP-418", "Priya Raman").await;
+    assert_eq!(
+        (t.assignee_id.as_deref(), t.assignee_link.as_deref()),
+        (None, Some(common::foryou::ASSIGNEE_CONTESTED))
+    );
+    let d = w.hand_off(&t).await;
+    assert_eq!(
+        (d.executor, d.reason),
+        (Executor::Cloud, RouteReason::JiraLinkContested)
+    );
+
+    // 8. Priya proves it with the code: hers again, whatever Sam picked.
+    w.link_jira(USER, "code", USER, "Priya Raman");
+    let t = w.jira_label_event("SHOP-419", "Priya Raman").await;
+    assert_eq!(
+        (t.assignee_id.as_deref(), t.assignee_link.as_deref()),
+        (Some(USER), None)
+    );
+    w.check_no_secret_stored().await;
+}
+
 // ── Plans on Priya's machine (`runner_api::plan_here`) ─────────────────────
 
 impl World {
@@ -3125,4 +4066,161 @@ async fn a_security_fix_routed_as_team_work_runs_on_the_consenting_machine_end_t
     w.check_clone();
     w.check_claude_saw();
     w.check_no_secret_stored().await;
+}
+
+/// The team's data reaches a run on Priya's machine only through
+/// CoderHelm: the real runner relays Claude's `db_query` and `logs_search`
+/// to the server over the run's bridge, the server checks the team's
+/// switches, the source and the query, runs the read with the team's own
+/// connection (here it stops at the role's missing private ID, before any
+/// AWS call), keeps the lookup with the run and writes the audit line; a
+/// write is refused and never sent. No key of the team's reaches the
+/// machine: not in Claude's settings, its tool answers or the runner's files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_teams_database_and_logs_reach_the_run_only_through_coderhelm() {
+    require_runner();
+    let w = World::new("data", "run_416", Edit::Data).await;
+    // Priya may use the team's data sources, and the team opened them to
+    // local runs.
+    w.f.store.put(
+        "users",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!(USER)),
+            ("email", json!(EMAIL)),
+            ("name", json!("Priya Raman")),
+            ("role", json!("admin")),
+            ("status", json!("active")),
+            ("github_login", json!(LOGIN)),
+        ],
+    );
+    const KEY: &str = "sealed-key-cobalt-7731-stays-home";
+    let settings = w.state.config.settings_table_name.clone();
+    for (id, kind) in [
+        ("orders_db", common::live::store::Kind::Database),
+        ("app_logs", common::live::store::Kind::Logs),
+    ] {
+        let s = common::live::store::Source {
+            id: id.into(),
+            kind,
+            name: format!("Larkspur {id}"),
+            url: String::new(),
+            auth: common::live::api::AuthStyle::parse(""),
+            key_sealed: KEY.into(),
+            key_hint: String::new(),
+            enabled: true,
+            setup_complete: true,
+            status: "ready".into(),
+            status_message: String::new(),
+            has_mutations: false,
+            kinds: None,
+            schema_available: false,
+            samples: Vec::new(),
+            hidden_fields: vec!["email".into()],
+            repos: Vec::new(),
+            last_checked_at: String::new(),
+            created_at: String::new(),
+            created_by: String::new(),
+            aws: Some(common::live::aws::AwsTarget {
+                role_arn: "arn:aws:iam::210987654321:role/CoderHelmLogReader".into(),
+                external_id: String::new(),
+                region: "us-east-1".into(),
+                engine: "postgres".into(),
+                log_groups: vec!["/aws/lambda/checkout".into()],
+                ..Default::default()
+            }),
+            header_name: String::new(),
+            fixed_headers: Vec::new(),
+            paths: Vec::new(),
+            user: String::new(),
+            indexes: Vec::new(),
+            instructions: String::new(),
+            network: String::new(),
+        };
+        common::live::store::put_source(&w.state.dynamo, &settings, TEAM, &s)
+            .await
+            .unwrap();
+    }
+    let store = crate::routes::agent_policy::store(&w.state);
+    let mut p = store.load(TEAM).await.unwrap();
+    let before = p.version;
+    p.local_runs.data.team_sources = true;
+    p.version = before + 1;
+    store.save(TEAM, &p, before).await.unwrap();
+
+    w.setup().await;
+    let states = w.daemon_once().await;
+    assert!(
+        position(&states, "running").is_some(),
+        "the run ran: {states:?}\n{}",
+        w.dump()
+    );
+    let answers = std::fs::read_to_string(w.out().join("mcp_answers.txt"))
+        .unwrap_or_else(|_| panic!("no answers\n{}", w.dump()));
+    let by_id = |id: u64| -> Value {
+        answers
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v["id"] == id)
+            .unwrap_or_else(|| panic!("no answer {id}: {answers}"))
+    };
+    // Offered: the run's tool list, through the runner, has both.
+    let list = by_id(5).to_string();
+    assert!(
+        list.contains("\"db_query\"") && list.contains("\"logs_search\""),
+        "{list}"
+    );
+    // Proxied: each read ran in CoderHelm and came back as a tool result
+    // saying why it couldn't finish, not a refusal of the tool.
+    for id in [6, 7] {
+        let v = by_id(id);
+        let text = v["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("private ID"), "{id}: {v}");
+    }
+    // A write is refused on the server and never sent.
+    let v = by_id(8);
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    assert!(
+        !v.to_string().contains("private ID"),
+        "a write was taken toward the team's role: {v}"
+    );
+
+    // Audited: one line per call with the query's hash, never its text,
+    // and each lookup kept with the run.
+    let items: Vec<String> =
+        w.f.store
+            .items(&settings, TEAM)
+            .into_iter()
+            .map(|i| i.to_string())
+            .collect();
+    for t in ["db_query: source orders_db", "logs_search: source app_logs"] {
+        assert!(
+            items
+                .iter()
+                .any(|i| i.contains("run_token_call") && i.contains(t)),
+            "no audit line for {t}"
+        );
+    }
+    assert!(!items
+        .iter()
+        .any(|i| i.contains("run_token_call") && i.contains("EC1A 1BB")));
+    let kept: Vec<&String> = items
+        .iter()
+        .filter(|i| i.contains("data_source_lookup"))
+        .collect();
+    assert!(
+        kept.len() >= 2 && kept.iter().all(|i| i.contains(&w.run_id)),
+        "{kept:?}"
+    );
+
+    // No key reached the machine.
+    assert!(!answers.contains(KEY));
+    for f in files_under(&w.home()) {
+        let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap_or_default()).into_owned();
+        assert!(!text.contains(KEY), "{} holds the team's key", f.display());
+    }
+    for f in files_under(&w.out()) {
+        let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap_or_default()).into_owned();
+        assert!(!text.contains(KEY), "{} holds the team's key", f.display());
+    }
 }

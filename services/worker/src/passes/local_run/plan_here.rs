@@ -282,6 +282,7 @@ pub(crate) async fn before_plan(
         &msg.repo_name,
         &assignee_id,
         "",
+        msg.assignee_link.as_deref(),
         over,
         over == Some(Override::Local),
     )

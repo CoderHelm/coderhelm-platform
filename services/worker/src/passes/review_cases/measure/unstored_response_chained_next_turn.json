@@ -1,0 +1,20 @@
+{
+  "name": "unstored_response_chained_next_turn",
+  "about": "a per-call option breaks the state another module keeps for the next call",
+  "title": "Let a turn ask the server not to keep its response",
+  "body": "Adds `store` to `send` so turns with private data aren't kept on the server.",
+  "diff": "\n### client/chat.py (modified, +7/-3)\n@@ -1,9 +1,13 @@\n from client.http import post\n \n \n-def send(session, text: str) -> dict:\n-    \"\"\"Send one user turn and return the model's response.\"\"\"\n-    body = {\"input\": text, **session.continuation()}\n+def send(session, text: str, store: bool = True) -> dict:\n+    \"\"\"Send one user turn and return the model's response.\n+\n+    `store=False` asks the server not to keep the response, for turns that\n+    carry private data.\n+    \"\"\"\n+    body = {\"input\": text, \"store\": store, **session.continuation()}\n     resp = post(\"/v1/responses\", body)\n     session.remember(resp)\n     return resp\n",
+  "files": {
+    "client/chat.py": "from client.http import post\n\n\ndef send(session, text: str, store: bool = True) -> dict:\n    \"\"\"Send one user turn and return the model's response.\n\n    `store=False` asks the server not to keep the response, for turns that\n    carry private data.\n    \"\"\"\n    body = {\"input\": text, \"store\": store, **session.continuation()}\n    resp = post(\"/v1/responses\", body)\n    session.remember(resp)\n    return resp\n",
+    "client/session.py": "class Session:\n    \"\"\"One conversation: each turn continues from the response before it.\"\"\"\n\n    def __init__(self):\n        self.last_response_id = None\n\n    def remember(self, resp: dict) -> None:\n        self.last_response_id = resp[\"id\"]\n\n    def continuation(self) -> dict:\n        \"\"\"What the next turn sends so the server picks up where it left off.\n\n        The server looks the earlier response up by its id among the\n        responses it kept; an id it never kept is a 404.\n        \"\"\"\n        if self.last_response_id is None:\n            return {}\n        return {\"previous_response_id\": self.last_response_id}\n",
+    "client/http.py": "import requests\n\nBASE = \"https://api.example.com\"\n\n\ndef post(path: str, body: dict) -> dict:\n    resp = requests.post(BASE + path, json=body, timeout=60)\n    resp.raise_for_status()\n    return resp.json()\n"
+  },
+  "defects": [
+    {
+      "file": "client/chat.py",
+      "line": 10,
+      "what": "session.remember still records the id of a response sent with store=False, and Session.continuation sends it as previous_response_id on the next turn; the server never kept it, so the next turn fails with a 404"
+    }
+  ],
+  "expect_blocking": true
+}

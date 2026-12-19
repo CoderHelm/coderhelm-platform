@@ -573,6 +573,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         )
         .route("/runs/:run_id/retry", post(routes::api::retry_run))
         .route("/runs/:run_id/answer", post(routes::run_answer::answer_run))
+        .route(
+            "/runs/:run_id/messages",
+            get(routes::run_messages::get_messages).post(routes::run_messages::post_message),
+        )
         .route("/runs/:run_id/reset", post(routes::api::reset_and_rerun))
         .route("/runs/:run_id/re-review", post(routes::api::re_review_run))
         .route("/runs/:run_id/cancel", post(routes::api::cancel_run))
@@ -1281,6 +1285,7 @@ fn build_app(state: Arc<AppState>) -> Router {
             get(routes::voyages::list_voyages).post(routes::voyages::create_voyage),
         )
         .route("/voyages/templates", get(routes::voyages::list_templates))
+        .route("/voyages/capacity", get(routes::voyages::capacity))
         .route("/voyages/people", get(routes::voyages::list_people))
         .route(
             "/voyages/:voyage_id/assignment",
@@ -1288,6 +1293,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         )
         .route("/voyages/priority", put(routes::voyages::set_priority))
         .route("/voyages/:voyage_id", get(routes::voyages::get_voyage))
+        .route(
+            "/voyages/:voyage_id/items",
+            get(routes::voyages::list_items),
+        )
         .route("/voyages/:voyage_id/say", post(routes::voyages::say))
         .route("/voyages/:voyage_id/answer", post(routes::voyages::answer))
         .route(
@@ -2303,6 +2312,7 @@ fn build_app(state: Arc<AppState>) -> Router {
             get(routes::local_runs::dash::work_routes_get)
                 .put(routes::local_runs::dash::work_routes_save),
         )
+        .route("/local-runs/run-on", get(routes::local_runs::dash::run_on))
         .route("/local-runs/kill", post(routes::local_runs::dash::kill))
         .route("/local-runs/foryou", get(routes::local_runs::dash::foryou))
         .route("/local-runs/asks", get(routes::local_runs::asks::my_asks))
@@ -2611,6 +2621,16 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/runs/:run_id/handed",
             post(routes::local_runs::handed::handed),
+        )
+        .route("/team-runs", get(routes::local_runs::steer::team_runs))
+        .route("/runs/:run_id/say", post(routes::local_runs::steer::say))
+        .route(
+            "/runs/:run_id/conversation",
+            get(routes::local_runs::steer::conversation),
+        )
+        .route(
+            "/runs/:run_id/steer",
+            post(routes::local_runs::steer::taken),
         )
         .route("/signout", post(routes::local_runs::runner::signout))
         // The runner's install script, for a self-hosted install's one-line

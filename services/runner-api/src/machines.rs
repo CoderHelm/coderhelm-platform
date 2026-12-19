@@ -30,6 +30,13 @@ pub enum RouteReason {
     PolicyDenied,
     /// Nobody is assigned, or the assignee isn't a linked member.
     Unassigned,
+    /// Two people claim the assignee's Jira account: it routes to neither
+    /// until one of them proves it is theirs with the Jira code.
+    JiraLinkContested,
+    /// The person who confirmed the assignee's Jira account has another
+    /// name than the one Jira shows: theirs once they prove it with the
+    /// Jira code.
+    JiraNameMismatch,
     /// Someone chose "Run in cloud".
     OverrideCloud,
     /// The assignee chose "Run on my machine".
@@ -95,6 +102,8 @@ impl RouteReason {
             RouteReason::RunnerNotReady => "runner_not_ready",
             RouteReason::PolicyDenied => "policy_denied",
             RouteReason::Unassigned => "unassigned",
+            RouteReason::JiraLinkContested => "jira_link_contested",
+            RouteReason::JiraNameMismatch => "jira_name_mismatch",
             RouteReason::OverrideCloud => "override_cloud",
             RouteReason::OverrideLocal => "override_local",
             RouteReason::CoderhelmAssignee => "coderhelm_assignee",
@@ -158,6 +167,12 @@ pub enum WhereWhy {
     /// The tracker's assignee linked their Jira account but hasn't
     /// confirmed it is theirs (the Jira code), so it can't route to them.
     JiraLinkUnconfirmed,
+    /// Two people claim the tracker assignee's Jira account
+    /// ([`RouteReason::JiraLinkContested`]).
+    JiraLinkContested,
+    /// The person who confirmed the account has another name than Jira
+    /// shows ([`RouteReason::JiraNameMismatch`]).
+    JiraNameMismatch,
     /// The assignee hasn't linked GitHub.
     GithubNotLinked,
     /// The assignee's GitHub access can't read the repository.
@@ -202,6 +217,8 @@ impl WhereWhy {
             WhereWhy::NotAssigned => "not_assigned",
             WhereWhy::JiraNotLinked => "jira_not_linked",
             WhereWhy::JiraLinkUnconfirmed => "jira_link_unconfirmed",
+            WhereWhy::JiraLinkContested => "jira_link_contested",
+            WhereWhy::JiraNameMismatch => "jira_name_mismatch",
             WhereWhy::GithubNotLinked => "github_not_linked",
             WhereWhy::NoRepoAccess => "no_repo_access",
             WhereWhy::TeamCloudRepo => "team_cloud_repo",
@@ -232,6 +249,8 @@ impl WhereWhy {
             RouteReason::OriginMachineBusyCloud => WhereWhy::MachineBusy,
             RouteReason::RunnerNotReady => WhereWhy::MachineNotReady,
             RouteReason::Unassigned => WhereWhy::NotAssigned,
+            RouteReason::JiraLinkContested => WhereWhy::JiraLinkContested,
+            RouteReason::JiraNameMismatch => WhereWhy::JiraNameMismatch,
             RouteReason::OverrideCloud => WhereWhy::ChoseCloud,
             RouteReason::OverrideLocal => WhereWhy::ChoseLocal,
             RouteReason::CoderhelmAssignee => WhereWhy::CoderhelmAssignee,
@@ -736,7 +755,8 @@ pub struct PersonSettings {
     pub code_model: String,
     /// "Run team work here": per machine (device id), the kinds of team
     /// work an admin may route to it (`crate::team_work`). It runs on the
-    /// person's own Claude plan, so it is off unless they turn it on.
+    /// person's own Claude plan, so a machine with nothing saved takes
+    /// none; setup offers every kind, and the person can save fewer or none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub team_work: crate::team_work::Consent,
 }

@@ -997,7 +997,7 @@ async fn process_jira_payload(
     // Who it's assigned to decides where it runs (local runs); a give may
     // choose once. Assigning alone never reaches here: only the label or a
     // give starts a run.
-    let (assignee_id, route_override, plan_on) =
+    let (assignee, route_override, plan_on) =
         super::local_runs::ticket_route(state, team_id, ticket_key, assignee_account_of(issue))
             .await;
     let message = WorkerMessage::Ticket(TicketMessage {
@@ -1007,7 +1007,8 @@ async fn process_jira_payload(
         ticket_id: ticket_key.to_string(),
         title: title.clone(),
         body: body_text,
-        assignee_id,
+        assignee_id: assignee.member().map(str::to_string),
+        assignee_link: assignee.problem().map(str::to_string),
         assignee_account: Some(assignee_account_of(issue).to_string()).filter(|a| !a.is_empty()),
         route_override,
         plan_on,
@@ -1531,6 +1532,9 @@ async fn handle_jira_comment(
         } else {
             format!("{fresh_body}\n\n---\n\n**Additional context (from Jira comment by {comment_author}):**\n\n{comment_body}")
         };
+        let assignee =
+            crate::identity::assignee_of_jira_account(state, team_id, assignee_account_of(issue))
+                .await;
         WorkerMessage::Ticket(TicketMessage {
             team_id: team_id.to_string(),
             installation_id,
@@ -1553,12 +1557,14 @@ async fn handle_jira_comment(
                     .unwrap_or_default()
             },
             ticket_type: common::messages::ticket_type_of_jira(issue),
-            assignee_id: crate::identity::member_of_jira_account(
-                state,
-                team_id,
-                assignee_account_of(issue),
-            )
-            .await,
+            assignee_id: assignee.member().map(str::to_string),
+            assignee_link: assignee.problem().map(str::to_string),
+            // The give's one-off route, as the run it follows started.
+            route_override: run_item
+                .get(common::local_runs::route::FIELD_OVERRIDE)
+                .and_then(|v| v.as_s().ok())
+                .cloned()
+                .filter(|r| !r.is_empty()),
             assignee_account: Some(assignee_account_of(issue).to_string())
                 .filter(|a| !a.is_empty()),
             resume_from: if resumes {

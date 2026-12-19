@@ -1144,12 +1144,25 @@ pub(super) async fn live_review_in_repo(
         // As in production, the critic sees settled threads and the PR
         // conversation (none here), not the open threads the review just
         // reported on.
+        // The code outside the diff each finding cites, read from the case's
+        // files at the head as production reads it (`review_evidence`).
+        let changed: Vec<String> = lr
+            .diff
+            .lines()
+            .filter_map(|l| l.strip_prefix("### "))
+            .filter_map(|l| l.split(" (").next())
+            .map(str::to_string)
+            .collect();
+        let evidence = super::review_evidence::build(&out.findings, &changed, |p| {
+            lr.files.get(p).map(String::as_str)
+        });
         let ctx = review_agent::CriticContext {
             require_tests: false,
             answered: "",
             live_evidence: "",
             team_instructions,
             lessons: "",
+            evidence: &evidence,
         };
         let critic = crate::agent::anthropic::converse_simple(
             client,

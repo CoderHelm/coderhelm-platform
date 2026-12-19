@@ -714,8 +714,12 @@ fn assignee_of(rec: &RunRecord) -> &str {
     }
 }
 
-fn is_theirs(rec: &RunRecord, who: &str) -> bool {
-    assignee_of(rec) == who || rec.person == who
+/// The run's assignee, its machine's person, or the member its Jira
+/// assignee resolved to through a confirmed link when the run started
+/// (`route_assignee`, `jira_assignee`): a run that went to the cloud before
+/// its round was offered has no assignee of its own yet.
+fn is_theirs(rec: &RunRecord, jira_assignee: &str, who: &str) -> bool {
+    assignee_of(rec) == who || rec.person == who || (!who.is_empty() && jira_assignee == who)
 }
 
 fn name_of(rec: &RunRecord, claims: &Claims) -> String {
@@ -748,7 +752,7 @@ pub async fn send_evidence(
         Ok(_) => return not_found("There's no such run on your team."),
         Err(e) => return unavailable("Run not read", e),
     };
-    if !is_theirs(&rec, &claims.sub) {
+    if !is_theirs(&rec, "", &claims.sub) {
         return forbidden("Only the person the run is assigned to can send it proof.");
     }
     let at = now();
@@ -988,7 +992,11 @@ pub async fn takeover_as(state: &Shared, claims: &Claims, run_id: &str) -> Respo
             .cloned()
             .unwrap_or_default()
     };
-    if !is_theirs(&rec, &claims.sub) {
+    if !is_theirs(
+        &rec,
+        &gs(common::local_runs::route::FIELD_ASSIGNEE),
+        &claims.sub,
+    ) {
         return forbidden("Only the person the run is assigned to can take it over.");
     }
     if rec.state == Some(LocalState::TakenOver) {

@@ -2041,6 +2041,8 @@ async fn start_fix(
     if reopen.is_some() {
         ticket.continuation_run_id = Some(run_id.clone());
     }
+    // "Run on": the asking person's choice, for this run only.
+    ticket.route_override = r.care.run_where.take();
     match enqueue(state, crate::models::WorkerMessage::Ticket(ticket)).await {
         Ok(()) => {
             r.fix_status = Some("fixing".into());
@@ -2156,6 +2158,7 @@ fn ticket_on(
         related: Vec::new(),
         new_run_id: Some(run_id.to_string()),
         assignee_id: None,
+        assignee_link: None,
         assignee_account: None,
         route_override: None,
         plan_on: None,
@@ -2519,6 +2522,7 @@ pub async fn act(state: &WorkerState, a: TestAction) -> Result<(), Err> {
                 related: Vec::new(),
                 new_run_id: None,
                 assignee_id: None,
+                assignee_link: None,
                 assignee_account: None,
                 route_override: None,
                 plan_on: None,
