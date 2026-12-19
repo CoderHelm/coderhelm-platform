@@ -98,7 +98,7 @@ async fn list_shows_tabs_counts_and_who_may_reorder() {
             ("title", json!("Plain")),
         ],
     );
-    let l = list(&st, &dana(), ListQuery { tab: None }).await.unwrap().0;
+    let l = list(&st, &dana(), ListQuery::default()).await.unwrap().0;
     assert_eq!(l.voyages.len(), 1);
     assert_eq!(l.voyages[0].id, "V1");
     assert_eq!(l.voyages[0].total, 3);
@@ -119,6 +119,7 @@ async fn list_shows_tabs_counts_and_who_may_reorder() {
         &sam(),
         ListQuery {
             tab: Some("planning".into()),
+            ..Default::default()
         },
     )
     .await
@@ -131,7 +132,8 @@ async fn list_shows_tabs_counts_and_who_may_reorder() {
             &st,
             &sam(),
             ListQuery {
-                tab: Some("nope".into())
+                tab: Some("nope".into()),
+                ..Default::default()
             }
         )
         .await
