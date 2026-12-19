@@ -27,6 +27,7 @@ pub mod relay;
 pub mod sender_name;
 pub mod stats;
 pub mod templates;
+pub mod whats_new;
 
 #[cfg(test)]
 mod golden_tests;
@@ -115,7 +116,7 @@ pub const ESSENTIAL: &[EssentialEmail] = &[
     EssentialEmail { id: "sso_claim_issued", label: "Single sign-on claim link issued", why: "Tells a team's owners when an admin made a one-time link for a member to link the team's identity provider." },
     EssentialEmail { id: "sso_claim_used", label: "Single sign-on claim link used", why: "Tells a team's owners when a member used their one-time link and signed in." },
     EssentialEmail { id: "two_factor_reset", label: "Two-factor sign-in reset", why: "Tells a person an admin reset their second factor, so a reset they didn't ask for doesn't go unnoticed." },
-    EssentialEmail { id: "update_notice", label: "Update notices", why: "Tells install admins when an update failed, rolled back or waits for their OK, about address changes, and (unless turned off) a weekly summary of new releases." },
+    EssentialEmail { id: "update_notice", label: "Update notices", why: "Tells install admins when an update failed, rolled back or waits for their OK, about address changes, and (unless turned off) a weekly email on what people can now do, from the release notes." },
     EssentialEmail { id: "test_email", label: "Test email", why: "Sent only when an admin presses Send test email in Setup." },
 ];
 

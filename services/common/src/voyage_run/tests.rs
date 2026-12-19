@@ -1247,6 +1247,35 @@ fn the_assignees_yes_is_what_lets_her_laptop_take_it() {
 }
 
 #[test]
+fn run_on_a_chosen_machine_goes_with_the_run_and_an_item_choice_wins() {
+    let (w, mut v) = on_dana(vec![laptop("dana-mbp", 5)]);
+    let desk = crate::local_runs::team_route::machine_route("sam-desk", "Priya Shah");
+    v.settings.run_on = desk.clone();
+    v.settings.run_on_label = "Sam's workstation".into();
+    let p = &w.auto(&[&v]).starts[0].placement;
+    assert_eq!(
+        p,
+        &Placement::Chosen {
+            route: desk.clone(),
+            device_id: "sam-desk".into(),
+            label: "Sam's workstation".into(),
+        }
+    );
+    assert_eq!(p.route_override(&v.items[0]), Some(desk));
+
+    // The item's own "cloud" wins over the voyage's machine.
+    v.items[0].run_on = "cloud".into();
+    let p = &w.auto(&[&v]).starts[0].placement;
+    assert_eq!(
+        p,
+        &Placement::Cloud {
+            reason: RouteReason::OverrideCloud
+        }
+    );
+    assert_eq!(p.route_override(&v.items[0]).as_deref(), Some("cloud"));
+}
+
+#[test]
 fn an_item_someone_works_on_in_jira_waits_for_them_unless_started_by_hand() {
     let mut busy = item("a", "ACME-1", "m1", 1);
     busy.tracker_in_progress = "In Progress".into();
