@@ -449,12 +449,14 @@
       "description": "Ask the person questions only they can answer (a product choice, a ticket that reads two ways). At most 8. The round ends after asking; it goes on once they answer.",
       "inputs": [
         {
+          "description": "access: the work needs access this run lacks (an AWS read was refused); CoderHelm asks for it in plain words with a grant button, and the run goes on by itself once it is granted",
           "name": "kind",
           "required": false,
           "type": "string",
           "values": [
             "product_decision",
-            "ambiguous_ticket"
+            "ambiguous_ticket",
+            "access"
           ]
         },
         {
@@ -619,8 +621,26 @@
     "db_query",
     "logs_search",
     "api_get",
+    "live_lookup",
+    "search_read",
     "infra_resources",
     "find_findings",
+    "aws_resources",
+    "aws_security_findings",
+    "aws_costs",
+    "aws_identity",
+    "aws_bucket_settings",
+    "aws_kms_key",
+    "waf_sampled_requests",
+    "waf_log_objects",
+    "metrics_list",
+    "metrics_query",
+    "airflow_dags",
+    "airflow_dag_runs",
+    "airflow_task_instances",
+    "airflow_task_log",
+    "airflow_import_errors",
+    "airflow_health",
     "team_tool"
   ],
   "scopes": [
@@ -965,6 +985,12 @@
       "description": "Starts a run's ticket again, the same as Retry in the dashboard. Works on runs that failed, need input, were cancelled or closed; a run whose last fix round didn't finish resumes that round.",
       "inputs": [
         {
+          "description": "What to do differently, in plain words. The run goes on with it as message_run does: a round on its open pull request, or the ticket again taking up its plan and branch.",
+          "name": "instructions",
+          "required": false,
+          "type": "string"
+        },
+        {
           "description": "The run's id, from list_runs.",
           "name": "run_id",
           "required": true,
@@ -985,6 +1011,93 @@
         "runs:write"
       ],
       "title": "Retry a run"
+    },
+    {
+      "access": "act",
+      "capabilities": [
+        "runs"
+      ],
+      "description": "Answers the questions a run that needs input asked (get_run lists them with their ids), the same as answering on the run page: the answers are posted on the ticket as yours and the work goes on in a new run that reads them word for word.",
+      "inputs": [
+        {
+          "description": "One per question answered.",
+          "name": "answers",
+          "required": true,
+          "type": "array"
+        },
+        {
+          "description": "The run's id, from list_runs.",
+          "name": "run_id",
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "name": "answer_run",
+      "role": "member",
+      "role_by_kind": false,
+      "role_max": "member",
+      "scopes": [
+        "runs:write"
+      ],
+      "title": "Answer a run's questions"
+    },
+    {
+      "access": "read",
+      "capabilities": [
+        "view"
+      ],
+      "description": "A run's live progress and conversation: its status and step, what it did since a time (give after, the cursor from the last answer, to follow it), and every message people sent it with whether it read each one and its reply.",
+      "inputs": [
+        {
+          "description": "Only progress after this time: the cursor from the last answer.",
+          "name": "after",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "The run's id, from list_runs.",
+          "name": "run_id",
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "name": "run_progress",
+      "role": "viewer",
+      "role_by_kind": false,
+      "role_max": "viewer",
+      "scopes": [
+        "runs:read"
+      ],
+      "title": "Read a run's progress"
+    },
+    {
+      "access": "act",
+      "capabilities": [
+        "runs"
+      ],
+      "description": "Tells a run what to do differently, in plain words (\"don't touch the migration, use the existing helper\"). A working run reads it at its next step and goes on from there without starting again; a finished run with an open pull request starts a round on that pull request with it; a run that ended with nothing to work on starts its ticket again with it. It never changes the run's permissions, rules or checks. Read the reply with run_progress.",
+      "inputs": [
+        {
+          "description": "The run's id, from list_runs.",
+          "name": "run_id",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "description": "What the run should do, in plain words. At most 4000 characters.",
+          "name": "text",
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "name": "message_run",
+      "role": "member",
+      "role_by_kind": false,
+      "role_max": "member",
+      "scopes": [
+        "runs:write"
+      ],
+      "title": "Send a run a message"
     },
     {
       "access": "read",

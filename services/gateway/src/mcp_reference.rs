@@ -348,7 +348,7 @@ mod tests {
     #[test]
     fn mcp_reference_roles_follow_the_capability_table() {
         let r = reference();
-        let tool = |n: &str| {
+        let entry = |n: &str| {
             r["tools"]
                 .as_array()
                 .unwrap()
@@ -357,20 +357,20 @@ mod tests {
                 .cloned()
                 .unwrap()
         };
-        assert_eq!(tool("list_runs")["role"], "viewer");
-        assert_eq!(tool("list_runs")["access"], "read");
-        assert_eq!(tool("start_run")["role"], "member");
-        assert_eq!(tool("start_run")["access"], "act");
-        assert_eq!(tool("start_run")["scopes"], json!([WRITE_SCOPE]));
-        assert_eq!(tool("where_work_runs")["role"], "admin");
-        assert_eq!(tool("add_team_rules")["role"], "admin");
-        assert_eq!(tool("data_query")["role"], "admin");
-        assert_eq!(tool("knowledge_search")["role"], "member");
+        assert_eq!(entry("list_runs")["role"], "viewer");
+        assert_eq!(entry("list_runs")["access"], "read");
+        assert_eq!(entry("start_run")["role"], "member");
+        assert_eq!(entry("start_run")["access"], "act");
+        assert_eq!(entry("start_run")["scopes"], json!([WRITE_SCOPE]));
+        assert_eq!(entry("where_work_runs")["role"], "admin");
+        assert_eq!(entry("add_team_rules")["role"], "admin");
+        assert_eq!(entry("data_query")["role"], "admin");
+        assert_eq!(entry("knowledge_search")["role"], "member");
         // A security fix is an admin's, an alert's fix a member's.
-        assert_eq!(tool("start_fix")["role"], "member");
-        assert_eq!(tool("start_fix")["role_max"], "admin");
+        assert_eq!(entry("start_fix")["role"], "member");
+        assert_eq!(entry("start_fix")["role_max"], "admin");
         // Inputs come from the schema, with what is required.
-        let get = tool("get_run");
+        let get = entry("get_run");
         let id = get["inputs"]
             .as_array()
             .unwrap()
