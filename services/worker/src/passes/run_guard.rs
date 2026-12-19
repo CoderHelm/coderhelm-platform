@@ -58,7 +58,11 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 // ── Limits ─────────────────────────────────────────────────────────────────
 
 /// Proof-check fix rounds in one run, across all its steps.
-pub const MAX_PROOF_FIX_ROUNDS: u32 = 2;
+///
+/// One: a proof fix round that left gaps open is not followed by another of
+/// the same kind (each one re-reads the run's whole context); what is still
+/// open goes on the pull request.
+pub const MAX_PROOF_FIX_ROUNDS: u32 = 1;
 /// New-feature-rule fix rounds in one run, across all its steps.
 pub const MAX_RULES_FIX_ROUNDS: u32 = 2;
 /// Link and redirect fix rounds in one run, across all its steps.
@@ -1571,12 +1575,30 @@ pub struct CheckRecord {
     /// No more fixing: a round made no progress, or time ran out in one.
     #[serde(default)]
     pub stopped: bool,
+    /// A digest of what the change says it does (its plan, which the pull
+    /// request's description is written from) when the last check ran:
+    /// with the head, what decides whether the check runs again.
+    #[serde(default)]
+    pub desc: String,
 }
 
 impl CheckRecord {
     /// A check on this head has already run: its result stands.
     pub fn unchanged(&self, head: &str) -> bool {
         !head.is_empty() && self.head == head
+    }
+
+    /// A check on this head and this description has already run: its
+    /// result stands. A record from before the description was kept (no
+    /// digest) goes by its head alone.
+    pub fn unchanged_for(&self, head: &str, desc: &str) -> bool {
+        self.unchanged(head) && (self.desc.is_empty() || self.desc == desc)
+    }
+
+    /// A check ran on `head` with the description `desc`.
+    pub fn checked_for(&mut self, head: &str, desc: &str, open: usize) {
+        self.checked(head, open);
+        self.desc = desc.to_string();
     }
 
     /// A check ran. Same or more findings than before the fix round ends the

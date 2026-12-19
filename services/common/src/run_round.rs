@@ -73,6 +73,17 @@ pub const MAX_STEPS: u32 = 12;
 /// ran step after step, each re-running a browser suite the sandbox can't
 /// finish, before it stopped at a dead end.
 pub const REVIEW_FIX_MAX_STEPS: u32 = 3;
+/// The most invocations a CI fix round may use: the failing check names
+/// what to fix, and a step that doesn't move it is read as no progress
+/// ([`crate::round_step`]). A CI fix round once took four steps on one
+/// unchanged failing assertion, each rebuilding the sandbox and reading
+/// its whole context again.
+pub const CI_FIX_MAX_STEPS: u32 = 3;
+/// The most invocations a round on a check the sandbox can't run (a
+/// preview, a browser, a visual comparison, a content service's data) may
+/// use: one attempt, then the failing assertion goes to a person
+/// ([`crate::round_step::sandbox_reach`]).
+pub const CI_ONLY_MAX_STEPS: u32 = 1;
 /// Steps in a row that saved nothing new on the round's WIP branch: a
 /// round with this many is at a dead end and stops.
 pub const MAX_IDLE_STEPS: u32 = 2;
@@ -143,6 +154,7 @@ impl Kind {
     pub fn max_steps(self) -> u32 {
         match self {
             Kind::ReviewFix => REVIEW_FIX_MAX_STEPS,
+            Kind::CiFix => CI_FIX_MAX_STEPS,
             _ => MAX_STEPS,
         }
     }
@@ -247,6 +259,23 @@ pub struct Round {
     pub last_head: String,
     /// Steps in a row, up to now, that saved nothing new.
     pub idle: u32,
+    /// The failing set as the last step left it (or as CI reported it when
+    /// the round started): its assertions, one line each
+    /// ([`crate::round_step::failing_of`]). A CI fix step makes progress
+    /// only when this changes.
+    pub failing: String,
+    /// The findings still open, by file (`path:line`), for a round fixing
+    /// findings: a step makes progress when it closes one.
+    pub open: Vec<String>,
+    /// Why the sandbox can't run the failing check, when it can't
+    /// ([`crate::round_step::sandbox_reach`]): the round takes one step.
+    pub ci_only: String,
+    /// The compact account of the steps so far that seeds the next one
+    /// ([`crate::round_step::Checkpoint`]), instead of it reading the
+    /// branch, its history and the round's whole context again.
+    pub checkpoint: String,
+    /// What the last step changed, for the round's one status line.
+    pub last_progress: String,
 }
 
 /// The branch a round on `pr_branch` keeps its checkpoints on: a branch of
@@ -285,6 +314,12 @@ fn get_n(m: &HashMap<String, AttributeValue>, k: &str) -> u32 {
         .unwrap_or(0)
 }
 
+/// A round's instructions as the record keeps them (at most
+/// [`MAX_FEEDBACK_CHARS`]).
+pub fn cut_feedback(text: &str) -> String {
+    cut(text, MAX_FEEDBACK_CHARS)
+}
+
 /// `text` cut to at most `max` bytes at a character boundary.
 fn cut(text: &str, max: usize) -> String {
     crate::truncate_str(text, max).to_string()
@@ -314,6 +349,11 @@ impl Round {
             stalled: 0,
             last_head: String::new(),
             idle: 0,
+            failing: String::new(),
+            open: Vec::new(),
+            ci_only: String::new(),
+            checkpoint: String::new(),
+            last_progress: String::new(),
         }
     }
 
@@ -340,7 +380,17 @@ impl Round {
     /// Whether another invocation may continue this round: it is under its
     /// ceiling and its steps still save work.
     pub fn may_continue(&self) -> bool {
-        self.attempt < self.kind.max_steps() && self.idle < MAX_IDLE_STEPS
+        self.attempt < self.max_steps() && self.idle < MAX_IDLE_STEPS
+    }
+
+    /// The most invocations this round may use: its kind's, or one for a
+    /// check the sandbox can't run.
+    pub fn max_steps(&self) -> u32 {
+        if self.ci_only.trim().is_empty() {
+            self.kind.max_steps()
+        } else {
+            CI_ONLY_MAX_STEPS
+        }
     }
 
     /// This round after a step that ended with its WIP branch at `head`: a
@@ -374,6 +424,20 @@ impl Round {
             ("stalled".to_string(), n(self.stalled)),
             ("last_head".to_string(), s(&self.last_head)),
             ("idle".to_string(), n(self.idle)),
+            ("failing".to_string(), s(&cut(&self.failing, 4_000))),
+            (
+                "open".to_string(),
+                AttributeValue::L(self.open.iter().take(50).map(|f| s(f)).collect()),
+            ),
+            ("ci_only".to_string(), s(&cut(&self.ci_only, 500))),
+            (
+                "checkpoint".to_string(),
+                s(&cut(&self.checkpoint, crate::round_step::CHECKPOINT_CHARS)),
+            ),
+            (
+                "last_progress".to_string(),
+                s(&cut(&self.last_progress, 300)),
+            ),
         ]))
     }
 
@@ -401,6 +465,15 @@ impl Round {
             stalled: get_n(m, "stalled"),
             last_head: get_s(m, "last_head"),
             idle: get_n(m, "idle"),
+            failing: get_s(m, "failing"),
+            open: m
+                .get("open")
+                .and_then(|v| v.as_l().ok())
+                .map(|l| l.iter().filter_map(|f| f.as_s().ok().cloned()).collect())
+                .unwrap_or_default(),
+            ci_only: get_s(m, "ci_only"),
+            checkpoint: get_s(m, "checkpoint"),
+            last_progress: get_s(m, "last_progress"),
         })
     }
 
@@ -604,6 +677,14 @@ pub fn held_status_line(reason: &str) -> String {
 /// `owed` is what it was still to do, in a person's words ("" when the
 /// round didn't say).
 pub fn out_of_time(round: &Round, owed: &str) -> String {
+    // A round judged by its failing check or its findings ends with the
+    // one line that names what is still failing, for a person.
+    if let Some(line) = crate::round_step::hand_off_line(round) {
+        return match owed.trim() {
+            "" => line,
+            owed => format!("{line}; not done: {owed}"),
+        };
+    }
     let why = if round.idle >= MAX_IDLE_STEPS {
         format!(
             "the {} stopped at a dead end: its last {} steps saved no new work ({} steps in all)",
@@ -615,7 +696,7 @@ pub fn out_of_time(round: &Round, owed: &str) -> String {
         format!(
             "the {} used all {} steps a round may take",
             round.kind.label(),
-            round.kind.max_steps()
+            round.max_steps()
         )
     };
     match owed.trim() {
@@ -875,7 +956,7 @@ mod tests {
     fn a_round_continues_while_its_steps_make_progress() {
         // Every step saves new checkpoints: it goes on past three steps,
         // up to the ceiling.
-        let mut r = Round::start(Kind::CiFix, 1, "", "", true, now());
+        let mut r = Round::start(Kind::Feedback, 1, "", "", true, now());
         r.last_head = "h0".into();
         let mut continued = 0;
         while r.may_continue() {

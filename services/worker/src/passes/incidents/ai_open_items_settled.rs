@@ -335,7 +335,9 @@ fn a_check_refused_for_lack_of_time_is_owed_and_run_in_a_fresh_step() {
     let refused = &checks[checks
         .find("if !sandbox.has_time(self.deadline) {")
         .unwrap()..];
-    let refused = &refused[..refused.find("let changed: Vec<String>").unwrap()];
+    let refused = &refused[..refused
+        .find("let planned = match self.plan_checks()")
+        .unwrap()];
     assert!(refused.contains("refused_for_time = true"));
     assert!(refused.contains("in a fresh step"));
     assert!(!refused.contains("finalize your changes now"));

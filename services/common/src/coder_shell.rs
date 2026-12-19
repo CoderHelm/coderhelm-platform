@@ -1385,6 +1385,9 @@ pub fn classify(line: &str) -> Shell {
         if crate::browser_suite::runs_suite(&at, &c.text(false)) {
             return Shell::Refuse(browser_suite_refusal(&c.text(false)));
         }
+        if crate::browser_suite::installs_browser(&c.text(false)) {
+            return Shell::Refuse(browser_install_refusal(&c.text(false)));
+        }
     }
     // Filters at the very end are dropped: the output comes back cut to
     // its end anyway.
@@ -1435,6 +1438,17 @@ pub fn browser_suite_refusal(cmd: &str) -> String {
          it on the pull request and its result is read there. Run the package's type check and \
          lint (and its unit tests, if it has any) instead, and say in your summary that the \
          browser suite is CI's."
+    )
+}
+
+/// Why a browser install never runs from the shell: the browser suite it
+/// is for is CI's, the same as `run_checks` leaves it.
+pub fn browser_install_refusal(cmd: &str) -> String {
+    format!(
+        "`{cmd}` installs browsers for the end-to-end suite, which doesn't run in the sandbox: \
+         run_checks leaves that suite to CI, and its result is read on the pull request. Don't \
+         install browsers or run the suite here; fix what the failing assertion names and run \
+         the package's type check and unit tests instead."
     )
 }
 

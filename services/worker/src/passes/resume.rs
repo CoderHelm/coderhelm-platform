@@ -3380,6 +3380,15 @@ pub async fn run(
             review_feedback.is_empty(),
             chrono::Utc::now(),
         );
+        // What the round is judged by: the failing assertion CI reported,
+        // and whether the sandbox can run that check at all
+        // (`common::round_step`).
+        super::round_step::begin(
+            &mut ci_round,
+            &excerpt_line,
+            &failing_checks,
+            &format!("{excerpt_line}\n{failure_logs}"),
+        );
         let pr_ref = PrRef {
             owner: &repo_owner,
             repo: &repo_name,
@@ -3387,6 +3396,41 @@ pub async fn run(
             number: pr_number,
             url: &pr_url,
         };
+        // A check the sandbox can't run gets one attempt: one pushed fix
+        // that left it red hands its assertion to a person.
+        if !ci_round.ci_only.is_empty() && ledger.pushes(&failing_keys) >= 1 {
+            let mut spent = ci_round.clone();
+            spent.attempt = spent.max_steps();
+            let line = common::round_step::hand_off_line(&spent)
+                .unwrap_or_else(|| run_round::out_of_time(&spent, ""));
+            return hand_off_red_ci(
+                state,
+                &msg,
+                &ticket_msg,
+                &github,
+                &pr_ref,
+                &usage,
+                wall_clock_secs(created_at, &start),
+                &events,
+                super::GaveUp::Stalled,
+                &excerpt_line,
+                std::slice::from_ref(&line),
+                &line,
+            )
+            .await;
+        }
+        // The preview, for a check that runs on it: read once here, never
+        // probed from inside the step.
+        let preview = if ci_round.ci_only.is_empty() {
+            None
+        } else {
+            super::round_step::read_preview(state, &msg.team_id, &msg.run_id).await
+        };
+        if let Some(p) = &preview {
+            feedback = format!("{feedback}\n\n{}", p.line);
+            ci_round.feedback = run_round::cut_feedback(&feedback);
+            super::round_step::with_fact(&mut ci_round, &p.line);
+        }
         if !super::round::may_start(start, std::time::Instant::now()) {
             mark_events_processed(state, &msg.run_id, &events).await;
             park_round(
@@ -3458,7 +3502,8 @@ pub async fn run(
                         )
                         .await;
                     }
-                    implement::run(
+                    super::round_step::status(state, &msg.team_id, &msg.run_id, &ci_round).await;
+                    let step = implement::run(
                         state,
                         &ticket_msg,
                         &github,
@@ -3477,8 +3522,26 @@ pub async fn run(
                         // review comments ride along, the human's ask wins.
                         super::write_guard::RoundFor::CiFix
                             .unless_person(!review_feedback.is_empty()),
+                    );
+                    let step = super::round_step::with_preview(preview.clone(), step);
+                    let ran = super::round_step::leased(
+                        &msg.team_id,
+                        super::round::deadline(start),
+                        step,
                     )
-                    .await
+                    .await;
+                    // Every step writes its conversation, whatever came of it.
+                    if let Ok(r) = &ran {
+                        super::round_step::log_step(
+                            state,
+                            &msg.team_id,
+                            &msg.run_id,
+                            &ci_round,
+                            &r.conversation_log,
+                        )
+                        .await;
+                    }
+                    ran
                 }
                 Err(e) => Err(e),
             };
@@ -3503,9 +3566,11 @@ pub async fn run(
                         )
                         .await;
                         mark_events_processed(state, &msg.run_id, &events).await;
-                        // Progress is what its checkpoints saved: the round
-                        // goes on while its steps move the WIP branch.
-                        ci_round = ci_round.stepped(
+                        // Progress is what the round is for: a step that
+                        // left the same failing assertion made none, however
+                        // many files it wrote (`common::round_step`).
+                        ci_round = super::round_step::after_step(
+                            &ci_round,
                             &super::round::branch_head(
                                 &github,
                                 &repo_owner,
@@ -3513,6 +3578,7 @@ pub async fn run(
                                 &ci_round.wip_branch,
                             )
                             .await,
+                            &result,
                         );
                         if ci_round.may_continue() {
                             park_round(
@@ -3648,7 +3714,8 @@ pub async fn run(
                                     // Too little of this step left, not a
                                     // dead end: the fix goes on in a fresh
                                     // step, from its WIP branch.
-                                    ci_round = ci_round.stepped(&head);
+                                    ci_round =
+                                        super::round_step::after_step(&ci_round, &head, &result);
                                     if !held.stuck() && ci_round.may_continue() {
                                         ci_round.feedback =
                                             super::held_fix::held_first(&ci_round.feedback, &held);
@@ -3727,15 +3794,6 @@ pub async fn run(
                             super::round::Landed::Nothing => result.files_modified.clear(),
                             super::round::Landed::Refused(why) => break 'attempt Some(why),
                         }
-                        // What the fix read and tried, on the run page like every pass.
-                        super::write_conversation_log(
-                            state,
-                            &msg.team_id,
-                            &msg.run_id,
-                            &format!("ci_fix_{}_{attempt}", cycle + 1),
-                            &result.conversation_log,
-                        )
-                        .await;
                         save_fix_account(state, &msg.team_id, &msg.run_id, &result.evidence.notes)
                             .await;
                         if !result.files_modified.is_empty() {
@@ -5127,22 +5185,9 @@ async fn park_round(
 ) -> Result<RoundEnd, Box<dyn std::error::Error + Send + Sync>> {
     let parked = round.parked(next_attempt);
     super::round::record(state, &msg.team_id, &msg.run_id, &parked).await;
-    let note = if next_attempt {
-        format!(
-            "The {} (fix {}) used its time budget with work left; it continues from its checkpoint in a fresh step with its own budget (step {}; it goes on while its steps save work, up to {}).",
-            round.kind.label(),
-            round.number,
-            parked.attempt,
-            round.kind.max_steps()
-        )
-    } else {
-        format!(
-            "The {} (fix {}) starts in a fresh step so it gets its whole time budget.",
-            round.kind.label(),
-            round.number
-        )
-    };
-    super::add_progress_note(state, &msg.team_id, &msg.run_id, &note).await;
+    // One status line per round, rewritten in place as its steps go
+    // (`common::round_step::status`), never the same note appended each step.
+    super::round_step::status(state, &msg.team_id, &msg.run_id, &parked).await;
     let still_active = set_run_awaiting_ci(
         state,
         ctx.0,
@@ -5286,10 +5331,29 @@ async fn run_fix_round(
         round.last_head =
             super::round::branch_head(&ctx.github, pr.owner, pr.repo, &round.wip_branch).await;
     }
+    // What the round is judged by: the findings it is to close
+    // (`common::round_step`). A CI round's failing assertion came with it.
+    super::round_step::begin(&mut round, "", &[], "");
+    // The preview, for a check only it runs: read once before the step.
+    let preview = if round.ci_only.is_empty() {
+        None
+    } else {
+        super::round_step::read_preview(state, &msg.team_id, &msg.run_id).await
+    };
+    if let Some(p) = &preview {
+        super::round_step::with_fact(&mut round, &p.line);
+    }
     super::round::record(state, &msg.team_id, &msg.run_id, &round).await;
+    super::round_step::status(state, &msg.team_id, &msg.run_id, &round).await;
     super::update_pass(state, &msg.team_id, &msg.run_id, "implement").await?;
+    // A continuing step starts from the round's checkpoint, never by reading
+    // the branch, its history and the first step's logs again.
     let feedback = if round.attempt > 1 || continuing {
-        format!("{}\n\n{}", round.feedback, super::round::CONTINUING)
+        format!(
+            "{}\n\n{}",
+            super::round_step::brief(&round),
+            super::round::CONTINUING
+        )
     } else {
         round.feedback.clone()
     };
@@ -5303,7 +5367,8 @@ async fn run_fix_round(
     };
     let pass_start = std::time::Instant::now();
     let usage_before = ctx.usage.clone();
-    let result = implement::run(
+    let step_cache = FileCache::default();
+    let step = implement::run(
         state,
         &ctx.ticket_msg,
         &ctx.github,
@@ -5320,12 +5385,25 @@ async fn run_fix_round(
         },
         &ctx.provider,
         &mut ctx.usage,
-        &FileCache::default(),
+        &step_cache,
         Some(&msg.run_id),
         Some(super::round::deadline(*start)),
         super::write_guard::RoundFor::of_round(round.kind, round.scoped),
-    )
-    .await;
+    );
+    let step = super::round_step::with_preview(preview, step);
+    let result =
+        super::round_step::leased(&msg.team_id, super::round::deadline(*start), step).await;
+    // Every step writes its conversation, whatever came of it.
+    if let Ok(r) = &result {
+        super::round_step::log_step(
+            state,
+            &msg.team_id,
+            &msg.run_id,
+            &round,
+            &r.conversation_log,
+        )
+        .await;
+    }
     write_pass_trace(
         state,
         &msg.team_id,
@@ -5351,10 +5429,13 @@ async fn run_fix_round(
             // What it wrote and put back on purpose is settled: the next
             // step goes on from it instead of deciding it again.
             round.feedback = run_round::settled_first(&round.feedback, &r.conversation_log);
-            // Progress is what its checkpoints saved: the round goes on
-            // while its steps move the WIP branch, never for a fixed count.
-            round = round.stepped(
+            // Progress is what the round is for (`common::round_step`): a
+            // changed failing check, a closed finding, or for other rounds
+            // new work saved. Its checkpoint seeds the next step.
+            round = super::round_step::after_step(
+                &round,
                 &super::round::branch_head(&ctx.github, pr.owner, pr.repo, &round.wip_branch).await,
+                &r,
             );
             if round.may_continue() {
                 park_round(
@@ -5525,7 +5606,7 @@ async fn run_fix_round(
                         )
                         .await;
                         let held = hold_fix(state, msg, &hold, &r.evidence, &head).await;
-                        round = round.stepped(&head);
+                        round = super::round_step::after_step(&round, &head, &r);
                         if !held.stuck() && round.may_continue() {
                             round.feedback = super::held_fix::held_first(&round.feedback, &held);
                             super::add_progress_note(
@@ -6379,7 +6460,7 @@ const CONFLICT_RETRY_SECS: i32 = 60;
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum AfterRefused {
     /// Tried again in a fresh step, against the base's newest head.
-    Retry(run_round::Round),
+    Retry(Box<run_round::Round>),
     /// Both sides changed the same lines with incompatible intent and the
     /// model's merge was refused on both tries: one question, with the two
     /// versions in the pull request's comment.
@@ -6420,7 +6501,7 @@ pub(crate) fn after_refused(
 ) -> AfterRefused {
     let next = round.stepped(base_head).parked(true);
     if !refused.settled() && next.may_continue() {
-        return AfterRefused::Retry(next);
+        return AfterRefused::Retry(Box::new(next));
     }
     let why = common::truncate_str(&refused.why, 400);
     let own = if refused.settled() {
@@ -6525,7 +6606,7 @@ mod conflict_retry_tests {
         for head in heads.iter().cycle() {
             tries += 1;
             match after_refused(&r, refused, head, "main") {
-                AfterRefused::Retry(next) => r = next,
+                AfterRefused::Retry(next) => r = *next,
                 end => return (tries, end),
             }
         }

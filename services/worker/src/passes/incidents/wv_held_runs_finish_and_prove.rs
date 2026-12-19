@@ -82,10 +82,12 @@ fn gate(yaml: &str, path: &str) -> Option<WorkflowGate> {
     })
 }
 
-/// A made-up bookstore repository's review fix round: the code fix and its
+/// A made-up bookstore repository's feedback round: the code fix and its
 /// unit test take five steps, each running out of time, each saving a
 /// checkpoint. The round goes on past three steps, and everything it wrote
-/// reaches the pull request.
+/// reaches the pull request. (CI and review fix rounds take three steps at
+/// most, and progress there is a changed failing check or a closed finding:
+/// `common::round_step`.)
 #[test]
 fn a_fix_round_that_runs_out_of_time_three_times_finishes_from_its_checkpoints() {
     let work = [
@@ -96,7 +98,7 @@ fn a_fix_round_that_runs_out_of_time_three_times_finishes_from_its_checkpoints()
     ];
     let mut wip: Vec<&str> = Vec::new();
     let mut round = Round::start(
-        Kind::CiFix,
+        Kind::Feedback,
         2,
         "base0",
         "Keep the cart total current",
@@ -146,7 +148,7 @@ fn a_fix_round_that_runs_out_of_time_three_times_finishes_from_its_checkpoints()
     let resume = include_str!("../resume.rs");
     let fix = fn_src(resume, "async fn run_fix_round(");
     let step = fix
-        .find("round = round.stepped(")
+        .find("round = super::round_step::after_step(")
         .expect("progress counted");
     let cont = fix[step..]
         .find("if round.may_continue()")

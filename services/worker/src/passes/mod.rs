@@ -1639,6 +1639,7 @@ pub mod role_wait;
 pub(crate) mod round;
 pub(crate) mod round_agree;
 pub mod round_gate;
+pub(crate) mod round_step;
 pub mod run_ceiling;
 mod run_end;
 pub(crate) mod run_files;

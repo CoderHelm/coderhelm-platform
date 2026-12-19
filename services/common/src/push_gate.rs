@@ -664,6 +664,15 @@ impl FixLedger {
         }
     }
 
+    /// The most fixes pushed for any of `failing`.
+    pub fn pushes(&self, failing: &[String]) -> u32 {
+        failing
+            .iter()
+            .map(|t| self.0.get(t).copied().unwrap_or(0))
+            .max()
+            .unwrap_or(0)
+    }
+
     /// The first test still failing after [`MAX_FIXES_PER_TEST`] pushed
     /// fixes, when one is.
     pub fn stop(&self, failing: &[String]) -> Option<Stop> {

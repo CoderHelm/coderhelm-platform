@@ -1198,17 +1198,11 @@ Rules:
             let mut next = msg.clone();
             next.round_attempt = feedback_round.attempt;
             if send_delayed_feedback(state, &next, 5).await {
-                super::add_progress_note(
-                    state,
-                    &msg.team_id,
-                    &msg.run_id,
-                    &format!(
-                        "The feedback round used its time budget with work left; it continues from its checkpoint in a fresh step with its own budget (step {}; it goes on while its steps save work, up to {}).",
-                        feedback_round.attempt + 1,
-                        common::run_round::MAX_STEPS
-                    ),
-                )
-                .await;
+                // The round's one status line, rewritten in place for the
+                // step that comes next.
+                let mut shown = feedback_round.clone();
+                shown.attempt += 1;
+                super::round_step::status(state, &msg.team_id, &msg.run_id, &shown).await;
                 return Ok(());
             }
         }

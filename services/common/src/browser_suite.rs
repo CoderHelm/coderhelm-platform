@@ -278,6 +278,23 @@ const PACKAGE_FLAGS: &[&str] = &[
     "--workspace",
 ];
 
+/// Whether a command installs a browser runner's browsers (`playwright
+/// install`, `npx playwright install --with-deps chromium`, `cypress
+/// install`): only a browser suite needs them, and that suite is CI's. A CI
+/// fix round once ran the install from its shell after the sandbox's own
+/// checks had left the browser suite to CI, and spent its step on it.
+pub fn installs_browser(cmd: &str) -> bool {
+    let low = cmd.to_ascii_lowercase();
+    let toks: Vec<&str> = low.split_whitespace().collect();
+    let base = |t: &str| t.rsplit('/').next().unwrap_or(t).to_string();
+    toks.iter().enumerate().any(|(i, t)| {
+        ["playwright", "cypress"].contains(&base(t).as_str())
+            && toks
+                .get(i + 1)
+                .is_some_and(|n| *n == "install" || *n == "install-deps")
+    })
+}
+
 /// Whether one shell command, run in `dir` (from the repository root, ""
 /// for the root), runs a browser suite: a browser runner (`playwright
 /// test`, `npx cypress run`), a script whose name says end-to-end (`pnpm
@@ -344,6 +361,26 @@ pub fn runs_suite(dir: &str, cmd: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_browser_install_is_known_however_the_command_names_it() {
+        for cmd in [
+            "pnpm exec playwright install",
+            "npx playwright install --with-deps chromium",
+            "npx --no-install playwright install chromium",
+            "./node_modules/.bin/playwright install-deps",
+            "yarn cypress install",
+        ] {
+            assert!(installs_browser(cmd), "{cmd}");
+        }
+        for cmd in [
+            "pnpm test",
+            "npx playwright --version",
+            "npm install playwright",
+        ] {
+            assert!(!installs_browser(cmd), "{cmd}");
+        }
+    }
 
     #[test]
     fn a_browser_suite_is_known_however_the_command_names_it() {
