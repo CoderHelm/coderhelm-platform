@@ -1531,6 +1531,13 @@ async fn handle_issue_comment(
             )
             .await;
 
+            // The comment is part of the run's conversation too, beside
+            // what people said on the run page, the CLI or their editor.
+            if ask.is_some() {
+                super::run_messages::keep_pr_comment(state, team_id, &run_id, commenter, body)
+                    .await;
+            }
+
             info!(pr_number, commenter, "PR comment: feedback queue");
             let message = WorkerMessage::Feedback(FeedbackMessage {
                 team_id: team_id.to_string(),

@@ -43,6 +43,8 @@
 //!   already allow, put to the person.
 //! - [`handed`]: taking a run over on the person's machine, and giving it
 //!   back.
+//! - [`steer`]: talking to a run from the terminal, and a run on this
+//!   machine hearing what people tell it.
 //! - [`plan_here`]: planning on the person's machine, its folder, and the
 //!   models a local round runs on.
 
@@ -69,6 +71,7 @@ pub mod run;
 pub mod scan;
 pub mod services;
 pub mod setup;
+pub mod steer;
 pub mod summary;
 pub mod team_work;
 pub mod upload;

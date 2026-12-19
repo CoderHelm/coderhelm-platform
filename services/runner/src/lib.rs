@@ -50,6 +50,8 @@ pub mod services;
 pub mod setup;
 pub mod setup_steps;
 pub mod sqlcheck;
+pub mod steer_cli;
+pub mod steer_io;
 pub mod stream;
 pub mod suggest;
 pub mod term;
