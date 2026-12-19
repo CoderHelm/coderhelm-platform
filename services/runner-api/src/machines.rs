@@ -507,6 +507,9 @@ pub enum MachineNoteKind {
     CommitsUnsigned,
     /// The Mac stays awake while a run goes (on power).
     KeptAwake,
+    /// A check the runner couldn't make (`crate::unchecked`): the server
+    /// writes its words from the runner's `unchecked` list.
+    Unchecked,
 }
 
 impl MachineNote {
@@ -574,6 +577,11 @@ impl MachineNote {
                 "This Mac stays awake while a run goes, when it's plugged in.".into(),
                 "A closed lid still sleeps most Macs; the run picks up when it wakes.",
                 false,
+            ),
+            K::Unchecked => (
+                format!("CoderHelm couldn't check {}.", if d.is_empty() { "something on this machine" } else { d.as_str() }),
+                "CoderHelm checks again within 10 minutes.",
+                true,
             ),
         };
         self.line = line;

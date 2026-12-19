@@ -65,16 +65,46 @@ pub struct Entry {
 }
 
 fn read_json(p: &Path, max: u64) -> Value {
+    let label = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let (v, why) = read_json_why(p, max);
+    crate::unknown::set(crate::unknown::Check::McpServers, &label, why.as_deref());
+    v
+}
+
+/// A Claude settings file, and why it couldn't be read when it is there
+/// and doesn't read. Missing is a real "none". Claude Code rewrites
+/// `~/.claude.json` often, so one that doesn't parse is read again a few
+/// times before its servers count as unreadable (never as "none").
+pub fn read_json_why(p: &Path, max: u64) -> (Value, Option<String>) {
     let Ok(m) = std::fs::symlink_metadata(p) else {
-        return Value::Null;
+        return (Value::Null, None);
     };
-    if !m.is_file() || m.len() > max {
-        return Value::Null;
+    if !m.is_file() {
+        return (Value::Null, None);
     }
-    std::fs::read_to_string(p)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or(Value::Null)
+    if m.len() > max {
+        return (
+            Value::Null,
+            Some(format!("it is over {} MB, too big to read", max >> 20)),
+        );
+    }
+    let mut why = String::new();
+    for i in 0..5 {
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        match std::fs::read_to_string(p) {
+            Ok(t) => match serde_json::from_str(&t) {
+                Ok(v) => return (v, None),
+                Err(e) => why = format!("it doesn't read as JSON ({e})"),
+            },
+            Err(e) => why = format!("it can't be opened ({e})"),
+        }
+    }
+    (Value::Null, Some(why))
 }
 
 /// The person's `~/.claude.json`.
@@ -921,6 +951,24 @@ pub fn settings_cmd(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_claude_json_that_doesnt_read_is_unchecked_not_empty() {
+        let d = std::env::temp_dir().join(format!("chr-mcpj-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join(".claude.json");
+        // Missing: a real "no servers".
+        assert_eq!(read_json_why(&p, 1 << 20), (Value::Null, None));
+        // Cut short (Claude Code mid-write): no servers, and why.
+        std::fs::write(&p, r#"{"mcpServers": {"tracker": {"command": "#).unwrap();
+        let (v, why) = read_json_why(&p, 1 << 20);
+        assert_eq!(v, Value::Null);
+        assert!(why.unwrap().contains("doesn't read as JSON"));
+        std::fs::write(&p, r#"{"mcpServers": {}}"#).unwrap();
+        assert!(read_json_why(&p, 1 << 20).1.is_none());
+        assert!(read_json_why(&p, 4).1.unwrap().contains("too big"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     struct Tmp(PathBuf);
     impl Drop for Tmp {

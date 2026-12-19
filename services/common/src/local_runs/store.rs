@@ -436,9 +436,7 @@ impl Tables {
             .send()
             .await
             .map_err(err)?;
-        Ok(r.item()
-            .and_then(|i| serde_json::from_str(&gs(i, "data")).ok())
-            .unwrap_or_default())
+        settings_from(r.item())
     }
 
     /// Save, only over the version read (`expect`); the saved one is
@@ -1424,5 +1422,38 @@ impl RunRecord {
             team_by: gs(i, "team_by"),
             team_by_id: gs(i, "team_by_id"),
         }
+    }
+}
+
+/// A person's saved settings: none saved reads as the defaults; a saved
+/// record that doesn't read is an error, never "everything off" (a default
+/// here turns team work, MCP servers and allowed commands off and a later
+/// save writes that over the person's choices).
+pub(crate) fn settings_from(
+    item: Option<&Item>,
+) -> Result<runner_api::machines::PersonSettings, String> {
+    let Some(i) = item else {
+        return Ok(Default::default());
+    };
+    let data = gs(i, "data");
+    if data.is_empty() {
+        return Ok(Default::default());
+    }
+    serde_json::from_str(&data).map_err(|e| format!("saved settings don't read: {e}"))
+}
+
+#[cfg(test)]
+mod settings_read {
+    use super::*;
+
+    #[test]
+    fn saved_settings_that_dont_read_are_an_error_not_defaults() {
+        assert_eq!(settings_from(None).unwrap(), Default::default());
+        let mut i: Item = HashMap::new();
+        i.insert("data".into(), AttributeValue::S("{\"team_work\": ".into()));
+        let e = settings_from(Some(&i)).unwrap_err();
+        assert!(e.contains("saved settings don't read"), "{e}");
+        i.insert("data".into(), AttributeValue::S("{}".into()));
+        assert_eq!(settings_from(Some(&i)).unwrap(), Default::default());
     }
 }

@@ -1343,7 +1343,10 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 return None;
             }
             disk_checked = Instant::now();
-            disk_low_midrun(crate::preflight::disk_free_mb(&home::root()))
+            // A disk that doesn't say how full it is never stops a run.
+            crate::preflight::try_disk_free_mb(&home::root())
+                .ok()
+                .and_then(disk_low_midrun)
         });
         if let Some(e) = lim {
             kill_group(&mut child);

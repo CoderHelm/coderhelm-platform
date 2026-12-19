@@ -32,6 +32,64 @@ pub fn root() -> PathBuf {
     user_home().join(".coderhelm")
 }
 
+/// The OS user's own home folder, from the user database (not `HOME`).
+pub fn passwd_home() -> Option<PathBuf> {
+    // SAFETY: getpwuid returns a pointer into static storage or null; the
+    // directory string is copied out at once.
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if pw.is_null() || (*pw).pw_dir.is_null() {
+            return None;
+        }
+        let dir = std::ffi::CStr::from_ptr((*pw).pw_dir);
+        Some(PathBuf::from(dir.to_string_lossy().to_string()))
+    }
+}
+
+fn under(p: &Path, dir: &Path) -> bool {
+    let canon = |x: &Path| fs::canonicalize(x).unwrap_or_else(|_| x.to_path_buf());
+    p.starts_with(dir) || canon(p).starts_with(canon(dir))
+}
+
+/// Development builds and tests never delete or replace what belongs to
+/// the person's real install: `what` is refused when the runner's root is
+/// in the real home folder (outside the temp folder), unless
+/// `CODERHELM_ALLOW_REAL_HOME=1`. In a test it panics. Release builds pass.
+pub fn guard_dev(what: &str, root_only: bool) -> Result<(), String> {
+    let dev = cfg!(test) || cfg!(debug_assertions);
+    if !dev || std::env::var("CODERHELM_ALLOW_REAL_HOME").as_deref() == Ok("1") {
+        return Ok(());
+    }
+    let r = root();
+    let temp = [
+        std::env::temp_dir(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/private/tmp"),
+        PathBuf::from("/var/folders"),
+        PathBuf::from("/private/var/folders"),
+    ];
+    let in_temp = temp.iter().any(|t| under(&r, t));
+    let real = passwd_home().is_some_and(|h| under(&r, &h));
+    // The service is one per user: any development build is refused unless
+    // its root is a temp folder.
+    let refused = if root_only {
+        real && !in_temp
+    } else {
+        !in_temp
+    };
+    if !refused {
+        return Ok(());
+    }
+    let msg = format!(
+        "{what} refused in a development build: {} isn't a throwaway folder. Use a temp HOME, or set CODERHELM_ALLOW_REAL_HOME=1",
+        r.display()
+    );
+    if cfg!(test) {
+        panic!("{msg}");
+    }
+    Err(msg)
+}
+
 /// The OS user's home folder.
 pub fn user_home() -> PathBuf {
     std::env::var_os("HOME")
@@ -185,16 +243,38 @@ pub struct Config {
 }
 
 impl Config {
+    /// The settings, or empty ones when they can't be read. A gate (the
+    /// daemon's "enrolled", `coderhelm status`) uses [`Config::try_load`]:
+    /// an unreadable file isn't "not set up".
     pub fn load() -> Config {
-        fs::read(config_file())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        Config::try_load().unwrap_or_default()
     }
 
+    /// The settings: empty when there is no file yet, or why the file that
+    /// is there can't be read.
+    pub fn try_load() -> Result<Config, String> {
+        match fs::read(config_file()) {
+            Ok(b) => serde_json::from_slice(&b)
+                .map_err(|e| format!("its settings file doesn't read as settings ({e})")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(format!("its settings file can't be opened ({e})")),
+        }
+    }
+
+    /// Writes the settings. Never over a file that is there but can't be
+    /// read: an unreadable one is kept as `config.json.unreadable` first,
+    /// and one that can't be opened at all isn't written over.
     pub fn save(&self) -> io::Result<()> {
+        let p = config_file();
+        match fs::read(&p) {
+            Ok(b) if serde_json::from_slice::<Config>(&b).is_err() => {
+                fs::rename(&p, p.with_extension("json.unreadable"))?;
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         let b = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
-        write_private(&config_file(), &b)
+        write_private(&p, &b)
     }
 
     pub fn server(&self) -> String {
@@ -287,5 +367,30 @@ mod tests {
         let m = fs::metadata(config_file()).unwrap();
         assert_eq!(m.permissions().mode() & 0o777, 0o600);
         assert_eq!(Config::load().shown_notices, vec!["n1".to_string()]);
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_is_not_empty_settings() {
+        let _h = testenv::home("cfgbad");
+        ensure().unwrap();
+        // No file yet: empty settings, no error.
+        assert_eq!(Config::try_load().unwrap(), Config::default());
+        let good = Config {
+            device_id: "dev_maple".into(),
+            team_id: "team_cedar".into(),
+            ..Default::default()
+        };
+        good.save().unwrap();
+        // Cut short mid-write by another tool: not "not set up".
+        let text = fs::read_to_string(config_file()).unwrap();
+        fs::write(config_file(), &text[..text.len() / 2]).unwrap();
+        let e = Config::try_load().unwrap_err();
+        assert!(e.contains("doesn't read as settings"), "{e}");
+        // A save over it keeps the unreadable file for the person.
+        let mut c = Config::load();
+        c.highest_version = "0.9.0".into();
+        c.save().unwrap();
+        let kept = config_file().with_extension("json.unreadable");
+        assert_eq!(fs::read_to_string(kept).unwrap(), &text[..text.len() / 2]);
     }
 }
