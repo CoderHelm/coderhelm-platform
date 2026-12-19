@@ -508,6 +508,11 @@ pub enum EditOp {
         to: Option<String>,
         #[serde(default)]
         how: Option<RunWhere>,
+        /// A run going on a machine, for an item that now goes to the
+        /// cloud, moves at once instead of finishing there
+        /// (`POST /api/voyages/{id}/handover` says which can).
+        #[serde(default)]
+        move_now: bool,
     },
     Update {
         item: String,
@@ -1384,6 +1389,92 @@ pub async fn update_settings(
 ) -> Res<Voyage> {
     claims.require_role(1)?;
     crate::voyage_api::update_settings(&state, &claims, &voyage_id, body).await
+}
+
+fn refusal_response(r: crate::voyage_api::hands::Refusal) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let code = match r.0 {
+        StatusCode::FORBIDDEN => "forbidden",
+        StatusCode::NOT_FOUND => "not_found",
+        StatusCode::CONFLICT => "conflict",
+        _ => "bad_request",
+    };
+    (r.0, Json(serde_json::json!({ "error": r.1, "code": code }))).into_response()
+}
+
+fn hands_answer<T: Serialize>(
+    r: Result<Json<T>, crate::voyage_api::hands::Refusal>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match r {
+        Ok(j) => j.into_response(),
+        Err(e) => refusal_response(e),
+    }
+}
+
+/// PUT /api/voyages/:voyage_id/owner
+#[utoipa::path(put, path = "/api/voyages/{voyage_id}/owner", tag = "Voyages", operation_id = "changeVoyageOwner",
+    summary = "Change who owns a voyage",
+    description = "The owner answers for the voyage: its needs-you lines and the digest go to them, and their own machine counts as theirs for its items. The owner, or someone who may run voyages (`voyages.autorun`), can change it, to any member who isn't read-only. Logged as a decision and in the team's audit log.",
+    params(("voyage_id" = String, Path, description = "The voyage id.")),
+    request_body = crate::voyage_api::hands::OwnerChange,
+    responses((status = 200, description = "The voyage.", body = Voyage),
+        (status = 400, description = "Not a member, read-only, already the owner, or the voyage is finished.", body = crate::openapi::ErrorBody),
+        (status = 403, description = "Not the owner and may not run voyages.", body = crate::openapi::ErrorBody)),
+    security(("api_key" = ["plans"])))]
+pub async fn change_owner(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Path(voyage_id): Path<String>,
+    Json(body): Json<crate::voyage_api::hands::OwnerChange>,
+) -> axum::response::Response {
+    if let Err(c) = claims.require_role(1) {
+        return refusal_response((c, "Your role can't do that.".into()));
+    }
+    hands_answer(crate::voyage_api::hands::change_owner(&state, &claims, &voyage_id, body).await)
+}
+
+/// PUT /api/voyages/:voyage_id/run-on
+#[utoipa::path(put, path = "/api/voyages/{voyage_id}/run-on", tag = "Voyages", operation_id = "setVoyageRunOn",
+    summary = "Choose where a voyage's items run",
+    description = "\"Run on\" for the voyage (with no `items`: the default for every item without its own) or for the named items: `default` (the team's \"Where work runs\" row; for an item, the voyage's choice), `cloud`, or `machine:<device id>`. A machine is checked as every \"Run on\" is: only an admin or the machine's owner may pick it, and its owner must allow voyage items there (the Run on menu lists the places). When the run is handed off, the machine is checked again and an offline, paused or busy machine sends it to the cloud with why. With `move_now`, runs going on a machine for items that now go to the cloud move at once instead of finishing there.",
+    params(("voyage_id" = String, Path, description = "The voyage id.")),
+    request_body = crate::voyage_api::hands::RunOnChange,
+    responses((status = 200, description = "The voyage.", body = Voyage),
+        (status = 400, description = "Not a place it can run, a finished item, or no such item.", body = crate::openapi::ErrorBody),
+        (status = 403, description = "Only an admin or the machine's owner can pick a machine.", body = crate::openapi::ErrorBody)),
+    security(("api_key" = ["plans"])))]
+pub async fn set_run_on(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Path(voyage_id): Path<String>,
+    Json(body): Json<crate::voyage_api::hands::RunOnChange>,
+) -> axum::response::Response {
+    if let Err(c) = claims.require_role(1) {
+        return refusal_response((c, "Your role can't do that.".into()));
+    }
+    hands_answer(crate::voyage_api::hands::set_run_on(&state, &claims, &voyage_id, body).await)
+}
+
+/// POST /api/voyages/:voyage_id/handover
+#[utoipa::path(post, path = "/api/voyages/{voyage_id}/handover", tag = "Voyages", operation_id = "previewVoyageHandover",
+    summary = "What a change of hands does to runs going now",
+    description = "Before giving items to someone (`to`, `how`, as the `assign` edit) or moving where they run (`where`, as `run-on`): for each item, whether a run is going and where, and what happens if you confirm. A run finishes where it is and the next round follows the change; a run on a machine for an item that now goes to the cloud can move now instead (`move_now`). Changes nothing.",
+    params(("voyage_id" = String, Path, description = "The voyage id.")),
+    request_body = crate::voyage_api::hands::HandoverAsk,
+    responses((status = 200, description = "What happens to each item's run.", body = crate::voyage_api::hands::HandoverPreview),
+        (status = 400, description = "No such item or person, or not a place it can run.", body = crate::openapi::ErrorBody)),
+    security(("api_key" = ["plans"])))]
+pub async fn preview_handover(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Path(voyage_id): Path<String>,
+    Json(body): Json<crate::voyage_api::hands::HandoverAsk>,
+) -> axum::response::Response {
+    if let Err(c) = claims.require_role(1) {
+        return refusal_response((c, "Your role can't do that.".into()));
+    }
+    hands_answer(crate::voyage_api::hands::handover(&state, &claims, &voyage_id, body).await)
 }
 
 /// POST /api/voyages/:voyage_id/tracker

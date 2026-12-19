@@ -8,6 +8,7 @@ pub mod edits;
 pub mod epic_discover;
 pub mod epic_sync;
 pub mod from_plan;
+pub mod hands;
 pub mod intake;
 pub mod run;
 pub mod tickets;
@@ -992,6 +993,25 @@ pub async fn edit(
         }
         log(state, claims, voyage_id, kind, text, affects).await;
     }
+    // Runs going on a machine for items now given to the cloud, when the
+    // person chose to move them at once (the handover preview said which).
+    let mut moving = Vec::new();
+    for op in &ops {
+        if let EditOp::Assign {
+            items,
+            how: Some(RunWhere::Cloud),
+            move_now: true,
+            ..
+        } = op
+        {
+            if let Ok(ks) = hands::targets(&before, items) {
+                moving.extend(hands::moving_now(&before, &ks, true));
+            }
+        }
+    }
+    if !moving.is_empty() {
+        run::move_to_cloud_now(state, &claims.team_id, voyage_id, &moving).await;
+    }
     let voyage = view(state, claims, voyage_id).await?;
     Ok(Json(EditResult {
         voyage,
@@ -1083,6 +1103,10 @@ pub async fn update_settings(
     if !edits::planning(old.state) {
         next.tracker = old.settings.tracker.clone();
     }
+    // "Run on" changes only through `PUT /run-on`, where a machine is
+    // checked against its owner's consent.
+    next.run_on = old.settings.run_on.clone();
+    next.run_on_label = old.settings.run_on_label.clone();
     let changes = settings_changes(&old.settings, &next);
     let saved = next.clone();
     store::patch(&s, &claims.team_id, voyage_id, |v| {
