@@ -14,6 +14,17 @@ fn main() {
         eprintln!("Run CoderHelm as your own user, not root.");
         std::process::exit(1);
     }
+    // The login item's PATH was fixed at setup: add the tool folders that
+    // exist now, before any thread starts, so a tool the terminal finds
+    // isn't "missing" in the background (or in `coderhelm fix`).
+    let path = std::env::var("PATH").unwrap_or_default();
+    let wide =
+        coderhelm_runner::unknown::widened_path(&path, &coderhelm_runner::home::user_home(), |p| {
+            p.exists()
+        });
+    if wide != path {
+        std::env::set_var("PATH", &wide);
+    }
     let code = match cmd {
         "" => coderhelm_runner::repos_cli::bare(),
         "setup" => cli::setup(rest),
@@ -32,6 +43,10 @@ fn main() {
         "start" => cli::start(rest),
         "takeover" => coderhelm_runner::handover::cmd_takeover(rest),
         "giveback" | "give-back" => coderhelm_runner::handover::cmd_giveback(rest),
+        "move" => coderhelm_runner::moves::cmd_move(rest),
+        "run" if rest.first().map(String::as_str) == Some("move") => {
+            coderhelm_runner::moves::cmd_move(&rest[1..])
+        }
         "logs" => match rest.first().filter(|a| !a.starts_with('-')) {
             Some(key) => runs::cmd_logs(key, &rest[1..]),
             None => cli::logs(),

@@ -48,6 +48,7 @@ Runs
   coderhelm start <ticket> --from-here   start it from your branch and uncommitted changes here
   coderhelm takeover <ticket>   take your run over: its copy opens here, Claude resumes there
   coderhelm giveback <ticket>   give it back: your changes go back and CoderHelm goes on
+  coderhelm move <ticket> [--to here|mine|cloud|<machine>]   move a run before its coding starts
   coderhelm logs <ticket> [-f] [--full]   one run's log (followed while it runs)
   coderhelm watch               every run here, live
   coderhelm logs                the runner's own log
@@ -362,6 +363,11 @@ pub fn setup(args: &[String]) -> i32 {
     if cfg.machine_name.is_empty() {
         cfg.machine_name = machine_name();
     }
+    // The person's own Claude Code folder, as this terminal has it: the
+    // background service reads their MCP servers, plugins and settings
+    // from it later without the shell's environment.
+    cfg.claude_config_dir =
+        home::PersonClaude::to_record(std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref());
     if let Err(e) = cfg.save() {
         eprintln!("Can't write {}: {e}", home::config_file().display());
         return 1;
@@ -373,7 +379,18 @@ pub fn setup(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if !cfg.enrolled() || keystore::get(keystore::REFRESH).is_none() {
+    // A keychain that can't be read isn't "no sign-in": connecting again
+    // would make a second machine.
+    let signed_in = match keystore::try_get(keystore::REFRESH) {
+        Ok(rt) => rt.is_some(),
+        Err(why) => {
+            eprintln!(
+                "CoderHelm couldn't read its sign-in from your keychain: {why}. Unlock the keychain and run coderhelm setup again."
+            );
+            return 1;
+        }
+    };
+    if !cfg.enrolled() || !signed_in {
         if let Err(e) = connect(&api, &mut cfg) {
             eprintln!("{e}");
             return 1;
@@ -429,7 +446,13 @@ pub fn setup(args: &[String]) -> i32 {
         .map(|d| d.choices.repos.clone())
         .unwrap_or_else(|| cfg.repos.clone());
     println!();
-    let tools = preflight::toolchain();
+    let mut tools = preflight::toolchain();
+    // A tool that gave no answer isn't "needs": it is said below.
+    tools.extend(
+        preflight::unchecked_tools()
+            .into_iter()
+            .map(|t| (t, String::new())),
+    );
     for r in &repos {
         match preflight::repo_tool_missing(&home::clone_dir(r), &tools) {
             Some(t) => println!("Checking {r}... needs {t}."),
@@ -439,6 +462,9 @@ pub fn setup(args: &[String]) -> i32 {
     let p = preflight::check(&TeamState::default(), &repos);
     for code in &p.readiness {
         println!("{} Fix: {}", code.line(), preflight::fix_line(*code));
+    }
+    for l in crate::unknown::lines(&p.unchecked) {
+        println!("Couldn't check: {l}");
     }
     crate::completion::install();
 
@@ -526,7 +552,16 @@ fn first_report(since: &str, limit: Duration) -> Option<daemon::Status> {
 pub fn status() -> i32 {
     // Fixed first, said last: the first line stays the machine's state.
     let fixed = heal_path("status");
-    let cfg = home::Config::load();
+    let cfg = match home::Config::try_load() {
+        Ok(c) => c,
+        Err(why) => {
+            // Not "not set up": the file is there and didn't read.
+            println!(
+                "CoderHelm couldn't read its settings: {why}. A running CoderHelm keeps the settings it last read. To write them again: coderhelm setup"
+            );
+            return 1;
+        }
+    };
     if !cfg.enrolled() {
         println!("Not set up. Run: coderhelm setup");
         for l in &fixed {
@@ -543,11 +578,17 @@ pub fn status() -> i32 {
     }
     println!("Machine: {} · {}", cfg.machine_name, cfg.team_name);
     if let Some(bin) = claude::bin() {
-        let a = claude::auth_status(&bin, Some(&home::claude_dir()));
-        if a.signed_in {
-            println!("Claude: runs use {}", plan_words(&a));
-        } else {
-            println!("Claude: signed out for runs. Run: coderhelm claude-login");
+        match claude::try_auth_status(&bin, Some(&home::claude_dir())) {
+            Ok(a) if a.signed_in => println!("Claude: runs use {}", plan_words(&a)),
+            Ok(_) => println!("Claude: signed out for runs. Run: coderhelm claude-login"),
+            Err(why) => println!(
+                "Claude: couldn't check the sign-in for runs ({why}). Try again, or run: claude auth status"
+            ),
+        }
+    }
+    if let Some(s) = &s {
+        for l in crate::unknown::lines(&s.unchecked) {
+            println!("Couldn't check: {l}");
         }
     }
     if let Some(s) = s {
@@ -727,6 +768,11 @@ pub fn fix() -> i32 {
         .map(|s| s.team_state)
         .unwrap_or_default();
     let p = preflight::check(&team, &cfg.repos);
+    // Checks that couldn't be made are said apart from problems: they
+    // aren't a "no", and they hold nothing back.
+    for l in crate::unknown::lines(&p.unchecked) {
+        println!("Couldn't check: {l}");
+    }
     for code in &p.readiness {
         if v.readiness != Some(*code) {
             println!("{} Fix: {}", code.line(), preflight::fix_line(*code));
@@ -751,8 +797,15 @@ pub fn fix() -> i32 {
     for r in p.repos.iter().filter(|r| !r.ready) {
         println!("{} needs {}.", r.repo, r.tool);
     }
-    if v.state == runner_api::verdict::VerdictState::Ready && p.readiness.is_empty() {
-        println!("Nothing to fix.");
+    if v.state == runner_api::verdict::VerdictState::Ready
+        && p.readiness.is_empty()
+        && p.repos.iter().all(|r| r.ready)
+    {
+        if p.unchecked.is_empty() {
+            println!("Nothing to fix.");
+        } else {
+            println!("Nothing else to fix.");
+        }
     }
     0
 }
@@ -821,6 +874,12 @@ fn remove_path_lines() {
 }
 
 pub fn uninstall() -> i32 {
+    // A development build never uninstalls the person's real CoderHelm
+    // (its folder, login item, PATH lines): only a throwaway home.
+    if let Err(why) = home::guard_dev("coderhelm uninstall", true) {
+        eprintln!("{why}.");
+        return 1;
+    }
     unit::uninstall();
     if let Some(place) = crate::onpath::Place::here() {
         for l in crate::onpath::remove_links(&place) {

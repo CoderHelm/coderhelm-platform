@@ -141,6 +141,11 @@ pub struct PollRequest {
     /// macOS may show), kinds and short details only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<crate::machines::MachineNote>,
+    /// Checks the runner couldn't make (a probe that didn't start, hung or
+    /// answered nothing readable), each with why. Never a readiness code:
+    /// shown on Your machine as "couldn't check".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<crate::unchecked::Unchecked>,
 }
 
 /// Work offered to this machine. Claim it within `expires_at`

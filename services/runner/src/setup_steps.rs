@@ -341,7 +341,12 @@ fn mcp_step(ui: &mut Ui, rows: &mut [McpRow], mac: &str) -> Answer<()> {
     let opts: Vec<Opt> = rows
         .iter()
         .map(|r| {
-            let o = Opt::new(&r.name).hint(&r.why);
+            let hint = if r.scope.is_empty() {
+                r.why.clone()
+            } else {
+                format!("{}: {}", r.scope, r.why)
+            };
+            let o = Opt::new(&r.name).hint(&hint);
             if r.locked {
                 o.locked(&r.why)
             } else {
@@ -866,6 +871,7 @@ mod tests {
                 was: true,
                 why: "all 4 tools are marked read only".into(),
                 locked: false,
+                scope: "yours".into(),
             },
             McpRow {
                 name: "orders-db".into(),
@@ -873,6 +879,7 @@ mod tests {
                 was: false,
                 why: "your team allows only aws-readonly".into(),
                 locked: true,
+                scope: "yours".into(),
             },
         ];
         let mut script = Script::keys(&[Space, Down, Space, Enter]);
@@ -889,6 +896,85 @@ mod tests {
             out.contains("orders-db: your team allows only aws-readonly."),
             "{out}"
         );
+    }
+
+    #[test]
+    fn the_mcp_step_lists_every_server_in_the_claude_config_dir_with_its_scope() {
+        use runner_api::own_mcp::OwnMcpPolicy;
+        use serde_json::json;
+        let _h = crate::home::testenv::home("setup_steps_mcp_dir");
+        let root = std::env::temp_dir().join(format!(
+            "ch-mcp-step-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let put = |p: &std::path::Path, v: serde_json::Value| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, v.to_string()).unwrap();
+        };
+        let home = root.join("home");
+        let dir = home.join("profiles/work");
+        let clone = home.join("code/checkout");
+        put(
+            &home.join(".claude.json"),
+            json!({"mcpServers": {"default-only": {"command": "x"}}}),
+        );
+        put(
+            &dir.join(".claude.json"),
+            json!({"mcpServers": {"issue-tracker": {"command": "tracker-mcp"}},
+                "projects": {clone.to_string_lossy(): {
+                    "mcpServers": {"checkout-notes": {"command": "notes-mcp"}},
+                    "enabledMcpjsonServers": ["design-tokens"]}}}),
+        );
+        put(
+            &clone.join(".mcp.json"),
+            json!({"mcpServers": {"design-tokens": {"command": "tokens-mcp"},
+                "preview": {"command": "preview-mcp"}}}),
+        );
+        put(
+            &dir.join("settings.json"),
+            json!({"enabledPlugins": {"stack-kit@larkspur-tools": true}}),
+        );
+        put(
+            &dir.join("plugins/cache/larkspur-tools/stack-kit/1.0.0/.mcp.json"),
+            json!({"mcpServers": {"stacks": {"command": "stacks-mcp"}}}),
+        );
+        // The service's view: no CLAUDE_CONFIG_DIR, the folder setup kept.
+        let pc = crate::home::PersonClaude::resolve(None, &dir.to_string_lossy(), &home);
+        let inv = crate::own_mcp::inventory_at(
+            &pc,
+            &[("larkspur/checkout".into(), clone.clone())],
+            &[],
+            &OwnMcpPolicy::default(),
+            &|_| None,
+        );
+        let mut s = screen(&[]).with_mcp(&inv, &[], &OwnMcpPolicy::default());
+        let mut script = Script::keys(&[Enter]);
+        let mut out = Vec::new();
+        let r = {
+            let mut ui = Ui::new(&mut script, &mut out, Look::test());
+            mcp_step(&mut ui, &mut s.mcp, "Mac")
+        };
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(r, Ok(()));
+        let out = String::from_utf8_lossy(&out).to_string();
+        for line in [
+            "issue-tracker",
+            "yours: ",
+            "plugin_stack-kit_stacks",
+            "plugin: ",
+            "checkout-notes",
+            "yours, for larkspur/checkout: ",
+            "design-tokens",
+            "preview",
+            "larkspur/checkout's .mcp.json: not approved",
+        ] {
+            assert!(out.contains(line), "{line} isn't shown:\n{out}");
+        }
+        assert!(!out.contains("default-only"), "{out}");
+        // Every one ticked: none is the team's or production's to keep off.
+        assert!(s.mcp.iter().all(|r| r.on), "{:?}", s.mcp);
+        assert_eq!(s.mcp.len(), 5);
     }
 
     #[test]
@@ -1009,6 +1095,7 @@ mod tests {
                 was: true,
                 why: "all 4 tools are marked read only".into(),
                 locked: false,
+                scope: "yours".into(),
             },
             McpRow {
                 name: "orders-db".into(),
@@ -1016,6 +1103,7 @@ mod tests {
                 was: false,
                 why: "it looks like a database that can change live data".into(),
                 locked: false,
+                scope: "yours".into(),
             },
         ];
         let buf = std::cell::RefCell::new(Vec::new());

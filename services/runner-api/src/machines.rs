@@ -331,6 +331,16 @@ pub struct Placement {
     pub can_local: bool,
     /// "Run it in the cloud instead" is open to the viewer.
     pub can_cloud: bool,
+    /// A run in CoderHelm's cloud whose coding hasn't started: the viewer
+    /// may move it to one machine they can pick ("Run on", for `kind`).
+    #[serde(default)]
+    pub can_move: bool,
+    /// The kind of work, for the machines the viewer may pick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<crate::team_work::WorkKind>,
+    /// A move to a machine asked and on its way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving: Option<Moving>,
 }
 
 /// `GET /api/runs/{run_id}/local` for a run local runs never touched: not
@@ -511,6 +521,9 @@ pub enum MachineNoteKind {
     CommitsUnsigned,
     /// The Mac stays awake while a run goes (on power).
     KeptAwake,
+    /// A check the runner couldn't make (`crate::unchecked`): the server
+    /// writes its words from the runner's `unchecked` list.
+    Unchecked,
 }
 
 impl MachineNote {
@@ -578,6 +591,11 @@ impl MachineNote {
                 "This Mac stays awake while a run goes, when it's plugged in.".into(),
                 "A closed lid still sleeps most Macs; the run picks up when it wakes.",
                 false,
+            ),
+            K::Unchecked => (
+                format!("CoderHelm couldn't check {}.", if d.is_empty() { "something on this machine" } else { d.as_str() }),
+                "CoderHelm checks again within 10 minutes.",
+                true,
             ),
         };
         self.line = line;
@@ -1073,6 +1091,10 @@ pub enum Where {
     Cloud,
     /// "Wait for my machine" (assignee only): the fallback waits.
     WaitForMachine,
+    /// One machine of the team, named by `machine` (an admin, or the
+    /// machine's owner where it allows that kind of work): a run in
+    /// CoderHelm's cloud moves there before its coding starts.
+    Machine,
 }
 
 /// Body of `POST /api/runs/{run_id}/local/where`.
@@ -1081,6 +1103,21 @@ pub enum Where {
 pub struct WhereRequest {
     #[serde(rename = "where")]
     pub to: Where,
+    /// With `machine`: the machine's id (its name works too when it is the
+    /// only one of that name the person may pick).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+}
+
+/// A move to a machine asked for a run in CoderHelm's cloud, on its way
+/// (the run page's line until the machine has it or the cloud goes on).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Moving {
+    /// The place in words: "your machine", "Priya's Mac Studio".
+    pub label: String,
+    /// Who asked.
+    pub by_name: String,
 }
 
 /// One round of a run, local or cloud.
