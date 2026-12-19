@@ -361,7 +361,7 @@ jobs:
       # Each test in its own process, ended and failed under its own name
       # after two minutes (services/.config/nextest.toml).
       - if: steps.changes.outputs.run == 'true'
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-nextest@0.9.151
       # gateway and worker are binaries with tests; the libraries and tests/
