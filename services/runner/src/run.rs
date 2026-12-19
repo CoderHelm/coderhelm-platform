@@ -671,10 +671,19 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     };
     if let (Some(p), Some(t)) = (&choice, &theirs) {
         if !theirs_ok {
-            ready.used.notes.push(format!(
-                "Your clone at {} wasn't there or points at another repo now; this run used CoderHelm's own copy.",
-                p.clone
-            ));
+            // Said as it is: a clone macOS keeps from a background item is
+            // not "gone".
+            let note = match crate::project::clone_state(t, &b.repo) {
+                crate::project::CloneState::Unreadable(why) => format!(
+                    "CoderHelm couldn't read your clone at {}: {why}. This run used CoderHelm's own copy.",
+                    p.clone
+                ),
+                _ => format!(
+                    "Your clone at {} wasn't there or points at another repo now; this run used CoderHelm's own copy.",
+                    p.clone
+                ),
+            };
+            ready.used.notes.push(note);
         }
         if let (Some(folder), true) = (crate::project::privacy_folder_of(t), theirs_ok) {
             ready.used.notes.push(format!(

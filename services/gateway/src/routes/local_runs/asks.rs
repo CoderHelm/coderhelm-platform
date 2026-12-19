@@ -504,7 +504,11 @@ pub fn narrowed_note(only: &str) -> String {
 async fn remember(state: &AppState, team: &str, person: &str, a: &Ask) -> Result<(), Response> {
     let t = tables(state);
     // The day in the person's own time zone, from their notification settings.
-    let zone = super::dash::notify_of(state, team, person).await.time_zone;
+    // A failed read only moves the day's edge to UTC.
+    let zone = super::dash::notify_of(state, team, person)
+        .await
+        .map(|n| n.time_zone)
+        .unwrap_or_default();
     let day = common::local_runs::notify::local_day(&zone, chrono::Utc::now());
     for _ in 0..3 {
         let mut set: PersonSettings = t

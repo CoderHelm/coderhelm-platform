@@ -2521,8 +2521,8 @@ pub async fn learning(
 // ── Notification choices ───────────────────────────────────────────────
 
 /// The person's notification choices, or the defaults.
-pub async fn notify_of(state: &AppState, team: &str, person: &str) -> LocalNotify {
-    nt::choices(
+pub async fn notify_of(state: &AppState, team: &str, person: &str) -> Result<LocalNotify, String> {
+    nt::try_choices(
         &state.dynamo,
         &state.config.settings_table_name,
         team,
@@ -2538,7 +2538,10 @@ pub async fn notifications(
     State(state): State<Shared>,
     Extension(claims): Extension<Claims>,
 ) -> Response {
-    ok(notify_of(&state, &claims.team_id, &claims.sub).await)
+    match notify_of(&state, &claims.team_id, &claims.sub).await {
+        Ok(n) => ok(n),
+        Err(e) => unavailable("Notification choices not read", e),
+    }
 }
 
 /// `PUT /api/local-runs/notifications`, with `If-Match` the `version` read
@@ -2612,7 +2615,7 @@ async fn change_choices(
     person: &str,
     change: impl FnOnce(&mut LocalNotify),
 ) -> Result<(), String> {
-    let mut n = notify_of(state, team, person).await;
+    let mut n = notify_of(state, team, person).await?;
     change(&mut n);
     n.version += 1;
     let data = serde_json::to_string(&n).map_err(|e| e.to_string())?;
@@ -3137,11 +3140,12 @@ pub async fn notify(
 // ── The inbox (the bell) ───────────────────────────────────────────────
 
 /// The team runs tickets on people's machines.
-async fn local_on(state: &AppState, team: &str) -> bool {
+/// A failed read is an error, never "local runs are off".
+async fn local_on(state: &AppState, team: &str) -> Result<bool, String> {
     super::team_policy(state, team)
         .await
         .map(|p| p.local_runs.on())
-        .unwrap_or(false)
+        .map_err(|e| e.to_string())
 }
 
 /// `GET /api/local-runs/inbox`: every moment CoderHelm told the signed-in
@@ -3149,7 +3153,10 @@ async fn local_on(state: &AppState, team: &str) -> bool {
 #[utoipa::path(get, path = "/api/local-runs/inbox", tag = "Local runs",
     responses((status = 200, body = runner_api::notify::Inbox)))]
 pub async fn inbox(State(state): State<Shared>, Extension(claims): Extension<Claims>) -> Response {
-    let on = local_on(&state, &claims.team_id).await;
+    let on = match local_on(&state, &claims.team_id).await {
+        Ok(on) => on,
+        Err(e) => return unavailable("Team policy not read for the inbox", e),
+    };
     match common::local_runs::inbox::read(
         &state.dynamo,
         &state.config.settings_table_name,
@@ -3177,7 +3184,10 @@ pub async fn inbox_read(
     if body.ids.len() > runner_api::notify::INBOX_SHOWN {
         return invalid("Mark at most 50 lines at a time, or none for all.");
     }
-    let on = local_on(&state, &claims.team_id).await;
+    let on = match local_on(&state, &claims.team_id).await {
+        Ok(on) => on,
+        Err(e) => return unavailable("Team policy not read for the inbox", e),
+    };
     match common::local_runs::inbox::mark_read(
         &state.dynamo,
         &state.config.settings_table_name,

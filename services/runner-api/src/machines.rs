@@ -202,6 +202,11 @@ pub enum WhereWhy {
     /// The work never codes on a machine (more than one repository, a
     /// security fix, a dependency run, nothing to change).
     CloudOnlyWork,
+    /// Something the preview needs couldn't be read just now (a policy,
+    /// a person's settings, their machines or GitHub access): the place
+    /// shown is a guess, read again on the next look, and no move is
+    /// offered on it.
+    NotChecked,
     /// Decided before reasons were recorded: `route_reason` says it.
     #[default]
     Other,
@@ -236,6 +241,7 @@ impl WhereWhy {
             WhereWhy::AssignedByOther => "assigned_by_other",
             WhereWhy::TooManyWaiting => "too_many_waiting",
             WhereWhy::CloudOnlyWork => "cloud_only_work",
+            WhereWhy::NotChecked => "not_checked",
             WhereWhy::Other => "other",
         }
     }

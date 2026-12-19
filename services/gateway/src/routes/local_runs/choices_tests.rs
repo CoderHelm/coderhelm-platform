@@ -204,7 +204,7 @@ async fn notifications_from_the_cli_are_the_desktop_column_of_the_persons_choice
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["choices"]["notifications"].as_bool(), Some(false));
-    let n = dash::notify_of(&state, TEAM, PRIYA).await;
+    let n = dash::notify_of(&state, TEAM, PRIYA).await.unwrap();
     assert!(!runner::desktop_on(&n));
     // Email and the rest are left as they were.
     assert!(n.grid.values().any(|row| row
@@ -222,7 +222,7 @@ async fn notifications_from_the_cli_are_the_desktop_column_of_the_persons_choice
     .await;
     assert_eq!(v["choices"]["notifications"].as_bool(), Some(true));
     assert!(runner::desktop_on(
-        &dash::notify_of(&state, TEAM, PRIYA).await
+        &dash::notify_of(&state, TEAM, PRIYA).await.unwrap()
     ));
 }
 

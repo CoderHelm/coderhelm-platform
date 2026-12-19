@@ -188,7 +188,26 @@ fn err(e: impl std::error::Error + 'static) -> String {
 
 /// The person's saved choices, or the defaults.
 pub async fn choices(dynamo: &Client, table: &str, team: &str, person: &str) -> LocalNotify {
-    dynamo
+    // For sending: a failed read still tells the person (the defaults
+    // reach every channel), and says so in the log.
+    try_choices(dynamo, table, team, person)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "Notification choices not read: sent with the defaults");
+            LocalNotify::defaults()
+        })
+}
+
+/// The person's choices: the defaults when none are saved, or why the
+/// saved ones couldn't be read. A page or a save uses this, so a failed
+/// read is never shown as, or written over with, the defaults.
+pub async fn try_choices(
+    dynamo: &Client,
+    table: &str,
+    team: &str,
+    person: &str,
+) -> Result<LocalNotify, String> {
+    let o = dynamo
         .get_item()
         .table_name(table)
         .key("pk", s(team))
@@ -196,11 +215,24 @@ pub async fn choices(dynamo: &Client, table: &str, team: &str, person: &str) -> 
         .consistent_read(true)
         .send()
         .await
-        .ok()
-        .and_then(|o| o.item)
-        .and_then(|i| i.get("data").and_then(|v| v.as_s().ok()).cloned())
-        .and_then(|d| serde_json::from_str::<LocalNotify>(&d).ok())
-        .unwrap_or_else(LocalNotify::defaults)
+        .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())?;
+    choices_from(
+        o.item
+            .as_ref()
+            .and_then(|i| i.get("data"))
+            .and_then(|v| v.as_s().ok())
+            .map(String::as_str),
+    )
+}
+
+/// Saved choices as stored: none saved is the defaults; saved ones that
+/// don't read are an error.
+pub fn choices_from(data: Option<&str>) -> Result<LocalNotify, String> {
+    match data {
+        None | Some("") => Ok(LocalNotify::defaults()),
+        Some(d) => serde_json::from_str::<LocalNotify>(d)
+            .map_err(|e| format!("saved notification choices don't read: {e}")),
+    }
 }
 
 /// Keep a moment for the digest or the end of quiet hours.
@@ -327,6 +359,14 @@ pub async fn delete_pending(dynamo: &Client, table: &str, team: &str, p: &Pendin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_choices_that_dont_read_are_never_the_defaults() {
+        assert_eq!(choices_from(None).unwrap(), LocalNotify::defaults());
+        assert_eq!(choices_from(Some("")).unwrap(), LocalNotify::defaults());
+        let e = choices_from(Some("{\"grid\": ")).unwrap_err();
+        assert!(e.contains("don't read"), "{e}");
+    }
 
     fn madrid() -> LocalNotify {
         let mut n = LocalNotify::defaults();

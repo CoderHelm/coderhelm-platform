@@ -225,6 +225,18 @@ pub async fn of_run(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
     }
 }
 
+/// A preview built while a read failed: said as "not checked", with no
+/// move offered on it.
+pub fn not_checked(mut p: Placement, failed: &[&str]) -> Placement {
+    if !failed.is_empty() {
+        tracing::warn!(reads = ?failed, "Placement preview: reads failed, shown as not checked");
+        p.why = WhereWhy::NotChecked;
+        p.can_local = false;
+        p.can_cloud = false;
+    }
+    p
+}
+
 /// Where the coding step goes if the hand-off were now.
 async fn after_plan(state: &AppState, claims: &Claims, item: &Item, rec: &RunRecord) -> Placement {
     let team = &claims.team_id;
@@ -243,17 +255,36 @@ async fn after_plan(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
         }
     }
     let over = override_of(rec, &assignee);
+    // A read that fails is kept apart from a real answer: the preview is
+    // marked "not checked" and offers no move (never "local runs off",
+    // "no machine" or "can't read the repo" from a failed read).
+    let mut failed: Vec<&'static str> = Vec::new();
     let member = match assignee.as_str() {
         "" => None,
-        id => super::member(state, team, id).await.ok().flatten(),
+        id => super::member(state, team, id).await.unwrap_or_else(|_| {
+            failed.push("the assignee");
+            None
+        }),
     };
-    let policy = super::team(state, team).await.ok();
+    let policy = super::team(state, team)
+        .await
+        .map_err(|_| failed.push("the team's policy"))
+        .ok();
     let settings = match &member {
-        Some(m) => t.settings_of(team, &m.sub).await.unwrap_or_default(),
+        Some(m) => t.settings_of(team, &m.sub).await.unwrap_or_else(|_| {
+            failed.push("the assignee's settings");
+            Default::default()
+        }),
         None => Default::default(),
     };
-    let devices = t.devices(team).await.unwrap_or_default();
-    let works = t.team_works(team).await.unwrap_or_default();
+    let devices = t.devices(team).await.unwrap_or_else(|_| {
+        failed.push("the machines");
+        Vec::new()
+    });
+    let works = t.team_works(team).await.unwrap_or_else(|_| {
+        failed.push("the waiting rounds");
+        Vec::new()
+    });
     let machines: Vec<route::Machine> = match &member {
         Some(m) => devices
             .iter()
@@ -281,7 +312,10 @@ async fn after_plan(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
             let login = m.github_login.clone().unwrap_or_default();
             let perm = super::github_permission(state, installation, &repo, &login)
                 .await
-                .unwrap_or_else(|_| "none".into());
+                .unwrap_or_else(|_| {
+                    failed.push("GitHub access");
+                    "none".into()
+                });
             Some(route::Assignee {
                 user_id: m.sub.clone(),
                 role: m.role.clone(),
@@ -341,7 +375,10 @@ async fn after_plan(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
             team_route::Pick::Machine { device, .. } => {
                 let dev = devices.iter().find(|x| x.device_id == device).cloned();
                 let owner_settings = match &dev {
-                    Some(x) => t.settings_of(team, &x.person_id).await.unwrap_or_default(),
+                    Some(x) => t.settings_of(team, &x.person_id).await.unwrap_or_else(|_| {
+                        failed.push("the machine owner's settings");
+                        Default::default()
+                    }),
                     None => Default::default(),
                 };
                 let machine = dev.as_ref().map(|x| {
@@ -399,7 +436,7 @@ async fn after_plan(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
         None => name.clone(),
     };
     let acts = claims.role_level() >= 1;
-    Placement {
+    let p = Placement {
         stage: PlacementStage::AfterPlan,
         executor: d.executor,
         why,
@@ -423,7 +460,8 @@ async fn after_plan(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
         can_move: false,
         kind: None,
         moving: None,
-    }
+    };
+    not_checked(p, &failed)
 }
 
 /// The run's kind of work ("Where work runs"), from its record.
@@ -448,6 +486,33 @@ pub fn kind_of(item: &Item, rec: &RunRecord, assignee: &str) -> runner_api::team
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_built_on_a_failed_read_offers_nothing() {
+        let p = Placement {
+            stage: PlacementStage::AfterPlan,
+            executor: Executor::Cloud,
+            why: WhereWhy::LocalRunsOff,
+            person_name: String::new(),
+            machine_name: String::new(),
+            machine_os: None,
+            mine: true,
+            wait_minutes: None,
+            waits: false,
+            viewer_jira_unlinked: false,
+            chosen_by_viewer: false,
+            can_local: true,
+            can_cloud: true,
+            can_move: false,
+            kind: None,
+            moving: None,
+        };
+        let same = not_checked(p.clone(), &[]);
+        assert_eq!(same, p);
+        let n = not_checked(p, &["the team's policy"]);
+        assert_eq!(n.why, WhereWhy::NotChecked);
+        assert!(!n.can_local && !n.can_cloud);
+    }
 
     fn rec() -> RunRecord {
         RunRecord {
