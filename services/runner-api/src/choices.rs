@@ -34,8 +34,9 @@ pub struct Choices {
     pub notifications: bool,
     pub local_review: bool,
     /// "Run team work here": the kinds of team work an admin may route to
-    /// this machine. Off (empty) unless the person turns it on: it uses
-    /// their own Claude plan.
+    /// this machine (empty: none). It uses their own Claude plan. Setup
+    /// starts a new machine on every kind ([`Choices::default`]); only what
+    /// the person saves counts.
     #[serde(default)]
     pub team_work: Vec<crate::team_work::WorkKind>,
     /// "Plan on this Mac too" (`crate::plan_here`).
@@ -57,10 +58,13 @@ fn yes() -> bool {
 }
 
 impl Default for Choices {
-    /// What a new person starts with (the record's own defaults, and
-    /// notifications on).
+    /// What a new person starts with (the record's own defaults,
+    /// notifications on, and team work of every kind on this machine).
     fn default() -> Self {
-        Choices::of(&PersonSettings::default(), true)
+        Choices {
+            team_work: crate::team_work::WorkKind::ALL.to_vec(),
+            ..Choices::of(&PersonSettings::default(), true)
+        }
     }
 }
 
@@ -661,10 +665,17 @@ mod tests {
     }
 
     #[test]
-    fn team_work_is_off_by_default_and_set_per_machine() {
+    fn team_work_starts_on_every_kind_and_is_set_per_machine() {
+        assert_eq!(
+            Choices::default().team_work,
+            crate::team_work::WorkKind::ALL.to_vec(),
+            "a new machine starts on every kind"
+        );
+        // Nothing saved for a machine: none, whatever setup would start on.
         assert!(
-            Choices::default().team_work.is_empty(),
-            "off: it uses their plan"
+            Choices::on_machine(&PersonSettings::default(), true, "dev-desk")
+                .team_work
+                .is_empty()
         );
         let p = parse("team-work", "security,alerts").unwrap();
         assert_eq!(

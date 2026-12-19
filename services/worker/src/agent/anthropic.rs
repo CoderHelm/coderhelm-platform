@@ -962,6 +962,26 @@ pub async fn converse_tool_loop(
             ));
         }
 
+        // A person's message to the run (the run page, the CLI, their
+        // editor), read before the turn that acts: the agent changes
+        // course at this step, without starting again (`common::steer`).
+        if !tools.is_empty() && !answer_now {
+            if let Some(text) = common::steer::check().await {
+                info!(turns, "A person's message to the run is read at this turn");
+                log_note(
+                    conversation_log.as_deref_mut(),
+                    call,
+                    turns,
+                    common::agent_log::NoteKind::Steer,
+                    &text,
+                );
+                messages.push((
+                    "user".to_string(),
+                    vec![json!({"type": "text", "text": text})],
+                ));
+            }
+        }
+
         let request = tool_loop_request(
             model_id,
             max_tokens,
@@ -1019,6 +1039,8 @@ pub async fn converse_tool_loop(
 
         // Extract tool uses
         let blocks = response.blocks();
+        // The first words after a person's message are its reply on the run.
+        common::steer::replied(&text_of(&blocks)).await;
         let tool_uses: Vec<_> = blocks
             .iter()
             .filter_map(|b| match b {

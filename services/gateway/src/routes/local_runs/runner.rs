@@ -719,6 +719,7 @@ async fn renew_held(
                 lease_until: String::new(),
                 run_token: String::new(),
                 reason: "Your team paused runs on people's machines.".into(),
+                steer: Vec::new(),
             });
             continue;
         }
@@ -740,6 +741,13 @@ async fn renew_held(
                     lease_until: rfc(until),
                     run_token: run_token(state, c, &rec, team, &data, until, &rec.repos),
                     reason: String::new(),
+                    // What people told the run since, for a runner that
+                    // puts it into its session (`runner_api::steer`).
+                    steer: if req.can.iter().any(|w| w == runner_api::steer::CAN_STEER) {
+                        super::steer::waiting_for(state, &c.device.team_id, &h.run_id).await
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
             Ok(Write::Refused) => out.push(moved(h, "The run moved on.")),
@@ -769,6 +777,7 @@ fn moved(h: &runner_api::poll::HeldRun, why: &str) -> LeaseAnswer {
         lease_until: String::new(),
         run_token: String::new(),
         reason: why.into(),
+        steer: Vec::new(),
     }
 }
 

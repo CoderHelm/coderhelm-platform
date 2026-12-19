@@ -764,7 +764,8 @@ pub struct PersonSettings {
     pub code_model: String,
     /// "Run team work here": per machine (device id), the kinds of team
     /// work an admin may route to it (`crate::team_work`). It runs on the
-    /// person's own Claude plan, so it is off unless they turn it on.
+    /// person's own Claude plan, so a machine with nothing saved takes
+    /// none; setup offers every kind, and the person can save fewer or none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub team_work: crate::team_work::Consent,
     /// The defaults the settings were saved under: 0 before capabilities

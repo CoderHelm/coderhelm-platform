@@ -189,6 +189,11 @@ impl Screen {
         if first && choices.slots == 1 {
             choices.slots = slots.clamp(1, 3);
         }
+        // A new machine starts on team work of every kind; one that set
+        // up before keeps what it saved, No included.
+        if first && choices.team_work.is_empty() {
+            choices.team_work = Choices::default().team_work;
+        }
         let picked = vec![true; found.len()];
         let kept: Vec<String> = rs
             .choices
@@ -1459,7 +1464,12 @@ mod tests {
 
     #[test]
     fn settings_text_has_a_key_and_value_for_each() {
-        let t = settings_text(&Choices::default(), "");
+        // A machine whose owner saved No for team work.
+        let off = Choices {
+            team_work: Vec::new(),
+            ..Choices::default()
+        };
+        let t = settings_text(&off, "");
         assert!(t.contains("  keep-awake      on"), "{t}");
         assert!(t.contains("teammate-items  accept"), "{t}");
         assert!(t.contains("coderhelm settings set keep-awake off"));
