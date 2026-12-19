@@ -3,8 +3,11 @@
 //!
 //! **What the runner reads.** The servers Claude Code would load for the
 //! repository: user scope (`~/.claude.json`, `mcpServers`), local scope
-//! (`~/.claude.json`, `projects["<the clone>"].mcpServers`) and project scope
-//! (the clone's `.mcp.json`, with the person's own approval of it). What it
+//! (`~/.claude.json`, `projects["<the clone>"].mcpServers`), project scope
+//! (the clone's `.mcp.json`, with the person's own approval of it) and the
+//! servers of their enabled plugins. With `CLAUDE_CONFIG_DIR` set, Claude
+//! Code keeps `.claude.json`, its settings and its plugins inside that
+//! folder, and so does the runner read them. What it
 //! reports ([`OwnServer`]) is a name, a scope, a transport and the tools'
 //! names and annotations: never a command, an argument, a URL, a header or
 //! an environment value. Those stay on the machine; the run's MCP file that
@@ -49,6 +52,8 @@ pub enum McpScope {
     Project,
     /// `~/.claude.json`, for one folder only.
     Local,
+    /// An enabled Claude Code plugin's `.mcp.json` or `plugin.json`.
+    Plugin,
 }
 
 impl McpScope {
@@ -57,6 +62,7 @@ impl McpScope {
             McpScope::User => "user",
             McpScope::Project => "project",
             McpScope::Local => "local",
+            McpScope::Plugin => "plugin",
         }
     }
 }
@@ -125,12 +131,29 @@ impl OwnServer {
             .collect()
     }
 
+    /// Its scope in a few words for a list: "yours", "yours, for
+    /// larkspur/checkout", "larkspur/checkout's .mcp.json", "plugin".
+    pub fn scope_word(&self) -> String {
+        match self.scope {
+            McpScope::User => "yours".into(),
+            McpScope::Local => format!("yours, for {}", self.repo),
+            McpScope::Project => format!("{}'s .mcp.json", self.repo),
+            McpScope::Plugin => "plugin".into(),
+        }
+    }
+
+    /// Its default is off because its settings look like production.
+    pub fn looks_like_production(&self) -> bool {
+        !self.default_on && self.why.ends_with(PRODUCTION_WHY)
+    }
+
     /// "user", "project, larkspur/checkout".
     pub fn where_word(&self) -> String {
         match self.scope {
             McpScope::User => "your Claude settings".into(),
             McpScope::Project => format!("{}'s .mcp.json", self.repo),
             McpScope::Local => format!("your Claude settings for {}", self.repo),
+            McpScope::Plugin => "a plugin in your Claude settings".into(),
         }
     }
 }
@@ -476,14 +499,16 @@ fn tools_word(n: usize) -> String {
     }
 }
 
+/// How [`classify`] ends the reason for a server whose settings look like
+/// production: such a server would stop a run's round, so nothing turns it
+/// on without the person.
+pub const PRODUCTION_WHY: &str = "in its settings looks like production";
+
 /// The default for one server and why. See the module's notes for the
 /// order; the first that fits decides.
 pub fn classify(f: &Facts) -> (bool, String) {
     if let Some(name) = f.production {
-        return (
-            false,
-            format!("{name} in its settings looks like production"),
-        );
+        return (false, format!("{name} {PRODUCTION_WHY}"));
     }
     match (f.scope, f.approved) {
         (Some(McpScope::Project), Some(false)) => {
@@ -495,7 +520,7 @@ pub fn classify(f: &Facts) -> (bool, String) {
         (Some(McpScope::Project), None) => {
             return (
                 false,
-                "you haven't approved it for this repo in Claude Code".into(),
+                "not approved in Claude Code yet; turn it on to use it in runs".into(),
             )
         }
         _ => {}

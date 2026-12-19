@@ -48,6 +48,7 @@ Runs
   coderhelm start <ticket> --from-here   start it from your branch and uncommitted changes here
   coderhelm takeover <ticket>   take your run over: its copy opens here, Claude resumes there
   coderhelm giveback <ticket>   give it back: your changes go back and CoderHelm goes on
+  coderhelm move <ticket> [--to here|mine|cloud|<machine>]   move a run before its coding starts
   coderhelm logs <ticket> [-f] [--full]   one run's log (followed while it runs)
   coderhelm watch               every run here, live
   coderhelm logs                the runner's own log
@@ -362,6 +363,11 @@ pub fn setup(args: &[String]) -> i32 {
     if cfg.machine_name.is_empty() {
         cfg.machine_name = machine_name();
     }
+    // The person's own Claude Code folder, as this terminal has it: the
+    // background service reads their MCP servers, plugins and settings
+    // from it later without the shell's environment.
+    cfg.claude_config_dir =
+        home::PersonClaude::to_record(std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref());
     if let Err(e) = cfg.save() {
         eprintln!("Can't write {}: {e}", home::config_file().display());
         return 1;

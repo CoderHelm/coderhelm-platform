@@ -129,26 +129,36 @@ pub fn projects_in_use(
     default_project: &str,
     voyages: &[Voyage],
 ) -> Vec<String> {
+    let keys: Vec<String> = voyages
+        .iter()
+        .filter(|v| v.settings.tracker.jira)
+        .flat_map(|v| {
+            v.settings.tracker.jira_project.clone().into_iter().chain(
+                v.settings
+                    .tracker
+                    .jira_epic
+                    .as_deref()
+                    .and_then(|e| e.split('-').next())
+                    .map(str::to_string),
+            )
+        })
+        .collect();
+    projects_in_use_keys(rows, default_project, &keys)
+}
+
+/// [`projects_in_use`] from the voyages' project keys alone (the list's
+/// counts keep them, so the list never reads every voyage for them).
+pub fn projects_in_use_keys(
+    rows: &[(String, bool)],
+    default_project: &str,
+    voyage_projects: &[String],
+) -> Vec<String> {
     let mut out: Vec<String> = rows
         .iter()
         .filter(|(_, on)| *on)
         .map(|(k, _)| k.clone())
         .chain(std::iter::once(default_project.to_string()))
-        .chain(
-            voyages
-                .iter()
-                .filter(|v| v.settings.tracker.jira)
-                .flat_map(|v| {
-                    v.settings.tracker.jira_project.clone().into_iter().chain(
-                        v.settings
-                            .tracker
-                            .jira_epic
-                            .as_deref()
-                            .and_then(|e| e.split('-').next())
-                            .map(str::to_string),
-                    )
-                }),
-        )
+        .chain(voyage_projects.iter().cloned())
         .map(|k| k.trim().to_ascii_uppercase())
         .filter(|k| {
             !k.is_empty()

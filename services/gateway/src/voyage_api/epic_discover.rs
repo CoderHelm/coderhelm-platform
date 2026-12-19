@@ -14,7 +14,6 @@
 use std::collections::HashMap;
 
 use aws_sdk_dynamodb::types::AttributeValue;
-use common::voyage::Voyage;
 use common::voyage_sync::epic_discover::{self as discover, EpicDiscovery, Setup, Stored};
 use common::voyage_sync::epic_run::Ports;
 use serde_json::Value;
@@ -120,13 +119,17 @@ pub fn should_ask(d: &EpicDiscovery, asked_at: &str, now: chrono::DateTime<chron
 /// What the Voyages list says about the team's Jira epics. While the
 /// first read hasn't finished, the worker is asked for it (at most every
 /// [`ASK_AGAIN_SECS`]).
-pub async fn discovery_for(state: &AppState, team: &str, voyages: &[Voyage]) -> EpicDiscovery {
+pub async fn discovery_for(
+    state: &AppState,
+    team: &str,
+    voyage_projects: &[String],
+) -> EpicDiscovery {
     let item = config(state, team).await;
     let t = team_epics(item.as_ref());
-    let projects = discover::projects_in_use(
+    let projects = discover::projects_in_use_keys(
         &project_rows(state, team).await,
         &t.default_project,
-        voyages,
+        voyage_projects,
     );
     let d = discover::discovery(t.on, t.app, &projects, &t.last);
     let now = chrono::Utc::now();

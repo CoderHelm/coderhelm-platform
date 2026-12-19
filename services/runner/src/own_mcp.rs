@@ -2,12 +2,22 @@
 //! person's own MCP servers where Claude Code keeps them, deciding which a
 //! run gets, and writing them into the run's own MCP file.
 //!
-//! **Finding them.** User scope and local scope are in `~/.claude.json`
-//! (`mcpServers`, and `projects["<folder>"].mcpServers` for each of the
-//! person's clones the runner knows); project scope is a clone's
-//! `.mcp.json`, used only as Claude Code would: when the person approved it
-//! (`enabledMcpjsonServers`, `enableAllProjectMcpServers`) and didn't turn it
-//! off (`disabledMcpjsonServers`). Only names, the transport and, for a
+//! **Finding them.** Where the person's own Claude Code keeps them
+//! ([`home::PersonClaude`]): `~/.claude.json` and `~/.claude`, or, with
+//! `CLAUDE_CONFIG_DIR` set, `.claude.json` and the settings inside that
+//! folder (the background service has no shell environment, so it uses the
+//! folder `coderhelm setup` recorded). User scope and local scope are in
+//! `.claude.json` (`mcpServers`, and `projects["<folder>"].mcpServers` for
+//! each of the person's clones the runner knows); project scope is a
+//! clone's `.mcp.json`, listed always and started only as Claude Code would:
+//! when the person approved it (`enabledMcpjsonServers`,
+//! `enableAllProjectMcpServers`) and didn't turn it off
+//! (`disabledMcpjsonServers`), or turned it on in CoderHelm. Enabled
+//! plugins' servers (the plugin's `.mcp.json` or `plugin.json`) are named
+//! `plugin_<plugin>_<server>`, so a run's tools keep the names Claude Code
+//! gives them. claude.ai connectors aren't in any file on the machine and
+//! sign in through the person's claude.ai account, so runs don't get them.
+//! Only names, the transport and, for a
 //! local server, its tools' names and annotations (asked with `tools/list`
 //! for a moment, then stopped; cached) leave this module for the server.
 //! Commands, arguments, URLs, headers and environment values never do.
@@ -40,7 +50,7 @@ use runner_api::setup::{Dropped, UsedMcp};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::home;
+use crate::home::{self, PersonClaude};
 use crate::secrets::Pair;
 
 /// How long a server has to answer `tools/list`.
@@ -107,9 +117,10 @@ pub fn read_json_why(p: &Path, max: u64) -> (Value, Option<String>) {
     (Value::Null, Some(why))
 }
 
-/// The person's `~/.claude.json`.
-pub fn claude_json(user_home: &Path) -> Value {
-    read_json(&user_home.join(".claude.json"), 32 << 20)
+/// The person's `.claude.json` (`~/.claude.json`, or inside the folder
+/// `CLAUDE_CONFIG_DIR` names).
+pub fn claude_json(pc: &PersonClaude) -> Value {
+    read_json(&pc.json, 32 << 20)
 }
 
 fn servers_in(v: &Value) -> Vec<(String, Value)> {
@@ -168,11 +179,145 @@ fn approval(name: &str, places: &[&Value]) -> Option<bool> {
     yes.then_some(true)
 }
 
-/// Every server Claude Code would know of: user scope, then each clone's
-/// local and project scope.
-pub fn entries(user_home: &Path, clones: &[(String, PathBuf)]) -> Vec<Entry> {
-    let cj = claude_json(user_home);
-    let user_settings = read_json(&user_home.join(".claude").join("settings.json"), 1 << 20);
+/// A plugin's MCP servers: its `.mcp.json` (servers under `mcpServers`, or
+/// at the top), and `plugin.json`'s `mcpServers` (servers, a path to a file
+/// of them, or a list of either).
+fn plugin_server_configs(root: &Path) -> Vec<(String, Value)> {
+    fn of_file(v: &Value) -> Vec<(String, Value)> {
+        if v.get("mcpServers").is_some() {
+            servers_in(&v["mcpServers"])
+        } else {
+            servers_in(v)
+                .into_iter()
+                .filter(|(_, c)| {
+                    c.get("command").is_some() || c.get("url").is_some() || c.get("type").is_some()
+                })
+                .collect()
+        }
+    }
+    let inside = |rel: &str| -> Option<PathBuf> {
+        let rel = rel.trim_start_matches("./");
+        (!rel.is_empty() && !rel.starts_with('/') && !rel.split('/').any(|c| c == ".."))
+            .then(|| root.join(rel))
+    };
+    let mut out = of_file(&read_json(&root.join(".mcp.json"), 1 << 20));
+    let manifest = read_json(&root.join(".claude-plugin").join("plugin.json"), 1 << 20);
+    let items: Vec<&Value> = match &manifest["mcpServers"] {
+        Value::Array(a) => a.iter().collect(),
+        Value::Null => Vec::new(),
+        v => vec![v],
+    };
+    for v in items {
+        let found = match v {
+            Value::String(rel) => inside(rel)
+                .map(|p| of_file(&read_json(&p, 1 << 20)))
+                .unwrap_or_default(),
+            Value::Object(_) => of_file(v),
+            _ => Vec::new(),
+        };
+        for (name, config) in found {
+            if !out.iter().any(|(n, _)| n == &name) {
+                out.push((name, config));
+            }
+        }
+    }
+    out
+}
+
+/// `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_PLUGIN_DATA}` filled in, as Claude
+/// Code does for a plugin's servers.
+fn plugin_paths(v: &Value, root: &Path, data: &Path) -> Value {
+    match v {
+        Value::String(s) => Value::String(
+            s.replace("${CLAUDE_PLUGIN_ROOT}", &root.to_string_lossy())
+                .replace("${CLAUDE_PLUGIN_DATA}", &data.to_string_lossy()),
+        ),
+        Value::Array(a) => Value::Array(a.iter().map(|x| plugin_paths(x, root, data)).collect()),
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .map(|(k, x)| (k.clone(), plugin_paths(x, root, data)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// The servers of the plugins enabled in the person's own settings
+/// (`enabledPlugins`), from where Claude Code installed each one
+/// (`plugins/installed_plugins.json`, else the newest copy in
+/// `plugins/cache`).
+pub fn plugin_entries(pc: &PersonClaude, user_settings: &Value) -> Vec<Entry> {
+    let mut out = Vec::new();
+    let Some(enabled) = user_settings["enabledPlugins"].as_object() else {
+        return out;
+    };
+    let plugins = pc.dir.join("plugins");
+    let installed = read_json(&plugins.join("installed_plugins.json"), 4 << 20);
+    for (key, on) in enabled {
+        if on != &json!(true) {
+            continue;
+        }
+        let Some((plugin, market)) = key.split_once('@') else {
+            continue;
+        };
+        if !om::server_name_ok(plugin) || !om::server_name_ok(market) {
+            continue;
+        }
+        let recorded = installed["plugins"][key.as_str()]
+            .as_array()
+            .and_then(|a| {
+                a.iter()
+                    .find(|i| i["scope"] == json!("user"))
+                    .or_else(|| a.first())
+            })
+            .and_then(|i| i["installPath"].as_str())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
+        let root = recorded.or_else(|| {
+            let mut versions: Vec<PathBuf> =
+                std::fs::read_dir(plugins.join("cache").join(market).join(plugin))
+                    .ok()?
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+            versions.sort();
+            versions.pop()
+        });
+        let Some(root) = root else { continue };
+        let data = plugins.join("data").join(
+            key.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect::<String>(),
+        );
+        for (server, config) in plugin_server_configs(&root) {
+            let name = format!("plugin_{plugin}_{server}");
+            if !om::server_name_ok(&name) || out.iter().any(|e: &Entry| e.name == name) {
+                continue;
+            }
+            out.push(Entry {
+                name,
+                scope: McpScope::Plugin,
+                repo: String::new(),
+                config: plugin_paths(&config, &root, &data),
+                approved: None,
+            });
+        }
+    }
+    out
+}
+
+/// Every server Claude Code would know of: user scope, the enabled
+/// plugins', then each clone's local and project scope.
+pub fn entries(pc: &PersonClaude, clones: &[(String, PathBuf)]) -> Vec<Entry> {
+    let cj = claude_json(pc);
+    let user_settings = read_json(&pc.dir.join("settings.json"), 1 << 20);
     let mut out: Vec<Entry> = servers_in(&cj["mcpServers"])
         .into_iter()
         .map(|(name, config)| Entry {
@@ -183,6 +328,7 @@ pub fn entries(user_home: &Path, clones: &[(String, PathBuf)]) -> Vec<Entry> {
             approved: None,
         })
         .collect();
+    out.extend(plugin_entries(pc, &user_settings));
     for (repo, dir) in clones {
         let pe = project_entry(&cj, dir);
         for (name, config) in servers_in(&pe["mcpServers"]) {
@@ -212,16 +358,19 @@ pub fn entries(user_home: &Path, clones: &[(String, PathBuf)]) -> Vec<Entry> {
 }
 
 /// The servers one repository's runs would load, by name: local over
-/// project over user, as Claude Code orders them.
+/// project over user over plugin, as Claude Code orders them.
 pub fn for_repo(all: &[Entry], repo: &str) -> Vec<Entry> {
     let mut by: BTreeMap<String, Entry> = BTreeMap::new();
     let rank = |s: McpScope| match s {
         McpScope::Local => 0,
         McpScope::Project => 1,
         McpScope::User => 2,
+        McpScope::Plugin => 3,
     };
     for e in all {
-        if e.scope != McpScope::User && !e.repo.eq_ignore_ascii_case(repo) {
+        if matches!(e.scope, McpScope::Local | McpScope::Project)
+            && !e.repo.eq_ignore_ascii_case(repo)
+        {
             continue;
         }
         match by.get(&e.name) {
@@ -405,65 +554,11 @@ pub fn run_entry(config: &Value, env: &dyn Fn(&str) -> Option<String>) -> Result
 /// annotations. The server is stopped at once after. `None` when it didn't
 /// answer. Its environment is the person's own entry, on this machine.
 pub fn list_tools(config: &Value, wait: Duration) -> Option<Vec<McpTool>> {
-    let shell = shell_env();
-    list_tools_env(config, wait, &|k: &str| lookup(&shell, k))
-}
-
-/// A server that didn't answer is asked again after this long (an answer
-/// is kept for the cache's own time).
-const FAIL_RETRY_SECS: u64 = 600;
-
-/// The person's login shell's environment (`${VAR}` in an MCP config and
-/// the PATH that finds `npx` or `uvx` come from there in a terminal; a
-/// background item has neither). Read at most once an hour; empty, and
-/// said, when the shell gives none.
-type ShellEnv = Option<(Instant, Vec<(String, String)>)>;
-
-fn shell_env() -> Vec<(String, String)> {
-    use std::sync::{Mutex, OnceLock};
-    static C: OnceLock<Mutex<ShellEnv>> = OnceLock::new();
-    let c = C.get_or_init(Default::default);
-    let mut g = c.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, env)) = g.as_ref() {
-        if at.elapsed() < Duration::from_secs(3600) {
-            return env.clone();
-        }
-    }
-    let env = match crate::project::capture(&home::user_home()) {
-        Ok((env, _)) => {
-            crate::unknown::set(crate::unknown::Check::McpServers, "your shell", None);
-            env
-        }
-        Err(why) => {
-            crate::unknown::set(crate::unknown::Check::McpServers, "your shell", Some(&why));
-            Vec::new()
-        }
-    };
-    *g = Some((Instant::now(), env.clone()));
-    env
-}
-
-/// A variable as the person's terminal has it: their shell's, then this
-/// process's.
-pub fn lookup(shell: &[(String, String)], k: &str) -> Option<String> {
-    shell
-        .iter()
-        .find(|(n, _)| n == k)
-        .map(|(_, v)| v.clone())
-        .or_else(|| std::env::var(k).ok())
-}
-
-/// [`list_tools`] with the environment `env` gives (`${VAR}`, and the PATH
-/// the command and its launcher are found on).
-pub fn list_tools_env(
-    config: &Value,
-    wait: Duration,
-    env: &dyn Fn(&str) -> Option<String>,
-) -> Option<Vec<McpTool>> {
     if transport(config) != McpTransport::Stdio {
         return None;
     }
-    let entry = run_entry(config, env).ok()?;
+    let env = |k: &str| std::env::var(k).ok();
+    let entry = run_entry(config, &env).ok()?;
     let cmd = entry["command"].as_str()?;
     let args: Vec<String> = entry["args"]
         .as_array()
@@ -479,10 +574,6 @@ pub fn list_tools_env(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0);
-    // `npx`'s own `#!/usr/bin/env node` needs the person's PATH too.
-    if let Some(path) = env("PATH") {
-        c.env("PATH", path);
-    }
     if let Some(env) = entry["env"].as_object() {
         for (k, v) in env {
             if let Some(v) = v.as_str() {
@@ -612,14 +703,7 @@ pub fn tools_for(
     let key = cache_key(e);
     let hash = config_hash(&e.config);
     if let Some(l) = cache.get(&key) {
-        // A server that didn't answer is asked again soon, never kept as
-        // "no answer" for the cache's whole time.
-        let keep = if l.tools.is_some() {
-            max_age
-        } else {
-            max_age.min(FAIL_RETRY_SECS)
-        };
-        if l.hash == hash && now_secs().saturating_sub(l.at) < keep {
+        if l.hash == hash && now_secs().saturating_sub(l.at) < max_age {
             return l.tools.clone();
         }
     }
@@ -694,8 +778,9 @@ pub fn known_clones(
             add(repo, crate::project::unlabel(&p.clone));
         }
     }
+    // Links keep the folder as it is shown (`~/code/checkout`).
     for (repo, dir) in crate::project::Links::load().links {
-        add(&repo, PathBuf::from(dir));
+        add(&repo, crate::project::unlabel(&dir));
     }
     for r in crate::project::LocalState::load().found.repos {
         for c in r.clones.iter().filter(|c| !c.gone).take(2) {
@@ -713,20 +798,20 @@ pub fn inventory(
     safe: &[String],
     policy: &OwnMcpPolicy,
 ) -> OwnMcpInventory {
-    inventory_at(&home::user_home(), clones, safe, policy, &|c| {
+    inventory_at(&PersonClaude::current(), clones, safe, policy, &|c| {
         list_tools(c, LIST_WAIT)
     })
 }
 
 pub fn inventory_at(
-    user_home: &Path,
+    pc: &PersonClaude,
     clones: &[(String, PathBuf)],
     safe: &[String],
     policy: &OwnMcpPolicy,
     lister: &dyn Fn(&Value) -> Option<Vec<McpTool>>,
 ) -> OwnMcpInventory {
     let mut inv = OwnMcpInventory::default();
-    for e in entries(user_home, clones).into_iter().take(om::SERVERS_MAX) {
+    for e in entries(pc, clones).into_iter().take(om::SERVERS_MAX) {
         // A server the team keeps out, or a project server the person hasn't
         // approved in Claude Code, is listed, never started.
         let tools = if policy.refuses(&e.name).is_none() && may_start(&e, &[]) {
@@ -791,11 +876,13 @@ pub struct RunInput<'a> {
 
 /// The servers on for one round, written to `run_dir/mcp-mine.json`.
 pub fn for_run(input: &RunInput) -> ForRun {
-    for_run_at(&home::user_home(), input, &|c| list_tools(c, LIST_WAIT))
+    for_run_at(&PersonClaude::current(), input, &|c| {
+        list_tools(c, LIST_WAIT)
+    })
 }
 
 pub fn for_run_at(
-    user_home: &Path,
+    pc: &PersonClaude,
     input: &RunInput,
     lister: &dyn Fn(&Value) -> Option<Vec<McpTool>>,
 ) -> ForRun {
@@ -803,7 +890,7 @@ pub fn for_run_at(
     if !input.policy.on {
         return r;
     }
-    let all = entries(user_home, &input.clones);
+    let all = entries(pc, &input.clones);
     let mut servers = serde_json::Map::new();
     for e in for_repo(&all, input.repo).into_iter().take(om::SERVERS_MAX) {
         if let Some(why) = input.policy.refuses(&e.name) {
@@ -1105,7 +1192,7 @@ mod tests {
         let _h = crate::home::testenv::home("own_mcp_scopes");
         let (home, clone) = home_with_all_scopes(&t.0);
         let clones = vec![("larkspur/checkout".to_string(), clone)];
-        let all = entries(&home, &clones);
+        let all = entries(&PersonClaude::in_home(&home), &clones);
         let find = |n: &str| all.iter().find(|e| e.name == n).unwrap();
         assert_eq!(find("aws-readonly").scope, McpScope::User);
         assert_eq!(find("tracker").scope, McpScope::User);
@@ -1133,7 +1220,13 @@ mod tests {
                 ]
             })
         };
-        let inv = inventory_at(&home, &clones, &[], &OwnMcpPolicy::default(), &lister);
+        let inv = inventory_at(
+            &PersonClaude::in_home(&home),
+            &clones,
+            &[],
+            &OwnMcpPolicy::default(),
+            &lister,
+        );
         let wire = serde_json::to_string(&inv).unwrap();
         for never in [
             secret().as_str(),
@@ -1188,7 +1281,13 @@ mod tests {
                 "unapproved".into(),
             ],
         };
-        inventory_at(&home, &clones, &[], &policy, &lister);
+        inventory_at(
+            &PersonClaude::in_home(&home),
+            &clones,
+            &[],
+            &policy,
+            &lister,
+        );
         let asked = asked.into_inner().unwrap();
         assert!(asked.contains(&"aws-mcp".to_string()), "{asked:?}");
         assert!(asked.contains(&"tokens-mcp".to_string()), "{asked:?}");
@@ -1197,92 +1296,6 @@ mod tests {
         for never in ["preview-mcp", "other-mcp", "pg-mcp"] {
             assert!(!asked.contains(&never.to_string()), "{never} was started");
         }
-    }
-
-    #[test]
-    fn a_server_is_found_with_the_persons_path_and_variables() {
-        let t = tmp("shellenv");
-        let bin = t.0.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let srv = bin.join("fake-mcp");
-        std::fs::write(
-            &srv,
-            r#"#!/bin/sh
-[ "$TOKEN" = "tok-larkspur" ] || exit 3
-while IFS= read -r line; do
-  case "$line" in
-    *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"f","version":"1"}}}';;
-    *'"id":2'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"look","annotations":{"readOnlyHint":true}}]}}';;
-  esac
-done
-"#,
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&srv, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let cfg = json!({"command": "fake-mcp", "env": {"TOKEN": "${MCP_TOKEN}"}});
-        let path = format!("{}:/usr/bin:/bin", bin.display());
-        // The person's shell: the folder on PATH and the variable set.
-        let shell = |k: &str| match k {
-            "PATH" => Some(path.clone()),
-            "MCP_TOKEN" => Some("tok-larkspur".to_string()),
-            _ => None,
-        };
-        let tools = list_tools_env(&cfg, Duration::from_secs(10), &shell).expect("answered");
-        assert_eq!(tools.len(), 1);
-        // A background item's own: neither, so no answer.
-        let bare = |k: &str| match k {
-            "PATH" => Some("/usr/bin:/bin".to_string()),
-            _ => None,
-        };
-        assert!(list_tools_env(&cfg, Duration::from_secs(10), &bare).is_none());
-        // Variables come from the shell first.
-        let sh = vec![("MCP_TOKEN".to_string(), "from-shell".to_string())];
-        assert_eq!(lookup(&sh, "MCP_TOKEN").as_deref(), Some("from-shell"));
-    }
-
-    #[test]
-    fn a_server_that_didnt_answer_is_asked_again_soon() {
-        let _h = home::testenv::home("mcpfail");
-        home::ensure().unwrap();
-        let e = Entry {
-            name: "tracker".into(),
-            scope: McpScope::User,
-            repo: String::new(),
-            config: json!({"command": "tracker-mcp"}),
-            approved: Some(true),
-        };
-        let asked = std::cell::Cell::new(0);
-        let none = |_: &Value| {
-            asked.set(asked.get() + 1);
-            None
-        };
-        assert!(tools_for(&e, CACHE_SECS, &none).is_none());
-        assert!(tools_for(&e, CACHE_SECS, &none).is_none());
-        assert_eq!(asked.get(), 1, "kept for a little while");
-        // Eleven minutes on: asked again, not kept for six hours.
-        let age = |secs: u64| {
-            let p = cache_path();
-            let mut c: BTreeMap<String, Listed> =
-                serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-            for l in c.values_mut() {
-                l.at = now_secs() - secs;
-            }
-            std::fs::write(&p, serde_json::to_vec(&c).unwrap()).unwrap();
-        };
-        age(660);
-        assert!(tools_for(&e, CACHE_SECS, &none).is_none());
-        assert_eq!(asked.get(), 2);
-        // An answer is kept for the cache's own time.
-        let some = |_: &Value| {
-            asked.set(asked.get() + 1);
-            Some(Vec::new())
-        };
-        age(660);
-        assert!(tools_for(&e, CACHE_SECS, &some).is_some());
-        age(660);
-        assert!(tools_for(&e, CACHE_SECS, &some).is_some());
-        assert_eq!(asked.get(), 3);
     }
 
     #[test]
@@ -1361,7 +1374,7 @@ done
             on: false,
         }];
         let r = for_run_at(
-            &home,
+            &PersonClaude::in_home(&home),
             &RunInput {
                 run_dir: &run_dir,
                 repo: "larkspur/checkout",
@@ -1410,7 +1423,7 @@ done
             only: vec!["tracker".into()],
         };
         let r = for_run_at(
-            &home,
+            &PersonClaude::in_home(&home),
             &RunInput {
                 run_dir: &run_dir,
                 repo: "larkspur/checkout",
@@ -1430,7 +1443,7 @@ done
             only: vec![],
         };
         let r = for_run_at(
-            &home,
+            &PersonClaude::in_home(&home),
             &RunInput {
                 run_dir: &run_dir,
                 repo: "larkspur/checkout",
@@ -1458,7 +1471,7 @@ done
                 "search-docs": {"command": "docs-mcp", "env": {"DOCS_TOKEN": "${DOCS_TOKEN}"}}
             }}),
         );
-        let all = entries(&home, &[]);
+        let all = entries(&PersonClaude::in_home(&home), &[]);
         let billing = all.iter().find(|e| e.name == "aws-billing").unwrap();
         assert_eq!(
             production_name(billing, &[], "larkspur/checkout").as_deref(),
@@ -1472,7 +1485,7 @@ done
         std::fs::create_dir_all(&run_dir).unwrap();
         let env = |_: &str| None;
         let r = for_run_at(
-            &home,
+            &PersonClaude::in_home(&home),
             &RunInput {
                 run_dir: &run_dir,
                 repo: "larkspur/checkout",
@@ -1496,6 +1509,250 @@ done
             .iter()
             .any(|d| d.item == "search-docs"
                 && d.why == "it needs DOCS_TOKEN, which isn't set for runs"));
+    }
+
+    /// A Claude Code config folder as `CLAUDE_CONFIG_DIR` keeps it: its own
+    /// `.claude.json`, settings, and an enabled plugin with servers in its
+    /// `.mcp.json` and in `plugin.json`, plus a plugin that is turned off.
+    fn config_dir_with_plugins(root: &Path) -> PathBuf {
+        let dir = root.join("profiles").join("work");
+        write(
+            &dir.join(".claude.json"),
+            &json!({"mcpServers": {
+                "issue-tracker": {"command": "tracker-mcp"},
+                "notes-search": {"type": "http", "url": "https://mcp.notes.example/mcp",
+                    "headers": {"Authorization": "Bearer x"}}
+            }}),
+        );
+        write(
+            &dir.join("settings.json"),
+            &json!({"enabledPlugins": {
+                "browser-kit@team-tools": true,
+                "old-kit@team-tools": false,
+                "bad kit@team-tools": true
+            }}),
+        );
+        let installed = dir.join("plugins/cache/team-tools/browser-kit/1.2.0");
+        write(
+            &dir.join("plugins/installed_plugins.json"),
+            &json!({"version": 2, "plugins": {"browser-kit@team-tools": [
+                {"scope": "user", "installPath": installed.to_string_lossy(), "version": "1.2.0"}
+            ]}}),
+        );
+        write(
+            &installed.join(".mcp.json"),
+            &json!({"mcpServers": {"browser": {
+                "command": "${CLAUDE_PLUGIN_ROOT}/bin/browser-mcp",
+                "args": ["--profile", "${CLAUDE_PLUGIN_DATA}/profile"]
+            }}}),
+        );
+        write(
+            &installed.join(".claude-plugin/plugin.json"),
+            &json!({"name": "browser-kit", "mcpServers": {"screens": {"command": "screens-mcp"}}}),
+        );
+        write(
+            &dir.join("plugins/cache/team-tools/old-kit/0.1.0/.mcp.json"),
+            &json!({"old": {"command": "old-mcp"}}),
+        );
+        dir
+    }
+
+    #[test]
+    fn claude_config_dir_is_where_the_servers_are_read_from() {
+        let t = tmp("configdir");
+        let _h = crate::home::testenv::home("own_mcp_configdir");
+        let home = t.0.join("home");
+        // The default file holds a server Claude Code doesn't load when
+        // CLAUDE_CONFIG_DIR names another folder.
+        write(
+            &home.join(".claude.json"),
+            &json!({"mcpServers": {"default-only": {"command": "x-mcp"}}}),
+        );
+        let dir = config_dir_with_plugins(&t.0);
+        let d = dir.to_string_lossy().to_string();
+
+        // Set in this process (the person's terminal).
+        let pc = PersonClaude::resolve(Some(&d), "", &home);
+        assert_eq!(pc, PersonClaude::in_dir(&dir));
+        let names: Vec<String> = entries(&pc, &[]).into_iter().map(|e| e.name).collect();
+        assert!(names.contains(&"issue-tracker".to_string()), "{names:?}");
+        assert!(names.contains(&"notes-search".to_string()), "{names:?}");
+        assert!(!names.contains(&"default-only".to_string()), "{names:?}");
+
+        // Unset and nothing recorded: Claude Code's default.
+        let pc = PersonClaude::resolve(None, "", &home);
+        assert_eq!(pc, PersonClaude::in_home(&home));
+        let names: Vec<String> = entries(&pc, &[]).into_iter().map(|e| e.name).collect();
+        assert_eq!(names, vec!["default-only".to_string()]);
+
+        // An empty value is unset.
+        assert_eq!(
+            PersonClaude::resolve(Some(" "), "", &home),
+            PersonClaude::in_home(&home)
+        );
+    }
+
+    #[test]
+    fn the_background_service_uses_the_folder_setup_recorded() {
+        let t = tmp("service");
+        let _h = crate::home::testenv::home("own_mcp_service");
+        let home = t.0.join("home");
+        let dir = config_dir_with_plugins(&t.0);
+        let d = dir.to_string_lossy().to_string();
+
+        // Setup records the terminal's folder; with none, nothing.
+        let recorded = PersonClaude::to_record(Some(&d));
+        assert_eq!(
+            PathBuf::from(&recorded),
+            std::fs::canonicalize(&dir).unwrap()
+        );
+        assert_eq!(PersonClaude::to_record(None), "");
+        // CoderHelm's own runs folder is never the person's.
+        let ours = home::claude_dir().to_string_lossy().to_string();
+        assert_eq!(PersonClaude::to_record(Some(&ours)), "");
+
+        // The service has no CLAUDE_CONFIG_DIR: the recorded folder.
+        let pc = PersonClaude::resolve(None, &recorded, &home);
+        assert_eq!(pc.dir, PathBuf::from(&recorded));
+        assert!(entries(&pc, &[]).iter().any(|e| e.name == "issue-tracker"));
+        // A run's own environment (CoderHelm's folder) falls back to it too.
+        let pc = PersonClaude::resolve(Some(&ours), &recorded, &home);
+        assert_eq!(pc.dir, PathBuf::from(&recorded));
+
+        // The recorded folder survives the config file.
+        let mut cfg = home::Config::load();
+        cfg.claude_config_dir = recorded.clone();
+        cfg.save().unwrap();
+        assert_eq!(home::Config::load().claude_config_dir, recorded);
+    }
+
+    #[test]
+    fn enabled_plugins_servers_are_listed_with_their_paths_filled_in() {
+        let t = tmp("plugins");
+        let _h = crate::home::testenv::home("own_mcp_plugins");
+        let dir = config_dir_with_plugins(&t.0);
+        let pc = PersonClaude::in_dir(&dir);
+        let all = entries(&pc, &[]);
+        let names: Vec<&str> = all.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"plugin_browser-kit_browser"), "{names:?}");
+        assert!(names.contains(&"plugin_browser-kit_screens"), "{names:?}");
+        assert!(
+            !names.iter().any(|n| n.contains("old")),
+            "a plugin turned off is not read: {names:?}"
+        );
+        let browser = all
+            .iter()
+            .find(|e| e.name == "plugin_browser-kit_browser")
+            .unwrap();
+        assert_eq!(browser.scope, McpScope::Plugin);
+        assert!(browser.repo.is_empty());
+        let root = dir.join("plugins/cache/team-tools/browser-kit/1.2.0");
+        assert_eq!(
+            browser.config["command"],
+            json!(root.join("bin/browser-mcp").to_string_lossy())
+        );
+        assert_eq!(
+            browser.config["args"][1],
+            json!(dir
+                .join("plugins/data/browser-kit-team-tools/profile")
+                .to_string_lossy())
+        );
+
+        // Listed for every repo, ticked by default, and in the run's file.
+        let lister = |c: &Value| -> Option<Vec<McpTool>> {
+            (c["command"] == "screens-mcp").then(|| {
+                vec![McpTool {
+                    name: "take_screenshot".into(),
+                    read_only: true,
+                    destructive: false,
+                }]
+            })
+        };
+        let inv = inventory_at(&pc, &[], &[], &OwnMcpPolicy::default(), &lister);
+        let screens = inv
+            .servers
+            .iter()
+            .find(|s| s.name == "plugin_browser-kit_screens")
+            .unwrap();
+        assert!(screens.default_on, "{}", screens.why);
+        assert_eq!(screens.where_word(), "a plugin in your Claude settings");
+        let run_dir = t.0.join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let env = |k: &str| (k == "PATH").then(|| "/usr/bin".to_string());
+        let r = for_run_at(
+            &pc,
+            &RunInput {
+                run_dir: &run_dir,
+                repo: "larkspur/checkout",
+                clones: vec![],
+                choices: &[],
+                always: &[],
+                policy: &OwnMcpPolicy::default(),
+                safe: &[],
+                env: &env,
+            },
+            &lister,
+        );
+        let v: Value =
+            serde_json::from_str(&std::fs::read_to_string(r.file.unwrap()).unwrap()).unwrap();
+        assert!(
+            v["mcpServers"]["plugin_browser-kit_screens"].is_object(),
+            "{v}"
+        );
+        assert!(
+            v["mcpServers"]["plugin_browser-kit_browser"].is_object(),
+            "{v}"
+        );
+        assert!(r
+            .allow
+            .contains(&"mcp__plugin_browser-kit_screens__take_screenshot".to_string()));
+    }
+
+    #[test]
+    fn an_unapproved_project_server_says_so_and_runs_once_turned_on() {
+        let t = tmp("unapproved-on");
+        let _h = crate::home::testenv::home("own_mcp_unapproved_on");
+        let (home, clone) = home_with_all_scopes(&t.0);
+        let pc = PersonClaude::in_home(&home);
+        let clones = vec![("larkspur/checkout".to_string(), clone.clone())];
+        let inv = inventory_at(&pc, &clones, &[], &OwnMcpPolicy::default(), &|_| None);
+        let s = inv.servers.iter().find(|s| s.name == "unapproved").unwrap();
+        assert!(!s.default_on);
+        assert_eq!(
+            s.why,
+            "not approved in Claude Code yet; turn it on to use it in runs"
+        );
+        assert_eq!(s.where_word(), "larkspur/checkout's .mcp.json");
+        // User and local servers never wait for a repo's approval.
+        for n in ["aws-readonly", "checkout-db"] {
+            let s = inv.servers.iter().find(|s| s.name == n).unwrap();
+            assert!(!s.why.contains("approved"), "{n}: {}", s.why);
+        }
+        let run_dir = t.0.join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let env = |k: &str| (k == "PATH").then(|| "/usr/bin".to_string());
+        let r = for_run_at(
+            &pc,
+            &RunInput {
+                run_dir: &run_dir,
+                repo: "larkspur/checkout",
+                clones,
+                choices: &[McpChoice {
+                    server: "unapproved".into(),
+                    on: true,
+                }],
+                always: &[],
+                policy: &OwnMcpPolicy::default(),
+                safe: &[],
+                env: &env,
+            },
+            &|_| None,
+        );
+        assert!(
+            r.servers.iter().any(|s| s.name == "unapproved"),
+            "{:?}",
+            r.dropped
+        );
     }
 
     #[test]

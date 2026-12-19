@@ -1073,6 +1073,7 @@ impl Tables {
 
 /// The audit actions local runs write.
 pub mod action {
+    pub const MOVE_ASKED: &str = "local_run_move_asked";
     pub const RUNNER_REGISTERED: &str = "runner_registered";
     pub const RUNNER_REVOKED: &str = "runner_revoked";
     pub const LOCAL_RUN_OFFERED: &str = "local_run_offered";
@@ -1351,10 +1352,20 @@ pub struct RunRecord {
     pub team_what: String,
     pub team_by: String,
     pub team_by_id: String,
+    /// A person's move of a cloud-routed run to a machine before coding
+    /// starts (`move_ask`), while it is on its way or once it took
+    /// (`super::move_run`).
+    pub move_ask: Option<super::move_run::MoveAsk>,
+    /// When the cloud's coder first wrote to the run's branch
+    /// (`cloud_code_started_at`): from then on the run stays in the cloud.
+    pub cloud_code_started_at: i64,
+    /// Where the run may still move before coding (`can_move`, kept at
+    /// the hand-off): `any`, `machine` (only a chosen machine) or empty.
+    pub can_move: String,
 }
 
 impl RunRecord {
-    /// "Team work: Security fix for ..., routed by ...", for team work.
+    /// "Team work": Security fix for ..., routed by ...", for team work.
     pub fn team_line(&self) -> Option<String> {
         self.team_kind
             .map(|k| runner_api::team_work::line(k, &self.team_what, &self.team_by))
@@ -1421,6 +1432,9 @@ impl RunRecord {
             team_what: gs(i, "team_what"),
             team_by: gs(i, "team_by"),
             team_by_id: gs(i, "team_by_id"),
+            move_ask: serde_json::from_str(&gs(i, "move_ask")).ok(),
+            cloud_code_started_at: gn(i, "cloud_code_started_at"),
+            can_move: gs(i, "can_move"),
         }
     }
 }

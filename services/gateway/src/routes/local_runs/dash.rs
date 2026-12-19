@@ -1593,6 +1593,18 @@ pub async fn run_local(
     }
 }
 
+/// The run as the page reads it, as a response.
+pub(crate) async fn run_answer_response(
+    state: &AppState,
+    claims: &Claims,
+    run_id: &str,
+) -> Response {
+    match run_answer(state, claims, run_id).await {
+        Ok(v) => ok(v),
+        Err(r) => r,
+    }
+}
+
 async fn run_answer(
     state: &AppState,
     claims: &Claims,
@@ -1623,19 +1635,44 @@ pub async fn run_where(
     Path(run_id): Path<String>,
     Json(body): Json<WhereRequest>,
 ) -> Response {
+    // Checked here for the route (the team page's table reads it) and
+    // again in `where_as` for the MCP's and the terminal's paths.
     if let Err(r) = claims.require_role(1).map_err(role_refused) {
         return r;
     }
+    where_as(&state, &claims, &run_id, body).await
+}
+
+/// Where a run goes, as `claims` asks: the run page's choice, the MCP's
+/// `move_run` and the terminal's `coderhelm move` take this one path.
+pub(crate) async fn where_as(
+    state: &AppState,
+    claims: &Claims,
+    run_id: &str,
+    body: WhereRequest,
+) -> Response {
+    if let Err(r) = claims.require_role(1).map_err(role_refused) {
+        return r;
+    }
+    let (state, claims, run_id) = (state, claims.clone(), run_id.to_string());
     let team = claims.team_id.clone();
-    let item = match run_item(&state, &team, &run_id).await {
+    let item = match run_item(state, &team, &run_id).await {
         Ok(i) => i,
         Err(r) => return r,
     };
     let rec = RunRecord::from_item(&item);
-    let t = tables(&state);
+    let t = tables(state);
     // Still planning: the choice is kept for the hand-off after the plan.
     if !local_ever(&rec) && super::placement::still_planning(&rec, &gs(&item, "status")) {
-        return choose_while_planning(&state, &claims, &item, &rec, body.to).await;
+        if body.to == Where::Machine {
+            return conflict("Pick a machine once its plan is ready; until then, choose your machine or the cloud.");
+        }
+        return choose_while_planning(state, &claims, &item, &rec, body.to).await;
+    }
+    // In the cloud, and never on a machine: it moves to one until the
+    // cloud's coding starts (`move_run`).
+    if super::move_run::is_move(&rec, body.to) {
+        return super::move_run::ask(state, &claims, &item, &rec, &body).await;
     }
     let assignee = assignee_of(&rec).to_string();
     match body.to {
@@ -1646,7 +1683,7 @@ pub async fn run_where(
                 return conflict("It already runs in CoderHelm's cloud.");
             }
             if let Err(e) = super::send_to_cloud(
-                &state,
+                state,
                 &team,
                 &run_id,
                 rec.round,
@@ -1656,6 +1693,26 @@ pub async fn run_where(
             {
                 return unavailable("Run not moved to the cloud", e);
             }
+            let name = caller_name(state, &claims).await;
+            let _ = t
+                .note(
+                    &team,
+                    &run_id,
+                    &format!(
+                        "Moving to CoderHelm's cloud, asked by {}.",
+                        if name.trim().is_empty() {
+                            "a teammate"
+                        } else {
+                            name.trim()
+                        }
+                    ),
+                )
+                .await;
+        }
+        Where::Machine => {
+            return conflict(
+                "It's already on a machine. Move it to the cloud first to pick another.",
+            );
         }
         Where::Local | Where::WaitForMachine => {
             if assignee != claims.sub {
@@ -1666,7 +1723,7 @@ pub async fn run_where(
                 Ok(None) => return conflict("It already went on in CoderHelm's cloud."),
                 Err(e) => return unavailable("Waiting round not read", e),
             };
-            let pol = match super::team_policy(&state, &team).await {
+            let pol = match super::team_policy(state, &team).await {
                 Ok(p) => p,
                 Err(e) => return unavailable("Team policy not read", e),
             };
@@ -1699,7 +1756,7 @@ pub async fn run_where(
         &format!("{:?}", body.to),
     )
     .await;
-    match run_view(&state, &claims, &team, &run_id).await {
+    match run_view(state, &claims, &team, &run_id).await {
         Ok(v) => ok(v),
         Err(r) => r,
     }
@@ -1726,6 +1783,7 @@ async fn choose_while_planning(
         Where::Local | Where::WaitForMachine => {
             return conflict("Your machine can't take this run now.")
         }
+        Where::Machine => return conflict("Pick a machine once its plan is ready."),
     };
     let t = tables(state);
     if let Err(e) = t

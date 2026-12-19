@@ -240,6 +240,12 @@ pub struct Config {
     /// setups show the saved ones as they are).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub choices_seen: bool,
+    /// The person's own Claude Code config folder (`CLAUDE_CONFIG_DIR` in
+    /// the terminal `coderhelm setup` ran in), kept for the background
+    /// service, which doesn't get the shell's environment. Empty: Claude
+    /// Code's default (`~/.claude` and `~/.claude.json`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub claude_config_dir: String,
 }
 
 impl Config {
@@ -304,6 +310,78 @@ impl Config {
         let over = self.shown_notices.len().saturating_sub(200);
         self.shown_notices.drain(..over);
         true
+    }
+}
+
+/// Where the person's own Claude Code keeps its config: the settings,
+/// plugins and memory folder, and the file with their MCP servers and
+/// per-folder approvals. Never the runs' own folder ([`claude_dir`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonClaude {
+    /// `~/.claude`, or the folder `CLAUDE_CONFIG_DIR` names.
+    pub dir: PathBuf,
+    /// `~/.claude.json`, or `.claude.json` inside the folder
+    /// `CLAUDE_CONFIG_DIR` names.
+    pub json: PathBuf,
+}
+
+impl PersonClaude {
+    /// Claude Code's default: `~/.claude` and `~/.claude.json`.
+    pub fn in_home(user_home: &Path) -> PersonClaude {
+        PersonClaude {
+            dir: user_home.join(".claude"),
+            json: user_home.join(".claude.json"),
+        }
+    }
+
+    /// The folder `CLAUDE_CONFIG_DIR` names: Claude Code keeps its
+    /// settings, plugins and `.claude.json` all inside it.
+    pub fn in_dir(dir: &Path) -> PersonClaude {
+        PersonClaude {
+            dir: dir.to_path_buf(),
+            json: dir.join(".claude.json"),
+        }
+    }
+
+    /// As Claude Code resolves it: `env` (the `CLAUDE_CONFIG_DIR` of this
+    /// process) when set, else the folder recorded at setup (the
+    /// background service has no shell environment), else the default.
+    /// CoderHelm's own runs folder is never the person's.
+    pub fn resolve(env: Option<&str>, recorded: &str, user_home: &Path) -> PersonClaude {
+        let ours = claude_dir();
+        let usable = |d: &str| {
+            let d = d.trim();
+            (!d.is_empty() && Path::new(d) != ours).then(|| PathBuf::from(d))
+        };
+        match env.and_then(usable).or_else(|| usable(recorded)) {
+            Some(d) => PersonClaude::in_dir(&d),
+            None => PersonClaude::in_home(user_home),
+        }
+    }
+
+    /// This process's view: its `CLAUDE_CONFIG_DIR`, then the one
+    /// `coderhelm setup` recorded, then the default.
+    pub fn current() -> PersonClaude {
+        let env = std::env::var("CLAUDE_CONFIG_DIR").ok();
+        PersonClaude::resolve(
+            env.as_deref(),
+            &Config::load().claude_config_dir,
+            &user_home(),
+        )
+    }
+
+    /// What `coderhelm setup` records from the person's terminal: the
+    /// folder `CLAUDE_CONFIG_DIR` names, or empty for the default.
+    pub fn to_record(env: Option<&str>) -> String {
+        let ours = claude_dir();
+        env.map(str::trim)
+            .filter(|d| !d.is_empty() && Path::new(d) != ours)
+            .map(|d| {
+                fs::canonicalize(d)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| d.to_string())
+            })
+            .unwrap_or_default()
     }
 }
 

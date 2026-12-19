@@ -11,11 +11,12 @@
 use std::collections::HashMap;
 
 use aws_sdk_dynamodb::types::AttributeValue;
+use common::local_runs::move_run::{self, MoveTo};
 use common::local_runs::route::{self, Decision, Override};
 use common::local_runs::store::{Device, RunRecord};
 use common::local_runs::team_route;
 use runner_api::machines::{
-    Executor, LocalState, Placement, PlacementStage, RouteReason, WhereWhy,
+    Executor, LocalState, Moving, Placement, PlacementStage, RouteReason, WhereWhy,
 };
 
 use super::tables;
@@ -174,6 +175,20 @@ pub async fn of_run(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
             } else {
                 String::new()
             };
+            // A run in the cloud whose coding hasn't started may still move
+            // to a machine (`move_run`).
+            let status = gs(item, "status");
+            let open = |to| move_run::may_move(rec, &status, to).is_ok();
+            let acts = claims.role_level() >= 1 && executor == Executor::Cloud;
+            let (can_local, can_move) = if acts && open(MoveTo::Machine("")) {
+                let devices = t.devices(team).await.unwrap_or_default();
+                let has_own = devices
+                    .iter()
+                    .any(|d| d.person_id == claims.sub && d.active());
+                (mine && has_own && open(MoveTo::Assignee), has_own || admin)
+            } else {
+                (false, false)
+            };
             Placement {
                 stage: PlacementStage::Decided,
                 executor,
@@ -190,9 +205,20 @@ pub async fn of_run(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
                 waits: rec.state == Some(LocalState::WaitingForMachine),
                 viewer_jira_unlinked,
                 chosen_by_viewer: false,
-                // The run's own panel offers the moves once it is routed.
-                can_local: false,
+                // The run's own panel offers the moves once it is on a
+                // machine; a cloud run moves here until its coding starts.
+                can_local,
                 can_cloud: false,
+                can_move,
+                kind: can_move.then(|| kind_of(item, rec, &assignee)),
+                moving: rec
+                    .move_ask
+                    .as_ref()
+                    .filter(|_| executor == Executor::Cloud)
+                    .map(|a| Moving {
+                        label: a.label.clone(),
+                        by_name: a.by_name.clone(),
+                    }),
             }
         }
         Known::AfterPlan => after_plan(state, claims, item, rec).await,
@@ -333,18 +359,7 @@ async fn after_plan(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
             .as_ref()
             .map(|p| p.policy.local_runs.work_routes.clone())
             .unwrap_or_default();
-        let source = match gs(item, "ticket_source").as_str() {
-            "jira" => common::messages::TicketSource::Jira,
-            "alert" => common::messages::TicketSource::Alert,
-            _ => common::messages::TicketSource::Github,
-        };
-        let kind = team_route::kind_of_fields(
-            &source,
-            !gs(item, "voyage_item").is_empty(),
-            &assignee,
-            &rec.ticket_key,
-            &gs(item, "title"),
-        );
+        let kind = kind_of(item, rec, &assignee);
         let choice = match over {
             Some(Override::Cloud) => team_route::RunChoice::Cloud,
             Some(Override::Local) => team_route::RunChoice::Assignee,
@@ -442,8 +457,30 @@ async fn after_plan(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
             && d.executor == Executor::Cloud
             && decide(Some(Override::Local)).executor == Executor::Local,
         can_cloud: acts && d.executor == Executor::Local,
+        can_move: false,
+        kind: None,
+        moving: None,
     };
     not_checked(p, &failed)
+}
+
+/// The run's kind of work ("Where work runs"), from its record.
+pub fn kind_of(item: &Item, rec: &RunRecord, assignee: &str) -> runner_api::team_work::WorkKind {
+    let source = match gs(item, "ticket_source").as_str() {
+        "jira" => common::messages::TicketSource::Jira,
+        "alert" => common::messages::TicketSource::Alert,
+        _ => common::messages::TicketSource::Github,
+    };
+    if let Some(k) = rec.team_kind {
+        return k;
+    }
+    team_route::kind_of_fields(
+        &source,
+        !gs(item, "voyage_item").is_empty(),
+        assignee,
+        &rec.ticket_key,
+        &gs(item, "title"),
+    )
 }
 
 #[cfg(test)]
@@ -466,6 +503,9 @@ mod tests {
             chosen_by_viewer: false,
             can_local: true,
             can_cloud: true,
+            can_move: false,
+            kind: None,
+            moving: None,
         };
         let same = not_checked(p.clone(), &[]);
         assert_eq!(same, p);
