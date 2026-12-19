@@ -1471,6 +1471,9 @@ pub async fn preview_handover(
     Path(voyage_id): Path<String>,
     Json(body): Json<crate::voyage_api::hands::HandoverAsk>,
 ) -> axum::response::Response {
+    if let Err(c) = claims.require_role(1) {
+        return refusal_response((c, "Your role can't do that.".into()));
+    }
     hands_answer(crate::voyage_api::hands::handover(&state, &claims, &voyage_id, body).await)
 }
 
