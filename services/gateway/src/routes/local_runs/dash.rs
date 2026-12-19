@@ -227,7 +227,15 @@ pub fn machine_view(d: &Device, member_live: bool, works: &[Work], t_now: i64) -
         own_mcp: beat.own_mcp.clone(),
         suggestions: beat.suggestions.clone(),
         projects: beat.projects.clone(),
-        notes: beat.notes.iter().cloned().map(|n| n.said()).collect(),
+        // What the runner noticed, then the checks it couldn't make (shown
+        // as "couldn't check", never as a "no").
+        notes: beat
+            .notes
+            .iter()
+            .cloned()
+            .map(|n| n.said())
+            .chain(beat.unchecked.iter().map(|u| u.note()))
+            .collect(),
         plan_folder: beat.plan_folder.clone(),
         team_work: Vec::new(),
     }
@@ -274,9 +282,11 @@ async fn machines_of(
     // "Run team work here", as each owner set it for each machine.
     let owners: BTreeSet<String> = out.iter().map(|m| m.person_id.clone()).collect();
     for p in owners {
-        let Ok(set) = t.settings_of(team, &p).await else {
-            continue;
-        };
+        // A failed read shows an error, never "team work off".
+        let set = t
+            .settings_of(team, &p)
+            .await
+            .map_err(|e| unavailable("Person settings not read", e))?;
         for m in out.iter_mut().filter(|m| m.person_id == p) {
             m.team_work = set.team_work.get(&m.device_id).cloned().unwrap_or_default();
         }
@@ -550,10 +560,12 @@ pub async fn me(State(state): State<Shared>, Extension(claims): Extension<Claims
         Err(r) => return r,
     };
     let t = tables(&state);
-    let settings = t
-        .settings_of(&claims.team_id, &claims.sub)
-        .await
-        .unwrap_or_default();
+    let settings = t.settings_of(&claims.team_id, &claims.sub).await;
+    // A failed read shows an error, never the person's choices as all off.
+    let settings = match settings {
+        Ok(s) => s,
+        Err(e) => return unavailable("Person settings not read", e),
+    };
     let machines = match machines_of(&state, &claims.team_id, Some(&claims.sub)).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -811,10 +823,12 @@ pub async fn save_settings(
         || !set.plan_folder.is_empty()
         || !set.team_work.is_empty()
     {
-        let mine: BTreeSet<String> = tables(&state)
-            .devices(&claims.team_id)
-            .await
-            .unwrap_or_default()
+        // A failed read would clear every machine's choices on save.
+        let devices = match tables(&state).devices(&claims.team_id).await {
+            Ok(d) => d,
+            Err(e) => return unavailable("Machines not read for a settings save", e),
+        };
+        let mine: BTreeSet<String> = devices
             .into_iter()
             .filter(|d| d.person_id == claims.sub && d.active())
             .map(|d| d.device_id)
@@ -1963,7 +1977,10 @@ pub async fn run_start(
         Ok(None) => return not_found("There's no such run on your team."),
         Err(e) => return unavailable("Run not read", e),
     };
-    let settings = t.settings_of(&team, &claims.sub).await.unwrap_or_default();
+    let settings = match t.settings_of(&team, &claims.sub).await {
+        Ok(s) => s,
+        Err(e) => return unavailable("Person settings not read", e),
+    };
     let waiting = rec.state == Some(LocalState::AwaitingStart)
         || (matches!(w.state.as_str(), "queued" | "offered") && settings.ask_before_start);
     if !waiting || w.state == "claimed" {
@@ -3271,6 +3288,35 @@ pub async fn push_forget(
 #[cfg(test)]
 mod unit {
     use super::*;
+
+    #[test]
+    fn a_check_the_runner_couldnt_make_is_a_note_not_not_ready() {
+        use runner_api::unchecked::{Check, Unchecked};
+        let d = Device {
+            device_id: "dev_maple".into(),
+            state: "active".into(),
+            last_seen: 1_000,
+            beat: Some(runner_api::poll::PollRequest {
+                unchecked: vec![Unchecked::new(
+                    Check::DiskEncryption,
+                    "",
+                    "fdesetup didn't answer within 10 seconds",
+                )],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let m = machine_view(&d, true, &[], 1_010);
+        assert_eq!(m.state, "ready");
+        let n = m.notes.last().unwrap();
+        assert_eq!(n.kind, runner_api::machines::MachineNoteKind::Unchecked);
+        assert!(n.warn);
+        assert_eq!(
+            n.line,
+            "CoderHelm couldn't check disk encryption: fdesetup didn't answer within 10 seconds."
+        );
+        assert!(!n.fix.is_empty());
+    }
 
     #[test]
     fn ratings_score_the_local_coder_and_self_ratings_at_half() {

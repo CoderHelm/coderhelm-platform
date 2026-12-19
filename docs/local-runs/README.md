@@ -137,6 +137,10 @@ With "Run my tickets on my machine" on, the plan is written on your machine too 
 
 Turn it off with `coderhelm settings set plan-here off`, or on Your machine.
 
+## When a check can't be made
+
+The runner checks its machine at start, every 10 minutes and before each run: Claude Code's version and sign-in, free disk space, the toolchains your repositories need, and more. A check that gets no answer (the tool didn't start, hung past its limit, or printed something unreadable) is never read as "no". It shows on Your machine, and in `coderhelm status` and `coderhelm fix`, as "CoderHelm couldn't check ...", with why and what to do. Meanwhile it doesn't mark the machine not ready, turn anything off, or sign the machine out. Only a real answer does that, such as Claude saying it is signed out, or a tool that isn't on the PATH.
+
 ## When your machine is away
 
 A closed lid or a lost connection does not lose the ticket. Your team decides what happens: by default CoderHelm waits 10 minutes for your machine, then runs the ticket in its cloud. A run saves its work to CoderHelm every 10 minutes and the moment the machine wakes, so a run that moves continues in the cloud from its last save, and a restart sends what was on disk before the round goes on.
