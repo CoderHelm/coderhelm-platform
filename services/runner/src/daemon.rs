@@ -62,7 +62,20 @@ pub fn status_path() -> std::path::PathBuf {
 }
 
 pub fn read_status() -> Option<Status> {
-    serde_json::from_slice(&std::fs::read(status_path()).ok()?).ok()
+    try_read_status().ok().flatten()
+}
+
+/// The agent's last report: `None` when it hasn't written one, or why the
+/// one there couldn't be read.
+pub fn try_read_status() -> Result<Option<Status>, String> {
+    let b = match std::fs::read(status_path()) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("it can't be opened ({e})")),
+    };
+    serde_json::from_slice(&b)
+        .map(Some)
+        .map_err(|e| format!("it doesn't read ({e})"))
 }
 
 struct Held {

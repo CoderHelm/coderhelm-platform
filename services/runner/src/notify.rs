@@ -370,16 +370,30 @@ pub fn deliver(title: &str, body: &str, link: &str) -> Result<&'static str, Stri
                 }
             }),
     };
-    let r = match (r, &t) {
-        (Ok(()), Tool::Helper(_)) => wait_for_helper(&result),
-        (r, _) => r,
+    let (r, answered) = match (r, &t) {
+        (Ok(()), Tool::Helper(_)) => match wait_for_helper(&result) {
+            Ok(a) => (a, true),
+            Err(why) => (Err(why), false),
+        },
+        (r, _) => (r, true),
     };
     if let Err(why) = &r {
         crate::log::event("notify_failed", &[("tool", t.name()), ("why", why)]);
     } else {
         crate::log::event("notify_shown", &[("tool", t.name())]);
     }
-    record(&r);
+    // A helper that gave no answer in time says nothing about macOS's
+    // setting: the health it last had stays, and it is "couldn't check".
+    if answered {
+        crate::unknown::set(crate::unknown::Check::Other, "desktop notifications", None);
+        record(&r);
+    } else {
+        crate::unknown::set(
+            crate::unknown::Check::Other,
+            "desktop notifications",
+            r.as_ref().err().map(String::as_str),
+        );
+    }
     r.map(|_| t.name())
 }
 
@@ -398,14 +412,15 @@ fn result_name() -> String {
 }
 
 /// The helper's answer, waited for: its result file, else its permission
-/// file ([`helper_permission`]) once the wait is over.
-fn wait_for_helper(result: &std::path::Path) -> Result<(), String> {
+/// file ([`helper_permission`]) once the wait is over. `Err` when neither
+/// says anything (a slow or stopped helper): no answer, not "asking".
+fn wait_for_helper(result: &std::path::Path) -> Result<Result<(), String>, String> {
     let until = std::time::Instant::now() + HELPER_WAIT;
     loop {
         if let Ok(text) = std::fs::read_to_string(result) {
             if !text.trim().is_empty() {
                 let _ = std::fs::remove_file(result);
-                return helper_result(&text);
+                return Ok(helper_result(&text));
             }
         }
         if std::time::Instant::now() >= until {
@@ -413,10 +428,20 @@ fn wait_for_helper(result: &std::path::Path) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    match helper_permission().as_deref() {
-        Some("denied") => Err(DENIED.into()),
-        Some("authorized") => Err("CoderHelm's notifier didn't say whether macOS showed it. Run coderhelm update, then send another test.".into()),
-        _ => Err(ASKING.into()),
+    late_answer(helper_permission().as_deref())
+}
+
+/// What a helper that didn't answer in time leaves to go on: macOS's
+/// setting as it last wrote it. Only "denied" and "not asked yet" are
+/// answers; anything else is no answer.
+pub fn late_answer(permission: Option<&str>) -> Result<Result<(), String>, String> {
+    match permission {
+        Some("denied") => Ok(Err(DENIED.into())),
+        Some("not_determined") => Ok(Err(ASKING.into())),
+        Some("authorized") => {
+            Err("CoderHelm's notifier didn't say in time whether macOS showed it".into())
+        }
+        _ => Err("CoderHelm's notifier didn't answer in time".into()),
     }
 }
 
@@ -504,6 +529,20 @@ pub fn open(link: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_helper_that_is_slow_is_no_answer_not_asking() {
+        assert_eq!(late_answer(Some("denied")), Ok(Err(DENIED.to_string())));
+        assert_eq!(
+            late_answer(Some("not_determined")),
+            Ok(Err(ASKING.to_string()))
+        );
+        // No permission file, an unreadable one, or "authorized" with no
+        // result: couldn't check, never "macOS is asking".
+        assert!(late_answer(None).is_err());
+        assert!(late_answer(Some("authorized")).is_err());
+        assert!(late_answer(Some("something new")).is_err());
+    }
 
     #[test]
     fn only_the_key_and_fixed_words() {

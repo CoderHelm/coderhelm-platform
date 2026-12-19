@@ -357,6 +357,41 @@ async fn with_the_switches_off_nothing_is_offered_and_every_call_is_refused_clea
 }
 
 #[tokio::test]
+async fn a_failed_sources_read_never_claims_without_the_fields_to_hide() {
+    let (f, state) = setup().await;
+    member(&f, PRIYA, "admin", Some("priya-raman"), "active");
+    connect_everything(&f, &state).await;
+    switches(&state, true, true).await;
+    {
+        let store = crate::routes::agent_policy::store(&state);
+        let mut p = store.load(TEAM).await.unwrap();
+        let before = p.version;
+        p.local_runs.data.own_databases = true;
+        p.version = before + 1;
+        store.save(TEAM, &p, before).await.unwrap();
+    }
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    seed_run(&f, &state, "RUN1", "SHOP-412").await;
+    let (_, v) = poll(&state, &tok, beat()).await;
+    let offer = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+    // The team's data sources can't be read now.
+    f.store.fail_prefix_queries("settings", TEAM, "DATASOURCE#");
+    let (s, c) = read(
+        runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN1".into()),
+            Json(ClaimRequest { offer_id: offer }),
+        )
+        .await,
+    )
+    .await;
+    // Refused and retried, never a token with an empty list of fields to
+    // hide in the person's own dev database.
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{c}");
+}
+
+#[tokio::test]
 async fn a_person_who_may_not_use_data_sources_gets_no_connector_reads() {
     let (f, state) = setup().await;
     // Priya is a member: the Data sources page isn't hers.

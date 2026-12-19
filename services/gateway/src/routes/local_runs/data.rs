@@ -163,15 +163,11 @@ pub fn hidden_fields_for(sources: &[Source], repo: &str) -> Vec<String> {
     out
 }
 
-/// The team's sources, or none when they can't be read.
-async fn sources(state: &AppState, team_id: &str) -> Vec<Source> {
-    match store::list_sources(&state.dynamo, &state.config.settings_table_name, team_id).await {
-        Ok(s) => s,
-        Err(e) => {
-            warn!(error = %e, "Data sources not listed for a local run");
-            Vec::new()
-        }
-    }
+/// The team's sources, or why they couldn't be read.
+async fn sources(state: &AppState, team_id: &str) -> Result<Vec<Source>, String> {
+    store::list_sources(&state.dynamo, &state.config.settings_table_name, team_id)
+        .await
+        .map_err(|e| format!("data sources not read: {e}"))
 }
 
 /// Connections whose read tools a run may use: those the person can use,
@@ -201,18 +197,21 @@ pub fn tool_is_read(
 }
 
 /// What the team's block gives a run being claimed (or renewed), and the
-/// hidden fields for the person's own dev database.
+/// hidden fields for the person's own dev database; or why it couldn't be
+/// worked out. A failed read is never "no sources": that would hand a run
+/// fewer tools and, worse, an empty list of fields to hide in the person's
+/// own dev database. The caller fails the claim and it is tried again.
 pub async fn scope(
     state: &AppState,
     p: &DataPolicy,
     repo: &str,
     member: &Claims,
-) -> (DataClaims, Vec<String>) {
+) -> Result<(DataClaims, Vec<String>), String> {
     if !p.team_sources && !p.infra_tools && !p.team_tools && !p.own_databases {
-        return (DataClaims::default(), Vec::new());
+        return Ok((DataClaims::default(), Vec::new()));
     }
     let all = if p.team_sources || p.own_databases {
-        sources(state, &member.team_id).await
+        sources(state, &member.team_id).await?
     } else {
         Vec::new()
     };
@@ -228,7 +227,7 @@ pub async fn scope(
     };
     let refs: Vec<&Source> = all.iter().collect();
     let have = if p.infra_tools || (p.team_sources && may) {
-        super::ops::have_for(state, &member.team_id, repo).await
+        super::ops::have_for(state, &member.team_id, repo).await?
     } else {
         super::ops::Have::default()
     };
@@ -238,7 +237,7 @@ pub async fn scope(
     } else {
         Vec::new()
     };
-    (claims, hidden)
+    Ok((claims, hidden))
 }
 
 // ── Answers ────────────────────────────────────────────────────────────
@@ -582,6 +581,8 @@ pub async fn source_names(state: &AppState, c: &RunClaims) -> Vec<(String, Strin
     }
     sources(state, &c.team_id)
         .await
+        .inspect_err(|e| warn!(error = %e, "Source names not read for a listing"))
+        .unwrap_or_default()
         .into_iter()
         .filter(|s| c.live_sources.contains(&s.id))
         .map(|s| (s.id, s.name))
@@ -670,7 +671,16 @@ async fn team_lookup(
 ) -> Response {
     let c = &call.claims;
     let source_id = args["source"].as_str().unwrap_or("").to_string();
-    let all = sources(state, &c.team_id).await;
+    let all = match sources(state, &c.team_id).await {
+        Ok(a) => a,
+        Err(e) => {
+            warn!(error = %e, "Data sources not read for a lookup");
+            return text_error(
+                id,
+                "CoderHelm couldn't read your team's data sources just now. Try again in a moment.",
+            );
+        }
+    };
     // One source of the right kind may be named implicitly.
     let source = if source_id.is_empty() {
         let fit: Vec<&Source> = all

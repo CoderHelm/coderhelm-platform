@@ -405,11 +405,65 @@ pub fn run_entry(config: &Value, env: &dyn Fn(&str) -> Option<String>) -> Result
 /// annotations. The server is stopped at once after. `None` when it didn't
 /// answer. Its environment is the person's own entry, on this machine.
 pub fn list_tools(config: &Value, wait: Duration) -> Option<Vec<McpTool>> {
+    let shell = shell_env();
+    list_tools_env(config, wait, &|k: &str| lookup(&shell, k))
+}
+
+/// A server that didn't answer is asked again after this long (an answer
+/// is kept for the cache's own time).
+const FAIL_RETRY_SECS: u64 = 600;
+
+/// The person's login shell's environment (`${VAR}` in an MCP config and
+/// the PATH that finds `npx` or `uvx` come from there in a terminal; a
+/// background item has neither). Read at most once an hour; empty, and
+/// said, when the shell gives none.
+type ShellEnv = Option<(Instant, Vec<(String, String)>)>;
+
+fn shell_env() -> Vec<(String, String)> {
+    use std::sync::{Mutex, OnceLock};
+    static C: OnceLock<Mutex<ShellEnv>> = OnceLock::new();
+    let c = C.get_or_init(Default::default);
+    let mut g = c.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, env)) = g.as_ref() {
+        if at.elapsed() < Duration::from_secs(3600) {
+            return env.clone();
+        }
+    }
+    let env = match crate::project::capture(&home::user_home()) {
+        Ok((env, _)) => {
+            crate::unknown::set(crate::unknown::Check::McpServers, "your shell", None);
+            env
+        }
+        Err(why) => {
+            crate::unknown::set(crate::unknown::Check::McpServers, "your shell", Some(&why));
+            Vec::new()
+        }
+    };
+    *g = Some((Instant::now(), env.clone()));
+    env
+}
+
+/// A variable as the person's terminal has it: their shell's, then this
+/// process's.
+pub fn lookup(shell: &[(String, String)], k: &str) -> Option<String> {
+    shell
+        .iter()
+        .find(|(n, _)| n == k)
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var(k).ok())
+}
+
+/// [`list_tools`] with the environment `env` gives (`${VAR}`, and the PATH
+/// the command and its launcher are found on).
+pub fn list_tools_env(
+    config: &Value,
+    wait: Duration,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<Vec<McpTool>> {
     if transport(config) != McpTransport::Stdio {
         return None;
     }
-    let env = |k: &str| std::env::var(k).ok();
-    let entry = run_entry(config, &env).ok()?;
+    let entry = run_entry(config, env).ok()?;
     let cmd = entry["command"].as_str()?;
     let args: Vec<String> = entry["args"]
         .as_array()
@@ -425,6 +479,10 @@ pub fn list_tools(config: &Value, wait: Duration) -> Option<Vec<McpTool>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0);
+    // `npx`'s own `#!/usr/bin/env node` needs the person's PATH too.
+    if let Some(path) = env("PATH") {
+        c.env("PATH", path);
+    }
     if let Some(env) = entry["env"].as_object() {
         for (k, v) in env {
             if let Some(v) = v.as_str() {
@@ -554,7 +612,14 @@ pub fn tools_for(
     let key = cache_key(e);
     let hash = config_hash(&e.config);
     if let Some(l) = cache.get(&key) {
-        if l.hash == hash && now_secs().saturating_sub(l.at) < max_age {
+        // A server that didn't answer is asked again soon, never kept as
+        // "no answer" for the cache's whole time.
+        let keep = if l.tools.is_some() {
+            max_age
+        } else {
+            max_age.min(FAIL_RETRY_SECS)
+        };
+        if l.hash == hash && now_secs().saturating_sub(l.at) < keep {
             return l.tools.clone();
         }
     }
@@ -1132,6 +1197,92 @@ mod tests {
         for never in ["preview-mcp", "other-mcp", "pg-mcp"] {
             assert!(!asked.contains(&never.to_string()), "{never} was started");
         }
+    }
+
+    #[test]
+    fn a_server_is_found_with_the_persons_path_and_variables() {
+        let t = tmp("shellenv");
+        let bin = t.0.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let srv = bin.join("fake-mcp");
+        std::fs::write(
+            &srv,
+            r#"#!/bin/sh
+[ "$TOKEN" = "tok-larkspur" ] || exit 3
+while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"f","version":"1"}}}';;
+    *'"id":2'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"look","annotations":{"readOnlyHint":true}}]}}';;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&srv, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = json!({"command": "fake-mcp", "env": {"TOKEN": "${MCP_TOKEN}"}});
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        // The person's shell: the folder on PATH and the variable set.
+        let shell = |k: &str| match k {
+            "PATH" => Some(path.clone()),
+            "MCP_TOKEN" => Some("tok-larkspur".to_string()),
+            _ => None,
+        };
+        let tools = list_tools_env(&cfg, Duration::from_secs(10), &shell).expect("answered");
+        assert_eq!(tools.len(), 1);
+        // A background item's own: neither, so no answer.
+        let bare = |k: &str| match k {
+            "PATH" => Some("/usr/bin:/bin".to_string()),
+            _ => None,
+        };
+        assert!(list_tools_env(&cfg, Duration::from_secs(10), &bare).is_none());
+        // Variables come from the shell first.
+        let sh = vec![("MCP_TOKEN".to_string(), "from-shell".to_string())];
+        assert_eq!(lookup(&sh, "MCP_TOKEN").as_deref(), Some("from-shell"));
+    }
+
+    #[test]
+    fn a_server_that_didnt_answer_is_asked_again_soon() {
+        let _h = home::testenv::home("mcpfail");
+        home::ensure().unwrap();
+        let e = Entry {
+            name: "tracker".into(),
+            scope: McpScope::User,
+            repo: String::new(),
+            config: json!({"command": "tracker-mcp"}),
+            approved: Some(true),
+        };
+        let asked = std::cell::Cell::new(0);
+        let none = |_: &Value| {
+            asked.set(asked.get() + 1);
+            None
+        };
+        assert!(tools_for(&e, CACHE_SECS, &none).is_none());
+        assert!(tools_for(&e, CACHE_SECS, &none).is_none());
+        assert_eq!(asked.get(), 1, "kept for a little while");
+        // Eleven minutes on: asked again, not kept for six hours.
+        let age = |secs: u64| {
+            let p = cache_path();
+            let mut c: BTreeMap<String, Listed> =
+                serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+            for l in c.values_mut() {
+                l.at = now_secs() - secs;
+            }
+            std::fs::write(&p, serde_json::to_vec(&c).unwrap()).unwrap();
+        };
+        age(660);
+        assert!(tools_for(&e, CACHE_SECS, &none).is_none());
+        assert_eq!(asked.get(), 2);
+        // An answer is kept for the cache's own time.
+        let some = |_: &Value| {
+            asked.set(asked.get() + 1);
+            Some(Vec::new())
+        };
+        age(660);
+        assert!(tools_for(&e, CACHE_SECS, &some).is_some());
+        age(660);
+        assert!(tools_for(&e, CACHE_SECS, &some).is_some());
+        assert_eq!(asked.get(), 3);
     }
 
     #[test]

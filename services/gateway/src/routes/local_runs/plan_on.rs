@@ -282,7 +282,10 @@ pub async fn run_plan_on(
                 );
             }
             if !waiting_on_mac {
-                let online = mac_online(&t, &team, &claims.sub).await;
+                let online = match mac_online(&t, &team, &claims.sub).await {
+                    Ok(o) => o,
+                    Err(e) => return unavailable("Machines not read for planning on a Mac", e),
+                };
                 if !online {
                     return (
                         StatusCode::CONFLICT,
@@ -318,16 +321,18 @@ pub async fn run_plan_on(
     })
 }
 
-/// One of the person's machines was heard from just now and isn't paused.
-async fn mac_online(t: &Tables, team: &str, person: &str) -> bool {
-    let devices = t.devices(team).await.unwrap_or_default();
+/// One of the person's machines was heard from just now and isn't paused;
+/// or why the machines couldn't be read (never "offline" from a failed
+/// read).
+async fn mac_online(t: &Tables, team: &str, person: &str) -> Result<bool, String> {
+    let devices = t.devices(team).await?;
     let n = now();
-    devices.iter().any(|d| {
+    Ok(devices.iter().any(|d| {
         d.person_id == person
             && d.active()
             && !d.paused
             && n - d.last_seen <= common::local_runs::route::ONLINE_SECS
-    })
+    }))
 }
 
 /// Which models a run's plan and code ran on, and why when one isn't the

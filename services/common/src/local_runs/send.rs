@@ -292,7 +292,10 @@ async fn desktop_off_for(ctx: &Ctx<'_>, team: &str, person: &str) -> bool {
     )
     .await
     else {
-        return false;
+        // A failed read counts as "desktop off": the moment also goes by
+        // email rather than possibly reaching no one.
+        tracing::warn!("Machines not read for a notice: sent by email too");
+        return true;
     };
     let devices: Vec<super::store::Device> = items
         .iter()
