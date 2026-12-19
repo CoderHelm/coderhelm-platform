@@ -25,6 +25,9 @@ mod mcp_data;
 mod mcp_knowledge;
 mod mcp_lookups;
 mod mcp_oauth;
+/// The MCP reference the docs render (`docs/api/mcp-tools.json`).
+#[cfg(test)]
+mod mcp_reference;
 mod mcp_server;
 mod member_access;
 mod middleware;

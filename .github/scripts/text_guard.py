@@ -36,7 +36,11 @@ JIRA_PREFIX_ALLOW = {
     "AES", "AVX", "CVE", "CWE", "ECMA", "GHSA", "HTTP", "IEEE", "ISO", "PEP",
     "RFC", "RSA", "SHA", "TLS", "UTF",
 }
-JIRA_KEY_ALLOW = {"ENG-142", "WEB-42", "PROJ-123", "ABC-123", "KEY-123"}
+JIRA_KEY_ALLOW = {
+    "ENG-142", "WEB-42", "PROJ-123", "ABC-123", "KEY-123",
+    # The MCP tools' own examples, which docs/api/mcp-tools.json carries.
+    "ACME-12", "ACME-412", "ACME-420",
+}
 
 # The synthetic ids the API reference and the webhook docs use in examples.
 # A new example id goes here, never a real one.
