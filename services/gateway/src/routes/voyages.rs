@@ -574,7 +574,7 @@ pub struct EditResult {
     #[schema(example = json!(["That closes a loop: 2.1, 2.3, 2.1."]))]
     pub refused: Vec<String>,
     /// What CoderHelm changed by itself ("merged 2 small items"), and what
-    /// Jira or GitHub didn't take: the edit still stands here ("WEB-43
+    /// Jira or GitHub didn't take: the edit still stands here ("ABC-123
     /// waits on WEB-42 here; Jira didn't take the link: <why>.").
     #[schema(example = json!(["Merged 2 small items."]))]
     pub notes: Vec<String>,

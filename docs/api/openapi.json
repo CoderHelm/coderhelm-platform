@@ -1943,7 +1943,7 @@
         "description": "The breakdown after the edits.",
         "properties": {
           "notes": {
-            "description": "What CoderHelm changed by itself (\"merged 2 small items\"), and what\nJira or GitHub didn't take: the edit still stands here (\"WEB-43\nwaits on WEB-42 here; Jira didn't take the link: <why>.\").",
+            "description": "What CoderHelm changed by itself (\"merged 2 small items\"), and what\nJira or GitHub didn't take: the edit still stands here (\"ABC-123\nwaits on WEB-42 here; Jira didn't take the link: <why>.\").",
             "examples": [
               [
                 "Merged 2 small items."
