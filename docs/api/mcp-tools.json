@@ -1015,6 +1015,35 @@
     {
       "access": "act",
       "capabilities": [
+        "local_runs"
+      ],
+      "description": "Moves a run CoderHelm's cloud is about to code to a machine, until the cloud writes its first change, or a run waiting for a machine to CoderHelm's cloud. to: mine (the assignee's own machines, the assignee only), machine:<id or name> (a team machine; admins, or the machine's owner where it allows that kind of work, the same check as run_on), or cloud. The run's Activity says who moved it where; a run whose coding already started stays where it is, with why.",
+      "inputs": [
+        {
+          "description": "The run's id, from list_runs.",
+          "name": "run_id",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "description": "mine, machine:<id or name>, or cloud.",
+          "name": "to",
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "name": "move_run",
+      "role": "member",
+      "role_by_kind": false,
+      "role_max": "member",
+      "scopes": [
+        "runs:write"
+      ],
+      "title": "Move a run before coding starts"
+    },
+    {
+      "access": "act",
+      "capabilities": [
         "runs"
       ],
       "description": "Answers the questions a run that needs input asked (get_run lists them with their ids), the same as answering on the run page: the answers are posted on the ticket as yours and the work goes on in a new run that reads them word for word.",
