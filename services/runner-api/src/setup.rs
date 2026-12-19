@@ -48,6 +48,9 @@ pub enum SetupKind {
     Memory,
 }
 
+fn yes() -> bool {
+    true
+}
 fn default_kinds() -> Vec<SetupKind> {
     vec![
         SetupKind::Skills,
@@ -59,11 +62,11 @@ fn default_kinds() -> Vec<SetupKind> {
 }
 
 /// The team's bounds: "People may use parts of their own Claude setup".
-/// Off until an admin turns it on.
+/// On unless an admin turns it off; each person still picks each item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SetupPolicy {
-    #[serde(default)]
+    #[serde(default = "yes")]
     pub on: bool,
     /// Which kinds people may pick. Auto memory only when listed.
     #[serde(default = "default_kinds")]
@@ -1056,8 +1059,12 @@ mod tests {
     }
 
     #[test]
-    fn the_team_policy_is_off_until_turned_on_and_bounds_the_picks() {
-        let off = SetupPolicy::default();
+    fn the_team_policy_is_on_until_turned_off_and_bounds_the_picks() {
+        let fresh = SetupPolicy::default();
+        assert!(fresh.on && fresh.allows(SetupKind::Skills));
+        // Auto memory only when the team lists it, even when on.
+        assert!(!fresh.allows(SetupKind::Memory));
+        let off: SetupPolicy = serde_json::from_str(r#"{"on":false}"#).unwrap();
         assert!(!off.on);
         assert!(!off.allows(SetupKind::Skills));
         assert!(!off.allows(SetupKind::Memory));

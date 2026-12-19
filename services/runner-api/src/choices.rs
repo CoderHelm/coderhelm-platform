@@ -653,11 +653,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_new_person_starts_on_with_one_at_a_time_and_asked_about_teammates() {
+    fn a_new_person_starts_on_with_one_at_a_time_and_teammates_items_accepted() {
         let c = Choices::default();
         assert!(c.on && c.keep_awake && c.low_priority && c.notifications);
         assert_eq!(c.slots, 1);
-        assert!(!c.accept_voyage_items, "teammates' items ask by default");
+        assert!(
+            c.accept_voyage_items,
+            "teammates' items are accepted by default"
+        );
         assert!(c.repos.is_empty());
     }
 
@@ -768,7 +771,7 @@ mod tests {
             assert!(!value_words(&c, s.key).is_empty(), "{}", s.key);
             assert!(!s.label.is_empty() && !s.help.is_empty());
         }
-        assert_eq!(value_words(&c, "teammate-items"), "ask");
+        assert_eq!(value_words(&c, "teammate-items"), "accept");
     }
 
     #[test]

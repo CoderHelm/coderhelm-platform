@@ -775,6 +775,68 @@ async fn the_kill_switch_stops_every_machine_and_refuses_uploads() {
 }
 
 #[tokio::test]
+async fn a_fresh_team_reads_every_capability_on_and_an_admins_off_is_kept_with_who() {
+    use runner_api::policy::Capability;
+    let (_f, state) = setup().await;
+    let admin = claims(ADMIN, "admin", Some("dana-k"));
+    // GET for a team that never saved the block: every capability on, and
+    // work waits for the machine.
+    let (s, v) = read(dash::policy(State(state.clone()), Extension(admin.clone())).await).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    for (path, want) in [
+        ("/data/team_sources", true),
+        ("/data/infra_tools", true),
+        ("/data/team_tools", true),
+        ("/data/own_databases", true),
+        ("/services/on", true),
+        ("/services/builds", true),
+        ("/services/job_container", true),
+        ("/own_setup/on", true),
+        ("/own_mcp/on", true),
+    ] {
+        assert_eq!(
+            v.pointer(path).and_then(Value::as_bool),
+            Some(want),
+            "{path}: {v}"
+        );
+    }
+    assert_eq!(v["fallback"], "wait");
+    assert!(v.get("turned_off").is_none(), "{v}");
+
+    // The admin turns team data sources off: kept, with who.
+    let mut off: runner_api::policy::LocalRunsPolicy = serde_json::from_value(v).unwrap();
+    off.data.team_sources = false;
+    let (s, v) =
+        read(dash::save_policy(State(state.clone()), Extension(admin.clone()), Json(off)).await)
+            .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, v) = read(dash::policy(State(state.clone()), Extension(admin.clone())).await).await;
+    assert_eq!(v["data"]["team_sources"], false, "{v}");
+    assert_eq!(v["data"]["infra_tools"], true, "{v}");
+    let p: runner_api::policy::LocalRunsPolicy = serde_json::from_value(v).unwrap();
+    let t = p
+        .turned_off_by(Capability::TeamSources)
+        .expect("who turned it off");
+    assert!(!t.by.is_empty() && !t.at.is_empty());
+    assert_eq!(t.by_id, ADMIN);
+
+    // The person's Your machine says it too.
+    let (_, me) = read(
+        dash::me(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(me["team"]["data"]["team_sources"], false, "{me}");
+    assert_eq!(
+        me["team"]["data"]["team_sources_off"]["by_id"], ADMIN,
+        "{me}"
+    );
+}
+
+#[tokio::test]
 async fn policy_saves_are_checked_and_versioned() {
     use common::agent_policy::store::{PolicyStore, StoreError};
     let (_f, state) = setup().await;

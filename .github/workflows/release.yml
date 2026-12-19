@@ -285,6 +285,20 @@ jobs:
           npm run build
           test -f out/index.html
           tar -czf "$GITHUB_WORKSPACE/dist/dashboard.tar.gz" -C out .
+      # The product's release notes as of that dashboard commit, for each
+      # install's "What's new" email (.github/scripts/whats_new.py). A
+      # commit from before the notes folder ships none, and installs skip
+      # this release in the email.
+      - name: What's new
+        run: |
+          code=0
+          python3 .github/scripts/whats_new.py dashboard-src > "$RUNNER_TEMP/whats-new.json" || code=$?
+          case "$code" in
+            0) mv "$RUNNER_TEMP/whats-new.json" dist/whats-new.json
+               echo "whats-new.json: $(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["notes"]))' dist/whats-new.json) notes" ;;
+            3) echo "::notice::the dashboard commit has no release notes folder: no whats-new.json" ;;
+            *) exit "$code" ;;
+          esac
 
       # ── Source, installer, script, template ────────────────────────
       - name: Source and installer
@@ -379,7 +393,10 @@ jobs:
           retention-days: 3
       - name: Checksums
         run: |
-          (cd dist && sha256sum gateway.zip worker.zip mcp-proxy.zip dashboard.tar.gz source.tar.gz coderhelm-selfhost.tgz install.sh coderhelm.json coderhelm-native.tar.gz models.json coderhelm-log-reader.yaml coderhelm-log-reader-update.yaml coderhelm-aws-access.yaml coderhelm-bedrock-export.yaml > SHA256SUMS)
+          extra=""
+          [ -f dist/whats-new.json ] && extra="whats-new.json"
+          # shellcheck disable=SC2086 # extra is one name or none
+          (cd dist && sha256sum gateway.zip worker.zip mcp-proxy.zip dashboard.tar.gz source.tar.gz coderhelm-selfhost.tgz install.sh coderhelm.json coderhelm-native.tar.gz models.json coderhelm-log-reader.yaml coderhelm-log-reader-update.yaml coderhelm-aws-access.yaml coderhelm-bedrock-export.yaml $extra > SHA256SUMS)
           cat dist/SHA256SUMS
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

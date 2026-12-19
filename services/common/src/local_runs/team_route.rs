@@ -215,15 +215,36 @@ pub fn decide(i: &TeamInput<'_>) -> Decision {
     if m.paused || i.owner_settings.is_some_and(|s| s.paused) {
         return cloud(RouteReason::TeamMachinePaused);
     }
+    // The owner's choice for this machine when it can't take work now,
+    // else the team's: by default, the work waits for the machine (up to
+    // the longest hold), offered to it alone.
+    let waits = i
+        .owner_settings
+        .and_then(|s| s.machine_offline.get(&m.device_id).copied())
+        .unwrap_or(policy.fallback)
+        == runner_api::policy::Fallback::Wait;
+    let wait_for = |why: RouteReason| {
+        if waits {
+            Decision {
+                executor: Executor::Local,
+                reason: RouteReason::TeamMachine,
+                device: Some(m.device_id.clone()),
+                wait_minutes: Some(None),
+                why: WhereWhy::of_reason(why),
+            }
+        } else {
+            cloud(why)
+        }
+    };
     if i.now - m.last_seen > ONLINE_SECS {
-        return cloud(RouteReason::TeamMachineOffline);
+        return wait_for(RouteReason::TeamMachineOffline);
     }
     if !m.readiness.is_empty()
         || !runner_api::at_least(&m.claude_version, &policy.min_claude_version)
         || !runner_api::at_least(&m.runner_version, &policy.min_runner_version)
         || !policy.auth_allowed(m.auth)
     {
-        return cloud(RouteReason::TeamMachineNotReady);
+        return wait_for(RouteReason::TeamMachineNotReady);
     }
     let repo = i.repo.to_ascii_lowercase();
     let picked = i.owner_settings.is_none_or(|s| {
@@ -233,13 +254,13 @@ pub fn decide(i: &TeamInput<'_>) -> Decision {
         return cloud(RouteReason::TeamMachineNoRepo);
     }
     if m.busy >= m.free_slots {
-        return cloud(RouteReason::TeamMachineBusy);
+        return wait_for(RouteReason::TeamMachineBusy);
     }
     Decision {
         executor: Executor::Local,
         reason: RouteReason::TeamMachine,
         device: Some(m.device_id.clone()),
-        wait_minutes: None,
+        wait_minutes: waits.then_some(None),
         why: WhereWhy::of_reason(RouteReason::TeamMachine),
     }
 }
@@ -576,7 +597,7 @@ pub fn run_on(i: &RunOnInput<'_>) -> team_work::RunOn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use runner_api::policy::Mode;
+    use runner_api::policy::{Fallback, Mode};
     use runner_api::{AuthKind, Readiness};
 
     const NOW: i64 = 1_800_000_000;
@@ -652,7 +673,53 @@ mod tests {
         assert_eq!(d.executor, Executor::Local);
         assert_eq!(d.reason, RouteReason::TeamMachine);
         assert_eq!(d.device.as_deref(), Some("dev-desk"));
-        assert_eq!(d.wait_minutes, None);
+        // By default an offer it doesn't claim waits for it.
+        assert_eq!(d.wait_minutes, Some(None));
+        let timed = LocalRunsPolicy {
+            fallback: Fallback::WaitThenCloud,
+            ..policy()
+        };
+        assert_eq!(decide(&input(&timed, &s, desk())).wait_minutes, None);
+    }
+
+    #[test]
+    fn by_default_routed_work_waits_for_its_machine_with_why() {
+        let (p, s) = (policy(), consenting(&[WorkKind::Security]));
+        let waits = |m: Machine| {
+            let d = decide(&input(&p, &s, m));
+            (d.executor, d.device, d.wait_minutes, d.why)
+        };
+        let mut off = desk();
+        off.last_seen = NOW - 600;
+        assert_eq!(
+            waits(off),
+            (
+                Executor::Local,
+                Some("dev-desk".into()),
+                Some(None),
+                WhereWhy::MachineOffline
+            )
+        );
+        let mut busy = desk();
+        busy.busy = 1;
+        assert_eq!(waits(busy).3, WhereWhy::MachineBusy);
+        let mut sick = desk();
+        sick.readiness = vec![Readiness::DiskNotEncrypted];
+        assert_eq!(waits(sick).3, WhereWhy::MachineNotReady);
+        // The owner's own timed choice for the machine is kept.
+        let mut own = s.clone();
+        own.machine_offline
+            .insert("dev-desk".into(), Fallback::WaitThenCloud);
+        let mut off = desk();
+        off.last_seen = NOW - 600;
+        assert_eq!(
+            decide(&input(&p, &own, off)).reason,
+            RouteReason::TeamMachineOffline
+        );
+        // Removed: never waits.
+        let mut gone = desk();
+        gone.removed = true;
+        assert_eq!(decide(&input(&p, &s, gone)).executor, Executor::Cloud);
     }
 
     #[test]
@@ -681,7 +748,12 @@ mod tests {
 
     #[test]
     fn every_fallback_has_its_reason() {
-        let (p, s) = (policy(), consenting(&[WorkKind::Security]));
+        // Under a timed choice: the cloud, with why.
+        let p = LocalRunsPolicy {
+            fallback: Fallback::WaitThenCloud,
+            ..policy()
+        };
+        let s = consenting(&[WorkKind::Security]);
         let reason = |i: TeamInput<'_>| {
             let d = decide(&i);
             assert_eq!(d.executor, Executor::Cloud);
@@ -730,7 +802,7 @@ mod tests {
         assert_eq!(reason(input(&p, &s, m)), RouteReason::TeamMachineNotReady);
         let old = LocalRunsPolicy {
             min_runner_version: "0.9.0".into(),
-            ..policy()
+            ..p.clone()
         };
         assert_eq!(
             reason(input(&old, &s, desk())),

@@ -296,9 +296,22 @@ pub fn decide(i: &Input<'_>) -> Decision {
         return Decision::cloud(RouteReason::PolicyDenied, why);
     }
     let local_asked = i.over == Some(Override::Local) && i.override_by_assignee;
-    let live: Vec<&Machine> = i.machines.iter().filter(|m| !m.removed).collect();
+    // A removed machine is gone; so is one not heard from in a week (an
+    // uninstall that couldn't tell CoderHelm): nothing waits for either.
+    let gone_after = runner_api::machines::MACHINE_GONE_DAYS * 86_400;
+    let kept: Vec<&Machine> = i.machines.iter().filter(|m| !m.removed).collect();
+    let live: Vec<&Machine> = kept
+        .iter()
+        .copied()
+        .filter(|m| i.now - m.last_seen <= gone_after)
+        .collect();
     if live.is_empty() {
-        return Decision::cloud(RouteReason::NoRunner, W::NotSetUp);
+        let why = if kept.is_empty() {
+            W::NotSetUp
+        } else {
+            W::MachineGone
+        };
+        return Decision::cloud(RouteReason::NoRunner, why);
     }
     if !local_asked {
         let off = match i.settings {
@@ -324,51 +337,8 @@ pub fn decide(i: &Input<'_>) -> Decision {
     } else {
         W::MachineReady
     };
-    // The person's preferred ready machine: the first ready one in their
-    // order, or the one heard from last.
-    let ready: Vec<&&Machine> = live
-        .iter()
-        .filter(|m| ready_for(m, i.repo, policy, i.now))
-        .collect();
-    let picked = match i.settings.map(|s| &s.preferred_machine) {
-        Some(PreferredMachine::InOrder { order }) => order
-            .iter()
-            .find_map(|id| ready.iter().find(|m| &m.device_id == id).copied())
-            .or_else(|| ready.iter().max_by_key(|m| m.last_seen).copied()),
-        _ => ready.iter().max_by_key(|m| m.last_seen).copied(),
-    };
-    if let Some(m) = picked {
-        return Decision {
-            executor: Executor::Local,
-            reason,
-            device: Some(m.device_id.clone()),
-            wait_minutes: None,
-            why: ready_why,
-        };
-    }
-    // Every online machine says it can't: no waiting.
-    let online: Vec<&&Machine> = live
-        .iter()
-        .filter(|m| i.now - m.last_seen <= ONLINE_SECS && !m.paused)
-        .collect();
-    if !online.is_empty()
-        && online
-            .iter()
-            .all(|m| reports_problem(m, i.repo, policy, i.now))
-    {
-        return Decision::cloud(RouteReason::RunnerNotReady, W::MachineNotReady);
-    }
-    // Why no machine takes it now: all paused, one online but busy, or
-    // asleep.
-    let not_now = if live.iter().all(|m| m.paused) {
-        W::MachinePaused
-    } else if !online.is_empty() {
-        W::MachineBusy
-    } else {
-        W::MachineOffline
-    };
-    // Offline or busy: wait for it by the person's choice for that machine
-    // (the preferred one), else the team's fallback.
+    // The person's choice for the machine (the preferred one), else the
+    // team's: by default, wait for the machine.
     let own = i.settings.and_then(|s| {
         let first = match &s.preferred_machine {
             PreferredMachine::InOrder { order } => order.first().cloned(),
@@ -387,6 +357,63 @@ pub fn decide(i: &Input<'_>) -> Decision {
         .wait_minutes(),
         None => policy.wait_minutes(),
     };
+    // The person's preferred ready machine: the first ready one in their
+    // order, or the one heard from last.
+    let ready: Vec<&&Machine> = live
+        .iter()
+        .filter(|m| ready_for(m, i.repo, policy, i.now))
+        .collect();
+    let picked = match i.settings.map(|s| &s.preferred_machine) {
+        Some(PreferredMachine::InOrder { order }) => order
+            .iter()
+            .find_map(|id| ready.iter().find(|m| &m.device_id == id).copied())
+            .or_else(|| ready.iter().max_by_key(|m| m.last_seen).copied()),
+        _ => ready.iter().max_by_key(|m| m.last_seen).copied(),
+    };
+    if let Some(m) = picked {
+        // Offered now. Under "wait for the machine" an offer it doesn't
+        // claim waits for it too (up to the longest hold); under a timed
+        // choice the cloud takes it after the usual 10 minutes.
+        return Decision {
+            executor: Executor::Local,
+            reason,
+            device: Some(m.device_id.clone()),
+            wait_minutes: wait.is_none().then_some(None),
+            why: ready_why,
+        };
+    }
+    // Every online machine says it can't: under "wait for the machine" the
+    // run waits for it to be ready (and says why); under a timed choice,
+    // the cloud now, as before.
+    let online: Vec<&&Machine> = live
+        .iter()
+        .filter(|m| i.now - m.last_seen <= ONLINE_SECS && !m.paused)
+        .collect();
+    if !online.is_empty()
+        && online
+            .iter()
+            .all(|m| reports_problem(m, i.repo, policy, i.now))
+    {
+        if wait.is_none() {
+            return Decision {
+                executor: Executor::Local,
+                reason,
+                device: None,
+                wait_minutes: Some(None),
+                why: W::MachineNotReady,
+            };
+        }
+        return Decision::cloud(RouteReason::RunnerNotReady, W::MachineNotReady);
+    }
+    // Why no machine takes it now: all paused, one online but busy, or
+    // asleep.
+    let not_now = if live.iter().all(|m| m.paused) {
+        W::MachinePaused
+    } else if !online.is_empty() {
+        W::MachineBusy
+    } else {
+        W::MachineOffline
+    };
     match wait {
         Some(0) => Decision::cloud(RouteReason::AssigneeOfflineWaited, not_now),
         w => Decision {
@@ -402,6 +429,7 @@ pub fn decide(i: &Input<'_>) -> Decision {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use runner_api::machines::WhereWhy as W;
     use runner_api::policy::{Fallback, Mode};
 
     const NOW: i64 = 1_800_000_000;
@@ -656,8 +684,30 @@ mod tests {
     }
 
     #[test]
-    fn a_machine_with_a_problem_is_skipped_at_once() {
+    fn a_machine_that_isnt_ready_is_waited_for_by_default() {
         let (p, s) = (policy(), settings());
+        let mut m = machine("d", 5);
+        m.readiness = vec![Readiness::DiskNotEncrypted];
+        let d = decide(&input(&p, &s, std::slice::from_ref(&m)));
+        assert_eq!(
+            d,
+            Decision {
+                executor: Executor::Local,
+                reason: RouteReason::AssigneeRunner,
+                device: None,
+                wait_minutes: Some(None),
+                why: W::MachineNotReady,
+            }
+        );
+    }
+
+    #[test]
+    fn a_machine_with_a_problem_is_skipped_at_once_under_a_timed_choice() {
+        let s = settings();
+        let p = LocalRunsPolicy {
+            fallback: Fallback::WaitThenCloud,
+            ..policy()
+        };
         let mut m = machine("d", 5);
         m.readiness = vec![Readiness::ClaudeSignedOut];
         let d = decide(&input(&p, &s, std::slice::from_ref(&m)));
@@ -667,7 +717,7 @@ mod tests {
         old.claude_version = "2.1.200".into();
         let p2 = LocalRunsPolicy {
             min_claude_version: "2.1.330".into(),
-            ..policy()
+            ..p.clone()
         };
         assert_eq!(
             decide(&input(&p2, &s, &[old])).reason,
@@ -675,7 +725,7 @@ mod tests {
         );
         let p3 = LocalRunsPolicy {
             allowed_auth: vec![AuthKind::OrgPlan],
-            ..policy()
+            ..p.clone()
         };
         assert_eq!(
             decide(&input(&p3, &s, &[machine("d", 5)])).reason,
@@ -687,10 +737,26 @@ mod tests {
     fn an_offline_machine_is_waited_for_by_the_fallback() {
         let (p, s) = (policy(), settings());
         let ms = [machine("d", 600)];
+        // Nobody chose: wait for the machine, with no move to the cloud
+        // after 10 minutes.
         let d = decide(&input(&p, &s, &ms));
         assert_eq!(d.executor, Executor::Local);
         assert_eq!(d.device, None);
-        assert_eq!(d.wait_minutes, Some(Some(10)));
+        assert_eq!(d.wait_minutes, Some(None));
+        // The team's explicit 10 minutes is kept.
+        let ten = LocalRunsPolicy {
+            fallback: Fallback::WaitThenCloud,
+            ..policy()
+        };
+        assert_eq!(decide(&input(&ten, &s, &ms)).wait_minutes, Some(Some(10)));
+        // The person's own explicit 10 minutes for this machine is kept.
+        let mut mine = settings();
+        mine.machine_offline
+            .insert("d".into(), Fallback::WaitThenCloud);
+        assert_eq!(decide(&input(&p, &mine, &ms)).wait_minutes, Some(Some(10)));
+        // No machine set up: the cloud, as before.
+        let d = decide(&input(&p, &s, &[]));
+        assert_eq!((d.executor, d.why), (Executor::Cloud, W::NotSetUp));
         let now_cloud = LocalRunsPolicy {
             fallback: Fallback::CloudNow,
             ..policy()
@@ -708,6 +774,46 @@ mod tests {
         busy.busy = 1;
         let d = decide(&input(&p, &s, &[busy]));
         assert_eq!((d.executor, d.device), (Executor::Local, None));
+    }
+
+    #[test]
+    fn a_removed_or_long_gone_machine_never_holds_work() {
+        let (p, s) = (policy(), settings());
+        // Removed (`coderhelm uninstall` told CoderHelm): the cloud, as
+        // with no machine.
+        let mut removed = machine("d", 600);
+        removed.removed = true;
+        let d = decide(&input(&p, &s, &[removed]));
+        assert_eq!((d.executor, d.why), (Executor::Cloud, W::NotSetUp));
+        // Not heard from in a week (the uninstall couldn't tell it): the
+        // cloud, with the reason shown, never a silent wait.
+        let week = runner_api::machines::MACHINE_GONE_DAYS * 86_400;
+        let d = decide(&input(&p, &s, &[machine("d", week + 60)]));
+        assert_eq!(
+            (d.executor, d.reason, d.why),
+            (Executor::Cloud, RouteReason::NoRunner, W::MachineGone)
+        );
+        // Asleep for a day still waits.
+        let d = decide(&input(&p, &s, &[machine("d", 86_400)]));
+        assert_eq!((d.executor, d.wait_minutes), (Executor::Local, Some(None)));
+    }
+
+    #[test]
+    fn an_offer_a_ready_machine_doesnt_claim_waits_by_default() {
+        let (p, s) = (policy(), settings());
+        let ms = [machine("d", 5)];
+        let d = decide(&input(&p, &s, &ms));
+        assert_eq!(
+            (d.device.as_deref(), d.wait_minutes),
+            (Some("d"), Some(None))
+        );
+        // Under a timed choice the usual claim wait applies (`None`).
+        let ten = LocalRunsPolicy {
+            fallback: Fallback::WaitThenCloud,
+            ..policy()
+        };
+        let d = decide(&input(&ten, &s, &ms));
+        assert_eq!((d.device.as_deref(), d.wait_minutes), (Some("d"), None));
     }
 
     #[test]
@@ -788,11 +894,13 @@ mod tests {
         let d = decide(&input(&p, &every, &ms));
         assert_eq!(d.executor, Executor::Local, "{d:?}");
         assert_eq!(d.device.as_deref(), Some("d"));
-        // A repo the machine says it can't run is still refused.
+        // A repo the machine says it can't run is still refused: it isn't
+        // offered there, and (waiting for the machine by default) it waits
+        // and says why.
         m.unready_repos = vec!["larkspur/checkout".into()];
         let ms = [m];
         let d = decide(&input(&p, &every, &ms));
-        assert_eq!(d.executor, Executor::Cloud);
+        assert_eq!(d.device, None, "{d:?}");
         assert_eq!(d.why, WhereWhy::MachineNotReady);
     }
 

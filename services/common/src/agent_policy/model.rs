@@ -555,8 +555,9 @@ pub struct TeamPolicy {
     #[serde(default = "default_ask_timeout")]
     pub ask_timeout_secs: u64,
     /// Runs on people's own machines (`crate::local_runs`). Allowed by
-    /// default; each person still opts in by installing the runner.
-    #[serde(default)]
+    /// default; each person still opts in by installing the runner. Read
+    /// under today's defaults (`LocalRunsPolicy::upgraded`).
+    #[serde(default, deserialize_with = "runner_api::policy::deserialize_stored")]
     pub local_runs: runner_api::policy::LocalRunsPolicy,
     /// The local runs kill switch: every machine stops its Claude within
     /// 30 seconds and takes nothing new; uploads are refused.
