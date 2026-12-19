@@ -359,6 +359,7 @@ const CACHES: &[(&str, &str)] = &[
     ("common/src/reply_compose.rs::CACHE", "thread key plus a hash of the whole prompt it was written from"),
     ("common/src/review_check.rs::REFUSED", "installation id"),
     ("common/src/usage.rs::P", "model prices; install-wide config"),
+    ("common/src/mail/whats_new.rs::CACHE", "release version; the public release notes file of that release, the same for every install; no team data"),
     ("common/src/customer_guard/mod.rs::SET", "the common-words list; no data"),
     ("common/src/dynamo_names.rs::SET", "DynamoDB's reserved-word list; no data"),
     ("common/src/usage.rs::WARNED", "model id; log throttle"),
