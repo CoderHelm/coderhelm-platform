@@ -230,7 +230,40 @@ pub fn machine_view(d: &Device, member_live: bool, works: &[Work], t_now: i64) -
         notes: beat.notes.iter().cloned().map(|n| n.said()).collect(),
         plan_folder: beat.plan_folder.clone(),
         team_work: Vec::new(),
+        verdict: None,
     }
+}
+
+/// Can the machine run its person's tickets now: the router's checks, in
+/// its order, as one answer (`runner_api::verdict`). The same words reach
+/// the runner in its poll answer, so `coderhelm status` says what this
+/// page says.
+pub fn verdict_of(
+    d: &Device,
+    team: &super::Team,
+    person: Option<&Person>,
+    set: &PersonSettings,
+    t_now: i64,
+) -> runner_api::verdict::Verdict {
+    let beat = d.beat.clone().unwrap_or_default();
+    let p = &team.policy.local_runs;
+    let team_work_here = set
+        .team_work
+        .get(&d.device_id)
+        .is_some_and(|k| !k.is_empty());
+    runner_api::verdict::verdict(&runner_api::verdict::VerdictInput {
+        os: d.os,
+        local_runs_on: team.on() && p.isolation.available(),
+        team_paused: team.paused(),
+        person_allowed: person.is_some_and(|m| p.person_allowed(&m.id, &m.role)),
+        github_linked: person.is_some_and(|m| !m.github_login.trim().is_empty()),
+        person_off: !set.on && !team_work_here,
+        online: d.last_seen > 0 && t_now - d.last_seen <= OFFLINE_SECS,
+        paused: d.paused || beat.paused || set.paused,
+        readiness: &beat.readiness,
+        couldnt_check: &[],
+        repos: &beat.repos,
+    })
 }
 
 async fn machines_of(
@@ -243,12 +276,13 @@ async fn machines_of(
         .devices(team)
         .await
         .map_err(|e| unavailable("Machines not read", e))?;
-    let members: BTreeSet<String> = people(state, team)
+    let everyone = people(state, team)
         .await
-        .map_err(|e| unavailable("Members not read", e))?
-        .into_iter()
-        .map(|p| p.id)
-        .collect();
+        .map_err(|e| unavailable("Members not read", e))?;
+    let members: BTreeSet<String> = everyone.iter().map(|p| p.id.clone()).collect();
+    let policy = super::team(state, team)
+        .await
+        .map_err(|e| unavailable("Team policy not read", e))?;
     let works = t
         .team_works(team)
         .await
@@ -277,8 +311,14 @@ async fn machines_of(
         let Ok(set) = t.settings_of(team, &p).await else {
             continue;
         };
+        let person = everyone.iter().find(|x| x.id == p);
         for m in out.iter_mut().filter(|m| m.person_id == p) {
             m.team_work = set.team_work.get(&m.device_id).cloned().unwrap_or_default();
+            if let Some(d) = devices.iter().find(|d| d.device_id == m.device_id) {
+                if d.active() && person.is_some() {
+                    m.verdict = Some(verdict_of(d, &policy, person, &set, t_now));
+                }
+            }
         }
     }
     out.sort_by(|a, b| {
@@ -627,6 +667,7 @@ pub async fn me(State(state): State<Shared>, Extension(claims): Extension<Claims
     };
     let mut side = team_side(&team);
     (side.plan_model, side.code_model) = super::plan_on::team_models(&state, &claims.team_id).await;
+    let verdict = best_verdict(&machines);
     ok(Me {
         team: side,
         settings,
@@ -638,7 +679,27 @@ pub async fn me(State(state): State<Shared>, Extension(claims): Extension<Claims
         stats,
         admin_name,
         email: member.email.clone(),
+        verdict,
     })
+}
+
+/// The person's one answer: their readiest machine's (ready, then paused,
+/// not ready, couldn't check, offline, off), none without a machine.
+pub fn best_verdict(machines: &[Machine]) -> Option<runner_api::verdict::Verdict> {
+    use runner_api::verdict::VerdictState as S;
+    let rank = |s: S| match s {
+        S::Ready => 0,
+        S::Paused => 1,
+        S::NotReady => 2,
+        S::CouldntCheck => 3,
+        S::Offline => 4,
+        S::Off => 5,
+    };
+    machines
+        .iter()
+        .filter_map(|m| m.verdict.as_ref())
+        .min_by_key(|v| rank(v.state))
+        .cloned()
 }
 
 fn if_match(headers: &HeaderMap) -> Option<u64> {
@@ -3066,7 +3127,13 @@ pub async fn inbox(State(state): State<Shared>, Extension(claims): Extension<Cla
     )
     .await
     {
-        Ok(i) => ok(i),
+        Ok(mut i) => {
+            // The menu's "Your Mac" status, on every page the bell is on.
+            if let Ok(ms) = machines_of(&state, &claims.team_id, Some(&claims.sub)).await {
+                i.verdict = best_verdict(&ms);
+            }
+            ok(i)
+        }
         Err(e) => unavailable("Inbox not read", e),
     }
 }

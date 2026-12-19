@@ -1103,3 +1103,65 @@ async fn a_person_who_turned_it_off_stays_off_after_enrolling() {
     assert!(!set.on);
     assert_eq!(set.version, before + 1);
 }
+
+/// "Can my machine run tickets" is one answer: the poll hands the runner
+/// the words Your machine and the person's summary show, ready or not.
+#[tokio::test]
+async fn the_terminal_and_your_machine_give_the_same_answer() {
+    let (_f, state) = setup().await;
+    let (tok, _, device) = enrol(&state, "Priya's MacBook").await;
+    let mine = claims(PRIYA, "member", Some("priya-raman"));
+    let page = |state: Arc<AppState>, mine: Claims| async move {
+        let (s, me) = read(dash::me(State(state), Extension(mine)).await).await;
+        assert_eq!(s, StatusCode::OK, "{me}");
+        me
+    };
+    let (s, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["verdict"]["state"], "ready", "{v}");
+    assert_eq!(v["verdict"]["headline"], "Ready: tickets run on this Mac.");
+    let me = page(state.clone(), mine.clone()).await;
+    let m = me["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["device_id"] == device.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(m["verdict"], v["verdict"]);
+    assert_eq!(me["verdict"], v["verdict"]);
+    // The bell's answer carries it too, for the menu on every page.
+    let (_, inbox) = read(dash::inbox(State(state.clone()), Extension(mine.clone())).await).await;
+    assert_eq!(inbox["verdict"], v["verdict"]);
+
+    // Signed out: the same reason and fix on both sides.
+    let mut out = beat();
+    out.readiness = vec![runner_api::Readiness::ClaudeSignedOut];
+    let (_, v) = poll(&state, &tok, out).await;
+    assert_eq!(v["verdict"]["state"], "not_ready");
+    assert_eq!(
+        v["verdict"]["headline"],
+        "Not running tickets: Claude is signed out for CoderHelm runs."
+    );
+    assert_eq!(v["verdict"]["fix_command"], "coderhelm claude-login");
+    let me = page(state.clone(), mine.clone()).await;
+    assert_eq!(me["verdict"], v["verdict"]);
+
+    // "Run my tickets here" off: the person's own switch, named.
+    let t = tables(&state);
+    let set = t.settings_of(TEAM, PRIYA).await.unwrap();
+    let off = runner_api::machines::PersonSettings {
+        on: false,
+        ..set.clone()
+    };
+    t.save_settings(TEAM, PRIYA, &off, set.version)
+        .await
+        .unwrap();
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(v["verdict"]["state"], "off");
+    assert_eq!(
+        v["verdict"]["fix_command"],
+        "coderhelm settings set run-here on"
+    );
+    assert_eq!(page(state.clone(), mine).await["verdict"], v["verdict"]);
+}

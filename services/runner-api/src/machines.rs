@@ -457,6 +457,10 @@ pub struct Machine {
     /// it. Empty: none, and it can't be picked in "Where work runs".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub team_work: Vec<crate::team_work::WorkKind>,
+    /// Can it run tickets now: the one answer, in the words `coderhelm
+    /// status` prints (`crate::verdict`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<crate::verdict::Verdict>,
 }
 
 /// One thing the runner noticed about its machine, as a kind and a short
@@ -894,6 +898,10 @@ pub struct Me {
     /// The person's email, for "Send me the link".
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub email: String,
+    /// The person's answer to "can my machine run tickets": their readiest
+    /// machine's verdict; none without a machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<crate::verdict::Verdict>,
 }
 
 /// One round in the person's queue.

@@ -229,7 +229,7 @@ pub fn decide(i: &TeamInput<'_>) -> Decision {
     let picked = i.owner_settings.is_none_or(|s| {
         s.repos.is_empty() || s.repos.iter().any(|r| r.eq_ignore_ascii_case(i.repo))
     });
-    if !m.ready_repos.contains(&repo) || !picked {
+    if !super::route::takes_repo(m, &repo) || !picked {
         return cloud(RouteReason::TeamMachineNoRepo);
     }
     if m.busy >= m.free_slots {
@@ -467,6 +467,8 @@ pub fn run_on(i: &RunOnInput<'_>) -> team_work::RunOn {
                 )
             }
         } else if !i.repo.trim().is_empty()
+            // No repo listed: its person picked none, so it takes any.
+            && !m.ready_repos.is_empty()
             && !m
                 .ready_repos
                 .iter()
@@ -718,6 +720,10 @@ mod tests {
             reason(input(&p, &only_web, desk())),
             RouteReason::TeamMachineNoRepo
         );
+        // Lists no repo at all: its owner picked none, so it takes any.
+        let mut m = desk();
+        m.ready_repos.clear();
+        assert_eq!(decide(&input(&p, &s, m)).executor, Executor::Local);
         // A problem it reported, or a version or sign-in the team refuses.
         let mut m = desk();
         m.readiness = vec![Readiness::ClaudeSignedOut];
@@ -1059,6 +1065,13 @@ mod tests {
             "Sam hasn't allowed security fixes on this Mac Studio"
         );
         assert_eq!(r.options[4].why, "No repo picked for acme/web");
+        // A machine that lists no repo: its owner picked none, so it
+        // takes any (runners up to 0.1.7 report nothing then).
+        let mut any = ms.clone();
+        any[3].ready_repos.clear();
+        let r_any = run_on(&run_on_input(&any, &[], "USER#alex", true));
+        assert!(!r_any.options[4].disabled, "{:?}", r_any.options[4]);
+        assert_eq!(r_any.options[4].why, "");
         // A bulk selection names no repository: only consent is checked.
         let bulk = run_on(&RunOnInput {
             repo: "",

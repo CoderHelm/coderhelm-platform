@@ -452,17 +452,18 @@ pub fn setup(args: &[String]) -> i32 {
         // What `coderhelm status` will say, once the agent has started and
         // asked CoderHelm (it reports within seconds).
         match first_report(&since, Duration::from_secs(20)) {
-            Some(s) if state_words(Some(&s)) != "Ready" => {
-                println!("\n{}", state_words(Some(&s)));
-                for code in &s.readiness {
-                    println!("{} Fix: {}", code.line(), preflight::fix_line(*code));
+            Some(s) => {
+                // Setup ends with the answer Your machine shows.
+                let v = crate::follow::machine_verdict(Some(&s), chrono::Utc::now().timestamp());
+                println!("\n{}", v.headline);
+                if let Some(f) = fix_words(&v) {
+                    println!("{f}");
+                    println!("Check again any time: coderhelm status");
+                    return 0;
                 }
-                println!("Check again any time: coderhelm status");
-                return 0;
             }
-            Some(_) => {}
             None => println!(
-                "\nThe CoderHelm agent hasn't reported yet; check in a minute: coderhelm status"
+                "\nThe CoderHelm service hasn't reported yet; check in a minute: coderhelm status"
             ),
         }
     }
@@ -496,13 +497,12 @@ pub fn setup(args: &[String]) -> i32 {
 }
 
 /// The machine's state in a few words, from the agent's last report.
-pub(crate) fn state_words(s: Option<&daemon::Status>) -> String {
-    match s {
-        None => "Not running (the CoderHelm agent hasn't reported yet)".to_string(),
-        Some(s) if !s.connected => "Can't reach CoderHelm".into(),
-        Some(s) if s.paused || s.team_paused => "Paused".into(),
-        Some(s) if !s.readiness.is_empty() => format!("Not ready: {}", s.readiness[0].line()),
-        Some(_) => "Ready".into(),
+/// The verdict's fix as one line, or none when ready.
+pub(crate) fn fix_words(v: &runner_api::verdict::Verdict) -> Option<String> {
+    match (v.fix.as_str(), v.fix_command.as_str()) {
+        ("", _) => None,
+        (f, "") => Some(format!("Fix: {f}")),
+        (f, c) => Some(format!("Fix: {f} Run: {c}")),
     }
 }
 
@@ -533,12 +533,13 @@ pub fn status() -> i32 {
         return 1;
     }
     let s = daemon::read_status();
-    println!(
-        "On: {} · {} · {}",
-        cfg.machine_name,
-        state_words(s.as_ref()),
-        cfg.team_name
-    );
+    // The first line is the same answer Your machine gives, in its words.
+    let v = crate::follow::machine_verdict(s.as_ref(), chrono::Utc::now().timestamp());
+    println!("{}", v.headline);
+    if let Some(f) = fix_words(&v) {
+        println!("{f}");
+    }
+    println!("Machine: {} · {}", cfg.machine_name, cfg.team_name);
     if let Some(bin) = claude::bin() {
         let a = claude::auth_status(&bin, Some(&home::claude_dir()));
         if a.signed_in {
@@ -680,17 +681,55 @@ pub fn update_cmd(args: &[String]) -> i32 {
 
 pub fn fix() -> i32 {
     let cfg = home::Config::load();
-    let p = preflight::check(&TeamState::default(), &cfg.repos);
-    if p.readiness.is_empty() && p.repos.iter().all(|r| r.ready) {
-        println!("Nothing to fix.");
-        return 0;
+    if !cfg.enrolled() {
+        println!("Not set up. Run: coderhelm setup");
+        return 1;
     }
+    // The answer Your machine and `coderhelm status` give: fix that first.
+    let v = crate::follow::machine_verdict(
+        daemon::read_status().as_ref(),
+        chrono::Utc::now().timestamp(),
+    );
+    let ask_run =
+        |what: &str| interactive(&[]) && ask(&format!("{what} [y/N] ")).eq_ignore_ascii_case("y");
+    println!("{}", v.headline);
+    if let Some(f) = fix_words(&v) {
+        println!("{f}");
+    }
+    use runner_api::verdict::VerdictReason as C;
+    match v.code {
+        C::ServiceStopped => {
+            if std::env::var("CODERHELM_NO_UNIT").is_ok() {
+                println!("Start it with: coderhelm daemon");
+            } else if ask_run("Start the CoderHelm service now?") {
+                let bin = std::env::current_exe()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                match unit::install(&bin) {
+                    Ok(()) => println!("Started. Check in a minute: coderhelm status"),
+                    Err(e) => eprintln!("{e}"),
+                }
+            }
+        }
+        C::Paused if ask_run("Resume now?") => {
+            pause(false);
+        }
+        C::PersonOff if ask_run("Turn it on now?") => {
+            crate::repos_cli::settings(&["set".into(), "run-here".into(), "on".into()]);
+        }
+        _ => {}
+    }
+    // Everything this machine can check from here, with the team's last
+    // rules (FileVault, versions, sign-in kinds), not the defaults.
+    let team = daemon::read_status()
+        .map(|s| s.team_state)
+        .unwrap_or_default();
+    let p = preflight::check(&team, &cfg.repos);
     for code in &p.readiness {
-        println!("{} Fix: {}", code.line(), preflight::fix_line(*code));
-        if preflight::fix_is_safe(*code)
-            && interactive(&[])
-            && ask("Run it now? [y/N] ").eq_ignore_ascii_case("y")
-        {
+        if v.readiness != Some(*code) {
+            println!("{} Fix: {}", code.line(), preflight::fix_line(*code));
+        }
+        if preflight::fix_is_safe(*code) && ask_run("Run it now?") {
             match code {
                 Readiness::ClaudeSignedOut | Readiness::ClaudePlanNotAllowed => {
                     claude_login();
@@ -709,6 +748,9 @@ pub fn fix() -> i32 {
     }
     for r in p.repos.iter().filter(|r| !r.ready) {
         println!("{} needs {}.", r.repo, r.tool);
+    }
+    if v.state == runner_api::verdict::VerdictState::Ready && p.readiness.is_empty() {
+        println!("Nothing to fix.");
     }
     0
 }

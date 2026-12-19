@@ -298,6 +298,10 @@ pub struct PollResponse {
     /// keeps (`crate::handed`): send each copy as a give-back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub give_back: Vec<String>,
+    /// Can this machine run tickets now, as the dashboard says it
+    /// (`crate::verdict`): `coderhelm status` prints these words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<crate::verdict::Verdict>,
 }
 
 /// The person's settings this machine follows.
