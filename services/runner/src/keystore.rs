@@ -145,11 +145,45 @@ pub fn set(name: &str, value: &str) -> Result<(), String> {
     }
 }
 
+/// A secret, or `None` when there is none. A store that couldn't be read
+/// is also `None`: where that would read as "not signed in", use
+/// [`try_get`].
 pub fn get(name: &str) -> Option<String> {
-    match backend().ok()? {
+    try_get(name).ok().flatten()
+}
+
+/// `security find-generic-password`'s answer: exit 44 is "no such item";
+/// any other failure (a locked keychain, 36 or 51, often for a background
+/// item after a restart) is "couldn't read", not "none".
+pub fn mac_answer(code: Option<i32>, stdout: &[u8]) -> Result<Option<String>, String> {
+    match code {
+        Some(0) => String::from_utf8(stdout.to_vec())
+            .map(|v| Some(v.trim_end_matches('\n').to_string()))
+            .map_err(|_| "the keychain item isn't text".into()),
+        Some(44) => Ok(None),
+        Some(n) => Err(format!(
+            "the keychain didn't open (security exited with code {n})"
+        )),
+        None => Err("the keychain read was stopped".into()),
+    }
+}
+
+/// A secret: `Ok(None)` when there is none, `Err` when the store couldn't
+/// be read (it didn't start, is locked, or the sealed file doesn't open).
+pub fn try_get(name: &str) -> Result<Option<String>, String> {
+    match backend()? {
         Backend::File => {
-            let b = std::fs::read(file_path(name)).ok()?;
-            String::from_utf8(crypto::open(&file_key(), &b)?).ok()
+            let b = match std::fs::read(file_path(name)) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(format!("the sealed file can't be read ({e})")),
+            };
+            let open = crypto::open(&file_key(), &b).ok_or_else(|| {
+                "the sealed file doesn't open with this machine's key".to_string()
+            })?;
+            String::from_utf8(open)
+                .map(Some)
+                .map_err(|_| "the sealed file isn't text".into())
         }
         Backend::MacKeychain => {
             let out = Command::new("/usr/bin/security")
@@ -161,25 +195,32 @@ pub fn get(name: &str) -> Option<String> {
                     &account(name),
                     "-w",
                 ])
+                .stdin(Stdio::null())
                 .stderr(Stdio::null())
                 .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let v = String::from_utf8(out.stdout).ok()?;
-            Some(v.trim_end_matches('\n').to_string())
+                .map_err(|e| format!("security didn't start ({e})"))?;
+            mac_answer(out.status.code(), &out.stdout)
         }
         Backend::SecretTool => {
             let out = Command::new("secret-tool")
                 .args(["lookup", "service", SERVICE, "account", &account(name)])
+                .stdin(Stdio::null())
                 .stderr(Stdio::null())
                 .output()
-                .ok()?;
-            if !out.status.success() || out.stdout.is_empty() {
-                return None;
+                .map_err(|e| format!("secret-tool didn't start ({e})"))?;
+            // secret-tool says "none" as exit 1 with no output.
+            if out.stdout.is_empty() && matches!(out.status.code(), Some(0) | Some(1)) {
+                return Ok(None);
             }
-            String::from_utf8(out.stdout).ok()
+            if !out.status.success() {
+                return Err(format!(
+                    "the Secret Service didn't answer (secret-tool exited with code {})",
+                    out.status.code().unwrap_or_default()
+                ));
+            }
+            String::from_utf8(out.stdout)
+                .map(Some)
+                .map_err(|_| "the secret isn't text".into())
         }
     }
 }
@@ -211,9 +252,11 @@ pub fn delete(name: &str) {
     }
 }
 
-/// The buffer key, made on first use.
+/// The buffer key, made on first use. A store that couldn't be read is an
+/// error, never a reason to make a new key (that would leave every buffer
+/// the old key sealed unreadable).
 pub fn buffer_key() -> Result<[u8; 32], String> {
-    if let Some(k) = get(BUFFER_KEY) {
+    if let Some(k) = try_get(BUFFER_KEY)? {
         if let Ok(b) = hex::decode(k.trim()) {
             if let Ok(a) = <[u8; 32]>::try_from(b.as_slice()) {
                 return Ok(a);
@@ -247,6 +290,29 @@ mod tests {
         assert_eq!(buffer_key().unwrap(), k1);
         delete(REFRESH);
         assert!(get(REFRESH).is_none());
+    }
+
+    #[test]
+    fn a_locked_keychain_is_not_no_secret() {
+        assert_eq!(mac_answer(Some(0), b"rt-x\n"), Ok(Some("rt-x".into())));
+        assert_eq!(mac_answer(Some(44), b""), Ok(None));
+        // "User interaction is not allowed" / a locked keychain.
+        assert!(mac_answer(Some(36), b"").is_err());
+        assert!(mac_answer(Some(51), b"").is_err());
+        assert!(mac_answer(None, b"").is_err());
+    }
+
+    #[test]
+    fn a_sealed_file_that_wont_open_keeps_its_key() {
+        let _h = home::testenv::home("kslock");
+        home::ensure().unwrap();
+        let k1 = buffer_key().unwrap();
+        // The file is there and unreadable (another key, a bad write).
+        std::fs::write(file_path(BUFFER_KEY), b"not sealed").unwrap();
+        assert!(try_get(BUFFER_KEY).is_err());
+        assert!(buffer_key().is_err());
+        assert_eq!(std::fs::read(file_path(BUFFER_KEY)).unwrap(), b"not sealed");
+        let _ = k1;
     }
 
     #[test]

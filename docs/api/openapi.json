@@ -1704,6 +1704,10 @@
                 },
                 "type": "array"
               },
+              "move_now": {
+                "description": "A run going on a machine, for an item that now goes to the\ncloud, moves at once instead of finishing there\n(`POST /api/voyages/{id}/handover` says which can).",
+                "type": "boolean"
+              },
               "op": {
                 "enum": [
                   "assign"
@@ -2910,6 +2914,156 @@
         ],
         "type": "object"
       },
+      "HandoverAsk": {
+        "description": "What a change would do, asked before it is made.",
+        "properties": {
+          "how": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunWhere",
+                "description": "How they get done (as the `assign` edit)."
+              }
+            ]
+          },
+          "items": {
+            "description": "Item ids, keys or positions.",
+            "examples": [
+              [
+                "2.3"
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "to": {
+            "description": "Giving them to this member (as the `assign` edit).",
+            "examples": [
+              "USER#dana"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "where": {
+            "description": "Or moving where they run (\"Run on\"): `default`, `cloud`, `machine:<id>`.",
+            "examples": [
+              "cloud"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "HandoverLine": {
+        "description": "What happens to one item's run.",
+        "properties": {
+          "can_move_now": {
+            "description": "It can move now instead (`move_now`).",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "item_id": {
+            "description": "The item's id.",
+            "examples": [
+              "01JB8V0K3M5P7R9T1W3Y5A7C9E"
+            ],
+            "type": "string"
+          },
+          "label": {
+            "description": "Its position (\"2.1\"), else its key.",
+            "examples": [
+              "2.1"
+            ],
+            "type": "string"
+          },
+          "mid_run": {
+            "description": "It has a run going now.",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "move_text": {
+            "description": "What moving it now does, when it can.",
+            "examples": [
+              "The run on Sam's Mac Studio stops at its next step and carries on in CoderHelm cloud from the same branch."
+            ],
+            "type": "string"
+          },
+          "running_on": {
+            "description": "Where that run is.",
+            "examples": [
+              "Sam's Mac Studio"
+            ],
+            "type": "string"
+          },
+          "text": {
+            "description": "What happens if the change is confirmed.",
+            "examples": [
+              "2.1 is running on Sam's Mac Studio now. That run finishes there; the next round goes to Dana Ortiz, CoderHelm in the cloud."
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "item_id",
+          "label",
+          "mid_run",
+          "text",
+          "can_move_now"
+        ],
+        "type": "object"
+      },
+      "HandoverPreview": {
+        "description": "The answer to `handover`.",
+        "properties": {
+          "can_move_now": {
+            "description": "How many could move now.",
+            "examples": [
+              1
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lines": {
+            "description": "One line per item asked about.",
+            "items": {
+              "$ref": "#/components/schemas/HandoverLine"
+            },
+            "type": "array"
+          },
+          "mid_run": {
+            "description": "How many have a run going now.",
+            "examples": [
+              1
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "lines",
+          "mid_run",
+          "can_move_now"
+        ],
+        "type": "object"
+      },
       "Health": {
         "description": "The computed headline, which the owner may overrule with a sentence.",
         "enum": [
@@ -3159,6 +3313,20 @@
             "description": "The latest run, its PR and where it is.",
             "examples": [
               "01JB8X6F4M2C9QZ3T7V5W1K0HA"
+            ],
+            "type": "string"
+          },
+          "run_on": {
+            "description": "\"Run on\" for this item, over the voyage's: empty for the voyage's\nown, `cloud`, or one machine's route (checked when chosen).",
+            "examples": [
+              "cloud"
+            ],
+            "type": "string"
+          },
+          "run_on_label": {
+            "description": "The words for `run_on`.",
+            "examples": [
+              "CoderHelm cloud"
             ],
             "type": "string"
           },
@@ -4841,6 +5009,22 @@
         "required": [
           "path",
           "description"
+        ],
+        "type": "object"
+      },
+      "OwnerChange": {
+        "description": "A new owner for the voyage.",
+        "properties": {
+          "to": {
+            "description": "The member's user id (`USER#...`).",
+            "examples": [
+              "USER#dana"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "to"
         ],
         "type": "object"
       },
@@ -9570,6 +9754,42 @@
         },
         "type": "object"
       },
+      "RunOnChange": {
+        "description": "\"Run on\" for the voyage, or for some of its items.",
+        "properties": {
+          "items": {
+            "description": "Item ids, keys or positions. Empty: the voyage's own choice, the\ndefault for every item without its own.",
+            "examples": [
+              [
+                "2.3",
+                "2.4"
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "move_now": {
+            "description": "Runs going on a machine that now go to the cloud move at once\ninstead of finishing there (see `handover`).",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
+          "where": {
+            "description": "`default` (the team's \"Where work runs\" row; for an item, the\nvoyage's choice), `cloud`, or `machine:<device id>`.",
+            "examples": [
+              "machine:dev-desk"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "where"
+        ],
+        "type": "object"
+      },
       "RunOwnReview": {
         "description": "CoderHelm's own review of the run's pull request: how many findings are\nopen and what each one is.",
         "properties": {
@@ -11008,6 +11228,20 @@
             "format": "int32",
             "minimum": 0,
             "type": "integer"
+          },
+          "run_on": {
+            "description": "\"Run on\" for the voyage's items: empty for the team's \"Where work\nruns\" row (the assignee rule), `cloud`, or one machine's route\n(`team_route::machine_route`), checked when it was chosen\n(`team_route::one_off`: an admin or the machine's owner, and its\nowner's consent). An item's own `run_on` wins over it.",
+            "examples": [
+              "cloud"
+            ],
+            "type": "string"
+          },
+          "run_on_label": {
+            "description": "The words for `run_on`: \"CoderHelm cloud\", \"Sam's Mac Studio\".",
+            "examples": [
+              "CoderHelm cloud"
+            ],
+            "type": "string"
           },
           "run_where": {
             "$ref": "#/components/schemas/RunWhere",
@@ -19320,6 +19554,152 @@
         ]
       }
     },
+    "/api/voyages/{voyage_id}/handover": {
+      "post": {
+        "description": "Before giving items to someone (`to`, `how`, as the `assign` edit) or moving where they run (`where`, as `run-on`): for each item, whether a run is going and where, and what happens if you confirm. A run finishes where it is and the next round follows the change; a run on a machine for an item that now goes to the cloud can move now instead (`move_now`). Changes nothing.",
+        "operationId": "previewVoyageHandover",
+        "parameters": [
+          {
+            "description": "The voyage id.",
+            "in": "path",
+            "name": "voyage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HandoverAsk"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HandoverPreview"
+                }
+              }
+            },
+            "description": "What happens to each item's run.",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No such item or person, or not a place it can run."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key is revoked or expired, or the person who made it left the team."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Over the key's rate limit (`rate_limited`), or, for endpoints that start work, over the team's monthly token limit (`token_limit_reached`).",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Retry-After": {
+                "description": "With `rate_limited`: seconds to wait before trying again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Something failed on CoderHelm's side. Safe to retry reads."
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "plans"
+            ]
+          }
+        ],
+        "summary": "What a change of hands does to runs going now",
+        "tags": [
+          "Voyages"
+        ]
+      }
+    },
     "/api/voyages/{voyage_id}/health": {
       "post": {
         "description": "Overrules the computed health (on track, at risk, off track) with a sentence. The change is logged as a decision.",
@@ -20221,6 +20601,152 @@
         ]
       }
     },
+    "/api/voyages/{voyage_id}/owner": {
+      "put": {
+        "description": "The owner answers for the voyage: its needs-you lines and the digest go to them, and their own machine counts as theirs for its items. The owner, or someone who may run voyages (`voyages.autorun`), can change it, to any member who isn't read-only. Logged as a decision and in the team's audit log.",
+        "operationId": "changeVoyageOwner",
+        "parameters": [
+          {
+            "description": "The voyage id.",
+            "in": "path",
+            "name": "voyage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OwnerChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Voyage"
+                }
+              }
+            },
+            "description": "The voyage.",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not a member, read-only, already the owner, or the voyage is finished."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key is revoked or expired, or the person who made it left the team."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not the owner and may not run voyages."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Over the key's rate limit (`rate_limited`), or, for endpoints that start work, over the team's monthly token limit (`token_limit_reached`).",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Retry-After": {
+                "description": "With `rate_limited`: seconds to wait before trying again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Something failed on CoderHelm's side. Safe to retry reads."
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "plans"
+            ]
+          }
+        ],
+        "summary": "Change who owns a voyage",
+        "tags": [
+          "Voyages"
+        ]
+      }
+    },
     "/api/voyages/{voyage_id}/pause": {
       "post": {
         "description": "Pauses the voyage: running items finish their round and nothing new starts until it is resumed.",
@@ -20790,6 +21316,152 @@
           }
         ],
         "summary": "Resume a paused voyage",
+        "tags": [
+          "Voyages"
+        ]
+      }
+    },
+    "/api/voyages/{voyage_id}/run-on": {
+      "put": {
+        "description": "\"Run on\" for the voyage (with no `items`: the default for every item without its own) or for the named items: `default` (the team's \"Where work runs\" row; for an item, the voyage's choice), `cloud`, or `machine:<device id>`. A machine is checked as every \"Run on\" is: only an admin or the machine's owner may pick it, and its owner must allow voyage items there (the Run on menu lists the places). When the run is handed off, the machine is checked again and an offline, paused or busy machine sends it to the cloud with why. With `move_now`, runs going on a machine for items that now go to the cloud move at once instead of finishing there.",
+        "operationId": "setVoyageRunOn",
+        "parameters": [
+          {
+            "description": "The voyage id.",
+            "in": "path",
+            "name": "voyage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunOnChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Voyage"
+                }
+              }
+            },
+            "description": "The voyage.",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not a place it can run, a finished item, or no such item."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key is revoked or expired, or the person who made it left the team."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Only an admin or the machine's owner can pick a machine."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Over the key's rate limit (`rate_limited`), or, for endpoints that start work, over the team's monthly token limit (`token_limit_reached`).",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Retry-After": {
+                "description": "With `rate_limited`: seconds to wait before trying again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Something failed on CoderHelm's side. Safe to retry reads."
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "plans"
+            ]
+          }
+        ],
+        "summary": "Choose where a voyage's items run",
         "tags": [
           "Voyages"
         ]

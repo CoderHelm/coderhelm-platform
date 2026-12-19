@@ -57,6 +57,7 @@ pub mod stream;
 pub mod suggest;
 pub mod term;
 pub mod unit;
+pub mod unknown;
 pub mod update;
 pub mod upload;
 pub mod wipe;

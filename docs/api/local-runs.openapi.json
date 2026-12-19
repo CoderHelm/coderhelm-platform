@@ -3830,6 +3830,25 @@
           }
         }
       },
+      "Check": {
+        "type": "string",
+        "description": "Which check couldn't be made.",
+        "enum": [
+          "claude_version",
+          "claude_sign_in",
+          "disk_space",
+          "disk_encryption",
+          "battery",
+          "toolchain",
+          "login_item",
+          "ssh_keys",
+          "git_signing",
+          "settings",
+          "keychain",
+          "mcp_servers",
+          "other"
+        ]
+      },
       "Choices": {
         "type": "object",
         "description": "The choices, as the CLI shows them.",
@@ -6761,7 +6780,8 @@
           "privacy_folder",
           "ssh_passphrase",
           "commits_unsigned",
-          "kept_awake"
+          "kept_awake",
+          "unchecked"
         ]
       },
       "MachinePool": {
@@ -8208,6 +8228,13 @@
               "$ref": "#/components/schemas/MachineNote"
             },
             "description": "What the runner noticed about the machine (proxy, CA, MDM, dialogs\nmacOS may show), kinds and short details only."
+          },
+          "unchecked": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Unchecked"
+            },
+            "description": "Checks the runner couldn't make (a probe that didn't start, hung or\nanswered nothing readable), each with why. Never a readiness code:\nshown on Your machine as \"couldn't check\"."
           }
         }
       },
@@ -11430,6 +11457,27 @@
           "reported_by_claude",
           "server_verified"
         ]
+      },
+      "Unchecked": {
+        "type": "object",
+        "description": "One check the runner couldn't make, and why.",
+        "required": [
+          "check",
+          "reason"
+        ],
+        "properties": {
+          "check": {
+            "$ref": "#/components/schemas/Check"
+          },
+          "detail": {
+            "type": "string",
+            "description": "What it was about, when one check covers several things (the tool,\nas `node`). Never a path or a secret."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why, in a few words (\"`fdesetup` didn't answer within 10 seconds\")."
+          }
+        }
       },
       "UploadAnswer": {
         "type": "object",

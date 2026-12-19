@@ -24,7 +24,7 @@ use axum::{
 };
 use common::deliveries::{self, Delivery, Direction, Status};
 use common::hybrid::relay as hybrid_relay;
-use common::mail::{relay, stats, templates};
+use common::mail::{relay, stats, templates, whats_new};
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
@@ -364,6 +364,27 @@ pub async fn send(
             return Err(fail(StatusCode::BAD_REQUEST, r.code(), &r.message()));
         }
     };
+    // "What's new": every word comes from the release's own notes, which
+    // the relay reads itself; the install names only which ones.
+    let mut values = values;
+    if template.id == "whats_new" {
+        let app = format!(
+            "https://{}",
+            install_host(&install, domain.as_ref(), epoch())
+        );
+        let found = match whats_new::fetch(&state.http, values.get("version")).await {
+            Some(notes) => whats_new::fill(&mut values, &notes, &app, false),
+            None => 0,
+        };
+        if found == 0 {
+            record(&state, &install.id, &fail_with("nothing_new")).await;
+            return Err(fail(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "nothing_new",
+                "None of these changes are in that release's notes, or its notes can't be read.",
+            ));
+        }
+    }
     first_use(&state, &install.id, &req.request_id).await?;
     let hash = relay::recipient_hash(&install.id, &req.to);
     let listing = relay::Listing {

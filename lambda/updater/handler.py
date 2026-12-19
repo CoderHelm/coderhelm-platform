@@ -797,7 +797,7 @@ def ran_versions(store, state, current):
 DEFAULT_HOSTED_URL = "https://api.coderhelm.com"
 CODERHELM_ADDRESS = re.compile(r"@(?:[a-z0-9-]+\.)*coderhelm\.com$", re.I)
 UPDATE_WHAT = ("available", "succeeded", "failed", "rolled_back", "blocked", "domain_live", "domain_failed", "domain_removed",
-               "review", "digest")
+               "review")
 NOTICE_VERSION_RE = re.compile(r"^[A-Za-z0-9.+-]{1,40}$")
 
 
@@ -916,8 +916,10 @@ def relay_credentials(env):
 # update to review, or a model check refusing it; one reminder after
 # REMIND_AFTER), and address changes. Each at most once per version and reason
 # (`notify_once`). A new release and a finished update never email: Settings,
-# System shows both. Besides these, the optional "What's new" digest
-# (settings `digest`: weekly, biweekly or off) sums up new releases.
+# System shows both. Besides these, the optional "What's new" email
+# (settings `digest`: weekly, biweekly or off) tells what changed, written
+# from the product's release notes ([`send_digest`], the `whats_new`
+# template).
 # "available" and "succeeded" stay renderable for the relay's older installs.
 
 CLI = "npx -y github:CoderHelm/coderhelm-platform"
@@ -933,7 +935,6 @@ NOTICE_SUBJECTS = {
     "domain_removed": "back on the AWS address",
     "review": "update to {version} needs your OK",
     "stuck": "the last update couldn't be rolled back",
-    "digest": "what's new, up to {version}",
 }
 # The relay refuses an email whose text reads as CoderHelm staff speaking
 # (templates::uses_reserved_wording): such a part is left out instead.
@@ -1055,7 +1056,7 @@ def update_params(what, version, env, facts=None):
     p = {"what": what, "link": notice_link(what, env)}
     if version and NOTICE_VERSION_RE.match(str(version)):
         p["version"] = str(version)
-        if not what.startswith("domain_") and what != "digest":
+        if not what.startswith("domain_"):
             p["notes_link"] = f"{app_url(env)}/settings/system/#version"
     facts = facts or {}
     cur = facts.get("current")
@@ -1070,8 +1071,6 @@ def update_params(what, version, env, facts=None):
             p[k] = v
     if facts.get("major"):
         p["major"] = "yes"
-    if what == "digest" and facts.get("on_latest") in ("yes", "no"):
-        p["on_latest"] = facts["on_latest"]
     return p
 
 
@@ -1147,15 +1146,6 @@ def notice(what, version, env, facts=None):
                        ("Waiting since", "{waiting}"), ("Checked", "{checked_at}")]),
             ("quote", "Why it waits", "reason"),
             ("quote", "What to do", "action"),
-        ],
-        "digest": [
-            ("p", "What's new in CoderHelm since the last summary."),
-            ("facts", [("Install", "{install}"), ("Running now", "{current}"), ("Newest release", "{version}"),
-                       ("Checked", "{checked_at}")]),
-            ("quote", "Releases", "notes"),
-            ("p", {"yes": "This install runs the newest release. Nothing to do.",
-                   "no": "This install isn't on the newest release yet. Settings, System shows the release notes and Update now."}
-             .get(v.get("on_latest"), "")),
         ],
     }[w]
     buttons = [("Open Update readiness" if w == "blocked" else "Open Settings, System", "link"),
@@ -1286,7 +1276,6 @@ def notify(subject, text, env=None, what="available", version=None, opener=None,
 NOTICES = "NOTICES"
 # An update waiting this long for an admin gets one reminder.
 REMIND_AFTER = timedelta(days=7)
-DIGEST_LINES = 10
 
 
 def notify_once(store, key, now, subject, text, env=None, **kw):
@@ -1342,40 +1331,180 @@ def remind_waiting(store, env, now, current):
                        env, what=what, version=version, facts=facts)
 
 
-def headline(body):
-    """A release's first line of notes that isn't a heading, as plain words."""
-    for line in str(body or "").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        line = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", line.lstrip("-*+ ").strip())
-        line = line.replace("**", "").replace("`", "")
-        if line:
-            return fit(line, 140)
-    return ""
+# ── What's new ────────────────────────────────────────────────────────────
+#
+# The "What's new" email tells admins what a person can now do, from the
+# product's release notes: each release ships `whats-new.json` (written by
+# the release build, .github/scripts/whats_new.py). The newest release on
+# the install's channel that has one is read; the notes this install hasn't
+# emailed yet are named by id, and CoderHelm writes the email from them
+# (services/common/src/mail/whats_new.rs): the relay reads the release's
+# notes itself, the install's own SES gets it written by the worker. A
+# release without notes is skipped, never told from its GitHub text, and
+# with nothing new no email goes out.
+
+WHATS_NEW_URL = "https://github.com/{repo}/releases/download/{tag}/whats-new.json"
+# How many releases, newest first, are tried for notes.
+NOTES_TRIES = 5
+# Most notes named in one email (the template's limit).
+WHATS_NEW_IDS = 60
+# A digest that couldn't go out is tried again after this long.
+DIGEST_RETRY = timedelta(hours=6)
+NOTE_ID_RE = re.compile(r"^[a-z0-9-]{1,80}$")
 
 
-def digest_releases(releases, channel, since):
-    """The releases published after `since` on `channel` (prereleases only on
-    a channel other than stable), newest first."""
+def channel_releases(releases, channel):
+    """The releases the channel allows (prereleases only off stable), newest first."""
     out = []
     for r in releases or []:
         tag = r.get("tag_name") or r.get("version")
         p = parse_version(tag)
         if not p or r.get("draft"):
             continue
-        if (bool(r.get("prerelease")) or bool(p[3])) and channel == "stable":
+        if (bool(r.get("prerelease")) or bool(p[3])) and not takes_prereleases(channel):
             continue
-        at = when((r.get("published_at") or "").replace("Z", "+00:00"))
-        if at and at > since:
-            out.append({"version": tag, "at": at, "headline": headline(r.get("body"))})
-    out.sort(key=functools.cmp_to_key(lambda a, b: compare(a["version"], b["version"])), reverse=True)
+        out.append(dict(r, tag_name=tag))
+    out.sort(key=functools.cmp_to_key(lambda a, b: compare(a["tag_name"], b["tag_name"])), reverse=True)
     return out
 
 
+def whats_new_doc(raw):
+    """A release's whats-new.json, checked: schema 1, notes with an id and a
+    date. None when it isn't one."""
+    if not isinstance(raw, dict) or raw.get("schema") != 1 or not isinstance(raw.get("notes"), list):
+        return None
+    notes = [n for n in raw["notes"] if isinstance(n, dict) and NOTE_ID_RE.match(str(n.get("id") or ""))
+             and re.match(r"^\d{4}-\d{2}-\d{2}$", str(n.get("date") or "")) and n.get("title")]
+    return dict(raw, notes=notes)
+
+
+def read_whats_new(tag, opener=None):
+    """The release's notes, or None when it ships none (a 404). Other
+    failures raise: the email waits rather than skip a release."""
+    check_repo(RELEASE_REPO)
+    url = WHATS_NEW_URL.format(repo=RELEASE_REPO, tag=urllib.parse.quote(tag))
+    req = urllib.request.Request(url, headers={"user-agent": "coderhelm-updater"})
+    try:
+        with (opener or urllib.request.urlopen)(req, timeout=10) as r:
+            return whats_new_doc(json.loads(r.read(1 << 20)))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+
+
+def newest_notes(store, releases, channel):
+    """(tag, notes) of the newest release on the channel that ships notes,
+    the newest NOTES_TRIES tried; (None, None) when none does. Kept by tag
+    (a release's notes never change)."""
+    cached = store.get("WHATS_NEW", {}) or {}
+    for r in channel_releases(releases, channel)[:NOTES_TRIES]:
+        tag = r["tag_name"]
+        if cached.get("tag") == tag and cached.get("doc"):
+            return tag, cached["doc"]
+        doc = read_whats_new(tag)
+        if doc:
+            store.put("WHATS_NEW", {"tag": tag, "doc": doc})
+            return tag, doc
+    return None, None
+
+
+def local_time(at, settings, with_time=True):
+    """A time as the install's admins read it, in its time zone:
+    "Dec 18, 9:05 AM (Europe/Madrid)", or the day only ("Dec 11")."""
+    name = settings.get("timezone") or "UTC"
+    tz = zone(name) or timezone.utc
+    t = at.astimezone(tz)
+    day = f"{t.strftime('%b')} {t.day}"
+    if not with_time:
+        return day
+    hour = t.hour % 12 or 12
+    return f"{day}, {hour}:{t.minute:02d} {'AM' if t.hour < 12 else 'PM'} ({name if zone(name) else 'UTC'})"
+
+
+def render_whats_new(env, params, doc):
+    """The email as the install sends it itself, written by the worker from
+    the same template as every other email. None when nothing in it is new
+    or the worker can't write it."""
+    fn = env.get("WORKER_FUNCTION_NAME")
+    if not fn:
+        return None
+    r = client("lambda").invoke(
+        FunctionName=fn,
+        InvocationType="RequestResponse",
+        Payload=json.dumps({"render_email": {"template": "whats_new", "params": params, "notes": doc}}).encode(),
+    )
+    if r.get("FunctionError"):
+        raise RuntimeError(f"the worker couldn't write the email: {r['Payload'].read()[:300]!r}")
+    out = json.loads(r["Payload"].read() or b"{}")
+    return None if out.get("skip") or not out.get("html") else out
+
+
+def send_whats_new(env, params, doc, titles, opener=None):
+    """Emails the install's admins by its route (its own SES, or CoderHelm's
+    relay), and posts the titles to the updates webhook if set. Returns how
+    many routes it reached."""
+    env = os.environ if env is None else env
+    admins = [a.strip() for a in (env.get("ADMIN_EMAILS") or "").split(",") if a.strip()]
+    admins = [a for a in admins if not CODERHELM_ADDRESS.search(a)]
+    sender = env.get("SES_FROM_ADDRESS")
+    sent = 0
+    transport = email_transport(env) if admins else None
+    if admins and transport:
+        env = with_sender_name(env)
+    if admins and transport == "ses" and sender:
+        try:
+            mail = render_whats_new(env, params, doc)
+            if mail:
+                client("sesv2").send_email(
+                    FromEmailAddress=from_header(sender_name(env), sender),
+                    Destination={"ToAddresses": admins},
+                    Content={"Simple": {"Subject": {"Data": subject_prefix(notice_label(env)) + mail["subject"]},
+                                        "Body": {"Text": {"Data": mail["text"]}, "Html": {"Data": mail["html"]}}}},
+                )
+                sent += 1
+        except Exception as e:
+            logger.warning(f"What's new email not sent: {e}")
+    elif admins and transport == "coderhelm":
+        hosted = (env.get("HYBRID_URL") or DEFAULT_HOSTED_URL).strip()
+        creds = relay_credentials(env) if hosted.startswith("https://") else None
+        if not creds:
+            logger.warning("What's new email not sent: email goes through CoderHelm but this install isn't registered")
+        else:
+            try:
+                relay_call(env, creds, "/hybrid/email/recipients", {
+                    "request_id": uuid.uuid4().hex, "by": admins[0],
+                    "add": [{"email": a, "kind": "admin"} for a in admins],
+                }, opener)
+                org = org_name(env)
+                for a in admins:
+                    body = {"request_id": uuid.uuid4().hex, "to": a, "template": "whats_new",
+                            "params": params, "contact": admins[0]}
+                    if org:
+                        body["org"] = org
+                    relay_call(env, creds, "/hybrid/email", body, opener)
+                sent += 1
+            except Exception as e:
+                logger.warning(f"What's new email not sent through CoderHelm: {e}")
+    hook = env.get("UPDATE_WEBHOOK_URL")
+    if hook and hook.startswith("https://") and titles:
+        try:
+            lines = "\n".join(f"- {t}" for t in titles[:10])
+            more = f"\nand {len(titles) - 10} more" if len(titles) > 10 else ""
+            text = f"{subject_prefix(notice_label(env))}what's new\n{lines}{more}\n{app_url(env)}/settings/system/"
+            req = urllib.request.Request(hook, data=json.dumps({"text": text}).encode(),
+                                         headers={"content-type": "application/json"}, method="POST")
+            urllib.request.urlopen(req, timeout=10).close()
+            sent += 1
+        except Exception as e:
+            logger.warning(f"Update webhook not posted: {e}")
+    return sent
+
+
 def send_digest(store, env, now, settings, releases, current):
-    """The "What's new" email: at most once per period, only with a new
-    release on the install's channel since the last one. The first tick only
+    """The "What's new" email: at most once per period, only when the
+    product's release notes hold something this install hasn't emailed
+    (each note once, however many releases listed it). The first tick only
     starts the clock."""
     period = DIGESTS.get(settings.get("digest"))
     if not period:
@@ -1383,24 +1512,57 @@ def send_digest(store, env, now, settings, releases, current):
     rec = store.get(NOTICES, {}) or {}
     last = when(rec.get("digest_at"))
     if not last:
+        # The notes dated before this day count as told (below).
         store.put(NOTICES, dict(rec, digest_at=now.isoformat()))
         return 0
-    if now - last < period:
+    retry = when(rec.get("digest_retry_at"))
+    if now - last < period or (retry and now < retry):
         return 0
-    new = digest_releases(releases, settings["channel"], last)
+    # Nothing came out on the channel since: nothing to read.
+    since = [r for r in channel_releases(releases, settings["channel"])
+             if (at := when((r.get("published_at") or "").replace("Z", "+00:00"))) and at > last]
+    if not since:
+        return 0
+    try:
+        tag, doc = newest_notes(store, releases, settings["channel"])
+    except Exception as e:
+        logger.warning(f"Release notes unreadable, trying again later: {e}")
+        store.put(NOTICES, dict(rec, digest_retry_at=(now + DIGEST_RETRY).isoformat()))
+        return 0
+    if not doc:
+        return 0
+    sent_ids = rec.get("digest_ids")
+    if sent_ids is None:
+        # The first email (and an install from before this one): what is
+        # dated before the clock started, or before its last summary, was
+        # out already.
+        sent_ids = [n["id"] for n in doc["notes"] if n["date"] < last.date().isoformat()]
+    done = set(sent_ids)
+    new = [n for n in doc["notes"] if n["id"] not in done]
+    new.sort(key=lambda n: (n["date"], n["id"]), reverse=True)
+    new = new[:WHATS_NEW_IDS]
     if not new:
         return 0
-    # Recorded before sending: a failed send waits for the next period, never repeats.
-    store.put(NOTICES, dict(rec, digest_at=now.isoformat()))
-    top = new[0]["version"]
-    lines = [f"{r['version']} ({r['at'].strftime('%Y-%m-%d')})" + (f": {r['headline']}" if r["headline"] else "")
-             for r in new[:DIGEST_LINES]]
-    if len(new) > DIGEST_LINES:
-        lines.append(f"and {len(new) - DIGEST_LINES} more")
-    on_latest = "yes" if pick_latest(releases, settings["channel"], current) is None else "no"
-    return notify(f"what's new, up to {top}", "\n".join(lines) + f"\n{app_url(env)}/settings/system/", env,
-                  what="digest", version=top,
-                  facts={"current": current, "checked_at": checked_at(now), "notes": "\n".join(lines), "on_latest": on_latest})
+    latest = pick_latest(releases, settings["channel"], current)
+    params = {"version": tag, "ids": ",".join(n["id"] for n in new), "link": f"{app_url(env)}/settings/system/",
+              "since": local_time(last, settings, with_time=False), "checked_at": local_time(now, settings)}
+    if current and NOTICE_VERSION_RE.match(str(current)):
+        params["current"] = current
+    if latest:
+        params.update(on_latest="no", newest=latest["version"], update_link=f"{app_url(env)}/settings/system/#version")
+    elif current:
+        params.update(on_latest="yes", newest=current)
+    sent = send_whats_new(env, params, doc, [n["title"] for n in new])
+    if not sent:
+        store.put(NOTICES, dict(rec, digest_retry_at=(now + DIGEST_RETRY).isoformat()))
+        return 0
+    # Every note in this file that is told, and nothing older: the list
+    # never outgrows one release's notes.
+    told = done | {n["id"] for n in new}
+    rec = dict(rec, digest_at=now.isoformat(), digest_ids=[n["id"] for n in doc["notes"] if n["id"] in told])
+    rec.pop("digest_retry_at", None)
+    store.put(NOTICES, rec)
+    return sent
 
 
 def start_build(env, version, actor, mode, history_id, extra=None):
