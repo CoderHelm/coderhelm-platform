@@ -31,6 +31,22 @@ use serde::{Deserialize, Serialize};
 use crate::token_limits::{short_tokens, LimitKind, TokenLimits};
 use crate::usage::UsageTotals;
 
+/// The wake reason when an admin resumed the daily limit that held a run.
+pub const ADMIN_RESUMED: &str = "an admin resumed it";
+/// The wake reason when the UTC day turned and a daily limit started again.
+pub const DAY_RESET: &str = "the day turned and its daily limit started again";
+
+/// The note a resumed run's page reads: who resumed it. A run an admin
+/// resumed once read "Resumed by itself".
+pub fn resumed_note(what: &str) -> String {
+    const GOES_ON: &str = "the run goes on from its checkpoint";
+    match what {
+        ADMIN_RESUMED => format!("An admin resumed it: {GOES_ON}"),
+        DAY_RESET => format!("Resumed when the daily limit reset: {GOES_ON}"),
+        _ => format!("Resumed by itself when {what}: {GOES_ON}"),
+    }
+}
+
 /// Where an admin raises the limit (the dashboard's page).
 pub const SETTINGS_PATH: &str = "/settings/budget";
 

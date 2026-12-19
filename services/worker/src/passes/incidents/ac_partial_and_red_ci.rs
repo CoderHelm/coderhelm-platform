@@ -469,6 +469,6 @@ fn a_ci_fix_that_changes_nothing_ends_the_loop_with_its_reading() {
     // Each attempt reads fresh evidence, and the CI fix's conversation is
     // saved like every pass's.
     assert!(handle.contains("ci_evidence("));
-    assert!(handle.contains("write_conversation_log("));
+    assert!(handle.contains("round_step::log_step("));
     assert!(handle.contains("looks_infra(&logs)"));
 }

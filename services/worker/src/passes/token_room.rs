@@ -297,13 +297,7 @@ pub async fn resume_in_place(state: &WorkerState, item: &Item, what: &str) -> bo
         .await
     {
         Ok(_) => {
-            add_progress_note(
-                state,
-                team_id,
-                run_id,
-                &format!("Resumed by itself when {what}: the run goes on from its checkpoint"),
-            )
-            .await;
+            add_progress_note(state, team_id, run_id, &tr::resumed_note(what)).await;
             info!(
                 run_id,
                 what, "Run waiting on the token limit resumed in place"
@@ -332,15 +326,24 @@ pub fn day_pause(item: &Item) -> Option<Pause> {
     pause_of(item).filter(|p| p.kind == PauseKind::DailyLimit)
 }
 
-/// What woke the team's runs, said on each run's page.
-pub fn wake_reason(waiting: &[&Item], now: chrono::DateTime<chrono::Utc>) -> &'static str {
+/// What woke the team's runs, said on each run's page: `admin` when a
+/// person resumed the daily limit that held them today. A run an admin
+/// resumed once read "Resumed by itself".
+pub fn wake_reason_by(
+    waiting: &[&Item],
+    now: chrono::DateTime<chrono::Utc>,
+    admin: bool,
+) -> &'static str {
     if waiting.iter().all(|i| day_pause(i).is_some()) {
+        if admin {
+            return tr::ADMIN_RESUMED;
+        }
         return if waiting
             .iter()
             .filter_map(|i| day_pause(i))
             .any(|p| p.month_turned(now))
         {
-            "the day turned and its daily limit started again"
+            tr::DAY_RESET
         } else {
             "its daily limit allowed its work again"
         };
@@ -354,6 +357,26 @@ pub fn wake_reason(waiting: &[&Item], now: chrono::DateTime<chrono::Utc>) -> &'s
     } else {
         "the token limit allowed runs again"
     }
+}
+
+/// Whether a person resumed, today, the daily limit that holds the waiting
+/// runs (their feature's, or the team's).
+async fn admin_resumed(state: &WorkerState, team_id: &str, waiting: &[&Item]) -> bool {
+    let pauses: Vec<Pause> = waiting.iter().filter_map(|i| day_pause(i)).collect();
+    if pauses.is_empty() || pauses.len() < waiting.len() {
+        return false;
+    }
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let settings = common::token_watch::load_settings(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        team_id,
+    )
+    .await;
+    pauses.iter().any(|p| {
+        settings.resumed_on(day_feature(p), &today)
+            || settings.resumed_on(common::token_watch::TEAM, &today)
+    })
 }
 
 /// The team's runs waiting on the token limit that start now
@@ -390,7 +413,11 @@ pub async fn wake_team(state: &WorkerState, team_id: &str, waiting: &[&Item]) ->
     let history = history(state, team_id).await;
     let reads: Vec<Waiting> = waiting.iter().map(|i| waiting_of(i)).collect();
     let order = tr::plan_wakes(&limits, &month, &history, &reads, MAX_WOKEN);
-    let what = wake_reason(waiting, chrono::Utc::now());
+    let what = wake_reason_by(
+        waiting,
+        chrono::Utc::now(),
+        admin_resumed(state, team_id, waiting).await,
+    );
     let mut started = 0;
     for id in order {
         if let Some(item) = waiting.iter().find(|i| s(i, "run_id") == id) {
@@ -495,12 +522,26 @@ mod tests {
         assert!(day_pause(&i).is_some());
         let tomorrow = now + chrono::Duration::hours(9);
         assert_eq!(
-            wake_reason(&[&i], tomorrow),
+            wake_reason_by(&[&i], tomorrow, false),
             "the day turned and its daily limit started again"
         );
         assert_eq!(
-            wake_reason(&[&i], now),
+            wake_reason_by(&[&i], now, false),
             "its daily limit allowed its work again"
+        );
+        // An admin resumed it: the page says who, never "by itself".
+        let by_admin = wake_reason_by(&[&i], now, true);
+        assert_eq!(
+            tr::resumed_note(by_admin),
+            "An admin resumed it: the run goes on from its checkpoint"
+        );
+        assert_eq!(
+            tr::resumed_note(wake_reason_by(&[&i], tomorrow, false)),
+            "Resumed when the daily limit reset: the run goes on from its checkpoint"
+        );
+        assert_eq!(
+            tr::resumed_note("the month turned and the token limit started again"),
+            "Resumed by itself when the month turned and the token limit started again: the run goes on from its checkpoint"
         );
     }
 

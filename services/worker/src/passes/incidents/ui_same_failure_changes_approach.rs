@@ -48,10 +48,8 @@ fn the_round_reads_the_repeat_and_keeps_its_account() {
     assert!(rest[..round].contains("\"stall_count\""));
     assert!(rest[..round].contains("\"last_fix_account\""));
     // Each round keeps its account for the next.
-    let log = src
-        .find("&format!(\"ci_fix_{}_{attempt}\", cycle + 1)")
-        .expect("the round's log");
-    assert!(src[log..log + 600].contains("save_fix_account("));
+    let log = src.find("round_step::log_step(").expect("the round's log");
+    assert!(src[log..].contains("save_fix_account("));
     // The signature reads the report's error line with the logs.
     assert!(src.contains("check_and_record_stall(state, &msg.team_id, &msg.run_id, &gap_text)"));
     assert!(src.contains("let gap_text = format!(\"{excerpt_line}\\n{logs}\");"));

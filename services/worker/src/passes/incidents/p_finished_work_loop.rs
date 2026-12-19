@@ -303,7 +303,7 @@ fn every_check_runs_once_on_a_head_and_stops_at_the_deadline() {
     }
     let proof_src = include_str!("../proof.rs");
     let prove = fn_of(proof_src, "\npub async fn prove(", "\n#[cfg(test)]");
-    assert!(prove.contains("l.proof.unchanged(&head)"));
+    assert!(prove.contains("l.proof.unchanged_for(&head, &desc)"));
     assert!(prove.contains("start_fix(lic)"));
     assert!(prove.contains("stop_judge::cycle_licence("));
     // Nothing counts rounds in a local any more.

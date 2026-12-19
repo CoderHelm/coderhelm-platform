@@ -466,6 +466,9 @@ pub mod reviewer_prefs;
 /// Learning from outcomes: reward events, scores, calibration, variants,
 /// examples and evidence-backed lessons, per team.
 pub mod rewards;
+/// Fix rounds on an open pull request: each with its own time budget,
+/// resumable, and never a failed run when one doesn't finish.
+pub mod round_step;
 /// The one gate every run status write goes through: done with what it
 /// delivered, waiting on someone named with the evidence, or stopped with a
 /// typed reason and what was tried.
@@ -483,8 +486,6 @@ pub mod run_questions;
 /// What a run does with a pass's error before anything is marked failed:
 /// classified, retried, repaired, or handed to a person in plain words.
 pub mod run_recovery;
-/// Fix rounds on an open pull request: each with its own time budget,
-/// resumable, and never a failed run when one doesn't finish.
 pub mod run_round;
 pub mod run_status;
 /// What a run waiting on a person is waiting for: never nothing.
