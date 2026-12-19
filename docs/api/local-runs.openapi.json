@@ -4858,6 +4858,26 @@
           "cloud_only"
         ]
       },
+      "FolderAccess": {
+        "type": "object",
+        "description": "One macOS privacy folder a clone sits in, and whether the runner may\nread it.",
+        "required": [
+          "folder"
+        ],
+        "properties": {
+          "folder": {
+            "type": "string",
+            "description": "`Documents`, `Desktop` or `Downloads`."
+          },
+          "granted": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`Some(true)`: a read there worked. `Some(false)`: macOS refused it\n(the person said no, or never answered). `None`: not checked yet;\nthe runner reads it only after `coderhelm setup` or `coderhelm fix`\nasked, so macOS never asks while nobody is looking."
+          }
+        }
+      },
       "FollowAction": {
         "type": "string",
         "description": "`POST /api/runs/{run_id}/local/follow-up`: the run's person acts on its\nfollow-ups.",
@@ -6359,6 +6379,13 @@
               "$ref": "#/components/schemas/WorkKind"
             },
             "description": "\"Run team work here\": the kinds of team work its owner allows on\nit. Empty: none, and it can't be picked in \"Where work runs\"."
+          },
+          "folder_access": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FolderAccess"
+            },
+            "description": "Whether the runner may read each macOS privacy folder a clone sits\nin, from its last heartbeat (`poll::PollRequest::folder_access`):\nchecked on the machine, never guessed from a path."
           }
         }
       },
@@ -7821,6 +7848,13 @@
               "$ref": "#/components/schemas/MachineNote"
             },
             "description": "What the runner noticed about the machine (proxy, CA, MDM, dialogs\nmacOS may show), kinds and short details only."
+          },
+          "folder_access": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FolderAccess"
+            },
+            "description": "Whether the runner may read each macOS privacy folder (Documents,\nDesktop, Downloads) a picked repository's clone sits in, as it\nlast read one there. Only folders that hold a clone; empty off\nmacOS."
           }
         }
       },

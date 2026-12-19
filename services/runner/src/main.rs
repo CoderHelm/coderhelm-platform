@@ -40,7 +40,7 @@ fn main() {
         "asks" => asks::list_cmd(),
         "allow" => asks::allow_cmd(rest),
         "watch" => runs::cmd_watch(rest),
-        "diagnose" | "report" => cli::diagnose(rest),
+        "diagnose" | "doctor" | "report" => cli::diagnose(rest),
         "uninstall" => cli::uninstall(),
         "fix" => cli::fix(),
         "notify" => cli::notify_cmd(rest),

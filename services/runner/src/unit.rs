@@ -29,8 +29,15 @@ fn xml(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// The bundle id of CoderHelm's own app (the notifier), which macOS's
+/// "Background Items Added" notice and Login Items name the agent after
+/// when the agent names it (`AssociatedBundleIdentifiers`) and both are
+/// signed by the same team; otherwise macOS ignores the key.
+pub const APP_BUNDLE_ID: &str = "com.coderhelm.notifier";
+
 /// The launchd agent: runs the daemon at login, restarts it if it stops,
-/// no core dumps.
+/// no core dumps. It names CoderHelm's app, so macOS shows "CoderHelm"
+/// rather than the binary's name.
 pub fn plist(bin: &str, path_env: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -38,6 +45,8 @@ pub fn plist(bin: &str, path_env: &str) -> String {
 <plist version="1.0">
 <dict>
   <key>Label</key><string>{LABEL}</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <array><string>{APP_BUNDLE_ID}</string></array>
   <key>ProgramArguments</key>
   <array><string>{}</string><string>daemon</string></array>
   <key>EnvironmentVariables</key>
@@ -170,6 +179,24 @@ mod tests {
         assert!(p.contains("<string>daemon</string>"));
         assert!(p.contains("<key>Core</key><integer>0</integer>"));
         assert!(p.contains(LABEL));
+        assert!(
+            p.contains("<key>AssociatedBundleIdentifiers</key>\n  <array><string>com.coderhelm.notifier</string></array>"),
+            "{p}"
+        );
+        // A well-formed property list, as launchd reads it.
+        if std::path::Path::new("/usr/bin/plutil").exists() {
+            let f = std::env::temp_dir().join(format!("chunit-{}.plist", std::process::id()));
+            std::fs::write(&f, &p).unwrap();
+            let ok = Command::new("/usr/bin/plutil")
+                .arg("-lint")
+                .arg(&f)
+                .stdout(Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            let _ = std::fs::remove_file(&f);
+            assert!(ok, "{p}");
+        }
         let s = systemd("/home/priya/.local/bin/coderhelm", "/usr/bin");
         assert!(s.contains("ExecStart=/home/priya/.local/bin/coderhelm daemon"));
         assert!(s.contains("LimitCORE=0"));

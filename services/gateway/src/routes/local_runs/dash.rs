@@ -230,6 +230,7 @@ pub fn machine_view(d: &Device, member_live: bool, works: &[Work], t_now: i64) -
         notes: beat.notes.iter().cloned().map(|n| n.said()).collect(),
         plan_folder: beat.plan_folder.clone(),
         team_work: Vec::new(),
+        folder_access: beat.folder_access.clone(),
     }
 }
 

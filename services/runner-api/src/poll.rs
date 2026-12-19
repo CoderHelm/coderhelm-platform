@@ -141,6 +141,27 @@ pub struct PollRequest {
     /// macOS may show), kinds and short details only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<crate::machines::MachineNote>,
+    /// Whether the runner may read each macOS privacy folder (Documents,
+    /// Desktop, Downloads) a picked repository's clone sits in, as it
+    /// last read one there. Only folders that hold a clone; empty off
+    /// macOS.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folder_access: Vec<FolderAccess>,
+}
+
+/// One macOS privacy folder a clone sits in, and whether the runner may
+/// read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FolderAccess {
+    /// `Documents`, `Desktop` or `Downloads`.
+    pub folder: String,
+    /// `Some(true)`: a read there worked. `Some(false)`: macOS refused it
+    /// (the person said no, or never answered). `None`: not checked yet;
+    /// the runner reads it only after `coderhelm setup` or `coderhelm fix`
+    /// asked, so macOS never asks while nobody is looking.
+    #[serde(default)]
+    pub granted: Option<bool>,
 }
 
 /// Work offered to this machine. Claim it within `expires_at`

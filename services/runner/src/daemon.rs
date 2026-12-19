@@ -195,6 +195,11 @@ pub fn daemon(once: bool) -> i32 {
     let mut awake = crate::awake::Awake::default();
     let mut notes: Vec<runner_api::machines::MachineNote> = Vec::new();
     let mut notes_at: Option<Instant> = None;
+    // Whether the runner may read the macOS privacy folders the clones sit
+    // in (`crate::folder_access`): read again every 10 minutes, and at once
+    // when setup or fix asks.
+    let mut folder_access: Vec<runner_api::poll::FolderAccess> = Vec::new();
+    let mut folder_access_at: Option<Instant> = None;
     // What rounds left before this start (a crash, a reboot): no round is
     // held yet, so everything the runner labelled goes.
     std::thread::spawn(|| crate::services::sweep_now(&[]));
@@ -293,6 +298,19 @@ pub fn daemon(once: bool) -> i32 {
                 person.keep_awake,
             ));
             notes_at = Some(Instant::now());
+        }
+        if cfg!(target_os = "macos")
+            && (folder_access_at.is_none_or(|t| t.elapsed() > Duration::from_secs(600))
+                || crate::folder_access::requested())
+        {
+            let user_home = crate::project::person_home();
+            let needed = crate::folder_access::folders_of(
+                &crate::folder_access::clones(&person),
+                &user_home,
+            );
+            folder_access =
+                crate::folder_access::check(&crate::folder_access::Real, &needed, &user_home);
+            folder_access_at = Some(Instant::now());
         }
         let mut readiness = picture.readiness.clone();
         if crashing {
@@ -422,6 +440,7 @@ pub fn daemon(once: bool) -> i32 {
                 .collect(),
             projects: projects.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             notes: notes.clone(),
+            folder_access: folder_access.clone(),
         };
         let sent = Instant::now();
         let resp = api.poll(&cfg.device_id, &req);

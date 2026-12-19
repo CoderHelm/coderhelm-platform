@@ -457,6 +457,11 @@ pub struct Machine {
     /// it. Empty: none, and it can't be picked in "Where work runs".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub team_work: Vec<crate::team_work::WorkKind>,
+    /// Whether the runner may read each macOS privacy folder a clone sits
+    /// in, from its last heartbeat (`poll::PollRequest::folder_access`):
+    /// checked on the machine, never guessed from a path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folder_access: Vec<crate::poll::FolderAccess>,
 }
 
 /// One thing the runner noticed about its machine, as a kind and a short

@@ -335,6 +335,7 @@ fn claude_setup(interactive: bool) -> Result<claude::Auth, String> {
 }
 
 pub fn setup(args: &[String]) -> i32 {
+    use crate::setup_show::{self as show, step};
     let interactive = interactive(args);
     home::ensure().ok();
     for l in heal_path("setup") {
@@ -364,6 +365,10 @@ pub fn setup(args: &[String]) -> i32 {
         eprintln!("Can't write {}: {e}", home::config_file().display());
         return 1;
     }
+    println!(
+        "CoderHelm keeps its settings, repo copies and logs in {} (only you can read it).",
+        crate::project::label(&home::root())
+    );
     let api = match Api::new(&cfg) {
         Ok(a) => a,
         Err(e) => {
@@ -371,6 +376,13 @@ pub fn setup(args: &[String]) -> i32 {
             return 1;
         }
     };
+    println!(
+        "{}",
+        step(&format!(
+            "Connect this machine to CoderHelm ({})",
+            cfg.server()
+        ))
+    );
     if !cfg.enrolled() || keystore::get(keystore::REFRESH).is_none() {
         if let Err(e) = connect(&api, &mut cfg) {
             eprintln!("{e}");
@@ -379,6 +391,7 @@ pub fn setup(args: &[String]) -> i32 {
     } else {
         println!("Connected as {} ({}).", cfg.person_name, cfg.team_name);
     }
+    println!("{}", step("Claude Code for runs"));
     if let Err(e) = claude_setup(interactive) {
         eprintln!("{e}");
         return 1;
@@ -388,21 +401,20 @@ pub fn setup(args: &[String]) -> i32 {
     // ticked, and every choice with its default. Enter (or --yes, or no
     // terminal) takes them; saved to the person's record, the one Your
     // machine shows.
+    println!("{}", step("What runs here"));
     let picture = preflight::check(&TeamState::default(), &[]);
-    let resp = api.poll(
-        &cfg.device_id,
-        &PollRequest {
-            protocol: PROTOCOL,
-            runner_version: home::VERSION.into(),
-            os: preflight::os(),
-            claude: picture.claude.clone(),
-            readiness: picture.readiness.clone(),
-            disk_free_mb: picture.disk_free_mb,
-            free_slots: 0,
-            wait_secs: 0,
-            ..Default::default()
-        },
-    );
+    let hello = PollRequest {
+        protocol: PROTOCOL,
+        runner_version: home::VERSION.into(),
+        os: preflight::os(),
+        claude: picture.claude.clone(),
+        readiness: picture.readiness.clone(),
+        disk_free_mb: picture.disk_free_mb,
+        free_slots: 0,
+        wait_secs: 0,
+        ..Default::default()
+    };
+    let resp = api.poll(&cfg.device_id, &hello);
     let confirmed = resp
         .as_ref()
         .map(|r| r.person.projects.clone())
@@ -426,17 +438,20 @@ pub fn setup(args: &[String]) -> i32 {
         .as_ref()
         .map(|d| d.choices.repos.clone())
         .unwrap_or_else(|| cfg.repos.clone());
-    println!();
+    println!("{}", step("Checks on this machine"));
     let tools = preflight::toolchain();
-    for r in &repos {
-        match preflight::repo_tool_missing(&home::clone_dir(r), &tools) {
-            Some(t) => println!("Checking {r}... needs {t}."),
-            None => println!("Checking {r}... ready."),
-        }
-    }
+    let repo_needs: Vec<(String, Option<String>)> = repos
+        .iter()
+        .map(|r| {
+            (
+                r.clone(),
+                preflight::repo_tool_missing(&home::clone_dir(r), &tools),
+            )
+        })
+        .collect();
     let p = preflight::check(&TeamState::default(), &repos);
-    for code in &p.readiness {
-        println!("{} Fix: {}", code.line(), preflight::fix_line(*code));
+    for l in show::check_lines(&p, &repo_needs) {
+        println!("{l}");
     }
     crate::completion::install();
 
@@ -444,34 +459,64 @@ pub fn setup(args: &[String]) -> i32 {
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
     let since = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    if std::env::var("CODERHELM_NO_UNIT").is_err() {
+    let service = std::env::var("CODERHELM_NO_UNIT").is_err();
+    println!("{}", step("The background service"));
+    let mut report = None;
+    if service {
+        for l in show::service_lines(preflight::os()) {
+            println!("{l}");
+        }
         if let Err(e) = unit::install(&bin) {
             eprintln!("{e}");
             return 1;
         }
-        // What `coderhelm status` will say, once the agent has started and
-        // asked CoderHelm (it reports within seconds).
-        match first_report(&since, Duration::from_secs(20)) {
-            Some(s) if state_words(Some(&s)) != "Ready" => {
-                println!("\n{}", state_words(Some(&s)));
-                for code in &s.readiness {
-                    println!("{} Fix: {}", code.line(), preflight::fix_line(*code));
-                }
-                println!("Check again any time: coderhelm status");
-                return 0;
-            }
-            Some(_) => {}
-            None => println!(
-                "\nThe CoderHelm agent hasn't reported yet; check in a minute: coderhelm status"
-            ),
+        let file = if cfg!(target_os = "macos") {
+            unit::plist_path()
+        } else {
+            unit::systemd_path()
+        };
+        println!("Installed {}.", crate::project::label(&file));
+        match show::service_pid() {
+            Some(pid) => println!("Started: the service is running as process {pid}."),
+            None => println!("Started; it hasn't come up yet."),
         }
+        print!("Waiting for its first report to CoderHelm...");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        report = first_report(&since, Duration::from_secs(20));
+        match &report {
+            Some(s) => println!(" reported at {}.", s.at),
+            None => println!(" no report yet (it can take a minute)."),
+        }
+    } else {
+        println!("Skipped: CODERHELM_NO_UNIT is set, so no background service was installed.");
     }
+
+    // The macOS folders the clones sit in: the service reads each now,
+    // while the person is here to answer macOS (crate::folder_access).
+    // The clones as saved by the setup screen, read back from CoderHelm.
+    let saved = api.poll(&cfg.device_id, &hello);
+    let clones = saved
+        .as_ref()
+        .or(resp.as_ref())
+        .map(|r| crate::folder_access::clones(&r.person))
+        .unwrap_or_default();
+    let folders = if cfg!(target_os = "macos") {
+        crate::folder_access::folders_of(&clones, &crate::project::person_home())
+    } else {
+        Vec::new()
+    };
+    if !folders.is_empty() {
+        println!("{}", step("Folder access"));
+        folder_access_now(&folders, service);
+    }
+
     // The first notification while the person is here, so the OS asks to
     // allow them now rather than when a run needs them.
     let notify = done
         .as_ref()
         .is_none_or(|d| d.choices.notifications && !d.asked_os);
     if notify && std::env::var("CODERHELM_NOTIFY").as_deref() != Ok("off") {
+        println!("{}", step("Notifications"));
         if matches!(crate::notify::tool(), crate::notify::Tool::Helper(_)) {
             // macOS's own prompt, asked from this terminal while the
             // person looks, and its answer read back.
@@ -481,18 +526,60 @@ pub fn setup(args: &[String]) -> i32 {
             println!("{}", crate::notify::first_run());
         }
     }
-    match &done {
-        Some(d) => {
-            println!("\nReady.");
-            print!(
-                "{}",
-                crate::repos_cli::summary(&d.choices, &d.link, crate::repos_cli::machine_word())
-            );
-        }
-        None => println!("\nReady. Tickets assigned to you with the CoderHelm label now run here."),
+    println!("{}", step("Summary"));
+    if let Some(d) = &done {
+        print!(
+            "{}",
+            crate::repos_cli::summary(&d.choices, &d.link, crate::repos_cli::machine_word())
+        );
     }
-    println!("Turn it off any time: coderhelm pause");
+    // verdict: the shared machine verdict line goes here.
+    let last = daemon::read_status()
+        .filter(|s| s.at.as_str() >= since.as_str())
+        .or(report);
+    println!(
+        "{}",
+        show::final_line(last.as_ref(), service, crate::repos_cli::machine_word())
+    );
+    if !service || last.as_ref().is_some_and(|s| !s.readiness.is_empty()) {
+        println!("Check again any time: coderhelm status");
+    }
+    println!("Stop taking tickets: coderhelm pause. Remove everything: coderhelm uninstall.");
+    if service && interactive {
+        if ask("Watch your tickets here now? [Y/n] ")
+            .trim()
+            .eq_ignore_ascii_case("n")
+        {
+            println!("{}", show::WATCH_LINE);
+        } else {
+            return crate::runs::cmd_watch(&[]);
+        }
+    } else {
+        println!("{}", show::WATCH_LINE);
+    }
     0
+}
+
+/// Asks the service to read `folders` while the person is here, and says
+/// what macOS answered (setup and fix).
+pub(crate) fn folder_access_now(folders: &[&str], service: bool) {
+    if !service {
+        println!(
+            "Your clones are in {}: the service reads them once it runs. Then: coderhelm fix",
+            folders.join(", ")
+        );
+        return;
+    }
+    println!(
+        "Your clones are in {}. macOS asks once whether the CoderHelm service may read {}: click Allow, so a run never waits on that question.",
+        folders.join(", "),
+        if folders.len() == 1 { "it" } else { "them" }
+    );
+    crate::folder_access::request(folders);
+    let got = crate::folder_access::wait_for(folders, crate::folder_access::ANSWER_LIMIT);
+    for a in &got {
+        println!("{}", crate::folder_access::line(a));
+    }
 }
 
 /// The machine's state in a few words, from the agent's last report.
@@ -580,6 +667,12 @@ pub fn status() -> i32 {
 }
 
 pub fn pause(on: bool) -> i32 {
+    // Not connected: nothing takes tickets here, so there is nothing to
+    // pause, and no ticket goes anywhere because of it.
+    if !home::Config::load().enrolled() {
+        eprintln!("Not set up. Run: coderhelm setup");
+        return 1;
+    }
     home::ensure().ok();
     if on {
         let _ = home::write_private(&home::pause_flag(), b"paused");
@@ -614,7 +707,11 @@ pub fn start(args: &[String]) -> i32 {
 }
 
 pub fn logs() -> i32 {
-    for l in log::recent(24) {
+    let lines = log::recent(24);
+    if lines.is_empty() {
+        println!("No runner log yet. One run's log: coderhelm logs <ticket>");
+    }
+    for l in lines {
         println!("{l}");
     }
     0
@@ -681,9 +778,19 @@ pub fn update_cmd(args: &[String]) -> i32 {
 pub fn fix() -> i32 {
     let cfg = home::Config::load();
     let p = preflight::check(&TeamState::default(), &cfg.repos);
-    if p.readiness.is_empty() && p.repos.iter().all(|r| r.ready) {
+    // Folders a clone sits in that the service can't read yet: asked
+    // again while the person is here (crate::folder_access).
+    let seen = crate::folder_access::load();
+    let folders = seen.missing();
+    if p.readiness.is_empty() && p.repos.iter().all(|r| r.ready) && folders.is_empty() {
         println!("Nothing to fix.");
         return 0;
+    }
+    if !folders.is_empty() {
+        folder_access_now(
+            &folders,
+            unit::plist_path().is_file() || unit::systemd_path().is_file(),
+        );
     }
     for code in &p.readiness {
         println!("{} Fix: {}", code.line(), preflight::fix_line(*code));

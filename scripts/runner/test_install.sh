@@ -220,6 +220,14 @@ if grep -v -e '^https://api\.github\.com/repos/CoderHelm/coderhelm-platform/' -e
 else
   ok "downloads come only from this repository's GitHub releases"
 fi
+if grep -qF "  https://github.com/CoderHelm/coderhelm-platform/releases/download/runner-v1.2.0/SHA256SUMS" "$CASE/out" \
+  && grep -q "ok   the signature is CoderHelm's runner release workflow for runner-v1.2.0" "$CASE/out" \
+  && grep -q "ok   coderhelm-.*matches its signed checksum" "$CASE/out" \
+  && grep -q "Installed the CoderHelm runner 1.2.0 at $CASE/home/.coderhelm/bin/coderhelm" "$CASE/out"; then
+  ok "it says what it downloads, from where, and each check's result"
+else
+  bad "it says what it downloads, from where, and each check's result"
+fi
 # shellcheck disable=SC2012 # one known file name
 mode=$(ls -l "$CASE/home/.coderhelm/bin/coderhelm" | cut -c1-10)
 if [ "$mode" = "-rwxr-xr-x" ]; then ok "the runner is installed 0755"; else bad "the runner is installed 0755 (got $mode)"; fi

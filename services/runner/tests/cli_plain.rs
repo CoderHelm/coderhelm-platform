@@ -1,0 +1,81 @@
+//! What the small commands say on a machine that isn't set up yet: each
+//! one says so, or says what it found, and never claims something it
+//! didn't do (that tickets went to the cloud, or that a log is empty by
+//! printing nothing at all).
+//!
+//! The real binary, in a fresh HOME, with no terminal.
+
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+struct Ran {
+    code: Option<i32>,
+    out: String,
+}
+
+fn home(name: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("chplain-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn coderhelm(home: &PathBuf, args: &[&str]) -> Ran {
+    let o = Command::new(env!("CARGO_BIN_EXE_coderhelm"))
+        .args(args)
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("CODERHELM_NO_UNIT", "1")
+        .env("CODERHELM_NOTIFY", "off")
+        .env("CODERHELM_KEYSTORE", "file")
+        .env("CODERHELM_KEYSTORE_KEY", "cli-plain-test-key")
+        .stdin(Stdio::null())
+        .output()
+        .expect("runs");
+    Ran {
+        code: o.status.code(),
+        out: format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        ),
+    }
+}
+
+#[test]
+fn pause_and_resume_on_a_machine_not_set_up_say_so() {
+    let h = home("pause");
+    for cmd in ["pause", "resume"] {
+        let r = coderhelm(&h, &[cmd]);
+        assert_eq!(r.code, Some(1), "{cmd}: {}", r.out);
+        assert!(
+            r.out.contains("Not set up. Run: coderhelm setup"),
+            "{cmd}: {}",
+            r.out
+        );
+        assert!(!r.out.contains("cloud"), "{cmd}: {}", r.out);
+    }
+    // Nothing was paused for later either.
+    assert!(!h.join(".coderhelm/state/paused").exists());
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn the_runner_log_says_when_there_is_none_yet() {
+    let h = home("logs");
+    let r = coderhelm(&h, &["logs"]);
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    assert!(r.out.contains("No runner log yet."), "{}", r.out);
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn doctor_is_the_report_people_type() {
+    let h = home("doctor");
+    let r = coderhelm(&h, &["doctor", "--save-only"]);
+    assert!(!r.out.contains("no command doctor"), "{}", r.out);
+    let d = coderhelm(&h, &["diagnose", "--save-only"]);
+    assert_eq!(r.code, d.code, "doctor: {}\ndiagnose: {}", r.out, d.out);
+    let _ = std::fs::remove_dir_all(&h);
+}

@@ -420,12 +420,13 @@ main() {
     trap 'rm -rf "$tmp"' EXIT
     trap 'rm -rf "$tmp"; exit 130' INT TERM
 
-    say "Downloading the CoderHelm runner $version for $target..."
+    say "Downloading the CoderHelm runner $version for $target from GitHub:"
     for f in SHA256SUMS SHA256SUMS.sigstore.json "$asset"; do
+      say "  $DOWNLOAD/$tag/$f"
       fetch -o "$tmp/$f" "$DOWNLOAD/$tag/$f" || fail "couldn't download $f for $tag. Is $version a runner release?"
     done
 
-    say "Checking its signature..."
+    say "Checking its signature (made by CoderHelm's release workflow on GitHub, commit $commit)..."
     if ! cosign verify-blob --bundle "$tmp/SHA256SUMS.sigstore.json" \
       --certificate-identity "https://github.com/$WORKFLOW@refs/tags/$tag" \
       --certificate-oidc-issuer "$ISSUER" \
@@ -436,11 +437,13 @@ main() {
       sed 's/^/  /' "$tmp/cosign.log" >&2
       fail "the signature of $tag isn't CoderHelm's runner release workflow: not installing it."
     fi
+    say "  ok   the signature is CoderHelm's runner release workflow for $tag."
 
     want=$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS" | head -n 1)
     [ -n "$want" ] || fail "the signed SHA256SUMS of $tag lists no $asset: not installing it."
     got=$(sha256 "$tmp/$asset")
     [ "$got" = "$want" ] || fail "$asset doesn't match its signed checksum (got $got, expected $want): not installing it."
+    say "  ok   $asset matches its signed checksum ($got)."
 
     mkdir "$tmp/x"
     tar -xzf "$tmp/$asset" -C "$tmp/x" coderhelm 2>/dev/null || fail "$asset has no coderhelm binary."
@@ -470,7 +473,7 @@ main() {
       lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
       [ -x "$lsregister" ] && "$lsregister" -f "$home/CoderHelm Notifier.app" >/dev/null 2>&1 || true
     fi
-    say "Installed the CoderHelm runner $version at $dest"
+    say "Installed the CoderHelm runner $version at $dest (the one before it is kept for one rollback)."
   fi
 
   on_path=0
@@ -519,6 +522,8 @@ main() {
     say "Next, connect this machine: coderhelm $*"
     return 0
   fi
+  say ""
+  say "Next: coderhelm $*. It runs here, in this terminal, to the end, and says each step as it goes."
   # Piped into sh, this script's input is the download, so setup gets the
   # terminal instead, as rustup, Deno and Homebrew do. The runner then gives
   # Claude's sign-in the terminal's own device: on macOS the /dev/tty alias
