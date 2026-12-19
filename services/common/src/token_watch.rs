@@ -11,7 +11,8 @@
 //!   says so when either is [`ALARM_FACTOR`] times its usual (and over a
 //!   dollar floor). One notice per feature per hour or day.
 //! - **The ceiling** is a daily spend per feature: the team's own number, or
-//!   [`CEILING_FACTOR`] times the feature's 14 day median, never under
+//!   [`CEILING_FACTOR`] times the feature's median over its active days of
+//!   the last 14 ([`feature_day_median`]), never under
 //!   [`CEILING_FLOOR_USD`]. At the ceiling the feature's automatic work
 //!   pauses for the rest of the UTC day (`LimitCheck::feature_paused`, asked
 //!   before every call) and admins are told. A person resumes it, which
@@ -681,12 +682,17 @@ pub struct Inputs {
     pub day_top: BTreeMap<String, Vec<(String, f64, u64)>>,
 }
 
-/// The 14 day median of one feature's daily spend (days without it count 0).
+/// The median of one feature's daily spend over the days of the last 14 it
+/// was active (spent something): what a working day of it costs. Days it was
+/// idle are left out: a team that works three days a week had its ceiling set
+/// by its quiet days, the median fell to the floor, and a fix round was paused
+/// half way through a working day. No active day: 0 (the floor holds).
 pub fn feature_day_median(past_days: &[BTreeMap<String, Spend>], f: &str) -> f64 {
     let xs: Vec<f64> = past_days
         .iter()
         .take(BASELINE_DAYS)
         .map(|d| d.get(f).map(|s| s.usd).unwrap_or(0.0))
+        .filter(|usd| *usd > 0.0)
         .collect();
     median(&xs).unwrap_or(0.0)
 }
@@ -1296,6 +1302,26 @@ mod tests {
         assert_eq!(ceiling_usd(None, 1.0), CEILING_FLOOR_USD);
         assert_eq!(ceiling_usd(Some(12.0), 10.0), 12.0);
         assert_eq!(ceiling_usd(Some(0.0), 10.0), 40.0);
+    }
+
+    /// The replay: a team that works on three days of fourteen. With its
+    /// idle days counted the median was its quiet day, the ceiling fell to
+    /// the floor and a working day's fix round was paused half way. Its
+    /// working days set it now.
+    #[test]
+    fn the_median_is_over_the_days_the_feature_was_active() {
+        let mut past: Vec<BTreeMap<String, Spend>> = (0..11).map(|_| BTreeMap::new()).collect();
+        for usd in [30.0, 40.0, 50.0] {
+            past.push(spend(&[("run", usd)]));
+        }
+        assert_eq!(feature_day_median(&past, "run"), 40.0);
+        assert_eq!(ceiling_usd(None, feature_day_median(&past, "run")), 160.0);
+        // Never active: the floor.
+        assert_eq!(feature_day_median(&past, "review"), 0.0);
+        assert_eq!(
+            ceiling_usd(None, feature_day_median(&past, "review")),
+            CEILING_FLOOR_USD
+        );
     }
 
     #[test]

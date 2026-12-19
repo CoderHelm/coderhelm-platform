@@ -445,7 +445,7 @@ fn the_months_turn_wakes_the_paused_runs() {
         .to_attr(),
     );
     assert_eq!(
-        crate::passes::token_room::wake_reason(&[&rec], at("2026-12-01T00:00:30Z")),
+        crate::passes::token_room::wake_reason_by(&[&rec], at("2026-12-01T00:00:30Z"), false),
         "the month turned and the token limit started again"
     );
 }

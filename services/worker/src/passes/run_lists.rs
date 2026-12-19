@@ -138,6 +138,139 @@ pub async fn append_note(t: &Target<'_>, message: &str) {
     }
 }
 
+/// The record fields that say where a round's status note sits in the list.
+pub const ROUND_NOTE_KEY: &str = "round_note_key";
+pub const ROUND_NOTE_IDX: &str = "round_note_idx";
+
+/// The status note of a round (`key`: its kind and number), one per round,
+/// rewritten in place as its steps go: "Fixing CI, step 2 of 3: the failing
+/// check hasn't changed since step 1". The run page once had the same "used
+/// its time budget" note appended at every step. A note the list's trim moved
+/// (its index no longer holds this round's note) is appended again.
+pub async fn put_round_note(t: &Target<'_>, key: &str, message: &str) {
+    let now = chrono::Utc::now().to_rfc3339();
+    let text = note_text(message);
+    let entry = AttributeValue::M(HashMap::from([
+        ("message".to_string(), s(&text)),
+        ("timestamp".to_string(), s(&now)),
+        ("round".to_string(), s(key)),
+    ]));
+    let at = t
+        .dynamo
+        .get_item()
+        .table_name(t.table)
+        .key("team_id", s(t.team_id))
+        .key("run_id", s(t.run_id))
+        .projection_expression("#k, #i")
+        .expression_attribute_names("#k", ROUND_NOTE_KEY)
+        .expression_attribute_names("#i", ROUND_NOTE_IDX)
+        .send()
+        .await
+        .ok()
+        .and_then(|o| o.item)
+        .filter(|i| {
+            i.get(ROUND_NOTE_KEY)
+                .and_then(|v| v.as_s().ok())
+                .map(String::as_str)
+                == Some(key)
+        })
+        .and_then(|i| {
+            i.get(ROUND_NOTE_IDX)
+                .and_then(|v| v.as_n().ok())
+                .and_then(|n| n.parse::<usize>().ok())
+        });
+    if let Some(idx) = at {
+        let res = t
+            .dynamo
+            .update_item()
+            .table_name(t.table)
+            .key("team_id", s(t.team_id))
+            .key("run_id", s(t.run_id))
+            .update_expression(format!(
+                "SET #l[{idx}] = :entry, updated_at = :t, last_note = :msg, last_note_at = :t"
+            ))
+            .condition_expression(format!("#k = :key AND #l[{idx}].#r = :key"))
+            .expression_attribute_names("#l", "progress_notes")
+            .expression_attribute_names("#k", ROUND_NOTE_KEY)
+            .expression_attribute_names("#r", "round")
+            .expression_attribute_values(":entry", entry.clone())
+            .expression_attribute_values(":t", s(&now))
+            .expression_attribute_values(":msg", s(&text))
+            .expression_attribute_values(":key", s(key))
+            .send()
+            .await;
+        match res {
+            Ok(_) => return,
+            Err(e) if !conditional(&e) => {
+                warn!(run_id = t.run_id, error = %e, "Could not update the round's note");
+                return;
+            }
+            Err(_) => {}
+        }
+    }
+    // A new round, or its note was moved: append it and remember where.
+    for attempt in 0..2 {
+        let res = t
+            .dynamo
+            .update_item()
+            .table_name(t.table)
+            .key("team_id", s(t.team_id))
+            .key("run_id", s(t.run_id))
+            .update_expression(
+                "SET #l = list_append(if_not_exists(#l, :empty), :entry), updated_at = :t, \
+                 last_note = :msg, last_note_at = :t, #k = :key",
+            )
+            .condition_expression("attribute_not_exists(#l) OR size(#l) < :max")
+            .expression_attribute_names("#l", "progress_notes")
+            .expression_attribute_names("#k", ROUND_NOTE_KEY)
+            .expression_attribute_values(":entry", AttributeValue::L(vec![entry.clone()]))
+            .expression_attribute_values(":empty", AttributeValue::L(vec![]))
+            .expression_attribute_values(":t", s(&now))
+            .expression_attribute_values(":msg", s(&text))
+            .expression_attribute_values(":key", s(key))
+            .expression_attribute_values(":max", AttributeValue::N(MAX_NOTES.to_string()))
+            .return_values(aws_sdk_dynamodb::types::ReturnValue::UpdatedNew)
+            .send()
+            .await;
+        match res {
+            Ok(out) => {
+                let len = out
+                    .attributes
+                    .as_ref()
+                    .and_then(|a| a.get("progress_notes"))
+                    .and_then(|v| v.as_l().ok())
+                    .map_or(0, Vec::len);
+                if len > 0 {
+                    let _ = t
+                        .dynamo
+                        .update_item()
+                        .table_name(t.table)
+                        .key("team_id", s(t.team_id))
+                        .key("run_id", s(t.run_id))
+                        .update_expression("SET #i = :i")
+                        .condition_expression("#k = :key")
+                        .expression_attribute_names("#i", ROUND_NOTE_IDX)
+                        .expression_attribute_names("#k", ROUND_NOTE_KEY)
+                        .expression_attribute_values(":i", AttributeValue::N((len - 1).to_string()))
+                        .expression_attribute_values(":key", s(key))
+                        .send()
+                        .await;
+                }
+                return;
+            }
+            Err(e) if !conditional(&e) => {
+                warn!(run_id = t.run_id, error = %e, "Could not write the round's note");
+                return;
+            }
+            Err(_) if attempt == 0 => trim(t, "progress_notes", MAX_NOTES, KEEP_NOTES).await,
+            Err(_) => warn!(
+                run_id = t.run_id,
+                "Run notes still at their bound after a trim"
+            ),
+        }
+    }
+}
+
 /// Counts one more writing of the note written last, when it is `text` and
 /// was written after `cutoff`. False when it isn't (the write was refused
 /// for the list's bound instead).
@@ -384,6 +517,19 @@ mod tests {
             MAX_PASSES + 1 - KEEP_PASSES
         );
         assert_eq!(note_text(&"y".repeat(5000)).chars().count(), MAX_NOTE_CHARS);
+    }
+
+    /// A round's note is one note, rewritten in place, and its append is
+    /// bounded like every other.
+    #[test]
+    fn a_rounds_note_is_rewritten_in_place() {
+        let src = include_str!("run_lists.rs");
+        let at = src.find("pub async fn put_round_note").unwrap();
+        let body = &src[at..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("SET #l[{idx}] = :entry"));
+        assert!(body.contains("#l[{idx}].#r = :key"));
+        assert!(body.contains("size(#l) < :max"));
     }
 
     /// Every progress note write goes through the bounded append.

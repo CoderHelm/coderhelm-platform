@@ -596,6 +596,32 @@ pub fn current_feature() -> &'static str {
 }
 
 tokio::task_local! {
+    static STEP_LEASE: std::time::Instant;
+}
+
+/// Runs `fut`, one step of a fix round, finishing under its feature's daily
+/// limit until `until` (the step's deadline): the step was let start because
+/// the limit hadn't been reached, and a limit reached while it works never
+/// cuts it half way. A fix round was once paused in the middle of a step for
+/// hours, its work half written. The monthly limits and the run's own
+/// ceiling still hold every call. The next step asks the limit again before
+/// it starts ([`feature_refusal`]) and parks cleanly when it is held.
+pub async fn with_step_lease<F: std::future::Future>(
+    until: std::time::Instant,
+    fut: F,
+) -> F::Output {
+    STEP_LEASE.scope(until, fut).await
+}
+
+/// Whether the current task is a round step started under its daily limit
+/// and still within its deadline.
+pub fn step_leased() -> bool {
+    STEP_LEASE
+        .try_with(|until| std::time::Instant::now() < *until)
+        .unwrap_or(false)
+}
+
+tokio::task_local! {
     static SUBJECT: String;
 }
 
@@ -1924,7 +1950,10 @@ impl UsageMeter {
         let Some(check) = check else {
             return Ok(());
         };
-        if crate::token_watch::pausable(current_feature()) {
+        // A step of a fix round that started under its daily limit finishes
+        // under it (`with_step_lease`): a limit reached half way through
+        // holds the round's next step, never this one's last calls.
+        if crate::token_watch::pausable(current_feature()) && !step_leased() {
             if let Some(reason) = check.feature_paused(&self.team_id, current_feature()).await {
                 warn!(team_id = %self.team_id, feature = current_feature(), %reason,
                     "Model call refused: the feature is paused for the day");

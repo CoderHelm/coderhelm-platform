@@ -3244,7 +3244,7 @@ pub(crate) async fn retry_message_as(
 enum ResumeRoute {
     /// The round's own instructions are kept: park it, and the resume runs
     /// it first with a fresh budget.
-    Parked(common::run_round::Round),
+    Parked(Box<common::run_round::Round>),
     /// Nothing kept to run directly: the resume reads CI and the review on
     /// the head again, which brings the fix back.
     Recheck,
@@ -3260,7 +3260,7 @@ fn resume_route(
     match inc.kind {
         Some(Kind::Feedback) => ResumeRoute::Feedback,
         Some(_) if !inc.feedback.trim().is_empty() => match inc.resume_round(now) {
-            Some(r) => ResumeRoute::Parked(r),
+            Some(r) => ResumeRoute::Parked(Box::new(r)),
             None => ResumeRoute::Recheck,
         },
         _ => ResumeRoute::Recheck,

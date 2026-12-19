@@ -125,6 +125,7 @@ const MAX_OUTPUT_CHARS: usize = 6000;
 const CHECK_OUTPUT_CHARS: usize = 12_000;
 
 /// Result of one sandbox check run.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CheckOutcome {
     /// The check commands actually executed (marker present). When false the
     /// sandbox could not run them (timeout, infra fault) and the caller should
@@ -1282,6 +1283,21 @@ impl<'a> SandboxClient<'a> {
         terraform_version: Option<&str>,
         deadline: Option<Instant>,
     ) -> Result<CheckOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        let build_id = self
+            .start_check_build(key, checks_cmd, node_version, terraform_version)
+            .await?;
+        self.poll_build(&build_id, deadline).await
+    }
+
+    /// Starts a check build of the source at `key` and returns its id,
+    /// without waiting for it.
+    async fn start_check_build(
+        &self,
+        key: &str,
+        checks_cmd: &str,
+        node_version: Option<&str>,
+        terraform_version: Option<&str>,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         let (cmd, cache) = self.in_test_env(checks_cmd).await?;
         let mut env = vec![
             env_var("SANDBOX_GET_URL", &self.presigned_get(key).await?)?,
@@ -1316,6 +1332,17 @@ impl<'a> SandboxClient<'a> {
             .ok_or("codebuild returned no build id")?
             .to_string();
         info!(build_id = %build_id, "sandbox: build started");
+        Ok(build_id)
+    }
+
+    /// Waits for the check build `build_id` (started here or by an earlier
+    /// step) and reads its result, stopping it at `deadline`.
+    async fn poll_build(
+        &self,
+        build_id: &str,
+        deadline: Option<Instant>,
+    ) -> Result<CheckOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        let build_id = build_id.to_string();
         let build_started = Instant::now();
 
         // Poll until terminal or we run low on time. Cap by both the pass
@@ -1390,6 +1417,141 @@ impl<'a> SandboxClient<'a> {
         }
         let full = self.fetch_log(group, stream).await?;
         Ok(outcome_from_log(&full, status_str, phases))
+    }
+
+    /// The checks on the tree `tree` with `checks_cmd`, reusing what an
+    /// earlier step already has for that tree: its result (no build), or the
+    /// build a round started for it before its step ([`Self::start_warm`]),
+    /// waited for instead of a new one. A step used to rebuild the sandbox
+    /// for every check, minutes each, on a tree an earlier step had checked.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_checks_at(
+        &self,
+        run_id: &str,
+        tree: &str,
+        source_key: &str,
+        checks_cmd: &str,
+        node_version: Option<&str>,
+        terraform_version: Option<&str>,
+        deadline: Option<Instant>,
+    ) -> Result<CheckOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        if !self.is_enabled() {
+            return Ok(CheckOutcome::not_run("sandbox not configured"));
+        }
+        if tree.is_empty() {
+            return self
+                .run_checks(
+                    source_key,
+                    checks_cmd,
+                    node_version,
+                    terraform_version,
+                    deadline,
+                )
+                .await;
+        }
+        let (result, warm) = check_keys(run_id, tree, checks_cmd);
+        if let Some(o) = self.read_json::<CheckOutcome>(&result).await {
+            info!(key = %result, "sandbox: this tree was checked already, its result stands");
+            return Ok(o);
+        }
+        let outcome = match self.read_json::<WarmBuild>(&warm).await {
+            Some(w) => {
+                info!(build_id = %w.build_id, "sandbox: waiting for the build started before the step");
+                self.poll_build(&w.build_id, deadline).await?
+            }
+            None => {
+                self.run_checks(
+                    source_key,
+                    checks_cmd,
+                    node_version,
+                    terraform_version,
+                    deadline,
+                )
+                .await?
+            }
+        };
+        if outcome.ran {
+            self.write_json(&result, &outcome).await;
+        }
+        Ok(outcome)
+    }
+
+    /// Starts the check build for the tree `tree` before a round's step, so
+    /// it runs while the step reads and writes, outside its clock; the
+    /// step's `run_checks` on the same tree waits for it
+    /// ([`Self::run_checks_at`]). Nothing starts when the tree already has a
+    /// result or a build. True when one started.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_warm(
+        &self,
+        run_id: &str,
+        tree: &str,
+        source_key: &str,
+        checks_cmd: &str,
+        node_version: Option<&str>,
+        terraform_version: Option<&str>,
+    ) -> bool {
+        if !self.is_enabled() || tree.is_empty() {
+            return false;
+        }
+        let (result, warm) = check_keys(run_id, tree, checks_cmd);
+        if self.exists(&result).await || self.exists(&warm).await {
+            return false;
+        }
+        match self
+            .start_check_build(source_key, checks_cmd, node_version, terraform_version)
+            .await
+        {
+            Ok(build_id) => {
+                self.write_json(&warm, &WarmBuild { build_id }).await;
+                true
+            }
+            Err(e) => {
+                warn!(error = %e, "sandbox: the build before the step didn't start");
+                false
+            }
+        }
+    }
+
+    async fn exists(&self, key: &str) -> bool {
+        self.s3
+            .head_object()
+            .bucket(self.bucket)
+            .key(key)
+            .send()
+            .await
+            .is_ok()
+    }
+
+    async fn read_json<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
+        let out = self
+            .s3
+            .get_object()
+            .bucket(self.bucket)
+            .key(key)
+            .send()
+            .await
+            .ok()?;
+        let bytes = out.body.collect().await.ok()?.into_bytes();
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    async fn write_json<T: serde::Serialize>(&self, key: &str, v: &T) {
+        let Ok(body) = serde_json::to_vec(v) else {
+            return;
+        };
+        if let Err(e) = self
+            .s3
+            .put_object()
+            .bucket(self.bucket)
+            .key(key)
+            .body(aws_sdk_s3::primitives::ByteStream::from(body))
+            .content_type("application/json")
+            .send()
+            .await
+        {
+            warn!(key, error = %e, "sandbox: couldn't keep the check's record");
+        }
     }
 
     /// A short-lived URL that downloads exactly `key` and nothing else.
@@ -1482,6 +1644,33 @@ fn env_var(
         .r#type(EnvironmentVariableType::Plaintext)
         .build()
         .map_err(|e| format!("bad codebuild env var {name}: {e}").into())
+}
+
+/// A build started before a round's step for one tree and command.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct WarmBuild {
+    build_id: String,
+}
+
+/// The S3 keys of a check run's result and of the build started before a
+/// step, for one tree and one command: a check of the same tree with the
+/// same command is the same result.
+pub fn check_keys(run_id: &str, tree: &str, checks_cmd: &str) -> (String, String) {
+    let safe = |s: &str| {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+    };
+    let cmd = common::sha256_hex(&[checks_cmd]);
+    let cmd = &cmd[..16];
+    let base = format!("sandbox/{}/checks-{}-{cmd}", safe(run_id), safe(tree));
+    (format!("{base}.json"), format!("{base}.warm.json"))
 }
 
 /// The S3 key of a run's source tarball at one commit. Keyed by the commit,

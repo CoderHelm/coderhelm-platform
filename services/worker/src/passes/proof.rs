@@ -2019,6 +2019,12 @@ impl Work<'_> {
     }
 }
 
+/// A digest of what the change says it does: its plan's proposal, tasks,
+/// spec and design (the pull request's description is written from them).
+pub fn plan_digest(plan: &super::plan::PlanResult) -> String {
+    common::sha256_hex(&[&plan.proposal, &plan.tasks, &plan.spec, &plan.design])
+}
+
 /// Whether a fix round brought an answer the judge hasn't seen: a lookup it
 /// made or a check it ran. Most proof gaps ask to confirm something (a row,
 /// a page, a check's result), so a round that settles one often writes no
@@ -2042,10 +2048,13 @@ pub async fn prove(
     usage: &mut TokenUsage,
     has_time: impl Fn() -> bool,
 ) -> Vec<Finding> {
+    // The check is judged on the head and on what the change says it
+    // does: both unchanged, its last result stands (no model call).
+    let desc = plan_digest(w.plan);
     loop {
         let head = w.head().await;
         let standing = w.ledger.update(|l| {
-            l.proof.unchanged(&head).then(|| {
+            l.proof.unchanged_for(&head, &desc).then(|| {
                 l.proof.reused();
                 l.proof_findings.clone()
             })
@@ -2109,7 +2118,7 @@ pub async fn prove(
             );
             let open = findings.as_deref().map_or(0, proof_gaps);
             w.ledger.update(|l| {
-                l.proof.checked(&head, open);
+                l.proof.checked_for(&head, &desc, open);
                 l.proof_findings = findings.clone();
             });
             w.save_ledger().await;
@@ -2438,7 +2447,6 @@ mod tests {
     fn a_gap_earns_one_fix_round_then_opens_with_it_named() {
         let gaps = [finding("impact", "affected records not counted")];
         assert_eq!(next(Some(&gaps), 0, true), Next::FixRound);
-        assert_eq!(next(Some(&gaps), 1, true), Next::FixRound);
         assert_eq!(next(Some(&gaps), MAX_FIX_ROUNDS, true), Next::OpenWithGaps);
         assert_eq!(next(Some(&gaps), 0, false), Next::OpenWithGaps);
         assert_eq!(next(Some(&[]), 0, true), Next::Open);

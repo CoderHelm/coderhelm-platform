@@ -168,6 +168,15 @@ pub struct ImplementResult {
     pub description_rebuild: bool,
 }
 
+/// The checks a branch's changes need (`plan_checks`).
+struct PlannedChecks {
+    plan: super::review_verify::Plan,
+    changed: Vec<String>,
+    browser: Vec<String>,
+    steps: Vec<super::checks::Step>,
+    effective_cmd: String,
+}
+
 /// The name an owed `run_checks` call carries in [`ImplementResult::owed`].
 pub const OWED_CHECKS: &str = "run_checks (the repository's checks)";
 const OWED_START: &str = "\n\n## Owed from the step before\n";
@@ -1065,6 +1074,14 @@ pub async fn run(
                 }
             }
         }
+    }
+
+    // A fix round's step: its check build starts now, on the branch as the
+    // step finds it, and runs while the model reads and writes. Its
+    // `run_checks` on the same tree waits for that build instead of
+    // starting one, and a tree an earlier step checked answers at once.
+    if common::run_round::pr_branch_of(branch).is_some() {
+        executor.write_executor.warm_checks().await;
     }
 
     // Attach the ticket's design mockups as images — the implementer must SEE
@@ -3813,6 +3830,132 @@ impl<'a> WriteToolExecutor<'a> {
     /// Run the repo's real checks in the sandbox and return the actual output
     /// for the agent to iterate on. Returns Ok(...) even on a failing build — a
     /// red result is normal feedback, not a tool error.
+    /// The checks the branch's changes need, as `run_checks` runs them: each
+    /// changed package's own scripts, those the team's agent permissions let
+    /// run. `Err` with what the coder is told when there is nothing to run.
+    async fn plan_checks(
+        &self,
+    ) -> Result<Result<PlannedChecks, serde_json::Value>, Box<dyn std::error::Error + Send + Sync>>
+    {
+        // Every file the branch changes, this step's writes and the earlier
+        // rounds': each one's package is checked in its own folder with the
+        // scripts its manifest has (`check_plan`), never a root command.
+        let changed: Vec<String> = {
+            let mut c: Vec<String> = self
+                .files_modified
+                .lock()
+                .unwrap()
+                .iter()
+                .cloned()
+                .collect();
+            if let Ok(files) = self
+                .github
+                .compare_changed_files(&self.owner, &self.repo, &self.base_branch, &self.branch)
+                .await
+            {
+                for f in files {
+                    if !c.contains(&f) {
+                        c.push(f);
+                    }
+                }
+            }
+            c.sort();
+            c
+        };
+        let plan = super::check_plan::read(
+            self.github,
+            &self.owner,
+            &self.repo,
+            &self.branch,
+            &changed,
+            false,
+        )
+        .await
+        .unwrap_or_default();
+        // The owning packages' own scripts run the touched tests and, when
+        // code changed, their unit suite (`push_checks::merge_steps`).
+        let package = super::push_checks::package_steps(
+            self.github,
+            &self.owner,
+            &self.repo,
+            &self.branch,
+            &changed,
+        )
+        .await;
+        // What a browser suite covers is CI's, whatever else runs here.
+        let browser = package.browser.clone();
+        let steps =
+            super::push_checks::merge_steps(check_steps(&plan, &self.ci_steps), package.steps);
+        if steps.is_empty() {
+            note(LogOutcome::soft_fail(
+                "not run: nothing the branch changes is in a package to check",
+            ));
+            return Ok(Err(json!(
+                "Nothing to check yet: no file this branch changes is in a package CoderHelm \
+                 can check (a folder with its own manifest). Write your changes, then call \
+                 run_checks."
+            )));
+        }
+        let (steps, skipped) = match self.permitted_steps(steps).await {
+            Ok(v) => v,
+            Err(stop) => return Err(stop),
+        };
+        if steps.is_empty() {
+            note(LogOutcome::refused(
+                "not run: the agent permissions allow no check command",
+            ));
+            return Ok(Err(json!(format!(
+                "No sandbox command may run under the team's agent permissions: {}. \
+                 Finalize your changes without the sandbox; CI still runs on the PR.",
+                skipped.join("; ")
+            ))));
+        }
+        let effective_cmd = super::checks::script(&steps);
+        Ok(Ok(PlannedChecks {
+            plan,
+            changed,
+            browser,
+            steps,
+            effective_cmd,
+        }))
+    }
+
+    /// Starts the round's check build on the branch as it is, before the
+    /// step's model call: it runs while the step reads and writes, and the
+    /// step's `run_checks` on the same tree waits for it instead of starting
+    /// another (`SandboxClient::start_warm`). A tree an earlier step checked
+    /// starts nothing.
+    pub(crate) async fn warm_checks(&self) {
+        let (Some(sandbox), true, Some(run_id)) = (&self.sandbox, self.checks_on, &self.run_id)
+        else {
+            return;
+        };
+        let Ok(Ok(planned)) = self.plan_checks().await else {
+            return;
+        };
+        let Ok(source) = self.sandbox_source(sandbox, run_id).await else {
+            return;
+        };
+        let tree = self
+            .github
+            .get_tree_sha(&self.owner, &self.repo, &self.branch)
+            .await
+            .unwrap_or_default();
+        if sandbox
+            .start_warm(
+                run_id,
+                &tree,
+                &source,
+                &planned.effective_cmd,
+                self.node_version.as_deref(),
+                self.terraform_version.as_deref(),
+            )
+            .await
+        {
+            tracing::info!(run_id, %tree, "The round's check build started before its step");
+        }
+    }
+
     async fn run_checks_impl(
         &self,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
@@ -3866,80 +4009,18 @@ impl<'a> WriteToolExecutor<'a> {
             ));
         }
 
-        // Every file the branch changes, this step's writes and the earlier
-        // rounds': each one's package is checked in its own folder with the
-        // scripts its manifest has (`check_plan`), never a root command.
-        let changed: Vec<String> = {
-            let mut c: Vec<String> = self
-                .files_modified
-                .lock()
-                .unwrap()
-                .iter()
-                .cloned()
-                .collect();
-            if let Ok(files) = self
-                .github
-                .compare_changed_files(&self.owner, &self.repo, &self.base_branch, &self.branch)
-                .await
-            {
-                for f in files {
-                    if !c.contains(&f) {
-                        c.push(f);
-                    }
-                }
-            }
-            c.sort();
-            c
+        let planned = match self.plan_checks().await? {
+            Ok(p) => p,
+            Err(said) => return Ok(said),
         };
-        let plan = super::check_plan::read(
-            self.github,
-            &self.owner,
-            &self.repo,
-            &self.branch,
-            &changed,
-            false,
-        )
-        .await
-        .unwrap_or_default();
-        // The owning packages' own scripts run the touched tests and, when
-        // code changed, their unit suite (`push_checks::merge_steps`).
-        let package = super::push_checks::package_steps(
-            self.github,
-            &self.owner,
-            &self.repo,
-            &self.branch,
-            &changed,
-        )
-        .await;
-        // What a browser suite covers is CI's, whatever else runs here.
-        self.sandbox_record.lock().unwrap().browser = package.browser.clone();
-        let steps =
-            super::push_checks::merge_steps(check_steps(&plan, &self.ci_steps), package.steps);
-        if steps.is_empty() {
-            note(LogOutcome::soft_fail(
-                "not run: nothing the branch changes is in a package to check",
-            ));
-            return Ok(json!(
-                "Nothing to check yet: no file this branch changes is in a package CoderHelm \
-                 can check (a folder with its own manifest). Write your changes, then call \
-                 run_checks."
-            ));
-        }
-        let (steps, skipped) = match self.permitted_steps(steps).await {
-            Ok(v) => v,
-            Err(stop) => return Err(stop),
-        };
-        if steps.is_empty() {
-            note(LogOutcome::refused(
-                "not run: the agent permissions allow no check command",
-            ));
-            return Ok(json!(format!(
-                "No sandbox command may run under the team's agent permissions: {}. \
-                 Finalize your changes without the sandbox; CI still runs on the PR.",
-                skipped.join("; ")
-            )));
-        }
-        let effective_cmd = super::checks::script(&steps);
+        let PlannedChecks {
+            plan,
+            changed,
+            browser,
+            steps,
+            effective_cmd,
+        } = planned;
+        self.sandbox_record.lock().unwrap().browser = browser.clone();
 
         let source = match self.sandbox_source(sandbox, run_id).await {
             Ok(k) => k,
@@ -3953,8 +4034,17 @@ impl<'a> WriteToolExecutor<'a> {
             }
         };
 
+        // A tree an earlier step checked answers at once; a build the round
+        // started before this step is waited for, never started again.
+        let tree = self
+            .github
+            .get_tree_sha(&self.owner, &self.repo, &self.branch)
+            .await
+            .unwrap_or_default();
         match sandbox
-            .run_checks(
+            .run_checks_at(
+                run_id,
+                &tree,
                 &source,
                 &effective_cmd,
                 self.node_version.as_deref(),
@@ -3976,7 +4066,7 @@ impl<'a> WriteToolExecutor<'a> {
                 let mut record = super::proof::SandboxRecord::from_steps(&steps, &codes);
                 record.failure = judged.unchecked_reason();
                 record.steps = super::check_plan::step_runs(&steps, &judged, &o.output);
-                record.browser = package.browser;
+                record.browser = browser;
                 let known = self.remember(run_id, &record).await;
                 *self.sandbox_record.lock().unwrap() = record;
                 // Record the verdict so the finish path can catch a stop-on-red.
@@ -4621,6 +4711,11 @@ impl<'a> ToolExecutor for CombinedWriteToolExecutor<'a> {
             {
                 return Ok(serde_json::json!(out));
             }
+        }
+        // A round's step read the preview before it started: a page check
+        // of the preview is answered with that read, never probed again.
+        if let Some(said) = super::round_step::preview_refusal(name, input) {
+            return Ok(serde_json::json!(said));
         }
         if let Some(web) = self.web {
             if let Some(out) = web
