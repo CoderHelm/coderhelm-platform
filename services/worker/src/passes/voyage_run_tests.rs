@@ -22,7 +22,11 @@ struct Fake {
     yeses: Mutex<Vec<PlanYes>>,
     cards: Mutex<Vec<String>>,
     undone: Mutex<Vec<String>>,
-    runs: Mutex<std::collections::HashMap<String, (String, String)>>,
+    runs: Mutex<std::collections::HashMap<String, vr::RunRead>>,
+    /// Items another pass took first.
+    taken: Mutex<Vec<String>>,
+    /// An item its assignee accepts right after a pass reads the voyages.
+    accepted_meanwhile: Mutex<Option<String>>,
 }
 
 impl Fake {
@@ -69,7 +73,14 @@ impl Fake {
 #[async_trait]
 impl Ports for Fake {
     async fn voyages(&self, _: &str) -> Vec<Voyage> {
-        self.voyages.lock().unwrap().clone()
+        let read = self.voyages.lock().unwrap().clone();
+        if let Some(id) = self.accepted_meanwhile.lock().unwrap().take() {
+            let mut vs = self.voyages.lock().unwrap();
+            if let Some(it) = vs[0].items.iter_mut().find(|i| i.id == id) {
+                it.accept = common::voyage::Accept::Accepted;
+            }
+        }
+        read
     }
     async fn facts(&self, _: &str) -> TeamFacts {
         self.facts.lock().unwrap().clone()
@@ -83,6 +94,38 @@ impl Ports for Fake {
             .ok_or("gone")?;
         *it = item.clone();
         Ok(())
+    }
+    async fn set_waiting(
+        &self,
+        _: &str,
+        _: &str,
+        item_id: &str,
+        state: ItemState,
+        line: &str,
+    ) -> Result<(), String> {
+        let mut vs = self.voyages.lock().unwrap();
+        let it = vs[0]
+            .items
+            .iter_mut()
+            .find(|i| i.id == item_id)
+            .ok_or("gone")?;
+        it.state = state;
+        it.status_line = line.to_string();
+        Ok(())
+    }
+    async fn claim_start(&self, _: &str, _: &str, item_id: &str) -> bool {
+        if self.taken.lock().unwrap().iter().any(|t| t == item_id) {
+            return false;
+        }
+        let mut vs = self.voyages.lock().unwrap();
+        let Some(it) = vs[0].items.iter_mut().find(|i| i.id == item_id) else {
+            return false;
+        };
+        if !vr::startable(it.state) {
+            return false;
+        }
+        it.state = ItemState::Running;
+        true
     }
     async fn save_milestone(&self, _: &str, _: &str, m: &Milestone) -> Result<(), String> {
         let mut vs = self.voyages.lock().unwrap();
@@ -142,7 +185,7 @@ impl Ports for Fake {
     async fn effect(&self, _: &str, _: &Voyage, _: &Effect) -> Result<(), String> {
         Ok(())
     }
-    async fn read_run_state(&self, _: &str, r: &str) -> (String, String) {
+    async fn read_run_state(&self, _: &str, r: &str) -> vr::RunRead {
         self.runs
             .lock()
             .unwrap()
@@ -577,12 +620,98 @@ async fn a_run_that_ended_failed_counts_and_the_item_goes_stuck_at_the_limit() {
         vs[0].items[0].run_id = "run-1".into();
         vs[0].settings.fail_runs = 1;
     }
-    f.runs
-        .lock()
-        .unwrap()
-        .insert("run-1".into(), ("failed".into(), "The build broke.".into()));
+    f.runs.lock().unwrap().insert(
+        "run-1".into(),
+        vr::RunRead {
+            status: "failed".into(),
+            error: "The build broke.".into(),
+            ..vr::RunRead::default()
+        },
+    );
     advance(&f, "acme", &Trigger::Auto, NOW).await;
     assert_eq!(f.item("a").state, ItemState::Stuck);
     assert_eq!(f.item("a").failed_runs, 1);
     assert_eq!(f.item("a").status_line, "The build broke.");
+}
+
+#[tokio::test]
+async fn a_runs_pull_request_moves_its_item_to_review_then_merged_and_the_next_starts() {
+    let f = Fake::with(three_in_order());
+    advance(&f, "acme", &Trigger::Auto, NOW).await;
+    f.voyages.lock().unwrap()[0].items[0].run_id = "run-1".into();
+    let read = |status: &str, outcome: &str| vr::RunRead {
+        status: status.into(),
+        pr_url: "https://github.com/acme/web/pull/846".into(),
+        pr_number: 846,
+        pr_outcome: outcome.into(),
+        ..vr::RunRead::default()
+    };
+
+    // The pull request opened: in review, its lane is free, nothing waits less.
+    f.runs
+        .lock()
+        .unwrap()
+        .insert("run-1".into(), read("awaiting_ci", ""));
+    let r = advance(&f, "acme", &Trigger::Auto, NOW).await;
+    assert!(r.started.is_empty(), "ACME-513 waits for the merge");
+    assert_eq!(f.item("a").state, ItemState::InReview);
+    assert_eq!(f.item("a").pr_number, 846);
+    assert_eq!(f.item("a").pr_url, "https://github.com/acme/web/pull/846");
+
+    // It merged: the item is merged and the next one starts in the same pass.
+    f.runs
+        .lock()
+        .unwrap()
+        .insert("run-1".into(), read("merged", "merged"));
+    let r = advance(&f, "acme", &Trigger::Auto, NOW).await;
+    assert_eq!(f.item("a").state, ItemState::Merged);
+    assert_eq!(r.started, ["ACME-513"]);
+    let kinds: Vec<String> = f
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|e| e.kind.clone())
+        .collect();
+    assert_eq!(kinds, ["started", "in_review", "merged", "started"]);
+
+    // A pull request closed without merging makes the item stuck.
+    f.voyages.lock().unwrap()[0].items[1].run_id = "run-2".into();
+    f.voyages.lock().unwrap()[0].settings.fail_runs = 1;
+    f.runs
+        .lock()
+        .unwrap()
+        .insert("run-2".into(), read("completed", "closed"));
+    advance(&f, "acme", &Trigger::Auto, NOW).await;
+    assert_eq!(f.item("b").state, ItemState::Stuck);
+    assert_eq!(
+        f.item("b").status_line,
+        "Its pull request was closed without merging."
+    );
+}
+
+#[tokio::test]
+async fn an_item_another_pass_took_is_not_started_twice() {
+    let f = Fake::with(three_in_order());
+    f.taken.lock().unwrap().push("a".into());
+    let r = advance(&f, "acme", &Trigger::Auto, NOW).await;
+    assert!(
+        r.started.is_empty(),
+        "the other pass starts it: {:?}",
+        r.started
+    );
+    assert!(f.started_keys().is_empty());
+}
+
+#[tokio::test]
+async fn a_pass_never_undoes_an_answer_given_while_it_ran() {
+    let f = Fake::with(three_in_order());
+    *f.accepted_meanwhile.lock().unwrap() = Some("b".into());
+    advance(&f, "acme", &Trigger::Auto, NOW).await;
+    assert_eq!(f.item("b").status_line, "After ACME-512 to merge");
+    assert_eq!(
+        f.item("b").accept,
+        common::voyage::Accept::Accepted,
+        "the held item's line is set on the item as it is now"
+    );
 }

@@ -53,6 +53,21 @@ pub(crate) trait Ports: Send + Sync {
     async fn voyages(&self, team: &str) -> Vec<Voyage>;
     async fn facts(&self, team: &str) -> TeamFacts;
     async fn save_item(&self, team: &str, voyage_id: &str, item: &Item) -> Result<(), String>;
+    /// Sets only an item's state and status line, on the item as it is now
+    /// (never a copy read earlier, which would undo a person's change made
+    /// in between, such as an accept), and only while it hasn't started.
+    async fn set_waiting(
+        &self,
+        team: &str,
+        voyage_id: &str,
+        item_id: &str,
+        state: ItemState,
+        line: &str,
+    ) -> Result<(), String>;
+    /// Takes the item for one start: it is still waiting or ready in the
+    /// store, and is marked running now. `false` when another pass (the
+    /// sweep, a second press) took it first.
+    async fn claim_start(&self, team: &str, voyage_id: &str, item_id: &str) -> bool;
     async fn save_milestone(
         &self,
         team: &str,
@@ -106,7 +121,7 @@ pub(crate) trait Ports: Send + Sync {
     async fn effect(&self, team: &str, v: &Voyage, e: &Effect) -> Result<(), String>;
     /// Abandon: stop a run at its next checkpoint.
     /// A run's status and why it ended, from its record: `(status, error)`.
-    async fn read_run_state(&self, team: &str, run_id: &str) -> (String, String);
+    async fn read_run_state(&self, team: &str, run_id: &str) -> vr::RunRead;
     async fn stop_run(&self, team: &str, run_id: &str);
     /// Abandon: close a pull request with a comment and delete its branch;
     /// whether the branch went.
@@ -199,6 +214,8 @@ fn held_state(h: &Hold) -> ItemState {
         Hold::Order(_) | Hold::Milestone(_) | Hold::Approval => ItemState::Waiting,
         Hold::Question(_) => ItemState::NeedsAnswer,
         Hold::Person => ItemState::NotStarted,
+        // Read again on each pass: it starts once Jira says it's free.
+        Hold::InTracker(_) => ItemState::Waiting,
         _ => ItemState::Ready,
     }
 }
@@ -456,33 +473,92 @@ pub(crate) async fn advance(p: &dyn Ports, team: &str, trigger: &Trigger, now: i
         }
     }
 
-    // Runs that ended failed, after their own retries and fix rounds:
-    // counted against the voyage's limits (stuck at `fail_runs`).
-    let ended: Vec<(String, String, String)> = voyages
+    // What each run's record says now: its pull request opened (in
+    // review), merged, or closed; or the run failed, after its own retries
+    // and fix rounds (counted against the voyage's limits, stuck at
+    // `fail_runs`). Merged items free their lane and release what waits on
+    // them in this same pass.
+    let watched: Vec<(String, String, String)> = voyages
         .iter()
         .flat_map(|v| {
             v.items
                 .iter()
-                .filter(|i| i.state == ItemState::Running && !i.run_id.is_empty())
+                .filter(|i| {
+                    matches!(i.state, ItemState::Running | ItemState::InReview)
+                        && !i.run_id.is_empty()
+                })
                 .map(move |i| (v.id.clone(), i.id.clone(), i.run_id.clone()))
         })
         .collect();
-    for (vid, iid, run) in ended {
-        let (status, error) = p.read_run_state(team, &run).await;
-        if status == "failed" {
-            let what = if error.trim().is_empty() {
-                "The run failed.".to_string()
-            } else {
-                error
-            };
+    for (vid, iid, run) in watched {
+        let read = p.read_run_state(team, &run).await;
+        let Some(it) = voyages
+            .iter()
+            .find(|v| v.id == vid)
+            .and_then(|v| v.items.iter().find(|i| i.id == iid))
+            .cloned()
+        else {
+            continue;
+        };
+        let Some(m) = vr::run_move(&it, &read) else {
+            continue;
+        };
+        let what = match m {
+            vr::RunMove::Failed(what) => Some(what),
+            vr::RunMove::Closed => Some("Its pull request was closed without merging.".to_string()),
+            m @ (vr::RunMove::InReview { .. } | vr::RunMove::Merged { .. }) => {
+                let (merged, url, number) = match m {
+                    vr::RunMove::Merged { url, number } => (true, url, number),
+                    vr::RunMove::InReview { url, number } => (false, url, number),
+                    _ => unreachable!("matched above"),
+                };
+                let mut now_it = it.clone();
+                now_it.pr_url = url;
+                now_it.pr_number = number;
+                now_it.status_line = String::new();
+                now_it.state = if merged {
+                    ItemState::Merged
+                } else {
+                    ItemState::InReview
+                };
+                let _ = p.save_item(team, &vid, &now_it).await;
+                let (kind, title) = if merged {
+                    ("merged", format!("{} merged", it.key))
+                } else {
+                    ("in_review", format!("{} is in review", it.key))
+                };
+                p.event(
+                    team,
+                    &vid,
+                    ev(
+                        kind,
+                        &title,
+                        &now_it.pr_url,
+                        &now_it,
+                        now_it.runner.clone(),
+                        &at,
+                    ),
+                )
+                .await;
+                if let Some(x) = voyages
+                    .iter_mut()
+                    .find(|v| v.id == vid)
+                    .and_then(|v| v.items.iter_mut().find(|i| i.id == iid))
+                {
+                    *x = now_it;
+                }
+                None
+            }
+        };
+        if let Some(what) = what {
             failed(p, team, &vid, &iid, Failure::Run, &what, now).await;
-            if let Some(it) = voyages
+            if let Some(x) = voyages
                 .iter_mut()
                 .find(|v| v.id == vid)
                 .and_then(|v| v.items.iter_mut().find(|i| i.id == iid))
             {
                 // Not started again in this pass; the next advance reads it.
-                it.state = ItemState::Stuck;
+                x.state = ItemState::Stuck;
             }
         }
     }
@@ -531,6 +607,11 @@ pub(crate) async fn advance(p: &dyn Ports, team: &str, trigger: &Trigger, now: i
         let Some(it) = v.items.iter().find(|i| i.id == s.item_id) else {
             continue;
         };
+        // One start per item: a sweep and a press at once both pick it.
+        if !p.claim_start(team, &v.id, &it.id).await {
+            info!(team, voyage = %v.id, item = %it.key, "Voyage item already taken by another pass");
+            continue;
+        }
         match p.start(team, v, it, &s.placement).await {
             Ok(line) => {
                 let mut it = it.clone();
@@ -551,7 +632,13 @@ pub(crate) async fn advance(p: &dyn Ports, team: &str, trigger: &Trigger, now: i
                 info!(team, voyage = %v.id, item = %it.key, on = ?s.placement, "Voyage item started");
                 report.started.push(it.key.clone());
             }
-            Err(e) => warn!(team, item = %it.key, error = %e, "Voyage item did not start"),
+            Err(e) => {
+                warn!(team, item = %it.key, error = %e, "Voyage item did not start");
+                // Free the claim, saying why, so the next pass can try again.
+                let _ = p
+                    .set_waiting(team, &v.id, &it.id, it.state, &format!("Didn't start: {e}"))
+                    .await;
+            }
         }
     }
 
@@ -565,10 +652,7 @@ pub(crate) async fn advance(p: &dyn Ports, team: &str, trigger: &Trigger, now: i
         };
         let (state, line) = (held_state(&h.hold), h.hold.words());
         if state != it.state || line != it.status_line {
-            let mut it = it.clone();
-            it.state = state;
-            it.status_line = line;
-            let _ = p.save_item(team, &v.id, &it).await;
+            let _ = p.set_waiting(team, &v.id, &it.id, state, &line).await;
         }
     }
     report

@@ -97,7 +97,8 @@ pub struct Entry {
     /// What kind of thing: `started`, `step`, `step_done`, `step_failed`,
     /// `note`, `asked`, `answered`, `approval`, `approval_answered`,
     /// `agent_ask`, `review`, `pushed`, `handed_off`, `merged`, `round`,
-    /// `wait`, `closed`, `continued`, `status`, `delivery`.
+    /// `wait`, `closed`, `continued`, `status`, `delivery`, `said`, `heard`,
+    /// `replied`.
     pub kind: &'static str,
     /// One plain line.
     pub text: String,
@@ -333,6 +334,60 @@ pub fn from_run(item: &Item, trigger: &RunTrigger, run_id: &str) -> Vec<Entry> {
             Some(answers_url.clone()),
             Tone::Neutral,
         );
+    }
+
+    // What people told the run (the run page, the CLI, their editor, a PR
+    // comment), and when and how it took each message (`common::steer`).
+    for m in common::steer::of_item(item) {
+        let whr = common::steer::Source::words(&m.source);
+        o.push(
+            &m.at,
+            Actor::Person,
+            Some(m.by_name.clone()),
+            "said",
+            line(&format!("Said {whr}: {}", m.text)),
+            None,
+            Tone::Neutral,
+        );
+        if m.picked_at.is_empty() {
+            continue;
+        }
+        let heard = match m.picked_by.as_str() {
+            "fix_round" => "Started a round on the pull request with the message".to_string(),
+            "retry" => "Went on in a new run with the message".to_string(),
+            "pr_round" => String::new(),
+            by if by.starts_with("local:") => {
+                "Read the message on the machine at its next step".to_string()
+            }
+            _ => "Read the message at its next step".to_string(),
+        };
+        let link =
+            (!m.followup_run.is_empty()).then(|| format!("/runs/detail?id={}", m.followup_run));
+        o.push(
+            &m.picked_at,
+            Actor::Coderhelm,
+            None,
+            "heard",
+            heard,
+            link,
+            Tone::Neutral,
+        );
+        if !m.reply.is_empty() {
+            // Just after it read the message, in order.
+            let at = norm(&m.picked_at)
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
+                .map(|t| (t + chrono::Duration::milliseconds(1)).to_rfc3339())
+                .unwrap_or_default();
+            o.push(
+                &at,
+                Actor::Coderhelm,
+                None,
+                "replied",
+                line(&m.reply),
+                None,
+                Tone::Neutral,
+            );
+        }
     }
 
     for at in strings(item, "ci_fixes_at") {

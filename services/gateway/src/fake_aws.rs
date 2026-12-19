@@ -301,7 +301,9 @@ fn key_names(o: &Obj) -> &'static [&'static str] {
         // The Jira events table.
         &["team_id", "event_id"]
     } else {
-        &["team_id", "sk"]
+        // The runs table's sort key is `run_id`: two runs of a team are
+        // two items.
+        &["team_id", "sk", "run_id"]
     }
 }
 

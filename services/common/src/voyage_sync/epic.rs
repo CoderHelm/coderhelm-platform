@@ -79,26 +79,28 @@ impl Child {
     }
     /// Done with a resolution that says the work wasn't done.
     pub fn wont_do(&self) -> bool {
-        if self.category != "done" {
-            return false;
-        }
-        let r = loose(&format!("{} {}", self.resolution, self.status));
-        [
-            "won t",
-            "wont",
-            "duplicate",
-            "cannot reproduce",
-            "declined",
-            "cancel",
-            "rejected",
-            "obsolete",
-        ]
-        .iter()
-        .any(|w| r.contains(w))
+        self.category == "done" && says_wont_do(&format!("{} {}", self.resolution, self.status))
     }
     fn points_text(&self) -> Option<String> {
         self.points.map(|p| format!("{p}"))
     }
+}
+
+/// A resolution or status that says the work wasn't done.
+fn says_wont_do(text: &str) -> bool {
+    let r = loose(text);
+    [
+        "won t",
+        "wont",
+        "duplicate",
+        "cannot reproduce",
+        "declined",
+        "cancel",
+        "rejected",
+        "obsolete",
+    ]
+    .iter()
+    .any(|w| r.contains(w))
 }
 
 /// The epic itself.
@@ -244,6 +246,20 @@ pub fn size_from_points(p: f64) -> Size {
 pub const DONE_IN_JIRA: &str = "Done in Jira: no pull request from CoderHelm";
 pub const WONT_IN_JIRA: &str = "Closed in Jira as not to be done";
 
+/// Dropped because its issue left the epic in Jira (not by a person here).
+fn left_the_epic(i: &Item) -> bool {
+    if i.state != ItemState::Dropped {
+        return false;
+    }
+    let k = the_item_key(i);
+    let l = &i.status_line;
+    l == &format!("{k} left the epic in Jira")
+        || (l.starts_with(&format!("{k} "))
+            && (l.contains(" out of the epic ")
+                || l.contains(" moved to the epic ")
+                || l.contains(" became ")))
+}
+
 fn closed_by_jira(i: &Item) -> bool {
     i.status_line == DONE_IN_JIRA || i.status_line == WONT_IN_JIRA
 }
@@ -382,6 +398,7 @@ pub fn item_from(
     i.added_at = now.to_string();
     i.order = order;
     i.state = ItemState::Waiting;
+    i.tracker_in_progress = in_progress_of(c);
     if c.category == "done" {
         if c.wont_do() {
             i.state = ItemState::Dropped;
@@ -392,6 +409,21 @@ pub fn item_from(
         }
     }
     i
+}
+
+/// Jira's status while someone works on the child there by hand (its
+/// status category is in progress), else empty.
+pub fn in_progress_of(c: &Child) -> String {
+    if c.category == "indeterminate" {
+        let s = c.status.trim();
+        if s.is_empty() {
+            "In Progress".into()
+        } else {
+            s.to_string()
+        }
+    } else {
+        String::new()
+    }
 }
 
 /// Puts the epic's children in rank order inside each milestone, leaving
@@ -487,6 +519,7 @@ pub fn decide(
         .map(|i| i.order)
         .max()
         .unwrap_or(0);
+    let (mut joined, mut joined_done) = (0usize, 0usize);
     for c in &view.children {
         seen.insert(c.key.to_ascii_uppercase());
         let parent_ok = c.parent.is_empty() || c.parent.eq_ignore_ascii_case(&epic);
@@ -513,7 +546,13 @@ pub fn decide(
                 next_order += 1;
                 let mut i = item_from(c, v, &milestone, next_order, site, now);
                 let mut s = snap_of(c, &i, &epic);
-                if first || !started {
+                if first {
+                    // One line for the whole first read, after the loop.
+                    joined += 1;
+                    if i.state == ItemState::Merged {
+                        joined_done += 1;
+                    }
+                } else if !started {
                     o.log(
                         format!("{} joined the voyage from the epic {epic} ({who}).", c.key),
                         &i.id,
@@ -557,6 +596,23 @@ pub fn decide(
                 child_changes(v, i, &c, last, &who, ask, now, &mut o);
             }
         }
+    }
+
+    if joined > 0 {
+        let issues = if joined == 1 {
+            "1 issue".to_string()
+        } else {
+            format!("{joined} issues")
+        };
+        let done = match joined_done {
+            0 => String::new(),
+            1 => "; 1 was already done in Jira".into(),
+            n => format!("; {n} were already done in Jira"),
+        };
+        o.log(
+            format!("{issues} of the epic {epic} joined the voyage as items{done}."),
+            "",
+        );
     }
 
     // Children an item had that the read no longer shows.
@@ -747,6 +803,57 @@ fn child_changes(
         o.snaps.insert(i.id.clone(), snap_of(c, i, &c.parent));
         return;
     };
+    // Back in the epic after it left: the same item rejoins, and this read
+    // is its new baseline (the snapshot was blanked when it left).
+    if left_the_epic(i) {
+        let started = !matches!(
+            v.state,
+            crate::voyage::VoyageState::Describing
+                | crate::voyage::VoyageState::Reading
+                | crate::voyage::VoyageState::Breakdown
+        );
+        it.status_line = String::new();
+        it.tracker_in_progress = in_progress_of(c);
+        it.title = c.summary.trim().to_string();
+        it.state = if c.category == "done" {
+            if c.wont_do() {
+                it.status_line = WONT_IN_JIRA.into();
+                ItemState::Dropped
+            } else {
+                it.status_line = DONE_IN_JIRA.into();
+                ItemState::Merged
+            }
+        } else if started {
+            ItemState::Draft
+        } else {
+            ItemState::Waiting
+        };
+        if it.state == ItemState::Draft {
+            o.needs.push(need(
+                "scope_proposal",
+                Some(&it),
+                format!("{key} is back in the epic {} in Jira", c.parent),
+                format!(
+                    "{who} put \"{}\" back in the epic. It rejoins the voyage when you say yes.",
+                    it.title
+                ),
+                &[
+                    ("accept_scope", "Add it to the voyage"),
+                    ("reject_scope", "Leave it out"),
+                ],
+            ));
+        }
+        o.log(
+            format!(
+                "{who} put {key} back in the epic {}: its item is back in the voyage.",
+                c.parent
+            ),
+            &i.id,
+        );
+        o.snaps.insert(i.id.clone(), snap_of(c, &it, &c.parent));
+        *o.item(i) = it;
+        return;
+    }
     let conflict = |field: &str, jira: String, ours: String, kept: &str| SyncConflict {
         id: format!("c-{}-{field}", i.id),
         item_id: i.id.clone(),
@@ -1054,6 +1161,18 @@ fn child_changes(
         );
     }
 
+    // Someone working on it by hand in Jira: CoderHelm leaves it to them
+    // until it moves back (a run CoderHelm owns is never marked).
+    let busy = if running(&it) || it.state.is_finished() {
+        String::new()
+    } else {
+        in_progress_of(c)
+    };
+    if it.tracker_in_progress != busy {
+        it.tracker_in_progress = busy;
+        changed = true;
+    }
+
     let mut s = snap_of(c, &it, &c.parent);
     s.pushed_state = l.pushed_state.clone();
     // A field this side refused to take (a running item's text, a pending
@@ -1273,7 +1392,16 @@ fn links(
             };
             let in_jira = c.blocked_by.iter().any(|x| x.eq_ignore_ascii_case(&k));
             let was = last.is_some_and(|l| l.blocked_by.iter().any(|x| x.eq_ignore_ascii_case(&k)));
-            if !in_jira && !was && view.children.iter().any(|x| x.key.eq_ignore_ascii_case(&k)) {
+            // Removed in Jira and not settled yet: the link waits for a
+            // person to keep CoderHelm's side.
+            let clash = o.sync.conflicts.iter().any(|x| {
+                x.field == "link" && x.item_id == me && link_blocker(x).eq_ignore_ascii_case(&k)
+            });
+            if !in_jira
+                && !was
+                && !clash
+                && view.children.iter().any(|x| x.key.eq_ignore_ascii_case(&k))
+            {
                 o.writes.push(Write::Link {
                     blocker: k.clone(),
                     blocked: c.key.clone(),
@@ -1410,8 +1538,13 @@ pub fn settle(
         ("status", true) => {
             if running(i) {
                 out.stop_run = (!i.run_id.is_empty()).then(|| i.run_id.clone());
-                it.state = ItemState::Merged;
-                it.status_line = DONE_IN_JIRA.into();
+                if says_wont_do(&c.jira) {
+                    it.state = ItemState::Dropped;
+                    it.status_line = WONT_IN_JIRA.into();
+                } else {
+                    it.state = ItemState::Merged;
+                    it.status_line = DONE_IN_JIRA.into();
+                }
                 out.text = format!("{}: closed as Jira says; its run stops", c.key);
             } else if i.state == ItemState::Merged {
                 it.state = ItemState::Waiting;

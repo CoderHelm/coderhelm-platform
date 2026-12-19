@@ -451,6 +451,8 @@ pub mod review_lessons;
 /// Where the reviewer is with each PR right now (queued, reviewing, retrying,
 /// done), and the one status a PR shows on the dashboard.
 pub mod review_live;
+/// Code a pull request moved between files unchanged, found with no model.
+pub mod review_moves;
 /// The "PR Overview" a review leads with: what the PR does, file by file.
 pub mod review_overview;
 /// A review sized to fit its time, read in parts across invocations.
@@ -507,6 +509,7 @@ pub mod spend_view;
 pub mod stale_prs;
 /// Who may ask CoderHelm for work from a GitHub comment or review.
 pub mod standing;
+pub mod steer;
 pub mod stop_judge;
 pub mod stop_rules;
 /// A team's run and PR-reviewed counts, each added exactly once.

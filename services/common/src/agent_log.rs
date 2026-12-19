@@ -157,6 +157,8 @@ pub enum NoteKind {
     ToolsOff,
     /// A turn reached the output limit before any tool call: act now.
     OutputLimit,
+    /// A person's message to the run, read at this turn (`crate::steer`).
+    Steer,
 }
 
 impl NoteKind {
@@ -166,6 +168,7 @@ impl NoteKind {
             NoteKind::WrapUp => "wrap_up",
             NoteKind::ToolsOff => "tools_off",
             NoteKind::OutputLimit => "output_limit",
+            NoteKind::Steer => "steer",
         }
     }
 }
