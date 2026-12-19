@@ -144,7 +144,7 @@ pub(crate) async fn for_machine(
                 user_id: m.user_id.clone(),
                 role: m.role.clone(),
                 github_linked: !m.github_login.is_empty(),
-                can_read: super::can_read(&perm),
+                can_read: super::may_route_local(&perm),
             })
         }
         None => None,

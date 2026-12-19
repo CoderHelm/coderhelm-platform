@@ -116,7 +116,8 @@ pub(crate) async fn member(state: &WorkerState, team: &str, user: &str) -> Optio
 }
 
 /// What a GitHub login may do in the repository now: `admin`, `maintain`,
-/// `write`, `triage`, `read` or `none` (also for an unreadable answer).
+/// `write`, `triage`, `read`, `none` (not a collaborator, or an unreadable
+/// answer), or [`UNCHECKED`] when GitHub didn't answer after three tries.
 pub(crate) async fn github_permission(
     github: &GitHubClient,
     owner: &str,
@@ -129,19 +130,50 @@ pub(crate) async fn github_permission(
     if !valid {
         return "none".into();
     }
-    match github
-        .get_api(&format!(
-            "/repos/{owner}/{repo}/collaborators/{login}/permission"
-        ))
-        .await
-    {
-        Ok(v) => v["role_name"]
-            .as_str()
-            .or(v["permission"].as_str())
-            .unwrap_or("none")
-            .to_string(),
-        Err(_) => "none".into(),
+    for wait_ms in [0u64, 500, 1500] {
+        if wait_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+        }
+        let r = github
+            .get_api(&format!(
+                "/repos/{owner}/{repo}/collaborators/{login}/permission"
+            ))
+            .await;
+        if let Some(p) = permission_of(r) {
+            return p;
+        }
     }
+    UNCHECKED.into()
+}
+
+/// GitHub didn't answer the access check (an outage, a rate limit).
+pub(crate) const UNCHECKED: &str = "unchecked";
+
+/// The permission in GitHub's answer; `None` when it failed for any reason
+/// but "not a collaborator" (404), so it is asked again.
+pub(crate) fn permission_of(
+    r: Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>>,
+) -> Option<String> {
+    match r {
+        Ok(v) => Some(
+            v["role_name"]
+                .as_str()
+                .or(v["permission"].as_str())
+                .unwrap_or("none")
+                .to_string(),
+        ),
+        Err(e) if crate::clients::github::is_not_found(e.as_ref()) => Some("none".into()),
+        Err(_) => None,
+    }
+}
+
+/// Whether the router may send the round to the person's machine: they
+/// can read the repository, or GitHub didn't answer. An outage is never
+/// read as "no access" (the run would move to the cloud for a reason that
+/// isn't true); the claim asks GitHub again and refuses a person who can't
+/// read it, and a claim that can't ask is retried, never let through.
+pub(crate) fn may_route_local(permission: &str) -> bool {
+    can_read(permission) || permission == UNCHECKED
 }
 
 pub(crate) fn can_read(permission: &str) -> bool {
@@ -256,7 +288,7 @@ pub(crate) async fn assign(
                 user_id: m.user_id.clone(),
                 role: m.role.clone(),
                 github_linked: !m.github_login.is_empty(),
-                can_read: can_read(&perm),
+                can_read: may_route_local(&perm),
             })
         }
         None => None,
@@ -449,6 +481,32 @@ pub(crate) fn person_label(m: &Member) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_github_outage_is_never_read_as_no_access() {
+        use super::{may_route_local, permission_of, UNCHECKED};
+        let err = |m: &str| -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+            Err(m.to_string().into())
+        };
+        // Not a collaborator: no access, as before.
+        assert_eq!(
+            permission_of(err("HTTP status client error (404 Not Found) for url (x)")).as_deref(),
+            Some("none")
+        );
+        // A server error or a rate limit: asked again, never "none".
+        assert_eq!(
+            permission_of(err(
+                "HTTP status server error (502 Bad Gateway) for url (x)"
+            )),
+            None
+        );
+        assert_eq!(
+            permission_of(Ok(serde_json::json!({"role_name": "write"}))).as_deref(),
+            Some("write")
+        );
+        assert!(may_route_local("read"));
+        assert!(may_route_local(UNCHECKED));
+        assert!(!may_route_local("none"));
+    }
     use super::*;
     use common::local_runs::api::policy::Queue;
 

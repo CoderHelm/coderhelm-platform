@@ -310,17 +310,23 @@ async fn after_plan(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0);
             let login = m.github_login.clone().unwrap_or_default();
-            let perm = super::github_permission(state, installation, &repo, &login)
+            // GitHub not answering is no answer: the preview says what the
+            // hand-off says (the claim checks access again).
+            let can_read = super::github_permission(state, installation, &repo, &login)
                 .await
-                .unwrap_or_else(|_| {
-                    failed.push("GitHub access");
-                    "none".into()
-                });
+                .map_or_else(
+                    |_| {
+                        // Said as "couldn't check", never as no access.
+                        failed.push("GitHub access");
+                        true
+                    },
+                    |p| super::can_read(&p),
+                );
             Some(route::Assignee {
                 user_id: m.sub.clone(),
                 role: m.role.clone(),
                 github_linked: !login.is_empty(),
-                can_read: super::can_read(&perm),
+                can_read,
             })
         }
         None => None,

@@ -125,11 +125,20 @@ pub fn ready_for(m: &Machine, repo: &str, policy: &LocalRunsPolicy, now: i64) ->
         && !m.paused
         && now - m.last_seen <= ONLINE_SECS
         && m.readiness.is_empty()
-        && m.ready_repos.contains(&repo)
+        && takes_repo(m, &repo)
         && m.free_slots > m.busy
         && runner_api::at_least(&m.claude_version, &policy.min_claude_version)
         && runner_api::at_least(&m.runner_version, &policy.min_runner_version)
         && policy.auth_allowed(m.auth)
+}
+
+/// The machine runs `repo` (lowercase): it lists it as ready, or it lists
+/// no repository at all because its person picked none ("any repo you can
+/// read"; runners up to 0.1.7 then report nothing) and it doesn't say
+/// `repo` can't run there. The person's picks are checked by the router.
+pub fn takes_repo(m: &Machine, repo: &str) -> bool {
+    m.ready_repos.iter().any(|r| r == repo)
+        || (m.ready_repos.is_empty() && !m.unready_repos.iter().any(|r| r == repo))
 }
 
 /// A machine that is online but reports a problem for this repository.
@@ -867,6 +876,32 @@ mod tests {
         let d = decide(&i);
         assert_eq!(d.executor, Executor::Local);
         assert_eq!(d.reason, RouteReason::OverrideLocal);
+    }
+
+    #[test]
+    fn every_repo_picked_means_a_machine_that_lists_none_takes_any_repo() {
+        // "Any repo you can read": the person picked none, so the runner
+        // (0.1.7 and older) reports no repo at all. The ticket goes to
+        // the ready machine, never a wait that reads as busy.
+        let p = policy();
+        let every = PersonSettings {
+            repos: Vec::new(),
+            ..settings()
+        };
+        let mut m = machine("d", 5);
+        m.ready_repos.clear();
+        let ms = [m.clone()];
+        let d = decide(&input(&p, &every, &ms));
+        assert_eq!(d.executor, Executor::Local, "{d:?}");
+        assert_eq!(d.device.as_deref(), Some("d"));
+        // A repo the machine says it can't run is still refused: it isn't
+        // offered there, and (waiting for the machine by default) it waits
+        // and says why.
+        m.unready_repos = vec!["larkspur/checkout".into()];
+        let ms = [m];
+        let d = decide(&input(&p, &every, &ms));
+        assert_eq!(d.device, None, "{d:?}");
+        assert_eq!(d.why, WhereWhy::MachineNotReady);
     }
 
     #[test]

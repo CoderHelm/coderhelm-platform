@@ -37,6 +37,14 @@ pub struct Status {
     pub team_paused: bool,
     pub runs: Vec<RunLine>,
     pub connected: bool,
+    /// The server's answer to "can this machine run tickets", from the
+    /// last poll that went through (`runner_api::verdict`).
+    #[serde(default)]
+    pub verdict: Option<runner_api::verdict::Verdict>,
+    /// The team's rules from the last poll, so `coderhelm fix` checks
+    /// what the server checks (FileVault, versions, sign-in kinds).
+    #[serde(default)]
+    pub team_state: TeamState,
     /// The checks the daemon couldn't make, each with why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unchecked: Vec<runner_api::unchecked::Unchecked>,
@@ -100,7 +108,11 @@ struct Held {
     total_tasks: usize,
 }
 
-/// Restarts in the last 10 minutes; 3 or more is a crash loop.
+/// Restarts after a crash in the last 10 minutes; 3 or more is a crash
+/// loop. A start counts only when the run before it ended without saying so
+/// (a crash, a kill -9): a restart the person asked for, an update, setup
+/// run again, a logout or a shutdown ends cleanly and never marks the
+/// machine as "keeps stopping", which sends every ticket to the cloud.
 fn note_start() -> bool {
     let p = home::state_dir().join("starts");
     let now = chrono::Utc::now().timestamp();
@@ -110,7 +122,10 @@ fn note_start() -> bool {
         .filter_map(|l| l.parse().ok())
         .filter(|t| now - t < 600)
         .collect();
-    v.push(now);
+    let left = std::fs::read_to_string(running_marker()).ok();
+    if ended_uncleanly(left.as_deref(), std::process::id(), pid_alive) {
+        v.push(now);
+    }
     let _ = home::write_private(
         &p,
         v.iter()
@@ -119,7 +134,66 @@ fn note_start() -> bool {
             .join("\n")
             .as_bytes(),
     );
+    mark_running();
     v.len() >= 3
+}
+
+/// Where a running daemon keeps its pid; removed when it ends cleanly.
+fn running_marker() -> std::path::PathBuf {
+    home::state_dir().join("running")
+}
+
+/// The marker's path, for the signal handler (no allocation there).
+static MARKER: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
+
+extern "C" fn ended_by_signal(sig: libc::c_int) {
+    // SAFETY: unlink, signal and raise are async-signal-safe; the path was
+    // made before the handler was installed.
+    unsafe {
+        if let Some(c) = MARKER.get() {
+            libc::unlink(c.as_ptr());
+        }
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+/// Writes this daemon's pid to the marker and takes it out again when the
+/// daemon is asked to stop (launchd and systemd send SIGTERM; a terminal
+/// Ctrl-C SIGINT; a closed terminal SIGHUP).
+fn mark_running() {
+    let m = running_marker();
+    let _ = home::write_private(&m, std::process::id().to_string().as_bytes());
+    if let Ok(c) = std::ffi::CString::new(m.to_string_lossy().as_bytes()) {
+        let _ = MARKER.set(c);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            // SAFETY: installs a handler that only calls async-signal-safe
+            // functions.
+            unsafe {
+                libc::signal(sig, ended_by_signal as *const () as libc::sighandler_t);
+            }
+        }
+    }
+}
+
+/// The daemon ends on its own (an update, `--once`): it ended cleanly.
+fn mark_stopped() {
+    home::remove(&running_marker());
+}
+
+/// The run before this one ended without taking its marker out, and isn't
+/// still running (a second daemon started by hand is no crash).
+pub(crate) fn ended_uncleanly(left: Option<&str>, me: u32, alive: impl Fn(i32) -> bool) -> bool {
+    match left.and_then(|s| s.trim().parse::<i32>().ok()) {
+        None => false,
+        Some(pid) if pid as u32 == me => false,
+        Some(pid) => !alive(pid),
+    }
+}
+
+fn pid_alive(pid: i32) -> bool {
+    // SAFETY: kill with signal 0 only checks the process exists.
+    pid > 0 && unsafe { libc::kill(pid, 0) == 0 }
 }
 
 /// The settings the daemon goes on with: the ones just read, or, when the
@@ -197,6 +271,12 @@ pub fn can() -> Vec<String> {
 }
 
 pub fn daemon(once: bool) -> i32 {
+    let code = daemon_run(once);
+    mark_stopped();
+    code
+}
+
+fn daemon_run(once: bool) -> i32 {
     if preflight::is_root() {
         eprintln!("{}", Readiness::RunningAsRoot.line());
         return 1;
@@ -210,6 +290,7 @@ pub fn daemon(once: bool) -> i32 {
     // here: `coderhelm` runs by name again (crate::onpath).
     crate::onpath::heal("start");
     let crashing = note_start();
+    let up_since = Instant::now();
     if crashing && home::state_dir().join("updated").exists() {
         // A new version keeps stopping: go back once.
         if update::rollback().is_ok() {
@@ -254,6 +335,7 @@ pub fn daemon(once: bool) -> i32 {
 
     let mut team = TeamState::default();
     let mut person = PersonState::default();
+    let mut verdict: Option<runner_api::verdict::Verdict> = None;
     // Where plans run here, as the person reads it: worked out again when
     // their choices change (`crate::plan_space::folder_label`).
     let mut plan_folder = String::new();
@@ -339,7 +421,7 @@ pub fn daemon(once: bool) -> i32 {
             return 0;
         }
         if recheck_asked() || last_check.elapsed() > Duration::from_secs(600) {
-            picture = preflight::check(&team, &repos_for(&cfg, &person));
+            picture = preflight::check(&team, &checked_repos(&cfg, &person));
             suggestions = crate::suggest::all(&repos_for(&cfg, &person));
             last_check = Instant::now();
             log::rotate();
@@ -354,7 +436,8 @@ pub fn daemon(once: bool) -> i32 {
             notes_at = Some(Instant::now());
         }
         let mut readiness = picture.readiness.clone();
-        if crashing {
+        // Ten minutes up without stopping: the crash loop is over.
+        if crashing && up_since.elapsed() < Duration::from_secs(600) {
             readiness.push(Readiness::RunnerCrashing);
         }
         if !team.min_runner_version.is_empty()
@@ -529,7 +612,16 @@ pub fn daemon(once: bool) -> i32 {
                         &[("seconds", &last_ok.elapsed().as_secs().to_string())],
                     );
                 }
-                write_status(&cfg, &team, &readiness, &picture, paused, &held, false);
+                write_status(
+                    &cfg,
+                    &team,
+                    &readiness,
+                    &picture,
+                    paused,
+                    &held,
+                    false,
+                    verdict.as_ref(),
+                );
                 std::thread::sleep(Duration::from_secs(backoff.min(if held.is_empty() {
                     60
                 } else {
@@ -540,6 +632,12 @@ pub fn daemon(once: bool) -> i32 {
             }
         };
         team = resp.team.clone();
+        if let Some(v) = &resp.verdict {
+            if let Some(line) = verdict_changed(verdict.as_ref(), v) {
+                let _ = notify::show(&line.0, &line.1, "");
+            }
+            verdict = Some(v.clone());
+        }
         if resp.person.projects != person.projects {
             // New choices: look again now (the chosen clone, its files).
             projects_at = None;
@@ -550,6 +648,7 @@ pub fn daemon(once: bool) -> i32 {
             projects_at = None;
         }
         let repos_changed = resp.person.repos != person.repos;
+        let team_repos_changed = resp.person.team_repos != person.team_repos;
         if resp.person.projects != person.projects
             || resp.person.plan_folder != person.plan_folder
             || !plan_folder_read
@@ -559,10 +658,10 @@ pub fn daemon(once: bool) -> i32 {
                 crate::plan_space::folder_label(&resp.person.plan_folder, &resp.person.projects);
         }
         person = resp.person.clone();
-        if repos_changed && cfg.repos.is_empty() {
+        if (repos_changed || team_repos_changed) && cfg.repos.is_empty() {
             // The picked repos come from the server: say at once whether
             // each is ready here, so offers for them aren't held back.
-            picture = preflight::check(&team, &repos_for(&cfg, &person));
+            picture = preflight::check(&team, &checked_repos(&cfg, &person));
             last_check = Instant::now();
         }
 
@@ -712,7 +811,7 @@ pub fn daemon(once: bool) -> i32 {
                 continue;
             }
             // Before every claim.
-            picture = preflight::check(&team, &repos_for(&cfg, &person));
+            picture = preflight::check(&team, &checked_repos(&cfg, &person));
             last_check = Instant::now();
             if !picture.readiness.is_empty() {
                 break;
@@ -787,7 +886,16 @@ pub fn daemon(once: bool) -> i32 {
                 ),
             }
         }
-        write_status(&cfg, &team, &readiness, &picture, paused, &held, true);
+        write_status(
+            &cfg,
+            &team,
+            &readiness,
+            &picture,
+            paused,
+            &held,
+            true,
+            verdict.as_ref(),
+        );
 
         // Updates, only between runs, at most every 6 hours.
         if held.is_empty()
@@ -880,6 +988,32 @@ fn repos_for(cfg: &home::Config, person: &PersonState) -> Vec<String> {
     }
 }
 
+/// The notification when the machine goes from ready to not ready, or
+/// back: the verdict's own words. None on the first answer and while it
+/// stays on the same side.
+pub fn verdict_changed(
+    was: Option<&runner_api::verdict::Verdict>,
+    now: &runner_api::verdict::Verdict,
+) -> Option<(String, String)> {
+    use runner_api::verdict::VerdictState as S;
+    let was = was?;
+    if (was.state == S::Ready) == (now.state == S::Ready) {
+        return None;
+    }
+    let body = crate::cli::fix_words(now).unwrap_or_default();
+    Some((now.headline.clone(), body))
+}
+
+/// The repos whose readiness the heartbeat reports: the picked ones, or,
+/// with none picked ("any repo you can read"), every team repo the person
+/// may run here, so the router sees each one ready or not.
+fn checked_repos(cfg: &home::Config, person: &PersonState) -> Vec<String> {
+    match repos_for(cfg, person) {
+        r if r.is_empty() => person.team_repos.clone(),
+        r => r,
+    }
+}
+
 fn do_wipe(held: &mut HashMap<String, Held>, reason: &str) {
     for h in held.values() {
         h.shared.signal(Signal::Wipe);
@@ -895,6 +1029,7 @@ fn do_wipe(held: &mut HashMap<String, Held>, reason: &str) {
     let _ = notify::show(&t, &b, "");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_status(
     cfg: &home::Config,
     team: &TeamState,
@@ -903,6 +1038,7 @@ fn write_status(
     paused: bool,
     held: &HashMap<String, Held>,
     connected: bool,
+    verdict: Option<&runner_api::verdict::Verdict>,
 ) {
     let s = Status {
         at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -930,6 +1066,8 @@ fn write_status(
             })
             .collect(),
         connected,
+        verdict: verdict.cloned(),
+        team_state: team.clone(),
         unchecked: crate::unknown::all(),
     };
     if let Ok(b) = serde_json::to_vec_pretty(&s) {
@@ -970,6 +1108,93 @@ mod tests {
         assert!(!c.due());
     }
     use runner_api::run::RoundKind;
+
+    #[test]
+    fn only_a_run_that_ended_without_saying_so_counts_toward_keeps_stopping() {
+        let dead = |_: i32| false;
+        let alive = |_: i32| true;
+        // Ended cleanly (no marker): a restart, an update, setup again.
+        assert!(!ended_uncleanly(None, 10, dead));
+        // The marker left by a process that's gone: a crash.
+        assert!(ended_uncleanly(Some("4242\n"), 10, dead));
+        // Still running (a second daemon by hand), or this very process.
+        assert!(!ended_uncleanly(Some("4242"), 10, alive));
+        assert!(!ended_uncleanly(Some("10"), 10, dead));
+        assert!(!ended_uncleanly(Some("garbage"), 10, dead));
+    }
+
+    #[test]
+    fn three_clean_restarts_are_not_a_crash_loop() {
+        let _h = home::testenv::home("starts");
+        home::ensure().unwrap();
+        for _ in 0..4 {
+            assert!(!note_start(), "a clean restart is no crash");
+            mark_stopped();
+        }
+        // Three that ended without saying so are.
+        let mut looping = false;
+        for _ in 0..3 {
+            std::fs::write(running_marker(), "999999").unwrap();
+            looping = note_start();
+        }
+        assert!(looping);
+        mark_stopped();
+    }
+
+    #[test]
+    fn a_notification_says_when_the_machine_stops_or_starts_taking_tickets() {
+        use runner_api::verdict::{verdict, VerdictInput};
+        use runner_api::Readiness;
+        let base = VerdictInput {
+            os: runner_api::Os::Macos,
+            local_runs_on: true,
+            person_allowed: true,
+            github_linked: true,
+            online: true,
+            ..Default::default()
+        };
+        let ready = verdict(&base);
+        let out = [Readiness::ClaudeSignedOut];
+        let signed_out = verdict(&VerdictInput {
+            readiness: &out,
+            ..base.clone()
+        });
+        assert_eq!(verdict_changed(None, &ready), None);
+        assert_eq!(verdict_changed(Some(&ready), &ready), None);
+        let (title, body) = verdict_changed(Some(&ready), &signed_out).unwrap();
+        assert_eq!(
+            title,
+            "Not running tickets: Claude is signed out for CoderHelm runs."
+        );
+        assert_eq!(
+            body,
+            "Fix: Sign in to Claude for CoderHelm. Run: coderhelm claude-login"
+        );
+        let (title, _) = verdict_changed(Some(&signed_out), &ready).unwrap();
+        assert_eq!(title, "Ready: tickets run on this Mac.");
+    }
+
+    #[test]
+    fn with_no_repo_picked_the_heartbeat_reports_every_team_repo() {
+        let cfg = home::Config::default();
+        let person = PersonState {
+            team_repos: vec!["larkspur/checkout".into(), "larkspur/web".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            checked_repos(&cfg, &person),
+            vec!["larkspur/checkout".to_string(), "larkspur/web".to_string()]
+        );
+        // Picks narrow it.
+        let picked = PersonState {
+            repos: vec!["larkspur/web".into()],
+            ..person
+        };
+        assert_eq!(
+            checked_repos(&cfg, &picked),
+            vec!["larkspur/web".to_string()]
+        );
+    }
 
     fn offer(approved: bool) -> Offer {
         Offer {
