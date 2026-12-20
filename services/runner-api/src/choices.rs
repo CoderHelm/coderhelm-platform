@@ -423,7 +423,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "low-priority",
         label: "Run Claude at lower priority",
-        help: "Your own apps get the processor first, so your machine stays fast.",
+        help: "Off by default: runs go at normal speed. On: your own apps get the processor first, and a run may take longer.",
         kind: Kind::Switch,
     },
     Setting {
@@ -655,7 +655,8 @@ mod tests {
     #[test]
     fn a_new_person_starts_on_with_one_at_a_time_and_teammates_items_accepted() {
         let c = Choices::default();
-        assert!(c.on && c.keep_awake && c.low_priority && c.notifications);
+        assert!(c.on && c.keep_awake && c.notifications);
+        assert!(!c.low_priority, "runs go at normal priority by default");
         assert_eq!(c.slots, 1);
         assert!(
             c.accept_voyage_items,
@@ -722,7 +723,7 @@ mod tests {
         };
         p.apply(&mut set);
         assert!(!set.keep_awake);
-        assert!(set.low_priority);
+        assert!(!set.low_priority);
         assert_eq!(set.repos, vec!["larkspur/checkout", "larkspur/api"]);
         ChoicesPatch {
             remove_repos: vec!["LARKSPUR/checkout".into()],

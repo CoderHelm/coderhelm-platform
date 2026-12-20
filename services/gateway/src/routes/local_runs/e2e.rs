@@ -1935,7 +1935,8 @@ async fn setup_picks_the_clone_here_and_terminal_choices_reach_the_dashboards_re
     w.setup().await;
     let set = t.settings_of(TEAM, USER).await.unwrap();
     assert_eq!(set.repos, vec![REPO.to_string()], "{}", w.dump());
-    assert!(set.keep_awake && set.low_priority && set.accept_voyage_items);
+    assert!(set.keep_awake && set.accept_voyage_items);
+    assert!(!set.low_priority, "runs go at normal priority by default");
     let dev = t
         .devices(TEAM)
         .await

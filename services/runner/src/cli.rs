@@ -861,13 +861,29 @@ pub fn update_cmd(args: &[String]) -> i32 {
         println!("A run is going; CoderHelm updates between runs by itself.");
         return 0;
     }
+    // The agent of an older version (background priority) is written and
+    // loaded again; launchd keeps its loaded copy through a restart.
+    let refresh = |updated: bool| {
+        if std::env::var_os("CODERHELM_NO_UNIT").is_some() {
+            return;
+        }
+        let bin = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        match unit::refresh(&bin, updated) {
+            Ok(true) => println!("The background service now runs at normal priority."),
+            Ok(false) => {}
+            Err(e) => eprintln!("{e}"),
+        }
+    };
     match update::update_now() {
         Ok(Some(tag)) => {
-            unit::restart();
+            refresh(true);
             println!("Updated to {tag}.");
             0
         }
         Ok(None) => {
+            refresh(false);
             println!("Up to date ({}).", home::VERSION);
             0
         }

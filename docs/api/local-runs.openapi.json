@@ -7739,7 +7739,7 @@
           },
           "low_priority": {
             "type": "boolean",
-            "description": "\"Run Claude at lower priority\", so the person's own work stays\nquick."
+            "description": "\"Run Claude at lower priority\": runs start a little behind the\nperson's own apps. Off unless they turn it on: runs go at normal\npriority."
           },
           "accept_voyage_items": {
             "type": "boolean",

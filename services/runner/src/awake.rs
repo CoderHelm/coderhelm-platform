@@ -1,6 +1,6 @@
 //! Living alongside the person: the machine stays awake while a run goes
-//! (on power), and Claude works at a lower CPU priority so their own work
-//! stays quick.
+//! (on power), and, when the person turns on "Run Claude at lower
+//! priority" (off by default), Claude works a little behind their own apps.
 //!
 //! - macOS: `caffeinate -s -w <daemon pid>` holds a "prevent system sleep"
 //!   assertion, which macOS honours only on AC power, and lets go by itself
@@ -9,14 +9,16 @@
 //!   the runner never asks for root); the run picks up after the wake.
 //! - Linux: `systemd-inhibit --what=idle:sleep` around a small wait on the
 //!   daemon's pid, when systemd is there.
-//! - Priority: Claude's process starts at `nice` 10, and every command it
-//!   runs inherits it.
+//! - Priority: runs start at the daemon's own, normal priority. With the
+//!   switch on, Claude's process starts at `nice` 5, and every command it
+//!   runs inherits it: a modest step down, never macOS's background
+//!   priority, which throttled runs and the checks they make.
 
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 
 /// The nice value Claude and its commands run at.
-pub const NICE: i32 = 10;
+pub const NICE: i32 = 5;
 
 /// Starts `cmd` at a lower priority when `on`. Every child it starts
 /// inherits the value.
@@ -131,7 +133,11 @@ mod tests {
             .filter_map(|w| w.parse().ok())
             .collect();
         assert_eq!(vals.len(), 2, "{text}");
-        assert!(vals.iter().all(|v| *v >= NICE), "{vals:?}");
+        // SAFETY: getpriority has no preconditions.
+        let base = unsafe { libc::getpriority(libc::PRIO_PROCESS as _, 0) };
+        // `nice` 5 itself; a process already further down stays there.
+        let want = base.max(NICE);
+        assert!(vals.iter().all(|v| *v == want), "{vals:?}");
 
         let mut plain = Command::new("/bin/sh");
         plain.args(["-c", "ps -o nice= -p $$"]);

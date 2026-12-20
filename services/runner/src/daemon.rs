@@ -289,6 +289,9 @@ fn daemon_run(once: bool) -> i32 {
     // An install made by an older script, or a link deleted since, heals
     // here: `coderhelm` runs by name again (crate::onpath).
     crate::onpath::heal("start");
+    // An agent written before 0.1.10 runs this daemon, and every run it
+    // starts, at background priority: written again and reloaded.
+    crate::unit::heal_at_start();
     let crashing = note_start();
     let up_since = Instant::now();
     if crashing && home::state_dir().join("updated").exists() {

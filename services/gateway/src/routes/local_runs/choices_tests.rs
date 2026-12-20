@@ -59,7 +59,7 @@ async fn setup_reads_the_defaults_and_saves_the_picked_repos_on_the_dashboards_r
             Some(true),
             Some(1),
             Some(true),
-            Some(true),
+            Some(false),
             Some(true),
             Some(true)
         )
@@ -105,7 +105,7 @@ async fn setup_reads_the_defaults_and_saves_the_picked_repos_on_the_dashboards_r
     );
     assert_eq!(set.slots, 2);
     assert!(!set.keep_awake);
-    assert!(set.low_priority, "what the patch doesn't name stays");
+    assert!(!set.low_priority, "what the patch doesn't name stays");
     let (s, me) = read(
         dash::me(
             State(state.clone()),

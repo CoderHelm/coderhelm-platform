@@ -35,6 +35,18 @@ fn xml(s: &str) -> String {
 /// signed by the same team; otherwise macOS ignores the key.
 pub const APP_BUNDLE_ID: &str = "com.coderhelm.notifier";
 
+/// The launchd agent's `ProcessType`. `Standard`, as an app the person
+/// starts: under `Background` macOS ran the daemon, and every Claude run
+/// and command it starts, at its lowest CPU and disk priority, so on a busy
+/// Mac a check timed out and runs crawled. The person's "Run Claude at
+/// lower priority" switch lowers runs only (`crate::awake`), never the
+/// daemon. (`Adaptive` follows XPC traffic, which the daemon has none of,
+/// so it would stay throttled.)
+pub const PROCESS_TYPE: &str = "Standard";
+
+/// The line every agent written before 0.1.10 holds.
+const OLD_PROCESS_TYPE: &str = "<key>ProcessType</key><string>Background</string>";
+
 /// The launchd agent: runs the daemon at login, restarts it if it stops,
 /// no core dumps. It names CoderHelm's app, so macOS shows "CoderHelm"
 /// rather than the binary's name.
@@ -54,7 +66,7 @@ pub fn plist(bin: &str, path_env: &str) -> String {
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>30</integer>
-  <key>ProcessType</key><string>Background</string>
+  <key>ProcessType</key><string>{PROCESS_TYPE}</string>
   <key>HardResourceLimits</key><dict><key>Core</key><integer>0</integer></dict>
   <key>SoftResourceLimits</key><dict><key>Core</key><integer>0</integer></dict>
 </dict>
@@ -152,16 +164,122 @@ fn quiet(c: &mut Command) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Whether the agent written at `text` runs the daemon at background
+/// priority (written before 0.1.10), so it has to be written and loaded
+/// again.
+pub fn plist_is_stale(text: &str) -> bool {
+    text.contains(OLD_PROCESS_TYPE)
+}
+
+/// `text` with the daemon at normal priority, everything else as it was.
+pub fn plist_healed(text: &str) -> String {
+    text.replace(
+        OLD_PROCESS_TYPE,
+        &format!("<key>ProcessType</key><string>{PROCESS_TYPE}</string>"),
+    )
+}
+
+/// Writes the launchd agent for `bin` at `p`.
+pub fn write_plist(p: &std::path::Path, bin: &str, path_env: &str) -> Result<(), String> {
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(p, plist(bin, path_env)).map_err(|e| e.to_string())
+}
+
+/// What an update does to the service: load the agent again when the one
+/// on disk (`on_disk`, absent: none, or not macOS) is stale, as a restart
+/// keeps launchd's loaded copy; otherwise a restart.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AfterUpdate {
+    Reinstall,
+    Restart,
+}
+
+pub fn after_update(on_disk: Option<&str>) -> AfterUpdate {
+    match on_disk {
+        Some(t) if plist_is_stale(t) => AfterUpdate::Reinstall,
+        _ => AfterUpdate::Restart,
+    }
+}
+
+/// The agent on disk, when there is one (macOS).
+fn plist_on_disk() -> Option<String> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    std::fs::read_to_string(plist_path()).ok()
+}
+
+/// After `coderhelm update` (`updated`: a new binary is in place): writes
+/// and loads the agent again when it still runs the daemon at background
+/// priority, else restarts it when `updated`. True when the agent was
+/// written again.
+pub fn refresh(bin: &str, updated: bool) -> Result<bool, String> {
+    match after_update(plist_on_disk().as_deref()) {
+        AfterUpdate::Reinstall => install(bin).map(|()| true),
+        AfterUpdate::Restart => {
+            if updated {
+                restart();
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// At the daemon's start, under an agent written before 0.1.10: writes the
+/// agent at normal priority and has launchd load it again, from a process
+/// outside the daemon's own group (unloading the agent stops the daemon).
+/// The daemon updates itself and launchd restarts it from its loaded copy,
+/// so without this an install would stay at background priority until
+/// the next `coderhelm setup` or `coderhelm update`.
+pub fn heal_at_start() {
+    if std::env::var_os("CODERHELM_NO_UNIT").is_some() || cfg!(test) {
+        return;
+    }
+    let Some(text) = plist_on_disk().filter(|t| plist_is_stale(t)) else {
+        return;
+    };
+    if let Err(why) = may_touch_service() {
+        crate::log::event("service_heal_skipped", &[("why", &why)]);
+        return;
+    }
+    let p = plist_path();
+    if let Err(e) = std::fs::write(&p, plist_healed(&text)) {
+        crate::log::event("service_heal_failed", &[("why", &e.to_string())]);
+        return;
+    }
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    let domain = format!("gui/{uid}");
+    let script = "sleep 2; /bin/launchctl bootout \"$1/$2\" 2>/dev/null; /bin/launchctl bootstrap \"$1\" \"$3\"";
+    let mut c = Command::new("/bin/sh");
+    c.args(["-c", script, "sh", &domain, LABEL])
+        .arg(&p)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe; the new session keeps launchd
+    // from stopping the reload with the daemon's process group.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut c, || {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    match c.spawn() {
+        Ok(_) => crate::log::event("service_heal", &[("process_type", PROCESS_TYPE)]),
+        Err(e) => crate::log::event("service_heal_failed", &[("why", &e.to_string())]),
+    }
+}
+
 /// Installs and starts the unit for `bin`.
 pub fn install(bin: &str) -> Result<(), String> {
     may_touch_service()?;
     let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
     if cfg!(target_os = "macos") {
         let p = plist_path();
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(&p, plist(bin, &path_env)).map_err(|e| e.to_string())?;
+        write_plist(&p, bin, &path_env)?;
         // SAFETY: getuid has no preconditions.
         let uid = unsafe { libc::getuid() };
         let domain = format!("gui/{uid}");
@@ -278,6 +396,45 @@ mod tests {
                 && IMPORT_ENV.contains(&"WAYLAND_DISPLAY")
         );
         assert_eq!(xml("a<b&"), "a&lt;b&amp;");
+    }
+
+    #[test]
+    fn the_daemon_runs_at_normal_priority() {
+        let p = plist("/Users/priya/.local/bin/coderhelm", "/usr/bin:/bin");
+        assert!(
+            p.contains("<key>ProcessType</key><string>Standard</string>"),
+            "{p}"
+        );
+        assert!(!p.contains("Background"), "{p}");
+        assert!(!plist_is_stale(&p));
+        // Whatever the person's switch says: it lowers runs, not the daemon.
+        assert!(!p.contains("Nice") && !p.contains("LowPriorityIO"), "{p}");
+    }
+
+    #[test]
+    fn an_update_writes_an_old_agent_again() {
+        let new = plist("/Users/priya/.local/bin/coderhelm", "/usr/bin:/bin");
+        let old = new.replace("<string>Standard</string>", "<string>Background</string>");
+        assert!(plist_is_stale(&old));
+        assert_eq!(after_update(Some(&old)), AfterUpdate::Reinstall);
+        assert_eq!(after_update(Some(&new)), AfterUpdate::Restart);
+        assert_eq!(after_update(None), AfterUpdate::Restart);
+        // The daemon's own heal changes that one line only.
+        assert_eq!(plist_healed(&old), new);
+        assert_eq!(plist_healed(&new), new);
+
+        // What install writes: the old agent on disk becomes the new one.
+        let h = home::testenv::home("unitw");
+        let f = h
+            .dir
+            .join("Library/LaunchAgents")
+            .join(format!("{LABEL}.plist"));
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, &old).unwrap();
+        write_plist(&f, "/Users/priya/.local/bin/coderhelm", "/usr/bin:/bin").unwrap();
+        let on_disk = std::fs::read_to_string(&f).unwrap();
+        assert_eq!(on_disk, new);
+        assert_eq!(after_update(Some(&on_disk)), AfterUpdate::Restart);
     }
 
     #[test]

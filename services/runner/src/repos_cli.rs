@@ -1299,7 +1299,8 @@ mod tests {
         );
         assert!(!text.contains("ask me each time"), "{text}");
         let out = s.result();
-        assert!(out.on && out.keep_awake && out.low_priority && out.notifications);
+        assert!(out.on && out.keep_awake && out.notifications);
+        assert!(!out.low_priority, "runs go at normal priority by default");
         assert!(
             out.accept_voyage_items,
             "teammates' items are accepted by default"

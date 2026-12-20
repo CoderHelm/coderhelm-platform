@@ -168,8 +168,9 @@ pub enum Encryption {
 }
 
 /// How long a disk encryption check may take. `fdesetup` asks a system
-/// service; a runner started by launchd runs at background priority, where
-/// on a busy machine that answer takes many seconds.
+/// service; a runner started by an agent written before 0.1.10 runs at
+/// background priority, where on a busy machine that answer takes many
+/// seconds.
 pub const ENCRYPTION_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// `fdesetup isactive`: exit 0 and `true` when FileVault is on, exit 1 and
