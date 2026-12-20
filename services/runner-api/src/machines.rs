@@ -769,9 +769,10 @@ pub struct PersonSettings {
     /// "Keep this Mac awake while a run is going" (plugged in only).
     #[serde(default = "yes")]
     pub keep_awake: bool,
-    /// "Run Claude at lower priority", so the person's own work stays
-    /// quick.
-    #[serde(default = "yes")]
+    /// "Run Claude at lower priority": runs start a little behind the
+    /// person's own apps. Off unless they turn it on: runs go at normal
+    /// priority.
+    #[serde(default)]
     pub low_priority: bool,
     /// "Accept voyage items others give me": a standing yes to items a
     /// teammate assigns them, so they don't answer each one. Their machine

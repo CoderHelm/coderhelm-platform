@@ -145,7 +145,7 @@ The runner checks its machine at start, every 10 minutes and before each run: Cl
 
 A closed lid or a lost connection does not lose the ticket. Your team decides what happens: by default CoderHelm waits 10 minutes for your machine, then runs the ticket in its cloud. A run saves its work to CoderHelm every 10 minutes and the moment the machine wakes, so a run that moves continues in the cloud from its last save, and a restart sends what was on disk before the round goes on.
 
-Two settings on Your machine, both on by default, keep a run going while you work: **Keep this Mac awake while a run is going** (only while plugged in) and **Run Claude at lower priority**, so your own apps stay quick. Your machine also lists, under **About this Mac**, what the runner noticed that can stop a run while you're away, such as a proxy CoderHelm wasn't given, with what to do.
+Two settings on Your machine shape how a run shares the machine with you: **Keep this Mac awake while a run is going** (on by default, only while plugged in) and **Run Claude at lower priority** (off by default). The runner and its runs go at normal priority; with the switch on, runs start a step behind your own apps (`nice` 5), never at macOS's background priority, which slowed runs and the checks they make on a busy Mac. Your machine also lists, under **About this Mac**, what the runner noticed that can stop a run while you're away, such as a proxy CoderHelm wasn't given, with what to do.
 
 - `coderhelm pause` stops taking tickets; new ones run in CoderHelm's cloud. `coderhelm resume` takes them again.
 - `coderhelm status` shows what is running and whether each repository is ready.
