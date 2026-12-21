@@ -883,6 +883,14 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 .map(|(_, v)| v.clone())
                 .or_else(|| std::env::var(k).ok())
         };
+        // The Claude account's connectors, when the team allows the
+        // person's own servers at all (listing them starts Claude Code).
+        let account = if ctx.team.own_mcp.on {
+            crate::own_mcp::connectors_for_run()
+        } else {
+            Some(Vec::new())
+        };
+        let runs_claude = crate::home::PersonClaude::in_dir(&crate::home::claude_dir());
         crate::own_mcp::for_run(&crate::own_mcp::RunInput {
             run_dir: &run_dir,
             repo: &b.repo,
@@ -892,6 +900,8 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             policy: &ctx.team.own_mcp,
             safe: &ctx.cfg.safe_env,
             env: &env,
+            connectors: account.as_deref(),
+            runs_claude: Some(&runs_claude),
         })
     };
     let mut pairs = crate::secrets::collect(
@@ -1167,7 +1177,13 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         let args = if plan_round {
             profile::plan_args(p.args(&settings_file, &mcp_file, prompt::PLAN_LINE))
         } else {
-            profile::ask_args(p.args(&settings_file, &mcp_file, prompt::PROMPT_LINE))
+            // The Claude account's connectors need the round without
+            // `--strict-mcp-config` (`own_mcp::ForRun::claude_args`).
+            mine.claude_args(profile::ask_args(p.args(
+                &settings_file,
+                &mcp_file,
+                prompt::PROMPT_LINE,
+            )))
         };
         // Stream-json input: the prompt is the first turn and stdin stays
         // open for what people tell the run while it works (`steer_io`).

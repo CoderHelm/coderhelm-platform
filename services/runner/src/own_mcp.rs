@@ -15,8 +15,11 @@
 //! (`disabledMcpjsonServers`), or turned it on in CoderHelm. Enabled
 //! plugins' servers (the plugin's `.mcp.json` or `plugin.json`) are named
 //! `plugin_<plugin>_<server>`, so a run's tools keep the names Claude Code
-//! gives them. claude.ai connectors aren't in any file on the machine and
-//! sign in through the person's claude.ai account, so runs don't get them.
+//! gives them. claude.ai connectors aren't in any file on the machine:
+//! Claude Code fetches them from the Claude account it is signed in with.
+//! The runner asks `claude mcp list` in the runs' own Claude folder (in an
+//! empty folder, where nothing of the person's starts) for their names and
+//! whether each is connected ([`list_connectors`], cached for hours).
 //! Only names, the transport and, for a
 //! local server, its tools' names and annotations (asked with `tools/list`
 //! for a moment, then stopped; cached) leave this module for the server.
@@ -33,6 +36,20 @@
 //! and goes through the production check, which stops the round
 //! (`R-PRODUCTION-ENV`) when one looks like production. Tools marked read
 //! only are allowed; every other tool is asked (`crate::asks`).
+//!
+//! **Connectors at a run.** `--strict-mcp-config` keeps every server out
+//! that isn't in a `--mcp-config` file, connectors included (Claude Code
+//! has no flag that keeps one and not the other). So when any connector is
+//! on for the round, the round goes without `--strict-mcp-config`
+//! ([`ForRun::claude_args`]) and its settings deny, by name
+//! (`deniedMcpServers`), each connector that is off and anything else the
+//! runs' own Claude folder would load (a server or plugin someone added
+//! there). The repository's `.mcp.json` stays out either way: rounds load
+//! only user settings (`--setting-sources user`), and a project server a run
+//! uses is in the run's own file. When no connector is on, the round keeps
+//! `--strict-mcp-config` as before. A connector's tools are never listed
+//! on the machine, so each call asks the person (Allow once, Always in this
+//! repo, Deny); plan rounds don't get connectors.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -247,7 +264,15 @@ fn plugin_paths(v: &Value, root: &Path, data: &Path) -> Value {
 /// (`plugins/installed_plugins.json`, else the newest copy in
 /// `plugins/cache`).
 pub fn plugin_entries(pc: &PersonClaude, user_settings: &Value) -> Vec<Entry> {
-    let mut out = Vec::new();
+    plugin_servers(pc, user_settings)
+        .into_iter()
+        .map(|(_, _, e)| e)
+        .collect()
+}
+
+/// [`plugin_entries`], each with its plugin's and its own name.
+fn plugin_servers(pc: &PersonClaude, user_settings: &Value) -> Vec<(String, String, Entry)> {
+    let mut out: Vec<(String, String, Entry)> = Vec::new();
     let Some(enabled) = user_settings["enabledPlugins"].as_object() else {
         return out;
     };
@@ -298,16 +323,20 @@ pub fn plugin_entries(pc: &PersonClaude, user_settings: &Value) -> Vec<Entry> {
         );
         for (server, config) in plugin_server_configs(&root) {
             let name = format!("plugin_{plugin}_{server}");
-            if !om::server_name_ok(&name) || out.iter().any(|e: &Entry| e.name == name) {
+            if !om::server_name_ok(&name) || out.iter().any(|(_, _, e)| e.name == name) {
                 continue;
             }
-            out.push(Entry {
-                name,
-                scope: McpScope::Plugin,
-                repo: String::new(),
-                config: plugin_paths(&config, &root, &data),
-                approved: None,
-            });
+            out.push((
+                plugin.to_string(),
+                server.clone(),
+                Entry {
+                    name,
+                    scope: McpScope::Plugin,
+                    repo: String::new(),
+                    config: plugin_paths(&config, &root, &data),
+                    approved: None,
+                },
+            ));
         }
     }
     out
@@ -366,6 +395,7 @@ pub fn for_repo(all: &[Entry], repo: &str) -> Vec<Entry> {
         McpScope::Project => 1,
         McpScope::User => 2,
         McpScope::Plugin => 3,
+        McpScope::Account => 4,
     };
     for e in all {
         if matches!(e.scope, McpScope::Local | McpScope::Project)
@@ -746,6 +776,7 @@ pub fn server_of(e: &Entry, tools: Option<Vec<McpTool>>, safe: &[String], repo: 
         tools: tools.as_deref(),
         approved: e.approved,
         production: prod.as_deref(),
+        connected: None,
     });
     OwnServer {
         name: e.name.clone(),
@@ -756,7 +787,167 @@ pub fn server_of(e: &Entry, tools: Option<Vec<McpTool>>, safe: &[String], repo: 
         tools: tools.unwrap_or_default(),
         default_on,
         why,
+        label: String::new(),
     }
+}
+
+// ── claude.ai connectors ────────────────────────────────────────────
+
+/// How long `claude mcp list` has: it checks every connector it lists.
+pub const CONNECTOR_WAIT: Duration = Duration::from_secs(60);
+
+/// One connector on the Claude account the runs sign in with, as `claude
+/// mcp list` shows it: its name on claude.ai and whether it is connected.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Connector {
+    pub label: String,
+    pub connected: bool,
+}
+
+/// The connectors in `claude mcp list`'s output: lines such as
+/// `claude.ai Notion: https://… - ✔ Connected` or
+/// `claude.ai Gmail: https://… - ! Needs authentication`. Every other line
+/// (the person's own servers, the "Checking" line) is left out.
+pub fn parse_connectors(text: &str) -> Vec<Connector> {
+    let mut out: Vec<Connector> = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("claude.ai ") else {
+            continue;
+        };
+        let (head, status) = rest.rsplit_once(" - ").unwrap_or((rest, ""));
+        let label = head
+            .rsplit_once(": ")
+            .map(|(n, _)| n)
+            .unwrap_or(head)
+            .trim()
+            .to_string();
+        if label.is_empty() || label.chars().count() > 64 || out.iter().any(|c| c.label == label) {
+            continue;
+        }
+        let st = status.to_ascii_lowercase();
+        let connected = st.contains("connected")
+            && !st.contains("not connected")
+            && !st.contains("disconnected")
+            && !st.contains("fail");
+        out.push(Connector { label, connected });
+        if out.len() >= om::SERVERS_MAX {
+            break;
+        }
+    }
+    out
+}
+
+/// `claude mcp list` in the runs' own Claude folder, from an empty folder
+/// of the runner's (nothing of the person's is configured there, and Claude
+/// Code starts no local server in a folder it doesn't trust), or `None`
+/// when it gave no answer.
+pub fn list_connectors(wait: Duration) -> Option<Vec<Connector>> {
+    let bin = crate::claude::bin()?;
+    let dir = home::state_dir().join("mcp-list");
+    std::fs::create_dir_all(&dir).ok()?;
+    let mut c = Command::new(bin);
+    c.args(["mcp", "list"])
+        .current_dir(&dir)
+        .env_clear()
+        .envs(crate::profile::claude_env(&home::Config::load()));
+    let a = crate::unknown::probe(c, wait).ok()?;
+    (a.code == Some(0)).then(|| parse_connectors(&a.stdout))
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct ConnectorCache {
+    at: u64,
+    list: Vec<Connector>,
+    /// The last listing answered.
+    #[serde(default)]
+    ok: bool,
+}
+
+fn connector_cache_path() -> PathBuf {
+    home::state_dir().join("mcp-connectors.json")
+}
+
+/// The connectors, from the cache when it is younger than `max_age`, else
+/// listed now (and kept). `None` when they were never listed: a listing
+/// that fails keeps the last good one.
+pub fn connectors(
+    max_age: u64,
+    lister: &dyn Fn() -> Option<Vec<Connector>>,
+) -> Option<Vec<Connector>> {
+    let path = connector_cache_path();
+    let cache: Option<ConnectorCache> = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    if let Some(c) = &cache {
+        if now_secs().saturating_sub(c.at) < max_age {
+            return c.ok.then(|| c.list.clone());
+        }
+    }
+    let (list, ok) = match lister() {
+        Some(l) => (l, true),
+        None => match &cache {
+            Some(c) => (c.list.clone(), c.ok),
+            None => (Vec::new(), false),
+        },
+    };
+    let keep = ConnectorCache {
+        at: now_secs(),
+        list: list.clone(),
+        ok,
+    };
+    if let Ok(b) = serde_json::to_vec(&keep) {
+        let _ = home::write_private(&path, &b);
+    }
+    ok.then_some(list)
+}
+
+/// One connector as reported, with its default.
+pub fn connector_server(c: &Connector) -> OwnServer {
+    let name = om::connector_name(&c.label);
+    let (default_on, why) = om::classify(&Facts {
+        name: &name,
+        scope: Some(McpScope::Account),
+        remote: true,
+        connected: Some(c.connected),
+        ..Default::default()
+    });
+    OwnServer {
+        name,
+        scope: McpScope::Account,
+        repo: String::new(),
+        transport: McpTransport::Http,
+        tools: Vec::new(),
+        listed: false,
+        default_on,
+        why,
+        label: c.label.clone(),
+    }
+}
+
+/// What the runs' own Claude folder would load besides the run's files:
+/// its user and local servers, and its enabled plugins' servers (as Claude
+/// Code names them, `plugin:<plugin>:<server>`). Normally none: the folder
+/// is CoderHelm's. Denied by name in a round without
+/// `--strict-mcp-config`.
+pub fn strays(runs: &PersonClaude) -> Vec<String> {
+    let cj = claude_json(runs);
+    let mut out: Vec<String> = servers_in(&cj["mcpServers"])
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    for (_, p) in cj["projects"].as_object().into_iter().flatten() {
+        out.extend(servers_in(&p["mcpServers"]).into_iter().map(|(n, _)| n));
+    }
+    let settings = read_json(&runs.dir.join("settings.json"), 1 << 20);
+    out.extend(
+        plugin_servers(runs, &settings)
+            .into_iter()
+            .map(|(plugin, server, _)| format!("plugin:{plugin}:{server}")),
+    );
+    out.sort();
+    out.dedup();
+    out.truncate(200);
+    out
 }
 
 /// The person's clones the runner knows, by repository: linked ones, the
@@ -798,20 +989,33 @@ pub fn inventory(
     safe: &[String],
     policy: &OwnMcpPolicy,
 ) -> OwnMcpInventory {
-    inventory_at(&PersonClaude::current(), clones, safe, policy, &|c| {
-        list_tools(c, LIST_WAIT)
-    })
+    let account = connectors(CACHE_SECS, &|| list_connectors(CONNECTOR_WAIT)).unwrap_or_default();
+    inventory_at(
+        &PersonClaude::current(),
+        clones,
+        safe,
+        policy,
+        &account,
+        &|c| list_tools(c, LIST_WAIT),
+    )
 }
 
+/// Every server, in the order a list groups them: the Claude account's
+/// connectors, the ones on this machine (user, local, plugin), then the
+/// repositories' own.
 pub fn inventory_at(
     pc: &PersonClaude,
     clones: &[(String, PathBuf)],
     safe: &[String],
     policy: &OwnMcpPolicy,
+    account: &[Connector],
     lister: &dyn Fn(&Value) -> Option<Vec<McpTool>>,
 ) -> OwnMcpInventory {
     let mut inv = OwnMcpInventory::default();
-    for e in entries(pc, clones).into_iter().take(om::SERVERS_MAX) {
+    inv.servers.extend(account.iter().map(connector_server));
+    let mut found = entries(pc, clones);
+    found.sort_by_key(|e| e.scope == McpScope::Project);
+    for e in found.into_iter().take(om::SERVERS_MAX) {
         // A server the team keeps out, or a project server the person hasn't
         // approved in Claude Code, is listed, never started.
         let tools = if policy.refuses(&e.name).is_none() && may_start(&e, &[]) {
@@ -839,6 +1043,13 @@ pub struct ForRun {
     pub dropped: Vec<Dropped>,
     /// The servers on, as decided.
     pub servers: Vec<OwnServer>,
+    /// A connector of the person's Claude account is on: the round goes
+    /// without `--strict-mcp-config`.
+    pub connectors: bool,
+    /// Server names the round's settings deny (`deniedMcpServers`) when
+    /// it goes without `--strict-mcp-config`: the connectors that are off
+    /// (`claude.ai Gmail`) and what else the runs' own folder would load.
+    pub deny: Vec<String>,
 }
 
 impl ForRun {
@@ -849,6 +1060,18 @@ impl ForRun {
         }
     }
 
+    /// The round's `claude` arguments: without `--strict-mcp-config` when a
+    /// connector is on (that flag keeps every connector out), as they are
+    /// otherwise.
+    pub fn claude_args(&self, args: Vec<String>) -> Vec<String> {
+        if !self.connectors {
+            return args;
+        }
+        args.into_iter()
+            .filter(|a| a != "--strict-mcp-config")
+            .collect()
+    }
+
     pub fn apply(&self, settings: &mut Value) {
         if let Some(a) = settings["permissions"]["allow"].as_array_mut() {
             for r in &self.allow {
@@ -856,6 +1079,14 @@ impl ForRun {
                     a.push(json!(r));
                 }
             }
+        }
+        if self.connectors && !self.deny.is_empty() {
+            settings["deniedMcpServers"] = Value::Array(
+                self.deny
+                    .iter()
+                    .map(|n| json!({ "serverName": n }))
+                    .collect(),
+            );
         }
     }
 }
@@ -872,6 +1103,11 @@ pub struct RunInput<'a> {
     pub safe: &'a [String],
     /// The person's environment, for `${VAR}` and PATH.
     pub env: &'a dyn Fn(&str) -> Option<String>,
+    /// The Claude account's connectors (`None`: they couldn't be listed,
+    /// and the round goes without them).
+    pub connectors: Option<&'a [Connector]>,
+    /// The runs' own Claude folder, for [`strays`].
+    pub runs_claude: Option<&'a PersonClaude>,
 }
 
 /// The servers on for one round, written to `run_dir/mcp-mine.json`.
@@ -879,6 +1115,12 @@ pub fn for_run(input: &RunInput) -> ForRun {
     for_run_at(&PersonClaude::current(), input, &|c| {
         list_tools(c, LIST_WAIT)
     })
+}
+
+/// The connectors a round starting now sees: a listing at most
+/// [`RUN_CACHE_SECS`] old, so one turned off or added since is known.
+pub fn connectors_for_run() -> Option<Vec<Connector>> {
+    connectors(RUN_CACHE_SECS, &|| list_connectors(CONNECTOR_WAIT))
 }
 
 pub fn for_run_at(
@@ -889,6 +1131,39 @@ pub fn for_run_at(
     let mut r = ForRun::default();
     if !input.policy.on {
         return r;
+    }
+    // The Claude account's connectors: on ones are used, off ones denied.
+    let mut deny_connectors: Vec<String> = Vec::new();
+    match input.connectors {
+        Some(list) => {
+            for c in list {
+                let s = connector_server(c);
+                let (on, why) = match input.policy.refuses(&s.name) {
+                    Some(why) => (false, why),
+                    None => om::decide(&s, input.choices, input.policy),
+                };
+                if !on {
+                    if input.choices.iter().any(|ch| ch.server == s.name && !ch.on) {
+                        r.dropped.push(Dropped {
+                            item: s.label.clone(),
+                            why,
+                        });
+                    }
+                    deny_connectors.push(format!("claude.ai {}", c.label));
+                    continue;
+                }
+                r.connectors = true;
+                r.used.push(UsedMcp {
+                    server: s.name.clone(),
+                    tools: Vec::new(),
+                });
+                r.servers.push(s);
+            }
+        }
+        None => r.dropped.push(Dropped {
+            item: "Your Claude account's connectors".into(),
+            why: "they couldn't be listed on this machine; the run went on without them".into(),
+        }),
     }
     let all = entries(pc, &input.clones);
     let mut servers = serde_json::Map::new();
@@ -958,28 +1233,44 @@ pub fn for_run_at(
         });
         r.servers.push(s);
     }
-    if servers.is_empty() {
-        return r;
-    }
-    let file = input.run_dir.join("mcp-mine.json");
-    if home::write_private(
-        &file,
-        json!({ "mcpServers": servers }).to_string().as_bytes(),
-    )
-    .is_ok()
-    {
-        r.file = Some(file);
-        r.allow = om::tool_rules(&r.servers, input.always, input.repo);
-    } else {
-        for s in r.servers.drain(..) {
-            r.dropped.push(Dropped {
-                item: s.name,
-                why: "it couldn't be written for the run".into(),
-            });
+    if !servers.is_empty() {
+        let file = input.run_dir.join("mcp-mine.json");
+        if home::write_private(
+            &file,
+            json!({ "mcpServers": servers }).to_string().as_bytes(),
+        )
+        .is_ok()
+        {
+            r.file = Some(file);
+        } else {
+            let (account, mine): (Vec<OwnServer>, Vec<OwnServer>) = r
+                .servers
+                .drain(..)
+                .partition(|s| s.scope == McpScope::Account);
+            for s in mine {
+                r.dropped.push(Dropped {
+                    item: s.name,
+                    why: "it couldn't be written for the run".into(),
+                });
+            }
+            r.servers = account;
+            let keep: Vec<String> = r.servers.iter().map(|s| s.name.clone()).collect();
+            r.used.retain(|u| keep.contains(&u.server));
+            r.pairs.clear();
         }
-        r.used.clear();
-        r.pairs.clear();
     }
+    if r.connectors {
+        r.deny = deny_connectors;
+        if let Some(runs) = input.runs_claude {
+            let in_file: Vec<&String> = servers.keys().collect();
+            for n in strays(runs) {
+                if !in_file.contains(&&n) && n != "coderhelm" && !r.deny.contains(&n) {
+                    r.deny.push(n);
+                }
+            }
+        }
+    }
+    r.allow = om::tool_rules(&r.servers, input.always, input.repo);
     r
 }
 
@@ -989,7 +1280,7 @@ pub fn for_run_at(
 /// where it is, and why.
 pub fn table(inv: &OwnMcpInventory, choices: &[McpChoice], policy: &OwnMcpPolicy) -> String {
     if inv.servers.is_empty() {
-        return "No MCP servers in your Claude Code settings on this machine (claude mcp list shows the same).\n".into();
+        return "No MCP servers on this machine and no connectors in your Claude account (claude mcp list shows the same).\n".into();
     }
     let w = inv
         .servers
@@ -1000,19 +1291,46 @@ pub fn table(inv: &OwnMcpInventory, choices: &[McpChoice], policy: &OwnMcpPolicy
         .max(4);
     let mut out = String::new();
     let mut seen: Vec<&str> = Vec::new();
-    for s in &inv.servers {
-        if seen.contains(&s.name.as_str()) {
+    for (i, group) in [
+        McpScope::Account.group("machine"),
+        McpScope::User.group("machine"),
+        McpScope::Project.group("machine"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let rows: Vec<&OwnServer> = inv
+            .servers
+            .iter()
+            .filter(|s| &s.scope.group("machine") == group)
+            .collect();
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!("{group}\n"));
+        if rows.is_empty() {
+            out.push_str("  none\n");
             continue;
         }
-        seen.push(&s.name);
-        let (on, why) = om::decide(s, choices, policy);
-        out.push_str(&format!(
-            "  {:<w$}  {:<3}  {}, {}\n",
-            s.name,
-            if on { "on" } else { "off" },
-            s.where_word(),
-            why,
-        ));
+        for s in rows {
+            if seen.contains(&s.name.as_str()) {
+                continue;
+            }
+            seen.push(&s.name);
+            let (on, why) = om::decide(s, choices, policy);
+            let place = if s.scope == McpScope::Account {
+                s.label.clone()
+            } else {
+                s.where_word()
+            };
+            out.push_str(&format!(
+                "  {:<w$}  {:<3}  {}, {}\n",
+                s.name,
+                if on { "on" } else { "off" },
+                place,
+                why,
+            ));
+        }
     }
     out
 }
@@ -1068,7 +1386,7 @@ pub fn settings_cmd(args: &[String]) -> i32 {
             .iter()
             .map(|s| {
                 let (on, why) = om::decide(s, &rs.mcp, &rs.own_mcp);
-                json!({"server": s.name, "scope": s.scope, "repo": s.repo, "transport": s.transport, "on": on, "why": why, "default_on": s.default_on, "tools": s.tools})
+                json!({"server": s.name, "label": s.shown(), "group": s.scope.group("machine"), "scope": s.scope, "repo": s.repo, "transport": s.transport, "on": on, "why": why, "default_on": s.default_on, "tools": s.tools})
             })
             .collect();
         print_json(&json!({ "servers": rows }));
@@ -1094,7 +1412,7 @@ pub fn settings_cmd(args: &[String]) -> i32 {
     println!("Your MCP servers in runs on this machine:\n");
     print!("{}", table(&inv, &rs.mcp, &rs.own_mcp));
     println!(
-        "\nTools marked read only run; every other tool asks you first (Allow once, Always, Deny)."
+        "\nTools marked read only run; every other tool asks you first (Allow once, Always, Deny).\nA connector's tools always ask first: CoderHelm can't see which only read."
     );
     println!("Change one: coderhelm settings mcp off <server>, coderhelm settings mcp on <server>");
     0
@@ -1225,6 +1543,7 @@ mod tests {
             &clones,
             &[],
             &OwnMcpPolicy::default(),
+            &[],
             &lister,
         );
         let wire = serde_json::to_string(&inv).unwrap();
@@ -1286,6 +1605,7 @@ mod tests {
             &clones,
             &[],
             &policy,
+            &[],
             &lister,
         );
         let asked = asked.into_inner().unwrap();
@@ -1384,6 +1704,8 @@ mod tests {
                 policy: &OwnMcpPolicy::default(),
                 safe: &[],
                 env: &env,
+                connectors: Some(&[]),
+                runs_claude: None,
             },
             &lister,
         );
@@ -1433,6 +1755,8 @@ mod tests {
                 policy: &only,
                 safe: &[],
                 env: &env,
+                connectors: Some(&[]),
+                runs_claude: None,
             },
             &lister,
         );
@@ -1453,6 +1777,8 @@ mod tests {
                 policy: &off,
                 safe: &[],
                 env: &env,
+                connectors: Some(&[]),
+                runs_claude: None,
             },
             &lister,
         );
@@ -1498,6 +1824,8 @@ mod tests {
                 policy: &OwnMcpPolicy::default(),
                 safe: &[],
                 env: &env,
+                connectors: Some(&[]),
+                runs_claude: None,
             },
             &|_| None,
         );
@@ -1668,7 +1996,7 @@ mod tests {
                 }]
             })
         };
-        let inv = inventory_at(&pc, &[], &[], &OwnMcpPolicy::default(), &lister);
+        let inv = inventory_at(&pc, &[], &[], &OwnMcpPolicy::default(), &[], &lister);
         let screens = inv
             .servers
             .iter()
@@ -1690,6 +2018,8 @@ mod tests {
                 policy: &OwnMcpPolicy::default(),
                 safe: &[],
                 env: &env,
+                connectors: Some(&[]),
+                runs_claude: None,
             },
             &lister,
         );
@@ -1708,6 +2038,290 @@ mod tests {
             .contains(&"mcp__plugin_browser-kit_screens__take_screenshot".to_string()));
     }
 
+    /// What `claude mcp list` prints for an account with connectors and a
+    /// server of the person's own (invented names and addresses).
+    const MCP_LIST: &str = "Checking MCP server health…
+
+claude.ai Notion: https://mcp.example.test/notion - ✔ Connected
+claude.ai Google Drive: https://mcp.example.test/drive - ✔ Connected
+claude.ai Gmail: https://mcp.example.test/gmail - ! Needs authentication
+claude.ai Fernway Orders: https://mcp.example.test/orders - ✘ Failed to connect
+tracker: tracker-mcp --stdio - ✔ Connected
+";
+
+    fn account() -> Vec<Connector> {
+        parse_connectors(MCP_LIST)
+    }
+
+    #[test]
+    fn connectors_are_read_from_claude_mcp_list() {
+        let c = |label: &str, connected: bool| Connector {
+            label: label.into(),
+            connected,
+        };
+        assert_eq!(
+            account(),
+            vec![
+                c("Notion", true),
+                c("Google Drive", true),
+                c("Gmail", false),
+                c("Fernway Orders", false),
+            ]
+        );
+        assert_eq!(
+            parse_connectors("No MCP servers configured. Use `claude mcp add` to add a server."),
+            vec![]
+        );
+        let s = connector_server(&c("Google Drive", true));
+        assert_eq!(
+            s,
+            OwnServer {
+                name: "claude_ai_Google_Drive".into(),
+                scope: McpScope::Account,
+                repo: String::new(),
+                transport: McpTransport::Http,
+                tools: Vec::new(),
+                listed: false,
+                default_on: true,
+                why: om::ACCOUNT_WHY.into(),
+                label: "Google Drive".into(),
+            }
+        );
+        assert!(!connector_server(&c("Gmail", false)).default_on);
+    }
+
+    #[test]
+    fn a_failed_listing_keeps_the_last_good_one() {
+        let _h = crate::home::testenv::home("own_mcp_connector_cache");
+        // Never listed, and the listing fails: unknown, not "none".
+        assert_eq!(connectors(600, &|| None), None);
+        // Listed.
+        assert_eq!(connectors(0, &|| Some(account())), Some(account()));
+        // Fresh: the cache answers, the lister isn't asked.
+        assert_eq!(connectors(600, &|| panic!("listed again")), Some(account()));
+        // Old, and the listing fails: the last good one.
+        assert_eq!(connectors(0, &|| None), Some(account()));
+    }
+
+    #[test]
+    fn the_list_groups_the_account_the_machine_and_the_repo() {
+        let t = tmp("groups");
+        let _h = crate::home::testenv::home("own_mcp_groups");
+        let (home, clone) = home_with_all_scopes(&t.0);
+        let pc = PersonClaude::in_home(&home);
+        let clones = vec![("larkspur/checkout".to_string(), clone)];
+        let inv = inventory_at(
+            &pc,
+            &clones,
+            &[],
+            &OwnMcpPolicy::default(),
+            &account(),
+            &|_| None,
+        );
+        let kinds: Vec<McpScope> = inv.servers.iter().map(|s| s.scope).collect();
+        let first_project = kinds.iter().position(|k| *k == McpScope::Project).unwrap();
+        assert!(
+            kinds[..4].iter().all(|k| *k == McpScope::Account),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds[first_project..]
+                .iter()
+                .all(|k| *k == McpScope::Project),
+            "{kinds:?}"
+        );
+        let text = table(&inv, &[], &OwnMcpPolicy::default());
+        let at = |h: &str| {
+            text.find(h)
+                .unwrap_or_else(|| panic!("{h} missing:\n{text}"))
+        };
+        assert!(at("From your Claude account") < at("On this machine"));
+        assert!(at("On this machine") < at("From this repository"));
+        assert!(text.contains("claude_ai_Notion"), "{text}");
+        assert!(
+            text.contains(&format!("Notion, {}", om::ACCOUNT_WHY)),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("Gmail, {}", om::ACCOUNT_NOT_CONNECTED_WHY)),
+            "{text}"
+        );
+        // The owner's case: connectors and nothing else.
+        let only_account = inventory_at(
+            &PersonClaude::in_home(&t.0.join("empty")),
+            &[],
+            &[],
+            &OwnMcpPolicy::default(),
+            &account(),
+            &|_| None,
+        );
+        let text = table(&only_account, &[], &OwnMcpPolicy::default());
+        assert!(text.contains("On this machine\n  none\n"), "{text}");
+        assert!(text.contains("From this repository\n  none\n"), "{text}");
+    }
+
+    fn run_with(
+        t: &Tmp,
+        connectors: Option<&[Connector]>,
+        choices: &[McpChoice],
+        always: &[AllowedTool],
+        policy: &OwnMcpPolicy,
+        runs: Option<&PersonClaude>,
+    ) -> ForRun {
+        let run_dir = t.0.join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let env = |k: &str| (k == "PATH").then(|| "/usr/bin".to_string());
+        for_run_at(
+            &PersonClaude::in_home(&t.0.join("nobody")),
+            &RunInput {
+                run_dir: &run_dir,
+                repo: "larkspur/checkout",
+                clones: vec![],
+                choices,
+                always,
+                policy,
+                safe: &[],
+                env: &env,
+                connectors,
+                runs_claude: runs,
+            },
+            &|_| None,
+        )
+    }
+
+    fn base_args() -> Vec<String> {
+        [
+            "-p",
+            "go",
+            "--setting-sources",
+            "user",
+            "--strict-mcp-config",
+            "--mcp-config",
+            "/run/mcp.json",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+
+    #[test]
+    fn a_round_with_a_connector_on_goes_without_strict_and_denies_the_rest() {
+        let t = tmp("connectors-run");
+        let _h = crate::home::testenv::home("own_mcp_connectors_run");
+        // The runs' own folder holds a server someone added there.
+        let runs = t.0.join("runs-claude");
+        write(
+            &runs.join(".claude.json"),
+            &json!({"mcpServers": {"stray-admin": {"command": "x"}},
+                "projects": {"/w": {"mcpServers": {"stray-local": {"command": "y"}}}}}),
+        );
+        let runs = PersonClaude::in_dir(&runs);
+        let choices = [McpChoice {
+            server: "claude_ai_Google_Drive".into(),
+            on: false,
+        }];
+        let always = [AllowedTool {
+            server: "claude_ai_Notion".into(),
+            tool: "notion-search".into(),
+            repo: "larkspur/checkout".into(),
+            note: String::new(),
+            on: true,
+        }];
+        let r = run_with(
+            &t,
+            Some(&account()),
+            &choices,
+            &always,
+            &OwnMcpPolicy::default(),
+            Some(&runs),
+        );
+        assert!(r.connectors);
+        assert_eq!(r.file, None);
+        let on: Vec<&str> = r.servers.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(on, vec!["claude_ai_Notion"]);
+        assert_eq!(
+            r.deny,
+            vec![
+                "claude.ai Google Drive",
+                "claude.ai Gmail",
+                "claude.ai Fernway Orders",
+                "stray-admin",
+                "stray-local",
+            ]
+        );
+        assert_eq!(r.allow, vec!["mcp__claude_ai_Notion__notion-search"]);
+        assert_eq!(
+            r.dropped,
+            vec![Dropped {
+                item: "Google Drive".into(),
+                why: "you turned it off".into(),
+            }]
+        );
+        assert_eq!(r.used.len(), 1);
+        // The arguments: every one kept but `--strict-mcp-config`.
+        let args = r.claude_args(base_args());
+        assert!(!args.contains(&"--strict-mcp-config".to_string()));
+        assert_eq!(args.len(), base_args().len() - 1);
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--setting-sources" && w[1] == "user"));
+        // The settings deny the rest by name and allow the Always.
+        let mut settings = json!({"permissions": {"allow": [], "deny": []}});
+        r.apply(&mut settings);
+        assert_eq!(
+            settings["deniedMcpServers"][0],
+            json!({"serverName": "claude.ai Google Drive"})
+        );
+        assert_eq!(settings["deniedMcpServers"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            settings["permissions"]["allow"],
+            json!(["mcp__claude_ai_Notion__notion-search"])
+        );
+    }
+
+    #[test]
+    fn without_a_connector_on_the_round_stays_strict() {
+        let t = tmp("connectors-strict");
+        let _h = crate::home::testenv::home("own_mcp_connectors_strict");
+        // Every connector turned off on this machine.
+        let off: Vec<McpChoice> = account()
+            .iter()
+            .map(|c| McpChoice {
+                server: om::connector_name(&c.label),
+                on: false,
+            })
+            .collect();
+        let policy = OwnMcpPolicy::default();
+        let r = run_with(&t, Some(&account()), &off, &[], &policy, None);
+        assert!(!r.connectors);
+        assert_eq!(r.claude_args(base_args()), base_args());
+        let mut settings = json!({"permissions": {"allow": [], "deny": []}});
+        r.apply(&mut settings);
+        assert!(settings.get("deniedMcpServers").is_none());
+        // The team turned people's own servers off: none, and strict.
+        let team_off = OwnMcpPolicy {
+            on: false,
+            only: vec![],
+        };
+        let r = run_with(&t, Some(&account()), &[], &[], &team_off, None);
+        assert!(!r.connectors && r.servers.is_empty());
+        assert_eq!(r.claude_args(base_args()), base_args());
+        // The team allows only one connector: that one, the rest denied.
+        let only = OwnMcpPolicy {
+            on: true,
+            only: vec!["claude_ai_Notion".into()],
+        };
+        let r = run_with(&t, Some(&account()), &[], &[], &only, None);
+        assert!(r.connectors);
+        assert_eq!(r.deny.len(), 3);
+        assert!(r.deny.contains(&"claude.ai Google Drive".to_string()));
+        // Never listed: the round goes on without them, strict, and says so.
+        let r = run_with(&t, None, &[], &[], &policy, None);
+        assert!(!r.connectors);
+        assert_eq!(r.claude_args(base_args()), base_args());
+        assert_eq!(r.dropped[0].item, "Your Claude account's connectors");
+    }
+
     #[test]
     fn an_unapproved_project_server_says_so_and_runs_once_turned_on() {
         let t = tmp("unapproved-on");
@@ -1715,13 +2329,10 @@ mod tests {
         let (home, clone) = home_with_all_scopes(&t.0);
         let pc = PersonClaude::in_home(&home);
         let clones = vec![("larkspur/checkout".to_string(), clone.clone())];
-        let inv = inventory_at(&pc, &clones, &[], &OwnMcpPolicy::default(), &|_| None);
+        let inv = inventory_at(&pc, &clones, &[], &OwnMcpPolicy::default(), &[], &|_| None);
         let s = inv.servers.iter().find(|s| s.name == "unapproved").unwrap();
         assert!(!s.default_on);
-        assert_eq!(
-            s.why,
-            "not approved in Claude Code yet; turn it on to use it in runs"
-        );
+        assert_eq!(s.why, om::PROJECT_NOT_USED_WHY);
         assert_eq!(s.where_word(), "larkspur/checkout's .mcp.json");
         // User and local servers never wait for a repo's approval.
         for n in ["aws-readonly", "checkout-db"] {
@@ -1745,6 +2356,8 @@ mod tests {
                 policy: &OwnMcpPolicy::default(),
                 safe: &[],
                 env: &env,
+                connectors: Some(&[]),
+                runs_claude: None,
             },
             &|_| None,
         );
@@ -1804,6 +2417,7 @@ mod tests {
                     listed: true,
                     default_on: true,
                     why: "all 4 tools are marked read only".into(),
+                    label: String::new(),
                 },
                 OwnServer {
                     name: "orders-db".into(),
@@ -1814,6 +2428,7 @@ mod tests {
                     listed: false,
                     default_on: false,
                     why: "it looks like a database that can change live data".into(),
+                    label: String::new(),
                 },
             ],
         };

@@ -6977,7 +6977,8 @@
           "user",
           "project",
           "local",
-          "plugin"
+          "plugin",
+          "account"
         ]
       },
       "McpTool": {
@@ -7494,6 +7495,10 @@
           "why": {
             "type": "string",
             "description": "Why, in a few plain words."
+          },
+          "label": {
+            "type": "string",
+            "description": "The name as the person sees it, when it differs from `name`: a\nconnector's name on claude.ai (\"Google Drive\")."
           }
         }
       },

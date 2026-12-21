@@ -15,6 +15,7 @@
 use std::io::Write;
 
 use runner_api::choices::{self, Choices, ChoicesPatch, Kind, Setting, SETTINGS};
+use runner_api::own_mcp::McpScope;
 use runner_api::team_work::{self, WorkKind};
 
 use crate::form::{Answer, Cancelled, Opt, Ui};
@@ -219,7 +220,7 @@ fn mcp_words(rows: &[McpRow]) -> String {
     let on: Vec<&str> = rows
         .iter()
         .filter(|r| r.on)
-        .map(|r| r.name.as_str())
+        .map(|r| r.label.as_str())
         .collect();
     if on.is_empty() {
         "none on".into()
@@ -337,16 +338,62 @@ fn team_work_step(ui: &mut Ui, c: &mut Choices, mac: &str) -> Answer<()> {
     Ok(())
 }
 
+/// The order setup groups servers in.
+fn group_rank(k: McpScope) -> u8 {
+    match k {
+        McpScope::Account => 0,
+        McpScope::Project => 2,
+        _ => 1,
+    }
+}
+
+/// What runs get, one line per group, every group said even when it has
+/// nothing: "From your Claude account: Notion, Linear on; Gmail off".
+pub fn mcp_groups(rows: &[McpRow], mac: &str) -> String {
+    let mut lines = vec![format!("What runs on this {mac} get:")];
+    for kind in [McpScope::Account, McpScope::User, McpScope::Project] {
+        let of: Vec<&McpRow> = rows
+            .iter()
+            .filter(|r| group_rank(r.kind) == group_rank(kind))
+            .collect();
+        let names = |on: bool| -> Vec<&str> {
+            of.iter()
+                .filter(|r| r.on == on)
+                .map(|r| r.label.as_str())
+                .collect()
+        };
+        let (on, off) = (names(true), names(false));
+        let mut parts = Vec::new();
+        if !on.is_empty() {
+            parts.push(format!("{} on", on.join(", ")));
+        }
+        if !off.is_empty() {
+            parts.push(format!("{} off", off.join(", ")));
+        }
+        let words = if parts.is_empty() {
+            "none".to_string()
+        } else {
+            parts.join("; ")
+        };
+        lines.push(format!("{}: {words}", kind.group(mac)));
+    }
+    lines.join("\n")
+}
+
 fn mcp_step(ui: &mut Ui, rows: &mut [McpRow], mac: &str) -> Answer<()> {
+    rows.sort_by_key(|r| group_rank(r.kind));
+    ui.note(&mcp_groups(rows, mac));
+    ui.note("");
     let opts: Vec<Opt> = rows
         .iter()
         .map(|r| {
-            let hint = if r.scope.is_empty() {
+            // A connector's reason already says where it is.
+            let hint = if r.scope.is_empty() || r.kind == McpScope::Account {
                 r.why.clone()
             } else {
                 format!("{}: {}", r.scope, r.why)
             };
-            let o = Opt::new(&r.name).hint(&hint);
+            let o = Opt::new(&r.label).hint(&hint);
             if r.locked {
                 o.locked(&r.why)
             } else {
@@ -356,8 +403,8 @@ fn mcp_step(ui: &mut Ui, rows: &mut [McpRow], mac: &str) -> Answer<()> {
         .collect();
     let ticked: Vec<bool> = rows.iter().map(|r| r.on).collect();
     let on = ui.multiselect(
-        &format!("Which of your MCP servers can runs on this {mac} use?"),
-        "Tools marked read only run; every other tool asks you first.",
+        &format!("Which of these can runs on this {mac} use?"),
+        "Tools marked read only run; every other tool asks you first. A connector's tools always ask first.",
         &opts,
         &ticked,
     )?;
@@ -872,6 +919,8 @@ mod tests {
                 why: "all 4 tools are marked read only".into(),
                 locked: false,
                 scope: "yours".into(),
+                label: "aws-readonly".into(),
+                kind: McpScope::User,
             },
             McpRow {
                 name: "orders-db".into(),
@@ -880,6 +929,8 @@ mod tests {
                 why: "your team allows only aws-readonly".into(),
                 locked: true,
                 scope: "yours".into(),
+                label: "orders-db".into(),
+                kind: McpScope::User,
             },
         ];
         let mut script = Script::keys(&[Space, Down, Space, Enter]);
@@ -895,6 +946,65 @@ mod tests {
         assert!(
             out.contains("orders-db: your team allows only aws-readonly."),
             "{out}"
+        );
+    }
+
+    #[test]
+    fn the_mcp_step_shows_the_claude_accounts_connectors_in_their_own_group() {
+        use runner_api::own_mcp::OwnMcpPolicy;
+        // The owner's case: no server on the Mac, connectors on claude.ai.
+        let _h = crate::home::testenv::home("setup_steps_connectors");
+        let empty = std::env::temp_dir().join(format!("ch-mcp-none-{}", rand::random::<u32>()));
+        let account = crate::own_mcp::parse_connectors(
+            "claude.ai Notion: https://mcp.example.test/n - ✔ Connected\n\
+             claude.ai Google Drive: https://mcp.example.test/d - ✔ Connected\n\
+             claude.ai Gmail: https://mcp.example.test/g - ! Needs authentication\n",
+        );
+        let inv = crate::own_mcp::inventory_at(
+            &crate::home::PersonClaude::in_home(&empty),
+            &[],
+            &[],
+            &OwnMcpPolicy::default(),
+            &account,
+            &|_| None,
+        );
+        let mut s = screen(&[]).with_mcp(&inv, &[], &OwnMcpPolicy::default());
+        assert_eq!(
+            mcp_groups(&s.mcp, "Mac"),
+            "What runs on this Mac get:\n\
+             From your Claude account: Notion, Google Drive on; Gmail off\n\
+             On this Mac: none\n\
+             From this repository: none"
+        );
+        let mut script = Script::keys(&[Enter]);
+        let mut out = Vec::new();
+        let r = {
+            let mut ui = Ui::new(&mut script, &mut out, Look::test());
+            mcp_step(&mut ui, &mut s.mcp, "Mac")
+        };
+        assert_eq!(r, Ok(()));
+        let out = String::from_utf8_lossy(&out).to_string();
+        for line in [
+            "From your Claude account: Notion",
+            "On this Mac: none",
+            "Google Drive",
+            runner_api::own_mcp::ACCOUNT_WHY,
+            "A connector's",
+        ] {
+            assert!(out.contains(line), "{line} isn't shown:\n{out}");
+        }
+        // Never the jargon of before, and never the server names.
+        assert!(!out.contains("not approved"), "{out}");
+        assert!(!out.contains("claude_ai_"), "{out}");
+        // Saved by the name Claude Code gives its tools.
+        assert!(!s.mcp[2].on, "Gmail isn't connected: {:?}", s.mcp[2]);
+        s.mcp[1].on = false;
+        assert_eq!(
+            s.mcp_changes(),
+            vec![runner_api::own_mcp::McpChoice {
+                server: "claude_ai_Google_Drive".into(),
+                on: false,
+            }]
         );
     }
 
@@ -946,6 +1056,7 @@ mod tests {
             &[("larkspur/checkout".into(), clone.clone())],
             &[],
             &OwnMcpPolicy::default(),
+            &[],
             &|_| None,
         );
         let mut s = screen(&[]).with_mcp(&inv, &[], &OwnMcpPolicy::default());
@@ -967,11 +1078,17 @@ mod tests {
             "yours, for larkspur/checkout: ",
             "design-tokens",
             "preview",
-            "larkspur/checkout's .mcp.json: not approved",
+            "larkspur/checkout's .mcp.json: ",
+            "What runs on this Mac get:",
+            "From your Claude account: none",
+            "From this repository: design-tokens, preview on",
         ] {
             assert!(out.contains(line), "{line} isn't shown:\n{out}");
         }
         assert!(!out.contains("default-only"), "{out}");
+        let preview = s.mcp.iter().find(|r| r.name == "preview").unwrap();
+        assert_eq!(preview.why, runner_api::own_mcp::PROJECT_NOT_USED_WHY);
+        assert_eq!(preview.kind, McpScope::Project);
         // Every one ticked: none is the team's or production's to keep off.
         assert!(s.mcp.iter().all(|r| r.on), "{:?}", s.mcp);
         assert_eq!(s.mcp.len(), 5);
@@ -1096,6 +1213,8 @@ mod tests {
                 why: "all 4 tools are marked read only".into(),
                 locked: false,
                 scope: "yours".into(),
+                label: "aws-readonly".into(),
+                kind: McpScope::User,
             },
             McpRow {
                 name: "orders-db".into(),
@@ -1104,6 +1223,8 @@ mod tests {
                 why: "it looks like a database that can change live data".into(),
                 locked: false,
                 scope: "yours".into(),
+                label: "orders-db".into(),
+                kind: McpScope::User,
             },
         ];
         let buf = std::cell::RefCell::new(Vec::new());
