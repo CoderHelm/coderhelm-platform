@@ -77,12 +77,8 @@ fn a_wait_on_a_persons_approval_is_said_once_and_never_alerted() {
     let who = person_wait(Some(&s)).expect("a person must act");
     let st = stall(true, QUIET, "", "", Some(&who), NOW).expect("said on the page");
     assert!(st.person.is_some(), "never an alert, never a retry");
-    assert!(!st.diagnosis.contains("alerted"), "{}", st.diagnosis);
-    assert!(
-        st.diagnosis.contains("1 approval from a person"),
-        "{}",
-        st.diagnosis
-    );
+    assert!(!st.diagnosis.contains("alerted"));
+    assert!(st.diagnosis.contains("1 approval from a person"));
     let kept = st.seen_value(NOW);
     assert!(stall(true, QUIET, &kept, "", Some(&who), "2026-11-25T12:00:00Z").is_none());
 }

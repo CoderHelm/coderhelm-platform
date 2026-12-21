@@ -593,7 +593,7 @@ mod tests {
         assert_eq!(s.file, "web/src/cart.ts");
         let p = s.person_only().expect("a typed hand-off");
         assert_eq!(p.code(), "product_decision");
-        assert!(p.line().contains("`web/src/cart.ts`"), "{}", p.line());
+        assert!(p.line().contains("`web/src/cart.ts`"));
         // Stored and read again: the same question.
         let back = Standing::from_json(&s.to_json()).unwrap();
         assert_eq!(back.person_only(), Some(p));

@@ -632,24 +632,12 @@ mod tests {
             ..Default::default()
         });
         let who = person_wait(Some(&s)).expect("a person");
-        assert!(who.contains("1 approval from a person"), "{who}");
+        assert!(who.contains("1 approval from a person"));
         let st = stall(true, "2026-11-18T12:00:00Z", "", "", Some(&who), now).unwrap();
         assert!(st.person.is_some());
-        assert!(
-            !st.diagnosis.contains("maintainers were alerted"),
-            "{}",
-            st.diagnosis
-        );
-        assert!(
-            st.diagnosis.contains("waits on a person"),
-            "{}",
-            st.diagnosis
-        );
-        assert!(
-            st.diagnosis.contains("1 approval from a person"),
-            "{}",
-            st.diagnosis
-        );
+        assert!(!st.diagnosis.contains("maintainers were alerted"));
+        assert!(st.diagnosis.contains("waits on a person"));
+        assert!(st.diagnosis.contains("1 approval from a person"));
         assert!(false_stall_notes([st.diagnosis.as_str()]).is_empty());
         let kept = st.seen_value(now);
         assert!(kept.ends_with("#person"), "{kept}");
