@@ -203,7 +203,7 @@ pub fn link(server: &str, run_id: &str) -> String {
 }
 
 /// One row of `coderhelm runs`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Row {
     pub run_id: String,
     pub ticket: String,
@@ -468,33 +468,18 @@ pub fn machine_line(status: Option<&Status>, now: i64) -> String {
 }
 
 /// `coderhelm watch`: the machine's state and every run on it, live. On a
-/// terminal it redraws in place until q (or Ctrl-C); otherwise it prints
-/// one line per change.
+/// terminal it redraws in place and each run is picked and acted on with
+/// a key (`crate::watch`); otherwise it prints one line per change.
 pub fn cmd_watch(_args: &[String]) -> i32 {
-    let tty = std::io::stdout().is_terminal();
-    // q, Escape or Ctrl-C leaves (the keyboard is read raw, so q needs no
-    // Enter).
-    let quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if tty {
-        if let Some(mut k) = crate::form::Tty::open() {
-            let q = quit.clone();
-            std::thread::spawn(move || {
-                use crate::form::{Key, Keys};
-                k.begin();
-                loop {
-                    match k.key() {
-                        Ok(Key::Char('q')) | Ok(Key::Char('Q')) | Ok(Key::Esc) | Ok(Key::Quit)
-                        | Err(_) => {
-                            q.store(true, std::sync::atomic::Ordering::SeqCst);
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                k.end();
-            });
-        }
+    if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
+        return crate::watch::run_tty();
     }
+    cmd_watch_plain()
+}
+
+/// `coderhelm watch` for a reader that isn't a terminal: one line per
+/// change, until the reader goes.
+pub fn cmd_watch_plain() -> i32 {
     let mut last = String::new();
     loop {
         let rows = current_rows();
@@ -504,29 +489,15 @@ pub fn cmd_watch(_args: &[String]) -> i32 {
             chrono::Utc::now().timestamp(),
         );
         if now != last {
-            if tty {
-                // Clear the screen and draw again from the top.
-                print!("\x1b[2J\x1b[H{now}");
-                println!("\n(press q to leave; CoderHelm keeps running in the background)");
-            } else {
-                for line in changes(&last, &now) {
-                    if writeln!(std::io::stdout(), "{line}").is_err() {
-                        return 0;
-                    }
+            for line in changes(&last, &now) {
+                if writeln!(std::io::stdout(), "{line}").is_err() {
+                    return 0;
                 }
             }
             let _ = std::io::stdout().flush();
             last = now;
         }
-        for _ in 0..10 {
-            if quit.load(std::sync::atomic::Ordering::SeqCst) {
-                println!(
-                    "\nLeft the watch. CoderHelm keeps running in the background: coderhelm status"
-                );
-                return 0;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
+        std::thread::sleep(Duration::from_secs(2));
     }
 }
 

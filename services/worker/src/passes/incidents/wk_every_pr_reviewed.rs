@@ -34,11 +34,28 @@ fn a_repo_set_to_every_pr_reviews_unlabelled_pull_requests() {
         &json!({"trigger": "every_pr"}),
         None,
         "now",
+        common::review_config::Who {
+            by: "dana@fernway.test",
+            how: common::review_config::How::Person,
+            field: None,
+        },
     )
     .unwrap();
     assert_eq!(view(&saved)["trigger"], "every_pr");
     assert_eq!(Trigger::of(&saved), Trigger::EveryPr);
-    let old = build("T", "acme/web", &json!({}), None, "now").unwrap();
+    let old = build(
+        "T",
+        "acme/web",
+        &json!({}),
+        None,
+        "now",
+        common::review_config::Who {
+            by: "dana@fernway.test",
+            how: common::review_config::How::Person,
+            field: None,
+        },
+    )
+    .unwrap();
     assert_eq!(Trigger::of(&old), Trigger::Label);
 
     for action in ["opened", "reopened", "ready_for_review", "synchronize"] {

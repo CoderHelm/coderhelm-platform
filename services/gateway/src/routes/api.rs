@@ -868,16 +868,7 @@ pub async fn list_runs(
     let mut matched: Vec<run_search::Item> = Vec::new();
     let mut read = 0;
     let mut next: Option<String> = None;
-    let names: Vec<(String, String)> = run_search::LIST_ATTRS
-        .iter()
-        .enumerate()
-        .map(|(i, a)| (format!("#a{i}"), a.to_string()))
-        .collect();
-    let projection = names
-        .iter()
-        .map(|(n, _)| n.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let p = common::dynamo_projection::Projection::of(run_search::LIST_ATTRS.iter().copied());
     loop {
         let budget = run_search::SCAN_BUDGET - read;
         let result = state
@@ -886,8 +877,8 @@ pub async fn list_runs(
             .table_name(&state.config.runs_table_name)
             .key_condition_expression("team_id = :tid")
             .expression_attribute_values(":tid", attr_s(&claims.team_id))
-            .projection_expression(&projection)
-            .set_expression_attribute_names(Some(names.iter().cloned().collect()))
+            .projection_expression(&p.expression)
+            .set_expression_attribute_names(Some(p.names.clone()))
             .scan_index_forward(false) // newest first (ULID sorts lexicographically)
             .limit(budget.min(200) as i32)
             .set_exclusive_start_key(start.take())
@@ -3108,7 +3099,7 @@ pub(crate) async fn retry_message(
     claims: &Claims,
     item: &std::collections::HashMap<String, AttributeValue>,
 ) -> Result<TicketMessage, StatusCode> {
-    retry_message_as(
+    let mut m = retry_message_as(
         state,
         &claims.team_id,
         claims
@@ -3118,7 +3109,12 @@ pub(crate) async fn retry_message(
         common::requester::Requester::member(claims.github_login.as_deref(), &claims.email),
         item,
     )
-    .await
+    .await?;
+    // A person asked: the run routes as the one it follows, resolved again
+    // when only the Jira account was kept, and their own ticket goes to
+    // their Mac.
+    super::local_runs::route_from_record(state, &claims.sub, &mut m, item).await;
+    Ok(m)
 }
 
 /// [`retry_message`] for `team_id`, started for `sender` (who `requester`
@@ -3584,7 +3580,7 @@ pub async fn reset_and_rerun(
         String::new()
     };
 
-    let message = WorkerMessage::Ticket(TicketMessage {
+    let mut ticket = TicketMessage {
         team_id: claims.team_id.clone(),
         installation_id,
         source,
@@ -3614,7 +3610,12 @@ pub async fn reset_and_rerun(
             .unwrap_or_default(),
         voyage_item: common::voyage_run::voyage_item_of(item),
         ..Default::default()
-    });
+    };
+    // Start over routes as the run it replaces: without its assignee the
+    // plan and the code went to the cloud though the assignee's Mac was
+    // ready.
+    super::local_runs::route_from_record(&state, &claims.sub, &mut ticket, item).await;
+    let message = WorkerMessage::Ticket(ticket);
     let body = serde_json::to_string(&message).map_err(|e| {
         error!("Failed to serialize reset message: {e}");
         StatusCode::INTERNAL_SERVER_ERROR

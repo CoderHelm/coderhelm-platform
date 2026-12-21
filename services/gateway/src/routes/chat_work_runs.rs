@@ -412,32 +412,27 @@ pub fn record_with(item: &Item, review: Option<&super::run_checks::RunPrReview>)
     }
 }
 
-/// The attributes a lookup reads for every run (the list's, and a few more).
-fn projection() -> (String, HashMap<String, String>) {
-    let extra = [
-        "updated_at",
-        "prs",
-        "error_message",
-        "stop_kind",
-        common::merge_standing::FIELD,
-        common::run_wait::FIELD_WAITING_ON,
-        super::run_facts::OWN_REVIEW_OPEN,
-        super::run_facts::OWN_REVIEW_ROUNDS,
-    ];
-    let names: HashMap<String, String> = super::run_search::LIST_ATTRS
+/// The attributes a lookup reads for every run: the list's, and a few
+/// more. A name the list already reads may be named here too: the
+/// projection keeps each once (`common::dynamo_projection`).
+pub(super) fn projection_attrs() -> Vec<&'static str> {
+    super::run_search::LIST_ATTRS
         .iter()
-        .chain(extra.iter())
-        .enumerate()
-        .map(|(i, a)| (format!("#a{i}"), a.to_string()))
-        .collect();
-    let mut keys: Vec<&String> = names.keys().collect();
-    keys.sort();
-    let p = keys
-        .iter()
-        .map(|k| k.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    (p, names)
+        .copied()
+        .chain([
+            "updated_at",
+            "prs",
+            "error_message",
+            "stop_kind",
+            common::merge_standing::FIELD,
+            super::run_facts::OWN_REVIEW_OPEN,
+            super::run_facts::OWN_REVIEW_ROUNDS,
+        ])
+        .collect()
+}
+
+fn projection() -> common::dynamo_projection::Projection {
+    common::dynamo_projection::Projection::of(projection_attrs())
 }
 
 /// A DynamoDB failure with its cause (AccessDenied, a missing index), not
@@ -477,7 +472,7 @@ pub(super) async fn matching(
     team_id: &str,
     ask: &RunAsk,
 ) -> Result<Vec<Item>, String> {
-    let (projection, names) = projection();
+    let p = projection();
     let mut items: Vec<Item> = Vec::new();
     let mut start: Option<Item> = None;
     loop {
@@ -487,8 +482,8 @@ pub(super) async fn matching(
             .table_name(&state.config.runs_table_name)
             .key_condition_expression("team_id = :tid")
             .expression_attribute_values(":tid", AttributeValue::S(team_id.to_string()))
-            .projection_expression(&projection)
-            .set_expression_attribute_names(Some(names.clone()))
+            .projection_expression(&p.expression)
+            .set_expression_attribute_names(Some(p.names.clone()))
             .scan_index_forward(false)
             .limit((SCAN - items.len()).min(200) as i32)
             .set_exclusive_start_key(start.take())
@@ -621,7 +616,7 @@ pub fn tally_of(items: &[Item], since: &str, days: u32, capped: bool) -> Tally {
 /// partition is read, newest first, at most [`SCAN`] runs.
 pub async fn tally(state: &AppState, team_id: &str, days: u32) -> Result<Tally, String> {
     let since = (chrono::Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
-    let (projection, names) = projection();
+    let p = projection();
     let mut items: Vec<Item> = Vec::new();
     let mut start: Option<Item> = None;
     let mut capped = false;
@@ -632,8 +627,8 @@ pub async fn tally(state: &AppState, team_id: &str, days: u32) -> Result<Tally, 
             .table_name(&state.config.runs_table_name)
             .key_condition_expression("team_id = :tid")
             .expression_attribute_values(":tid", AttributeValue::S(team_id.to_string()))
-            .projection_expression(&projection)
-            .set_expression_attribute_names(Some(names.clone()))
+            .projection_expression(&p.expression)
+            .set_expression_attribute_names(Some(p.names.clone()))
             .scan_index_forward(false)
             .limit((SCAN - items.len()).min(200) as i32)
             .set_exclusive_start_key(start.take())

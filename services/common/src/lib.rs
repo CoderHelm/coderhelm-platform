@@ -6,6 +6,8 @@ pub mod aws_error;
 pub mod call_clock;
 /// DynamoDB's reserved words, and a check that no expression names one bare.
 pub mod dynamo_names;
+/// DynamoDB projections built with each attribute once, and DynamoDB's check of one.
+pub mod dynamo_projection;
 pub mod identity;
 
 /// A repository's generated agent file: which files shape it, when a push

@@ -265,7 +265,7 @@ impl Terms {
     }
 }
 
-const RUN_ATTRS: &[&str] = &[
+pub(super) const RUN_ATTRS: &[&str] = &[
     "team_id",
     "run_id",
     "status",
@@ -301,8 +301,9 @@ fn match_runs(rows: &[Item], q: &str, limit: usize) -> Vec<Value> {
         .collect()
 }
 
-const REVIEW_ATTRS: &[&str] = &["pk", "sk", "repo", "pr_number", "verdict", "created_at"];
-const LIVE_ATTRS: &[&str] = &["pk", "sk", "pr_title"];
+pub(super) const REVIEW_ATTRS: &[&str] =
+    &["pk", "sk", "repo", "pr_number", "verdict", "created_at"];
+pub(super) const LIVE_ATTRS: &[&str] = &["pk", "sk", "pr_title"];
 
 /// `owner/name` and the PR number from `PREFIX{owner}/{name}#{pr:06}[#…]`.
 fn repo_pr(sk: &str, prefix: &str) -> Option<(String, u64)> {
@@ -361,7 +362,7 @@ fn match_reviews(rows: &[Item], live: &[Item], terms: &Terms, limit: usize) -> V
         .collect()
 }
 
-const RELEASE_ATTRS: &[&str] = &["pk", "sk", "headline", "updated_at"];
+pub(super) const RELEASE_ATTRS: &[&str] = &["pk", "sk", "headline", "updated_at"];
 
 fn match_releases(rows: &[Item], terms: &Terms, limit: usize) -> Vec<Value> {
     let mut hits: Vec<(&str, &str, &Item)> = rows
@@ -388,7 +389,7 @@ fn match_releases(rows: &[Item], terms: &Terms, limit: usize) -> Vec<Value> {
         .collect()
 }
 
-const PLAN_ATTRS: &[&str] = &[
+pub(super) const PLAN_ATTRS: &[&str] = &[
     "pk",
     "sk",
     "plan_id",
@@ -437,16 +438,7 @@ struct DynamoStore<'a> {
 impl Store for DynamoStore<'_> {
     async fn read(&self, read: Read) -> Result<Vec<Item>, StatusCode> {
         let cfg = &self.state.config;
-        let names: HashMap<String, String> = read
-            .attrs
-            .iter()
-            .enumerate()
-            .map(|(i, a)| (format!("#a{i}"), a.to_string()))
-            .collect();
-        let projection = (0..read.attrs.len())
-            .map(|i| format!("#a{i}"))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let p = common::dynamo_projection::Projection::of(read.attrs.iter().copied());
         let mut out: Vec<Item> = Vec::new();
         let mut start: Option<Item> = None;
         loop {
@@ -455,8 +447,8 @@ impl Store for DynamoStore<'_> {
                 .state
                 .dynamo
                 .query()
-                .projection_expression(&projection)
-                .set_expression_attribute_names(Some(names.clone()))
+                .projection_expression(&p.expression)
+                .set_expression_attribute_names(Some(p.names.clone()))
                 .set_exclusive_start_key(start.take());
             query = match read.family {
                 Family::Runs => query

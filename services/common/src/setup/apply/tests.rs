@@ -186,7 +186,19 @@ async fn a_write_changes_only_its_own_setting() {
 #[tokio::test]
 async fn a_reviewer_write_keeps_the_webhooks_and_the_secret() {
     let store = MemoryStore::new(T);
-    let mut item = crate::review_config::build(T, REPO, &json!({}), None, "now").unwrap();
+    let mut item = crate::review_config::build(
+        T,
+        REPO,
+        &json!({}),
+        None,
+        "now",
+        crate::review_config::Who {
+            by: "dana@fernway.test",
+            how: crate::review_config::How::Person,
+            field: None,
+        },
+    )
+    .unwrap();
     item.insert(
         "release_notes_email_webhook_secret".into(),
         AttributeValue::S("shh".into()),
@@ -456,6 +468,7 @@ async fn undo_of_single_items() {
             value: json!(true),
             stored: false,
             row: false,
+            ..Default::default()
         }
     );
     // Everything else stays applied, and the run isn't undone.
@@ -572,15 +585,20 @@ async fn auto_mode_lands_acts_settings_on_their_safe_start() {
     };
     assert_eq!(v("stale_prs.enabled").await, true);
     assert_eq!(v("stale_prs.dry_run").await, true);
-    assert_eq!(v("auto_merge.enabled").await, false);
-    for id in [
-        "tags.auto_tag",
-        "release_notes.enabled",
-        "reminders.enabled",
-        "tests.fix_prs",
-    ] {
-        assert_eq!(v(id).await, false, "{id}");
-    }
+    // On by default: auto-merge (within the repo's rules) and reminders
+    // (they post only where a channel is connected).
+    assert_eq!(v("auto_merge.enabled").await, true);
+    assert_eq!(v("reminders.enabled").await, true);
+    // The repo's own v-tags: notes follow them, and CoderHelm tags only
+    // where no workflow cuts or runs on them.
+    assert_eq!(v("release_notes.enabled").await, true);
+    assert_eq!(
+        v("tags.auto_tag").await,
+        found["tags.auto_tag"].value,
+        "tags follow the detector"
+    );
+    // A team switch that opens pull requests stays an admin's.
+    assert_eq!(v("tests.fix_prs").await, false);
     assert_eq!(res.summary.previews, 1);
     assert!(res.summary.text.starts_with("Turned on"));
     // Every change keeps its evidence for review afterwards.
@@ -613,47 +631,45 @@ async fn a_run_still_analyzing_cant_be_applied() {
 }
 
 #[tokio::test]
-async fn auto_merge_starts_as_a_preview_and_switch_on_is_undoable() {
-    let store = MemoryStore::new(T);
+async fn auto_merge_is_on_with_its_effect_and_a_preview_switch_on_is_undoable() {
     let kv = Memory::new();
     let all = all_repos();
     let mut f = crate::setup::facts::tests::web_app();
     f.merged[0].merged_at = Some(chrono::Utc::now().to_rfc3339());
-    let inferred = HashMap::from([(
-        "auto_merge.enabled",
-        crate::setup::ai::Inferred {
-            value: json!(true),
-            evidence: vec![Evidence::text("Approved pull requests merge as they are")],
-        },
-    )]);
     let recs = plan::recommend(
         &f,
         &crate::setup::facts::detect(&f),
-        &inferred,
+        &HashMap::new(),
         chrono::Utc::now(),
     );
-    assert!(recs["auto_merge.enabled"].evidence[0]
+    // On for every repo, with what it would have merged and the promise
+    // that it never goes past the repo's own rules.
+    let r = &recs["auto_merge.enabled"];
+    assert_eq!(r.value, json!(true));
+    assert!(r.evidence[0]
         .text
-        .contains("would have merged 1 pull requests"));
-    for choice in [Choice::KeepMine, Choice::UseRecommended] {
+        .contains("never bypasses branch protection"));
+    assert!(r.evidence[1].text.contains("pull requests merged here"));
+    for choice in [Choice::KeepMine, Choice::Smart, Choice::UseRecommended] {
         let store = MemoryStore::new(T);
         let run = mk_run(choice, Mode::Auto, &[REPO]);
         runs::put_run(&kv, T, &run, crate::plugins::kv::Expect::Absent)
             .await
             .unwrap();
         plan_repo(&store, &kv, &run, REPO, &recs).await;
-        let (_, results, _) = apply_run(&store, &kv, &run.run_id, None, &all, &admin())
+        apply_run(&store, &kv, &run.run_id, None, &all, &admin())
             .await
             .unwrap();
         let am = registry::get("auto_merge.enabled").unwrap();
         assert_eq!(
             registry::read(&store, am, REPO).await.unwrap().value,
-            false,
+            true,
             "{choice:?}"
         );
-        assert!(results[0].summary.previews >= 1);
     }
-    // One click turns the preview on; undo of that item puts it back.
+    // The stale cleanup still starts as a preview: one click turns it on,
+    // and undo of that item puts it back.
+    let store = MemoryStore::new(T);
     let run = mk_run(Choice::KeepMine, Mode::Auto, &[REPO]);
     runs::put_run(&kv, T, &run, crate::plugins::kv::Expect::Absent)
         .await
@@ -662,58 +678,39 @@ async fn auto_merge_starts_as_a_preview_and_switch_on_is_undoable() {
     apply_run(&store, &kv, &run.run_id, None, &all, &admin())
         .await
         .unwrap();
-    for id in ["auto_merge.enabled", "stale_prs.enabled"] {
-        let c = switch_on(&store, &kv, &run.run_id, REPO, id, &all, &admin())
-            .await
-            .unwrap()
-            .expect("switched on");
-        let (e, v) = registry::switch_on_target(id).unwrap();
-        assert_eq!(c.setting_id, e.id);
-        assert_eq!(registry::read(&store, e, REPO).await.unwrap().value, v);
-    }
-    // Again: nothing to do.
+    let c = switch_on(
+        &store,
+        &kv,
+        &run.run_id,
+        REPO,
+        "stale_prs.enabled",
+        &all,
+        &admin(),
+    )
+    .await
+    .unwrap()
+    .expect("switched on");
+    let (e, v) = registry::switch_on_target("stale_prs.enabled").unwrap();
+    assert_eq!(c.setting_id, e.id);
+    assert_eq!(registry::read(&store, e, REPO).await.unwrap().value, v);
     assert!(switch_on(
         &store,
         &kv,
         &run.run_id,
         REPO,
-        "auto_merge.enabled",
+        "stale_prs.enabled",
         &all,
         &admin()
     )
     .await
     .unwrap()
     .is_none());
-    assert!(switch_on(
-        &store,
-        &kv,
-        &run.run_id,
-        REPO,
-        "reviewer.label",
-        &all,
-        &admin()
-    )
-    .await
-    .is_err());
-    let am = registry::get("auto_merge.enabled").unwrap();
-    let pick = vec![(REPO.to_string(), am.id.to_string())];
+    let pick = vec![(REPO.to_string(), e.id.to_string())];
     let rep = undo(&store, &kv, &run.run_id, Some(&pick), &all, &admin())
         .await
         .unwrap();
     assert_eq!(rep.restored, 1);
-    assert_eq!(registry::read(&store, am, REPO).await.unwrap().value, false);
-    // A guided run applies it only on a person's explicit pick.
-    let store = MemoryStore::new(T);
-    let mut run = mk_run(Choice::KeepMine, Mode::Guided, &[REPO]);
-    run.decisions = vec![ItemDecision {
-        repo: REPO.into(),
-        setting_id: am.id.into(),
-        decision: Decision::Use,
-        value: None,
-    }];
-    let mut doc = plan_repo(&store, &kv, &run, REPO, &recs).await;
-    apply_repo(&store, &kv, &run, &mut doc, &all, &admin()).await;
-    assert_eq!(registry::read(&store, am, REPO).await.unwrap().value, true);
+    assert_eq!(registry::read(&store, e, REPO).await.unwrap().value, true);
 }
 
 // ── Whose value is it ───────────────────────────────────────────────────
@@ -959,14 +956,11 @@ async fn use_recommended_on_kept_settings_is_audited_and_undoable() {
     assert!(s.changed_ids.contains(&label.id.to_string()));
     assert_eq!((s.kept, s.changed), (s.kept_ids.len(), s.changed_ids.len()));
     // The group: the rest at once; a preview is refused.
-    let group = vec![
-        (REPO.to_string(), cool.id.to_string()),
-        (REPO.to_string(), "auto_merge.enabled".to_string()),
-    ];
+    let group = vec![(REPO.to_string(), cool.id.to_string())];
     let (done, skipped) = use_recommended(&store, &kv, &run.run_id, &group, &all, &admin())
         .await
         .unwrap();
-    assert_eq!((done.len(), skipped.len()), (1, 1));
+    assert_eq!((done.len(), skipped.len()), (1, 0));
     assert_eq!(registry::read(&store, cool, REPO).await.unwrap().value, 12);
     // Each change is in the audit stream.
     let events = kv.query(T, "AUDIT#", false, None, None).await.unwrap();

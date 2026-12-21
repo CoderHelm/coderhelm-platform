@@ -1,0 +1,5 @@
+# zz. `zz_a_description_rebuild_that_lost_a_race_tries_the_new_head`
+
+**What happened:** A pull request's description kept a statement its facts had refuted, such as "CI passing" when no recorded check had passed. The description is rebuilt after every push, and the rebuild reads the head before it saves. When a second push landed during that read, the rebuild stopped ("the head moved while the description was built") and saved nothing, so the refuted statement stayed until some later step happened to rebuild the description. The log line for each correction also said `rewritten: false` for a statement that was removed, which read as if nothing had been done.
+
+**The guarantee:** A rebuild that sees the head move while it reads starts again on the new head, a few times at most, so the corrections reach the saved description. A claim that a check passed, with no recorded result showing it, is gone from everything the rebuild saves. Each correction's log line says whether the statement was removed or rewritten.

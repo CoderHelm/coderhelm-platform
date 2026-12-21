@@ -238,32 +238,36 @@ async fn github_ticket(
     // anyway, as Retry on that run does (`common::merged_ticket`).
     let after_merge =
         trigger_gate::github_issue_ended_on_merge(state, &claims.team_id, &ticket_id, repo).await;
-    Ok((
-        TicketMessage {
-            team_id: claims.team_id.clone(),
-            installation_id,
-            source: TicketSource::Github,
-            ticket_id: ticket_id.clone(),
-            title: title.to_string(),
-            body: body.to_string(),
-            repo_owner: owner.to_string(),
-            repo_name: name.to_string(),
-            issue_number: number,
-            sender: claims
-                .github_login
-                .clone()
-                .unwrap_or_else(|| claims.email.clone()),
-            requester: common::requester::Requester::member(
-                claims.github_login.as_deref(),
-                &claims.email,
-            ),
-            image_attachments: vec![],
-            ticket_type: common::messages::ticket_type_of_github(&issue),
-            after_merge,
-            ..Default::default()
-        },
-        ticket_id,
-    ))
+    // The issue's assignees as they are now, as the label's event reads
+    // them; the person's own issue goes to their Mac.
+    let assignee_id =
+        super::local_runs::member_of_github_issue(state, &claims.team_id, &issue).await;
+    let mut message = TicketMessage {
+        team_id: claims.team_id.clone(),
+        installation_id,
+        source: TicketSource::Github,
+        ticket_id: ticket_id.clone(),
+        title: title.to_string(),
+        body: body.to_string(),
+        repo_owner: owner.to_string(),
+        repo_name: name.to_string(),
+        issue_number: number,
+        sender: claims
+            .github_login
+            .clone()
+            .unwrap_or_else(|| claims.email.clone()),
+        requester: common::requester::Requester::member(
+            claims.github_login.as_deref(),
+            &claims.email,
+        ),
+        image_attachments: vec![],
+        ticket_type: common::messages::ticket_type_of_github(&issue),
+        after_merge,
+        assignee_id,
+        ..Default::default()
+    };
+    super::local_runs::own_start(&mut message, &claims.sub);
+    Ok((message, ticket_id))
 }
 
 async fn jira_ticket(
