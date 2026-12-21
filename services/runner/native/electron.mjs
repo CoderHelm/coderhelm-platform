@@ -343,13 +343,14 @@ async function ocrReader() {
  *  email address or a phone number, or couldn't be read, is dropped and named. */
 async function redactAll(out, media, held) {
   const ocr = await ocrReader();
-  const drop = (rel, why) => { rmSync(join(media, rel), { force: true }); out.dropped.push(`${rel}: ${why}`); };
+  const drop = (rel, what, why) => { rmSync(join(media, rel), { force: true }); out.dropped.push(`${what}: ${why}`); };
   const read = async (f) => (ocr.error ? `the OCR couldn't start (${ocr.error})` : hitsIn(await ocr.read(f).catch(() => ''), held));
   for (const sc of out.scenarios) {
-    for (const leg of Object.values(sc.sides)) {
+    for (const [side, leg] of Object.entries(sc.sides)) {
+      const where = `"${sc.criterion}" on the ${side}`;
       for (const a of leg.assertions || []) {
         for (const k of ['desktop', 'desktop_full']) {
-          if (a[k]) { const h = await read(join(media, a[k])); if (h) { drop(a[k], h); a[k] = ''; } }
+          if (a[k]) { const h = await read(join(media, a[k])); if (h) { drop(a[k], `the frame of "${a.says}" (${where})`, h); a[k] = ''; } }
         }
       }
       if (leg.video) {
@@ -361,12 +362,12 @@ async function redactAll(out, media, held) {
         let hit = r.status === 0 ? '' : 'its frames couldn\'t be read';
         for (const f of r.status === 0 ? readdirSync(d).sort() : []) { if (hit) break; hit = await read(join(d, f)); }
         rmSync(d, { recursive: true, force: true });
-        if (hit) { drop(leg.video, hit); leg.video = ''; }
+        if (hit) { drop(leg.video, `the video of ${where}`, hit); leg.video = ''; }
       }
       if (leg.trace) {
         const z = sh(`unzip -p "${join(media, leg.trace)}" | head -c 50000000`, { maxBuffer: 64 * 1024 * 1024 });
         const hit = z.status === 0 ? z.stdout.split('\n').filter((l) => l.length < 20000).map((l) => hitsIn(l, held)).find(Boolean) || '' : 'it couldn\'t be read';
-        if (hit) { drop(leg.trace, hit); leg.trace = ''; }
+        if (hit) { drop(leg.trace, `the trace of ${where}`, hit); leg.trace = ''; }
       }
     }
   }
