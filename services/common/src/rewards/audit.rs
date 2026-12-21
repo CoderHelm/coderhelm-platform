@@ -33,9 +33,9 @@ pub const MIN_JUDGED: u64 = 20;
 pub const WEEKLY_SAMPLE: usize = 10;
 
 /// The judge of work done by the strongest model.
-pub const JUDGE_OF_OPUS: &str = "claude-sonnet-5-5";
+pub const JUDGE_OF_OPUS: &str = "claude-sonnet-5-6";
 /// The judge of work done by any other model.
-pub const JUDGE_OF_OTHERS: &str = "claude-opus-5-5";
+pub const JUDGE_OF_OTHERS: &str = "claude-opus-5-6";
 
 /// The tier a Claude model id belongs to: `opus` (the strongest models),
 /// `sonnet`, `haiku`, or `""` for anything else.

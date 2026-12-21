@@ -706,7 +706,7 @@ pub fn model(bedrock: bool, region: &str, model_id: &str, probe: &ModelProbe) ->
                 detail,
                 "Every run calls this model; none can start until Bedrock allows it.",
                 Fix::text(format!(
-                    "Open Model access in the Bedrock console for {region} and enable the Anthropic models (Claude Opus 5.5 and Claude Sonnet 5.5), then check again."
+                    "Open Model access in the Bedrock console for {region} and enable the Anthropic models (Claude Opus 5.6 and Claude Sonnet 5.6), then check again."
                 ))
                 .url(bedrock_access_url(region)),
             )
@@ -1979,7 +1979,7 @@ async fn team_model(state: &AppState, team_id: &str) -> (Option<String>, String)
     };
     (
         get("api_key"),
-        get("primary_model").unwrap_or_else(|| "claude-sonnet-5-5".to_string()),
+        get("primary_model").unwrap_or_else(|| "claude-sonnet-5-6".to_string()),
     )
 }
 
@@ -2792,7 +2792,7 @@ async fn public_models_now(state: &AppState) -> PublicCheck {
     }
     // Metered like any call, on the install's own setup meter (no team yet).
     let meter = crate::model_call::chat_meter(state, "SETUP");
-    let p = crate::model_call::probe(&state.http, "", &meter, "claude-sonnet-5-5").await;
+    let p = crate::model_call::probe(&state.http, "", &meter, "claude-sonnet-5-6").await;
     *MODEL_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), p.clone()));
     public_models(true, Some(&p))
 }

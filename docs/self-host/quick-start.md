@@ -88,7 +88,7 @@ Bedrock inference profile prefix [eu.]:
   Checking Bedrock in this region...
   PASS  Region eu-west-1 has every service
   FAIL  Claude models enabled in Bedrock
-        What's wrong: Not enabled in eu-west-1: Claude Opus 5.5 (anthropic.claude-opus-5-5), Claude Sonnet 5.5 (anthropic.claude-sonnet-5-5).
+        What's wrong: Not enabled in eu-west-1: Claude Opus 5.6 (anthropic.claude-opus-5-6), Claude Sonnet 5.6 (anthropic.claude-sonnet-5-6).
         Why it matters: Every run calls these models; none can start until Bedrock allows them.
         How to fix: Open Model access, choose Modify model access, tick these models, submit, then check again (it usually takes a minute).
           https://console.aws.amazon.com/bedrock/home?region=eu-west-1#/modelaccess

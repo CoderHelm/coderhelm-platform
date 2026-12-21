@@ -6600,8 +6600,8 @@ pub struct UsageFeature {
 /// One model's share of the month's tokens.
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct UsageModel {
-    /// The model, without a provider prefix or date, such as `claude-opus-5-5`.
-    #[schema(example = "claude-opus-5-5")]
+    /// The model, without a provider prefix or date, such as `claude-opus-5-6`.
+    #[schema(example = "claude-opus-5-6")]
     pub model: String,
     /// All four parts together.
     #[schema(example = 15120400)]

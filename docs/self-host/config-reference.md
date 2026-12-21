@@ -50,9 +50,9 @@ See [Domains](./domains.md).
 
 - **`models.provider`** *`anthropic` or `bedrock`, default `anthropic`*\
   anthropic: each team adds its own key. bedrock: Claude on Bedrock in this account, no keys.
-- **`models.primary`** *string, default `claude-opus-5-5`*\
+- **`models.primary`** *string, default `claude-opus-5-6`*\
   Model for implementation and reviews. A team can choose others in its settings.
-- **`models.light`** *string, default `claude-sonnet-5-5`*\
+- **`models.light`** *string, default `claude-sonnet-5-6`*\
   Model for triage, plan chat and log analysis.
 - **`models.bedrockInferencePrefix`** *string, default `us.`*\
   Bedrock only. `us.`, `eu.`, `apac.`, `global.` or `""` for in-region ids.

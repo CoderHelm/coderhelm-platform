@@ -14,10 +14,10 @@ use super::event::{
 use super::strategies::Strategy;
 use std::collections::HashMap;
 
-/// The model medium tickets and reviews were measured to hold their quality
-/// on (`worker passes/model_route_eval.rs`); the same id the worker's
-/// provider calls `MEASURED_LIGHT_MODEL`.
-pub const MEASURED_LIGHT_MODEL: &str = "claude-sonnet-5-5";
+/// The lighter model medium tickets run on (measured on Sonnet 5.5 in
+/// `worker passes/model_route_eval.rs`, now its successor Sonnet 5.6); the
+/// same id the worker's provider calls `MEASURED_LIGHT_MODEL`.
+pub const MEASURED_LIGHT_MODEL: &str = "claude-sonnet-5-6";
 
 /// No strategy picks a model: the team's settings do. Kept as one switch
 /// so the rule is read in one place and its test names it.
@@ -43,8 +43,8 @@ pub struct TeamModels {
 impl Default for TeamModels {
     fn default() -> Self {
         Self {
-            primary: "claude-sonnet-5-5".into(),
-            heavy: "claude-opus-5-5".into(),
+            primary: "claude-sonnet-5-6".into(),
+            heavy: "claude-opus-5-6".into(),
             heavy_chosen: false,
             review_strongest: false,
         }
@@ -181,7 +181,7 @@ pub fn route_model(agent: &str, t: &TeamModels, work: &str) -> String {
 /// The kinds of work a step is compared within, for the coder family.
 pub const WORK_KINDS: &[&str] = &["small", "medium", "complex"];
 
-/// A model id as people say it: `claude-sonnet-5-5` is "Sonnet 5.5",
+/// A model id as people say it: `claude-sonnet-5-6` is "Sonnet 5.6",
 /// `claude-haiku-4-5-20251001` is "Haiku 4.5". An id of another shape is
 /// shown as it is.
 pub fn model_name(id: &str) -> String {

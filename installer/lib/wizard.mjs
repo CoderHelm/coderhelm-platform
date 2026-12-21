@@ -202,7 +202,7 @@ async function stepModel(ctx, answers) {
   }
   const bedrockPrefix = await answer(ctx, pick(flags, answers, "bedrockPrefix"), "Bedrock inference profile prefix", bedrockPrefixFor(answers.region), (v) => (/^([a-z]{2,6}\.)?$/.test(v) ? null : 'Such as "us.", "eu.", "apac." or empty.'));
   if (bedrockPrefix === BACK) return BACK;
-  const checked = await gate(ctx, async () => [await C.checkRegion(ctx, answers.region, { bedrock: true }), await C.checkBedrock(ctx, answers.region)], { heading: "Checking Bedrock in this region" });
+  const checked = await gate(ctx, async () => [await C.checkRegion(ctx, answers.region, { bedrock: true }), await C.checkBedrock(ctx, answers.region, bedrockPrefix)], { heading: "Checking Bedrock in this region" });
   if (checked === BACK) return BACK;
   return { ...answers, provider, bedrockPrefix };
 }

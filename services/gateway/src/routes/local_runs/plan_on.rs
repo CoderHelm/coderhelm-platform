@@ -339,14 +339,14 @@ async fn mac_online(t: &Tables, team: &str, person: &str) -> Result<bool, String
 /// model asked for. Each empty until known.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 pub struct RunModels {
-    /// The model that wrote the plan, such as `claude-opus-5-5`.
-    #[schema(example = "claude-opus-5-5")]
+    /// The model that wrote the plan, such as `claude-opus-5-6`.
+    #[schema(example = "claude-opus-5-6")]
     pub planned_with: String,
     /// Why the plan ran on another model than the one set, in a sentence.
     #[schema(example = "")]
     pub plan_model_note: String,
     /// The model that wrote the code.
-    #[schema(example = "claude-opus-5-5")]
+    #[schema(example = "claude-opus-5-6")]
     pub coded_with: String,
     /// Why the code ran on another model than the one set.
     #[schema(example = "")]

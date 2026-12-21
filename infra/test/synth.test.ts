@@ -104,7 +104,7 @@ test("hosted prod: the same stacks as before, with its domains, and no web stack
       ),
     );
     assert.ok(evalPolicy.includes("bedrock:InvokeModelWithResponseStream"));
-    for (const m of ["claude-haiku-4-5-20251001-v1:0", "claude-opus-5-5", "claude-sonnet-5-5"]) {
+    for (const m of ["claude-haiku-4-5-20251001-v1:0", "claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-sonnet-5-5"]) {
       assert.ok(evalPolicy.includes(`inference-profile/us.anthropic.${m}`), m);
       assert.ok(evalPolicy.includes(`foundation-model/anthropic.${m}`), m);
     }
@@ -920,7 +920,7 @@ test("a self-host that starts on Anthropic keys may still call Bedrock, and noth
   const u = t["coderhelm-prod-updates"];
   const env = envOf(u, "coderhelm-prod-updater");
   assert.equal(env.WORKER_FUNCTION_NAME, "coderhelm-prod-worker");
-  assert.equal(env.CONFIGURED_MODELS, "claude-opus-5-5,claude-sonnet-5-5");
+  assert.equal(env.CONFIGURED_MODELS, "claude-opus-5-6,claude-sonnet-5-6");
   const up = JSON.stringify(u.findResources("AWS::IAM::Policy"));
   assert.ok(up.includes("ModelCheckThroughWorker"));
   assert.ok(!up.includes("bedrock:"), "the updater itself never calls a model");

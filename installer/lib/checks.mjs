@@ -240,25 +240,43 @@ export async function checkRegion(ctx, region, { bedrock = false } = {}) {
 // ── Bedrock ───────────────────────────────────────────────────────────────
 
 export const BEDROCK_MODELS = [
+  ["anthropic.claude-opus-5-6", "Claude Opus 5.6"],
+  ["anthropic.claude-sonnet-5-6", "Claude Sonnet 5.6"],
+];
+
+/**
+ * Bedrock offers Opus 5.6 and Sonnet 5.6 under the us. and global. inference
+ * profiles only. An install on another prefix calls Opus 5.5 and Sonnet 5.5
+ * in their place (services/common/release_models.json, bedrock_stand_ins),
+ * so its prompts stay in its geography.
+ */
+export const BEDROCK_STAND_INS = [
   ["anthropic.claude-opus-5-5", "Claude Opus 5.5"],
   ["anthropic.claude-sonnet-5-5", "Claude Sonnet 5.5"],
 ];
+export const BEDROCK_NEW_MODEL_PREFIXES = ["us.", "global."];
+
+/** The models an install on `prefix` calls: [Bedrock id, name] of the strong one, then the light one. */
+export function bedrockModels(prefix = "us.") {
+  return BEDROCK_NEW_MODEL_PREFIXES.includes(prefix ?? "") ? BEDROCK_MODELS : BEDROCK_STAND_INS;
+}
 
 export function bedrockConsole(region) {
   return `https://console.aws.amazon.com/bedrock/home?region=${region}#/modelaccess`;
 }
 
-export async function checkBedrock(ctx, region) {
+export async function checkBedrock(ctx, region, prefix = "us.") {
   const title = "Claude models enabled in Bedrock";
   if (ctx.runner.dryRun) return pass("bedrock", title, "dry run");
+  const models = bedrockModels(prefix);
   const missing = [];
-  for (const [id, name] of BEDROCK_MODELS) {
+  for (const [id, name] of models) {
     const a = await aws(ctx, ["bedrock", "get-foundation-model-availability", "--model-id", id], region);
     const ok = !!a && a.authorizationStatus === "AUTHORIZED" && (a.agreementAvailability?.status ?? "AVAILABLE") === "AVAILABLE"
       && (a.entitlementAvailability ?? "AVAILABLE") === "AVAILABLE" && (a.regionAvailability ?? "AVAILABLE") === "AVAILABLE";
     if (!ok) missing.push(`${name} (${id})`);
   }
-  if (!missing.length) return pass("bedrock", title, BEDROCK_MODELS.map((m) => m[1]).join(", "));
+  if (!missing.length) return pass("bedrock", title, models.map((m) => m[1]).join(", "));
   return problem(FAIL, "bedrock", title, {
     what: `Not enabled in ${region}: ${missing.join(", ")}.`,
     why: "Every run calls these models; none can start until Bedrock allows them.",
@@ -374,7 +392,7 @@ export async function checkSesSandbox(ctx, region) {
 
 // ── Model provider ────────────────────────────────────────────────────────
 
-export const TEST_MODEL = "claude-sonnet-5-5";
+export const TEST_MODEL = "claude-sonnet-5-6";
 
 /** A real one-token call with the key. */
 export async function checkAnthropicKey(ctx, key) {
@@ -429,7 +447,8 @@ export async function checkAnthropicKey(ctx, key) {
 export async function checkBedrockCall(ctx, region, prefix = "us.") {
   const title = "Claude answers through Bedrock";
   if (ctx.runner.dryRun) return pass("model_call", title, "dry run");
-  const modelId = `${prefix ?? ""}${BEDROCK_MODELS[1][0]}`;
+  const models = bedrockModels(prefix);
+  const modelId = `${prefix ?? ""}${models[1][0]}`;
   const r = await awsError(ctx, [
     "bedrock-runtime", "converse", "--model-id", modelId,
     "--messages", JSON.stringify([{ role: "user", content: [{ text: "Reply with OK." }] }]),
@@ -440,7 +459,7 @@ export async function checkBedrockCall(ctx, region, prefix = "us.") {
     what: `Bedrock refused a test call to ${modelId}: ${r.error}`,
     why: "Every run makes the same call.",
     fix: /access|denied|not authorized/i.test(r.error)
-      ? { text: `Enable model access for ${BEDROCK_MODELS[1][1]} and ${BEDROCK_MODELS[0][1]} in ${region}, then check again.`, url: bedrockConsole(region) }
+      ? { text: `Enable model access for ${models[1][1]} and ${models[0][1]} in ${region}, then check again.`, url: bedrockConsole(region) }
       : { text: `Check the inference profile prefix ("${prefix}") in models.bedrockInferencePrefix matches the region, then check again.`, url: bedrockConsole(region) },
   });
 }

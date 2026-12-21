@@ -7,8 +7,8 @@
 
 /// A retired id and the id that replaces it.
 const RETIRED: &[(&str, &str)] = &[
-    ("claude-sonnet-4-20250514", "claude-sonnet-5-5"),
-    ("claude-opus-4-20250514", "claude-opus-5-5"),
+    ("claude-sonnet-4-20250514", "claude-sonnet-5-6"),
+    ("claude-opus-4-20250514", "claude-opus-5-6"),
     ("claude-haiku-4-5-20250514", "claude-haiku-4-5"),
 ];
 
@@ -51,6 +51,28 @@ pub struct Manifest {
     /// Haiku 4.5 id).
     #[serde(default)]
     pub bedrock_names: std::collections::BTreeMap<String, String>,
+    /// Models Bedrock offers only under some inference profile prefixes
+    /// (Opus 5.6 and Sonnet 5.6: `us.` and `global.`), and those prefixes.
+    #[serde(default)]
+    pub bedrock_prefixes: std::collections::BTreeMap<String, Vec<String>>,
+    /// The model called in their place on any other prefix.
+    #[serde(default)]
+    pub bedrock_stand_ins: std::collections::BTreeMap<String, String>,
+}
+
+/// The model a Bedrock install on `prefix` calls for `model`: the model
+/// itself where Bedrock offers it under that prefix, else its stand in (a
+/// European install on `eu.` runs Opus 5.5 for Opus 5.6, keeping its
+/// prompts in Europe instead of routing them worldwide).
+pub fn bedrock_model_for_prefix<'a>(model: &'a str, prefix: &str) -> &'a str {
+    let m = manifest();
+    match (
+        m.bedrock_prefixes.get(model),
+        m.bedrock_stand_ins.get(model),
+    ) {
+        (Some(prefixes), Some(stand_in)) if !prefixes.iter().any(|p| p == prefix) => stand_in,
+        _ => model,
+    }
 }
 
 /// This release's manifest.
@@ -185,9 +207,45 @@ mod tests {
 
     #[test]
     fn a_retired_id_runs_as_its_replacement() {
-        assert_eq!(current("claude-sonnet-4-20250514"), "claude-sonnet-5-5");
-        assert_eq!(current("claude-opus-4-20250514"), "claude-opus-5-5");
+        assert_eq!(current("claude-sonnet-4-20250514"), "claude-sonnet-5-6");
+        assert_eq!(current("claude-opus-4-20250514"), "claude-opus-5-6");
         assert!(is_retired("claude-sonnet-4-20250514"));
+    }
+
+    #[test]
+    fn a_model_bedrock_offers_only_in_some_geographies_has_a_stand_in_elsewhere() {
+        assert_eq!(
+            bedrock_model_for_prefix("claude-opus-5-6", "us."),
+            "claude-opus-5-6"
+        );
+        assert_eq!(
+            bedrock_model_for_prefix("claude-opus-5-6", "global."),
+            "claude-opus-5-6"
+        );
+        assert_eq!(
+            bedrock_model_for_prefix("claude-opus-5-6", "eu."),
+            "claude-opus-5-5"
+        );
+        assert_eq!(
+            bedrock_model_for_prefix("claude-sonnet-5-6", "apac."),
+            "claude-sonnet-5-5"
+        );
+        assert_eq!(
+            bedrock_model_for_prefix("claude-sonnet-5-6", ""),
+            "claude-sonnet-5-5"
+        );
+        // A model Bedrock offers everywhere is called as it is.
+        assert_eq!(
+            bedrock_model_for_prefix("claude-opus-5-5", "eu."),
+            "claude-opus-5-5"
+        );
+        // Every stand in is a model a team may pick, offered on every prefix.
+        let m = manifest();
+        for (model, stand_in) in &m.bedrock_stand_ins {
+            assert!(m.bedrock_prefixes.contains_key(model), "{model}");
+            assert!(is_selectable(stand_in), "{stand_in}");
+            assert!(!m.bedrock_prefixes.contains_key(stand_in), "{stand_in}");
+        }
     }
 
     #[test]

@@ -56,7 +56,7 @@ export async function collect(ctx, cfg, state) {
 
   const key = ctx.flags?.anthropicKey ?? process.env.ANTHROPIC_API_KEY;
   add("Claude", bedrock
-    ? [await C.checkBedrock(ctx, cfg.region), await C.checkBedrockCall(ctx, cfg.region, cfg.models?.bedrockInferencePrefix ?? "us.")]
+    ? [await C.checkBedrock(ctx, cfg.region, cfg.models?.bedrockInferencePrefix ?? "us."), await C.checkBedrockCall(ctx, cfg.region, cfg.models?.bedrockInferencePrefix ?? "us.")]
     : [key
         ? await C.checkAnthropicKey(ctx, key)
         : C.problem(C.SKIP, "anthropic_key", "Anthropic API key works", {

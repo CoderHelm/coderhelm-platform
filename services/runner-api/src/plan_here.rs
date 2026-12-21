@@ -315,7 +315,7 @@ pub fn round_model(team: &str, person: &str) -> String {
     }
 }
 
-/// A model's short name for people: `claude-opus-5-5` is "Opus 5.5".
+/// A model's short name for people: `claude-opus-5-6` is "Opus 5.6".
 pub fn short_name(id: &str) -> String {
     let rest = id.trim().strip_prefix("claude-").unwrap_or(id.trim());
     let mut parts = rest.split('-');
@@ -337,8 +337,8 @@ pub fn short_name(id: &str) -> String {
 }
 
 /// The run page's words when a round ran on another model than the one
-/// asked, as "Planned with Sonnet 5.5: your Claude plan doesn't include
-/// Opus 5.5". Empty when it ran on the one asked (or none was asked).
+/// asked, as "Planned with Sonnet 5.6: your Claude plan doesn't include
+/// Opus 5.6". Empty when it ran on the one asked (or none was asked).
 pub fn model_note(asked: &str, used: &str, why: &str) -> String {
     if asked.is_empty() || used.is_empty() || asked == used {
         return String::new();

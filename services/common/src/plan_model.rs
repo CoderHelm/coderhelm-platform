@@ -18,10 +18,10 @@
 
 /// The strongest model a team's key can use today: the planning model when
 /// the team hasn't chosen one.
-pub const BEST: &str = "claude-opus-5-5";
+pub const BEST: &str = "claude-opus-5-6";
 
 /// The last model a plan falls back to.
-const STEADY: &str = "claude-sonnet-5-5";
+const STEADY: &str = "claude-sonnet-5-6";
 
 /// The planning model for a team's saved choice: the saved id (a retired
 /// one as its replacement) when it is one a team may pick, else [`BEST`].
@@ -113,7 +113,7 @@ pub fn local_fallbacks(asked: &str) -> Vec<String> {
 }
 
 /// The run page's words for a plan that moved to `used` because the key
-/// refused `asked`: "Planned with Opus 5.5: the team's key can't use
+/// refused `asked`: "Planned with Opus 5.6: the team's key can't use
 /// Fable 5.1".
 pub fn refused_note(asked: &str, used: &str) -> String {
     use crate::local_runs::api::plan_here::short_name;

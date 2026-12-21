@@ -592,9 +592,9 @@ fn edit_one(ui: &mut Ui, set: &Setting, c: &mut Choices, m: &mut Machine) -> Ans
                 0 => "team".into(),
                 _ => ui.text(
                     "Which model?",
-                    "A model id, like claude-opus-5-5.",
+                    "A model id, like claude-opus-5-6.",
                     if now == "team" {
-                        "claude-opus-5-5"
+                        "claude-opus-5-6"
                     } else {
                         &now
                     },
@@ -602,7 +602,7 @@ fn edit_one(ui: &mut Ui, set: &Setting, c: &mut Choices, m: &mut Machine) -> Ans
                         if choices::model_ok(t) {
                             Ok(t.to_string())
                         } else {
-                            Err("A model is written as its id, like claude-opus-5-5.".into())
+                            Err("A model is written as its id, like claude-opus-5-6.".into())
                         }
                     },
                 )?,

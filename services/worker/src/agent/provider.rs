@@ -128,13 +128,13 @@ impl ModelProvider {
             .get("primary_model")
             .and_then(|v| v.as_s().ok())
             .map(|m| common::model_ids::current(m).to_string())
-            .unwrap_or_else(|| "claude-sonnet-5-5".to_string());
+            .unwrap_or_else(|| "claude-sonnet-5-6".to_string());
         let heavy_saved = item.get("heavy_model").and_then(|v| v.as_s().ok());
         let heavy_model_chosen = heavy_saved.is_some_and(|m| !m.trim().is_empty());
         let heavy_model = heavy_saved
             .filter(|m| !m.trim().is_empty())
             .map(|m| common::model_ids::current(m).to_string())
-            .unwrap_or_else(|| "claude-opus-5-5".to_string());
+            .unwrap_or_else(|| "claude-opus-5-6".to_string());
         let plan_model = common::plan_model::chosen(
             item.get("plan_model")
                 .and_then(|v| v.as_s().ok())
@@ -330,11 +330,14 @@ impl ModelProvider {
     }
 }
 
-/// The model the route below was measured on and held its quality
-/// (`passes/model_route_eval.rs`): medium tickets passed 20/20 on both. Review
-/// writing ran here too until it was counted a judgment step (it decides what
-/// a review holds the merge on); it is back on the strongest model.
-pub const MEASURED_LIGHT_MODEL: &str = "claude-sonnet-5-5";
+/// The lighter model the route below runs on. The route was measured on
+/// Sonnet 5.5 (`passes/model_route_eval.rs`): medium tickets passed 20/20 on
+/// it and on Opus 5.5. It now runs on Sonnet 5.6, the Sonnet that replaced
+/// it at the same price; `route_implement_live` is the measurement to repeat
+/// on it. Review writing ran here too until it was counted a judgment step
+/// (it decides what a review holds the merge on); it is back on the
+/// strongest model.
+pub const MEASURED_LIGHT_MODEL: &str = "claude-sonnet-5-6";
 
 /// Which model writes a team's reviews. `MeasuredLight` (the default, and
 /// what any value but `strongest` reads as) writes them on

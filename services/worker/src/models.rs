@@ -87,7 +87,7 @@ impl Config {
                 .unwrap_or_else(|_| "coderhelm/prod/secrets".to_string()),
             model_id: std::env::var("MODEL_ID").expect("MODEL_ID required"),
             light_model_id: std::env::var("LIGHT_MODEL_ID")
-                .unwrap_or_else(|_| "claude-sonnet-5-5".to_string()),
+                .unwrap_or_else(|_| "claude-sonnet-5-6".to_string()),
             ses_from_address: std::env::var("SES_FROM_ADDRESS")
                 .unwrap_or_else(|_| common::public_urls::default_from_address().to_string()),
             ses_template_prefix: std::env::var("SES_TEMPLATE_PREFIX")
