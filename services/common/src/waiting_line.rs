@@ -147,7 +147,13 @@ fn readiness(i: &Inputs) -> Option<String> {
         || i.standing.is_some_and(|s| {
             matches!(
                 s.code.as_str(),
-                "merged" | "closed" | "draft" | "checks_failing" | "checks_running" | "conflict"
+                "merged"
+                    | "closed"
+                    | "draft"
+                    | "checks_failing"
+                    | "checks_running"
+                    | "conflict"
+                    | "conflict_refused"
             )
         })
     {

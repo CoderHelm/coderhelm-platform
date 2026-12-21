@@ -160,6 +160,8 @@ impl Marks {
     pub const FINDINGS: &'static str = "watch_findings_head";
     pub const DEPLOY: &'static str = "watch_deploy_sha";
     pub const LIMIT: &'static str = "watch_limit_at";
+    /// The head whose refused conflict a person was told of, once.
+    pub const CONFLICT_TOLD: &'static str = "watch_conflict_told";
 
     pub fn of_item(item: &HashMap<String, AttributeValue>) -> Marks {
         let s = |k: &str| {
@@ -433,6 +435,9 @@ pub struct Candidate {
     /// The merges of the pull request CoderHelm refused for good, each
     /// with the three versions it was about (`merge3::Refusals`).
     pub refused: super::merge3::Refusals,
+    /// The person the run's pull request is for: who started the run, when
+    /// the record says ("" otherwise).
+    pub person: String,
 }
 
 impl Candidate {
@@ -498,6 +503,11 @@ pub fn candidate_of(item: &HashMap<String, AttributeValue>) -> Option<Candidate>
         proof_plan: s(common::e2e::proof_routes::FIELD),
         plan: super::plan_continue::of_item(item),
         refused: super::merge3::Refusals::parse(&s(super::merge3::REFUSED_FIELD)),
+        person: ["started_by_login", "requested_by", "created_by"]
+            .iter()
+            .map(|k| s(k))
+            .find(|v| !v.is_empty())
+            .unwrap_or_default(),
     };
     (pr > 0 && c.installation_id > 0 && !c.team_id.is_empty() && !c.run_id.is_empty()).then_some(c)
 }
@@ -767,6 +777,75 @@ pub fn is_working(act: &Act, performed: Performed, status: &str) -> bool {
                 | Act::ProveOwed
         );
     started || common::run_status::IN_FLIGHT.contains(&status)
+}
+
+/// The conflict CoderHelm refused to resolve that still holds the pull
+/// request, for its standing: the pull request conflicts, nothing of
+/// CoderHelm's is working on it, and the refusal stands. It stands when this
+/// look found the refused files unchanged on the moved base (`stands_now`),
+/// or when a conflict round already took this very base (its mark) and the
+/// refusal it kept was made at this head. A branch that moved since is a
+/// new conflict: CoderHelm tries it again. Pure.
+pub fn conflict_refusal(
+    seen: &Seen,
+    marks: &Marks,
+    refused: &super::merge3::Refusals,
+    stands_now: bool,
+    working: bool,
+) -> Option<merge_standing::ConflictRefused> {
+    if !seen.open || seen.merged || !seen.conflict || working || seen.head.is_empty() {
+        return None;
+    }
+    let taken = !seen.base_sha.is_empty() && marks.conflict_base == seen.base_sha;
+    if !stands_now && !taken {
+        return None;
+    }
+    refused
+        .files
+        .iter()
+        .rev()
+        .find(|f| f.head == seen.head)
+        .map(|f| merge_standing::ConflictRefused {
+            path: f.path.clone(),
+            why: f.why.clone(),
+        })
+}
+
+/// What tells the pull request's person of a refused conflict, once per
+/// head: `None` when the round's own question already asked them (a
+/// contested hunk, shown with both versions on the pull request), else the
+/// note. Pure.
+pub fn conflict_note(
+    standing: &Standing,
+    refused: &super::merge3::Refusals,
+    head: &str,
+    person: &str,
+) -> Option<String> {
+    if standing.code != "conflict_refused" {
+        return None;
+    }
+    let asked = refused
+        .files
+        .iter()
+        .any(|f| f.head == head && f.contested.is_some());
+    if asked {
+        return None;
+    }
+    let who = if person.is_empty() || person.contains("[bot]") {
+        String::new()
+    } else {
+        format!("@{person}, ")
+    };
+    let ask = standing
+        .person_only()
+        .map(|p| p.line())
+        .unwrap_or_else(|| "Needs a person to resolve the conflict on the branch".into());
+    Some(format!(
+        "{who}{} {}. {}",
+        standing.text,
+        ask.trim_end_matches('.'),
+        standing.next
+    ))
 }
 
 /// The listed findings of a run that ended become review notes on the pull
@@ -1144,6 +1223,8 @@ async fn standing(
     working: bool,
     // The approval the last look read, when nothing changed since.
     known_approval: Option<bool>,
+    // The conflict CoderHelm refused that still holds the pull request.
+    conflict_refused: Option<merge_standing::ConflictRefused>,
 ) -> (Standing, bool) {
     let cfg =
         super::review_actions::OnApproveConfig::load(state, &c.team_id, &c.owner, &c.repo).await;
@@ -1220,6 +1301,7 @@ async fn standing(
             failing: seen.failing.clone(),
             checks_running: seen.checks_running,
             conflict: seen.conflict,
+            conflict_refused,
             auto_merge: cfg.auto_merge,
             require_human_approval: cfg.require_human_approval,
             human_approved,
@@ -1355,6 +1437,7 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
         act = Act::ProveOwed;
     }
     let mut performed = Performed::NotStarted;
+    let mut stands_now = false;
     if matches!(act, Act::Preview | Act::ProveOwed) {
         performed = perform(state, github, c, &seen, &act).await;
     } else if let Some((field, value)) = act.claim(&seen) {
@@ -1366,6 +1449,7 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
             // is asked.
             info!(run_id = %c.run_id, pr = c.pr, "PR watch: the base moved under a conflict CoderHelm already refused, the refused files unchanged; no round is started");
             act = Act::Nothing;
+            stands_now = true;
         } else {
             performed = perform(state, github, c, &seen, &act).await;
             if performed == Performed::NotStarted {
@@ -1394,6 +1478,7 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
     if kept.is_none() {
         github.record_validators();
     }
+    let refusal = conflict_refusal(&seen, &c.marks, &c.refused, stands_now, working);
     let (s, human_approved) = standing(
         state,
         github,
@@ -1401,8 +1486,26 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
         &seen,
         working,
         kept.as_ref().map(|p| p.human_approved),
+        refusal,
     )
     .await;
+    // A refused conflict waits on a person: they are told once per head.
+    if let Some(note) = conflict_note(&s, &c.refused, &seen.head, &c.person) {
+        if claim(state, c, Marks::CONFLICT_TOLD, &seen.head).await {
+            if let Err(e) = super::conversation::github(
+                github,
+                &c.owner,
+                &c.repo,
+                c.pr,
+                common::conversation::Say::note("conflict-person", note),
+            )
+            .await
+            {
+                warn!(run_id = %c.run_id, error = %e, "PR watch: could not tell the person of the refused conflict");
+                release(state, c, Marks::CONFLICT_TOLD, &seen.head).await;
+            }
+        }
+    }
     let open = seen.open;
     let probe = match kept {
         // Unchanged: the probe stands as it is.
