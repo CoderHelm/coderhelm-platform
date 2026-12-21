@@ -3108,7 +3108,7 @@ pub(crate) async fn retry_message(
     claims: &Claims,
     item: &std::collections::HashMap<String, AttributeValue>,
 ) -> Result<TicketMessage, StatusCode> {
-    retry_message_as(
+    let mut m = retry_message_as(
         state,
         &claims.team_id,
         claims
@@ -3118,7 +3118,12 @@ pub(crate) async fn retry_message(
         common::requester::Requester::member(claims.github_login.as_deref(), &claims.email),
         item,
     )
-    .await
+    .await?;
+    // A person asked: the run routes as the one it follows, resolved again
+    // when only the Jira account was kept, and their own ticket goes to
+    // their Mac.
+    super::local_runs::route_from_record(state, &claims.sub, &mut m, item).await;
+    Ok(m)
 }
 
 /// [`retry_message`] for `team_id`, started for `sender` (who `requester`
@@ -3584,7 +3589,7 @@ pub async fn reset_and_rerun(
         String::new()
     };
 
-    let message = WorkerMessage::Ticket(TicketMessage {
+    let mut ticket = TicketMessage {
         team_id: claims.team_id.clone(),
         installation_id,
         source,
@@ -3614,7 +3619,12 @@ pub async fn reset_and_rerun(
             .unwrap_or_default(),
         voyage_item: common::voyage_run::voyage_item_of(item),
         ..Default::default()
-    });
+    };
+    // Start over routes as the run it replaces: without its assignee the
+    // plan and the code went to the cloud though the assignee's Mac was
+    // ready.
+    super::local_runs::route_from_record(&state, &claims.sub, &mut ticket, item).await;
+    let message = WorkerMessage::Ticket(ticket);
     let body = serde_json::to_string(&message).map_err(|e| {
         error!("Failed to serialize reset message: {e}");
         StatusCode::INTERNAL_SERVER_ERROR
