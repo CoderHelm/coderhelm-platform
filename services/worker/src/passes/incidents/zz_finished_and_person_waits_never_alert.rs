@@ -16,7 +16,7 @@
 //! stands says a person resolves it, and why, and the pull request's
 //! person is told once.
 
-use crate::passes::merge3::{Contested, RefusedMerge, Refusals, Versions};
+use crate::passes::merge3::{Contested, Refusals, RefusedMerge, Versions};
 use crate::passes::own_problems::{false_stall_notes, person_wait, pr_open, stall, STALL_NOTE};
 use crate::passes::pr_watch::{conflict_note, conflict_refusal, Marks, Seen};
 use common::merge_standing::{decide, Facts, Standing};
@@ -78,7 +78,11 @@ fn a_wait_on_a_persons_approval_is_said_once_and_never_alerted() {
     let st = stall(true, QUIET, "", "", Some(&who), NOW).expect("said on the page");
     assert!(st.person.is_some(), "never an alert, never a retry");
     assert!(!st.diagnosis.contains("alerted"), "{}", st.diagnosis);
-    assert!(st.diagnosis.contains("1 approval from a person"), "{}", st.diagnosis);
+    assert!(
+        st.diagnosis.contains("1 approval from a person"),
+        "{}",
+        st.diagnosis
+    );
     let kept = st.seen_value(NOW);
     assert!(stall(true, QUIET, &kept, "", Some(&who), "2026-11-25T12:00:00Z").is_none());
 }
@@ -96,7 +100,12 @@ fn refused(contested: bool) -> Refusals {
             merge_base: "m1".into(),
             why: "both sides changed the same lines with different intent".into(),
             contested: contested.then(|| {
-                Contested::of("apps/web/src/cart.ts", "total += fee\n", "total += tax\n", false)
+                Contested::of(
+                    "apps/web/src/cart.ts",
+                    "total += fee\n",
+                    "total += tax\n",
+                    false,
+                )
             }),
         }],
     }
