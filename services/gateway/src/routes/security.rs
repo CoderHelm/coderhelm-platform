@@ -201,6 +201,28 @@ async fn add_event(state: &AppState, team_id: &str, id: &str, text: &str, link: 
 
 // ── Overview ────────────────────────────────────────────────────────────
 
+/// What the spend line reads of each month's triage rows.
+pub(super) const SPEND_ATTRS: &[&str] = &["sk", "tokens", "packages"];
+/// What the overview reads of each triage row.
+pub(super) const TRIAGE_ATTRS: &[&str] = &["sk", "tokens"];
+/// What the sources table reads of each repository's dependency row.
+pub(super) const DEPS_ATTRS: &[&str] = &[
+    "repo",
+    "count",
+    "ecosystems",
+    "read_at",
+    "updated_at",
+    "inventory_state",
+    "inventory_reason",
+    "unpinned",
+    "dependabot",
+    "dependabot_reason",
+    "osv_error",
+    "osv_synced_at",
+    "problem_dependabot",
+    "problem_osv",
+];
+
 /// The items of one partition whose sort key starts with `prefix`, only the
 /// named attributes.
 async fn query_prefix(
@@ -211,20 +233,18 @@ async fn query_prefix(
 ) -> Result<Vec<Item>, StatusCode> {
     let mut out = vec![];
     let mut start: Option<Item> = None;
-    let names: Vec<String> = (0..attrs.len()).map(|i| format!("#a{i}")).collect();
+    let p = common::dynamo_projection::Projection::of(attrs.iter().copied());
     for _ in 0..20 {
-        let mut q = state
+        let q = state
             .dynamo
             .query()
             .table_name(&state.config.settings_table_name)
             .key_condition_expression("pk = :p AND begins_with(sk, :pfx)")
             .expression_attribute_values(":p", attr_s(pk))
             .expression_attribute_values(":pfx", attr_s(prefix))
-            .projection_expression(names.join(", "))
+            .projection_expression(&p.expression)
+            .set_expression_attribute_names(Some(p.names.clone()))
             .set_exclusive_start_key(start.take());
-        for (n, a) in names.iter().zip(attrs) {
-            q = q.expression_attribute_names(n, *a);
-        }
         let resp = q.send().await.map_err(|e| {
             error!(prefix, error = %e, "security: read failed");
             StatusCode::INTERNAL_SERVER_ERROR
@@ -682,13 +702,7 @@ async fn spend(state: &AppState, team_id: &str, cfg: &SecurityConfig) -> Result<
     let now = chrono::Utc::now();
     let day = now.format("%Y%m%d").to_string();
     let month = now.format("%Y%m").to_string();
-    let triage = query_prefix(
-        state,
-        team_id,
-        &format!("SECTRIAGE#{month}"),
-        &["sk", "tokens", "packages"],
-    )
-    .await?;
+    let triage = query_prefix(state, team_id, &format!("SECTRIAGE#{month}"), SPEND_ATTRS).await?;
     let today = triage
         .iter()
         .find(|i| s(i, "sk") == format!("SECTRIAGE#{day}"));
@@ -772,28 +786,7 @@ pub async fn overview(
         "epss_synced_at": opt(&team_state, "epss_synced_at"),
         "repository_advisories": sec::repo_advisories_source(&s(&team_state, "repository_advisories")),
     });
-    let deps = query_prefix(
-        &state,
-        &claims.team_id,
-        sec::DEPS_PREFIX,
-        &[
-            "repo",
-            "count",
-            "ecosystems",
-            "read_at",
-            "updated_at",
-            "inventory_state",
-            "inventory_reason",
-            "unpinned",
-            "dependabot",
-            "dependabot_reason",
-            "osv_error",
-            "osv_synced_at",
-            "problem_dependabot",
-            "problem_osv",
-        ],
-    )
-    .await?;
+    let deps = query_prefix(&state, &claims.team_id, sec::DEPS_PREFIX, DEPS_ATTRS).await?;
     let rows = source_rows(&team_state, &kev, &findings, &deps);
     // The Dependabot state the banner and the row read: every repository's.
     let dep_row = rows
@@ -993,7 +986,7 @@ pub async fn insights(
     let from = (now - chrono::Duration::days(days))
         .format("%Y%m%d")
         .to_string();
-    let triage = query_prefix(&state, &claims.team_id, "SECTRIAGE#", &["sk", "tokens"]).await?;
+    let triage = query_prefix(&state, &claims.team_id, "SECTRIAGE#", TRIAGE_ATTRS).await?;
     let mut spend: BTreeMap<String, u64> = BTreeMap::new();
     for i in &triage {
         let d = s(i, "sk").trim_start_matches("SECTRIAGE#").to_string();
