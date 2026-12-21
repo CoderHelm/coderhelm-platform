@@ -625,6 +625,13 @@ async fn land(
         .ok_or("the person is no longer a member")?;
     let author = person_identity(&github, &person).await?;
     let committer = bot_identity(&github).await?;
+    // A round across several repositories lands each of them.
+    if !brief.parts.is_empty() {
+        return land_parts(
+            state, t, m, rec, &ticket, &brief, accepted, &github, &person, &author, &committer,
+        )
+        .await;
+    }
     let base = if accepted.base_sha.is_empty() {
         brief.base_sha.clone()
     } else {
@@ -808,6 +815,183 @@ async fn land(
             .await
             .map_err(|e| e.to_string())
         }
+    }
+}
+
+/// The landing of a round across several repositories: each repository's
+/// commits are written again on its base, checked as any landing is, and
+/// its branch moved there, with its own checkpoint (the cloud's
+/// multi-repository step reads it and goes on from the branch). A
+/// repository the machine changed nothing in is left to the cloud's next
+/// step. Then the run goes on in the cloud, which opens one pull request
+/// per repository. Any repository's check failing fails the landing: the
+/// cloud goes on from what landed.
+#[allow(clippy::too_many_arguments)]
+async fn land_parts(
+    state: &WorkerState,
+    t: &Tables,
+    m: &LandMessage,
+    rec: &common::local_runs::store::RunRecord,
+    ticket: &TicketMessage,
+    brief: &Brief,
+    own: Accepted,
+    github: &GitHubClient,
+    person: &super::Member,
+    author: &Identity,
+    committer: &Identity,
+) -> Result<(), String> {
+    use common::local_runs::store::PartUpload;
+    let (team, run_id) = (m.team_id.as_str(), m.run_id.as_str());
+    let landings: Vec<super::multi::Landing> = t
+        .blob(&super::multi::landings_key(team, run_id, m.round))
+        .await?
+        .ok_or("where each repository lands is gone")?;
+    // Each repository's accepted work: the round's own, then each part's.
+    let mut work: Vec<(
+        Accepted,
+        Vec<String>,
+        Vec<common::local_runs::api::upload::GateNote>,
+    )> = vec![(own, m.regenerate.clone(), m.flags.clone())];
+    for p in &brief.parts {
+        if let Some(up) = t
+            .blob::<PartUpload>(&Tables::part_key(team, run_id, m.round, &p.repo))
+            .await?
+        {
+            work.push((up.accepted, up.regenerate, up.flags));
+        }
+    }
+    let label = super::person_label(person);
+    let mut landed: Vec<String> = Vec::new();
+    let mut trusts: Vec<&'static str> = Vec::new();
+    let mut flags: Vec<common::local_runs::api::upload::GateNote> = Vec::new();
+    let usage = crate::models::TokenUsage::default();
+    for (accepted, regen, fl) in work {
+        if accepted.commits.is_empty() {
+            continue;
+        }
+        let Some(l) = landings
+            .iter()
+            .find(|l| l.repo.eq_ignore_ascii_case(&accepted.repo))
+        else {
+            return Err(format!("{} isn't a repository of this run", accepted.repo));
+        };
+        let (owner, name) = l
+            .repo
+            .split_once('/')
+            .ok_or_else(|| format!("`{}` isn't owner/name", l.repo))?;
+        let repo_msg = super::multi::for_repo(ticket, owner, name, &l.base_branch);
+        let sha = rebuild(
+            github,
+            owner,
+            name,
+            &accepted.base_sha,
+            &accepted.commits,
+            author,
+            committer,
+        )
+        .await?;
+        let hidden = format!("local/{run_id}");
+        github
+            .set_hidden_ref(owner, name, &hidden, &sha)
+            .await
+            .map_err(|e| format!("the hidden ref in {} wasn't written ({e})", l.repo))?;
+        let changed = touched(&accepted.commits);
+        let (sha, lock_note) =
+            regenerate(state, github, &repo_msg, run_id, &sha, &changed, &regen).await;
+        let _ = github.set_hidden_ref(owner, name, &hidden, &sha).await;
+        let (verdict, _output) = check(state, github, &repo_msg, run_id, &sha, changed).await;
+        let trust = trust_of(&verdict).map_err(|why| format!("{}: {why}", l.repo))?;
+        point_branch(github, owner, name, &l.branch, &sha).await?;
+        crate::passes::save_repo_checkpoint(
+            state,
+            team,
+            run_id,
+            owner,
+            name,
+            "implement",
+            &l.branch,
+            &usage,
+        )
+        .await;
+        if !lock_note.is_empty() {
+            crate::passes::add_progress_note(
+                state,
+                team,
+                run_id,
+                &format!("Lockfiles in {}: {lock_note}", l.repo),
+            )
+            .await;
+        }
+        trusts.push(trust);
+        flags.extend(fl);
+        landed.push(l.repo.clone());
+    }
+    if landed.is_empty() {
+        return Err("the machine changed nothing in any of the run's repositories".into());
+    }
+    let trust = if trusts.contains(&MACHINE_ONLY) {
+        MACHINE_ONLY
+    } else {
+        VERIFIED
+    };
+    let gate_json = serde_json::to_string(&flags).unwrap_or_default();
+    t.set_route(
+        team,
+        run_id,
+        Executor::Local,
+        rec.route_reason.unwrap_or(RouteReason::AssigneeRunner),
+        Some(LocalState::Pushed),
+    )
+    .await?;
+    t.set_run(
+        team,
+        run_id,
+        &[
+            ("local_state", s(state_str(LocalState::Pushed))),
+            ("local_trust", s(trust)),
+            ("local_gate", s(&gate_json)),
+            (
+                "local_merge_hold",
+                aws_sdk_dynamodb::types::AttributeValue::Bool(!flags.is_empty()),
+            ),
+            (
+                "local_landed",
+                aws_sdk_dynamodb::types::AttributeValue::Bool(true),
+            ),
+            ("local_written_by", s(&label)),
+            ("local_landed_at", n(now())),
+        ],
+    )
+    .await?;
+    super::notice(
+        state,
+        team,
+        &person.user_id,
+        Moment::PrReady,
+        "finished",
+        &ticket.ticket_id,
+        run_id,
+        m.round,
+        m.epoch,
+    )
+    .await;
+    let note = format!(
+        "{label}'s machine finished the work in {}; CoderHelm checked each again and opens one pull request per repository.",
+        super::multi::names(&landed)
+    );
+    crate::passes::add_progress_note(state, team, run_id, &note).await;
+    match crate::passes::send_next_step(
+        state,
+        ticket,
+        run_id,
+        "The work from the machine is checked in each repository",
+        crate::passes::run_guard::NextStep::Work,
+        5,
+    )
+    .await
+    {
+        crate::passes::Handoff::Continued => Ok(()),
+        crate::passes::Handoff::Stopped(why) => Err(format!("the run couldn't go on ({why})")),
     }
 }
 

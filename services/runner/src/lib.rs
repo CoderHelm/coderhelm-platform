@@ -33,6 +33,7 @@ pub mod onpath;
 pub mod outbox;
 pub mod own_evidence;
 pub mod own_mcp;
+pub mod parts;
 pub mod permission;
 pub mod plan_space;
 pub mod preflight;

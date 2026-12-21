@@ -258,6 +258,65 @@ pub struct Brief {
     /// A plan round's planner instructions (`RoundKind::Plan` only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_prompt: Option<crate::plan_here::PlanPrompt>,
+    /// A run across several repositories: the other repositories of the
+    /// round, each in its own copy beside `repo`'s (one folder per
+    /// repository under the run's folder), each uploaded on its own and
+    /// opened as its own pull request. Empty: the round is `repo` alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<RepoPart>,
+}
+
+/// One more repository of a round across several ([`Brief::parts`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RepoPart {
+    /// `owner/name`.
+    pub repo: String,
+    pub base_branch: String,
+    /// The commit its copy starts from.
+    pub base_sha: String,
+    /// The plan's tasks in this repository.
+    #[serde(default)]
+    pub plan: Vec<PlanTask>,
+    /// The files the round may change here; empty: this part's plan files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope: Vec<String>,
+    /// This repository's own check commands.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
+}
+
+impl Brief {
+    /// Every repository the round works in: `repo` first, then the parts.
+    pub fn repos(&self) -> Vec<String> {
+        std::iter::once(self.repo.clone())
+            .chain(self.parts.iter().map(|p| p.repo.clone()))
+            .collect()
+    }
+
+    /// The part for `repo` (any case), when the round has one.
+    pub fn part(&self, repo: &str) -> Option<&RepoPart> {
+        self.parts
+            .iter()
+            .find(|p| p.repo.eq_ignore_ascii_case(repo))
+    }
+}
+
+/// The folder of `repo`'s copy under a round's folder, when the round
+/// spans several repositories: its name, or `owner-name` when two of the
+/// round's repositories share a name.
+pub fn part_folder(repos: &[String], repo: &str) -> String {
+    let name = repo.rsplit('/').next().unwrap_or(repo);
+    let shared = repos
+        .iter()
+        .filter(|r| r.rsplit('/').next().unwrap_or(r).eq_ignore_ascii_case(name))
+        .count()
+        > 1;
+    if shared {
+        repo.replace('/', "-")
+    } else {
+        name.to_string()
+    }
 }
 
 /// The answer to [`ClaimRequest`]: the lease and what to work from.
@@ -272,6 +331,10 @@ pub struct Claimed {
     pub run_token: String,
     pub clone: CloneGrant,
     pub brief: Brief,
+    /// A round across several repositories: one clone credential per part
+    /// ([`Brief::parts`], in its order).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub part_clones: Vec<CloneGrant>,
 }
 
 /// How a round ended on the machine.

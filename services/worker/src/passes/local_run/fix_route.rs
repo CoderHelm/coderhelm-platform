@@ -638,6 +638,7 @@ async fn brief_for(
         // choice for the machine that claims it.
         my_db: None,
         plan_prompt: None,
+        parts: Vec::new(),
     })
 }
 

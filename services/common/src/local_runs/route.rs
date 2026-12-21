@@ -141,6 +141,105 @@ pub fn takes_repo(m: &Machine, repo: &str) -> bool {
         || (m.ready_repos.is_empty() && !m.unready_repos.iter().any(|r| r == repo))
 }
 
+/// The first runner that works a round across several repositories (one
+/// copy each, `Brief::parts`).
+pub const PARTS_RUNNER: &str = "0.1.12";
+
+/// Where a run across several repositories codes: the assignee's machine
+/// only when one machine is ready now for every repository the run works
+/// in (the run's own first, in `repos`), else the cloud. A run across
+/// several repositories never waits for a machine: it goes to the cloud
+/// at once, and the second value names the repository the machine isn't
+/// ready for (empty when the reason isn't one repository's). `can_read`
+/// says whether the assignee's GitHub access reads a repository.
+pub fn decide_parts(
+    i: &Input<'_>,
+    repos: &[String],
+    can_read: &dyn Fn(&str) -> bool,
+) -> (Decision, String) {
+    use WhereWhy as W;
+    let Some(first) = repos.first() else {
+        return (decide(i), String::new());
+    };
+    let own = decide(&Input {
+        repo: first,
+        assignee: i.assignee.clone().map(|mut a| {
+            a.can_read = a.can_read && can_read(first);
+            a
+        }),
+        ..i.clone()
+    });
+    let repo_why = |w: W| {
+        matches!(
+            w,
+            W::RepoNotPicked | W::NoRepoAccess | W::TeamCloudRepo | W::MachineNotReady
+        )
+    };
+    if own.executor != Executor::Local {
+        let blocked = if repo_why(own.why) {
+            first.clone()
+        } else {
+            String::new()
+        };
+        return (own, blocked);
+    }
+    let Some(device) = own.device.clone() else {
+        // No machine is ready now: the cloud, said as why (asleep, busy,
+        // paused, not ready).
+        let reason = if own.why == W::MachineNotReady {
+            RouteReason::RunnerNotReady
+        } else {
+            RouteReason::AssigneeOfflineWaited
+        };
+        return (Decision::cloud(reason, own.why), String::new());
+    };
+    let Some(m) = i.machines.iter().find(|m| m.device_id == device) else {
+        return (
+            Decision::cloud(RouteReason::RunnerNotReady, W::MachineNotReady),
+            String::new(),
+        );
+    };
+    let policy = match i.policy {
+        Some(p) => p,
+        None => {
+            return (
+                Decision::cloud(RouteReason::LocalRunsOff, W::LocalRunsOff),
+                String::new(),
+            )
+        }
+    };
+    // A runner before rounds across repositories would work in one copy.
+    if !runner_api::at_least(&m.runner_version, PARTS_RUNNER) {
+        return (
+            Decision::cloud(RouteReason::RunnerNotReady, W::MachineNotReady),
+            String::new(),
+        );
+    }
+    let local_asked = i.over == Some(Override::Local) && i.override_by_assignee;
+    for repo in &repos[1..] {
+        let low = repo.to_ascii_lowercase();
+        let why = if !policy.repo_allowed(repo) {
+            Some((RouteReason::PolicyDenied, W::TeamCloudRepo))
+        } else if !can_read(repo) {
+            Some((RouteReason::PolicyDenied, W::NoRepoAccess))
+        } else if !local_asked
+            && i.settings.is_some_and(|s| {
+                !s.repos.is_empty() && !s.repos.iter().any(|r| r.eq_ignore_ascii_case(repo))
+            })
+        {
+            Some((RouteReason::NoRunner, W::RepoNotPicked))
+        } else if !ready_for(m, &low, policy, i.now) {
+            Some((RouteReason::RunnerNotReady, W::MachineNotReady))
+        } else {
+            None
+        };
+        if let Some((reason, why)) = why {
+            return (Decision::cloud(reason, why), repo.clone());
+        }
+    }
+    (own, String::new())
+}
+
 /// A machine that is online but reports a problem for this repository.
 fn reports_problem(m: &Machine, repo: &str, policy: &LocalRunsPolicy, now: i64) -> bool {
     let repo = repo.to_ascii_lowercase();
@@ -486,6 +585,92 @@ mod tests {
             now: NOW,
             ..Default::default()
         }
+    }
+
+    fn both(ms: &[Machine]) -> Vec<Machine> {
+        ms.iter()
+            .cloned()
+            .map(|mut m| {
+                m.ready_repos.push("larkspur/payments".into());
+                m.runner_version = PARTS_RUNNER.into();
+                m
+            })
+            .collect()
+    }
+
+    fn two() -> Vec<String> {
+        vec!["Larkspur/Checkout".into(), "larkspur/payments".into()]
+    }
+
+    #[test]
+    fn a_run_across_repositories_goes_to_the_machine_ready_for_all_of_them() {
+        let p = policy();
+        let mut s = settings();
+        s.repos.push("larkspur/payments".into());
+        let ms = both(&[machine("mbp", 5)]);
+        let (d, blocked) = decide_parts(&input(&p, &s, &ms), &two(), &|_| true);
+        assert_eq!(d.executor, Executor::Local);
+        assert_eq!(d.device.as_deref(), Some("mbp"));
+        assert_eq!(blocked, "");
+    }
+
+    #[test]
+    fn a_repository_the_machine_isnt_ready_for_sends_the_run_to_the_cloud_and_is_named() {
+        let p = policy();
+        let mut s = settings();
+        // Not picked on the machine.
+        let ms = both(&[machine("mbp", 5)]);
+        let (d, blocked) = decide_parts(&input(&p, &s, &ms), &two(), &|_| true);
+        assert_eq!(d.executor, Executor::Cloud);
+        assert_eq!(d.why, W::RepoNotPicked);
+        assert_eq!(blocked, "larkspur/payments");
+        // Picked, but its clone isn't ready there.
+        s.repos.push("larkspur/payments".into());
+        let mut m = machine("mbp", 5);
+        m.runner_version = PARTS_RUNNER.into();
+        m.unready_repos.push("larkspur/payments".into());
+        let ms = [m];
+        let (d, blocked) = decide_parts(&input(&p, &s, &ms), &two(), &|_| true);
+        assert_eq!((d.executor, d.why), (Executor::Cloud, W::MachineNotReady));
+        assert_eq!(blocked, "larkspur/payments");
+        // Their GitHub access can't read it.
+        let ms = both(&[machine("mbp", 5)]);
+        let (d, blocked) = decide_parts(&input(&p, &s, &ms), &two(), &|r| !r.ends_with("payments"));
+        assert_eq!((d.executor, d.why), (Executor::Cloud, W::NoRepoAccess));
+        assert_eq!(blocked, "larkspur/payments");
+    }
+
+    #[test]
+    fn a_runner_before_rounds_across_repositories_never_takes_one() {
+        let p = policy();
+        let mut s = settings();
+        s.repos.push("larkspur/payments".into());
+        let mut ms = both(&[machine("mbp", 5)]);
+        ms[0].runner_version = "0.1.10".into();
+        let (d, blocked) = decide_parts(&input(&p, &s, &ms), &two(), &|_| true);
+        assert_eq!((d.executor, d.why), (Executor::Cloud, W::MachineNotReady));
+        assert_eq!(blocked, "");
+    }
+
+    #[test]
+    fn a_run_across_repositories_never_waits_for_a_machine() {
+        let p = policy();
+        let mut s = settings();
+        s.repos.push("larkspur/payments".into());
+        let ms = both(&[machine("mbp", 600)]);
+        let (d, blocked) = decide_parts(&input(&p, &s, &ms), &two(), &|_| true);
+        assert_eq!(d.executor, Executor::Cloud);
+        assert_eq!(d.why, W::MachineOffline);
+        assert_eq!(blocked, "");
+        // The run's own repository not picked: it is the one named.
+        let s = PersonSettings {
+            repos: vec!["larkspur/payments".into()],
+            ..settings()
+        };
+        let ms = both(&[machine("mbp", 5)]);
+        let (d, blocked) = decide_parts(&input(&p, &s, &ms), &two(), &|_| true);
+        assert_eq!((d.executor, d.why), (Executor::Cloud, W::RepoNotPicked));
+        assert_eq!(blocked, "Larkspur/Checkout");
     }
 
     #[test]
