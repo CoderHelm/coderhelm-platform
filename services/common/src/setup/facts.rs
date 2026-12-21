@@ -331,6 +331,44 @@ pub fn deploy_workflows(f: &RepoFacts) -> Vec<String> {
         .collect()
 }
 
+/// How a workflow uses tags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagUse {
+    /// It creates tags or releases itself.
+    Cuts,
+    /// It runs when a tag is pushed or a release is published.
+    RunsOn,
+}
+
+/// The first workflow that cuts the repo's tags, else the first that runs
+/// on a new tag or release.
+pub fn tag_workflows(f: &RepoFacts) -> Option<(String, TagUse)> {
+    const CUTS: &[&str] = &[
+        "git tag ",
+        "git push --tags",
+        "gh release create",
+        "release-please",
+        "semantic-release",
+        "changesets/action",
+        "softprops/action-gh-release",
+        "actions/create-release",
+        "ncipollo/release-action",
+        "goreleaser",
+    ];
+    let cuts = f.workflows.iter().find(|(_, text)| {
+        let t = text.to_lowercase();
+        CUTS.iter().any(|c| t.contains(c))
+    });
+    if let Some((p, _)) = cuts {
+        return Some((p.clone(), TagUse::Cuts));
+    }
+    let runs_on = regex::Regex::new(r"(?m)^\s*(tags|tags-ignore)\s*:|^\s*release\s*:").ok()?;
+    f.workflows
+        .iter()
+        .find(|(_, text)| runs_on.is_match(text))
+        .map(|(p, _)| (p.clone(), TagUse::RunsOn))
+}
+
 /// The tag style the repo's own tags use, when most of them agree.
 pub fn tag_style(tags: &[String]) -> Option<(&'static str, String, String)> {
     let semver = regex::Regex::new(r"^([A-Za-z\-_/]*)\d+\.\d+\.\d+").ok()?;
@@ -501,7 +539,43 @@ pub fn detect(f: &RepoFacts) -> HashMap<&'static str, Found> {
         );
     }
 
-    // Release tags in the repo's own style.
+    // Release tags in the repo's own style. Notes follow the tags; CoderHelm
+    // cuts tags itself only where no workflow already cuts them or deploys
+    // on them (a tag from CoderHelm would start that deploy).
+    if let Some((_, _, why)) = tag_style(&f.tags) {
+        out.insert(
+            "release_notes.enabled",
+            found(
+                json!(true),
+                vec![Evidence::text(format!(
+                    "{why}: each release tag gets its notes"
+                ))],
+            ),
+        );
+        let tag = match tag_workflows(f) {
+            Some((p, TagUse::Cuts)) => found(
+                json!(false),
+                vec![f.evidence_file(
+                    format!("Workflow {p} already cuts this repo's release tags"),
+                    &p,
+                )],
+            ),
+            Some((p, TagUse::RunsOn)) => found(
+                json!(false),
+                vec![f.evidence_file(
+                    format!("Workflow {p} runs on every new tag, so a tag from CoderHelm would start it"),
+                    &p,
+                )],
+            ),
+            None => found(
+                json!(true),
+                vec![Evidence::text(format!(
+                    "{why}, and no workflow cuts tags or runs on them"
+                ))],
+            ),
+        };
+        out.insert("tags.auto_tag", tag);
+    }
     if let Some((mode, prefix, why)) = tag_style(&f.tags) {
         out.insert(
             "tags.tag_mode",

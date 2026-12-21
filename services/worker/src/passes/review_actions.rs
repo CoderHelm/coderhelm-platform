@@ -1,11 +1,14 @@
 //! Post-approval actions for the reviewer agent: merge → tag → health-guard.
 //!
-//! Everything here is OFF by default and gated behind explicit per-repo config.
-//! The safety model is deliberately conservative:
-//!   - `auto_merge` only runs on a bot APPROVE verdict.
-//!   - `require_human_approval` (default TRUE) is a two-key rule: even with
-//!     auto-merge on, a human must also have approved the PR. This is what keeps
-//!     an LLM verdict from being sufficient to merge to a live branch on its own.
+//! Per-repo config; `auto_merge` and `retarget_stacked` follow CoderHelm's
+//! default until someone chooses (`common::review_config::FOLLOWS_DEFAULT`).
+//! The safety model:
+//!   - `auto_merge` only runs on a bot APPROVE verdict, and never past the
+//!     repo's own rules: required reviews and every check.
+//!   - `require_human_approval` (default TRUE) is a two-key rule for people's
+//!     pull requests: a human must also have approved. CoderHelm's own pull
+//!     requests wait for a person exactly when the branch's rules require a
+//!     review (`await_merge::needs_person`).
 //!   - the merge is SHA-guarded — GitHub 409s (→ no-op) if a commit landed after
 //!     the review, so unreviewed code can never be merged.
 //!   - after a merge, the health guard watches CI on the base branch (and, when
@@ -64,7 +67,8 @@ pub struct OnApproveConfig {
 impl Default for OnApproveConfig {
     fn default() -> Self {
         Self {
-            auto_merge: false,
+            // CoderHelm's default for a repo nobody configured.
+            auto_merge: common::review_config::auto_merge(None),
             merge_method: "squash".to_string(),
             require_human_approval: true,
             auto_tag: false,
@@ -75,7 +79,9 @@ impl Default for OnApproveConfig {
             deploy_label: String::new(),
             review_label: "ch-review".to_string(),
             review_every_pr: false,
-            retarget_stacked: false,
+            retarget_stacked: common::review_config::view(&Default::default())["retarget_stacked"]
+                .as_bool()
+                .unwrap_or(false),
         }
     }
 }
@@ -160,7 +166,7 @@ impl OnApproveConfig {
             .filter(|s| !s.is_empty())
             .unwrap_or(d.review_label);
         Ok(Self {
-            auto_merge: get_bool("auto_merge", d.auto_merge),
+            auto_merge: common::review_config::auto_merge(Some(&item)),
             merge_method,
             require_human_approval: get_bool("require_human_approval", d.require_human_approval),
             auto_tag: get_bool("auto_tag", d.auto_tag),
@@ -172,7 +178,9 @@ impl OnApproveConfig {
             review_label,
             review_every_pr: common::review_config::Trigger::of(&item)
                 == common::review_config::Trigger::EveryPr,
-            retarget_stacked: get_bool("retarget_stacked", d.retarget_stacked),
+            retarget_stacked: common::review_config::view(&item)["retarget_stacked"]
+                .as_bool()
+                .unwrap_or(d.retarget_stacked),
         })
     }
 }
@@ -1543,18 +1551,13 @@ mod tests {
     }
 
     #[test]
-    fn bot_pr_forces_human_even_when_config_off() {
-        // review_pr computes require_human = cfg.require_human_approval || self_authored.
-        // So a bot PR (self_authored) forces require_human=true even if config is off:
-        let require_human = false || true; // config off, but self-authored
-        assert!(!should_merge(true, require_human, true, false)); // no human → blocked
-        assert!(should_merge(true, require_human, true, true)); // human approved → ok
-    }
-
-    #[test]
-    fn defaults_are_all_safe() {
+    fn defaults_merge_within_the_repos_rules_and_people_still_approve() {
+        // Auto-merge is on by default (`review_config::FOLLOWS_DEFAULT`);
+        // tags and the health check stay off, and a person's pull request
+        // still waits for a person (`await_merge::needs_person`).
         let d = OnApproveConfig::default();
-        assert!(!d.auto_merge);
+        assert!(d.auto_merge);
+        assert!(d.retarget_stacked);
         assert!(!d.auto_tag);
         assert!(!d.health_check);
         assert!(d.require_human_approval);
@@ -1563,8 +1566,16 @@ mod tests {
             d.auto_merge,
             d.require_human_approval,
             true,
+            false
+        ));
+        assert!(should_merge(
+            d.auto_merge,
+            d.require_human_approval,
+            true,
             true
         ));
+        // Never without CoderHelm's own approval.
+        assert!(!should_merge(d.auto_merge, false, false, true));
     }
 
     #[test]

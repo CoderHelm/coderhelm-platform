@@ -157,11 +157,7 @@ async fn load_reminder_configs(state: &WorkerState) -> Vec<RepoReminder> {
     let mut out = vec![];
     for cfg in super::review_configs::all(state, "review-reminder").await {
         let item = &cfg.item;
-        let on = item
-            .get("reminders_enabled")
-            .and_then(|v| v.as_bool().ok())
-            .copied()
-            .unwrap_or(false);
+        let on = common::review_config::reminders_on(Some(item));
         if !on || !store::any_set(item) {
             continue;
         }
