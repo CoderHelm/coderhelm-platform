@@ -257,7 +257,7 @@ pub fn summary(st: &State, run_url: &str) -> String {
         out.push_str("\n\n");
         for (i, c) in st.criteria.iter().enumerate() {
             out.push_str(&format!(
-                "{}. {} {}\n",
+                "{}. {}. {}\n",
                 i + 1,
                 c.criterion.trim().trim_end_matches('.'),
                 verdict_words(&c.verdict(), &st.base_ref)

@@ -423,6 +423,11 @@ fn the_check_is_neutral_by_default_red_only_when_required_and_says_what_wasnt_ve
     let body = present::check_body(&st, "https://app.coderhelm.example/runs/detail?id=r1");
     assert_eq!(body["name"], CHECK_NAME);
     let summary = body["output"]["summary"].as_str().unwrap();
+    // Written out for a look at how GitHub shows the check, when asked.
+    if let Ok(p) = std::env::var("UI_PROOF_CHECK_OUT") {
+        let title = body["output"]["title"].as_str().unwrap_or("");
+        std::fs::write(p, format!("{title}\n{summary}")).unwrap();
+    }
     assert!(summary.contains("**Not verified:**"));
     assert!(summary.contains("mail job"), "{summary}");
     assert!(summary.contains("UI proof required"));
