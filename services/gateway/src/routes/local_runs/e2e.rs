@@ -3649,28 +3649,23 @@ async fn label_cancel_retry_keeps_the_assignee_and_offers_the_plan_to_her_mac() 
     //    as the worker's `create_run_record` writes it.
     let t = w.jira_label_event(TICKET, "Priya Raman").await;
     assert_eq!(t.assignee_id.as_deref(), Some(USER));
-    let mut sets: Vec<(&str, A)> = common::local_runs::route::carried_fields(&t)
+    // Seeded as the stand-in's own item (a test fixture, not a run start).
+    let mut item: Vec<(&str, Value)> = common::local_runs::route::carried_fields(&t)
         .into_iter()
-        .map(|(k, v)| (k, s_attr(&v)))
+        .map(|(k, v)| (k, json!(v)))
         .collect();
-    sets.push(("ticket_source", s_attr("jira")));
-    sets.push(("ticket_id", s_attr(TICKET)));
-    sets.push(("title", s_attr(&t.title)));
-    sets.push(("ticket_body", s_attr(&t.body)));
-    sets.push(("repo", s_attr(REPO)));
-    sets.push(("installation_id", A::N(INSTALLATION.to_string())));
-    let mut put = w
-        .state
-        .dynamo
-        .put_item()
-        .table_name(&w.state.config.runs_table_name)
-        .item("team_id", s_attr(TEAM))
-        .item("run_id", s_attr(&w.run_id))
-        .item("status", s_attr("running"));
-    for (k, v) in sets {
-        put = put.item(k, v);
-    }
-    put.send().await.expect("the run's record is written");
+    item.extend([
+        ("team_id", json!(TEAM)),
+        ("run_id", json!(w.run_id)),
+        ("status", json!("running")),
+        ("ticket_source", json!("jira")),
+        ("ticket_id", json!(TICKET)),
+        ("title", json!(t.title)),
+        ("ticket_body", json!(t.body)),
+        ("repo", json!(REPO)),
+        ("installation_id", json!(INSTALLATION)),
+    ]);
+    w.f.store.put("runs", &item);
     assert_eq!(w.run_text(FIELD_ASSIGNEE).await, USER);
     assert_eq!(w.run_text(FIELD_ASSIGNEE_ACCOUNT).await, PRIYA_JIRA);
 
