@@ -205,7 +205,7 @@ pub fn gather(cfg: &home::Config, auth: AuthKind, keep_awake: bool) -> Seen {
     let uid = unsafe { libc::getuid() };
     let login_item_off = if mac && unit::plist_path().is_file() {
         let (off, why) = login_item_from(unknown::probe_args(
-            "/bin/launchctl",
+            &crate::unit::launchctl(),
             &["print", &format!("gui/{uid}/{}", unit::LABEL)],
         ));
         unknown::set(Check::LoginItem, "", why.as_deref());

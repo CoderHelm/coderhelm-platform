@@ -1,0 +1,73 @@
+#!/bin/sh
+# A stand-in for launchd's launchctl in tests (CODERHELM_LAUNCHCTL, honoured
+# by development builds only). Its state lives in $FAKE_LAUNCHD:
+#   jobs/<label>   the loaded job's plist path
+#   pids/<label>   the job's running process
+#   calls          every call, one per line
+# As launchd does:
+# - bootstrap starts the job's ProgramArguments as a process of launchd's
+#   (not of the caller), and refuses (37) a job still loaded;
+# - bootout stops the job's process and every process it started (the
+#   caller too, when the job started it), waits for them, and lets the job
+#   go a second later: a bootstrap in between is refused;
+# - print answers 113 for a job that isn't loaded.
+set -u
+S=${FAKE_LAUNCHD:?}
+mkdir -p "$S/jobs" "$S/pids"
+echo "$*" >> "$S/calls"
+
+descendants() {
+  kids=$(ps -axo pid=,ppid= | awk -v p="$1" '$2 == p { print $1 }')
+  for k in $kids; do
+    echo "$k"
+    descendants "$k"
+  done
+}
+
+case "${1:-}" in
+  print)
+    label=${2##*/}
+    [ -f "$S/jobs/$label" ] || exit 113
+    echo "$2 = {"
+    echo "	path = $(cat "$S/jobs/$label")"
+    [ -f "$S/pids/$label" ] && echo "	pid = $(cat "$S/pids/$label")"
+    echo "}"
+    exit 0 ;;
+  bootstrap)
+    plist=$3
+    label=$(plutil -extract Label raw "$plist") || exit 5
+    [ -f "$S/jobs/$label" ] && exit 37
+    echo "$plist" > "$S/jobs/$label"
+    set --
+    n=0
+    while v=$(plutil -extract "ProgramArguments.$n" raw "$plist" 2>/dev/null); do
+      set -- "$@" "$v"
+      n=$((n + 1))
+    done
+    # launchd's child, not the caller's: started from a subshell that ends.
+    ( cd / && exec "$@" </dev/null >>"$S/out.log" 2>&1 & echo $! > "$S/pids/$label" )
+    exit 0 ;;
+  bootout)
+    label=${2##*/}
+    [ -f "$S/jobs/$label" ] || exit 113
+    pid=$(cat "$S/pids/$label" 2>/dev/null || true)
+    if [ -n "$pid" ]; then
+      all="$pid $(descendants "$pid")"
+      # Out of the way first: the job is going whoever asked.
+      rm -f "$S/pids/$label"
+      ( sleep 1; rm -f "$S/jobs/$label" ) </dev/null >/dev/null 2>&1 &
+      kill -TERM $all 2>/dev/null
+      n=0
+      while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 50 ]; do
+        sleep 0.1; n=$((n + 1))
+      done
+    else
+      rm -f "$S/jobs/$label"
+    fi
+    exit 0 ;;
+  kickstart)
+    label=${2##*/}
+    [ -f "$S/jobs/$label" ] || exit 113
+    exit 0 ;;
+esac
+exit 64

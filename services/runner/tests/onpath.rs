@@ -163,3 +163,43 @@ fn uninstall_removes_its_link_and_leaves_anyone_elses() {
         .contains(".coderhelm/env"));
     assert!(!h.dir.join(".coderhelm").exists());
 }
+
+#[test]
+fn status_says_when_a_second_runner_copy_is_on_path() {
+    let h = Home::new("copies");
+    // The runner binary holds the mark a copy is known by.
+    let bytes = std::fs::read(h.installed()).unwrap();
+    assert!(bytes.windows(20).any(|w| w == b"com.coderhelm.runner"));
+    // A copy of its own (a different build) where the link would go, as a
+    // Mac had after an older install: first on PATH, not a link.
+    let stray = h.link();
+    std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+    let mut other = bytes;
+    other.extend_from_slice(b"\nanother build");
+    std::fs::write(&stray, other).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&stray, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let said = text(&h.runner(&["status"]));
+    assert!(
+        said.contains(&format!(
+            "Two different coderhelm copies on this Mac: {} is a copy of its own, not a link to ~/.coderhelm/bin/coderhelm, which the background service runs. Fix: coderhelm update",
+            stray.display()
+        )),
+        "{said}"
+    );
+    // Status only says it; the copy stays until `coderhelm update`.
+    assert!(std::fs::symlink_metadata(&stray).unwrap().is_file());
+    let doctor = text(&h.runner(&["doctor", "--save-only"]));
+    let report: String = std::fs::read_dir(h.dir.join(".coderhelm/reports"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten())
+        .filter_map(|f| std::fs::read_to_string(f.path()).ok())
+        .collect();
+    assert!(
+        report.contains("two different coderhelm copies")
+            || doctor.contains("two different coderhelm copies"),
+        "{doctor}\n{report}"
+    );
+}
