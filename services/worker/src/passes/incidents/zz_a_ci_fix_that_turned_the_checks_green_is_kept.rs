@@ -201,7 +201,7 @@ fn ci_fix_rounds_update_out_of_date_tests_ci_only_ones_too() {
     for words in [
         "is out of date, not wrong code",
         "page object, fixtures, test map, stored snapshot",
-        "AGENTS.md or",
+        "the repository's own",
         "name each test you updated and why",
         "Never delete, skip or loosen an assertion",
         "acceptance criteria to fit the code",

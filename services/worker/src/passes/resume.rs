@@ -45,8 +45,8 @@ pub(crate) const CI_FIX_RULES: &str = "Rules:\n\
              - A test that still expects what this change was asked to change (the old text, label, \
                selector, count, URL, snapshot or visual baseline) is out of date, not wrong code: \
                find it and what it uses (its page object, fixtures, test map, stored snapshot), \
-               update its expectations to the new behaviour the way the repository's AGENTS.md or \
-               CLAUDE.md says tests are written, and name each test you updated and why in your \
+               update its expectations to the new behaviour the way the repository's own \
+               instructions (given above) say tests are written, and name each test you updated and why in your \
                account. Never delete, skip or loosen an assertion to make it pass, and never bend a \
                test that checks one of the ticket's acceptance criteria to fit the code: when that \
                test is right, fix the code.\n\
