@@ -206,12 +206,93 @@ pub struct Lookups {
     /// Settings-table items by sort key: `LOG_TICKET#`, `ALERT_TICKET#`,
     /// `SEC_TICKET#`, `JIRAUSER#`.
     pub records: HashMap<String, Item>,
+    /// The team's members' names by GitHub login and by email (both
+    /// lowercase), so a run started by a member says their name, never the
+    /// login it recorded.
+    pub members: HashMap<String, String>,
 }
 
 impl Lookups {
     fn record(&self, sk: &str) -> Option<&Item> {
         self.records.get(sk)
     }
+
+    /// A member's name for a GitHub login or an email, when one goes by it.
+    fn member_name(&self, id: &str) -> Option<String> {
+        self.members
+            .get(&id.trim().to_ascii_lowercase())
+            .filter(|n| !n.trim().is_empty())
+            .cloned()
+    }
+
+    /// Adds a member: their name under their login and their email.
+    pub fn add_member(&mut self, name: &str, github_login: &str, email: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        for id in [github_login, email] {
+            let id = id.trim().to_ascii_lowercase();
+            if !id.is_empty() {
+                self.members.insert(id, name.to_string());
+            }
+        }
+    }
+}
+
+/// The team's members' names, logins and emails, for [`Lookups::members`].
+/// Best effort: a read that fails leaves the recorded login or email.
+async fn load_members(state: &AppState, team_id: &str) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let mut start: Option<Item> = None;
+    // A team past a few pages of members is read no further: the rest keep
+    // their login.
+    for _ in 0..5 {
+        let resp = state
+            .dynamo
+            .query()
+            .table_name(&state.config.users_table_name)
+            .key_condition_expression("pk = :pk AND begins_with(sk, :u)")
+            .expression_attribute_values(":pk", AttributeValue::S(team_id.to_string()))
+            .expression_attribute_values(":u", AttributeValue::S("USER#".into()))
+            .projection_expression("email, #n, github_login")
+            .expression_attribute_names("#n", "name")
+            .set_exclusive_start_key(start.take())
+            .send()
+            .await;
+        let Ok(resp) = resp else {
+            warn!(
+                team_id,
+                "Could not read the team's members for who started the runs"
+            );
+            break;
+        };
+        out.extend(resp.items().iter().map(|i| {
+            (
+                s(i, "name").to_string(),
+                s(i, "github_login").to_string(),
+                s(i, "email").to_string(),
+            )
+        }));
+        match resp.last_evaluated_key() {
+            Some(k) => start = Some(k.clone()),
+            None => break,
+        }
+    }
+    out
+}
+
+/// Some run was started by a person who may be a member (a GitHub login or
+/// an email recorded, no name): the members are worth reading.
+fn wants_members<'a>(items: impl IntoIterator<Item = &'a Item>) -> bool {
+    items.into_iter().any(|i| {
+        requester_of(i).is_some_and(|r| {
+            !r.is_coderhelm()
+                && (r.key.starts_with("github:")
+                    || r.key.starts_with("email:")
+                    || !r.email.is_empty())
+        })
+    })
 }
 
 fn log_ticket_sk(ticket: &str) -> String {
@@ -267,7 +348,11 @@ pub async fn load_lookups<'a>(
 ) -> Lookups {
     let mut out = Lookups::default();
     let keys = lookup_keys(items.clone());
-    let wants_site = items.into_iter().any(|i| s(i, "ticket_source") == "jira");
+    let wants_site = items
+        .clone()
+        .into_iter()
+        .any(|i| s(i, "ticket_source") == "jira");
+    let members = wants_members(items.clone());
     // The record batches and the Jira site don't depend on each other:
     // read together.
     let (batches, site) = tokio::join!(
@@ -338,6 +423,11 @@ pub async fn load_lookups<'a>(
         out.records.insert(sk, item);
     }
     out.jira_site = site;
+    if members {
+        for (name, login, email) in load_members(state, team_id).await {
+            out.add_member(&name, &login, &email);
+        }
+    }
     out
 }
 
@@ -350,6 +440,26 @@ pub fn person(item: &Item, lookups: &Lookups) -> Option<String> {
     }
     if s(item, "requester_key").is_empty() && is_system_sender(s(item, "sender")) {
         return None;
+    }
+    // A member is said by their name, as everywhere else: never the GitHub
+    // login or email the run recorded (a name that is only that login
+    // included).
+    let login = r.key.strip_prefix("github:");
+    let member = login
+        .and_then(|l| lookups.member_name(l))
+        .or_else(|| {
+            (!r.email.is_empty())
+                .then(|| lookups.member_name(&r.email))
+                .flatten()
+        })
+        .or_else(|| {
+            r.key
+                .strip_prefix("email:")
+                .and_then(|e| lookups.member_name(e))
+        });
+    let name_is_login = login.is_some_and(|l| r.name.trim().eq_ignore_ascii_case(l));
+    if let Some(m) = member.filter(|_| r.name.is_empty() || name_is_login) {
+        return Some(m);
     }
     if !r.name.is_empty() && !requester::is_jira_account_id(&r.name) {
         return Some(r.name);
@@ -551,6 +661,46 @@ mod tests {
 
     fn rec(fields: &[(&str, &str)]) -> Item {
         run(fields)
+    }
+
+    #[test]
+    fn a_member_who_started_a_run_is_said_by_name_never_by_login() {
+        let mut l = Lookups::default();
+        l.add_member("Dana Reyes", "Dana-R", "dana@fernway.example");
+        // A dashboard start keys on the login and records no name.
+        let item = run(&[
+            ("ticket_source", "github"),
+            ("ticket_id", "fernway/shop#42"),
+            ("requester_key", "github:dana-r"),
+            ("requester_email", "dana@fernway.example"),
+        ]);
+        assert_eq!(person(&item, &l).as_deref(), Some("Dana Reyes"));
+        // A name that is only the login is the member's name too.
+        let item = run(&[
+            ("ticket_id", "fernway/shop#42"),
+            ("requester_key", "github:dana-r"),
+            ("requester_name", "dana-r"),
+        ]);
+        assert_eq!(person(&item, &l).as_deref(), Some("Dana Reyes"));
+        // An older run with only the login as its sender.
+        let item = run(&[("ticket_id", "fernway/shop#42"), ("sender", "Dana-R")]);
+        assert_eq!(person(&item, &l).as_deref(), Some("Dana Reyes"));
+        // Someone who isn't a member keeps what the run recorded.
+        let item = run(&[("ticket_id", "fernway/shop#43"), ("sender", "outside-dev")]);
+        assert_eq!(person(&item, &l).as_deref(), Some("outside-dev"));
+        assert_eq!(
+            person(&item, &Lookups::default()).as_deref(),
+            Some("outside-dev")
+        );
+        // A name a person gave stays theirs.
+        let item = run(&[
+            ("ticket_id", "fernway/shop#44"),
+            ("requester_key", "github:dana-r"),
+            ("requester_name", "Dana R."),
+        ]);
+        assert_eq!(person(&item, &l).as_deref(), Some("Dana R."));
+        assert!(wants_members([&item]));
+        assert!(!wants_members([&run(&[("sender", "e2e")])]));
     }
 
     #[test]

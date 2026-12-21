@@ -716,6 +716,47 @@ fn a_run_raises_a_sign_in_only_for_a_connection_its_ticket_refers_to() {
     ));
 }
 
+#[test]
+fn an_error_tracker_is_suggested_only_for_a_ticket_about_errors_or_naming_it() {
+    let sentry =
+        |t: &str| signin::run_could_use(t, "Sentry", "sentry", "https://mcp.sentry.dev/mcp");
+    // The errors it would hold.
+    assert!(sentry("Checkout crashes when the cart is empty"));
+    assert!(sentry(
+        "TypeError: cannot read properties of undefined (reading 'total')"
+    ));
+    assert!(sentry(
+        "The orders endpoint returns 500 errors since Friday"
+    ));
+    assert!(sentry(
+        "NullPointerException in the invoice job, stack trace below"
+    ));
+    // Named.
+    assert!(sentry("See the linked Sentry issue"));
+    // Work that has nothing to do with errors.
+    assert!(!sentry("Move the NAT gateway to the shared VPC"));
+    assert!(!sentry("Add a dark mode toggle to settings"));
+    assert!(!sentry(
+        "Show an error message when the email field is empty"
+    ));
+    assert!(!sentry("Rename the Error banner component"));
+    // Not an error tracker: errors in the ticket don't raise it.
+    assert!(!signin::run_could_use(
+        "Checkout crashes",
+        "Layouts",
+        "drawboard",
+        ""
+    ));
+    assert!(signin::is_error_tracker(
+        "Errors",
+        "",
+        "https://mcp.sentry.dev/mcp"
+    ));
+    let m = signin::run_team_missing_message("Sentry");
+    assert!(!m.contains("Ask an admin"));
+    assert!(m.contains("goes on without it"));
+}
+
 #[tokio::test]
 async fn teams_never_see_each_others_policy_cards_or_queue() {
     let store = Arc::new(MemStore::new());
