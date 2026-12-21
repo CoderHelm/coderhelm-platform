@@ -216,11 +216,6 @@ const fn entry(
     }
 }
 
-const fn preview_only(mut e: Entry) -> Entry {
-    e.preview_only = true;
-    e
-}
-
 const fn primary(mut e: Entry) -> Entry {
     e.primary = true;
     e
@@ -399,20 +394,23 @@ pub static REGISTRY: &[Entry] = &[
         B::Reviewer("auto_label_allow"),
     ),
     // ── Auto-merge ──
-    preview_only(primary(entry(
-        "auto_merge.enabled",
-        F::AutoMerge,
-        "Merge approved pull requests",
-        "A pull request the reviewer approves is merged once every required check passes.",
-        Repo,
-        (REVIEW_KEY, "auto_merge"),
-        V07,
-        Acts,
-        R::Ai,
-        BOOL,
-        AGENT,
-        B::Reviewer("auto_merge"),
-    ))),
+    policy(
+        primary(entry(
+            "auto_merge.enabled",
+            F::AutoMerge,
+            "Merge approved pull requests",
+            "CoderHelm merges its own pull request once the repo's own rules are met: the approvals the branch requires and every check green. It never bypasses branch protection or required reviews; when the repo requires a person's approval, it waits for it.",
+            Repo,
+            (REVIEW_KEY, "auto_merge"),
+            V07,
+            Acts,
+            R::Default,
+            BOOL,
+            AGENT,
+            B::Reviewer("auto_merge"),
+        )),
+        true,
+    ),
     entry(
         "auto_merge.merge_method",
         F::AutoMerge,
@@ -433,7 +431,7 @@ pub static REGISTRY: &[Entry] = &[
         "auto_merge.require_human_approval",
         F::AutoMerge,
         "Wait for a person's approval",
-        "Auto-merge also waits for an approval from a person.",
+        "People's pull requests also wait for an approval from a person before auto-merge.",
         Repo,
         (REVIEW_KEY, "require_human_approval"),
         V07,
@@ -453,7 +451,7 @@ pub static REGISTRY: &[Entry] = &[
         (REVIEW_KEY, "auto_tag"),
         V07,
         Acts,
-        R::Default,
+        R::Detector,
         BOOL,
         AGENT,
         B::Reviewer("auto_tag"),
@@ -529,7 +527,7 @@ pub static REGISTRY: &[Entry] = &[
         (REVIEW_KEY, "release_notes"),
         V07,
         Acts,
-        R::Default,
+        R::Detector,
         BOOL,
         AGENT,
         B::Reviewer("release_notes"),
@@ -792,7 +790,7 @@ pub fn features() -> Vec<Feature> {
 // ── Values ──────────────────────────────────────────────────────────────
 
 /// A value as read now.
-#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
 pub struct Current {
     pub value: Value,
     /// Someone saved this value (it isn't only the default because nothing
@@ -801,6 +799,15 @@ pub struct Current {
     /// The row that holds it exists.
     #[serde(default)]
     pub row: bool,
+    /// Who chose this value, and when, where that is recorded (the
+    /// reviewer settings record it per value; an empty `by` was saved
+    /// before CoderHelm recorded who).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen: Option<crate::review_config::Chosen>,
+    /// Why the value can't act here now, in words ("no chat channel is
+    /// connected for this repo"): on, and still nothing happens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
 }
 
 /// What a write is for.
@@ -879,10 +886,20 @@ pub fn row(e: &Entry, repo: &str) -> String {
 fn reviewer_value(item: Option<&Item>, field: &str) -> Current {
     let empty = Item::new();
     let it = item.unwrap_or(&empty);
+    let view = crate::review_config::view(it);
+    // A value counts as saved only when someone chose it: an item saved
+    // whole holds every field, chosen or not.
+    let chosen = crate::review_config::choices(it).remove(field);
+    let blocked = (field == "reminders_enabled"
+        && view[field].as_bool() == Some(true)
+        && !crate::notify::store::any_set(it))
+    .then(|| "no Slack or Teams channel is connected for this repo's reminders".to_string());
     Current {
-        value: crate::review_config::view(it)[field].clone(),
-        stored: it.contains_key(field),
+        value: view[field].clone(),
+        stored: chosen.is_some(),
         row: item.is_some(),
+        chosen,
+        blocked,
     }
 }
 
@@ -898,6 +915,7 @@ fn stale_value(team: Option<&StaleConfig>, own: Option<&StaleConfig>, field: &st
         value: serde_json::to_value(&eff).unwrap_or(Value::Null)[field].clone(),
         stored: team.is_some() || own.is_some(),
         row: own.is_some(),
+        ..Default::default()
     }
 }
 
@@ -928,6 +946,7 @@ fn security_value(cfg: Option<&SecurityConfig>, binding: Binding, repo: &str) ->
         value: Value::Bool(value),
         stored: cfg.is_some() && chosen,
         row: cfg.is_some(),
+        ..Default::default()
     }
 }
 
@@ -957,6 +976,7 @@ fn tests_value(s: Option<&E2eSettings>, binding: Binding, repo: &str) -> Current
         value: Value::Bool(value),
         stored: s.is_some() && chosen,
         row: s.is_some(),
+        ..Default::default()
     }
 }
 
@@ -973,6 +993,7 @@ fn git_value(item: Option<&Item>, field: &str) -> Current {
         stored: v.is_some(),
         value: Value::String(v.unwrap_or_default()),
         row: item.is_some(),
+        ..Default::default()
     }
 }
 
@@ -982,6 +1003,7 @@ fn graph_value(item: Option<&Item>) -> Current {
         value: Value::Bool(crate::code_graph::effective_enabled(own)),
         stored: own.is_some(),
         row: item.is_some(),
+        ..Default::default()
     }
 }
 
@@ -990,6 +1012,7 @@ fn log_autofix_value(item: Option<&Item>) -> Current {
         value: Value::Bool(crate::log_findings::AutoFix::from_item(item).enabled),
         stored: item.is_some(),
         row: item.is_some(),
+        ..Default::default()
     }
 }
 
@@ -999,6 +1022,7 @@ fn budget_value(item: Option<&Item>) -> Current {
         value: json!(saved.unwrap_or(crate::alert_budget::DEFAULT_DAILY_TOKENS)),
         stored: saved.is_some(),
         row: item.is_some(),
+        ..Default::default()
     }
 }
 
@@ -1050,6 +1074,7 @@ pub async fn read(store: &dyn Store, e: &Entry, repo: &str) -> Result<Current, S
                 value: Value::String(crate::instructions::content_of(item.as_ref())),
                 stored: item.is_some(),
                 row: item.is_some(),
+                ..Default::default()
             }
         }
         B::GitConvention(f) => git_value(
@@ -1144,9 +1169,19 @@ pub async fn write(
             let empty = Item::new();
             let mut body = crate::review_config::view(prior.as_ref().unwrap_or(&empty));
             body[field] = value;
-            let mut item =
-                crate::review_config::build(&team, ctx.repo, &body, prior.as_ref(), &ctx.now)
-                    .map_err(|r| WriteError::Invalid(r.to_string()))?;
+            let mut item = crate::review_config::build(
+                &team,
+                ctx.repo,
+                &body,
+                prior.as_ref(),
+                &ctx.now,
+                crate::review_config::Who {
+                    by: ctx.by,
+                    how: crate::review_config::How::Setup,
+                    field: Some(field),
+                },
+            )
+            .map_err(|r| WriteError::Invalid(r.to_string()))?;
             // The reminder webhooks (and anything else the form doesn't
             // carry) stay exactly as stored.
             for (k, v) in prior.unwrap_or_default() {
@@ -1361,7 +1396,11 @@ pub async fn unset(store: &dyn Store, e: &Entry, repo: &str) -> Result<bool, Str
         _ => return Ok(false),
     };
     if let Some(mut item) = store.get(&sk).await? {
-        item.remove(attr);
+        if matches!(e.binding, B::Reviewer(_)) {
+            crate::review_config::forget(&mut item, attr);
+        } else {
+            item.remove(attr);
+        }
         store.put(item).await?;
     }
     Ok(true)

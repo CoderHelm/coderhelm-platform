@@ -17,6 +17,16 @@ app="$out/CoderHelm Notifier.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"
 cp "$here/Info.plist" "$app/Contents/Info.plist"
+# The runner's version on the bundle: macOS keeps an app's icon by bundle
+# id and version, so a bundle that said "1" forever showed the first icon
+# it ever saw (a blank one) after every update.
+version=${CODERHELM_VERSION:-$(sed -n 's/^version = "\(.*\)"$/\1/p' "$here/../Cargo.toml" | head -n 1)}
+case "$version" in
+  [0-9]*.[0-9]*.[0-9]*) ;;
+  *) echo "build.sh: no runner version (got '$version')" >&2; exit 1 ;;
+esac
+plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "$version" "$app/Contents/Info.plist"
 # CoderHelm's mark as the app icon (the permission prompt and every
 # notification show it): drawn at each size, packed by iconutil.
 mkdir -p "$app/Contents/Resources"
@@ -33,4 +43,12 @@ else
   codesign --force --sign - -r='designated => identifier "com.coderhelm.notifier"' "$app"
 fi
 codesign --verify --strict --verbose=2 "$app"
+# A build made on a developer's Mac stays out of Launch Services: one
+# registered copy per build output is how a Mac ends up with several apps of
+# the same bundle id and the wrong icon. Installs and updates register the
+# installed bundle themselves (lsregister -f).
+if [ -z "${CI:-}" ]; then
+  lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+  [ -x "$lsregister" ] && "$lsregister" -u "$app" >/dev/null 2>&1 || true
+fi
 echo "$app"

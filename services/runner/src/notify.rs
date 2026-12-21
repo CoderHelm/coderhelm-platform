@@ -75,20 +75,48 @@ pub fn helper_places(exe: Option<&std::path::Path>, home: &std::path::Path) -> V
 pub const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
 
 /// The commands that make macOS read a replaced helper bundle again (its
-/// icon included): a new modification time, and Launch Services told to
-/// register it now. macOS keeps an app's icon by bundle; a bundle replaced
-/// in place would go on showing the old, blank one.
+/// icon included): a new modification time, Launch Services told to
+/// register it now, and the registrations of copies that are gone dropped
+/// (several registered copies of one bundle id is how the wrong icon
+/// sticks). macOS keeps an app's icon by bundle id and version; the bundle
+/// carries the runner's version (notifier/build.sh), and a bundle replaced
+/// in place would otherwise go on showing the old, blank one.
 pub fn register_commands(app: &std::path::Path) -> Vec<Command> {
     let mut touch = Command::new("/usr/bin/touch");
     touch.arg(app);
     let mut ls = Command::new(LSREGISTER);
     ls.arg("-f").arg(app);
-    vec![touch, ls]
+    let mut gc = Command::new(LSREGISTER);
+    gc.arg("-gc");
+    vec![touch, ls, gc]
+}
+
+/// Whether `app` may be registered from here: a development build or a
+/// test registers only a copy in a temp folder (and a test never runs
+/// lsregister at all), so a developer's Mac never collects stray copies of
+/// the helper. Release builds register the install's.
+pub fn may_register(app: &std::path::Path) -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    if !cfg!(debug_assertions) {
+        return true;
+    }
+    let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let a = canon(app);
+    [
+        std::env::temp_dir(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/private/tmp"),
+        PathBuf::from("/private/var/folders"),
+    ]
+    .iter()
+    .any(|t| a.starts_with(canon(t)))
 }
 
 /// Runs [`register_commands`] on macOS; failures change nothing else.
 pub fn register_helper(app: &std::path::Path) {
-    if !cfg!(target_os = "macos") {
+    if !cfg!(target_os = "macos") || !may_register(app) {
         return;
     }
     for mut c in register_commands(app) {
@@ -678,6 +706,45 @@ mod tests {
             args(&c[1]),
             ["-f", "/Users/dana/.coderhelm/CoderHelm Notifier.app"]
         );
+        assert_eq!(args(&c[2]), ["-gc"]);
+        // A test never registers anything on the Mac it runs on.
+        assert!(!may_register(app));
+        assert!(!may_register(&std::env::temp_dir().join(HELPER_APP)));
+    }
+
+    #[test]
+    fn the_helper_carries_the_runner_version_so_its_icon_is_read_again() {
+        let build = include_str!("../notifier/build.sh");
+        assert!(build.contains("plutil -replace CFBundleVersion -string \"$version\""));
+        assert!(build.contains("plutil -replace CFBundleShortVersionString -string \"$version\""));
+        assert!(build.contains("\"$lsregister\" -u \"$app\""));
+        // Built on macOS: the stamped bundle says this runner's version.
+        if cfg!(target_os = "macos") && std::path::Path::new("/usr/bin/plutil").exists() {
+            let dir = std::env::temp_dir().join(format!("chnotif-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let f = dir.join("Info.plist");
+            std::fs::write(&f, include_str!("../notifier/Info.plist")).unwrap();
+            for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
+                let ok = Command::new("/usr/bin/plutil")
+                    .args(["-replace", key, "-string", crate::home::VERSION])
+                    .arg(&f)
+                    .status()
+                    .unwrap()
+                    .success();
+                assert!(ok);
+            }
+            let o = Command::new("/usr/bin/plutil")
+                .args(["-extract", "CFBundleVersion", "raw"])
+                .arg(&f)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(
+                String::from_utf8_lossy(&o.stdout).trim(),
+                crate::home::VERSION
+            );
+        }
     }
 
     #[test]

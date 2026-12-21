@@ -3,8 +3,10 @@
 //! docs/self-host/updates-security.md), from this repository's GitHub
 //! releases only, never from the team's CoderHelm server:
 //!
-//! 1. The newest `runner-vX.Y.Z` release on GitHub, above this version and
-//!    above the newest version this machine ever ran (never downgrade).
+//! 1. The newest `runner-vX.Y.Z` release on GitHub, above the install's
+//!    version and never below the newest version this machine ever ran
+//!    (never downgrade; an install left behind that version gets it again,
+//!    checked as any update).
 //! 2. The tag: fetched with git (no user config) into a private bare repo;
 //!    an annotated tag named exactly so, on a commit on main, signed with
 //!    one of the maintainer SSH keys pinned in this binary
@@ -17,8 +19,9 @@
 //!    repository, ref and commit. No cosign: no update.
 //! 5. The archive's sha256 must be SHA256SUMS' line for it.
 //!
-//! Applied only between runs; the previous binary is kept for one
-//! rollback.
+//! Applied only between runs, always into the install's runner
+//! (`~/.coderhelm/bin/coderhelm`, the one the service runs), whichever copy
+//! ran the update; the previous binary is kept for one rollback.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -508,16 +511,73 @@ pub fn latest_tag() -> Result<Option<String>, String> {
     Ok(best)
 }
 
-/// Whether `tag` is newer than both this binary and the newest version
-/// this machine ran.
-pub fn wanted(tag: &str, cfg: &home::Config) -> bool {
-    let Some(v) = tag_version(tag) else {
-        return false;
-    };
-    let newer = |than: &str| {
-        than.is_empty() || (runner_api::at_least(&v, than) && v != than.trim_start_matches('v'))
-    };
-    newer(home::VERSION) && newer(&cfg.highest_version)
+/// The runner an install keeps and its background service runs: the
+/// installer's `~/.coderhelm/bin/coderhelm`.
+pub fn install_bin() -> PathBuf {
+    home::bin_dir().join("coderhelm")
+}
+
+/// The binary an update replaces: the install's own when there is one,
+/// whichever copy ran `coderhelm update` (a second copy on PATH, a download
+/// run by hand), so the service always gets the new version; otherwise (a
+/// Homebrew install, a binary run where it lies) the running one.
+pub fn target_bin() -> Result<PathBuf, String> {
+    let ours = install_bin();
+    if std::fs::metadata(&ours).is_ok_and(|m| m.is_file()) {
+        return Ok(ours);
+    }
+    std::env::current_exe().map_err(|e| e.to_string())
+}
+
+/// The version in `coderhelm --version`'s answer.
+pub fn parse_version(out: &str) -> Option<String> {
+    let v = out.trim().strip_prefix("coderhelm ")?.trim();
+    tag_version(&format!("{TAG_PREFIX}{v}"))
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    let canon = |p: &Path| std::fs::canonicalize(p).ok();
+    canon(a).is_some() && canon(a) == canon(b)
+}
+
+/// The version of the runner at `p`, as it says itself (the file may have
+/// changed under this running process); this process's own when it can't
+/// say and is this binary. Empty when unknown.
+pub fn version_of(p: &Path) -> String {
+    let said = Command::new(p)
+        .arg("--version")
+        .env("CODERHELM_NO_UNIT", "1")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .and_then(|o| parse_version(&String::from_utf8_lossy(&o.stdout)));
+    match said {
+        Some(v) => v,
+        None if std::env::current_exe().is_ok_and(|me| same_file(&me, p)) => {
+            home::VERSION.to_string()
+        }
+        None => String::new(),
+    }
+}
+
+/// The release to install over a runner at version `installed` (empty:
+/// unknown): the newest on GitHub (`latest`), or, when the install is older
+/// than the newest version this machine ever ran (`highest`), that version
+/// again, fetched and checked as any update (a repair: an update made
+/// through another copy recorded it, or the install was put back by hand).
+/// Never older than `highest`. None: up to date.
+pub fn pick(latest: Option<&str>, installed: &str, highest: &str) -> Option<String> {
+    let highest_tag = tag_version(&format!("{TAG_PREFIX}{}", highest.trim_start_matches('v')))
+        .map(|v| format!("{TAG_PREFIX}{v}"));
+    let latest = latest
+        .filter(|t| tag_version(t).is_some())
+        .map(str::to_string);
+    let best = newer_tag(latest, highest_tag)?;
+    let v = tag_version(&best)?;
+    let behind = runner_api::version_tuple(installed)
+        .is_none_or(|have| runner_api::version_tuple(&v).is_some_and(|want| want > have));
+    behind.then_some(best)
 }
 
 fn download(
@@ -616,19 +676,43 @@ pub fn fetch_verified(tag: &str) -> Result<PathBuf, String> {
     Ok(bin)
 }
 
-/// Puts `new_bin` in place of the running binary; the old one is kept as
-/// `bin/coderhelm.previous`.
-pub fn apply(new_bin: &Path, tag: &str) -> Result<(), String> {
-    let current = std::env::current_exe().map_err(|e| e.to_string())?;
+fn sha256_of(p: &Path) -> Option<String> {
+    std::fs::read(p)
+        .ok()
+        .map(|b| hex::encode(Sha256::digest(b)))
+}
+
+/// Puts `new_bin` in place of `target` (the install's runner, see
+/// [`target_bin`]); the one it replaces is kept as `bin/coderhelm.previous`.
+/// The newest version this machine ran is written only once `target` is the
+/// new binary, byte for byte.
+pub fn apply(new_bin: &Path, tag: &str, target: &Path) -> Result<(), String> {
     home::private_dir(&home::bin_dir()).map_err(|e| e.to_string())?;
     let prev = home::bin_dir().join("coderhelm.previous");
-    std::fs::copy(&current, &prev).map_err(|e| e.to_string())?;
-    let staged = current.with_extension("new");
-    std::fs::copy(new_bin, &staged).map_err(|e| e.to_string())?;
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
-        .map_err(|e| e.to_string())?;
-    std::fs::rename(&staged, &current).map_err(|e| e.to_string())?;
+    if target.is_file() {
+        std::fs::copy(target, &prev).map_err(|e| e.to_string())?;
+    }
+    let staged = target.with_extension("new");
+    let put = || -> std::io::Result<()> {
+        std::fs::copy(new_bin, &staged)?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::rename(&staged, target)
+    };
+    if let Err(e) = put() {
+        home::remove(&staged);
+        return Err(format!(
+            "couldn't put the new version in place at {}: {e}",
+            target.display()
+        ));
+    }
+    let want = sha256_of(new_bin);
+    if want.is_none() || sha256_of(target) != want {
+        return Err(format!(
+            "{} isn't the new version after the update; nothing was recorded",
+            target.display()
+        ));
+    }
     if let Some(app) = new_bin
         .parent()
         .map(|d| d.join(crate::notify::HELPER_APP))
@@ -658,40 +742,44 @@ pub fn apply(new_bin: &Path, tag: &str) -> Result<(), String> {
     cfg.save().map_err(|e| e.to_string())?;
     let _ = home::write_private(&home::state_dir().join("updated"), tag.as_bytes());
     home::remove(&home::state_dir().join("update"));
-    log::event("update_applied", &[("tag", tag)]);
+    log::event(
+        "update_applied",
+        &[("tag", tag), ("to", &target.to_string_lossy())],
+    );
     // The update keeps `coderhelm` on PATH (the new binary also checks
     // when it starts).
     crate::onpath::heal("update");
     Ok(())
 }
 
-/// Restores the previous binary (once).
+/// Restores the previous binary (once), into the install's runner.
 pub fn rollback() -> Result<(), String> {
     let prev = home::bin_dir().join("coderhelm.previous");
     if !prev.is_file() {
         return Err("there is no previous version to go back to".into());
     }
-    let current = std::env::current_exe().map_err(|e| e.to_string())?;
-    let staged = current.with_extension("new");
+    let target = target_bin()?;
+    let staged = target.with_extension("new");
     std::fs::copy(&prev, &staged).map_err(|e| e.to_string())?;
-    std::fs::rename(&staged, &current).map_err(|e| e.to_string())?;
+    std::fs::rename(&staged, &target).map_err(|e| e.to_string())?;
     home::remove(&prev);
     home::remove(&home::state_dir().join("updated"));
     log::event("update_rolled_back", &[]);
     Ok(())
 }
 
-/// Checks and applies an update now; `Ok(Some(tag))` when one was applied.
+/// Checks and applies an update now, into the install's runner whichever
+/// copy runs this; `Ok(Some(tag))` when one was applied.
 pub fn update_now() -> Result<Option<String>, String> {
     let cfg = home::Config::load();
-    let Some(tag) = latest_tag()? else {
+    let target = target_bin()?;
+    let installed = version_of(&target);
+    let latest = latest_tag()?;
+    let Some(tag) = pick(latest.as_deref(), &installed, &cfg.highest_version) else {
         return Ok(None);
     };
-    if !wanted(&tag, &cfg) {
-        return Ok(None);
-    }
     let bin = fetch_verified(&tag)?;
-    apply(&bin, &tag)?;
+    apply(&bin, &tag, &target)?;
     Ok(Some(tag))
 }
 
@@ -723,12 +811,96 @@ mod tests {
 
     #[test]
     fn never_downgrade() {
-        let mut cfg = home::Config::default();
-        assert!(wanted("runner-v99.0.0", &cfg));
-        assert!(!wanted(&format!("runner-v{}", home::VERSION), &cfg));
-        assert!(!wanted("runner-v0.0.1", &cfg));
-        cfg.highest_version = "99.1.0".into();
-        assert!(!wanted("runner-v99.0.0", &cfg));
+        let v = home::VERSION;
+        assert_eq!(
+            pick(Some("runner-v99.0.0"), v, "").as_deref(),
+            Some("runner-v99.0.0")
+        );
+        assert_eq!(pick(Some(&format!("runner-v{v}")), v, ""), None);
+        assert_eq!(pick(Some("runner-v0.0.1"), v, ""), None);
+        assert_eq!(pick(Some("runner-v0.0.1"), v, "0.0.1"), None);
+        // A newer version this machine ran is never left for an older one.
+        assert_eq!(
+            pick(Some("runner-v99.0.0"), "99.1.0", "99.1.0"),
+            None,
+            "an install at the newest version ran stays"
+        );
+        assert_eq!(pick(None, v, ""), None);
+        assert_eq!(pick(Some("v0.8.1"), "0.1.0", ""), None);
+    }
+
+    #[test]
+    fn an_install_older_than_the_version_recorded_is_repaired_not_refused() {
+        // An update made through a second copy recorded 0.1.10 while the
+        // install the service runs stayed at 0.1.9: the newest on GitHub is
+        // 0.1.10, which the install gets (once checked as any update).
+        assert_eq!(
+            pick(Some("runner-v0.1.10"), "0.1.9", "0.1.10").as_deref(),
+            Some("runner-v0.1.10")
+        );
+        // GitHub's list without it (a page limit, a pulled release): the
+        // recorded version is fetched again, never an older one.
+        assert_eq!(
+            pick(Some("runner-v0.1.9"), "0.1.9", "0.1.10").as_deref(),
+            Some("runner-v0.1.10")
+        );
+        assert_eq!(
+            pick(None, "0.1.9", "0.1.10").as_deref(),
+            Some("runner-v0.1.10")
+        );
+        // Newer still on GitHub: the newest.
+        assert_eq!(
+            pick(Some("runner-v0.1.11"), "0.1.9", "0.1.10").as_deref(),
+            Some("runner-v0.1.11")
+        );
+        // An install whose version can't be read is put right.
+        assert_eq!(
+            pick(Some("runner-v0.1.10"), "", "0.1.10").as_deref(),
+            Some("runner-v0.1.10")
+        );
+        assert_eq!(pick(Some("runner-v0.1.10"), "0.1.10", "0.1.10"), None);
+        assert_eq!(parse_version("coderhelm 0.1.9\n").as_deref(), Some("0.1.9"));
+        assert_eq!(parse_version("zsh: command not found"), None);
+    }
+
+    #[test]
+    fn an_update_goes_into_the_install_and_records_its_version_only_then() {
+        let h = home::testenv::home("apply");
+        home::ensure().unwrap();
+        let install = install_bin();
+        home::private_dir(&home::bin_dir()).unwrap();
+        std::fs::write(&install, b"runner 0.1.9").unwrap();
+        // The install, not the running test binary, is what an update
+        // replaces.
+        assert_eq!(target_bin().unwrap(), install);
+        let new = h.dir.join("x/coderhelm");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::write(&new, b"runner 0.1.10").unwrap();
+        apply(&new, "runner-v0.1.10", &install).unwrap();
+        assert_eq!(std::fs::read(&install).unwrap(), b"runner 0.1.10");
+        assert_eq!(
+            std::fs::read(home::bin_dir().join("coderhelm.previous")).unwrap(),
+            b"runner 0.1.9"
+        );
+        assert_eq!(home::Config::load().highest_version, "0.1.10");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&install).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // A place it can't be written to: an error, and nothing recorded.
+        let locked = h.dir.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        let there = locked.join("coderhelm");
+        std::fs::write(&there, b"runner 0.1.10").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::write(&new, b"runner 0.1.11").unwrap();
+        let e = apply(&new, "runner-v0.1.11", &there).unwrap_err();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(e.contains("couldn't put the new version in place"), "{e}");
+        assert_eq!(home::Config::load().highest_version, "0.1.10");
+        assert_eq!(std::fs::read(&there).unwrap(), b"runner 0.1.10");
     }
 
     #[test]
@@ -809,10 +981,9 @@ mod tests {
             Some("runner-v0.1.3")
         );
         // And a 0.1.1 install wants it.
-        let cfg = home::Config {
-            highest_version: "0.1.1".into(),
-            ..Default::default()
-        };
-        assert!(wanted(&format!("runner-v{}", "99.0.0"), &cfg));
+        assert_eq!(
+            pick(Some("runner-v99.0.0"), "0.1.1", "0.1.1").as_deref(),
+            Some("runner-v99.0.0")
+        );
     }
 }

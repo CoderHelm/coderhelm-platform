@@ -121,7 +121,7 @@ pub fn service_pid() -> Option<u32> {
         // SAFETY: getuid has no preconditions.
         let uid = unsafe { libc::getuid() };
         preflight::run_text(
-            "/bin/launchctl",
+            &crate::unit::launchctl(),
             &["print", &format!("gui/{uid}/{}", crate::unit::LABEL)],
         )
         .and_then(|t| pid_in(&t))
