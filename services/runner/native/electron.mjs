@@ -90,25 +90,58 @@ async function step(page, s, timeout, notes) {
   }
 }
 
-/** The assertion's frames: the window cut to what it checks (its element
- *  with room around it, else the window's content) and the whole window. */
-async function frames(page, s, dir, name, masks) {
+/** The element an assertion is about, as a person would look for it: the
+ *  target itself; for a text not found, the longest start of it that is
+ *  (the total's "$47.00" when "$47.00 with shipping" isn't there). */
+async function targetOf(page, t) {
+  if (!t) return null;
+  const first = locate(page, t).first();
+  if (await first.isVisible().catch(() => false)) return first;
+  if (t.by === 'text' && t.text) {
+    const words = t.text.split(/\s+/);
+    for (let n = words.length - 1; n >= 1; n--) {
+      const l = page.getByText(words.slice(0, n).join(' ')).first();
+      if (await l.isVisible().catch(() => false)) return l;
+    }
+  }
+  return null;
+}
+
+/** The region around an element worth showing: its closest landmark (a
+ *  section, an aside, a form, a dialog, a labelled region) when that is
+ *  smaller than most of the window, else the element. */
+async function regionOf(page, el) {
+  const box = await el.evaluate((node) => {
+    const pick = node.closest('aside, section, form, dialog, [role=region], [role=dialog], [aria-label], article, li, tr') || node;
+    const r = pick.getBoundingClientRect();
+    return { x: r.x, y: r.y, width: r.width, height: r.height };
+  }).catch(() => null);
+  const vp = page.viewportSize() || { width: 1280, height: 800 };
+  if (box && box.width * box.height < 0.6 * vp.width * vp.height) return box;
+  return el.boundingBox({ timeout: 1000 }).catch(() => null);
+}
+
+/** The assertion's frames: the window cut to what it checks (its region,
+ *  else the last region an assertion showed, else the window's content)
+ *  and the whole window. Answers the region it used, for the next one. */
+async function frames(page, s, dir, name, masks, last) {
   const out = {};
   const opts = { mask: masks.map((m) => page.locator(m)), maskColor: '#1f2937', animations: 'disabled' };
   const full = `${name}-full.png`;
   if (await page.screenshot({ path: join(dir, full), ...opts }).then(() => true, () => false)) out.full = full;
-  let box = null;
-  if (s.target) box = await locate(page, s.target).first().boundingBox({ timeout: 1000 }).catch(() => null);
+  const el = await targetOf(page, s.target);
+  let box = el ? await regionOf(page, el) : null;
+  if (!box) box = last;
   const vp = page.viewportSize() || { width: 1280, height: 800 };
-  if (!box) box = await page.locator('main, [role=main], body').first().boundingBox({ timeout: 1000 }).catch(() => null);
   if (box) {
-    const pad = 140;
+    out.region = box;
+    const pad = 24;
     const x = Math.max(0, Math.floor(box.x - pad));
     const y = Math.max(0, Math.floor(box.y - pad));
-    const w = Math.min(vp.width - x, Math.ceil(box.width + 2 * pad));
-    const h = Math.min(vp.height - y, Math.max(Math.ceil(box.height + 2 * pad), 360));
+    const width = Math.min(vp.width - x, Math.ceil(box.width + 2 * pad));
+    const height = Math.min(vp.height - y, Math.ceil(box.height + 2 * pad));
     const cut = `${name}.png`;
-    if (w > 40 && h > 40 && await page.screenshot({ path: join(dir, cut), clip: { x, y, width: Math.min(vp.width - x, Math.max(w, 640)), height: h }, ...opts }).then(() => true, () => false)) out.cut = cut;
+    if (width > 40 && height > 40 && await page.screenshot({ path: join(dir, cut), clip: { x, y, width, height }, ...opts }).then(() => true, () => false)) out.cut = cut;
   }
   if (!out.cut && out.full) out.cut = out.full;
   return out;
@@ -187,6 +220,7 @@ async function runLeg(electron, cfg, sc, side, sidx) {
   const end = started + cfg.budget.side_ms;
   let failed = '';
   let a = 0;
+  let lastRegion = null;
   for (const s of sc.steps) {
     const isA = s.do === 'expect' || s.do === 'expect_url';
     if (failed || now() > end) {
@@ -198,13 +232,14 @@ async function runLeg(electron, cfg, sc, side, sidx) {
     try {
       await step(page, s, timeout, notes);
       if (isA) {
-        const f = await frames(page, s, dir, `a${a}`, cfg.masks);
+        const f = await frames(page, s, dir, `a${a}`, cfg.masks, lastRegion);
+        if (f.region) lastRegion = f.region;
         leg.assertions.push({ says: s.says, passed: true, error: '', desktop: f.cut ? `${prefix}/${f.cut}` : '', desktop_full: f.full ? `${prefix}/${f.full}` : '', phone: '' });
       }
     } catch (e) {
       const err = String(e.message || e).split('\n')[0].slice(0, 300);
       if (isA) {
-        const f = await frames(page, s, dir, `a${a}-failed`, cfg.masks);
+        const f = await frames(page, s, dir, `a${a}-failed`, cfg.masks, lastRegion);
         leg.assertions.push({ says: s.says, passed: s.do === 'expect_url' ? null : false, error: err, desktop: f.cut ? `${prefix}/${f.cut}` : '', desktop_full: f.full ? `${prefix}/${f.full}` : '', phone: '' });
         if (s.do === 'expect_url') { a++; continue; }
       }

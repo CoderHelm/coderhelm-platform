@@ -459,6 +459,78 @@
         }
       }
     },
+    "/api/runner/runs/{run_id}/ui-proof": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "One post of a native UI proof, bound to the round.",
+        "operationId": "ui_proof",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "multipart/form-data: a `meta` part with this JSON, and the redacted media as file parts named by their paths",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProofPost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "epoch_moved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/runner/runs/{run_id}/finish": {
       "post": {
         "tags": [
@@ -3363,6 +3435,68 @@
           },
           "answer": {
             "type": "string"
+          }
+        }
+      },
+      "App": {
+        "type": "object",
+        "description": "A native app found in a repository.",
+        "required": [
+          "dir",
+          "platforms"
+        ],
+        "properties": {
+          "stack": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Stack"
+              }
+            ]
+          },
+          "dir": {
+            "type": "string",
+            "description": "Its folder in the repository (\"\" for the root)."
+          },
+          "platforms": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Platform"
+            }
+          },
+          "ios_id": {
+            "type": "string",
+            "description": "The iOS bundle id, when the project says it."
+          },
+          "android_id": {
+            "type": "string",
+            "description": "The Android application id, when the project says it."
+          },
+          "scheme": {
+            "type": "string",
+            "description": "The app's link scheme (`fernway`), for opening a screen by its path."
+          },
+          "xcode": {
+            "type": "string",
+            "description": "The Xcode project or workspace (`ios/Fernway.xcworkspace`)."
+          },
+          "entry": {
+            "type": "string",
+            "description": "The Electron entry (`main.js`), from `package.json`'s `main`."
+          },
+          "eas_profile": {
+            "type": "string",
+            "description": "Expo: the `eas.json` build profile that makes a simulator build\n(`ios.simulator`, or a development client), built locally with\n`eas build --local` when the Mac has the EAS CLI."
+          },
+          "dev_client": {
+            "type": "boolean",
+            "description": "Expo: the app has `expo-dev-client` (it opens Metro's bundle by a\nlink, `<scheme>://expo-development-client/?url=...`)."
+          },
+          "expo_go": {
+            "type": "boolean",
+            "description": "Expo: no native code of its own (no `ios`/`android` folders, no\nconfig plugins, no development client), so Expo Go can open it."
           }
         }
       },
@@ -6803,6 +6937,13 @@
                 "description": "Can it run tickets now: the one answer, in the words `coderhelm\nstatus` prints (`crate::verdict`)."
               }
             ]
+          },
+          "app_proof": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ToolCheck"
+            },
+            "description": "What UI proof of native apps needs, each with whether this machine\nhas it and how to get it (`crate::native::checks`)."
           }
         }
       },
@@ -8162,6 +8303,15 @@
           }
         }
       },
+      "Platform": {
+        "type": "string",
+        "description": "Where a native app runs for its proof.",
+        "enum": [
+          "ios",
+          "android",
+          "desktop"
+        ]
+      },
       "PollRequest": {
         "type": "object",
         "description": "`POST /api/runner/poll`.",
@@ -8238,6 +8388,17 @@
               ]
             },
             "description": "Toolchain versions (`node`, `python3`, `go`, `cargo`), to show next\nto the server's when a check passes here and fails there."
+          },
+          "native": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Toolchain",
+                "description": "What UI proof of native apps needs, as this machine has it\n(`crate::native::Toolchain`), for \"Your Mac\"."
+              }
+            ]
           },
           "held": {
             "type": "array",
@@ -8805,6 +8966,61 @@
           }
         }
       },
+      "ProofPost": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/ui-proof`: multipart, one `meta` JSON\npart (this) and the media as file parts named by their paths in the\nresults (`s0/head/a0.png`). A proof comes in one or more posts, `part`\nof `parts`; the last carries everything the earlier ones didn't. It is\nbound to the round as evidence is (`round`, `epoch`, `base_sha`, the\nlast posted `diff_hash`).",
+        "required": [
+          "round",
+          "epoch",
+          "base_sha",
+          "diff_hash",
+          "platform",
+          "app",
+          "results",
+          "part",
+          "parts"
+        ],
+        "properties": {
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "base_sha": {
+            "type": "string"
+          },
+          "diff_hash": {
+            "type": "string"
+          },
+          "platform": {
+            "$ref": "#/components/schemas/Platform"
+          },
+          "app": {
+            "$ref": "#/components/schemas/App",
+            "description": "The app, as the Mac found it."
+          },
+          "results": {
+            "type": "object",
+            "description": "`results.json`, in the web driver's shape, every frame and video\nalready through the redaction."
+          },
+          "part": {
+            "type": "integer",
+            "format": "int32",
+            "description": "1-based.",
+            "minimum": 0
+          },
+          "parts": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
       "PullChoice": {
         "type": "string",
         "description": "Where images may come from for a person's runs.",
@@ -9176,6 +9392,20 @@
           "tool": {
             "type": "string",
             "description": "For `toolchain_missing`: the tool, as `node 20`."
+          },
+          "native": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Platform"
+            },
+            "description": "The platforms of the native app the repository holds\n(`crate::native`); empty for none."
+          },
+          "proves": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Platform"
+            },
+            "description": "Those this machine can prove (UI proof on a simulator, an emulator\nor a desktop window): mobile tickets go to a Mac that can."
           }
         }
       },
@@ -10738,6 +10968,19 @@
           "github_value"
         ]
       },
+      "Stack": {
+        "type": "string",
+        "description": "How the app is built.",
+        "enum": [
+          "expo",
+          "react_native",
+          "flutter",
+          "xcode",
+          "gradle",
+          "electron",
+          "mac_app"
+        ]
+      },
       "Stats": {
         "type": "object",
         "required": [
@@ -11580,6 +11823,104 @@
           "scope": {
             "type": "string",
             "description": "Always [`crate::SCOPE`]."
+          }
+        }
+      },
+      "ToolCheck": {
+        "type": "object",
+        "description": "One thing native UI proof needs, as \"Your Mac\" shows it.",
+        "required": [
+          "key",
+          "name",
+          "ok",
+          "detail",
+          "for_what"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "`ios`, `android`, `maestro` or `eas`."
+          },
+          "name": {
+            "type": "string",
+            "description": "\"Xcode and an iOS simulator\"."
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "detail": {
+            "type": "string",
+            "description": "The versions found (\"Xcode 16.2, iOS 18.2\"), or what is missing."
+          },
+          "fix": {
+            "type": "string",
+            "description": "What to run to get it; empty when it's there."
+          },
+          "for_what": {
+            "type": "string",
+            "description": "What it is for, in one line."
+          }
+        }
+      },
+      "Toolchain": {
+        "type": "object",
+        "description": "The native tools a Mac has, as its runner found them.",
+        "properties": {
+          "xcode": {
+            "type": "string",
+            "description": "Xcode's version (\"\" without Xcode; the Command Line Tools alone\ndon't build or simulate an app).",
+            "default": ""
+          },
+          "ios_runtimes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "iOS simulator runtimes installed and available (`iOS 18.2`).",
+            "default": []
+          },
+          "android_sdk": {
+            "type": "boolean",
+            "description": "The Android SDK's folder was found, with `adb` and `emulator`.",
+            "default": false
+          },
+          "avdmanager": {
+            "type": "boolean",
+            "description": "`avdmanager` is there (a throwaway emulator is made with it).",
+            "default": false
+          },
+          "android_images": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "System images installed (`android-35;google_apis;arm64-v8a`).",
+            "default": []
+          },
+          "maestro": {
+            "type": "string",
+            "description": "Maestro's version.",
+            "default": ""
+          },
+          "java": {
+            "type": "string",
+            "description": "Java's major version (Maestro and Gradle need one).",
+            "default": ""
+          },
+          "node": {
+            "type": "string",
+            "description": "Node's version (Expo, React Native and Electron build with it).",
+            "default": ""
+          },
+          "flutter": {
+            "type": "string",
+            "description": "Flutter's version.",
+            "default": ""
+          },
+          "eas": {
+            "type": "string",
+            "description": "The EAS CLI's version (Expo's `eas build --local`).",
+            "default": ""
           }
         }
       },
