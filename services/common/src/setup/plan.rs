@@ -143,7 +143,9 @@ fn from_ai(i: &Inferred) -> Rec {
 }
 
 fn default_rec(e: &Entry) -> Rec {
-    let why = if e.policy.is_some() && registry::policy_value(e) != registry::default_value(e) {
+    let why = if e.id == "auto_merge.enabled" {
+        "CoderHelm merges its own pull requests once the repo's own rules are met: the approvals the branch requires and every check green. It never bypasses branch protection or required reviews; when the repo needs a person's approval, it waits for it".to_string()
+    } else if e.policy.is_some() && registry::policy_value(e) != registry::default_value(e) {
         match e.id {
             "reviewer.enabled" => "CoderHelm recommends the reviewer on for every repo".to_string(),
             "security.open_prs" => {
@@ -191,30 +193,23 @@ pub fn recommend(
     let mut out = HashMap::new();
     for e in REGISTRY {
         let r = match e.id {
-            // Auto-merge: detected "no" without required checks; otherwise
-            // the AI read decides, citing the required checks as its effect.
-            "auto_merge.enabled" => match (found.get(e.id), inferred.get(e.id)) {
-                (Some(d), _) => from_found(d),
-                (None, Some(i)) if !f.required_checks.is_empty() => {
-                    let mut r = from_ai(i);
-                    if r.value == json!(true) {
-                        let n = f.merged_within(now, facts::STALE_WINDOW_DAYS);
-                        r.evidence.insert(
-                            0,
-                            Evidence::text(format!(
-                                "Over the last {} days this would have merged {n} pull requests, each once it was approved and {} passed",
-                                facts::STALE_WINDOW_DAYS,
-                                f.required_checks.join(", ")
-                            )),
-                        );
-                        r.evidence.push(Evidence::text(
-                            "It starts as a preview: nothing merges by itself until you switch it on",
-                        ));
-                    }
-                    r
-                }
-                _ => default_rec(e),
-            },
+            // Auto-merge: on for every repo. It merges once the repo's own
+            // rules are met and never past them, so nothing in the repo
+            // argues against it; the evidence says what it would have done.
+            "auto_merge.enabled" => {
+                let mut r = default_rec(e);
+                let n = f.merged_within(now, facts::STALE_WINDOW_DAYS);
+                let checks = if f.required_checks.is_empty() {
+                    "every check passed".to_string()
+                } else {
+                    format!("{} passed", f.required_checks.join(", "))
+                };
+                r.evidence.push(Evidence::text(format!(
+                    "Over the last {} days {n} pull requests merged here; each would have merged once it was approved as the branch requires and {checks}",
+                    facts::STALE_WINDOW_DAYS
+                )));
+                r
+            }
             // Stale cleanup: on, as a preview, with what it would have done.
             "stale_prs.enabled" if !f.open.is_empty() || !f.merged.is_empty() => {
                 let mut cfg = StaleConfig::default();
@@ -331,7 +326,10 @@ pub struct Applied {
 
 /// Whether someone set the value (not Setup filling a row with defaults).
 pub fn is_set(e: &Entry, cur: &Current, applied: Option<&Applied>) -> bool {
-    cur.stored
+    // A value Setup applied and that still reads the same counts as set
+    // even where nothing was written for it (it already read that way).
+    let applied_same = applied.is_some_and(|a| a.values.get(e.id) == Some(&cur.value));
+    (cur.stored || applied_same)
         && !(applied.is_some_and(|a| a.filled.contains(e.id))
             && cur.value == registry::default_value(e))
 }
@@ -566,33 +564,32 @@ mod tests {
             .evidence
             .iter()
             .any(|e| e.text.contains("schedule")));
-        // Settings that act and have no evidence stay off.
-        for id in [
-            "tags.auto_tag",
-            "release_notes.enabled",
-            "reminders.enabled",
-            "tests.fix_prs",
-        ] {
-            assert_eq!(r[id].value, false, "{id}");
-        }
-        // Auto-merge: only with required checks, and only on the AI's
-        // cited judgement.
-        assert_eq!(r["auto_merge.enabled"].value, false);
+        // A team switch that opens pull requests stays off; reminders are
+        // on (they post only where a channel is connected).
+        assert_eq!(r["tests.fix_prs"].value, false);
+        assert_eq!(r["reminders.enabled"].value, true);
+        // Release notes and tags follow the repo's own release tags.
+        assert_eq!(
+            r["release_notes.enabled"].value,
+            json!(facts::tag_style(&f.tags).is_some())
+        );
+        // Auto-merge: on for every repo, whatever the AI read says, with
+        // checks or without; the evidence names what it waits for.
         let inferred = HashMap::from([(
             "auto_merge.enabled",
             Inferred {
-                value: json!(true),
+                value: json!(false),
                 evidence: vec![Evidence::text("Most pull requests merge as approved")],
             },
         )]);
+        for repo in [f.clone(), rust_service()] {
+            let r = recommend(&repo, &facts::detect(&repo), &inferred, now);
+            assert_eq!(r["auto_merge.enabled"].value, true);
+        }
         let r = recommend(&f, &facts::detect(&f), &inferred, now);
-        assert_eq!(r["auto_merge.enabled"].value, true);
-        assert!(r["auto_merge.enabled"].evidence[0]
+        assert!(r["auto_merge.enabled"].evidence[1]
             .text
-            .contains("build, e2e"));
-        let s = rust_service();
-        let r = recommend(&s, &facts::detect(&s), &inferred, now);
-        assert_eq!(r["auto_merge.enabled"].value, false);
+            .contains("build, e2e passed"));
     }
 
     fn item(set: bool, current: Value, recommended: Value) -> PlanItem {
@@ -603,6 +600,7 @@ mod tests {
                 value: current,
                 stored: set,
                 row: set,
+                ..Default::default()
             },
         )]);
         let recs = HashMap::from([(
@@ -667,11 +665,13 @@ mod tests {
             value: json!("ch-review"),
             stored: true,
             row: true,
+            ..Default::default()
         };
         let changed = Current {
             value: json!("by-hand"),
             stored: true,
             row: true,
+            ..Default::default()
         };
         assert!(!is_custom(e, &same, Some(&applied)));
         assert!(is_custom(e, &changed, Some(&applied)));
@@ -689,12 +689,14 @@ mod tests {
             value: registry::default_value(e),
             stored: true,
             row: true,
+            ..Default::default()
         };
         assert!(!is_set(e, &filled, Some(&applied)));
         let changed = Current {
             value: json!("x"),
             stored: true,
             row: true,
+            ..Default::default()
         };
         assert!(is_set(e, &changed, Some(&applied)));
     }

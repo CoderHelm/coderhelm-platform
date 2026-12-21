@@ -1336,6 +1336,8 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
         models::WorkerMessage::DlqCleanup => {
             // The daily tick also deletes ended voyages' sources past retention.
             let deleted = passes::voyage_read::sweep(&state).await;
+            // And Setup reads the connected repos it hasn't read yet.
+            passes::setup::read_sweep(&state).await;
             info!(deleted, "Voyage sources past retention deleted");
             info!("DLQ cleanup");
             match passes::dlq_cleanup::run(&state).await {
