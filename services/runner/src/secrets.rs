@@ -390,6 +390,12 @@ pub fn scrub_outgoing(mut body: Value) -> Value {
     body
 }
 
+/// Every value held for the rounds running now, longest first: what a
+/// native proof's frames are read for (`crate::native_proof`).
+pub fn held_values() -> Vec<String> {
+    all().values
+}
+
 /// `text` with every held value hidden (local logs).
 pub fn scrub_text(text: &str) -> String {
     all().scrub(text).unwrap_or_else(|| text.to_string())

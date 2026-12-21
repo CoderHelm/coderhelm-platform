@@ -37,6 +37,14 @@ pub struct RepoReadiness {
     /// For `toolchain_missing`: the tool, as `node 20`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tool: String,
+    /// The platforms of the native app the repository holds
+    /// (`crate::native`); empty for none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native: Vec<crate::native::Platform>,
+    /// Those this machine can prove (UI proof on a simulator, an emulator
+    /// or a desktop window): mobile tickets go to a Mac that can.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proves: Vec<crate::native::Platform>,
 }
 
 /// A run the runner holds (or thinks it holds), named so its lease renews.
@@ -89,6 +97,10 @@ pub struct PollRequest {
     /// to the server's when a check passes here and fails there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub toolchain: Vec<(String, String)>,
+    /// What UI proof of native apps needs, as this machine has it
+    /// (`crate::native::Toolchain`), for "Your Mac".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<crate::native::Toolchain>,
     #[serde(default)]
     pub held: Vec<HeldRun>,
     /// Where plans run on this machine, as the person reads it (`~/code`):

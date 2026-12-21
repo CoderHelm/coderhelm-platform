@@ -28,6 +28,7 @@ pub mod mcp;
 pub mod models;
 pub mod moves;
 pub mod mydb;
+pub mod native_proof;
 pub mod notify;
 pub mod onpath;
 pub mod outbox;

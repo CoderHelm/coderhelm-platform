@@ -31,6 +31,7 @@ refresh token). Saves that carry a `version` take it back in `If-Match`. Errors 
         super::runner::events,
         super::runner::upload,
         super::evidence::evidence,
+        super::ui_proof::ui_proof,
         super::runner::finish,
         super::plan_on::plan,
         super::handed::runner_takeover,

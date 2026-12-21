@@ -403,6 +403,46 @@ fn send_evidence(
     true
 }
 
+/// Sends the round's last native UI proof, bound to the round's lease and
+/// the change about to be uploaded (`crate::native_proof::send`).
+fn send_native_proof(
+    ctx: &Ctx,
+    c: &Claimed,
+    shared: &Shared,
+    worktree: &Path,
+    native: &Arc<Mutex<crate::native_proof::Session>>,
+) {
+    let s = native.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(proof) = s.last() else { return };
+    let commits = upload::commits_without(
+        worktree,
+        &c.brief.base_sha,
+        &crate::project::brought_of(&c.run_id),
+    )
+    .unwrap_or_default();
+    if commits.is_empty() {
+        return;
+    }
+    let diff = runner_api::upload::diff_hash(&commits);
+    match crate::native_proof::send(
+        &ctx.api,
+        &ctx.device_id,
+        &c.run_id,
+        c.round,
+        shared.epoch.load(Ordering::SeqCst),
+        &c.brief.base_sha,
+        &diff,
+        &s.app,
+        proof,
+    ) {
+        Ok(n) => log::event(
+            "ui_proof_sent",
+            &[("run", &c.run_id), ("posts", &n.to_string())],
+        ),
+        Err(e) => log::event("ui_proof_not_sent", &[("run", &c.run_id), ("error", &e)]),
+    }
+}
+
 /// Everything a round needs from the daemon.
 /// Tells the server the session took messages, or replied to them, off
 /// the round's loop.
@@ -1089,6 +1129,19 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     if let (Some(l), Some(svc)) = (&local, &services) {
         l.lock().unwrap_or_else(|e| e.into_inner()).services = Some(svc.clone());
     }
+    // The native UI proof, when the repository holds a native app: run by
+    // the runner on this Mac, outside Claude's sandbox.
+    let native = if plan_round {
+        None
+    } else {
+        crate::native_proof::Session::new(
+            &worktree,
+            &scratch.join("native"),
+            &b.base_sha,
+            crate::secrets::held_values(),
+        )
+        .map(|s| Arc::new(Mutex::new(s)))
+    };
 
     // Who asks the person what the rules don't settle (`crate::asks`).
     let asker = Arc::new(crate::asks::Asker::new(
@@ -1110,6 +1163,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             api: ctx.api.clone(),
             seen: seen_tx,
             services: services.clone(),
+            native: native.clone(),
             my_db: my_db.clone(),
             local: local.clone(),
             asker: Some(asker.clone()),
@@ -1156,6 +1210,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         let mut text = prompt::build(b) + &own.prompt_tail(&b.team_rules);
         if choice.is_some() {
             text.push_str(&ready.prompt_tail());
+        }
+        if let Some(n) = &native {
+            text.push_str(&n.lock().unwrap_or_else(|e| e.into_inner()).prompt());
         }
         text
     };
@@ -1796,6 +1853,12 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             Some(kind),
             &own_items,
         );
+        // The native UI proof the round ran, bound to the same change.
+        if kind == UploadKind::Final {
+            if let Some(n) = &native {
+                send_native_proof(ctx, c, shared, &worktree, n);
+            }
+        }
         match upload_work(ctx, c, shared, &worktree, &mut ob, kind) {
             Ok(Some(Verdict::Refused)) => {
                 end = End::new(Outcome::Failed, "R-UPLOAD-REFUSED", None);

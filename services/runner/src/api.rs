@@ -366,6 +366,39 @@ impl Api {
         }
     }
 
+    /// One post of a native UI proof (`runner_api::native::ProofPost`):
+    /// multipart, its `meta` and the redacted media as file parts.
+    pub fn ui_proof(
+        &self,
+        dev: &str,
+        run_id: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Result<serde_json::Value, ApiError> {
+        let path = format!("/api/runner/runs/{}/ui-proof", seg(run_id));
+        let mut fresh = false;
+        loop {
+            let tok = self.token(dev, fresh)?;
+            let r = self
+                .http
+                .post(self.url(&path))
+                .bearer_auth(&tok)
+                .header(VERSION_HEADER, home::VERSION)
+                .header("content-type", content_type)
+                .body(body.clone())
+                .send()
+                .map_err(|e| ApiError::Net(e.without_url().to_string()))?;
+            match Self::read(r) {
+                Err(ApiError::Refused { status: 401, body })
+                    if body.code == ErrorCode::Unauthorized && !fresh =>
+                {
+                    fresh = true;
+                }
+                other => return other,
+            }
+        }
+    }
+
     /// A plan round's plan (`runner_api::plan_here`): every held value is
     /// hidden from it first, as from any body.
     pub fn plan(

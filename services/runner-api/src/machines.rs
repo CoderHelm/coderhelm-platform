@@ -487,6 +487,10 @@ pub struct Machine {
     /// status` prints (`crate::verdict`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<crate::verdict::Verdict>,
+    /// What UI proof of native apps needs, each with whether this machine
+    /// has it and how to get it (`crate::native::checks`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_proof: Vec<crate::native::ToolCheck>,
 }
 
 /// One thing the runner noticed about its machine, as a kind and a short

@@ -240,6 +240,11 @@ pub fn machine_view(d: &Device, member_live: bool, works: &[Work], t_now: i64) -
         team_work: Vec::new(),
         folder_access: beat.folder_access.clone(),
         verdict: None,
+        app_proof: beat
+            .native
+            .as_ref()
+            .map(runner_api::native::checks)
+            .unwrap_or_default(),
     }
 }
 

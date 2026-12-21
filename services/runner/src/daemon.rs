@@ -554,6 +554,7 @@ fn daemon_run(once: bool) -> i32 {
             user_active: None,
             disk_free_mb: picture.disk_free_mb,
             toolchain: picture.toolchain.clone(),
+            native: Some(crate::native_proof::probe_cached()),
             plan_folder: plan_folder.clone(),
             held: held
                 .values()

@@ -55,6 +55,7 @@ mod team_work_tests;
 #[cfg(test)]
 mod tests;
 pub mod token;
+pub mod ui_proof;
 #[cfg(test)]
 mod voyage_context_tests;
 
@@ -86,6 +87,11 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "POST",
         "/runner/runs/:run_id/evidence",
         "evidence::evidence",
+    ),
+    (
+        "POST",
+        "/runner/runs/:run_id/ui-proof",
+        "ui_proof::ui_proof",
     ),
     ("POST", "/runner/runs/:run_id/finish", "runner::finish"),
     ("POST", "/runner/runs/:run_id/plan", "plan_on::plan"),

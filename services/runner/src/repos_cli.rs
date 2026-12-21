@@ -1496,6 +1496,8 @@ mod tests {
                 ready: true,
                 code: None,
                 tool: String::new(),
+                native: Vec::new(),
+                proves: Vec::new(),
             }],
             ..Default::default()
         };

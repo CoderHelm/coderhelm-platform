@@ -122,6 +122,18 @@ pub enum How {
     LocalApp,
     /// The team's CI end-to-end job: its result, no scenario run.
     Ci,
+    /// A new iOS simulator on a person's Mac (`runner_api::native`).
+    Simulator,
+    /// A new Android emulator on a person's Mac.
+    Emulator,
+    /// A desktop app's own window on a person's Mac (Electron).
+    DesktopApp,
+    /// The repository's own screenshot test pictures, at the base and at
+    /// the head: no scenario run.
+    ScreenshotTests,
+    /// A native app's web build, run by the web driver: the web version of
+    /// the app, not the native app.
+    WebBuild,
 }
 
 impl How {
@@ -133,6 +145,11 @@ impl How {
             How::BasePreview => "the base branch's preview",
             How::LocalApp => "the app started in the sandbox",
             How::Ci => "the CI end-to-end job",
+            How::Simulator => "an iOS simulator on a Mac",
+            How::Emulator => "an Android emulator on a Mac",
+            How::DesktopApp => "the desktop app on a Mac",
+            How::ScreenshotTests => "the repository's screenshot tests",
+            How::WebBuild => runner_api::native::WEB_NOT_NATIVE,
         }
     }
 
@@ -140,7 +157,14 @@ impl How {
     pub fn browsed(self) -> bool {
         matches!(
             self,
-            How::Preview | How::Staging | How::BasePreview | How::LocalApp
+            How::Preview
+                | How::Staging
+                | How::BasePreview
+                | How::LocalApp
+                | How::Simulator
+                | How::Emulator
+                | How::DesktopApp
+                | How::WebBuild
         )
     }
 }
@@ -170,6 +194,9 @@ impl Side {
                 format!("the app started in the sandbox ({})", self.local)
             }
             How::Ci if !self.ci.is_empty() => format!("the CI end-to-end job ({})", self.ci),
+            How::Simulator | How::Emulator | How::DesktopApp if !self.local.is_empty() => {
+                format!("{} ({})", self.how.words(), self.local)
+            }
             h => h.words().to_string(),
         }
     }

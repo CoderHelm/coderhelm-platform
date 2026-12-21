@@ -185,6 +185,18 @@ impl Device {
             runner_version: beat.runner_version.clone(),
             auth: beat.claude.auth,
             busy,
+            native_repos: beat
+                .repos
+                .iter()
+                .filter(|r| !r.native.is_empty())
+                .map(|r| r.repo.to_ascii_lowercase())
+                .collect(),
+            proving_repos: beat
+                .repos
+                .iter()
+                .filter(|r| !r.proves.is_empty())
+                .map(|r| r.repo.to_ascii_lowercase())
+                .collect(),
         }
     }
 }

@@ -459,6 +459,9 @@ pub fn toolchain() -> Vec<(String, String)> {
             }
         }
     }
+    // What native UI proof needs (Xcode with a simulator, the Android
+    // emulator, Maestro), for "Your Mac" and for where mobile tickets go.
+    v.extend(crate::native_proof::probe_cached().lines());
     v
 }
 
@@ -613,22 +616,42 @@ pub fn check(team: &TeamState, repos: &[String]) -> Picture {
     // A tool that gave no answer counts as there for a repo's readiness.
     let mut known = tools.clone();
     known.extend(unchecked_tools().into_iter().map(|t| (t, String::new())));
+    let native_tools = crate::native_proof::probe_cached();
     let repos = repos
         .iter()
         .map(|repo| {
             let clone = home::clone_dir(repo);
+            // The native app the repository holds, and what of it this Mac
+            // can prove: mobile tickets go to a Mac that can.
+            let app = clone
+                .join(".git")
+                .exists()
+                .then(|| crate::native_proof::detect_in(&clone))
+                .flatten();
+            let native = app
+                .as_ref()
+                .map(|a| a.platforms.clone())
+                .unwrap_or_default();
+            let proves = app
+                .as_ref()
+                .map(|a| native_tools.proves(a))
+                .unwrap_or_default();
             match repo_tool_missing(&clone, &known) {
                 Some(tool) => RepoReadiness {
                     repo: repo.clone(),
                     ready: false,
                     code: Some(Readiness::ToolchainMissing),
                     tool,
+                    native,
+                    proves,
                 },
                 None => RepoReadiness {
                     repo: repo.clone(),
                     ready: true,
                     code: None,
                     tool: String::new(),
+                    native,
+                    proves,
                 },
             }
         })

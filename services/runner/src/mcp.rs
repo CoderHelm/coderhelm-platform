@@ -59,6 +59,9 @@ pub enum Decision {
     /// Claude Code's permission prompt (`profile::PROMPT_TOOL`): the
     /// runner asks the person (`crate::asks`), never relayed as is.
     Approve(Value),
+    /// A native UI proof (`ios_proof`, `android_proof`, `desktop_proof`):
+    /// the runner runs it itself on this Mac (`crate::native_proof`).
+    Native(Value),
 }
 
 fn rpc_error(id: &Value, code: i64, msg: &str) -> Value {
@@ -93,6 +96,9 @@ pub fn decide(msg: &Value) -> Decision {
             }
             if crate::repro::LOCAL_TOOLS.contains(&name) {
                 return Decision::Local(msg.clone());
+            }
+            if runner_api::native::Platform::from_tool(name).is_some() {
+                return Decision::Native(msg.clone());
             }
             // The team's data tools are on the run token only when the
             // team turned them on; the server checks the token's claims.
@@ -212,6 +218,8 @@ pub struct Bridge {
     /// The round's local services, when the team and the person allow
     /// them for this repository on this machine.
     pub services: Option<Arc<Mutex<crate::services::Round>>>,
+    /// The round's native UI proof, when its repository holds a native app.
+    pub native: Option<Arc<Mutex<crate::native_proof::Session>>>,
     /// Who answers Claude Code's permission prompts: the round's asker,
     /// when asks are on. Without one, every prompt is denied.
     pub asker: Option<Arc<crate::asks::Asker>>,
@@ -292,6 +300,43 @@ pub fn local_answer(msg: &Value, local: Option<&Arc<Mutex<crate::repro::Session>
         _ => return rpc_error(&id, -32601, "That tool isn't available to this run."),
     };
     json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": text}], "isError": is_error}})
+}
+
+/// The answer to a native UI proof tool. Without a native app in the
+/// round's repository, the tools don't exist.
+pub fn native_answer(
+    msg: &Value,
+    native: Option<&Arc<Mutex<crate::native_proof::Session>>>,
+) -> Value {
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let Some(session) = native else {
+        return rpc_error(&id, -32601, "That tool isn't available to this run.");
+    };
+    let name = msg["params"]["name"].as_str().unwrap_or("");
+    let args = &msg["params"]["arguments"];
+    let (text, is_error) = session
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .call(name, args);
+    json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": text}], "isError": is_error}})
+}
+
+/// The server's tool list with the native proof tools added, when the
+/// round's repository holds a native app.
+pub fn with_native_tools(
+    mut answer: Value,
+    native: Option<&Arc<Mutex<crate::native_proof::Session>>>,
+) -> Value {
+    if let Some(session) = native {
+        let list = session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tool_list();
+        if let Some(tools) = answer["result"]["tools"].as_array_mut() {
+            tools.extend(list);
+        }
+    }
+    answer
 }
 
 /// The server's tool list with the round's own tools added.
@@ -394,6 +439,22 @@ fn handle(reader: BufReader<UnixStream>, mut out: UnixStream, b: &Bridge) {
             Decision::Answer(a) => a,
             Decision::Services(m) => Some(services_answer(&m, b.services.as_ref())),
             Decision::Approve(m) => Some(approve_answer(&m, b)),
+            Decision::Native(m) => {
+                let a = native_answer(&m, b.native.as_ref());
+                let _ = b.seen.send(Seen::Tool(
+                    m["params"]["name"].as_str().unwrap_or("").to_string(),
+                    a["result"]["content"][0]["text"]
+                        .as_str()
+                        .or(a["error"]["message"].as_str())
+                        .unwrap_or("")
+                        .lines()
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    a["result"]["isError"].as_bool().unwrap_or(true),
+                ));
+                Some(a)
+            }
             Decision::MyDb(m) => {
                 let id = m.get("id").cloned().unwrap_or(Value::Null);
                 Some(match &b.my_db {
@@ -442,7 +503,10 @@ fn handle(reader: BufReader<UnixStream>, mut out: UnixStream, b: &Bridge) {
                             Some(with_prompt_tool(
                                 with_my_db(
                                     with_services_tools(
-                                        with_local_tools(filter_tools(a), b.local.as_ref()),
+                                        with_native_tools(
+                                            with_local_tools(filter_tools(a), b.local.as_ref()),
+                                            b.native.as_ref(),
+                                        ),
                                         b.services.is_some(),
                                     ),
                                     b.my_db.is_some(),
@@ -702,6 +766,7 @@ mod tests {
         let h = serve(
             &path,
             Bridge {
+                native: None,
                 nonce: nonce.clone(),
                 token: Arc::new(Mutex::new(hex::encode(rand::random::<[u8; 8]>()))),
                 api: Arc::new(crate::api::Api::new(&cfg).unwrap()),

@@ -80,6 +80,8 @@ pub(super) fn beat() -> PollRequest {
             ready: true,
             code: None,
             tool: String::new(),
+            native: Vec::new(),
+            proves: Vec::new(),
         }],
         free_slots: 1,
         ..Default::default()

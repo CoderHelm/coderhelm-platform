@@ -47,6 +47,11 @@ pub struct Machine {
     pub auth: AuthKind,
     /// Runs it holds or has been offered now.
     pub busy: u32,
+    /// Repositories that hold a native app (lowercase).
+    pub native_repos: Vec<String>,
+    /// Repositories whose native app it can prove (the UI proof's
+    /// simulator, emulator or desktop window; lowercase).
+    pub proving_repos: Vec<String>,
 }
 
 /// The assignee, as a member.
@@ -359,10 +364,16 @@ pub fn decide(i: &Input<'_>) -> Decision {
     };
     // The person's preferred ready machine: the first ready one in their
     // order, or the one heard from last.
-    let ready: Vec<&&Machine> = live
+    let mut ready: Vec<&&Machine> = live
         .iter()
         .filter(|m| ready_for(m, i.repo, policy, i.now))
         .collect();
+    // A native app's ticket goes to a ready Mac that can prove it, when
+    // one of the person's can (the others still code it, unproven).
+    let repo_lc = i.repo.to_ascii_lowercase();
+    if ready.iter().any(|m| m.proving_repos.contains(&repo_lc)) {
+        ready.retain(|m| m.proving_repos.contains(&repo_lc));
+    }
     let picked = match i.settings.map(|s| &s.preferred_machine) {
         Some(PreferredMachine::InOrder { order }) => order
             .iter()
@@ -857,6 +868,33 @@ mod tests {
         assert_eq!(
             decide(&input(&c, &settings(), &ms)).reason,
             RouteReason::PolicyDenied
+        );
+    }
+
+    #[test]
+    fn a_native_apps_ticket_goes_to_the_mac_that_can_prove_it() {
+        let p = policy();
+        let mut s = settings();
+        s.preferred_machine = PreferredMachine::InOrder {
+            order: vec!["laptop".into(), "studio".into()],
+        };
+        let mut laptop = machine("laptop", 1);
+        let mut studio = machine("studio", 2);
+        laptop.native_repos = vec!["larkspur/checkout".into()];
+        studio.native_repos = vec!["larkspur/checkout".into()];
+        studio.proving_repos = vec!["larkspur/checkout".into()];
+        let ms = [laptop.clone(), studio];
+        // The studio Mac has Xcode and a simulator: it takes the ticket
+        // ahead of the person's first choice.
+        assert_eq!(
+            decide(&input(&p, &s, &ms)).device.as_deref(),
+            Some("studio")
+        );
+        // No ready Mac can prove it: the person's order decides as before.
+        let ms = [laptop];
+        assert_eq!(
+            decide(&input(&p, &s, &ms)).device.as_deref(),
+            Some("laptop")
         );
     }
 

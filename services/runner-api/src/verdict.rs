@@ -486,6 +486,8 @@ mod tests {
             ready: false,
             code: Some(Readiness::ToolchainMissing),
             tool: "node 20".into(),
+            native: Vec::new(),
+            proves: Vec::new(),
         }];
         let v = verdict(&VerdictInput {
             repos: &repos,
