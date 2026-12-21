@@ -42,7 +42,21 @@ pub(crate) const CI_FIX_RULES: &str = "Rules:\n\
                even when CI logs mention them — they pre-date this PR; note them in your \
                summary instead.\n\
              - If the failure is in a test, fix the code (not the test) unless the test itself is wrong.\n\
-             - If tests need updating because the feature changed behavior intentionally, update the tests.\n\
+             - A test that still expects what this change was asked to change (the old text, label, \
+               selector, count, URL, snapshot or visual baseline) is out of date, not wrong code: \
+               find it and what it uses (its page object, fixtures, test map, stored snapshot), \
+               update its expectations to the new behaviour the way the repository's own \
+               instructions (given above) say tests are written, and name each test you updated and why in your \
+               account. Never delete, skip or loosen an assertion to make it pass, and never bend a \
+               test that checks one of the ticket's acceptance criteria to fit the code: when that \
+               test is right, fix the code.\n\
+             - A test that runs only in CI (a browser suite on the preview, a visual baseline, a \
+               content service's data) is updated in code all the same: change its expected text, \
+               selector or count without running it, and say that CI runs it on your push. A stored \
+               image baseline you can't render: update what you can and name the baseline to \
+               regenerate and the repository's command for it.\n\
+             - Leave a failing test for a person only when it shows a real bug you can't fix here, \
+               or what it needs is outside this repository; say exactly which, and why.\n\
              - For lint/formatting failures (Prettier, ESLint): read the existing file first, match its style exactly (trailing commas, line length, quote style, indentation). Write the COMPLETE file content.\n\
              - NEVER replace a real file with a stub or placeholder to make an error go away — write the complete, working implementation. If you broke a file, use restore_file to recover it, then fix it properly.\n\
              - Before you finish, call run_checks to verify your fix builds and type-checks against real output. Do not finish on a red result if run_checks is available.\n\
@@ -4044,6 +4058,31 @@ pub async fn run(
                         {
                             return Ok(());
                         }
+                        // The team's daily or monthly limit refused the
+                        // attempt's model calls: it never ran, and another
+                        // attempt meets the same limit. Not a fix attempt
+                        // spent: the run waits on the limit and the round
+                        // starts again from the head after it (the ending a
+                        // parked round takes, `RoundEnd::Limited`).
+                        if let Some(why) = limit_refused(&*e) {
+                            warn!(run_id = msg.run_id, reason = %why, "CI fix attempt refused by the usage limit: it never ran, the run waits on the limit");
+                            if !ci_round.wip_branch.is_empty() && ci_round.wip_branch != branch {
+                                let _ = github
+                                    .delete_branch(&repo_owner, &repo_name, &ci_round.wip_branch)
+                                    .await;
+                            }
+                            super::round::clear(state, &msg.team_id, &msg.run_id).await;
+                            mark_events_processed(state, &msg.run_id, &events).await;
+                            return super::end_at_usage_limit(
+                                state,
+                                &ticket_msg,
+                                &msg.run_id,
+                                &why,
+                                &usage,
+                                wall_clock_secs(created_at, &start),
+                            )
+                            .await;
+                        }
                         warn!(run_id = msg.run_id, error = %e, "CI fix attempt errored; taking the way around it");
                         break 'attempt Some(common::run_fail::error_text(&*e));
                     }
@@ -4374,6 +4413,13 @@ pub async fn run(
             // running on a run that finished green).
             CiVerdict::Green | CiVerdict::NoChecks => {
                 super::wait_settle::clear_ci_wait(state, &msg.team_id, &msg.run_id).await;
+                // Every fix pushed so far left its test green: a red that
+                // comes back later is a new failure with its own attempts
+                // (`push_checks::clear_ledger`), never "one pushed fix that
+                // left it red".
+                if verdict == CiVerdict::Green {
+                    super::push_checks::clear_ledger(state, &msg.team_id, &msg.run_id).await;
+                }
             }
         }
 
@@ -11811,6 +11857,23 @@ async fn requeue_after_model_error(
     warn!(run_id = %msg.run_id, retry = next.model_retries, delay, "model_error_requeued: fix sent again after a transient model error");
     send_delayed_resume(state, &next, delay as i32).await;
     true
+}
+
+/// The team's usage limit in a round's error, with its words: the model call
+/// that refused says so by its kind (`model_retry::ModelErrorKind`); an
+/// error that lost its type keeps the limit's own words (the daily limit's
+/// `token_watch::refusal_text`, the month's `token_room` refusal), read the
+/// way `run_recovery::classify` reads them. `None` for any other error.
+pub(crate) fn limit_refused(e: &(dyn std::error::Error + 'static)) -> Option<String> {
+    if let Some(m) = common::model_retry::model_error(e)
+        .filter(|m| m.kind == common::model_retry::ModelErrorKind::LimitReached)
+    {
+        return Some(m.to_string());
+    }
+    let text = common::run_fail::error_text(e);
+    (common::token_watch::read_refusal(&text).is_some()
+        || common::token_room::refusal(&text).is_some())
+    .then_some(text)
 }
 
 /// Claims a waiting run for a round (`awaiting_ci` to `running`), as every

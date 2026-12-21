@@ -448,6 +448,25 @@ pub(crate) async fn record_push(
         .await;
 }
 
+/// CI went green: every pushed fix the ledger counts turned its test green,
+/// so none of them is a fix "that left it red". A later change that makes a
+/// test red again (another round's commit, a person's push) starts that
+/// test's count from nothing: its one attempt on a check the sandbox can't
+/// run, and its two pushed fixes, are its own.
+pub(crate) async fn clear_ledger(state: &WorkerState, team_id: &str, run_id: &str) {
+    let _ = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", AttributeValue::S(team_id.to_string()))
+        .key("run_id", AttributeValue::S(run_id.to_string()))
+        .update_expression("REMOVE #f")
+        .condition_expression("attribute_exists(#f)")
+        .expression_attribute_names("#f", LEDGER_FIELD)
+        .send()
+        .await;
+}
+
 /// What a failure is counted under: the tests its report names
 /// (`reported`), else the tests its logs name, else the failing checks.
 pub(crate) fn failing_keys(reported: &[String], logs: &str, checks: &[String]) -> Vec<String> {

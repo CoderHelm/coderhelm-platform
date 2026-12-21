@@ -927,7 +927,8 @@ async fn round_changes(
 }
 
 /// [`land`], after checking that the round undoes no earlier review fix
-/// on pull request `number` without saying why in its `account`
+/// (nor CI fix, for any round but a CI fix) on pull request `number`
+/// without saying why in its `account`
 /// (`round_agree::undoes`). A round that would is refused with what it
 /// takes back; its work stays on the WIP branch.
 pub(crate) async fn land_agreeing(
@@ -939,7 +940,12 @@ pub(crate) async fn land_agreeing(
     account: &str,
 ) -> Landed {
     if number > 0 && !wip.is_empty() && !base_sha.is_empty() {
-        let fixes = super::round_agree::review_fixes(pr.github, pr.owner, pr.repo, number).await;
+        // A CI fix round may revise an earlier CI fix (CI decides); every
+        // other round keeps the CI fixes as it keeps the review's.
+        let with_checks = !super::round_agree::fixes_checks(message);
+        let fixes =
+            super::round_agree::review_fixes(pr.github, pr.owner, pr.repo, number, with_checks)
+                .await;
         if !fixes.is_empty() {
             if let Ok(Some((_, counts))) = round_changes(pr, wip, base_sha).await {
                 let ours: Vec<(String, String)> =

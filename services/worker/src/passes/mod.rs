@@ -5593,12 +5593,8 @@ false,
 
                     feedback_parts.push(format!(
                         "CI workflow failed on PR #{pr_number} (branch: {branch_name}). Fix the failures.\n\n\
-                         Rules:\n\
-                         - Only fix what CI is complaining about. Don't refactor or add features.\n\
-                         - If the failure is in a test, fix the code (not the test) unless the test itself is wrong.\n\
-                         - If tests need updating because the feature changed behavior intentionally, update the tests.\n\
-                         - You may create new test files or edit existing ones if needed.\n\n\
-                         Full logs:\n{trimmed_logs}"
+                         {rules}Full logs:\n{trimmed_logs}",
+                        rules = resume::CI_FIX_RULES
                     ));
                 }
 
