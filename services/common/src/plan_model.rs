@@ -134,19 +134,19 @@ mod tests {
         assert_eq!(chosen(Some("")), BEST);
         assert_eq!(chosen(Some("claude-fable-5-1")), "claude-fable-5-1");
         // A retired id plans on its replacement; an unknown id on the best.
-        assert_eq!(chosen(Some("claude-opus-4-20250514")), "claude-opus-5-5");
+        assert_eq!(chosen(Some("claude-opus-4-20250514")), "claude-opus-5-6");
         assert_eq!(chosen(Some("gpt-9")), BEST);
     }
 
     #[test]
     fn a_refused_model_falls_to_the_next_best_never_to_nothing() {
         assert_eq!(
-            ladder("claude-fable-5-1", "claude-opus-5-5"),
-            vec!["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"]
+            ladder("claude-fable-5-1", "claude-opus-5-6"),
+            vec!["claude-fable-5-1", "claude-opus-5-6", "claude-sonnet-5-6"]
         );
         assert_eq!(
-            ladder("claude-opus-5-5", "claude-opus-4-8"),
-            vec!["claude-opus-5-5", "claude-opus-4-8", "claude-sonnet-5-5"]
+            ladder("claude-opus-5-6", "claude-opus-4-8"),
+            vec!["claude-opus-5-6", "claude-opus-4-8", "claude-sonnet-5-6"]
         );
         assert_eq!(ladder(BEST, BEST), vec![BEST, STEADY]);
     }
@@ -200,8 +200,8 @@ mod tests {
     #[test]
     fn the_fallback_is_said_in_plain_words() {
         assert_eq!(
-            refused_note("claude-fable-5-1", "claude-opus-5-5"),
-            "Planned with Opus 5.5: the team's key can't use Fable 5.1"
+            refused_note("claude-fable-5-1", "claude-opus-5-6"),
+            "Planned with Opus 5.6: the team's key can't use Fable 5.1"
         );
     }
 }

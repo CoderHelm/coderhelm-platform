@@ -231,16 +231,16 @@ mod tests {
             ..Default::default()
         };
         let r = allowed_models(AGENT_REVIEWER, &strongest);
-        assert_eq!(r, vec!["claude-opus-5-5"]);
+        assert_eq!(r, vec!["claude-opus-5-6"]);
         assert!(model_variants(AGENT_REVIEWER, &r).is_empty());
         let one = TeamModels {
-            primary: "claude-opus-5-5".into(),
-            heavy: "claude-opus-5-5".into(),
+            primary: "claude-opus-5-6".into(),
+            heavy: "claude-opus-5-6".into(),
             heavy_chosen: true,
             review_strongest: false,
         };
         let c = allowed_models(AGENT_CODER, &one);
-        assert_eq!(c, vec!["claude-opus-5-5"]);
+        assert_eq!(c, vec!["claude-opus-5-6"]);
         assert!(model_variants(AGENT_CODER, &c).is_empty());
         assert_eq!(resolve(LIGHTER, &c), None);
     }
@@ -257,8 +257,8 @@ mod tests {
 
     #[test]
     fn models_are_named_as_people_say_them() {
-        assert_eq!(model_name("claude-sonnet-5-5"), "Sonnet 5.5");
-        assert_eq!(model_name("claude-opus-5-5"), "Opus 5.5");
+        assert_eq!(model_name("claude-sonnet-5-6"), "Sonnet 5.6");
+        assert_eq!(model_name("claude-opus-5-6"), "Opus 5.6");
         assert_eq!(model_name("claude-haiku-4-5-20251001"), "Haiku 4.5");
         assert_eq!(model_name("claude-opus-4-8"), "Opus 4.8");
         assert_eq!(model_name("mystery-9"), "mystery-9");
