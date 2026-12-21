@@ -3,11 +3,12 @@
 //! gets back.
 //!
 //! - The block is rebuilt from the run's [`State`] on every push: a line on
-//!   what ran where, then per criterion its verdict, a before and after
-//!   table of the decisive frames (images on CoderHelm's private
-//!   screenshots ref, shown only to people who can read the repository)
-//!   and one GIF of the decisive moment; the video, the trace and every
-//!   frame are on the run page.
+//!   what ran where, then per criterion its verdict, the base's and the
+//!   head's decisive frames, cut to what the assertion is about so they read
+//!   on a phone too (images on CoderHelm's private screenshots ref, shown
+//!   only to people who can read the repository, the whole page one click
+//!   away), and one GIF of the decisive moment, cut the same way; the video,
+//!   the trace and every frame are on the run page.
 //! - The check is neutral unless the repository requires the proof, then
 //!   green only when every criterion passes on the head. Its text always
 //!   says what wasn't verified and why ([`State::unverified`]); "nothing"
@@ -17,15 +18,8 @@ use serde_json::{json, Value};
 
 use super::{CriterionProof, State, Verdict, CHECK_NAME, HEADING};
 
-/// Width the before and after frames are shown at in the description.
-pub const TABLE_WIDTH: u32 = 420;
-
 fn short(sha: &str) -> &str {
     &sha[..sha.len().min(7)]
-}
-
-fn cell(s: &str) -> String {
-    crate::pr_body::cell(s)
 }
 
 /// Only an https address is linked or shown.
@@ -103,6 +97,42 @@ fn sides_line(st: &State) -> String {
     format!("On `{}`: the head on {head}, {base}.", short(&st.head))
 }
 
+/// The decisive assertion of a leg: its first failure, else its last.
+fn decisive(leg: &super::Leg) -> Option<&super::Assertion> {
+    leg.failed().or_else(|| leg.assertions.last())
+}
+
+/// One side's decisive frame, cut to what the assertion is about and shown
+/// at its own size (readable on a phone too: GitHub scales an image down to
+/// the column, never up), with the whole page one click away.
+fn side_frame(title: &str, leg: &super::Leg, criterion: &str) -> String {
+    let a = decisive(leg);
+    let frame = a.map(|a| a.desktop.as_str()).unwrap_or("");
+    let full = a.map(|a| a.desktop_full.as_str()).unwrap_or("");
+    let mut out = format!("**{title}**");
+    if let Some(u) = https(full) {
+        out.push_str(&format!(" \u{b7} [whole page]({u})"));
+    }
+    match https(frame) {
+        Some(src) => out.push_str(&format!(
+            "\n\n<img src=\"{src}\" alt=\"{}\">",
+            format!("{title}: {criterion}")
+                .replace('"', "'")
+                .replace(['<', '>', '`'], "")
+        )),
+        None if !leg.ran => out.push_str(&format!(
+            ": not run{}",
+            if leg.why.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", crate::pr_body::one_line(&leg.why))
+            }
+        )),
+        None => out.push_str(": no frame was kept"),
+    }
+    out
+}
+
 fn criterion_block(i: usize, c: &CriterionProof, st: &State) -> String {
     let v = c.verdict();
     let mut out = format!(
@@ -111,35 +141,21 @@ fn criterion_block(i: usize, c: &CriterionProof, st: &State) -> String {
         c.criterion.trim().trim_end_matches('.'),
         verdict_words(&v, &st.base_ref)
     );
-    let before = c.base.decisive("desktop");
-    let after = c.head.decisive("desktop");
-    if https(before).is_some() || https(after).is_some() {
-        let label = |side: &super::Side| side.label();
-        out.push_str(&format!(
-            "\n\n| Before: {} | After: this pull request on {} |\n|---|---|\n| {} | {} |",
-            cell(&format!(
-                "`{}` on {}",
-                if st.base_ref.is_empty() {
-                    "base"
-                } else {
-                    &st.base_ref
-                },
-                label(&st.base_side)
-            )),
-            cell(&label(&st.head_side)),
-            match img(before, &format!("Before: {}", c.criterion), TABLE_WIDTH) {
-                s if s.is_empty() => cell(if c.base.ran {
-                    "No frame kept"
-                } else {
-                    "Not run"
-                }),
-                s => s,
+    if c.head.ran || c.base.ran {
+        let base = format!(
+            "Before \u{b7} `{}` on {}",
+            if st.base_ref.is_empty() {
+                "base"
+            } else {
+                &st.base_ref
             },
-            match img(after, &format!("After: {}", c.criterion), TABLE_WIDTH) {
-                s if s.is_empty() => cell("No frame kept"),
-                s => s,
-            },
-        ));
+            st.base_side.label()
+        );
+        let head = format!("After \u{b7} this pull request on {}", st.head_side.label());
+        out.push_str("\n\n");
+        out.push_str(&side_frame(&base, &c.base, &c.criterion));
+        out.push_str("\n\n");
+        out.push_str(&side_frame(&head, &c.head, &c.criterion));
     }
     let gif = img(
         &c.head.gif,
@@ -147,7 +163,7 @@ fn criterion_block(i: usize, c: &CriterionProof, st: &State) -> String {
         super::GIF_WIDTH,
     );
     if !gif.is_empty() {
-        out.push_str(&format!("\n\n{gif}"));
+        out.push_str(&format!("\n\n**The decisive moment on the head**\n\n{gif}"));
     }
     out
 }
@@ -241,7 +257,7 @@ pub fn summary(st: &State, run_url: &str) -> String {
         out.push_str("\n\n");
         for (i, c) in st.criteria.iter().enumerate() {
             out.push_str(&format!(
-                "{}. {} {}\n",
+                "{}. {}. {}\n",
                 i + 1,
                 c.criterion.trim().trim_end_matches('.'),
                 verdict_words(&c.verdict(), &st.base_ref)

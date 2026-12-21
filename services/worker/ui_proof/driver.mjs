@@ -170,6 +170,19 @@ export function joinPath(base, path) {
   }
 }
 
+/** The frame's focus: `box` (the element the assertion is about, or the
+ *  page's content) grown by a margin, at least `minW` by `minH`, kept
+ *  inside the viewport `vw` by `vh`. Whole pixels. */
+export function focusClip(box, vw, vh, margin = 32, minW = 560, minH = 160) {
+  let x = box.x - margin, y = box.y - margin, w = box.width + 2 * margin, h = box.height + 2 * margin;
+  if (w < minW) { x -= (minW - w) / 2; w = minW; }
+  if (h < minH) { y -= (minH - h) / 2; h = minH; }
+  w = Math.min(w, vw); h = Math.min(h, vh);
+  x = Math.max(0, Math.min(x, vw - w)); y = Math.max(0, Math.min(y, vh - h));
+  const even = (n) => Math.max(2, Math.floor(n / 2) * 2);
+  return { x: Math.floor(x), y: Math.floor(y), width: even(w), height: even(h) };
+}
+
 /** Splits a base64 text into parts of at most `size` characters. */
 export function parts(text, size) {
   const out = [];
@@ -301,6 +314,35 @@ function withQuery(url, side, access) {
   return url + (url.includes('?') ? '&' : '?') + access.secret;
 }
 
+/** What an assertion's frame is about, in viewport pixels: the element it
+ *  checks when it is on screen, else the page's own content (its main
+ *  landmark's visible parts, never the empty space around them). */
+async function focusOf(page, s) {
+  if (s.do === 'expect' && (s.state || 'visible') === 'visible') {
+    try {
+      const l = locate(page, s.target).first();
+      if (await l.isVisible()) {
+        await l.scrollIntoViewIfNeeded({ timeout: 1000 }).catch(() => {});
+        const b = await l.boundingBox();
+        if (b && b.width > 0 && b.height > 0) return b;
+      }
+    } catch {}
+  }
+  return page.evaluate(() => {
+    const root = document.querySelector('main') || document.body;
+    const vw = window.innerWidth, vh = window.innerHeight;
+    let x1 = vw, y1 = vh, x2 = 0, y2 = 0;
+    for (const e of root.querySelectorAll('*')) {
+      const r = e.getBoundingClientRect();
+      if (r.width < 1 || r.height < 1 || r.bottom < 0 || r.top > vh) continue;
+      if (getComputedStyle(e).visibility === 'hidden') continue;
+      x1 = Math.min(x1, r.left); y1 = Math.min(y1, r.top); x2 = Math.max(x2, r.right); y2 = Math.min(vh, Math.max(y2, r.bottom));
+    }
+    if (x2 <= x1 || y2 <= y1) return { x: 0, y: 0, width: vw, height: vh };
+    return { x: x1, y: y1, width: x2 - x1, height: y2 - y1 };
+  });
+}
+
 /** One run of a scenario on one side at one width. */
 async function runOnce(env, sc, side, width, legEnd, rec, dir) {
   const { browser, cfg, access, held } = env;
@@ -361,12 +403,15 @@ async function runOnce(env, sc, side, width, legEnd, rec, dir) {
       err = scrub(String(e.message || e).split('\n')[0], held, pat).slice(0, 300);
     }
     if (isAssert) {
-      const a = { says: s.says, passed: !err, error: err, at: now() - started, frame: '' };
-      const name = `a${asserts.length}-${width}.png`;
-      const path = join(dir, name);
+      const a = { says: s.says, passed: !err, error: err, at: now() - started, frame: '', full: '', clip: null };
+      const base = `a${asserts.length}-${width}`;
+      const shoot = { mask: cfg.masks.map((m) => page.locator(m)), maskColor: '#1f2937' };
       try {
-        await page.screenshot({ path, mask: cfg.masks.map((m) => page.locator(m)), maskColor: '#1f2937' });
-        a.frame = name;
+        await page.screenshot({ path: join(dir, `${base}-full.png`), ...shoot });
+        a.full = `${base}-full.png`;
+        a.clip = focusClip(await focusOf(page, s), viewport[0], viewport[1]);
+        await page.screenshot({ path: join(dir, `${base}.png`), clip: a.clip, ...shoot });
+        a.frame = `${base}.png`;
       } catch {}
       asserts.push(a);
       if (err) stopped = 'an earlier assertion failed';
@@ -399,7 +444,7 @@ function ff(bin, args) {
 }
 
 /** The MP4 of the run and the GIF of its decisive moment (`at` ms in). */
-function encode(env, leg, webm, dir, at) {
+function encode(env, leg, webm, dir, at, clip) {
   const out = {};
   const bin = env.ffmpeg;
   if (!bin || !webm) { out.why = bin ? 'no video was recorded' : 'the video encoder isn\'t installed'; return out; }
@@ -409,8 +454,11 @@ function encode(env, leg, webm, dir, at) {
   out.video = 'video.mp4';
   const start = Math.max(0, at / 1000 - 4);
   const gif = join(dir, 'moment.gif');
-  for (const [fps, width] of [[8, env.cfg.gif.width], [5, 640], [4, 480]]) {
-    const g = ff(bin, ['-ss', start.toFixed(2), '-t', '5', '-i', webm, '-vf', `fps=${fps},scale=${width}:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=128[p];[b][p]paletteuse`, '-loop', '0', gif]);
+  // Cut to what the assertion is about, as its frame is, never the whole
+  // mostly empty page.
+  const crop = clip ? `crop=${clip.width}:${clip.height}:${clip.x}:${clip.y},` : '';
+  for (const [fps, width] of [[8, env.cfg.gif.width], [6, 520], [4, 400]]) {
+    const g = ff(bin, ['-ss', start.toFixed(2), '-t', '5', '-i', webm, '-vf', `${crop}fps=${fps},scale='min(${width},iw)':-2:flags=lanczos,split[a][b];[a]palettegen=max_colors=128[p];[b][p]paletteuse`, '-loop', '0', gif]);
     if (!g && existsSync(gif) && statSync(gif).size <= env.cfg.gif.max_bytes) { out.gif = 'moment.gif'; break; }
   }
   if (!out.gif) out.gifWhy = `the GIF of the decisive moment stayed over ${Math.round(env.cfg.gif.max_bytes / 1048576)} MB`;
@@ -437,7 +485,7 @@ async function runLeg(env, sc, side, sidx, totalEnd) {
   leg.secs = d.secs;
   env.typed.push(...d.typed);
   const rel = (f) => (f ? `s${sidx}/${side.name}/${f}` : '');
-  leg.assertions = d.asserts.map((a) => ({ says: a.says, passed: a.passed, error: a.error || '', desktop: rel(a.frame), phone: '', phone_passed: null }));
+  leg.assertions = d.asserts.map((a) => ({ says: a.says, passed: a.passed, error: a.error || '', desktop: rel(a.frame), desktop_full: rel(a.full), phone: '', phone_full: '', phone_passed: null }));
   if (d.trace) {
     const size = statSync(join(dir, d.trace)).size;
     if (size > cfg.trace_max) {
@@ -446,7 +494,7 @@ async function runLeg(env, sc, side, sidx, totalEnd) {
     } else leg.trace = rel(d.trace);
   }
   const decisive = d.asserts.find((a) => a.passed === false) || d.asserts[d.asserts.length - 1];
-  const enc = encode(env, leg, d.webm, dir, decisive ? decisive.at : 0);
+  const enc = encode(env, leg, d.webm, dir, decisive ? decisive.at : 0, decisive && decisive.clip);
   leg.video = rel(enc.video);
   leg.gif = side.name === 'head' ? rel(enc.gif) : '';
   if (side.name === 'base' && enc.gif) rmSync(join(dir, enc.gif));
@@ -459,6 +507,7 @@ async function runLeg(env, sc, side, sidx, totalEnd) {
       p.asserts.forEach((a, i) => {
         if (leg.assertions[i]) {
           leg.assertions[i].phone = rel(a.frame);
+          leg.assertions[i].phone_full = rel(a.full);
           leg.assertions[i].phone_passed = a.passed;
         }
       });
@@ -569,7 +618,7 @@ async function redact(env, results) {
       if (!leg || !leg.ran) continue;
       const where = `"${sc.criterion}" on the ${sideName}`;
       for (const a of leg.assertions) {
-        for (const w of ['desktop', 'phone']) {
+        for (const w of ['desktop', 'desktop_full', 'phone', 'phone_full']) {
           if (!a[w]) continue;
           const r = await read(join(env.media, a[w]));
           const hit = r.why || hitsIn(r.text, held, pat);

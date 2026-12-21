@@ -165,7 +165,9 @@ fn leg_of(v: &Value) -> Leg {
                     passed: a["passed"].as_bool(),
                     error: crate::truncate_str(&t("error"), 300).to_string(),
                     desktop: t("desktop"),
+                    desktop_full: t("desktop_full"),
                     phone: t("phone"),
+                    phone_full: t("phone_full"),
                     phone_passed: a["phone_passed"].as_bool(),
                 }
             })
@@ -281,7 +283,9 @@ pub fn media_paths(criteria: &[CriterionProof]) -> Vec<String> {
         for leg in [&c.head, &c.base] {
             for a in &leg.assertions {
                 add(&a.desktop);
+                add(&a.desktop_full);
                 add(&a.phone);
+                add(&a.phone_full);
             }
             add(&leg.video);
             add(&leg.gif);
@@ -303,7 +307,9 @@ pub fn link(criteria: &mut [CriterionProof], url_of: &dyn Fn(&str) -> Option<Str
         for leg in [&mut c.head, &mut c.base] {
             for a in &mut leg.assertions {
                 swap(&mut a.desktop);
+                swap(&mut a.desktop_full);
                 swap(&mut a.phone);
+                swap(&mut a.phone_full);
             }
             swap(&mut leg.video);
             swap(&mut leg.gif);
