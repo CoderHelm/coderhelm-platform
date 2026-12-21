@@ -10820,6 +10820,13 @@
             ],
             "type": "string"
           },
+          "desktop_full": {
+            "description": "The whole viewport at 1280 wide, the frame's context.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          },
           "error": {
             "description": "Why it failed or wasn't run.",
             "examples": [
@@ -10844,6 +10851,13 @@
             ],
             "type": "string"
           },
+          "phone_full": {
+            "description": "The whole viewport at 390 wide.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          },
           "says": {
             "description": "What a person sees, as the scenario says it.",
             "examples": [
@@ -10856,7 +10870,9 @@
           "says",
           "error",
           "desktop",
-          "phone"
+          "phone",
+          "desktop_full",
+          "phone_full"
         ],
         "type": "object"
       },

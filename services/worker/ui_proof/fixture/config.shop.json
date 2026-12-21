@@ -239,7 +239,7 @@
     "ocr_ms": 240000
   },
   "gif": {
-    "width": 800,
+    "width": 640,
     "max_bytes": 5242880
   },
   "trace_max": 26214400,

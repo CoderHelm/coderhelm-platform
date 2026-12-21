@@ -51,7 +51,7 @@ fn answer() -> serde_json::Value {
 fn results() -> serde_json::Value {
     let a = |says: &str, passed: Option<bool>, side: &str, i: u32, sc: u32| {
         json!({"says": says, "passed": passed, "error": if passed == Some(false) { "waiting for getByRole('heading', { name: 'Order placed' }) to be visible: timed out" } else { "" },
-               "desktop": format!("s{sc}/{side}/a{i}-desktop.png"), "phone": format!("s{sc}/{side}/a{i}-phone.png"), "phone_passed": passed})
+               "desktop": format!("s{sc}/{side}/a{i}-desktop.png"), "desktop_full": format!("s{sc}/{side}/a{i}-desktop-full.png"), "phone": format!("s{sc}/{side}/a{i}-phone.png"), "phone_passed": passed})
     };
     json!({
         "sides": {"head": {"how": "preview", "why": ""}, "base": {"how": "staging", "why": ""}},
@@ -138,7 +138,9 @@ fn the_description_shows_before_and_after_and_the_decisive_moment() {
     let st = proof(false);
     let b = present::block(&st, "https://app.shop.example/runs/detail?id=r7").unwrap();
     assert!(
-        b.contains("| Before: `main` on staging | After: this pull request on the preview |"),
+        b.contains("**Before \u{b7} `main` on staging**")
+            && b.contains("**After \u{b7} this pull request on the preview**")
+            && b.contains("[whole page](https://"),
         "{b}"
     );
     assert!(b.contains("s0/base/a1-desktop.png"));

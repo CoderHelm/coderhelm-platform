@@ -72,3 +72,14 @@ test('masked elements are painted over in the page itself, so the video never sh
 test('media goes out in parts the sandbox brings back', () => {
   assert.deepEqual(parts('abcdefg', 3), ['abc', 'def', 'g']);
 });
+
+test('a frame is cut to what its assertion is about, inside the viewport', async () => {
+  const { focusClip } = await import('./driver.mjs');
+  // A small total line: grown to a readable strip around it.
+  assert.deepEqual(focusClip({ x: 280, y: 300, width: 140, height: 28 }, 1280, 800), { x: 70, y: 234, width: 560, height: 160 });
+  // An element near the edge stays inside the viewport.
+  const c = focusClip({ x: 1200, y: 760, width: 70, height: 30 }, 1280, 800);
+  assert.ok(c.x + c.width <= 1280 && c.y + c.height <= 800);
+  // Never wider than the phone's viewport.
+  assert.equal(focusClip({ x: 0, y: 0, width: 390, height: 50 }, 390, 844).width, 390);
+});

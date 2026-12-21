@@ -19,7 +19,8 @@
 //!   serve script (its port read from the server's ready line, never
 //!   guessed), else the team's CI end-to-end job; the base on staging, else
 //!   the base branch's own preview, else the base started in the sandbox.
-//! - **Per assertion** ([`Assertion`]): a frame at 1280 and at 390 wide, its
+//! - **Per assertion** ([`Assertion`]): a frame at 1280 and at 390 wide (cut
+//!   to the element it checks, the whole viewport kept beside it), its
 //!   result and error; per scenario and side a video (MP4) with a GIF of the
 //!   decisive moment, a Playwright trace, the console errors and the failed
 //!   requests.
@@ -88,7 +89,7 @@ pub const BUDGET: Budget = Budget {
 
 /// The GIF of the decisive moment: at most this size, this wide.
 pub const GIF_MAX_BYTES: u64 = 5 * 1024 * 1024;
-pub const GIF_WIDTH: u32 = 800;
+pub const GIF_WIDTH: u32 = 640;
 /// A trace larger than this is not kept (it is named instead).
 pub const TRACE_MAX_BYTES: u64 = 25 * 1024 * 1024;
 
@@ -187,10 +188,16 @@ pub struct Assertion {
     pub passed: Option<bool>,
     /// Why it failed or wasn't run, one line.
     pub error: String,
-    /// The frame at 1280 wide (an address once kept, a file name before).
+    /// The frame at 1280 wide, cut to what the assertion is about (the
+    /// element it checks, or the page's content): an address once kept, a
+    /// file name before.
     pub desktop: String,
-    /// The frame at 390 wide.
+    /// The whole viewport at 1280 wide.
+    pub desktop_full: String,
+    /// The frame at 390 wide, cut the same way.
     pub phone: String,
+    /// The whole viewport at 390 wide.
+    pub phone_full: String,
     /// The same assertion on the phone-width run.
     pub phone_passed: Option<bool>,
 }

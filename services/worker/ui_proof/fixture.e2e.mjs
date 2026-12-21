@@ -125,10 +125,14 @@ test('masked fields typed into: the frame is kept and what was typed is not read
   const tess = await import(join(DEPS, 'node_modules', 'tesseract.js', 'src', 'index.js'));
   const createWorker = tess.createWorker || tess.default.createWorker;
   const w = await createWorker('eng', 1, { langPath: join(DEPS, 'node_modules', '@tesseract.js-data', 'eng', '4.0.0_best_int'), gzip: true, cacheMethod: 'none' });
-  const text = (await w.recognize(join(media, a.desktop))).data.text;
+  // The frame cut to the button and the whole page: neither shows what was typed.
+  assert.ok(a.desktop_full && existsSync(join(media, a.desktop_full)));
+  const crop = (await w.recognize(join(media, a.desktop))).data.text;
+  const text = (await w.recognize(join(media, a.desktop_full))).data.text;
   await w.terminate();
+  assert.ok(crop.includes('Place order'), crop);
   assert.ok(text.includes('Checkout'), text);
-  assert.ok(!text.includes('010-0199') && !text.includes('Leave it'), text);
+  for (const t of [crop, text]) assert.ok(!t.includes('010-0199') && !t.includes('Leave it'), t);
 });
 
 test('a head that prints an email address: its frames, video and GIF are dropped and named', async () => {
@@ -137,11 +141,13 @@ test('a head that prints an email address: its frames, video and GIF are dropped
   const { results, media } = drive(cfg, { held: [] }, 'leak');
   const h = leg(results, 0, 'head');
   assert.ok(h.assertions.every((a) => a.passed === true));
-  assert.ok(h.assertions.every((a) => a.desktop === ''), JSON.stringify(h.assertions));
+  // Every whole page showed the address: dropped. A frame cut to an element
+  // away from it is kept, and the OCR found nothing in it.
+  assert.ok(h.assertions.every((a) => a.desktop_full === '' && a.phone_full === ''), JSON.stringify(h.assertions));
   assert.equal(h.video, '');
   assert.equal(h.gif, '');
   assert.ok(results.dropped.some((d) => d.includes('email address')), JSON.stringify(results.dropped));
-  assert.ok(!readdirSync(join(media, 's0', 'head')).some((f) => f.endsWith('.png') || f.endsWith('.mp4')));
+  assert.ok(!readdirSync(join(media, 's0', 'head')).some((f) => f.endsWith('-full.png') || f.endsWith('.mp4') || f.endsWith('.gif')));
   // The base never printed it: its frames stay.
   assert.ok(leg(results, 0, 'base').assertions.some((a) => a.desktop !== ''));
 });

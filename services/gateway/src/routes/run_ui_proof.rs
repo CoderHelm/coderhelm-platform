@@ -37,6 +37,12 @@ pub struct RunUiProofAssertion {
     /// The frame at 390 wide; empty when none was kept.
     #[schema(example = "")]
     pub phone: String,
+    /// The whole viewport at 1280 wide, the frame's context.
+    #[schema(example = "")]
+    pub desktop_full: String,
+    /// The whole viewport at 390 wide.
+    #[schema(example = "")]
+    pub phone_full: String,
 }
 
 /// One scenario on one side.
@@ -183,6 +189,8 @@ fn leg(l: &ui::Leg) -> RunUiProofLeg {
                 error: a.error.clone(),
                 desktop: https(&a.desktop),
                 phone: https(&a.phone),
+                desktop_full: https(&a.desktop_full),
+                phone_full: https(&a.phone_full),
             })
             .collect(),
         video: https(&l.video),

@@ -391,7 +391,9 @@ fn the_pr_block_has_a_before_and_after_table_and_one_gif_per_criterion() {
         "{b}"
     );
     assert!(
-        b.contains("| Before: `main` on staging | After: this pull request on the preview |"),
+        b.contains("**Before \u{b7} `main` on staging**")
+            && b.contains("**After \u{b7} this pull request on the preview**")
+            && b.contains("[whole page](https://"),
         "{b}"
     );
     assert!(b.contains("Shown: fails on `main`, passes on this pull request."));
