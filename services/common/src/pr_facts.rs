@@ -377,6 +377,9 @@ pub struct Facts {
     /// (`e2e::shots`): shown under the preview's pages, never instead.
     #[serde(default)]
     pub e2e_screens: Option<crate::pr_body::Screens>,
+    /// The "UI proof" block of the head (`crate::ui_proof::present::block`).
+    #[serde(default)]
+    pub ui_proof: String,
     /// What the pull request waits on, one line (`crate::waiting_line`).
     #[serde(default)]
     pub waiting: String,
@@ -1684,6 +1687,7 @@ pub fn body_of(f: &Facts, ticked: &[String]) -> crate::pr_body::Body {
         rows: rows(f),
         screens,
         e2e_screens: f.e2e_screens.clone(),
+        ui_proof: f.ui_proof.clone(),
         notes_label,
         notes_top,
         evidence: evidence.join("\n\n"),

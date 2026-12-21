@@ -603,6 +603,8 @@ struct RunBits {
     /// Each criterion's end-to-end test on staging and the preview
     /// (`e2e_proof`).
     two_way: Vec<common::e2e_proof::Proof>,
+    /// The head's UI proof (`ui_proof`).
+    ui_proof: Option<common::ui_proof::State>,
     /// The scope decided at plan time (`common::scope_ledger`).
     scope: Option<common::scope_ledger::Ledger>,
     /// The run behind the pull request.
@@ -680,6 +682,15 @@ impl Gathered {
         }
         f.waiting = self.run.waiting.clone();
         f.e2e_screens = self.screens.clone();
+        // The UI proof block, of this head only: a proof of an older head
+        // is never shown as this one's.
+        f.ui_proof = self
+            .run
+            .ui_proof
+            .as_ref()
+            .filter(|u| u.head == self.head())
+            .and_then(|u| common::ui_proof::present::block(u, &self.run_url))
+            .unwrap_or_default();
         f
     }
 
@@ -810,6 +821,7 @@ async fn run_bits(
             preview: common::preview::State::from_json(&get(common::preview::FIELD)),
             waiting: waiting_of(&item, number),
             two_way: common::e2e_proof::from_json(&get(common::e2e_proof::FIELD)),
+            ui_proof: common::ui_proof::State::from_json(&get(common::ui_proof::FIELD)),
             scope: item
                 .get(common::scope_ledger::FIELD)
                 .and_then(|v| v.as_s().ok())

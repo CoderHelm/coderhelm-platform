@@ -125,6 +125,7 @@ pub mod notify;
 pub mod role_move;
 pub mod role_wait;
 pub mod tool_aliases;
+pub mod ui_proof;
 pub mod waf_logs;
 
 /// The team's daily alert token budget (alerts route and Setup).
