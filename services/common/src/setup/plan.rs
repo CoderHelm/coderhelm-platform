@@ -144,7 +144,7 @@ fn from_ai(i: &Inferred) -> Rec {
 
 fn default_rec(e: &Entry) -> Rec {
     let why = if e.id == "auto_merge.enabled" {
-        "CoderHelm merges its own pull requests once the repo's own rules are met: the approvals the branch requires and every check green. It never bypasses branch protection or required reviews; when the repo needs a person's approval, it waits for it".to_string()
+        "CoderHelm merges its own pull requests once the repo's own rules are met: the approvals the branch requires and every check green. It never bypasses branch protection or required reviews; when the repo requires a person's approval, it waits for it".to_string()
     } else if e.policy.is_some() && registry::policy_value(e) != registry::default_value(e) {
         match e.id {
             "reviewer.enabled" => "CoderHelm recommends the reviewer on for every repo".to_string(),

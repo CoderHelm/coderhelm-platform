@@ -399,7 +399,7 @@ pub static REGISTRY: &[Entry] = &[
             "auto_merge.enabled",
             F::AutoMerge,
             "Merge approved pull requests",
-            "CoderHelm merges its own pull request once the repo's own rules are met: the approvals the branch requires and every check green. It never bypasses branch protection or required reviews; when the repo needs a person's approval, it waits for it.",
+            "CoderHelm merges its own pull request once the repo's own rules are met: the approvals the branch requires and every check green. It never bypasses branch protection or required reviews; when the repo requires a person's approval, it waits for it.",
             Repo,
             (REVIEW_KEY, "auto_merge"),
             V07,
