@@ -2847,7 +2847,13 @@ pub async fn verify_in_sandbox(
         }
     };
     match sandbox
-        .run_checks(&source, &cmd, node.as_deref(), terraform.as_deref(), None)
+        .run_checks(
+            &source,
+            &cmd,
+            node.as_deref(),
+            terraform.as_deref(),
+            crate::clients::sandbox::step_deadline(None),
+        )
         .await
     {
         Ok(o) if o.ran => Some(rv::judge(&plan, changed_files, &o.output)),

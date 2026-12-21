@@ -2188,6 +2188,17 @@ pub async fn orchestrate_ticket(
                 run_id,
                 duration, "Orchestration timed out — Lambda limit approaching"
             );
+            // The step's sandbox builds end with it: left running, a check
+            // build ran on to CodeBuild's own limit with nobody to read it.
+            // The step that resumes the run starts a fresh build or reads a
+            // finished result (`SandboxClient::run_checks_at`).
+            let stopped = crate::clients::sandbox::stop_in_flight(state).await;
+            if stopped > 0 {
+                info!(
+                    run_id,
+                    stopped, "Stopped the step's sandbox builds at its time limit"
+                );
+            }
 
             let checkpoint = load_checkpoint(state, &msg.team_id, &run_id).await;
             // A step that ran out of time while planning continues planning
