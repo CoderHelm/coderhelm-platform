@@ -1426,34 +1426,32 @@ pub struct Dynamo<'a> {
 /// Runs read when looking for what waits (newest first).
 const RUN_SCAN: usize = 300;
 
+/// The attributes read of each run when looking for what waits: the
+/// list's, and what a wait is read from. Each is read once, whatever the
+/// list already holds (`common::dynamo_projection`).
+pub(super) fn run_attrs() -> Vec<&'static str> {
+    super::run_search::LIST_ATTRS
+        .iter()
+        .copied()
+        .chain([
+            "updated_at",
+            common::run_prs::FIELD,
+            "pr_urls",
+            "branches",
+            "error_message",
+            "error",
+            common::run_questions::FIELD_QUESTIONS,
+            // What a waiting run waits for.
+            common::change_wait::FIELD,
+        ])
+        .collect()
+}
+
 #[async_trait::async_trait]
 impl Store for Dynamo<'_> {
     async fn runs(&self, team: &str) -> Result<Vec<Item>, String> {
         use aws_sdk_dynamodb::types::AttributeValue;
-        let attrs: Vec<&str> = super::run_search::LIST_ATTRS
-            .iter()
-            .copied()
-            .chain([
-                "updated_at",
-                common::run_prs::FIELD,
-                "pr_urls",
-                "branches",
-                "error_message",
-                "error",
-                common::run_questions::FIELD_QUESTIONS,
-                // What a waiting run waits for.
-                common::change_wait::FIELD,
-            ])
-            .collect();
-        let names: std::collections::HashMap<String, String> = attrs
-            .iter()
-            .enumerate()
-            .map(|(i, a)| (format!("#a{i}"), a.to_string()))
-            .collect();
-        let projection = (0..attrs.len())
-            .map(|i| format!("#a{i}"))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let p = common::dynamo_projection::Projection::of(run_attrs());
         let mut items: Vec<Item> = Vec::new();
         let mut start: Option<Item> = None;
         loop {
@@ -1464,8 +1462,8 @@ impl Store for Dynamo<'_> {
                 .table_name(&self.state.config.runs_table_name)
                 .key_condition_expression("team_id = :tid")
                 .expression_attribute_values(":tid", AttributeValue::S(team.to_string()))
-                .projection_expression(&projection)
-                .set_expression_attribute_names(Some(names.clone()))
+                .projection_expression(&p.expression)
+                .set_expression_attribute_names(Some(p.names.clone()))
                 .scan_index_forward(false)
                 .limit(100)
                 .set_exclusive_start_key(start.take())

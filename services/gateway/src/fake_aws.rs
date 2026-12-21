@@ -10,7 +10,8 @@
 //! condition expressions those paths write (`SET`, `REMOVE`, `ADD`,
 //! `if_not_exists`, `list_append`, `attribute_exists`, `attribute_not_exists`,
 //! `size`, `=`, `<>`, `<`, `>`, `<=`, `>=`, `AND`, `OR`, brackets) and transactions that write nothing when any
-//! condition fails. Anything it doesn't understand (an operation, a
+//! condition fails. A projection DynamoDB refuses (two paths that
+//! overlap) is refused the same way. Anything it doesn't understand (an operation, a
 //! condition, an expression) is recorded, answered with an error, and fails
 //! the test when the stand-in is dropped: a test can't pass on a fake laxer
 //! than DynamoDB. Reads of chosen keys can be made to fail
@@ -873,6 +874,19 @@ fn project(item: &Obj, req: &Value) -> Obj {
         .collect()
 }
 
+/// DynamoDB's refusal of a request's projection, if it refuses it
+/// (`common::dynamo_projection::check`).
+fn projection_refused(req: &Value) -> Option<String> {
+    let p = req["ProjectionExpression"].as_str()?;
+    let names: HashMap<String, String> = req["ExpressionAttributeNames"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+        .collect();
+    common::dynamo_projection::check(p, &names).err()
+}
+
 /// DynamoDB refuses an expression that uses a `#name` or `:value` it wasn't
 /// given, and a request that gives one no expression uses: so does this.
 fn placeholders_match(w: &Value) {
@@ -934,6 +948,21 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
         }
     } else {
         placeholders_match(req);
+    }
+    // DynamoDB refuses a projection whose paths overlap (an attribute named
+    // twice) before it reads anything: so does this.
+    let mut projections = vec![req];
+    for want in req["RequestItems"]
+        .as_object()
+        .into_iter()
+        .flat_map(|o| o.values())
+    {
+        projections.push(want);
+    }
+    for r in projections {
+        if let Some(e) = projection_refused(r) {
+            return error("com.amazonaws.dynamodb.v20120810#ValidationException", &e);
+        }
     }
     let mut tables = store
         .tables

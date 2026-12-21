@@ -3628,6 +3628,48 @@ pub(crate) async fn knowledge_call(
     }
 }
 
+/// A header value for a log line: at most 120 characters, printable only.
+fn header_for_log(headers: &HeaderMap, name: &str) -> String {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect()
+}
+
+/// One log line for each request `/mcp` refuses with a 400: why, the
+/// protocol version the client sent, and the client (its user agent).
+/// Never the body or a credential.
+fn refused(headers: &HeaderMap, reason: &str) {
+    let version = header_for_log(headers, "mcp-protocol-version");
+    let client = header_for_log(headers, "user-agent");
+    let method = header_for_log(headers, "mcp-method");
+    tracing::info!(reason, version, client, method, "MCP request refused (400)");
+}
+
+/// The protocol version header's value when this server refuses it.
+///
+/// Up to 2025-11-25 the version is agreed in `initialize` (its body's
+/// `protocolVersion`, see [`negotiate`]), and every later request carries
+/// the agreed one in `MCP-Protocol-Version`. So `initialize` is answered
+/// whatever the header says, and a later request is refused when its
+/// version isn't one this server speaks, as the specification requires.
+/// A client of a later revision (which sends its version on every request
+/// and has no `initialize`) reads the 400, which carries no JSON-RPC
+/// error, as an earlier server's answer and falls back to `initialize`.
+fn version_refused<'a>(headers: &'a HeaderMap, method: Option<&str>) -> Option<&'a str> {
+    if method == Some("initialize") {
+        return None;
+    }
+    let v = headers
+        .get("mcp-protocol-version")
+        .and_then(|v| v.to_str().ok())?;
+    (!PROTOCOL_VERSIONS.contains(&v)).then_some(v)
+}
+
 /// `POST /mcp`: one JSON-RPC message from an MCP client.
 pub async fn post(
     State(state): State<Arc<AppState>>,
@@ -3663,18 +3705,6 @@ pub async fn post(
         )
             .into_response();
     }
-    if let Some(v) = headers
-        .get("mcp-protocol-version")
-        .and_then(|v| v.to_str().ok())
-    {
-        if !PROTOCOL_VERSIONS.contains(&v) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("MCP protocol version {v} isn't supported. This server speaks {}.", PROTOCOL_VERSIONS.join(", ")) })),
-            )
-                .into_response();
-        }
-    }
     let now = chrono::Utc::now();
     if due_to_note(&limit_id) {
         let at = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -3695,21 +3725,31 @@ pub async fn post(
     let msg: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(_) => {
+            refused(&headers, "the body isn't JSON");
             return rpc_error(
                 StatusCode::BAD_REQUEST,
                 &Value::Null,
                 -32700,
                 "The body isn't JSON.",
-            )
+            );
         }
     };
     if msg.is_array() {
+        refused(&headers, "a batch of messages");
         return rpc_error(
             StatusCode::BAD_REQUEST,
             &Value::Null,
             -32600,
             "Send one JSON-RPC message per request.",
         );
+    }
+    if let Some(v) = version_refused(&headers, msg.get("method").and_then(Value::as_str)) {
+        refused(&headers, "an unsupported protocol version");
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("MCP protocol version {v} isn't supported. This server speaks {}.", PROTOCOL_VERSIONS.join(", ")) })),
+        )
+            .into_response();
     }
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
     let Some(method) = msg.get("method").and_then(Value::as_str) else {
@@ -4788,6 +4828,34 @@ mod tests {
         assert!(body.contains("\"mcp_call\"") && body.contains("\"mcp_result\""));
         // Sessions and two-factor are checked before anything is logged or read.
         assert!(body.find("person_claims(").unwrap() < first);
+    }
+
+    #[test]
+    fn initialize_is_answered_whatever_version_header_it_carries() {
+        let mut h = HeaderMap::new();
+        h.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        // The agreement happens in initialize's body, not its header.
+        assert_eq!(version_refused(&h, Some("initialize")), None);
+        assert_eq!(negotiate(Some("2026-07-28")), PROTOCOL_VERSIONS[0]);
+        // A later request must carry a version this server speaks.
+        assert_eq!(version_refused(&h, Some("tools/list")), Some("2026-07-28"));
+        assert_eq!(version_refused(&h, None), Some("2026-07-28"));
+        h.insert("mcp-protocol-version", "2025-06-18".parse().unwrap());
+        assert_eq!(version_refused(&h, Some("tools/list")), None);
+        // No header: the earliest revision, which had none.
+        assert_eq!(version_refused(&HeaderMap::new(), Some("tools/list")), None);
+    }
+
+    #[test]
+    fn a_refused_request_logs_the_client_and_version_but_no_secret() {
+        let mut h = HeaderMap::new();
+        h.insert("user-agent", "fernway-mcp/1.2\t".parse().unwrap());
+        h.insert("authorization", "Bearer secret".parse().unwrap());
+        assert_eq!(header_for_log(&h, "user-agent"), "fernway-mcp/1.2");
+        assert_eq!(header_for_log(&h, "mcp-protocol-version"), "");
+        let long = "x".repeat(500);
+        h.insert("user-agent", long.parse().unwrap());
+        assert_eq!(header_for_log(&h, "user-agent").len(), 120);
     }
 
     #[test]
