@@ -72,13 +72,13 @@ export function hitsIn(text, held, patterns) {
   const t = String(text || '');
   const squeezed = t.replace(/\s+/g, '');
   if ((held || []).some((h) => h && (t.includes(h) || squeezed.includes(h)))) {
-    return 'a secret CoderHelm holds for the repository showed';
+    return 'a secret CoderHelm holds for the repository still showed';
   }
   const email = new RegExp(patterns.email, 'g');
   for (const m of t.matchAll(email)) {
-    if (!reservedEmail(m[0], patterns.reserved || [])) return 'an email address showed after masking';
+    if (!reservedEmail(m[0], patterns.reserved || [])) return 'an email address still showed after masking';
   }
-  if (new RegExp(patterns.phone).test(t)) return 'a phone number showed after masking';
+  if (new RegExp(patterns.phone).test(t)) return 'a phone number still showed after masking';
   return '';
 }
 
@@ -143,11 +143,40 @@ export function maskCss(selectors) {
   const list = selectors.join(',\n');
   const inner = selectors.map((s) => `${s} *`).join(',\n');
   // Painted over, never hidden: a masked field stays one a scenario can
-  // fill or click (Playwright acts only on visible elements).
-  const paint = 'background: #1f2937 !important; color: transparent !important; -webkit-text-fill-color: transparent !important; caret-color: transparent !important; text-shadow: none !important; border-color: #1f2937 !important;';
+  // fill or click (Playwright acts only on visible elements). A light
+  // hatched box with a small "hidden" label, so the page still reads as a
+  // page and a reader knows something was covered.
+  const label = "url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='52' height='16'><text x='0' y='12' font-family='Arial,sans-serif' font-size='11' fill='%236b7280'>hidden</text></svg>\")";
+  const hatch = 'repeating-linear-gradient(135deg, #f3f4f6 0 6px, #e5e7eb 6px 12px)';
+  const paint = `background: ${label} no-repeat 8px 6px, ${hatch} !important; color: transparent !important; -webkit-text-fill-color: transparent !important; caret-color: transparent !important; text-shadow: none !important; border: 1px dashed #9ca3af !important; box-shadow: none !important; outline: none !important;`;
+  const clear = 'background: transparent !important; color: transparent !important; -webkit-text-fill-color: transparent !important; caret-color: transparent !important; text-shadow: none !important; border-color: transparent !important; box-shadow: none !important; outline: none !important;';
   const media = selectors.map((s) => `${s} img, ${s} svg, ${s} video, ${s} canvas, ${s} picture`).join(',\n');
-  const holders = selectors.map((s) => `${s}::placeholder`).join(',\n');
-  return `${list} { ${paint} }\n${inner} { ${paint} }\n${media} { opacity: 0 !important; }\n${holders} { color: transparent !important; }`;
+  const holders = selectors.map((s) => `${s}::placeholder, ${s} *::placeholder`).join(',\n');
+  return `${list} { ${paint} }\n${inner} { ${clear} }\n${media} { opacity: 0 !important; }\n${holders} { color: transparent !important; }`;
+}
+
+/** Puts the mask style into every open shadow root too, where the page's
+ *  own style doesn't reach. */
+async function maskShadows(page, css) {
+  await page.evaluate((c) => {
+    const walk = (root) => {
+      for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot && !el.shadowRoot.getElementById('__coderhelm_mask')) {
+          const st = document.createElement('style');
+          st.id = '__coderhelm_mask';
+          st.textContent = c;
+          el.shadowRoot.appendChild(st);
+          walk(el.shadowRoot);
+        }
+      }
+    };
+    walk(document);
+  }, css).catch(() => {});
+}
+
+/** A side in a person's words: this pull request, or the base branch by name. */
+export function sideWords(cfg, name) {
+  return name === 'head' ? 'this pull request' : cfg.base_ref || 'the base branch';
 }
 
 /** What is left of a budget that ends at `end`, never more than `cap`. */
@@ -405,7 +434,8 @@ async function runOnce(env, sc, side, width, legEnd, rec, dir) {
     if (isAssert) {
       const a = { says: s.says, passed: !err, error: err, at: now() - started, frame: '', full: '', clip: null };
       const base = `a${asserts.length}-${width}`;
-      const shoot = { mask: cfg.masks.map((m) => page.locator(m)), maskColor: '#1f2937' };
+      const shoot = {};
+      await maskShadows(page, maskCss(cfg.masks));
       try {
         await page.screenshot({ path: join(dir, `${base}-full.png`), ...shoot });
         a.full = `${base}-full.png`;
@@ -485,12 +515,12 @@ async function runLeg(env, sc, side, sidx, totalEnd) {
   leg.secs = d.secs;
   env.typed.push(...d.typed);
   const rel = (f) => (f ? `s${sidx}/${side.name}/${f}` : '');
-  leg.assertions = d.asserts.map((a) => ({ says: a.says, passed: a.passed, error: a.error || '', desktop: rel(a.frame), desktop_full: rel(a.full), phone: '', phone_full: '', phone_passed: null }));
+  leg.assertions = d.asserts.map((a) => ({ says: a.says, passed: a.passed, error: a.error || '', desktop: rel(a.frame), desktop_full: rel(a.full), phone: '', phone_full: '', phone_passed: null, dropped: '' }));
   if (d.trace) {
     const size = statSync(join(dir, d.trace)).size;
     if (size > cfg.trace_max) {
       rmSync(join(dir, d.trace));
-      env.cut.push(`the trace of "${sc.criterion}" on the ${side.name} was ${Math.round(size / 1048576)} MB, over the ${Math.round(cfg.trace_max / 1048576)} MB kept`);
+      env.cut.push(`the trace of "${sc.criterion}" on ${sideWords(cfg, side.name)} was ${Math.round(size / 1048576)} MB, over the ${Math.round(cfg.trace_max / 1048576)} MB kept`);
     } else leg.trace = rel(d.trace);
   }
   const decisive = d.asserts.find((a) => a.passed === false) || d.asserts[d.asserts.length - 1];
@@ -498,7 +528,7 @@ async function runLeg(env, sc, side, sidx, totalEnd) {
   leg.video = rel(enc.video);
   leg.gif = side.name === 'head' ? rel(enc.gif) : '';
   if (side.name === 'base' && enc.gif) rmSync(join(dir, enc.gif));
-  if (enc.why) env.cut.push(`no video of "${sc.criterion}" on the ${side.name}: ${enc.why}`);
+  if (enc.why) env.cut.push(`no video of "${sc.criterion}" on ${sideWords(cfg, side.name)}: ${enc.why}`);
   if (side.name === 'head' && enc.gifWhy) env.cut.push(`no GIF of "${sc.criterion}": ${enc.gifWhy}`);
   // The phone-width frames, in what is left of the side's budget.
   if (left(legEnd, cfg.budget.side_ms) > 2000) {
@@ -513,10 +543,10 @@ async function runLeg(env, sc, side, sidx, totalEnd) {
       });
       env.typed.push(...p.typed);
     } catch (e) {
-      env.cut.push(`no phone frames of "${sc.criterion}" on the ${side.name}: ${String(e.message || e).split('\n')[0].slice(0, 160)}`);
+      env.cut.push(`no phone frames of "${sc.criterion}" on ${sideWords(cfg, side.name)}: ${String(e.message || e).split('\n')[0].slice(0, 160)}`);
     }
   } else if (leg.assertions.length) {
-    env.cut.push(`no phone frames of "${sc.criterion}" on the ${side.name}: the ${Math.round(cfg.budget.side_ms / 1000)} second budget for the side ran out`);
+    env.cut.push(`no phone frames of "${sc.criterion}" on ${sideWords(cfg, side.name)}: the ${Math.round(cfg.budget.side_ms / 1000)} second budget for the side ran out`);
   }
   return leg;
 }
@@ -616,13 +646,19 @@ async function redact(env, results) {
     for (const sideName of ['head', 'base']) {
       const leg = sc.sides[sideName];
       if (!leg || !leg.ran) continue;
-      const where = `"${sc.criterion}" on the ${sideName}`;
+      const on = sideWords(cfg, sideName);
+      const where = `"${sc.criterion}" on ${on}`;
       for (const a of leg.assertions) {
         for (const w of ['desktop', 'desktop_full', 'phone', 'phone_full']) {
           if (!a[w]) continue;
           const r = await read(join(env.media, a[w]));
           const hit = r.why || hitsIn(r.text, held, pat);
-          if (hit) { drop(a[w], `the ${w} frame of "${a.says}" (${where})`, hit); a[w] = ''; }
+          if (hit) {
+            const what = a.says === sc.criterion ? where : `"${a.says}" (${sc.criterion}) on ${on}`;
+            drop(a[w], `the ${w.replace('_full', ' whole-page')} frame of ${what}`, hit);
+            a[w] = '';
+            if (!a.dropped) a.dropped = hit;
+          }
         }
       }
       for (const [key, fps, max] of [['video', 1, 40], ['gif', 2, 12]]) {

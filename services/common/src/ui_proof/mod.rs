@@ -200,6 +200,9 @@ pub struct Assertion {
     pub phone_full: String,
     /// The same assertion on the phone-width run.
     pub phone_passed: Option<bool>,
+    /// Why a frame of it was dropped by the redaction ("an email address
+    /// still showed after masking"), "" when none was.
+    pub dropped: String,
 }
 
 /// One scenario on one side.
@@ -403,20 +406,25 @@ impl State {
             return out;
         }
         if self.criteria.is_empty() && !self.why.is_empty() {
-            out.push(("every criterion".into(), self.why.clone()));
+            out.push(("Every criterion".into(), self.why.clone()));
         }
+        let base = if self.base_ref.is_empty() {
+            "the base branch".to_string()
+        } else {
+            self.base_ref.clone()
+        };
         for c in &self.criteria {
             match c.verdict() {
                 Verdict::Unverified(w) => out.push((format!("\"{}\"", c.criterion), w)),
-                Verdict::HeadOnly(w) => out.push((format!("\"{}\" on the base", c.criterion), w)),
+                Verdict::HeadOnly(w) => out.push((format!("\"{}\" on {base}", c.criterion), w)),
                 _ => {}
             }
         }
         for c in &self.cut {
-            out.push(("budget".into(), c.clone()));
+            out.push(("Cut short".into(), c.clone()));
         }
         for d in &self.dropped {
-            out.push(("redaction".into(), d.clone()));
+            out.push(("Hidden for privacy".into(), d.clone()));
         }
         out
     }

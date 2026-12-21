@@ -486,7 +486,8 @@ pub(crate) async fn prove(
         _ => (common::preview_access::Kind::None, String::new()),
     };
     let hidden = hidden_fields(state, p.team_id).await;
-    let cfg = Config::new(scenarios.clone(), sides, &hidden, kind);
+    let mut cfg = Config::new(scenarios.clone(), sides, &hidden, kind);
+    cfg.base_ref = base_ref.clone();
     let sandbox = crate::clients::sandbox::SandboxClient::new(
         &state.codebuild,
         &state.s3,

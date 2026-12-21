@@ -10776,7 +10776,7 @@
           "title": {
             "description": "The check's title on the pull request.\nThe check's title.",
             "examples": [
-              "2 of 3 criteria pass on the head, 2 shown failing on the base, 1 not verified"
+              "2 of 3 checked: both work on this pull request and were broken on `main`. 1 couldn't be checked."
             ],
             "type": "string"
           },
@@ -10827,6 +10827,13 @@
             ],
             "type": "string"
           },
+          "dropped": {
+            "description": "Why a frame of it was hidden by the redaction; empty when none was.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          },
           "error": {
             "description": "Why it failed or wasn't run.",
             "examples": [
@@ -10872,7 +10879,8 @@
           "desktop",
           "phone",
           "desktop_full",
-          "phone_full"
+          "phone_full",
+          "dropped"
         ],
         "type": "object"
       },
@@ -10924,7 +10932,7 @@
           "verdict_text": {
             "description": "The verdict in words.",
             "examples": [
-              "Shown: fails on `main`, passes on this pull request."
+              "Works now: broken on `main`, works on this pull request."
             ],
             "type": "string"
           }
@@ -10946,14 +10954,14 @@
           "what": {
             "description": "What wasn't verified.",
             "examples": [
-              "redaction"
+              "Hidden for privacy"
             ],
             "type": "string"
           },
           "why": {
             "description": "Why it didn't run or was cut, or why nothing ran; empty otherwise.\nWhy, one line.",
             "examples": [
-              "the phone frame of \"The order is placed\": an email address showed after masking"
+              "the phone frame of \"The order is placed\": an email address still showed after masking"
             ],
             "type": "string"
           }

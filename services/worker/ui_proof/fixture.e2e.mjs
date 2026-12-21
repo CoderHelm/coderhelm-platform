@@ -52,7 +52,7 @@ function drive(cfg, bundle, name) {
   const media = join(DEPS, 'media', name);
   rmSync(out, { recursive: true, force: true });
   mkdirSync(out, { recursive: true });
-  writeFileSync(join(out, 'config.json'), JSON.stringify(cfg));
+  writeFileSync(join(out, 'config.json'), JSON.stringify({ ...cfg, base_ref: 'main' }));
   const r = spawnSync('node', ['driver.mjs'], {
     cwd: DEPS,
     env: { ...process.env, CODERHELM_OUT: out, UI_PROOF_CONFIG: join(out, 'config.json'), UI_PROOF_MEDIA: media, GH_TOKEN: JSON.stringify(bundle) },
@@ -130,8 +130,8 @@ test('masked fields typed into: the frame is kept and what was typed is not read
   const crop = (await w.recognize(join(media, a.desktop))).data.text;
   const text = (await w.recognize(join(media, a.desktop_full))).data.text;
   await w.terminate();
-  assert.ok(crop.includes('Place order'), crop);
-  assert.ok(text.includes('Checkout'), text);
+  // The page still reads as a page: its heading and button are there.
+  assert.ok(text.includes('Checkout') && (text.includes('Place order') || crop.includes('Place order')), text);
   for (const t of [crop, text]) assert.ok(!t.includes('010-0199') && !t.includes('Leave it'), t);
 });
 

@@ -76,6 +76,8 @@ pub struct Config {
     pub access_kind: String,
     pub ready_ms: u64,
     pub part_chars: usize,
+    /// The base branch, for the driver's own lines ("on `main`").
+    pub base_ref: String,
 }
 
 impl Config {
@@ -102,6 +104,7 @@ impl Config {
             access_kind: access.as_str().to_string(),
             ready_ms: READY_MS,
             part_chars: PART_CHARS,
+            base_ref: String::new(),
         }
     }
 
@@ -169,6 +172,7 @@ fn leg_of(v: &Value) -> Leg {
                     phone: t("phone"),
                     phone_full: t("phone_full"),
                     phone_passed: a["phone_passed"].as_bool(),
+                    dropped: t("dropped"),
                 }
             })
             .collect(),

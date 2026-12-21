@@ -39,44 +39,102 @@ fn img(src: &str, alt: &str, width: u32) -> String {
 
 /// The verdict in a few words, from the change's side.
 pub fn verdict_words(v: &Verdict, base_ref: &str) -> String {
-    let base = if base_ref.is_empty() {
-        "the base".to_string()
-    } else {
-        format!("`{base_ref}`")
-    };
+    let base = base_words(base_ref);
     match v {
-        Verdict::Shown => format!("Shown: fails on {base}, passes on this pull request."),
+        Verdict::Shown => format!("Works now: broken on {base}, works on this pull request."),
         Verdict::AlreadyTrue => {
-            format!("Passes on this pull request and on {base} too: true before the change.")
+            format!("Works on this pull request, and already worked on {base}.")
         }
-        Verdict::HeadOnly(_) => "Passes on this pull request; the base wasn't checked.".into(),
-        Verdict::Fails(w) => format!("Fails on this pull request: {w}. CoderHelm is fixing it."),
-        Verdict::Unverified(w) => format!("Not verified: {w}."),
+        Verdict::HeadOnly(_) => format!("Works on this pull request; {base} couldn't be checked."),
+        Verdict::Fails(w) => {
+            format!("Still broken on this pull request: {w}. CoderHelm is fixing it.")
+        }
+        Verdict::Unverified(w) => format!("Couldn't check: {w}."),
     }
 }
 
-/// How many criteria pass on the head, in a phrase.
+/// The base branch in a person's words: its name, else "the base branch".
+pub fn base_words(base_ref: &str) -> String {
+    if base_ref.is_empty() {
+        "the base branch".to_string()
+    } else {
+        format!("`{base_ref}`")
+    }
+}
+
+/// The subject and verb agreement for `k` of `of` criteria: "it", "both",
+/// "all 3", or the count; plural or not.
+fn subject(k: usize, of: usize) -> (String, bool) {
+    let s = if k == of {
+        match k {
+            1 => "it".to_string(),
+            2 => "both".to_string(),
+            _ => format!("all {k}"),
+        }
+    } else {
+        k.to_string()
+    };
+    (s, k != 1)
+}
+
+/// What the proof came to, in plain words: "2 of 3 checked: both work on
+/// this pull request and were broken on `main`. 1 couldn't be checked."
 pub fn tally(st: &State) -> String {
     let v = st.verdicts();
     let n = v.len();
-    let shown = v.iter().filter(|(_, v)| *v == Verdict::Shown).count();
-    let passes = v.iter().filter(|(_, v)| v.passes()).count();
-    let fails = v
-        .iter()
-        .filter(|(_, v)| matches!(v, Verdict::Fails(_)))
-        .count();
-    let open = n - passes - fails;
-    let mut parts = vec![format!("{passes} of {n} criteria pass on the head")];
-    if shown > 0 {
-        parts.push(format!("{shown} shown failing on the base"));
+    let count = |f: &dyn Fn(&Verdict) -> bool| v.iter().filter(|(_, x)| f(x)).count();
+    let shown = count(&|x| *x == Verdict::Shown);
+    let before = count(&|x| *x == Verdict::AlreadyTrue);
+    let only = count(&|x| matches!(x, Verdict::HeadOnly(_)));
+    let fails = count(&|x| matches!(x, Verdict::Fails(_)));
+    let open = count(&|x| matches!(x, Verdict::Unverified(_)));
+    let checked = n - open;
+    let base = base_words(&st.base_ref);
+    let mut out = String::new();
+    if checked == 0 {
+        return if n == 1 {
+            "It couldn't be checked.".to_string()
+        } else {
+            format!("None of the {n} could be checked.")
+        };
     }
-    if fails > 0 {
-        parts.push(format!("{fails} failing"));
-    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut part = |k: usize, f: &dyn Fn(&str, bool) -> String| {
+        if k > 0 {
+            let (sub, plural) = subject(k, checked);
+            parts.push(f(&sub, plural));
+        }
+    };
+    part(shown, &|s, p| {
+        format!(
+            "{s} {} on this pull request and {} broken on {base}",
+            if p { "work" } else { "works" },
+            if p { "were" } else { "was" }
+        )
+    });
+    part(before, &|s, p| {
+        format!(
+            "{s} {} on this pull request and already worked on {base}",
+            if p { "work" } else { "works" }
+        )
+    });
+    part(only, &|s, p| {
+        format!(
+            "{s} {} on this pull request, with {base} not checked",
+            if p { "work" } else { "works" }
+        )
+    });
+    part(fails, &|s, p| {
+        format!(
+            "{s} {} still broken on this pull request",
+            if p { "are" } else { "is" }
+        )
+    });
+    out.push_str(&format!("{checked} of {n} checked: {}.", parts.join("; ")));
     if open > 0 {
-        parts.push(format!("{open} not verified"));
+        out.push_str(&format!(" {open} couldn't be checked."));
     }
-    parts.join(", ")
+    out
 }
 
 fn sides_line(st: &State) -> String {
@@ -85,16 +143,19 @@ fn sides_line(st: &State) -> String {
         format!(
             "`{}` on {}",
             if st.base_ref.is_empty() {
-                "the base"
+                "the base branch"
             } else {
                 &st.base_ref
             },
             st.base_side.label()
         )
     } else {
-        "no base".to_string()
+        "the base branch not reached".to_string()
     };
-    format!("On `{}`: the head on {head}, {base}.", short(&st.head))
+    format!(
+        "Checked on `{}`: this pull request on {head}, {base}.",
+        short(&st.head)
+    )
 }
 
 /// The decisive assertion of a leg: its first failure, else its last.
@@ -128,7 +189,10 @@ fn side_frame(title: &str, leg: &super::Leg, criterion: &str) -> String {
                 format!(" ({})", crate::pr_body::one_line(&leg.why))
             }
         )),
-        None => out.push_str(": no frame was kept"),
+        None => match a.map(|a| a.dropped.trim()).filter(|d| !d.is_empty()) {
+            Some(d) => out.push_str(&format!(": hidden, {}", d.trim_end_matches('.'))),
+            None => out.push_str(": no picture was taken"),
+        },
     }
     out
 }
@@ -163,7 +227,9 @@ fn criterion_block(i: usize, c: &CriterionProof, st: &State) -> String {
         super::GIF_WIDTH,
     );
     if !gif.is_empty() {
-        out.push_str(&format!("\n\n**The decisive moment on the head**\n\n{gif}"));
+        out.push_str(&format!(
+            "\n\n**The deciding moment on this pull request**\n\n{gif}"
+        ));
     }
     out
 }
@@ -177,7 +243,7 @@ pub fn block(st: &State, run_url: &str) -> Option<String> {
     }
     let mut out = format!("{HEADING}\n\n{}", sides_line(st));
     if !st.criteria.is_empty() {
-        out.push_str(&format!(" {}.", upper_first(&tally(st))));
+        out.push_str(&format!(" {}", tally(st)));
     }
     if let Some(u) = https(run_url) {
         out.push_str(&format!(
@@ -190,7 +256,7 @@ pub fn block(st: &State, run_url: &str) -> Option<String> {
     }
     let open = st.unverified();
     if !open.is_empty() {
-        out.push_str("\n\n**Not verified:**");
+        out.push_str("\n\n**Couldn't check:**");
         for (what, why) in open.iter().take(8) {
             out.push_str(&format!(
                 "\n- {}: {}",
@@ -237,9 +303,10 @@ pub fn title(st: &State) -> String {
         return "No screen changed".into();
     }
     if st.criteria.is_empty() {
-        return "Nothing verified in a browser".into();
+        return "Nothing could be checked in a browser".into();
     }
-    upper_first(&tally(st))
+    // A check's title is plain text: no code marks.
+    upper_first(&tally(st)).replace('`', "")
 }
 
 /// The check's summary: each criterion's verdict, then what wasn't
@@ -265,7 +332,7 @@ pub fn summary(st: &State, run_url: &str) -> String {
         }
     }
     let open = st.unverified();
-    out.push_str("\n**Not verified:**");
+    out.push_str("\n**Couldn't check:**");
     if open.is_empty() {
         if st.screen {
             out.push_str(" nothing; every criterion ran on both sides with every frame kept.");

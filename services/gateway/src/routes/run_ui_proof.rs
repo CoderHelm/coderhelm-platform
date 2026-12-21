@@ -43,6 +43,9 @@ pub struct RunUiProofAssertion {
     /// The whole viewport at 390 wide.
     #[schema(example = "")]
     pub phone_full: String,
+    /// Why a frame of it was hidden by the redaction; empty when none was.
+    #[schema(example = "")]
+    pub dropped: String,
 }
 
 /// One scenario on one side.
@@ -89,7 +92,7 @@ pub struct RunUiProofCriterion {
     #[schema(example = "shown")]
     pub verdict: String,
     /// The verdict in words.
-    #[schema(example = "Shown: fails on `main`, passes on this pull request.")]
+    #[schema(example = "Works now: broken on `main`, works on this pull request.")]
     pub verdict_text: String,
     /// The scenario's steps in words.
     #[schema(example = json!(["Open `/cart`", "Expect: The cart shows one total line"]))]
@@ -118,11 +121,11 @@ pub struct RunUiProofSide {
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct RunUiProofGap {
     /// What wasn't verified.
-    #[schema(example = "redaction")]
+    #[schema(example = "Hidden for privacy")]
     pub what: String,
     /// Why it didn't run or was cut, or why nothing ran; empty otherwise.
     #[schema(
-        example = "the phone frame of \"The order is placed\": an email address showed after masking"
+        example = "the phone frame of \"The order is placed\": an email address still showed after masking"
     )]
     /// Why, one line.
     pub why: String,
@@ -153,7 +156,7 @@ pub struct RunUiProof {
     pub unverified: Vec<RunUiProofGap>,
     /// The check's title on the pull request.
     #[schema(
-        example = "2 of 3 criteria pass on the head, 2 shown failing on the base, 1 not verified"
+        example = "2 of 3 checked: both work on this pull request and were broken on `main`. 1 couldn't be checked."
     )]
     /// The check's title.
     pub title: String,
@@ -191,6 +194,7 @@ fn leg(l: &ui::Leg) -> RunUiProofLeg {
                 phone: https(&a.phone),
                 desktop_full: https(&a.desktop_full),
                 phone_full: https(&a.phone_full),
+                dropped: a.dropped.clone(),
             })
             .collect(),
         video: https(&l.video),
@@ -286,7 +290,7 @@ mod tests {
                 ..Default::default()
             }],
             dropped: vec![
-                "the phone frame of \"One total line\": an email address showed after masking"
+                "the phone frame of \"One total line\": an email address still showed after masking"
                     .into(),
             ],
             ..Default::default()
@@ -297,7 +301,7 @@ mod tests {
         assert!(a.phone.is_empty());
         assert!(v.criteria[0].head.video.is_empty());
         assert_eq!(v.criteria[0].verdict, "head_only");
-        assert!(v.unverified.iter().any(|g| g.what == "redaction"));
+        assert!(v.unverified.iter().any(|g| g.what == "Hidden for privacy"));
         assert_eq!(v.conclusion, "neutral");
     }
 }

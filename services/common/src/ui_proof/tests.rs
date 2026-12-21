@@ -287,7 +287,7 @@ fn budgets_cut_steps_scenarios_and_name_what_they_cut() {
     st.cut
         .push("the 6 minute budget for every scenario ran out; what came after wasn't run".into());
     assert!(
-        st.unverified().iter().any(|(w, _)| w == "budget"),
+        st.unverified().iter().any(|(w, _)| w == "Cut short"),
         "{:?}",
         st.unverified()
     );
@@ -387,7 +387,7 @@ fn the_pr_block_has_a_before_and_after_table_and_one_gif_per_criterion() {
     }
     assert!(b.starts_with(HEADING));
     assert!(
-        b.contains("On `abc1234`: the head on the preview, `main` on staging."),
+        b.contains("Checked on `abc1234`: this pull request on the preview, `main` on staging."),
         "{b}"
     );
     assert!(
@@ -396,10 +396,10 @@ fn the_pr_block_has_a_before_and_after_table_and_one_gif_per_criterion() {
             && b.contains("[whole page](https://"),
         "{b}"
     );
-    assert!(b.contains("Shown: fails on `main`, passes on this pull request."));
+    assert!(b.contains("Works now: broken on `main`, works on this pull request."));
     assert_eq!(b.matches("alt=\"The decisive moment:").count(), 2, "{b}");
     assert!(b.contains("[run page](https://app.coderhelm.example/runs/detail?id=r1)"));
-    assert!(b.contains("**Not verified:**"));
+    assert!(b.contains("**Couldn't check:**"));
     assert!(
         b.contains("\"The order email is sent once\": it can't be shown in a browser"),
         "{b}"
@@ -428,7 +428,7 @@ fn the_check_is_neutral_by_default_red_only_when_required_and_says_what_wasnt_ve
         let title = body["output"]["title"].as_str().unwrap_or("");
         std::fs::write(p, format!("{title}\n{summary}")).unwrap();
     }
-    assert!(summary.contains("**Not verified:**"));
+    assert!(summary.contains("**Couldn't check:**"));
     assert!(summary.contains("mail job"), "{summary}");
     assert!(summary.contains("UI proof required"));
     // Required: a criterion not verified turns it red.
@@ -441,7 +441,7 @@ fn the_check_is_neutral_by_default_red_only_when_required_and_says_what_wasnt_ve
     all.cut.clear();
     all.dropped.clear();
     assert_eq!(present::conclusion(&all), "success");
-    assert!(present::summary(&all, "").contains("Not verified:** nothing"));
+    assert!(present::summary(&all, "").contains("Couldn't check:** nothing"));
     // A head that couldn't be reached says why.
     let mut gone = state(false);
     for c in &mut gone.criteria {
@@ -453,10 +453,7 @@ fn the_check_is_neutral_by_default_red_only_when_required_and_says_what_wasnt_ve
     }
     let s = present::summary(&gone, "");
     assert!(s.contains("printed no address"), "{s}");
-    assert_eq!(
-        present::title(&gone),
-        "0 of 3 criteria pass on the head, 3 not verified"
-    );
+    assert_eq!(present::title(&gone), "None of the 3 could be checked.");
 }
 
 #[test]
@@ -515,7 +512,7 @@ fn ocr_text_drops_a_frame_for_a_held_value_a_real_email_or_a_phone() {
     let r: Value = serde_json::from_str(RESULTS).unwrap();
     let mut leak = r.clone();
     leak["scenarios"][0]["sides"]["head"]["assertions"][2]["desktop"] = json!("");
-    leak["dropped"] = json!(["the desktop frame of \"The cart shows one total line\" (\"The cart shows one total line\" on the head): an email address showed after masking"]);
+    leak["dropped"] = json!(["the desktop frame of \"The cart shows one total line\" (\"The cart shows one total line\" on the head): an email address still showed after masking"]);
     let cfg = config();
     let got = driver::read(&leak, &cfg);
     assert!(got.legs[0].0.assertions[2].desktop.is_empty());
@@ -532,7 +529,7 @@ fn ocr_text_drops_a_frame_for_a_held_value_a_real_email_or_a_phone() {
         dropped: got.dropped,
         ..Default::default()
     };
-    assert!(present::summary(&st, "").contains("an email address showed after masking"));
+    assert!(present::summary(&st, "").contains("an email address still showed after masking"));
 }
 
 // ── when it runs ──────────────────────────────────────────────────────────

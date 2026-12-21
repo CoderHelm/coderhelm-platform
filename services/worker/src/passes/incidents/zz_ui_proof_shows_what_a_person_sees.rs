@@ -66,7 +66,7 @@ fn results() -> serde_json::Value {
                 "base": {"ran": true, "assertions": [a("The order is placed", Some(false), "base", 0, 1)], "video": "s1/base/video.mp4", "gif": "", "trace": "", "console_errors": [], "failed_requests": [], "secs": 12.0}}}
         ],
         "cut": [],
-        "dropped": ["the phone frame of \"The total shows\" (\"The cart shows one total line\" on the head): an email address showed after masking"],
+        "dropped": ["the phone frame of \"The total shows\" (\"The cart shows one total line\" on the head): an email address still showed after masking"],
         "secs": 61.0
     })
 }
@@ -162,8 +162,11 @@ fn the_check_is_neutral_by_default_and_names_what_wasnt_verified() {
     let c = present::check_body(&st, "https://app.shop.example/runs/detail?id=r7");
     assert_eq!(c["conclusion"], "neutral");
     let s = c["output"]["summary"].as_str().unwrap();
-    assert!(s.contains("Not verified:"), "{s}");
-    assert!(s.contains("an email address showed after masking"), "{s}");
+    assert!(s.contains("Couldn't check:"), "{s}");
+    assert!(
+        s.contains("an email address still showed after masking"),
+        "{s}"
+    );
     assert_eq!(present::conclusion(&proof(true)), "failure");
 }
 

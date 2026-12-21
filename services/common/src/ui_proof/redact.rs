@@ -156,15 +156,15 @@ pub fn hit(text: &str, held: &[String]) -> Option<String> {
         .iter()
         .any(|h| !h.is_empty() && (text.contains(h.as_str()) || squeezed.contains(h.as_str())))
     {
-        return Some("a secret CoderHelm holds for the repository showed".into());
+        return Some("a secret CoderHelm holds for the repository still showed".into());
     }
     let email = regex::Regex::new(EMAIL).ok()?;
     if email.find_iter(text).any(|m| !reserved_email(m.as_str())) {
-        return Some("an email address showed after masking".into());
+        return Some("an email address still showed after masking".into());
     }
     let phone = regex::Regex::new(PHONE).ok()?;
     if phone.is_match(text) {
-        return Some("a phone number showed after masking".into());
+        return Some("a phone number still showed after masking".into());
     }
     None
 }
