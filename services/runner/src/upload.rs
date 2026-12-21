@@ -118,6 +118,7 @@ pub fn request(
         base_sha: base_sha.to_string(),
         diff_hash: upload::diff_hash(&commits),
         commits,
+        repo: String::new(),
     }
 }
 

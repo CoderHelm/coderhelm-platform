@@ -368,6 +368,16 @@ pub struct Placement {
     /// ticket's), so no machine can be named.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub choosing_repo: bool,
+    /// The repositories the run works in when it spans several
+    /// (`owner/name`, the plan's order): its plan's, else the ones its
+    /// ticket names. Empty: one repository.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<String>,
+    /// A run across several repositories that codes in the cloud because
+    /// the machine isn't ready for one of them: that repository (`why`
+    /// says what it lacks).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blocked_repo: String,
 }
 
 /// Where a run reading its ticket goes next (`Placement::next`).

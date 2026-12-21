@@ -229,6 +229,22 @@ pub fn ticket_names_only_disabled(text: &str, repos: &[TeamRepo]) -> Option<Stri
     }
 }
 
+/// The repos turned on for runs that the ticket names, when it names more
+/// than one (`owner/name`, in the team's order): a ticket that will likely
+/// change several repositories. Empty otherwise.
+pub fn ticket_names_several(text: &str, repos: &[TeamRepo]) -> Vec<String> {
+    let named: Vec<String> = named_repos(text, repos)
+        .into_iter()
+        .filter(|r| r.enabled)
+        .map(|r| r.full_name.clone())
+        .collect();
+    if named.len() > 1 {
+        named
+    } else {
+        Vec::new()
+    }
+}
+
 /// The labels a ticket writes its repo under, at the start of a line.
 const REPO_LABELS: &[&str] = &["repo:", "repository:", "repo -", "target repo:"];
 
@@ -378,6 +394,18 @@ mod tests {
                 enabled: false,
             },
         ]
+    }
+
+    #[test]
+    fn a_ticket_naming_several_repos_that_are_on_names_them_all() {
+        let r = repos();
+        assert_eq!(
+            ticket_names_several("Return the refund from Acme/api and show it in web-app", &r),
+            vec!["Acme/web-app".to_string(), "Acme/api".to_string()]
+        );
+        // One repo, or one on and one off: not several.
+        assert!(ticket_names_several("Fix the menu in web-app", &r).is_empty());
+        assert!(ticket_names_several("Move web-app's guide into handbook-docs", &r).is_empty());
     }
 
     #[test]

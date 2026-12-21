@@ -489,6 +489,7 @@ fn upload_work(
     worktree: &Path,
     ob: &mut Outbox,
     kind: UploadKind,
+    parts_sent: bool,
 ) -> Result<Option<Verdict>, ApiError> {
     let msg = match kind {
         UploadKind::Final => format!("{}: finish the round", c.brief.ticket_key),
@@ -501,7 +502,9 @@ fn upload_work(
         &crate::project::brought_of(&c.run_id),
     )
     .unwrap_or_default();
-    if commits.is_empty() {
+    // Nothing in the round's own repository after its parts were sent: an
+    // empty final upload lands the parts.
+    if commits.is_empty() && !(parts_sent && kind == UploadKind::Final) {
         return Ok(None);
     }
     crate::runs::update(&c.run_id, |e| e.state = "uploading".into());
@@ -553,6 +556,62 @@ fn upload_work(
     Err(last)
 }
 
+/// Uploads each part's work of a round across several repositories (a
+/// final upload each, `UploadRequest::repo`): the count sent. A part the
+/// gate refuses refuses the round (`None`).
+fn upload_parts(
+    ctx: &Ctx,
+    c: &Claimed,
+    shared: &Shared,
+    copies: &[crate::parts::Copy],
+    ob: &mut Outbox,
+) -> Result<Option<usize>, ApiError> {
+    let msg = format!("{}: finish the round", c.brief.ticket_key);
+    let mut sent = 0;
+    for (repo, base, commits) in crate::parts::work(copies, &msg) {
+        let mut req = upload::request(
+            c.round,
+            shared.epoch.load(Ordering::SeqCst),
+            UploadKind::Final,
+            &base,
+            commits,
+        );
+        req.repo = repo.clone();
+        ob.push(
+            Summary::Diff {
+                hash: req.diff_hash.clone(),
+                files: upload::file_count(&req.commits),
+            },
+            true,
+        );
+        post_all(ctx, c, ob)?;
+        let mut answer = Err(ApiError::Net("not tried".into()));
+        for i in 0..4 {
+            answer = ctx.api.upload(&ctx.device_id, &c.run_id, &req);
+            match &answer {
+                Err(e) if e.transient() => std::thread::sleep(Duration::from_secs(5 * (i + 1))),
+                _ => break,
+            }
+        }
+        let a = answer?;
+        crate::runlog::write(
+            &c.run_id,
+            "upload",
+            &format!(
+                "Uploaded {} commit(s) of {repo}: CoderHelm answered {}",
+                req.commits.len(),
+                format!("{:?}", a.verdict).to_lowercase()
+            ),
+        );
+        if a.verdict == Verdict::Refused {
+            log::event("part_refused", &[("run", &c.run_id), ("repo", &repo)]);
+            return Ok(None);
+        }
+        sent += 1;
+    }
+    Ok(Some(sent))
+}
+
 fn post_all(ctx: &Ctx, c: &Claimed, ob: &mut Outbox) -> Result<(), ApiError> {
     let mut last = Ok(());
     for i in 0..4 {
@@ -573,6 +632,14 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     let plan_round = b.kind == runner_api::run::RoundKind::Plan;
     let run_root = home::work_dir().join(&c.run_id);
     let mut worktree = run_root.clone();
+    // A round across several repositories: one copy each under the run's
+    // folder, the brief's own in its folder (`crate::parts`).
+    let multi = crate::parts::multi(b);
+    if multi {
+        worktree = crate::parts::own_copy(&run_root, b);
+    }
+    let part_copies: std::cell::RefCell<Vec<crate::parts::Copy>> =
+        std::cell::RefCell::new(Vec::new());
     let run_dir = home::run_dir().join(&c.run_id);
     let siblings: std::cell::RefCell<Vec<(PathBuf, PathBuf, crate::plan_space::Made)>> =
         std::cell::RefCell::new(Vec::new());
@@ -605,7 +672,8 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         if !ctx.team.keep_clones {
             home::remove(&home::clone_dir(&b.repo));
         }
-        if plan_round {
+        crate::parts::remove(&part_copies.borrow(), ctx.team.keep_clones);
+        if plan_round || multi {
             home::remove(&run_root);
         }
     };
@@ -769,6 +837,34 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         finish(ctx, c, shared, &e);
         return e;
     }
+    // The other repositories' copies, beside it.
+    if multi {
+        match crate::parts::make(c, &run_root) {
+            Ok(v) => {
+                crate::runlog::write(
+                    &c.run_id,
+                    "start",
+                    &format!("One copy per repository: {}", b.repos().join(", ")),
+                );
+                *part_copies.borrow_mut() = v;
+            }
+            Err(code) => {
+                cleanup(&worktree);
+                let e = End::new(
+                    if code == "R-CLONE-FAILED" {
+                        Outcome::NotReady
+                    } else {
+                        Outcome::Failed
+                    },
+                    code,
+                    None,
+                );
+                log::event("parts_failed", &[("run", &c.run_id), ("code", code)]);
+                finish(ctx, c, shared, &e);
+                return e;
+            }
+        }
+    }
     // A plan's other repositories, each in its own worktree beside it.
     if let Some(l) = &plan_layout {
         *siblings.borrow_mut() = crate::plan_space::make_siblings(l);
@@ -803,6 +899,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
 
     // The profile, written fresh.
     let mut limits = b.limits.clone();
+    if multi {
+        limits.commands = crate::parts::commands(b);
+    }
     if plan_round {
         // A plan runs no repository commands.
         limits.commands.clear();
@@ -978,10 +1077,18 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     );
     let prof = profile::RunProfile {
         // A plan's working folder is the mirror's root.
+        // A round across several repositories works from the run's
+        // folder, which holds every copy.
         worktree: plan_layout
             .as_ref()
             .map(|l| l.root.clone())
-            .unwrap_or_else(|| worktree.clone()),
+            .unwrap_or_else(|| {
+                if multi {
+                    run_root.clone()
+                } else {
+                    worktree.clone()
+                }
+            }),
         root: home::root(),
         user_home: home::user_home(),
         limits,
@@ -1812,7 +1919,20 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             Some(kind),
             &own_items,
         );
-        match upload_work(ctx, c, shared, &worktree, &mut ob, kind) {
+        // Each other repository's work first, then the round's own,
+        // which lands them all.
+        let parts_sent = if multi && kind == UploadKind::Final {
+            upload_parts(ctx, c, shared, &part_copies.borrow(), &mut ob)
+        } else {
+            Ok(Some(0))
+        };
+        let own = match parts_sent {
+            Ok(Some(n)) => upload_work(ctx, c, shared, &worktree, &mut ob, kind, n > 0),
+            // A part the gate refused: nothing of the round lands.
+            Ok(None) => Ok(Some(Verdict::Refused)),
+            Err(e) => Err(e),
+        };
+        match own {
             Ok(Some(Verdict::Refused)) => {
                 end = End::new(Outcome::Failed, "R-UPLOAD-REFUSED", None);
             }

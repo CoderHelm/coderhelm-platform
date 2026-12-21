@@ -18,6 +18,7 @@ pub(crate) mod hand_off;
 pub(crate) mod land;
 pub(crate) mod merge_rule;
 pub(crate) mod move_run;
+pub(crate) mod multi;
 pub(crate) mod own_setup;
 pub(crate) mod plan_here;
 pub(crate) mod team;
@@ -322,6 +323,85 @@ pub(crate) async fn assign(
         devices,
         works,
     }
+}
+
+/// Where a run across several repositories (`repos`, `owner/name`, the
+/// run's own first) goes now (`route::decide_parts`): the assignee's
+/// machine only when it is ready for every one of them. The second value
+/// names the repository it isn't ready for, when that is the reason.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn assign_parts(
+    state: &WorkerState,
+    github: &GitHubClient,
+    team: &str,
+    repos: &[String],
+    assignee_id: &str,
+    assignee_link: Option<&str>,
+    over: Option<route::Override>,
+    override_by_assignee: bool,
+) -> (Assignment, String) {
+    let t = tables(state);
+    let policy = team_policy(state, team).await;
+    let member = match assignee_id {
+        "" => None,
+        id => member(state, team, id).await,
+    };
+    let settings = match &member {
+        Some(m) => t.settings_of(team, &m.user_id).await.unwrap_or_default(),
+        None => Default::default(),
+    };
+    let devices = t.devices(team).await.unwrap_or_default();
+    let works = t.team_works(team).await.unwrap_or_default();
+    // What the assignee's GitHub access reads, repository by repository.
+    let mut readable: Vec<String> = Vec::new();
+    if let Some(m) = &member {
+        for r in repos {
+            let (owner, name) = r.split_once('/').unwrap_or(("", r));
+            let perm = github_permission(github, owner, name, &m.github_login).await;
+            if may_route_local(&perm) {
+                readable.push(r.to_ascii_lowercase());
+            }
+        }
+    }
+    let who = member.as_ref().map(|m| route::Assignee {
+        user_id: m.user_id.clone(),
+        role: m.role.clone(),
+        github_linked: !m.github_login.is_empty(),
+        can_read: true,
+    });
+    let machines = match &member {
+        Some(m) => machines_of(&devices, &works, &m.user_id),
+        None => Vec::new(),
+    };
+    let name = member.as_ref().map(|m| m.name.as_str()).unwrap_or("");
+    let can_read = |r: &str| readable.contains(&r.to_ascii_lowercase());
+    let (decision, blocked) = route::decide_parts(
+        &route::Input {
+            kill_switch: policy.as_ref().is_some_and(paused),
+            policy: policy.as_ref().map(|p| &p.local_runs),
+            repo: repos.first().map(String::as_str).unwrap_or(""),
+            assignee_name: name,
+            assignee: who,
+            unlinked: route::unlinked_reason(assignee_link),
+            settings: Some(&settings),
+            machines: &machines,
+            over,
+            override_by_assignee,
+            now: now(),
+        },
+        repos,
+        &can_read,
+    );
+    (
+        Assignment {
+            member,
+            decision,
+            policy,
+            devices,
+            works,
+        },
+        blocked,
+    )
 }
 
 /// How many rounds a person has waiting for their machines, and how many

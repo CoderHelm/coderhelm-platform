@@ -3762,6 +3762,13 @@
                 "description": "A plan round's planner instructions (`RoundKind::Plan` only)."
               }
             ]
+          },
+          "parts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RepoPart"
+            },
+            "description": "A run across several repositories: the other repositories of the\nround, each in its own copy beside `repo`'s (one folder per\nrepository under the run's folder), each uploaded on its own and\nopened as its own pull request. Empty: the round is `repo` alone."
           }
         }
       },
@@ -4120,6 +4127,13 @@
           },
           "brief": {
             "$ref": "#/components/schemas/Brief"
+          },
+          "part_clones": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CloneGrant"
+            },
+            "description": "A round across several repositories: one clone credential per part\n([`Brief::parts`], in its order)."
           }
         }
       },
@@ -8056,6 +8070,17 @@
           "choosing_repo": {
             "type": "boolean",
             "description": "While the run reads its ticket: its repo isn't picked yet (a Jira\nticket's), so no machine can be named."
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The repositories the run works in when it spans several\n(`owner/name`, the plan's order): its plan's, else the ones its\nticket names. Empty: one repository."
+          },
+          "blocked_repo": {
+            "type": "string",
+            "description": "A run across several repositories that codes in the cloud because\nthe machine isn't ready for one of them: that repository (`why`\nsays what it lacks)."
           }
         }
       },
@@ -9140,6 +9165,49 @@
           },
           "message": {
             "type": "string"
+          }
+        }
+      },
+      "RepoPart": {
+        "type": "object",
+        "description": "One more repository of a round across several ([`Brief::parts`]).",
+        "required": [
+          "repo",
+          "base_branch",
+          "base_sha"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "base_branch": {
+            "type": "string"
+          },
+          "base_sha": {
+            "type": "string",
+            "description": "The commit its copy starts from."
+          },
+          "plan": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlanTask"
+            },
+            "description": "The plan's tasks in this repository."
+          },
+          "scope": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The files the round may change here; empty: this part's plan files."
+          },
+          "commands": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "This repository's own check commands."
           }
         }
       },
@@ -11765,6 +11833,10 @@
             "items": {
               "$ref": "#/components/schemas/UploadCommit"
             }
+          },
+          "repo": {
+            "type": "string",
+            "description": "In a round across several repositories, the part this upload is\nfor (`owner/name`, one of the brief's parts), uploaded before the\nround's own; empty: the brief's `repo`. A part's final upload is\nkept and lands with the round's own final upload."
           }
         }
       },

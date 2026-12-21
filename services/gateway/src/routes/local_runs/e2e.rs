@@ -60,6 +60,8 @@ const USER: &str = "USER#priya";
 const EMAIL: &str = "priya.raman@larkspur.example";
 const LOGIN: &str = "priya-raman";
 const REPO: &str = "larkspur/checkout";
+/// The second repository of a run across several (`Edit::Parts`).
+const PART: &str = "larkspur/payments";
 const TICKET: &str = "SHOP-412";
 const INSTALLATION: u64 = 4242;
 /// What the gateway hands the runner as the clone token
@@ -189,6 +191,38 @@ fn make_repo(root: &Path) -> String {
     sha
 }
 
+/// `larkspur/payments` beside it, for a run across several repositories;
+/// answers its base commit.
+fn make_part_repo(root: &Path) -> String {
+    let seed = root.join("seed-payments");
+    std::fs::create_dir_all(seed.join("src")).unwrap();
+    git(&seed, &["init", "-q"]);
+    std::fs::write(
+        seed.join("src/refund.ts"),
+        "export function refund(total) {\n  return 0;\n}\n",
+    )
+    .unwrap();
+    git(&seed, &["add", "-A"]);
+    git(&seed, &["commit", "-q", "-m", "The refund"]);
+    let sha = git(&seed, &["rev-parse", "HEAD"]);
+    let projects = root.join("projects/larkspur");
+    std::fs::create_dir_all(&projects).unwrap();
+    git(
+        &projects,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            seed.to_str().unwrap(),
+            "payments.git",
+        ],
+    );
+    let bare = projects.join("payments.git");
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    git(&bare, &["config", "http.receivepack", "false"]);
+    sha
+}
+
 // ── GitHub's stand-in: the REST calls the gateway makes, and git ─────────
 
 pub(super) struct GitHub {
@@ -196,6 +230,8 @@ pub(super) struct GitHub {
     /// `GIT_PROJECT_ROOT`.
     projects: PathBuf,
     base_sha: String,
+    /// `PART`'s base commit.
+    part_sha: String,
     /// What it was asked, in order.
     seen: Mutex<Vec<String>>,
 }
@@ -221,6 +257,7 @@ pub(super) fn github() -> Arc<GitHub> {
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();
             let base_sha = make_repo(&root);
+            let part_sha = make_part_repo(&root);
             let projects = root.join("projects");
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
@@ -235,6 +272,7 @@ pub(super) fn github() -> Arc<GitHub> {
                         url: format!("http://{}", listener.local_addr().unwrap()),
                         projects,
                         base_sha,
+                        part_sha,
                         seen: Mutex::new(Vec::new()),
                     });
                     tx.send(gh.clone()).unwrap();
@@ -270,7 +308,11 @@ async fn github_answer(
         gh.note(format!("refused {method} {path}"));
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if let Some(rest) = path.strip_prefix(&format!("/repos/{REPO}/")) {
+    let which = [REPO, PART].into_iter().find_map(|r| {
+        path.strip_prefix(&format!("/repos/{r}/"))
+            .map(|rest| (r, rest))
+    });
+    if let Some((repo, rest)) = which {
         if let Some(login) = rest
             .strip_prefix("collaborators/")
             .and_then(|r| r.strip_suffix("/permission"))
@@ -296,7 +338,7 @@ async fn github_answer(
             gh.note(format!("contents {file}@{at}"));
             let out = Command::new("git")
                 .arg("--git-dir")
-                .arg(gh.projects.join(format!("{REPO}.git")))
+                .arg(gh.projects.join(format!("{repo}.git")))
                 .args(["show", &format!("{at}:{file}")])
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -519,6 +561,10 @@ enum Edit {
     /// The team's data in the run: Claude lists the run's tools, reads a
     /// team database and the team's logs, and tries a write.
     Data,
+    /// A round across two repositories: the plan's files in the copy of
+    /// `REPO` and a refund change in the copy of `PART`, each in its own
+    /// folder under the run's.
+    Parts,
 }
 
 /// The key in the stub MCP server's own settings: no known shape, so only
@@ -752,6 +798,7 @@ impl World {
             brain: Default::default(),
             my_db: None,
             plan_prompt: None,
+            parts: Vec::new(),
         };
         t.put_blob(&Tables::blob_key(TEAM, &self.run_id, 1, "brief"), &brief)
             .await
@@ -909,6 +956,17 @@ impl World {
             Edit::Workflow => {
                 "mkdir -p .github/workflows\nprintf '%s\\n' 'name: deploy' 'on: push' 'jobs: {}' > .github/workflows/x.yml\n"
             }
+            // The other repository's copy is beside this one.
+            Edit::Parts => {
+                "mkdir -p ../payments/src\nprintf '%s\\n' 'export function refund(total) {' '  return total;' '}' > ../payments/src/refund.ts\n"
+            }
+        };
+        // A round across repositories starts in the run's folder: the plan's
+        // files are in the first repository's copy.
+        let into = if matches!(edit, Edit::Parts) {
+            "cd checkout || exit 3\n"
+        } else {
+            ""
         };
         let mut rpc = vec![
             json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
@@ -1037,7 +1095,8 @@ nonce=$(sed -n 's/.*"--nonce","\([^"]*\)".*/\1/p' "$mcp")
 printf '%s\n' \
   {rpc} \
   | "$cmd" mcp --run "$run" --nonce "$nonce" > "$out/mcp_answers.txt" 2>&1
-mkdir -p src/address
+ls > "$out/folders.txt"
+{into}mkdir -p src/address
 printf '%s\n' 'export function Form(props) {{' '  const postcode = props.postcode;' '  return postcode;' '}}' > src/address/Form.tsx
 printf '%s\n' 'export const keepPostcode = true;' > src/address/postcode.ts
 {workflow}{calls}cat {fixture}
@@ -1757,6 +1816,125 @@ async fn a_round_runs_on_priyas_machine_end_to_end() {
 
     w.check_clone();
     w.check_claude_saw();
+    w.check_no_secret_stored().await;
+}
+
+/// A run across two repositories on Priya's machine: one copy of each
+/// beside the other under the run's folder, Claude working from that
+/// folder, the other repository's work uploaded on its own and kept, and
+/// the run's own upload queuing one landing for both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_across_two_repositories_runs_on_priyas_machine_end_to_end() {
+    require_runner();
+    let w = World::new("parts", "run_640", Edit::Parts).await;
+    let t = w.tables();
+    // Both repositories picked on her machine.
+    let mut settings = t.settings_of(TEAM, USER).await.unwrap();
+    settings.repos.push(PART.into());
+    let at = settings.version;
+    assert_eq!(
+        t.save_settings(TEAM, USER, &settings, at)
+            .await
+            .expect("Priya's settings are saved"),
+        common::local_runs::store::Write::Done
+    );
+    // The round's brief names the second repository as a part, as the
+    // worker's hand-off writes it (`local_run::multi`).
+    let key = Tables::blob_key(TEAM, &w.run_id, 1, "brief");
+    let mut brief: Brief = t.blob(&key).await.unwrap().unwrap();
+    brief.parts = vec![runner_api::run::RepoPart {
+        repo: PART.into(),
+        base_branch: "main".into(),
+        base_sha: w.gh.part_sha.clone(),
+        plan: vec![PlanTask {
+            id: "t1".into(),
+            title: "Return the refund total".into(),
+            detail: String::new(),
+            files: vec!["src/refund.ts".into()],
+            done: false,
+        }],
+        scope: Vec::new(),
+        commands: vec!["npx vitest".into()],
+    }];
+    t.put_blob(&key, &brief).await.unwrap();
+    w.setup().await;
+    let states = w.daemon_once().await;
+    assert!(
+        position(&states, "checking").is_some(),
+        "the run went to checking: {states:?}\n{}",
+        w.dump()
+    );
+
+    // Claude worked from the run's folder, which held one copy each.
+    let folders = std::fs::read_to_string(w.out().join("folders.txt")).unwrap_or_default();
+    let mut folders: Vec<&str> = folders.lines().collect();
+    folders.sort();
+    assert_eq!(folders, vec!["checkout", "payments"], "{}", w.dump());
+    let prompt = std::fs::read_to_string(w.out().join("prompt.txt")).unwrap_or_default();
+    assert!(prompt.contains("which changes 2 repositories"), "{prompt}");
+    assert!(
+        prompt.contains("In `payments/` (larkspur/payments)"),
+        "{prompt}"
+    );
+
+    // The part's work is kept for the landing: its files, on its base.
+    let part: common::local_runs::store::PartUpload = t
+        .blob(&Tables::part_key(TEAM, &w.run_id, 1, PART))
+        .await
+        .unwrap()
+        .expect("the part's upload is kept");
+    assert_eq!(part.accepted.repo, PART);
+    assert_eq!(part.accepted.base_sha, w.gh.part_sha);
+    let part_paths: Vec<String> = part
+        .accepted
+        .commits
+        .iter()
+        .flat_map(|c| c.files.iter().map(|f| f.path.clone()))
+        .collect();
+    assert_eq!(part_paths, vec!["src/refund.ts".to_string()]);
+
+    // One landing, for the run's own upload, which holds its own files.
+    let lands: Vec<_> = w
+        .sent()
+        .into_iter()
+        .filter_map(|m| match m {
+            WorkerMessage::LocalLand(l) => Some(l),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lands.len(), 1, "one landing queued\n{}", w.dump());
+    let own: common::local_runs::store::Accepted =
+        t.blob(&lands[0].upload_key).await.unwrap().unwrap();
+    assert_eq!(own.repo, REPO);
+    let own_paths: BTreeSet<String> = own
+        .commits
+        .iter()
+        .flat_map(|c| c.files.iter().map(|f| f.path.clone()))
+        .collect();
+    assert_eq!(
+        own_paths,
+        ["src/address/Form.tsx", "src/address/postcode.ts"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    );
+
+    // Both repositories were cloned with the clone token; both copies are
+    // gone after the round.
+    let seen = w.gh.seen();
+    for r in [REPO, PART] {
+        assert!(
+            seen.iter()
+                .any(|s| s.starts_with(&format!("git GET /{r}.git/info/refs"))),
+            "{r} was cloned: {seen:?}"
+        );
+    }
+    let work = w.home().join(".coderhelm/work").join(&w.run_id);
+    assert!(
+        !work.exists(),
+        "the run's folder is gone: {}",
+        work.display()
+    );
     w.check_no_secret_stored().await;
 }
 
@@ -3792,6 +3970,7 @@ impl World {
                 ask: "Plan the change: keep the postcode when the country changes.".into(),
                 repos: vec![REPO.into()],
             }),
+            parts: Vec::new(),
         };
         t.put_blob(
             &Tables::blob_key(TEAM, &self.run_id, PLAN_ROUND, "brief"),
