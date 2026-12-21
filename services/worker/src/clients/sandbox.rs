@@ -28,9 +28,43 @@ pub const CODEGEN_TIMED_OUT: &str = "the sandbox build timed out (CodeBuild TIME
 const MARKER_START: &str = "===CODERHELM_CHECKS_START===";
 /// Poll cadence while a build runs.
 const POLL_INTERVAL: Duration = Duration::from_secs(6);
-/// Absolute ceiling on how long we'll wait for one build when there is no
-/// wall-clock deadline (there always is inside a pass, but be defensive).
+/// Absolute ceiling on how long we'll wait for one build, whatever the
+/// step's deadline.
 const MAX_WAIT: Duration = Duration::from_secs(12 * 60);
+
+/// The step's real deadline for a sandbox build: the pass's own deadline
+/// when it has one, never later than the invocation's (the Lambda's
+/// deadline less its margin, `common::model_stream`). Outside a Lambda
+/// (tests, a local process) with no pass deadline, `MAX_WAIT` from now.
+/// A check build used to run with no deadline at all: one started with two
+/// minutes of the invocation left, and was still running when the
+/// invocation ended.
+pub fn step_deadline(pass: Option<Instant>) -> Instant {
+    let invocation = common::model_stream::time_left().map(|left| Instant::now() + left);
+    match (pass, invocation) {
+        (Some(a), Some(b)) => a.min(b),
+        (a, b) => a.or(b).unwrap_or_else(|| Instant::now() + MAX_WAIT),
+    }
+}
+
+/// How long a check command may print nothing while its processes use no
+/// CPU before the build says what it waits on and stops it
+/// (`quiet_watch.py`). `SANDBOX_QUIET_SECS` on the worker sets it, from 30
+/// seconds to 15 minutes.
+pub const DEFAULT_QUIET_SECS: u64 = 180;
+
+pub fn quiet_secs() -> u64 {
+    quiet_secs_from(std::env::var("SANDBOX_QUIET_SECS").ok().as_deref())
+}
+
+fn quiet_secs_from(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| (30..=900).contains(v))
+        .unwrap_or(DEFAULT_QUIET_SECS)
+}
+
+/// The watch a check build runs its command under (`quiet_watch.py`).
+const QUIET_WATCH: &str = include_str!("../../../common/src/agent_policy/quiet_watch.py");
 /// Leave this much runway before the pass deadline so poll + cleanup + the
 /// agent's final turn still fit. If less than this remains, don't even start.
 const DEADLINE_BUFFER: Duration = Duration::from_secs(75);
@@ -97,7 +131,7 @@ fn enough_runway(remaining: Duration, estimate: Duration) -> bool {
 const PRESIGNED_URL_TTL: Duration = Duration::from_secs(20 * 60);
 
 /// Build env vars the worker sets; a repo's codegen env can't override them.
-const RESERVED_ENV: [&str; 13] = [
+const RESERVED_ENV: [&str; 15] = [
     "SANDBOX_GET_URL",
     "SANDBOX_PUT_URL",
     // A script run's command and the one-time URL of its GitHub token.
@@ -111,6 +145,9 @@ const RESERVED_ENV: [&str; 13] = [
     // widen or replace them.
     "EGRESS_ALLOW",
     "EGRESS_PROXY_B64",
+    // The quiet watch a check runs under, and its limit.
+    "QUIET_WATCH_B64",
+    "CHECK_QUIET_SECS",
     // Names the buildspec used before presigned URLs; still never settable.
     "SANDBOX_BUCKET",
     "SANDBOX_KEY",
@@ -144,6 +181,14 @@ pub struct CheckOutcome {
     /// A build ran and gave no result (the sandbox broke), as opposed to
     /// none starting for lack of time: what [`NoResults`] counts.
     pub broken: bool,
+    /// The build was stopped while it waited (it went quiet, or the step's
+    /// time ran out): what it waited on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall: Option<Stall>,
+    /// The same stop happened twice in this run, so no build was started a
+    /// third time: the blocker, named for people.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<String>,
 }
 
 impl CheckOutcome {
@@ -158,6 +203,8 @@ impl CheckOutcome {
             output: reason.clone(),
             reason,
             broken: false,
+            stall: None,
+            blocker: None,
         }
     }
 
@@ -177,8 +224,247 @@ impl CheckOutcome {
             output,
             reason,
             broken: true,
+            stall: None,
+            blocker: None,
         }
     }
+
+    /// A build stopped while it waited: `stall` says on what. Quiet stops
+    /// are a broken build (no result); a stop at the step's deadline is not.
+    fn stalled(stall: Stall, output_tail: &str) -> Self {
+        let reason = stall.reason();
+        let mut o = if stall.kind == StallKind::Deadline {
+            Self::not_run(reason)
+        } else {
+            Self::broke(reason, output_tail)
+        };
+        o.stall = Some(stall);
+        o
+    }
+
+    /// No build started: the same stop already happened [`MAX_SAME_STALL`]
+    /// times in this run.
+    fn blocked(stall: Stall) -> Self {
+        let blocker = stall.blocker();
+        let mut o = Self::not_run(blocker.clone());
+        o.stall = Some(stall);
+        o.blocker = Some(blocker);
+        o
+    }
+
+    /// The line the run page shows for a stopped or blocked build.
+    pub fn page_line(&self) -> Option<String> {
+        if let Some(b) = &self.blocker {
+            return Some(b.clone());
+        }
+        self.stall.as_ref().map(Stall::reason)
+    }
+}
+
+/// How a sandbox build ended while it waited.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StallKind {
+    /// The command printed nothing and used no CPU for the quiet limit.
+    #[default]
+    Quiet,
+    /// The step's time ran out while it ran.
+    Deadline,
+    /// CodeBuild's own build limit stopped it.
+    TimedOut,
+}
+
+/// What a stopped build was waiting on, read from its log.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Stall {
+    pub kind: StallKind,
+    /// How long it ran quiet before it was stopped (quiet stops).
+    #[serde(default)]
+    pub quiet_secs: u64,
+    /// The hosts the sandbox network refused it, in order.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// Its last lines of output.
+    #[serde(default)]
+    pub last_output: Vec<String>,
+    /// Its process tree when it was stopped.
+    #[serde(default)]
+    pub processes: Vec<String>,
+    /// How many times this same stop happened in the run, this one included.
+    #[serde(default)]
+    pub times: u32,
+}
+
+/// The same stop this many times in one run and the command isn't run again.
+pub const MAX_SAME_STALL: u32 = 2;
+
+impl Stall {
+    /// Two stops are the same when they ended the same way waiting on the
+    /// same hosts.
+    pub fn signature(&self) -> String {
+        let mut hosts = self.hosts.clone();
+        hosts.sort();
+        format!("{:?}:{}", self.kind, hosts.join(","))
+    }
+
+    fn hosts_named(&self) -> String {
+        let mut names = self
+            .hosts
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if self.hosts.len() > 3 {
+            names.push_str(&format!(" and {} more", self.hosts.len() - 3));
+        }
+        names
+    }
+
+    /// The process it was waiting in: the deepest line of its tree.
+    fn waiting_in(&self) -> Option<String> {
+        self.processes
+            .iter()
+            .max_by_key(|l| l.len() - l.trim_start().len())
+            .map(|l| {
+                let l = l.trim();
+                // "1234 node jest" without the pid.
+                let cmd = l.split_once(' ').map_or(l, |(_, c)| c);
+                common::truncate_str(cmd, 160).to_string()
+            })
+    }
+
+    /// What happened, in one plain sentence or two.
+    pub fn headline(&self) -> String {
+        let minutes = |s: u64| {
+            if s >= 120 && s.is_multiple_of(60) {
+                format!("{} minutes", s / 60)
+            } else {
+                format!("{s} seconds")
+            }
+        };
+        if !self.hosts.is_empty() {
+            return format!(
+                "The tests waited on {}, which the sandbox can't reach.",
+                self.hosts_named()
+            );
+        }
+        match self.kind {
+            StallKind::Quiet => {
+                let mut s = format!(
+                    "The checks printed nothing for {} and were stopped",
+                    minutes(self.quiet_secs)
+                );
+                if let Some(p) = self.waiting_in() {
+                    s.push_str(&format!(" while waiting in `{p}`"));
+                }
+                s.push('.');
+                s
+            }
+            StallKind::Deadline => {
+                "The checks were still running when the step's time ran out and were stopped."
+                    .to_string()
+            }
+            StallKind::TimedOut => {
+                "The checks ran past the sandbox's build limit and were stopped.".to_string()
+            }
+        }
+    }
+
+    /// The headline and what happens next.
+    pub fn reason(&self) -> String {
+        let mut s = self.headline();
+        if !self.hosts.is_empty() {
+            let it = if self.hosts.len() == 1 { "it" } else { "them" };
+            s.push_str(&format!(
+                " The change is marked not verified. To let the tests reach {it}, add {} to {}.",
+                self.hosts_named(),
+                common::stop_rules::tooling::EGRESS_SETTING
+            ));
+        } else {
+            s.push_str(" The change is marked not verified.");
+        }
+        if let Some(last) = self.last_output.last() {
+            s.push_str(&format!(
+                " Last output: `{}`",
+                common::truncate_str(last.trim(), 200).replace('`', "'")
+            ));
+        }
+        s
+    }
+
+    /// The named blocker once the same stop happened [`MAX_SAME_STALL`] times.
+    pub fn blocker(&self) -> String {
+        format!(
+            "Blocked: {} This happened {} times in this run, so the sandbox doesn't run it a \
+             third time.{}",
+            self.headline(),
+            self.times.max(MAX_SAME_STALL),
+            if self.hosts.is_empty() {
+                String::new()
+            } else {
+                let it = if self.hosts.len() == 1 { "it" } else { "them" };
+                format!(
+                    " Allow {} in {} and {it} run again.",
+                    self.hosts_named(),
+                    common::stop_rules::tooling::EGRESS_SETTING
+                )
+            }
+        )
+    }
+}
+
+/// The quiet report a check build printed (`quiet_watch.py`), with every
+/// host the network refused it. Only lines of their own count.
+pub fn quiet_report(log: &str) -> Option<Stall> {
+    let lines: Vec<&str> = log.lines().map(str::trim).collect();
+    let start = lines.iter().rposition(|l| {
+        l.strip_prefix("===CODERHELM_QUIET secs=")
+            .and_then(|r| r.strip_suffix("==="))
+            .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()) && !n.is_empty())
+    })?;
+    let secs = lines[start]
+        .trim_start_matches("===CODERHELM_QUIET secs=")
+        .trim_end_matches("===")
+        .parse()
+        .unwrap_or(0);
+    let mut stall = Stall {
+        kind: StallKind::Quiet,
+        quiet_secs: secs,
+        ..Default::default()
+    };
+    for l in &lines[start + 1..] {
+        if *l == "===CODERHELM_QUIET_END===" {
+            break;
+        }
+        if let Some(h) = l.strip_prefix("CODERHELM_QUIET_HOST ") {
+            let h = h.trim().to_ascii_lowercase();
+            if !h.is_empty() && !stall.hosts.contains(&h) {
+                stall.hosts.push(h);
+            }
+        } else if let Some(o) = l.strip_prefix("CODERHELM_QUIET_LAST ") {
+            stall.last_output.push(o.to_string());
+        } else if let Some(p) = lines_raw_proc(log, l) {
+            stall.processes.push(p);
+        }
+    }
+    for h in common::stop_rules::tooling::blocked_hosts(log) {
+        if !stall.hosts.contains(&h) {
+            stall.hosts.push(h);
+        }
+    }
+    Some(stall)
+}
+
+/// A process line keeps its indent (the tree): read it from the raw log.
+fn lines_raw_proc(log: &str, trimmed: &str) -> Option<String> {
+    let rest = trimmed.strip_prefix("CODERHELM_QUIET_PROC ")?;
+    let raw = log
+        .lines()
+        .find(|l| l.trim() == trimmed)
+        .and_then(|l| l.split_once("CODERHELM_QUIET_PROC ").map(|(_, r)| r))
+        .unwrap_or(rest);
+    Some(raw.trim_end().to_string())
 }
 
 /// How many sandbox builds of one run may end without a result before the
@@ -493,6 +779,162 @@ pub struct SandboxClient<'a> {
     /// (`common::test_env`): every check build runs inside it, restoring
     /// the cached install or saving the first one.
     test_env: Option<(common::test_env::TestEnv, String)>,
+    /// The run whose page hears about a check build that was stopped while
+    /// it waited, or not run again (`with_run_page`).
+    page: Option<RunPage<'a>>,
+}
+
+/// Where a stopped or blocked check build is said: the run's page.
+struct RunPage<'a> {
+    state: &'a crate::WorkerState,
+    team_id: String,
+    run_id: String,
+}
+
+/// The sandbox builds this invocation started and hasn't seen end, each
+/// with the record of a build started before a step that points at it.
+/// One event runs at a time in a Lambda, so this is per process, and it is
+/// emptied as each event starts ([`new_invocation`]).
+static IN_FLIGHT: std::sync::Mutex<Vec<(String, Option<String>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// A new event: builds earlier events left running are theirs (a build a
+/// step started for the next one), never this event's to stop.
+pub fn new_invocation() {
+    if let Ok(mut v) = IN_FLIGHT.lock() {
+        v.clear();
+    }
+}
+
+fn track(build_id: &str, warm: Option<&str>) {
+    if let Ok(mut v) = IN_FLIGHT.lock() {
+        match v.iter_mut().find(|e| e.0 == build_id) {
+            Some(e) => e.1 = warm.map(str::to_string).or(e.1.take()),
+            None => v.push((build_id.to_string(), warm.map(str::to_string))),
+        }
+    }
+}
+
+fn untrack(build_id: &str) {
+    if let Ok(mut v) = IN_FLIGHT.lock() {
+        v.retain(|e| e.0 != build_id);
+    }
+}
+
+/// The builds this invocation started that are still running, as far as
+/// it knows.
+#[cfg(test)]
+pub fn in_flight() -> Vec<String> {
+    IN_FLIGHT
+        .lock()
+        .map(|v| v.iter().map(|e| e.0.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// Stops every sandbox build this invocation started and hasn't seen end,
+/// and removes the records that point a later step at them, so the step
+/// that resumes the run starts a fresh build or reads a finished result
+/// instead of waiting on a stopped one. Called when the orchestration stops
+/// at its time limit: a build left running ran on to CodeBuild's own limit
+/// with nobody to read it. Returns how many were stopped.
+pub async fn stop_in_flight(state: &crate::WorkerState) -> usize {
+    let builds: Vec<(String, Option<String>)> = IN_FLIGHT
+        .lock()
+        .map(|mut v| std::mem::take(&mut *v))
+        .unwrap_or_default();
+    for (id, warm) in &builds {
+        match state.codebuild.stop_build().id(id).send().await {
+            Ok(_) => info!(build_id = %id, "sandbox: stopped a build at the step's time limit"),
+            Err(e) => {
+                warn!(build_id = %id, error = %e, "sandbox: couldn't stop a build at the step's time limit")
+            }
+        }
+        if let Some(key) = warm {
+            let _ = state
+                .s3
+                .delete_object()
+                .bucket(&state.config.sandbox_bucket_name)
+                .key(key)
+                .send()
+                .await;
+        }
+    }
+    builds.len()
+}
+
+/// A run's record of a check command whose builds were stopped while they
+/// waited: the last stop and how many times in a row it was the same.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StallRecord {
+    pub signature: String,
+    pub stall: Stall,
+}
+
+impl StallRecord {
+    /// The record after one more stop: the count goes on when it is the
+    /// same stop, and starts again at one when it isn't.
+    pub fn after(prev: Option<StallRecord>, mut stall: Stall) -> StallRecord {
+        let signature = stall.signature();
+        stall.times = match prev {
+            Some(p) if p.signature == signature => p.stall.times + 1,
+            _ => 1,
+        };
+        StallRecord { signature, stall }
+    }
+
+    /// The command isn't run again.
+    pub fn blocks(&self) -> bool {
+        self.stall.times >= MAX_SAME_STALL
+    }
+}
+
+/// The outcome without a build when the run's record of a command blocks
+/// it: the same stop [`MAX_SAME_STALL`] times. `None`: build.
+pub fn blocked_by(rec: Option<StallRecord>) -> Option<CheckOutcome> {
+    let rec = rec.filter(StallRecord::blocks)?;
+    Some(CheckOutcome::blocked(rec.stall))
+}
+
+/// What a build does to the run's record of its command.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordChange {
+    /// One more stop: keep this record.
+    Keep(StallRecord),
+    /// A result: the command works, the record goes.
+    Clear,
+    /// No build ran (no time, no sandbox): nothing changes.
+    Leave,
+}
+
+/// After a build: the record's change and the outcome with its stop
+/// counted (and named as the blocker once it is the same stop again).
+pub fn counted(prev: Option<StallRecord>, mut o: CheckOutcome) -> (RecordChange, CheckOutcome) {
+    match o.stall.clone() {
+        Some(stall) => {
+            let rec = StallRecord::after(prev, stall);
+            if let Some(st) = o.stall.as_mut() {
+                st.times = rec.stall.times;
+            }
+            if rec.blocks() {
+                o.blocker = Some(rec.stall.blocker());
+            }
+            (RecordChange::Keep(rec), o)
+        }
+        None if o.ran => (RecordChange::Clear, o),
+        None => (RecordChange::Leave, o),
+    }
+}
+
+/// Where a run keeps the stop record of one check command: next to the
+/// run's source (`source_key`), so every step of the run (each its own
+/// invocation) reads the same record. `None` for a source of another shape.
+pub fn stall_key(source_key: &str, checks_cmd: &str) -> Option<String> {
+    let (folder, file) = source_key.rsplit_once('/')?;
+    if !folder.starts_with("sandbox/") || !file.starts_with("src-") {
+        return None;
+    }
+    let cmd = common::sha256_hex(&[checks_cmd]);
+    Some(format!("{folder}/stalls-{}.json", &cmd[..16]))
 }
 
 /// The allowlist one build gets: the team's list (None: the network is
@@ -606,7 +1048,31 @@ impl<'a> SandboxClient<'a> {
             generator_hosts: Vec::new(),
             generator_cmds: Vec::new(),
             test_env: None,
+            page: None,
         }
+    }
+
+    /// The run whose page says when a check build was stopped while it
+    /// waited (what it waited on) or isn't run again.
+    pub fn with_run_page(
+        mut self,
+        state: &'a crate::WorkerState,
+        team_id: &str,
+        run_id: &str,
+    ) -> Self {
+        self.page = Some(RunPage {
+            state,
+            team_id: team_id.to_string(),
+            run_id: run_id.to_string(),
+        });
+        self
+    }
+
+    async fn tell_page(&self, o: &CheckOutcome) {
+        let (Some(page), Some(line)) = (&self.page, o.page_line()) else {
+            return;
+        };
+        crate::passes::add_progress_note(page.state, &page.team_id, &page.run_id, &line).await;
     }
 
     /// Runs every check build inside the run's test environment
@@ -652,7 +1118,7 @@ impl<'a> SandboxClient<'a> {
     /// one more build fits but two don't: the moment to run the checks
     /// before the step runs out. `None` without a deadline, or outside it.
     pub fn check_window(&self, deadline: Option<Instant>) -> Option<(Duration, Duration)> {
-        let left = deadline?.saturating_duration_since(Instant::now());
+        let left = step_deadline(Some(deadline?)).saturating_duration_since(Instant::now());
         let build = current_build_estimate();
         in_check_window(left, build).then_some((left, build))
     }
@@ -660,24 +1126,21 @@ impl<'a> SandboxClient<'a> {
     /// True if there is enough runway before `deadline` to run a build to
     /// completion: the realistic build time PLUS the post-build buffer.
     /// (Previously only buffer + one poll interval, so a build started with
-    /// ~81s left and was killed at the deadline.)
+    /// ~81s left and was killed at the deadline.) No pass deadline is the
+    /// invocation's ([`step_deadline`]), never "all the time in the world":
+    /// that started a build with two minutes of the invocation left.
     pub fn has_time(&self, deadline: Option<Instant>) -> bool {
-        match deadline {
-            Some(dl) => {
-                let remaining = dl.saturating_duration_since(Instant::now());
-                let estimate = current_build_estimate();
-                let ok = enough_runway(remaining, estimate);
-                if !ok {
-                    info!(
-                        remaining_s = remaining.as_secs(),
-                        estimate_s = estimate.as_secs(),
-                        "sandbox: not enough runway for a build, skipping"
-                    );
-                }
-                ok
-            }
-            None => true,
+        let remaining = step_deadline(deadline).saturating_duration_since(Instant::now());
+        let estimate = current_build_estimate();
+        let ok = enough_runway(remaining, estimate);
+        if !ok {
+            info!(
+                remaining_s = remaining.as_secs(),
+                estimate_s = estimate.as_secs(),
+                "sandbox: not enough runway for a build, skipping"
+            );
         }
+        ok
     }
 
     /// The S3 key holding the source tarball, uploading it only when this run
@@ -731,31 +1194,85 @@ impl<'a> SandboxClient<'a> {
     /// for an ordinary check failure — a failing build is
     /// `CheckOutcome { ran: true, passed: false, .. }`. Err is reserved for
     /// hard faults the caller should log and shrug off.
+    ///
+    /// `deadline` is the step's real deadline (a pass's own, or
+    /// [`step_deadline`]): a build never starts without the time to finish,
+    /// and is stopped before the step ends.
     pub async fn run_checks(
         &self,
         source_key: &str,
         checks_cmd: &str,
         node_version: Option<&str>,
         terraform_version: Option<&str>,
-        deadline: Option<Instant>,
+        deadline: Instant,
     ) -> Result<CheckOutcome, Box<dyn std::error::Error + Send + Sync>> {
         if !self.is_enabled() {
             return Ok(CheckOutcome::not_run("sandbox not configured"));
         }
-        if !self.has_time(deadline) {
+        if let Some(o) = self.blocked(source_key, checks_cmd).await {
+            return Ok(o);
+        }
+        if !self.has_time(Some(deadline)) {
             return Ok(CheckOutcome::not_run(
                 "not enough time left before the pass deadline to run a sandbox build",
             ));
         }
         // The source stays for the run's next check of the same commit.
-        self.build_and_read(
-            source_key,
-            checks_cmd,
-            node_version,
-            terraform_version,
-            deadline,
-        )
-        .await
+        let o = self
+            .build_and_read(
+                source_key,
+                checks_cmd,
+                node_version,
+                terraform_version,
+                deadline,
+            )
+            .await?;
+        Ok(self.after_build(source_key, checks_cmd, o).await)
+    }
+
+    /// The outcome without a build when this run's builds of `checks_cmd`
+    /// were stopped the same way [`MAX_SAME_STALL`] times: the named blocker.
+    async fn blocked(&self, source_key: &str, checks_cmd: &str) -> Option<CheckOutcome> {
+        let key = stall_key(source_key, checks_cmd)?;
+        let o = blocked_by(self.read_json::<StallRecord>(&key).await)?;
+        warn!(key = %key, "sandbox: the same stop again, not running the command a third time");
+        self.tell_page(&o).await;
+        Some(o)
+    }
+
+    /// Keeps the run's stop record for `checks_cmd` after a build: one
+    /// more stop, or cleared by a result.
+    async fn after_build(
+        &self,
+        source_key: &str,
+        checks_cmd: &str,
+        o: CheckOutcome,
+    ) -> CheckOutcome {
+        let Some(key) = stall_key(source_key, checks_cmd) else {
+            self.tell_page(&o).await;
+            return o;
+        };
+        let prev = if o.stall.is_some() {
+            self.read_json::<StallRecord>(&key).await
+        } else {
+            None
+        };
+        let (change, o) = counted(prev, o);
+        match change {
+            RecordChange::Keep(rec) => self.write_json(&key, &rec).await,
+            RecordChange::Clear => {
+                let _ = self
+                    .s3
+                    .delete_object()
+                    .bucket(self.bucket)
+                    .key(&key)
+                    .send()
+                    .await;
+            }
+            RecordChange::Leave => {}
+        }
+        self.tell_page(&o).await;
+        o
     }
 
     /// Run the repo's codegen in the sandbox and return the files it CHANGED,
@@ -900,13 +1417,7 @@ impl<'a> SandboxClient<'a> {
             .ok_or("codebuild returned no build id")?
             .to_string();
         info!(build_id = %build_id, "sandbox: script build started");
-        let poll_until = {
-            let by_max = Instant::now() + MAX_WAIT;
-            match deadline {
-                Some(dl) => (dl - DEADLINE_BUFFER).min(by_max),
-                None => by_max,
-            }
-        };
+        let poll_until = poll_until(step_deadline(deadline));
         loop {
             let builds = self
                 .codebuild
@@ -1203,14 +1714,20 @@ impl<'a> SandboxClient<'a> {
             .ok_or("codebuild returned no build id")?
             .to_string();
         info!(build_id = %build_id, "sandbox: codegen build started");
+        track(&build_id, None);
+        let r = self.poll_codegen(&build_id, out_key, deadline).await;
+        untrack(&build_id);
+        r
+    }
 
-        let poll_until = {
-            let by_max = Instant::now() + MAX_WAIT;
-            match deadline {
-                Some(dl) => (dl - DEADLINE_BUFFER).min(by_max),
-                None => by_max,
-            }
-        };
+    async fn poll_codegen(
+        &self,
+        build_id: &str,
+        out_key: &str,
+        deadline: Option<Instant>,
+    ) -> Result<CodegenOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        let build_id = build_id.to_string();
+        let poll_until = poll_until(step_deadline(deadline));
         loop {
             let builds = self
                 .codebuild
@@ -1281,7 +1798,7 @@ impl<'a> SandboxClient<'a> {
         checks_cmd: &str,
         node_version: Option<&str>,
         terraform_version: Option<&str>,
-        deadline: Option<Instant>,
+        deadline: Instant,
     ) -> Result<CheckOutcome, Box<dyn std::error::Error + Send + Sync>> {
         let build_id = self
             .start_check_build(key, checks_cmd, node_version, terraform_version)
@@ -1305,6 +1822,16 @@ impl<'a> SandboxClient<'a> {
         ];
         env.extend(cache);
         env.extend(self.egress_env(Some(checks_cmd))?);
+        // The command runs under the quiet watch: a command that waits on
+        // something (a host the network refuses) says so and stops.
+        {
+            use base64::Engine;
+            env.push(env_var(
+                "QUIET_WATCH_B64",
+                &base64::engine::general_purpose::STANDARD.encode(QUIET_WATCH),
+            )?);
+            env.push(env_var("CHECK_QUIET_SECS", &quiet_secs().to_string())?);
+        }
         // The buildspec switches Node to this via `n` before running checks, so
         // "green in the sandbox" tracks the repo's real toolchain (it defaults
         // to 20 when unset). Prevents false REDs like a Next.js repo needing
@@ -1332,6 +1859,7 @@ impl<'a> SandboxClient<'a> {
             .ok_or("codebuild returned no build id")?
             .to_string();
         info!(build_id = %build_id, "sandbox: build started");
+        track(&build_id, None);
         Ok(build_id)
     }
 
@@ -1340,20 +1868,24 @@ impl<'a> SandboxClient<'a> {
     async fn poll_build(
         &self,
         build_id: &str,
-        deadline: Option<Instant>,
+        deadline: Instant,
+    ) -> Result<CheckOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        let r = self.poll_build_until(build_id, deadline).await;
+        untrack(build_id);
+        r
+    }
+
+    async fn poll_build_until(
+        &self,
+        build_id: &str,
+        deadline: Instant,
     ) -> Result<CheckOutcome, Box<dyn std::error::Error + Send + Sync>> {
         let build_id = build_id.to_string();
         let build_started = Instant::now();
 
-        // Poll until terminal or we run low on time. Cap by both the pass
+        // Poll until terminal or we run low on time. Cap by both the step's
         // deadline (minus buffer) and an absolute MAX_WAIT.
-        let poll_until = {
-            let by_max = Instant::now() + MAX_WAIT;
-            match deadline {
-                Some(dl) => (dl - DEADLINE_BUFFER).min(by_max),
-                None => by_max,
-            }
-        };
+        let poll_until = poll_until(deadline);
 
         loop {
             let builds = self
@@ -1379,9 +1911,19 @@ impl<'a> SandboxClient<'a> {
                     .unzip_or_default();
                 let status_str = status.map(|s| s.as_str().to_string()).unwrap_or_default();
                 let phases = phase_notes(build);
-                let outcome = self
+                let mut outcome = self
                     .read_outcome(&group, &stream, &status_str, &phases)
                     .await;
+                // CodeBuild's own limit stopped it: what it waited on.
+                if let Ok(o) = outcome.as_mut() {
+                    if matches!(status, Some(StatusType::TimedOut)) && !o.ran && o.stall.is_none() {
+                        let log = self.log_of(&group, &stream).await;
+                        *o = CheckOutcome::stalled(
+                            stall_from_log(StallKind::TimedOut, &log),
+                            &log_tail(&log, LOG_TAIL_LINES),
+                        );
+                    }
+                }
                 if matches!(&outcome, Ok(o) if o.ran) {
                     let took = build_started.elapsed();
                     record_build_duration(took);
@@ -1393,13 +1935,35 @@ impl<'a> SandboxClient<'a> {
             if Instant::now() >= poll_until {
                 warn!(build_id = %build_id, "sandbox: deadline reached, stopping build");
                 let _ = self.codebuild.stop_build().id(&build_id).send().await;
-                return Ok(CheckOutcome::not_run(format!(
-                    "the sandbox build was stopped after {}s because the pass's time ran out",
-                    build_started.elapsed().as_secs()
-                )));
+                // What it was doing when the time ran out: the hosts the
+                // network refused it so far, and its last output.
+                let (group, stream) = build
+                    .logs()
+                    .and_then(|l| Some((l.group_name()?.to_string(), l.stream_name()?.to_string())))
+                    .unzip_or_default();
+                let log = self.log_of(&group, &stream).await;
+                let mut o = CheckOutcome::stalled(stall_from_log(StallKind::Deadline, &log), "");
+                o.reason = format!(
+                    "the sandbox build was stopped after {}s because the pass's time ran out{}",
+                    build_started.elapsed().as_secs(),
+                    match &o.stall {
+                        Some(st) if !st.hosts.is_empty() => format!(" ({})", st.headline()),
+                        _ => String::new(),
+                    }
+                );
+                o.output = o.reason.clone();
+                return Ok(o);
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
+    }
+
+    /// A build's log so far (empty when there is none yet).
+    async fn log_of(&self, group: &str, stream: &str) -> String {
+        if group.is_empty() || stream.is_empty() {
+            return String::new();
+        }
+        self.fetch_log(group, stream).await.unwrap_or_default()
     }
 
     async fn read_outcome(
@@ -1433,7 +1997,7 @@ impl<'a> SandboxClient<'a> {
         checks_cmd: &str,
         node_version: Option<&str>,
         terraform_version: Option<&str>,
-        deadline: Option<Instant>,
+        deadline: Instant,
     ) -> Result<CheckOutcome, Box<dyn std::error::Error + Send + Sync>> {
         if !self.is_enabled() {
             return Ok(CheckOutcome::not_run("sandbox not configured"));
@@ -1454,10 +2018,30 @@ impl<'a> SandboxClient<'a> {
             info!(key = %result, "sandbox: this tree was checked already, its result stands");
             return Ok(o);
         }
-        let outcome = match self.read_json::<WarmBuild>(&warm).await {
+        // A build started before a step that was stopped (the step before
+        // ran out of time) has no result to wait for: start fresh.
+        let started = match self.read_json::<WarmBuild>(&warm).await {
+            Some(w) if self.was_stopped(&w.build_id).await => {
+                info!(build_id = %w.build_id, "sandbox: the build started before the step was stopped, starting a fresh one");
+                let _ = self
+                    .s3
+                    .delete_object()
+                    .bucket(self.bucket)
+                    .key(&warm)
+                    .send()
+                    .await;
+                None
+            }
+            w => w,
+        };
+        let outcome = match started {
             Some(w) => {
+                if let Some(o) = self.blocked(source_key, checks_cmd).await {
+                    return Ok(o);
+                }
                 info!(build_id = %w.build_id, "sandbox: waiting for the build started before the step");
-                self.poll_build(&w.build_id, deadline).await?
+                let o = self.poll_build(&w.build_id, deadline).await?;
+                self.after_build(source_key, checks_cmd, o).await
             }
             None => {
                 self.run_checks(
@@ -1503,6 +2087,7 @@ impl<'a> SandboxClient<'a> {
             .await
         {
             Ok(build_id) => {
+                track(&build_id, Some(&warm));
                 self.write_json(&warm, &WarmBuild { build_id }).await;
                 true
             }
@@ -1511,6 +2096,20 @@ impl<'a> SandboxClient<'a> {
                 false
             }
         }
+    }
+
+    /// Whether the build `id` ended stopped (by a step at its time limit,
+    /// or CodeBuild's own), so it holds no result.
+    async fn was_stopped(&self, id: &str) -> bool {
+        let Ok(out) = self.codebuild.batch_get_builds().ids(id).send().await else {
+            return false;
+        };
+        out.builds().first().is_some_and(|b| {
+            matches!(
+                b.build_status(),
+                Some(StatusType::Stopped) | Some(StatusType::TimedOut) | Some(StatusType::Fault)
+            )
+        })
     }
 
     async fn exists(&self, key: &str) -> bool {
@@ -1848,8 +2447,47 @@ fn extract_window(log: &str) -> String {
     }
 }
 
+/// When to stop waiting on a build: the buffer before the step's
+/// deadline, and never past `MAX_WAIT` from now.
+fn poll_until(deadline: Instant) -> Instant {
+    let by_max = Instant::now() + MAX_WAIT;
+    deadline
+        .checked_sub(DEADLINE_BUFFER)
+        .unwrap_or_else(Instant::now)
+        .min(by_max)
+}
+
+/// What a build stopped from outside was doing, from its log so far: the
+/// hosts the network refused it and its last lines of output.
+pub fn stall_from_log(kind: StallKind, log: &str) -> Stall {
+    let window = extract_window(log);
+    let last: Vec<String> = window
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty()
+                && t != MARKER_START
+                && !t.starts_with("[Container]")
+                && !t.starts_with(common::stop_rules::tooling::EGRESS_BLOCKED)
+        })
+        .map(|l| common::truncate_str(l, 300).to_string())
+        .collect();
+    Stall {
+        kind,
+        hosts: common::stop_rules::tooling::blocked_hosts(log),
+        last_output: last[last.len().saturating_sub(5)..].to_vec(),
+        ..Default::default()
+    }
+}
+
 /// What a finished check build came to, read from its whole log.
-fn outcome_from_log(full: &str, status_str: &str, phases: &[String]) -> CheckOutcome {
+pub fn outcome_from_log(full: &str, status_str: &str, phases: &[String]) -> CheckOutcome {
+    // The command went quiet and the watch stopped it: what it waited on,
+    // never "killed" or a code failure.
+    if let Some(stall) = quiet_report(full) {
+        return CheckOutcome::stalled(stall, &log_tail(full, LOG_TAIL_LINES));
+    }
     let exit = parse_exit(full);
     let window = extract_window(full);
     let output = common::tail_str(&window, CHECK_OUTPUT_CHARS).to_string();
@@ -1873,6 +2511,8 @@ fn outcome_from_log(full: &str, status_str: &str, phases: &[String]) -> CheckOut
             output,
             reason: String::new(),
             broken: false,
+            stall: None,
+            blocker: None,
         },
         // A finished build with no result line: the check commands never
         // reached the end (download or extract failed, image error).
@@ -2265,7 +2905,7 @@ mod tests {
     }
 
     #[test]
-    fn no_deadline_always_has_time() {
+    fn no_pass_deadline_is_the_invocations_never_open_ended() {
         let c = aws_sdk_codebuild::Client::from_conf(
             aws_sdk_codebuild::Config::builder()
                 .behavior_version(aws_sdk_codebuild::config::BehaviorVersion::latest())
@@ -2282,9 +2922,187 @@ mod tests {
                 .build(),
         );
         let sb = SandboxClient::new(&c, &s3, &logs, "b", "p");
+        // Outside a Lambda with no pass deadline: MAX_WAIT from now.
         assert!(sb.has_time(None));
         assert!(!sb.has_time(Some(Instant::now() + Duration::from_secs(81))));
         assert!(sb.has_time(Some(Instant::now() + Duration::from_secs(600))));
+        // Inside one with two minutes left, no pass deadline is no time.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(common::model_stream::with_deadline(
+            tokio::time::Instant::now() + Duration::from_secs(120),
+            async {
+                assert!(!sb.has_time(None));
+                assert!(step_deadline(None) <= Instant::now() + Duration::from_secs(121));
+                // A pass deadline past the invocation's is cut to it.
+                let far = Instant::now() + Duration::from_secs(3600);
+                assert!(step_deadline(Some(far)) <= Instant::now() + Duration::from_secs(121));
+                assert!(sb.check_window(Some(far)).is_none());
+            },
+        ));
+    }
+
+    #[test]
+    fn the_quiet_limit_is_three_minutes_unless_set_within_bounds() {
+        assert_eq!(quiet_secs_from(None), 180);
+        assert_eq!(quiet_secs_from(Some("240")), 240);
+        assert_eq!(quiet_secs_from(Some("5")), 180);
+        assert_eq!(quiet_secs_from(Some("100000")), 180);
+        assert_eq!(quiet_secs_from(Some("soon")), 180);
+    }
+
+    /// A check build that went quiet: the watch's report in its log.
+    fn quiet_log(hosts: &[&str]) -> String {
+        let mut body = String::from(
+            "===CODERHELM_CHECKS_START===\nv20.20.2\n> vitest run\n PASS src/cart.test.ts\n",
+        );
+        for h in hosts {
+            body.push_str(&format!("CODERHELM_EGRESS_BLOCKED {h}\n"));
+        }
+        body.push_str("===CODERHELM_QUIET secs=180===\n");
+        for h in hosts {
+            body.push_str(&format!("CODERHELM_QUIET_HOST {h}\n"));
+        }
+        body.push_str(
+            "CODERHELM_QUIET_LAST > vitest run\nCODERHELM_QUIET_LAST  PASS src/cart.test.ts\n\
+             CODERHELM_QUIET_PROC 41 bash -c pnpm test\n\
+             CODERHELM_QUIET_PROC   57 node vitest run\n\
+             ===CODERHELM_QUIET_END===\n===CODERHELM_CHECKS_END exit=124===\n",
+        );
+        build_log(&body)
+    }
+
+    #[test]
+    fn a_quiet_build_says_what_it_waited_on() {
+        let log = quiet_log(&["api.pay.example"]);
+        let st = quiet_report(&log).expect("the report is read");
+        assert_eq!(st.kind, StallKind::Quiet);
+        assert_eq!(st.quiet_secs, 180);
+        assert_eq!(st.hosts, vec!["api.pay.example"]);
+        assert_eq!(st.last_output.len(), 2);
+        assert_eq!(
+            st.processes,
+            vec!["41 bash -c pnpm test", "  57 node vitest run"]
+        );
+        let o = outcome_from_log(&log, "SUCCEEDED", &[]);
+        assert!(!o.ran && o.broken);
+        assert!(
+            o.reason
+                .starts_with("The tests waited on api.pay.example, which the sandbox can't reach."),
+            "{}",
+            o.reason
+        );
+        assert!(o.reason.contains("not verified"), "{}", o.reason);
+        assert!(o
+            .reason
+            .contains(common::stop_rules::tooling::EGRESS_SETTING));
+        // Never read as killed for memory, or as the change failing.
+        assert!(!o.reason.contains("out of memory"));
+        assert_eq!(o.page_line().as_deref(), Some(o.reason.as_str()));
+
+        // No host refused: where it waited.
+        let o = outcome_from_log(&quiet_log(&[]), "SUCCEEDED", &[]);
+        assert!(
+            o.reason
+                .starts_with("The checks printed nothing for 3 minutes and were stopped while waiting in `node vitest run`."),
+            "{}",
+            o.reason
+        );
+        // The echoed buildspec alone is no report.
+        assert_eq!(quiet_report(&build_log("")), None);
+    }
+
+    #[test]
+    fn the_same_stop_twice_blocks_the_third_and_a_result_clears_it() {
+        let stop = |hosts: &[&str]| {
+            let mut o = outcome_from_log(&quiet_log(hosts), "SUCCEEDED", &[]);
+            assert!(o.stall.is_some());
+            o.stall.as_mut().unwrap().times = 0;
+            o
+        };
+        assert_eq!(blocked_by(None), None);
+        let (c1, o1) = counted(None, stop(&["api.pay.example"]));
+        let RecordChange::Keep(r1) = c1 else {
+            panic!("{c1:?}")
+        };
+        assert_eq!(r1.stall.times, 1);
+        assert_eq!(o1.blocker, None);
+        assert_eq!(blocked_by(Some(r1.clone())), None);
+        let (c2, o2) = counted(Some(r1.clone()), stop(&["api.pay.example"]));
+        let RecordChange::Keep(r2) = c2 else {
+            panic!("{c2:?}")
+        };
+        assert_eq!(r2.stall.times, 2);
+        assert!(o2
+            .blocker
+            .as_deref()
+            .unwrap()
+            .starts_with("Blocked: The tests waited on api.pay.example"));
+        let third = blocked_by(Some(r2.clone())).expect("not run a third time");
+        assert!(!third.ran && !third.broken);
+        assert!(
+            third.reason.contains("doesn't run it a third time"),
+            "{}",
+            third.reason
+        );
+        assert_eq!(third.page_line(), third.blocker.clone());
+        // A different stop starts the count again.
+        let (c3, _) = counted(Some(r1), stop(&["cdn.other.example"]));
+        let RecordChange::Keep(r3) = c3 else {
+            panic!("{c3:?}")
+        };
+        assert_eq!(r3.stall.times, 1);
+        // A result clears it; no build changes nothing.
+        let green = outcome_from_log(
+            &build_log("===CODERHELM_CHECKS_START===\n===CODERHELM_CHECKS_END exit=0===\n"),
+            "SUCCEEDED",
+            &[],
+        );
+        assert_eq!(counted(Some(r2.clone()), green).0, RecordChange::Clear);
+        assert_eq!(
+            counted(Some(r2), CheckOutcome::not_run("no time")).0,
+            RecordChange::Leave
+        );
+    }
+
+    #[test]
+    fn a_runs_stop_record_lives_next_to_its_source() {
+        let src = source_key("run-1", "abc");
+        let k = stall_key(&src, "pnpm test").unwrap();
+        assert!(
+            k.starts_with("sandbox/run-1/stalls-") && k.ends_with(".json"),
+            "{k}"
+        );
+        assert_ne!(k, stall_key(&src, "pnpm lint").unwrap());
+        assert_eq!(
+            stall_key(&source_key("run-1", "def"), "pnpm test").unwrap(),
+            k
+        );
+        assert_eq!(stall_key("skill-run/x/src.tgz", "pnpm test"), None);
+    }
+
+    #[test]
+    fn a_build_stopped_from_outside_keeps_what_it_was_doing() {
+        let log = build_log(
+            "===CODERHELM_CHECKS_START===\n> jest\nCODERHELM_EGRESS_BLOCKED api.pay.example\n",
+        );
+        let st = stall_from_log(StallKind::Deadline, &log);
+        assert_eq!(st.hosts, vec!["api.pay.example"]);
+        assert_eq!(st.last_output, vec!["> jest"]);
+        let o = CheckOutcome::stalled(st, "");
+        // The step's time running out is no broken sandbox.
+        assert!(!o.ran && !o.broken);
+    }
+
+    #[test]
+    fn the_builds_an_invocation_started_are_tracked_until_they_end() {
+        track("build-a:1", None);
+        track("build-a:1", Some("sandbox/r/checks-t-c.warm.json"));
+        assert!(in_flight().contains(&"build-a:1".to_string()));
+        untrack("build-a:1");
+        assert!(!in_flight().contains(&"build-a:1".to_string()));
     }
 
     #[test]
