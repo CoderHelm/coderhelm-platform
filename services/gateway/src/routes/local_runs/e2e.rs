@@ -3456,7 +3456,8 @@ async fn a_jira_ticket_reaches_priyas_machine_and_answers_and_retries_stay_there
     w.run_on_the_machine(&t, RoundKind::Initial).await;
 
     // 2. The run asked a question; Priya answers it. The next run keeps
-    //    her as its assignee and goes to her machine again.
+    //    her as its assignee and goes to her machine again: her own start
+    //    is her choice of her Mac.
     let asked = common::run_questions::Asked {
         questions: vec![common::run_questions::Question {
             id: "q1".into(),
@@ -3498,7 +3499,7 @@ async fn a_jira_ticket_reaches_priyas_machine_and_answers_and_retries_stay_there
     let d = w.hand_off(&answered).await;
     assert_eq!(
         (d.executor, d.reason),
-        (Executor::Local, RouteReason::AssigneeRunner),
+        (Executor::Local, RouteReason::OverrideLocal),
         "{d:?}"
     );
     w.run_id = answered
@@ -3508,7 +3509,7 @@ async fn a_jira_ticket_reaches_priyas_machine_and_answers_and_retries_stay_there
     w.run_on_the_machine(&answered, RoundKind::Answer).await;
 
     // 3. That run failed later; Priya presses Retry. The retried run goes
-    //    to her machine too.
+    //    to her machine too, as her own choice.
     w.end_run("failed", &[("current_pass", "implement")]).await;
     let before = w.f.store.sent().len();
     let r = crate::routes::api::retry_run(
@@ -3528,7 +3529,7 @@ async fn a_jira_ticket_reaches_priyas_machine_and_answers_and_retries_stay_there
     let d = w.hand_off(&retried).await;
     assert_eq!(
         (d.executor, d.reason),
-        (Executor::Local, RouteReason::AssigneeRunner),
+        (Executor::Local, RouteReason::OverrideLocal),
         "{d:?}"
     );
 
@@ -3658,10 +3659,18 @@ async fn label_cancel_retry_keeps_the_assignee_and_offers_the_plan_to_her_mac() 
     sets.push(("ticket_body", s_attr(&t.body)));
     sets.push(("repo", s_attr(REPO)));
     sets.push(("installation_id", A::N(INSTALLATION.to_string())));
-    w.tables()
-        .set_run(TEAM, &w.run_id, &sets)
-        .await
-        .expect("the run's record is written");
+    let mut put = w
+        .state
+        .dynamo
+        .put_item()
+        .table_name(&w.state.config.runs_table_name)
+        .item("team_id", s_attr(TEAM))
+        .item("run_id", s_attr(&w.run_id))
+        .item("status", s_attr("running"));
+    for (k, v) in sets {
+        put = put.item(k, v);
+    }
+    put.send().await.expect("the run's record is written");
     assert_eq!(w.run_text(FIELD_ASSIGNEE).await, USER);
     assert_eq!(w.run_text(FIELD_ASSIGNEE_ACCOUNT).await, PRIYA_JIRA);
 
