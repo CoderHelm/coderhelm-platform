@@ -9,6 +9,21 @@ use crate::home;
 
 pub const LABEL: &str = "com.coderhelm.runner";
 
+/// The one-off job that reloads the agent for [`heal_at_start`].
+pub const HEAL_LABEL: &str = "com.coderhelm.runner.heal";
+
+/// launchctl. A development build takes another from
+/// `CODERHELM_LAUNCHCTL` (the tests' stand-in for launchd); a release
+/// build always runs `/bin/launchctl`.
+pub fn launchctl() -> String {
+    if cfg!(debug_assertions) {
+        if let Some(p) = std::env::var_os("CODERHELM_LAUNCHCTL").filter(|p| !p.is_empty()) {
+            return p.to_string_lossy().to_string();
+        }
+    }
+    "/bin/launchctl".into()
+}
+
 pub fn plist_path() -> PathBuf {
     home::user_home()
         .join("Library/LaunchAgents")
@@ -108,11 +123,8 @@ pub fn may_touch_service() -> Result<(), String> {
     if cfg!(target_os = "macos") {
         // SAFETY: getuid has no preconditions.
         let uid = unsafe { libc::getuid() };
-        let a =
-            crate::unknown::probe_args("/bin/launchctl", &["print", &format!("gui/{uid}/{LABEL}")])
-                .map_err(|why| {
-                    format!("couldn't check which CoderHelm runs for this user: {why}")
-                })?;
+        let a = crate::unknown::probe_args(&launchctl(), &["print", &format!("gui/{uid}/{LABEL}")])
+            .map_err(|why| format!("couldn't check which CoderHelm runs for this user: {why}"))?;
         return service_is_ours(a.code, &a.stdout, &plist_path());
     }
     Ok(())
@@ -227,50 +239,162 @@ pub fn refresh(bin: &str, updated: bool) -> Result<bool, String> {
     }
 }
 
-/// At the daemon's start, under an agent written before 0.1.10: writes the
-/// agent at normal priority and has launchd load it again, from a process
-/// outside the daemon's own group (unloading the agent stops the daemon).
-/// The daemon updates itself and launchd restarts it from its loaded copy,
-/// so without this an install would stay at background priority until
-/// the next `coderhelm setup` or `coderhelm update`.
-pub fn heal_at_start() {
-    if std::env::var_os("CODERHELM_NO_UNIT").is_some() || cfg!(test) {
+/// What the heal job runs (`sh -c`), with `$1` the domain, `$2` the
+/// agent's label, `$3` its plist, `$4` the file the outcome goes to, `$5`
+/// the heal job's own label and `$6` launchctl. It waits until launchd has
+/// let the old agent go before loading it again (a bootstrap right after a
+/// bootout can fail while launchd still tears the old one down), tries the
+/// load again for a while, starts the agent if launchd hasn't, and removes
+/// itself last.
+pub const HEAL_SCRIPT: &str = r#"L="$6"
+sleep 1
+"$L" bootout "$1/$2" >/dev/null 2>&1
+n=0
+while "$L" print "$1/$2" >/dev/null 2>&1; do
+  n=$((n+1)); [ "$n" -ge 60 ] && break; sleep 0.5
+done
+n=0
+until "$L" bootstrap "$1" "$3" >/dev/null 2>&1; do
+  n=$((n+1))
+  if [ "$n" -ge 30 ]; then
+    echo "launchd didn't load the agent again" > "$4"
+    "$L" bootout "$1/$5" >/dev/null 2>&1
+    exit 1
+  fi
+  sleep 1
+done
+"$L" kickstart "$1/$2" >/dev/null 2>&1
+echo ok > "$4"
+"$L" bootout "$1/$5" >/dev/null 2>&1
+exit 0
+"#;
+
+/// The one-off launchd job that reloads the agent: its own job, so
+/// unloading the agent (which stops every process the agent started) never
+/// stops the reload halfway, leaving no agent loaded and no daemon.
+pub fn heal_plist(domain: &str, agent_plist: &str, outcome: &str, launchctl: &str) -> String {
+    let arg = |s: &str| format!("<string>{}</string>", xml(s));
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{HEAL_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>{}{}{}{}{}{}{}{}{}{}</array>
+  <key>RunAtLoad</key><true/>
+  <key>LaunchOnlyOnce</key><true/>
+  <key>ProcessType</key><string>{PROCESS_TYPE}</string>
+</dict>
+</plist>
+"#,
+        arg("/bin/sh"),
+        arg("-c"),
+        arg(HEAL_SCRIPT),
+        arg("sh"),
+        arg(domain),
+        arg(LABEL),
+        arg(agent_plist),
+        arg(outcome),
+        arg(HEAL_LABEL),
+        arg(launchctl),
+    )
+}
+
+/// Where the heal job says how it ended (`ok`, or why not); read and
+/// logged by the next daemon.
+pub fn heal_outcome_path() -> PathBuf {
+    home::state_dir().join("service-heal")
+}
+
+/// The last heal's outcome, logged once (`service_healed`, or
+/// `service_heal_failed` with why). The daemon the heal starts begins
+/// before the job writes it, so while the job's plist is still there it is
+/// waited for (a minute at most, off the daemon's thread).
+pub fn note_heal_outcome() {
+    let job = home::state_dir().join(format!("{HEAL_LABEL}.plist"));
+    if !job.exists() && !heal_outcome_path().exists() {
         return;
     }
+    std::thread::spawn(move || {
+        let p = heal_outcome_path();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !p.exists() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        let said = std::fs::read_to_string(&p).unwrap_or_default();
+        home::remove(&p);
+        home::remove(&job);
+        match said.trim() {
+            "ok" => crate::log::event("service_healed", &[("process_type", PROCESS_TYPE)]),
+            "" => crate::log::event(
+                "service_heal_failed",
+                &[("why", "the reload job never said how it ended")],
+            ),
+            why => crate::log::event("service_heal_failed", &[("why", why)]),
+        }
+    });
+}
+
+/// At the daemon's start, under an agent written before 0.1.10: writes the
+/// agent at normal priority and has launchd load it again. The daemon
+/// updates itself and launchd restarts it from its loaded copy, so without
+/// this an install would stay at background priority until the next
+/// `coderhelm setup` or `coderhelm update`.
+///
+/// The reload runs as a one-off launchd job of its own ([`heal_plist`]):
+/// unloading the agent stops this daemon and everything it started, so a
+/// reload started from here (0.1.10 used a child shell) could be stopped
+/// with it and leave no agent loaded. True when the reload was handed to
+/// launchd: this daemon is about to be stopped and restarted, so it should
+/// start nothing meanwhile.
+pub fn heal_at_start() -> bool {
+    if std::env::var_os("CODERHELM_NO_UNIT").is_some() || cfg!(test) {
+        return false;
+    }
     let Some(text) = plist_on_disk().filter(|t| plist_is_stale(t)) else {
-        return;
+        return false;
     };
     if let Err(why) = may_touch_service() {
         crate::log::event("service_heal_skipped", &[("why", &why)]);
-        return;
+        return false;
     }
     let p = plist_path();
     if let Err(e) = std::fs::write(&p, plist_healed(&text)) {
         crate::log::event("service_heal_failed", &[("why", &e.to_string())]);
-        return;
+        return false;
     }
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
     let domain = format!("gui/{uid}");
-    let script = "sleep 2; /bin/launchctl bootout \"$1/$2\" 2>/dev/null; /bin/launchctl bootstrap \"$1\" \"$3\"";
-    let mut c = Command::new("/bin/sh");
-    c.args(["-c", script, "sh", &domain, LABEL])
-        .arg(&p)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // SAFETY: setsid is async-signal-safe; the new session keeps launchd
-    // from stopping the reload with the daemon's process group.
-    unsafe {
-        std::os::unix::process::CommandExt::pre_exec(&mut c, || {
-            libc::setsid();
-            Ok(())
-        });
+    let job = home::state_dir().join(format!("{HEAL_LABEL}.plist"));
+    let outcome = heal_outcome_path();
+    home::remove(&outcome);
+    let l = launchctl();
+    let written = std::fs::write(
+        &job,
+        heal_plist(
+            &domain,
+            &p.to_string_lossy(),
+            &outcome.to_string_lossy(),
+            &l,
+        ),
+    );
+    if let Err(e) = written {
+        crate::log::event("service_heal_failed", &[("why", &e.to_string())]);
+        return false;
     }
-    match c.spawn() {
-        Ok(_) => crate::log::event("service_heal", &[("process_type", PROCESS_TYPE)]),
-        Err(e) => crate::log::event("service_heal_failed", &[("why", &e.to_string())]),
+    // A heal job an earlier start left loaded goes first.
+    quiet(Command::new(&l).args(["bootout", &format!("{domain}/{HEAL_LABEL}")]));
+    if !quiet(Command::new(&l).args(["bootstrap", &domain]).arg(&job)) {
+        crate::log::event(
+            "service_heal_failed",
+            &[("why", "launchd didn't take the reload job")],
+        );
+        return false;
     }
+    crate::log::event("service_heal", &[("process_type", PROCESS_TYPE)]);
+    true
 }
 
 /// Installs and starts the unit for `bin`.
@@ -283,9 +407,9 @@ pub fn install(bin: &str) -> Result<(), String> {
         // SAFETY: getuid has no preconditions.
         let uid = unsafe { libc::getuid() };
         let domain = format!("gui/{uid}");
-        quiet(Command::new("/bin/launchctl").args(["bootout", &format!("{domain}/{LABEL}")]));
+        quiet(Command::new(launchctl()).args(["bootout", &format!("{domain}/{LABEL}")]));
         if !quiet(
-            Command::new("/bin/launchctl")
+            Command::new(launchctl())
                 .args(["bootstrap", &domain])
                 .arg(&p),
         ) {
@@ -323,11 +447,7 @@ pub fn restart() {
     if cfg!(target_os = "macos") {
         // SAFETY: getuid has no preconditions.
         let uid = unsafe { libc::getuid() };
-        quiet(Command::new("/bin/launchctl").args([
-            "kickstart",
-            "-k",
-            &format!("gui/{uid}/{LABEL}"),
-        ]));
+        quiet(Command::new(launchctl()).args(["kickstart", "-k", &format!("gui/{uid}/{LABEL}")]));
     } else {
         quiet(Command::new("systemctl").args(["--user", "restart", "coderhelm-runner.service"]));
     }
@@ -346,7 +466,7 @@ pub fn uninstall() {
     if cfg!(target_os = "macos") {
         // SAFETY: getuid has no preconditions.
         let uid = unsafe { libc::getuid() };
-        quiet(Command::new("/bin/launchctl").args(["bootout", &format!("gui/{uid}/{LABEL}")]));
+        quiet(Command::new(launchctl()).args(["bootout", &format!("gui/{uid}/{LABEL}")]));
         home::remove(&plist_path());
     } else {
         quiet(Command::new("systemctl").args([

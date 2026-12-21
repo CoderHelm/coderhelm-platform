@@ -1,7 +1,8 @@
 //! Armed auto-merge gate. Merges a PR only once BOTH keys are present —
 //! CoderHelm's own latest verdict for this head is APPROVE (verified here, not
 //! assumed, and withdrawn when that review is dismissed) and a person approved
-//! (when the repo requires it, always on CoderHelm's own PRs) — AND every CI
+//! (when the repo requires it: on CoderHelm's own PRs, exactly when the
+//! branch's rules need one, `needs_person`) — AND every CI
 //! check is green. If the repo configures an (operator-set, never hardcoded)
 //! deploy label, it is added once per commit after both keys are in and the
 //! gate waits for that deploy's CI. It NEVER merges on failing, still-running
@@ -359,6 +360,30 @@ pub(crate) fn review_rules(
         }
     }
     out
+}
+
+/// Pure: whether the merge waits for a person's approval.
+///
+/// - A person's pull request: when the repo's setting asks for one
+///   (`require_human_approval`), or the branch's rules require reviews.
+/// - CoderHelm's own pull request: exactly when the repo's own rules need
+///   one: GitHub reports required reviews (`reviewDecision` is set), or it
+///   couldn't be read (never guessed as "not required"), or a person asked
+///   for changes. Otherwise it merges on its own approval and green checks,
+///   as the branch's rules allow; GitHub's merge refuses anything they don't.
+pub(crate) fn needs_person(
+    setting: bool,
+    own: bool,
+    review_decision: Option<&str>,
+    decision_read: bool,
+    changes_requested: bool,
+) -> bool {
+    let repo_requires = review_decision.is_some() || !decision_read || changes_requested;
+    if own {
+        repo_requires
+    } else {
+        setting || review_decision.is_some()
+    }
 }
 
 /// Pure: the person key. Nobody's standing request for changes, and either
@@ -1729,11 +1754,14 @@ async fn evaluate(
     let approvals = fetch_approvals(github, owner, repo, msg.pr_number, &msg.head_sha).await?;
     // GitHub's own required-review rule decides whether an approval of an
     // earlier commit still counts; unreadable, the gate's own rule does.
-    let review_decision = match github.pr_review_decision(owner, repo, msg.pr_number).await {
-        Ok(d) => d,
+    let (review_decision, decision_read) = match github
+        .pr_review_decision(owner, repo, msg.pr_number)
+        .await
+    {
+        Ok(d) => (d, true),
         Err(e) => {
             warn!(pr = msg.pr_number, error = %e, "await-merge: could not read GitHub's review decision");
-            None
+            (None, false)
         }
     };
     let earlier_approval_holds = approvals.approved_at_head.is_empty()
@@ -1749,7 +1777,13 @@ async fn evaluate(
         .unwrap_or_default();
     let mut view = GateView {
         draft: pr["draft"].as_bool().unwrap_or(false),
-        require_human: cfg.require_human_approval || msg.self_authored,
+        require_human: needs_person(
+            cfg.require_human_approval,
+            msg.self_authored,
+            review_decision.as_deref(),
+            decision_read,
+            !approvals.blocking_by.is_empty(),
+        ),
         bot_verdict,
         bot_holding,
         approvals,
@@ -4207,15 +4241,39 @@ mod ci_tests {
             .iter()
             .any(|(m, l)| *m == Mark::Waiting && l.contains("on an earlier commit")));
         // A repo that turned off requiring a person merges on CoderHelm's
-        // approval and green CI alone; CoderHelm's own PRs never do (see
-        // `evaluate`: `require_human` is forced on for them).
+        // approval and green CI alone; so does CoderHelm's own PR where the
+        // branch requires no review (`needs_person`).
         let mut no_human = view();
         no_human.require_human = false;
         no_human.approvals = Approvals::default();
         no_human.ci = Some(green());
         assert_eq!(decide_gate(&no_human).action, Action::Merge);
         let src = include_str!("await_merge.rs");
-        assert!(src.contains("require_human: cfg.require_human_approval || msg.self_authored"));
+        assert!(src.contains("require_human: needs_person("));
+    }
+
+    #[test]
+    fn own_pull_requests_wait_for_a_person_only_when_the_repo_needs_one() {
+        // Own PR, branch requires no review, nobody asked for changes: no wait.
+        assert!(!needs_person(true, true, None, true, false));
+        // The branch requires reviews (any decision GitHub reports): wait.
+        for d in ["REVIEW_REQUIRED", "APPROVED", "CHANGES_REQUESTED"] {
+            assert!(needs_person(false, true, Some(d), true, false), "{d}");
+        }
+        // Unreadable is never taken as "not required".
+        assert!(needs_person(false, true, None, false, false));
+        // A person's standing request for changes always holds.
+        assert!(needs_person(false, true, None, true, true));
+        // A person's PR keeps the repo's setting.
+        assert!(needs_person(true, false, None, true, false));
+        assert!(!needs_person(false, false, None, true, false));
+        assert!(needs_person(
+            false,
+            false,
+            Some("REVIEW_REQUIRED"),
+            true,
+            false
+        ));
     }
 
     #[test]

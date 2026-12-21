@@ -411,16 +411,158 @@ async fn analyze_repo(
     Ok(())
 }
 
+/// Most repos one automatic read takes for a team.
+const READ_REPOS_PER_TEAM: usize = 25;
+/// A repo read within this many days isn't read again by the sweep.
+const READ_AGAIN_DAYS: i64 = 30;
+
+/// The settings an automatic read covers: each repo's own, never a team
+/// switch (those stay an admin's), and never one that only a person's pick
+/// turns on.
+pub fn read_scope() -> Vec<String> {
+    registry::REGISTRY
+        .iter()
+        .filter(|e| e.scope == registry::Scope::Repo && !e.preview_only)
+        .map(|e| e.id.to_string())
+        .collect()
+}
+
+/// Pure: the repos an automatic read takes: connected, in no run of the
+/// last [`READ_AGAIN_DAYS`] and never applied to, at most
+/// [`READ_REPOS_PER_TEAM`].
+pub fn unread(
+    repos: &[String],
+    history: &[Run],
+    applied: &[String],
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let since = now - chrono::Duration::days(READ_AGAIN_DAYS);
+    let recent = |r: &str| {
+        history.iter().any(|run| {
+            run.state != Some(RunState::Undone)
+                && time(&Value::String(run.created_at.clone())).is_some_and(|t| t >= since)
+                && run.repos.iter().any(|x| x.eq_ignore_ascii_case(r))
+        })
+    };
+    repos
+        .iter()
+        .filter(|r| !recent(r) && !applied.iter().any(|a| a.eq_ignore_ascii_case(r)))
+        .take(READ_REPOS_PER_TEAM)
+        .cloned()
+        .collect()
+}
+
+/// Setup reads repos by itself: every repo it hasn't read gets an
+/// automatic run that applies the recommendations to the values nobody
+/// chose (`Choice::Smart`). A person's choice is kept; team switches and
+/// anything only a person turns on are left out. The AI read counts
+/// against the team's limits and is skipped over them, as for any run.
+pub async fn read_unread(state: &WorkerState, team: &str, candidates: &[String]) {
+    if candidates.is_empty() {
+        return;
+    }
+    let kv = kv(state);
+    let history = runs::list(&kv, team, 100).await.unwrap_or_default();
+    let mut applied = Vec::new();
+    for r in candidates {
+        if matches!(runs::applied(&kv, team, r).await, Ok(Some(_))) {
+            applied.push(r.clone());
+        }
+    }
+    let fresh = unread(candidates, &history, &applied, Utc::now());
+    if fresh.is_empty() {
+        return;
+    }
+    let scope = read_scope();
+    let ids: Vec<&str> = scope.iter().map(String::as_str).collect();
+    let estimate = if ai::needed(&ids) {
+        fresh.len() as u64 * ESTIMATE_TOKENS_PER_REPO
+    } else {
+        0
+    };
+    let mut run = Run::new(
+        "automatic",
+        Mode::Auto,
+        common::setup::plan::Choice::Smart,
+        false,
+        fresh.clone(),
+        scope,
+        estimate,
+    );
+    run.automatic = true;
+    if runs::put_run(&kv, team, &run, Expect::Absent)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    queue_analyses(state, &kv, team, &run, &fresh).await;
+    info!(team, run = %run.run_id, repos = fresh.len(), "Setup: read repos by itself");
+}
+
+/// The daily read: every team's connected repos Setup hasn't read.
+pub async fn read_sweep(state: &WorkerState) {
+    for team in super::learning_wait::teams(state).await {
+        let repos: Vec<String> = super::infra_repo::team_repos(state, &team)
+            .await
+            .into_iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.full_name)
+            .collect();
+        read_unread(state, &team, &repos).await;
+    }
+}
+
+async fn queue_analyses(
+    state: &WorkerState,
+    kv: &DynamoKv,
+    team: &str,
+    run: &Run,
+    repos: &[String],
+) {
+    for r in repos {
+        let _ = runs::put_repo(kv, team, &RepoDoc::new(&run.run_id, r)).await;
+        let msg = WorkerMessage::SetupAnalyze(SetupAnalyzeMessage {
+            team_id: team.to_string(),
+            run_id: run.run_id.clone(),
+            repo: r.clone(),
+        });
+        let Ok(body) = serde_json::to_string(&msg) else {
+            continue;
+        };
+        if let Err(e) = state
+            .sqs
+            .send_message()
+            .queue_url(&state.config.ticket_queue_url)
+            .message_body(body)
+            .send()
+            .await
+        {
+            warn!(team, repo = %r, error = %e, "Setup: could not queue an automatic analysis");
+            apply::fail_analysis(
+                kv,
+                team,
+                &run.run_id,
+                r,
+                "The analysis couldn't be started.",
+            )
+            .await;
+        }
+    }
+}
+
 /// After repos are connected: when the team turned on
-/// `auto_setup_new_repos`, the repos never set up get the last reviewed
-/// choices, in a run marked automatic. Only settings the team has reviewed
-/// are in it: nothing new turns on by itself.
+/// `auto_setup_new_repos` and reviewed a run, the repos never set up get
+/// the last reviewed choices, in a run marked automatic. Otherwise Setup
+/// reads them by itself ([`read_unread`]).
 pub async fn after_onboard(state: &WorkerState, team: &str, repos: &[String]) {
     let kv = kv(state);
-    let Ok(settings) = runs::settings(&kv, team).await else {
+    if repos.is_empty() {
         return;
-    };
-    if !settings.auto_setup_new_repos || repos.is_empty() {
+    }
+    let settings = runs::settings(&kv, team).await.unwrap_or_default();
+    if !settings.auto_setup_new_repos {
+        read_unread(state, team, repos).await;
         return;
     }
     let Ok(Some(seen)) = runs::seen(&kv, team).await else {
@@ -431,10 +573,7 @@ pub async fn after_onboard(state: &WorkerState, team: &str, repos: &[String]) {
         .iter()
         .find(|r| !r.automatic && r.state == Some(RunState::Done))
     else {
-        info!(
-            team,
-            "Setup: no reviewed run yet, so new repos wait to be set up"
-        );
+        read_unread(state, team, repos).await;
         return;
     };
     let mut fresh = Vec::new();
@@ -475,35 +614,7 @@ pub async fn after_onboard(state: &WorkerState, team: &str, repos: &[String]) {
     {
         return;
     }
-    for r in &fresh {
-        let _ = runs::put_repo(&kv, team, &RepoDoc::new(&run.run_id, r)).await;
-        let msg = WorkerMessage::SetupAnalyze(SetupAnalyzeMessage {
-            team_id: team.to_string(),
-            run_id: run.run_id.clone(),
-            repo: r.clone(),
-        });
-        let Ok(body) = serde_json::to_string(&msg) else {
-            continue;
-        };
-        if let Err(e) = state
-            .sqs
-            .send_message()
-            .queue_url(&state.config.ticket_queue_url)
-            .message_body(body)
-            .send()
-            .await
-        {
-            warn!(team, repo = %r, error = %e, "Setup: could not queue an automatic analysis");
-            apply::fail_analysis(
-                &kv,
-                team,
-                &run.run_id,
-                r,
-                "The analysis couldn't be started.",
-            )
-            .await;
-        }
-    }
+    queue_analyses(state, &kv, team, &run, &fresh).await;
     info!(team, run = %run.run_id, repos = fresh.len(), "Setup: new repos set up automatically");
 }
 
@@ -540,6 +651,44 @@ mod tests {
     use super::*;
     use common::setup::plan::Decision;
     use serde_json::json;
+
+    #[test]
+    fn setup_reads_the_repos_it_has_not_read_recently() {
+        let now = Utc::now();
+        let mut old = Run::new(
+            "automatic",
+            Mode::Auto,
+            common::setup::plan::Choice::Smart,
+            false,
+            vec!["acme/old".into()],
+            vec![],
+            0,
+        );
+        old.created_at = (now - chrono::Duration::days(40)).to_rfc3339();
+        let recent = Run::new(
+            "dana@fernway.test",
+            Mode::Guided,
+            common::setup::plan::Choice::KeepMine,
+            false,
+            vec!["acme/web".into()],
+            vec![],
+            0,
+        );
+        let repos: Vec<String> = ["acme/web", "acme/old", "acme/api", "acme/done"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            unread(&repos, &[old, recent], &["acme/done".into()], now),
+            vec!["acme/old".to_string(), "acme/api".to_string()]
+        );
+        // Only the repo's own settings, never a team switch.
+        let scope = read_scope();
+        assert!(scope.contains(&"auto_merge.enabled".to_string()));
+        assert!(scope.contains(&"tests.verify_tests".to_string()));
+        assert!(!scope.contains(&"tests.fix_prs".to_string()));
+        assert!(!scope.contains(&"security.open_prs".to_string()));
+    }
 
     #[test]
     fn new_repos_get_the_picks_every_reviewed_repo_shared() {

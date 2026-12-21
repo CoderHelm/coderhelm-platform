@@ -79,3 +79,36 @@ fn doctor_is_the_report_people_type() {
     assert_eq!(r.code, d.code, "doctor: {}\ndiagnose: {}", r.out, d.out);
     let _ = std::fs::remove_dir_all(&h);
 }
+
+#[test]
+fn watch_without_a_terminal_prints_lines_and_no_keys() {
+    let h = home("watch");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_coderhelm"))
+        .arg("watch")
+        .env_clear()
+        .env("HOME", &h)
+        .env("PATH", "/usr/bin:/bin")
+        .env("CODERHELM_NO_UNIT", "1")
+        .env("CODERHELM_NOTIFY", "off")
+        .env("CODERHELM_KEYSTORE", "file")
+        .env("CODERHELM_KEYSTORE_KEY", "cli-plain-test-key")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("runs");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let _ = child.kill();
+    let o = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("Running now"), "{out}");
+    assert!(
+        out.contains("Nothing. A ticket shows up here as soon as it starts."),
+        "{out}"
+    );
+    // Plain lines: no screen clearing, no key line, nothing picked.
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+    assert!(!out.contains("Enter follows it live"), "{out}");
+    assert!(!out.lines().any(|l| l.starts_with("> ")), "{out}");
+    let _ = std::fs::remove_dir_all(&h);
+}

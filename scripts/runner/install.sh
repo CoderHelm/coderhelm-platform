@@ -471,7 +471,12 @@ main() {
       # old blank one.
       touch "$home/CoderHelm Notifier.app"
       lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
-      [ -x "$lsregister" ] && "$lsregister" -f "$home/CoderHelm Notifier.app" >/dev/null 2>&1 || true
+      if [ -x "$lsregister" ]; then
+        "$lsregister" -f "$home/CoderHelm Notifier.app" >/dev/null 2>&1 || true
+        # Registrations of copies that are gone (an older install's) go, so
+        # one CoderHelm Notifier is known by its bundle id.
+        "$lsregister" -gc >/dev/null 2>&1 || true
+      fi
     fi
     say "Installed the CoderHelm runner $version at $dest (the one before it is kept for one rollback)."
   fi

@@ -50,7 +50,7 @@ Runs
   coderhelm giveback <ticket>   give it back: your changes go back and CoderHelm goes on
   coderhelm move <ticket> [--to here|mine|cloud|<machine>]   move a run before its coding starts
   coderhelm logs <ticket> [-f] [--full]   one run's log (followed while it runs)
-  coderhelm watch               every run here, live
+  coderhelm watch               every run here, live; keys follow, tell, take over, start, move
   coderhelm logs                the runner's own log
 
 Help
@@ -483,9 +483,7 @@ pub fn setup(args: &[String]) -> i32 {
     }
     crate::completion::install();
 
-    let bin = std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
+    let bin = service_bin();
     let since = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let service = std::env::var("CODERHELM_NO_UNIT").is_err();
     println!("{}", step("The background service"));
@@ -672,7 +670,7 @@ fn state_now(s: Option<&daemon::Status>) -> String {
 fn first_report(since: &str, limit: Duration) -> Option<daemon::Status> {
     let until = Instant::now() + limit;
     loop {
-        if let Some(s) = daemon::read_status().filter(|s| s.at.as_str() >= since) {
+        if let Some(s) = daemon::read_status().filter(|s| !s.starting && s.at.as_str() >= since) {
             return Some(s);
         }
         if Instant::now() > until {
@@ -716,6 +714,9 @@ pub fn status() -> i32 {
     println!("{}", v.headline);
     if let Some(f) = fix_words(&v) {
         println!("{f}");
+    }
+    if s.as_ref().is_some_and(|s| s.starting) {
+        println!("The CoderHelm service just started; this is its last report until its first checks finish, within a minute or two.");
     }
     // A report that is old, or whose time doesn't read, is said as such.
     let said = state_words(s.as_ref());
@@ -867,31 +868,65 @@ pub fn update_cmd(args: &[String]) -> i32 {
         if std::env::var_os("CODERHELM_NO_UNIT").is_some() {
             return;
         }
-        let bin = std::env::current_exe()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
-        match unit::refresh(&bin, updated) {
+        match unit::refresh(&service_bin(), updated) {
             Ok(true) => println!("The background service now runs at normal priority."),
             Ok(false) => {}
             Err(e) => eprintln!("{e}"),
         }
     };
-    match update::update_now() {
+    let target = update::target_bin().ok();
+    let code = match update::update_now() {
         Ok(Some(tag)) => {
             refresh(true);
-            println!("Updated to {tag}.");
+            match &target {
+                Some(t) => println!("Updated to {tag}, at {}.", t.display()),
+                None => println!("Updated to {tag}."),
+            }
             0
         }
         Ok(None) => {
             refresh(false);
-            println!("Up to date ({}).", home::VERSION);
+            let v = target
+                .as_deref()
+                .map(update::version_of)
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| home::VERSION.to_string());
+            println!("Up to date ({v}).");
             0
         }
         Err(e) => {
             eprintln!("{e}");
             1
         }
+    };
+    // Every other copy of the runner on PATH becomes a link to the one the
+    // service runs, so the next command typed is the updated one.
+    if let Some((place, done)) = crate::onpath::relink_here() {
+        for r in &done {
+            println!("{}", r.line(&place));
+        }
     }
+    let me = std::env::current_exe().ok();
+    if let (Some(me), Some(t)) = (&me, &target) {
+        let canon = |p: &std::path::Path| std::fs::canonicalize(p).ok();
+        if canon(me) != canon(t) && me.exists() {
+            println!(
+                "This coderhelm ({}) isn't the installed one; updates go to {}, which the background service runs.",
+                me.display(),
+                t.display()
+            );
+        }
+    }
+    code
+}
+
+/// The runner the background service is set up to run: the install's
+/// (`~/.coderhelm/bin/coderhelm`) when there is one, whichever copy ran
+/// the command; otherwise this one.
+fn service_bin() -> String {
+    update::target_bin()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default()
 }
 
 /// The codes this machine can check again by itself, with no team setting
@@ -990,10 +1025,7 @@ pub fn fix() -> i32 {
             if std::env::var("CODERHELM_NO_UNIT").is_ok() {
                 println!("Start it with: coderhelm daemon");
             } else if ask_run("Start the CoderHelm service now?") {
-                let bin = std::env::current_exe()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                match unit::install(&bin) {
+                match unit::install(&service_bin()) {
                     Ok(()) => println!("Started. Check in a minute: coderhelm status"),
                     Err(e) => eprintln!("{e}"),
                 }
@@ -1158,13 +1190,14 @@ pub fn uninstall() -> i32 {
     remove_path_lines();
     crate::completion::uninstall();
     let cfg = home::Config::load();
-    // Tell CoderHelm the machine is gone, so no work waits for it. When
-    // that can't be said now, CoderHelm stops waiting for a machine it
-    // hasn't heard from in a week; removing it on Your machine does it now.
+    // Tell CoderHelm the machine is gone, so no work waits for it: tried
+    // again a few times while the network or server is briefly away. When
+    // it still can't be said, CoderHelm treats a machine it hasn't heard
+    // from in a week as gone on its own.
     let told = !cfg.enrolled()
         || Api::new(&cfg)
             .ok()
-            .is_some_and(|api| api.signout(&cfg.device_id).is_ok());
+            .is_some_and(|api| signed_out(|| api.signout(&cfg.device_id), 3));
     wipe::wipe("uninstall", true);
     println!("This machine no longer takes tickets. Repo copies and CoderHelm's Claude folder were deleted.");
     if !told {
@@ -1173,10 +1206,29 @@ pub fn uninstall() -> i32 {
     0
 }
 
-/// What `coderhelm uninstall` says when CoderHelm couldn't be told.
+/// Signs out, trying again (up to `tries` in all, a few seconds apart)
+/// while the failure is one that passes (network, 5xx, rate limits).
+fn signed_out(mut once: impl FnMut() -> Result<(), crate::api::ApiError>, tries: u32) -> bool {
+    for i in 1..=tries {
+        match once() {
+            Ok(()) => return true,
+            Err(e) if e.transient() && i < tries => {
+                std::thread::sleep(std::time::Duration::from_secs(2 * u64::from(i)));
+            }
+            Err(e) => {
+                log::event("signout_failed", &[("error", &e.code())]);
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// What `coderhelm uninstall` says when CoderHelm couldn't be told: what
+/// CoderHelm does on its own, nothing for the person to do.
 fn not_told_line(days: i64) -> String {
     format!(
-        "CoderHelm couldn't be told this machine is gone. Remove it on Your machine so no work waits for it; after {days} days without a word CoderHelm stops waiting for it anyway."
+        "CoderHelm couldn't be reached to hear that this machine is gone. It treats a machine it hasn't heard from in {days} days as gone on its own, and no work waits for it after that."
     )
 }
 
@@ -1528,10 +1580,43 @@ mod tests {
 
     #[test]
     fn uninstall_says_when_coderhelm_couldnt_be_told() {
+        let l = not_told_line(7);
         assert_eq!(
-            not_told_line(7),
-            "CoderHelm couldn't be told this machine is gone. Remove it on Your machine so no work waits for it; after 7 days without a word CoderHelm stops waiting for it anyway."
+            l,
+            "CoderHelm couldn't be reached to hear that this machine is gone. It treats a machine it hasn't heard from in 7 days as gone on its own, and no work waits for it after that."
         );
+        // Nothing handed to the person.
+        assert!(
+            !l.contains("Remove it") && !l.contains("Your machine"),
+            "{l}"
+        );
+    }
+
+    #[test]
+    fn signout_is_tried_again_only_while_the_failure_passes() {
+        use crate::api::ApiError;
+        let mut n = 0;
+        assert!(signed_out(
+            || {
+                n += 1;
+                if n < 2 {
+                    Err(ApiError::Net("reset".into()))
+                } else {
+                    Ok(())
+                }
+            },
+            3
+        ));
+        assert_eq!(n, 2);
+        let mut n = 0;
+        assert!(!signed_out(
+            || {
+                n += 1;
+                Err(ApiError::Bad(400))
+            },
+            3
+        ));
+        assert_eq!(n, 1, "a refusal that won't pass isn't tried again");
     }
 
     #[test]
