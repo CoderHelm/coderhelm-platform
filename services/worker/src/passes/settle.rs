@@ -1208,6 +1208,7 @@ fn sandbox<'a>(w: &proof::Work<'a>) -> crate::clients::sandbox::SandboxClient<'a
         &w.state.config.sandbox_bucket_name,
         &w.state.config.sandbox_project_name,
     )
+    .with_run_page(w.state, &w.msg.team_id, w.run_id)
 }
 
 /// The steps the agent permissions let run, in order.
@@ -1352,7 +1353,7 @@ async fn build(
                         &super::checks::script(&steps),
                         node.as_deref(),
                         None,
-                        w.deadline,
+                        crate::clients::sandbox::step_deadline(w.deadline),
                     )
                     .await
                 {
@@ -1431,7 +1432,13 @@ async fn build(
         match source {
             Err(e) => rec.audit_failed = format!("the branch couldn't be snapshotted: {e}"),
             Ok(source) => match sb
-                .run_checks(&source, &cmd, node.as_deref(), None, w.deadline)
+                .run_checks(
+                    &source,
+                    &cmd,
+                    node.as_deref(),
+                    None,
+                    crate::clients::sandbox::step_deadline(w.deadline),
+                )
                 .await
             {
                 Ok(o) if o.ran => rec.record_audits(&dep_audit::read(audits, &o.output)),

@@ -2189,6 +2189,17 @@ pub async fn orchestrate_ticket(
                 run_id,
                 duration, "Orchestration timed out — Lambda limit approaching"
             );
+            // The step's sandbox builds end with it: left running, a check
+            // build ran on to CodeBuild's own limit with nobody to read it.
+            // The step that resumes the run starts a fresh build or reads a
+            // finished result (`SandboxClient::run_checks_at`).
+            let stopped = crate::clients::sandbox::stop_in_flight(state).await;
+            if stopped > 0 {
+                info!(
+                    run_id,
+                    stopped, "Stopped the step's sandbox builds at its time limit"
+                );
+            }
 
             let checkpoint = load_checkpoint(state, &msg.team_id, &run_id).await;
             // A step that ran out of time while planning continues planning
@@ -5594,12 +5605,8 @@ false,
 
                     feedback_parts.push(format!(
                         "CI workflow failed on PR #{pr_number} (branch: {branch_name}). Fix the failures.\n\n\
-                         Rules:\n\
-                         - Only fix what CI is complaining about. Don't refactor or add features.\n\
-                         - If the failure is in a test, fix the code (not the test) unless the test itself is wrong.\n\
-                         - If tests need updating because the feature changed behavior intentionally, update the tests.\n\
-                         - You may create new test files or edit existing ones if needed.\n\n\
-                         Full logs:\n{trimmed_logs}"
+                         {rules}Full logs:\n{trimmed_logs}",
+                        rules = resume::CI_FIX_RULES
                     ));
                 }
 

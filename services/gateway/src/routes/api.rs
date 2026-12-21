@@ -868,16 +868,7 @@ pub async fn list_runs(
     let mut matched: Vec<run_search::Item> = Vec::new();
     let mut read = 0;
     let mut next: Option<String> = None;
-    let names: Vec<(String, String)> = run_search::LIST_ATTRS
-        .iter()
-        .enumerate()
-        .map(|(i, a)| (format!("#a{i}"), a.to_string()))
-        .collect();
-    let projection = names
-        .iter()
-        .map(|(n, _)| n.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let p = common::dynamo_projection::Projection::of(run_search::LIST_ATTRS.iter().copied());
     loop {
         let budget = run_search::SCAN_BUDGET - read;
         let result = state
@@ -886,8 +877,8 @@ pub async fn list_runs(
             .table_name(&state.config.runs_table_name)
             .key_condition_expression("team_id = :tid")
             .expression_attribute_values(":tid", attr_s(&claims.team_id))
-            .projection_expression(&projection)
-            .set_expression_attribute_names(Some(names.iter().cloned().collect()))
+            .projection_expression(&p.expression)
+            .set_expression_attribute_names(Some(p.names.clone()))
             .scan_index_forward(false) // newest first (ULID sorts lexicographically)
             .limit(budget.min(200) as i32)
             .set_exclusive_start_key(start.take())

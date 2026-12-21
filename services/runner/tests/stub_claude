@@ -1,6 +1,7 @@
 #!/bin/sh
 # A stand-in for `claude` in tests (point CODERHELM_CLAUDE_BIN at it).
-# Answers --version and `auth status` (exit 0, JSON) and `auth login`.
+# Answers --version, `auth status` (exit 0, JSON), `auth login` and `mcp list`
+# (no servers).
 # For -p it reads the prompt (the first stream-json input line) from stdin, makes one commit-worthy edit in its
 # working directory, and prints a recorded stream-json fixture as
 # `claude -p --output-format stream-json --verbose` would.
@@ -18,6 +19,7 @@ case "$1" in
     esac
     exit 1 ;;
   update) exit 0 ;;
+  mcp) echo "No MCP servers configured. Use \`claude mcp add\` to add a server."; exit 0 ;;
 esac
 fixture="${CODERHELM_STUB_FIXTURE:-$here/fixtures/run_success.jsonl}"
 IFS= read -r first

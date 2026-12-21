@@ -179,8 +179,13 @@ pub struct McpRow {
     pub why: String,
     /// The team keeps it off; it can't be turned on here.
     pub locked: bool,
-    /// Where it is: "yours", "larkspur/checkout's .mcp.json", "plugin".
+    /// Where it is: "yours", "larkspur/checkout's .mcp.json", "plugin",
+    /// "your Claude account".
     pub scope: String,
+    /// The name shown: a connector's name on claude.ai, else `name`.
+    pub label: String,
+    /// Which group setup shows it in ([`McpScope::group`]).
+    pub kind: runner_api::own_mcp::McpScope,
 }
 
 impl Screen {
@@ -265,7 +270,9 @@ impl Screen {
             let (was, why) = runner_api::own_mcp::decide(srv, chosen, policy);
             let locked = policy.refuses(&srv.name).is_some();
             let chose = chosen.iter().any(|c| c.server == srv.name);
-            let on = if locked || chose {
+            // A connector not connected on claude.ai keeps its default
+            // (off): ticked, it would only fail in each run.
+            let on = if locked || chose || srv.scope == runner_api::own_mcp::McpScope::Account {
                 was
             } else {
                 !srv.looks_like_production()
@@ -277,6 +284,8 @@ impl Screen {
                 why,
                 locked,
                 scope: srv.scope_word(),
+                label: srv.shown().to_string(),
+                kind: srv.scope,
             });
         }
         self
@@ -1321,6 +1330,7 @@ mod tests {
             listed: true,
             default_on: on,
             why: why.into(),
+            label: String::new(),
         };
         let inv = OwnMcpInventory {
             servers: vec![

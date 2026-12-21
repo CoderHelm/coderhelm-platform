@@ -880,6 +880,12 @@ impl World {
                 json!({"enabledPlugins": {"stack-kit@larkspur-tools": true}}).to_string(),
             )
             .unwrap();
+            // Her Claude account's connectors, as `claude mcp list` shows them.
+            std::fs::write(
+                self.out().join("mcp-list.txt"),
+                "Checking MCP server health…\n\nclaude.ai Notion: https://mcp.example.test/notion - ✔ Connected\nclaude.ai Gmail: https://mcp.example.test/gmail - ! Needs authentication\n",
+            )
+            .unwrap();
             let plugin = dir.join("plugins/cache/larkspur-tools/stack-kit/1.0.0");
             std::fs::create_dir_all(&plugin).unwrap();
             std::fs::write(
@@ -991,6 +997,12 @@ case "$1" in
         exit 0 ;;
     esac
     exit 1 ;;
+  mcp)
+    # `claude mcp list`: the Claude account's connectors the test put in
+    # mcp-list.txt, else none.
+    if [ "$2" = list ] && [ -f "$out/mcp-list.txt" ]; then cat "$out/mcp-list.txt"; exit 0; fi
+    echo "No MCP servers configured. Use \`claude mcp add\` to add a server."
+    exit 0 ;;
 esac
 env > "$out/env.txt"
 printf '%s\n' "$@" > "$out/args.txt"
@@ -2373,8 +2385,19 @@ async fn servers_in_the_claude_config_dir_reach_setup_the_service_and_the_run() 
     assert_eq!(row("checkout-notes")["repo"], REPO);
     assert_eq!(
         row("preview")["why"],
-        "not approved in Claude Code yet; turn it on to use it in runs"
+        runner_api::own_mcp::PROJECT_NOT_USED_WHY
     );
+    // Her Claude account's connectors, by the names their tools have.
+    for (name, label, on) in [
+        ("claude_ai_Notion", "Notion", true),
+        ("claude_ai_Gmail", "Gmail", false),
+    ] {
+        let r = row(name);
+        assert_eq!(r["scope"], "account", "{r}");
+        assert_eq!(r["label"], label, "{r}");
+        assert_eq!(r["group"], "From your Claude account", "{r}");
+        assert_eq!(r["on"], on, "{r}");
+    }
     assert!(
         !rows.iter().any(|r| r["server"] == "default-only"),
         "the decoy in ~/.claude.json was read: {v}"
@@ -2392,10 +2415,17 @@ async fn servers_in_the_claude_config_dir_reach_setup_the_service_and_the_run() 
     );
     assert!(
         out.stdout
-            .contains("larkspur/checkout's .mcp.json, not approved in Claude Code yet"),
+            .contains("larkspur/checkout's .mcp.json, came with the repo"),
         "{}",
         out.stdout
     );
+    for group in [
+        "From your Claude account",
+        "On this machine",
+        "From this repository",
+    ] {
+        assert!(out.stdout.contains(group), "{group}: {}", out.stdout);
+    }
 
     // She turns the unapproved one on for runs.
     let out = wait(
@@ -2476,6 +2506,17 @@ async fn servers_in_the_claude_config_dir_reach_setup_the_service_and_the_run() 
     assert!(
         allow.contains("mcp__plugin_stack-kit_stacks__describe_stacks"),
         "{allow}"
+    );
+    // A connector is on: the round goes without `--strict-mcp-config`, so
+    // Claude Code loads the account's connectors, and denies the one that
+    // is off by the name Claude Code shows.
+    let args = std::fs::read_to_string(w.out().join("args.txt")).unwrap();
+    assert!(!args.contains("--strict-mcp-config"), "{args}");
+    assert!(args.contains("--setting-sources\nuser\n"), "{args}");
+    assert_eq!(
+        settings["deniedMcpServers"],
+        json!([{"serverName": "claude.ai Gmail"}]),
+        "{settings}"
     );
 }
 

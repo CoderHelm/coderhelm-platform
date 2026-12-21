@@ -6977,7 +6977,8 @@
           "user",
           "project",
           "local",
-          "plugin"
+          "plugin",
+          "account"
         ]
       },
       "McpTool": {
@@ -7227,6 +7228,19 @@
           },
           "github_token": {
             "type": "boolean"
+          }
+        }
+      },
+      "NextPlace": {
+        "type": "object",
+        "description": "Where a run reading its ticket goes next (`Placement::next`).",
+        "required": [
+          "plans"
+        ],
+        "properties": {
+          "plans": {
+            "type": "boolean",
+            "description": "The machine writes the plan too (\"Plan on this Mac too\", or the\nrun's own choice); false: it codes after CoderHelm plans."
           }
         }
       },
@@ -7494,6 +7508,10 @@
           "why": {
             "type": "string",
             "description": "Why, in a few plain words."
+          },
+          "label": {
+            "type": "string",
+            "description": "The name as the person sees it, when it differs from `name`: a\nconnector's name on claude.ai (\"Google Drive\")."
           }
         }
       },
@@ -8023,6 +8041,21 @@
                 "description": "A move to a machine asked and on its way."
               }
             ]
+          },
+          "next": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NextPlace",
+                "description": "While the run reads its ticket (`stage: reading`): the machine its\nplan and code go to next, when the router would send them to a\nmachine that is ready for this repo now (named by `machine_name`,\n`machine_os`, `person_name` and `mine`). Absent: not known yet."
+              }
+            ]
+          },
+          "choosing_repo": {
+            "type": "boolean",
+            "description": "While the run reads its ticket: its repo isn't picked yet (a Jira\nticket's), so no machine can be named."
           }
         }
       },
@@ -8030,6 +8063,7 @@
         "type": "string",
         "description": "Whether the run's coding step has been routed yet.",
         "enum": [
+          "reading",
           "after_plan",
           "decided"
         ]

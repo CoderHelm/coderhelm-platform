@@ -54,6 +54,10 @@ pub enum McpScope {
     Local,
     /// An enabled Claude Code plugin's `.mcp.json` or `plugin.json`.
     Plugin,
+    /// A connector on the person's Claude account (claude.ai), which Claude
+    /// Code fetches when it is signed in with that account. Nothing about
+    /// it is on the machine: Claude Code reaches it through Anthropic.
+    Account,
 }
 
 impl McpScope {
@@ -63,8 +67,44 @@ impl McpScope {
             McpScope::Project => "project",
             McpScope::Local => "local",
             McpScope::Plugin => "plugin",
+            McpScope::Account => "account",
         }
     }
+
+    /// The group a list puts it in: "From your Claude account", "On this
+    /// Mac", "From this repository".
+    pub fn group(self, machine: &str) -> String {
+        match self {
+            McpScope::Account => "From your Claude account".into(),
+            McpScope::Project => "From this repository".into(),
+            _ => format!("On this {machine}"),
+        }
+    }
+}
+
+/// How Claude Code names a claude.ai connector's server in tool names:
+/// `claude.ai Google Drive` is `claude_ai_Google_Drive`
+/// (`mcp__claude_ai_Google_Drive__search`).
+pub const CONNECTOR_PREFIX: &str = "claude_ai_";
+
+/// A connector's server name, from the name claude.ai shows ("Notion",
+/// "Google Drive"): what its tools are called after, and what a choice
+/// or a team's list names.
+pub fn connector_name(label: &str) -> String {
+    let body: String = label
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut n = format!("{CONNECTOR_PREFIX}{body}");
+    n.truncate(64);
+    n
 }
 
 /// How Claude Code reaches a server.
@@ -119,9 +159,22 @@ pub struct OwnServer {
     pub default_on: bool,
     /// Why, in a few plain words.
     pub why: String,
+    /// The name as the person sees it, when it differs from `name`: a
+    /// connector's name on claude.ai ("Google Drive").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
 }
 
 impl OwnServer {
+    /// The name to show: a connector's own name, else the server's.
+    pub fn shown(&self) -> &str {
+        if self.label.is_empty() {
+            &self.name
+        } else {
+            &self.label
+        }
+    }
+
     /// Its tools runs call without asking.
     pub fn free_tools(&self) -> Vec<&str> {
         self.tools
@@ -139,6 +192,7 @@ impl OwnServer {
             McpScope::Local => format!("yours, for {}", self.repo),
             McpScope::Project => format!("{}'s .mcp.json", self.repo),
             McpScope::Plugin => "plugin".into(),
+            McpScope::Account => "your Claude account".into(),
         }
     }
 
@@ -154,6 +208,7 @@ impl OwnServer {
             McpScope::Project => format!("{}'s .mcp.json", self.repo),
             McpScope::Local => format!("your Claude settings for {}", self.repo),
             McpScope::Plugin => "a plugin in your Claude settings".into(),
+            McpScope::Account => "your Claude account".into(),
         }
     }
 }
@@ -176,6 +231,7 @@ impl OwnMcpInventory {
             s.tools.truncate(TOOLS_MAX);
             s.tools.retain(|t| server_name_ok(&t.name));
             s.why = s.why.chars().take(160).collect();
+            s.label = s.label.chars().take(64).collect();
         }
         self
     }
@@ -270,6 +326,9 @@ pub struct Facts<'a> {
     pub approved: Option<bool>,
     /// A setting of its own that looks like production (the name only).
     pub production: Option<&'a str>,
+    /// For a connector: claude.ai says it is connected (`Some(true)`), not
+    /// connected or needing a sign in (`Some(false)`), or nothing.
+    pub connected: Option<bool>,
 }
 
 /// Kinds of servers that write to live systems.
@@ -504,11 +563,28 @@ fn tools_word(n: usize) -> String {
 /// on without the person.
 pub const PRODUCTION_WHY: &str = "in its settings looks like production";
 
+/// Why a connector is on by default.
+pub const ACCOUNT_WHY: &str = "connected on claude.ai";
+/// Why a connector that isn't connected on claude.ai is off.
+pub const ACCOUNT_NOT_CONNECTED_WHY: &str = "not connected on claude.ai yet; connect it there";
+/// Why a server in the repository's `.mcp.json` that Claude Code on this
+/// machine was never told to use is off. Turning it on here is the approval
+/// runs need: it goes in the run's own MCP file, not in Claude Code's.
+pub const PROJECT_NOT_USED_WHY: &str = "came with the repo; turn it on to use it in runs";
+
 /// The default for one server and why. See the module's notes for the
 /// order; the first that fits decides.
 pub fn classify(f: &Facts) -> (bool, String) {
     if let Some(name) = f.production {
         return (false, format!("{name} {PRODUCTION_WHY}"));
+    }
+    // A connector: Claude Code reaches it through the person's account,
+    // and the runner can't see its tools, so every call asks first.
+    if f.scope == Some(McpScope::Account) {
+        return match f.connected {
+            Some(false) => (false, ACCOUNT_NOT_CONNECTED_WHY.into()),
+            _ => (true, ACCOUNT_WHY.into()),
+        };
     }
     match (f.scope, f.approved) {
         (Some(McpScope::Project), Some(false)) => {
@@ -517,12 +593,7 @@ pub fn classify(f: &Facts) -> (bool, String) {
                 "you turned it off for this repo in Claude Code".into(),
             )
         }
-        (Some(McpScope::Project), None) => {
-            return (
-                false,
-                "not approved in Claude Code yet; turn it on to use it in runs".into(),
-            )
-        }
+        (Some(McpScope::Project), None) => return (false, PROJECT_NOT_USED_WHY.into()),
         _ => {}
     }
     if f.remote && f.signs_in {
@@ -649,10 +720,15 @@ pub fn tool_rules(on: &[OwnServer], always: &[AllowedTool], repo: &str) -> Vec<S
 /// The run page's line for one server: "Used your aws-readonly MCP: 3
 /// calls".
 pub fn used_line(server: &str, calls: u32) -> String {
+    // A connector reads as its own name: "Used your Notion connector".
+    let (name, what) = match server.strip_prefix(CONNECTOR_PREFIX) {
+        Some(rest) if !rest.is_empty() => (rest.replace('_', " "), "connector"),
+        _ => (server.to_string(), "MCP"),
+    };
     match calls {
-        0 => format!("Your {server} MCP was on; not called"),
-        1 => format!("Used your {server} MCP: 1 call"),
-        n => format!("Used your {server} MCP: {n} calls"),
+        0 => format!("Your {name} {what} was on; not called"),
+        1 => format!("Used your {name} {what}: 1 call"),
+        n => format!("Used your {name} {what}: {n} calls"),
     }
 }
 
@@ -675,6 +751,65 @@ mod tests {
             tools,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn connectors_are_on_and_ask_first_unless_not_connected() {
+        assert_eq!(connector_name("Notion"), "claude_ai_Notion");
+        assert_eq!(connector_name("Google Drive"), "claude_ai_Google_Drive");
+        assert_eq!(
+            connector_name("Zoom for Claude"),
+            "claude_ai_Zoom_for_Claude"
+        );
+        assert!(server_name_ok(&connector_name(
+            "Fernway · Orders & Returns"
+        )));
+        let on = Facts {
+            name: "claude_ai_Gmail",
+            scope: Some(McpScope::Account),
+            remote: true,
+            connected: Some(true),
+            ..Default::default()
+        };
+        // Not "email or chat": every connector tool asks first anyway.
+        assert_eq!(classify(&on), (true, ACCOUNT_WHY.to_string()));
+        let off = Facts {
+            connected: Some(false),
+            ..on
+        };
+        assert_eq!(
+            classify(&off),
+            (false, ACCOUNT_NOT_CONNECTED_WHY.to_string())
+        );
+        assert_eq!(McpScope::Account.group("Mac"), "From your Claude account");
+        assert_eq!(McpScope::User.group("Mac"), "On this Mac");
+        assert_eq!(McpScope::Plugin.group("Mac"), "On this Mac");
+        assert_eq!(McpScope::Project.group("Mac"), "From this repository");
+        assert_eq!(
+            used_line("claude_ai_Google_Drive", 2),
+            "Used your Google Drive connector: 2 calls"
+        );
+        // An older gateway's record without a label still reads.
+        let s: OwnServer = serde_json::from_value(serde_json::json!({
+            "name": "tracker", "scope": "user", "transport": "stdio",
+            "default_on": true, "why": "x"
+        }))
+        .unwrap();
+        assert_eq!(s.shown(), "tracker");
+    }
+
+    #[test]
+    fn a_repo_server_never_used_here_is_off_in_plain_words() {
+        let f = Facts {
+            name: "orders-search",
+            scope: Some(McpScope::Project),
+            approved: None,
+            ..Default::default()
+        };
+        let (on, why) = classify(&f);
+        assert!(!on);
+        assert!(!why.contains("approved"), "{why}");
+        assert!(why.contains("turn it on to use it in runs"), "{why}");
     }
 
     #[test]
@@ -810,6 +945,7 @@ mod tests {
             listed: false,
             default_on: false,
             why: "it looks like a database that can change live data".into(),
+            label: String::new(),
         };
         let p = OwnMcpPolicy::default();
         assert!(!decide(&s, &[], &p).0);
@@ -853,6 +989,7 @@ mod tests {
             listed: true,
             default_on: true,
             why: String::new(),
+            label: String::new(),
         };
         let always = [
             AllowedTool {

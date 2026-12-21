@@ -348,7 +348,8 @@ pub async fn repair(
         &state.config.sandbox_bucket_name,
         &state.config.sandbox_project_name,
     )
-    .with_egress(crate::agent::policy::sandbox_egress(state, &msg.team_id).await);
+    .with_egress(crate::agent::policy::sandbox_egress(state, &msg.team_id).await)
+    .with_run_page(state, &msg.team_id, run_id);
     let source = match sandbox
         .ensure_source(run_id, &head, || {
             github.download_tarball(owner, repo, &head)
@@ -375,7 +376,13 @@ pub async fn repair(
     )
     .await;
     match sandbox
-        .run_checks(&source, &script, node.as_deref(), None, None)
+        .run_checks(
+            &source,
+            &script,
+            node.as_deref(),
+            None,
+            crate::clients::sandbox::step_deadline(None),
+        )
         .await
     {
         Ok(o) if o.ran => {

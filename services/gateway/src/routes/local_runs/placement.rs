@@ -7,6 +7,13 @@
 //! `route::decide` the worker calls after the plan, with the same inputs
 //! (the ticket's assignee as the run started, the give's route, the run
 //! page's choice), read again on each look.
+//!
+//! A run on its first step (reading the ticket and its comments, picking a
+//! Jira ticket's repo) is on CoderHelm's servers whatever happens next, and
+//! nothing about its plan or code is decided: it says only that it reads
+//! the ticket, and names the machine its plan and code go to next when the
+//! router would send them to one that is ready for this repo now. Never
+//! "the cloud" before the hand-off decides it.
 
 use std::collections::HashMap;
 
@@ -16,7 +23,7 @@ use common::local_runs::route::{self, Decision, Override};
 use common::local_runs::store::{Device, RunRecord};
 use common::local_runs::team_route;
 use runner_api::machines::{
-    Executor, LocalState, Moving, Placement, PlacementStage, RouteReason, WhereWhy,
+    Executor, LocalState, Moving, NextPlace, Placement, PlacementStage, RouteReason, WhereWhy,
 };
 
 use super::tables;
@@ -27,6 +34,9 @@ type Item = HashMap<String, AttributeValue>;
 
 /// Run statuses that still reach the hand-off after the plan.
 const BEFORE_HAND_OFF: &[&str] = &["pending", "queued", "running", "needs_input"];
+
+/// Run statuses of a run that may still be on its first step.
+const MAY_BE_READING: &[&str] = &["pending", "queued", "running"];
 
 fn gs(i: &Item, k: &str) -> String {
     i.get(k)
@@ -73,6 +83,87 @@ pub fn known(rec: &RunRecord) -> Known {
 /// The run is still before its hand-off: a choice made now is taken.
 pub fn still_planning(rec: &RunRecord, status: &str) -> bool {
     known(rec) == Known::AfterPlan && BEFORE_HAND_OFF.contains(&status)
+}
+
+/// A repo named in full (`owner/name`). A Jira ticket's run is written as
+/// "/" until its first step picks the repo.
+pub fn repo_known(repo: &str) -> bool {
+    repo.split_once('/')
+        .is_some_and(|(owner, name)| !owner.trim().is_empty() && !name.trim().is_empty())
+}
+
+/// The run is on its first step: still before its hand-off, with no place
+/// chosen for its plan (`plan_on`), and its pass is the first one (or none
+/// yet), or its repo isn't picked yet.
+pub fn reading(rec: &RunRecord, status: &str, pass: &str, plan_on: &str, repo: &str) -> bool {
+    known(rec) == Known::AfterPlan
+        && MAY_BE_READING.contains(&status)
+        && plan_on.trim().is_empty()
+        && (matches!(pass, "" | "triage") || !repo_known(repo))
+}
+
+/// Whether the machine writes the plan too, as the plan step decides it
+/// (`worker::passes::local_run::plan_here::decide`): the run page's choice,
+/// else the person's "Plan on this Mac too". Work "Where work runs" routes,
+/// work someone else gave and security fixes are planned by CoderHelm.
+pub fn plans_too(
+    choice: &str,
+    plan_here: bool,
+    routed_by_team: bool,
+    cloud_plan_only: bool,
+) -> bool {
+    if routed_by_team || cloud_plan_only {
+        return false;
+    }
+    match choice {
+        "mac" => true,
+        "cloud" => false,
+        _ => plan_here,
+    }
+}
+
+/// The placement said while the run reads its ticket: the machine next
+/// when the router would send the run to one that is ready now (with
+/// "the cloud instead" open as before), and otherwise no place and no
+/// reason, keeping only the assignee's "on my machine" choice.
+pub fn as_reading(mut p: Placement, plans: bool) -> Placement {
+    p.stage = PlacementStage::Reading;
+    let ready = p.executor == Executor::Local && !p.waits && p.why != WhereWhy::NotChecked;
+    if ready {
+        p.next = Some(NextPlace { plans });
+        p.can_local = false;
+        return p;
+    }
+    Placement {
+        person_name: p.person_name,
+        mine: p.mine,
+        can_local: p.can_local,
+        ..unknown_place()
+    }
+}
+
+/// A placement that says nothing yet.
+fn unknown_place() -> Placement {
+    Placement {
+        stage: PlacementStage::Reading,
+        executor: Executor::Cloud,
+        why: WhereWhy::Other,
+        person_name: String::new(),
+        machine_name: String::new(),
+        machine_os: None,
+        mine: false,
+        wait_minutes: None,
+        waits: false,
+        viewer_jira_unlinked: false,
+        chosen_by_viewer: false,
+        can_local: false,
+        can_cloud: false,
+        can_move: false,
+        kind: None,
+        moving: None,
+        next: None,
+        choosing_repo: false,
+    }
 }
 
 /// Nobody assigned, but the tracker names an account: linked by nobody
@@ -219,9 +310,43 @@ pub async fn of_run(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
                         label: a.label.clone(),
                         by_name: a.by_name.clone(),
                     }),
+                next: None,
+                choosing_repo: false,
             }
         }
-        Known::AfterPlan => after_plan(state, claims, item, rec).await,
+        Known::AfterPlan => {
+            let repo = run_repo(item, rec);
+            let first_step = reading(
+                rec,
+                &gs(item, "status"),
+                &gs(item, "current_pass"),
+                &gs(item, "plan_on"),
+                &repo,
+            );
+            if first_step && !repo_known(&repo) {
+                // The repo isn't picked yet: no machine can be named.
+                return choosing_repo(rec, &claims.sub);
+            }
+            after_plan(state, claims, item, rec, first_step).await
+        }
+    }
+}
+
+/// A run reading a ticket whose repo isn't picked yet: no machine can be
+/// named (none can be ready for a repo nobody chose), and no move offered.
+pub fn choosing_repo(rec: &RunRecord, viewer: &str) -> Placement {
+    Placement {
+        mine: rec.route_assignee.as_deref() == Some(viewer),
+        choosing_repo: true,
+        ..unknown_place()
+    }
+}
+
+/// The run's repo: the run item's, else the local record's.
+fn run_repo(item: &Item, rec: &RunRecord) -> String {
+    match gs(item, "repo") {
+        r if !r.is_empty() => r,
+        _ => rec.repo.clone(),
     }
 }
 
@@ -237,14 +362,18 @@ pub fn not_checked(mut p: Placement, failed: &[&str]) -> Placement {
     p
 }
 
-/// Where the coding step goes if the hand-off were now.
-async fn after_plan(state: &AppState, claims: &Claims, item: &Item, rec: &RunRecord) -> Placement {
+/// Where the coding step goes if the hand-off were now; on the first step
+/// (`first_step`), only the machine next when one is ready.
+async fn after_plan(
+    state: &AppState,
+    claims: &Claims,
+    item: &Item,
+    rec: &RunRecord,
+    first_step: bool,
+) -> Placement {
     let team = &claims.team_id;
     let t = tables(state);
-    let repo = match gs(item, "repo") {
-        r if !r.is_empty() => r,
-        _ => rec.repo.clone(),
-    };
+    let repo = run_repo(item, rec);
     let mut assignee = rec.route_assignee.clone().unwrap_or_default();
     if assignee.is_empty() && !rec.route_assignee_account.is_empty() {
         if let Some(m) = t
@@ -466,8 +595,22 @@ async fn after_plan(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
         can_move: false,
         kind: None,
         moving: None,
+        next: None,
+        choosing_repo: false,
     };
-    not_checked(p, &failed)
+    let p = not_checked(p, &failed);
+    if !first_step {
+        return p;
+    }
+    // Whether the machine next writes the plan too: its owner's setting
+    // (the team's machine plans nothing; CoderHelm plans that work).
+    let plans = plans_too(
+        &gs(item, "plan_choice"),
+        settings.plan_here,
+        team_device.is_some(),
+        assigned_by_other || common::security_fixes::is_ticket(&gs(item, "ticket_id")),
+    );
+    as_reading(p, plans)
 }
 
 /// The run's kind of work ("Where work runs"), from its record.
@@ -512,12 +655,132 @@ mod tests {
             can_move: false,
             kind: None,
             moving: None,
+            next: None,
+            choosing_repo: false,
         };
         let same = not_checked(p.clone(), &[]);
         assert_eq!(same, p);
         let n = not_checked(p, &["the team's policy"]);
         assert_eq!(n.why, WhereWhy::NotChecked);
         assert!(!n.can_local && !n.can_cloud);
+    }
+
+    fn preview(executor: Executor, why: WhereWhy, waits: bool) -> Placement {
+        Placement {
+            stage: PlacementStage::AfterPlan,
+            executor,
+            why,
+            person_name: "Dana Ortiz".into(),
+            machine_name: "Dana's MacBook".into(),
+            machine_os: Some(runner_api::Os::Macos),
+            mine: true,
+            wait_minutes: waits.then_some(10),
+            waits,
+            can_local: executor == Executor::Cloud,
+            can_cloud: executor == Executor::Local,
+            ..unknown_place()
+        }
+    }
+
+    #[test]
+    fn the_first_step_is_reading_until_a_pass_after_it_or_a_place_for_the_plan() {
+        let r = rec();
+        assert!(reading(&r, "running", "", "", "/"));
+        assert!(reading(&r, "running", "triage", "", "fernway/shop"));
+        assert!(reading(&r, "pending", "", "", "fernway/shop"));
+        // A Jira ticket's repo is picked on the first step.
+        assert!(reading(&r, "running", "plan", "", "/"));
+        // Planning: where its coding goes after the plan, as before.
+        assert!(!reading(&r, "running", "plan", "", "fernway/shop"));
+        // The plan's place is chosen: past the first step.
+        assert!(!reading(&r, "running", "triage", "mac", "fernway/shop"));
+        // Stopped, or asking: not reading.
+        assert!(!reading(&r, "failed", "triage", "", "fernway/shop"));
+        assert!(!reading(&r, "needs_input", "triage", "", "fernway/shop"));
+        // Routed already: the hand-off's answer.
+        let routed = RunRecord {
+            route_reason: Some(RouteReason::AssigneeRunner),
+            ..rec()
+        };
+        assert!(!reading(&routed, "running", "triage", "", "fernway/shop"));
+        assert!(repo_known("fernway/shop"));
+        assert!(!repo_known("/"));
+        assert!(!repo_known(""));
+        assert!(!repo_known("fernway/"));
+    }
+
+    #[test]
+    fn reading_names_the_machine_next_only_when_it_is_ready() {
+        let r = as_reading(
+            preview(Executor::Local, WhereWhy::MachineReady, false),
+            true,
+        );
+        assert_eq!(r.stage, PlacementStage::Reading);
+        assert_eq!(r.executor, Executor::Local);
+        assert_eq!(r.next, Some(NextPlace { plans: true }));
+        assert_eq!(r.machine_name, "Dana's MacBook");
+        assert!(r.can_cloud && !r.can_local);
+
+        // Asleep, so it would wait: not known yet, and nothing is said.
+        let w = as_reading(
+            preview(Executor::Local, WhereWhy::MachineOffline, true),
+            true,
+        );
+        assert_eq!(w.next, None);
+        assert_eq!(w.why, WhereWhy::Other);
+        assert!(w.machine_name.is_empty() && w.machine_os.is_none());
+        assert!(!w.waits && w.wait_minutes.is_none() && !w.can_cloud);
+
+        // The router says the cloud now: never said before the hand-off;
+        // the assignee keeps "on my machine".
+        let c = as_reading(
+            preview(Executor::Cloud, WhereWhy::SwitchedOff, false),
+            false,
+        );
+        assert_eq!(c.stage, PlacementStage::Reading);
+        assert_eq!(c.next, None);
+        assert_eq!(c.why, WhereWhy::Other);
+        assert!(c.mine && c.can_local);
+
+        // A read that failed is no answer either.
+        let n = as_reading(
+            not_checked(
+                preview(Executor::Local, WhereWhy::MachineReady, false),
+                &["the machines"],
+            ),
+            true,
+        );
+        assert_eq!(n.next, None);
+    }
+
+    #[test]
+    fn a_ticket_with_no_repo_yet_names_no_place_and_no_machine() {
+        assert_eq!(
+            choosing_repo(&rec(), "USER#dana"),
+            Placement {
+                mine: true,
+                choosing_repo: true,
+                ..unknown_place()
+            }
+        );
+        let p = choosing_repo(&rec(), "USER#dana");
+        assert_eq!(p.stage, PlacementStage::Reading);
+        assert!(p.next.is_none() && p.machine_name.is_empty() && p.machine_os.is_none());
+        assert!(!p.can_local && !p.can_cloud && !p.can_move);
+        let json = serde_json::to_value(&p).unwrap();
+        assert_eq!(json["stage"], "reading");
+        assert_eq!(json["choosing_repo"], true);
+    }
+
+    #[test]
+    fn the_machine_plans_too_as_the_plan_step_decides_it() {
+        assert!(plans_too("", true, false, false));
+        assert!(!plans_too("", false, false, false));
+        assert!(plans_too("mac", false, false, false));
+        assert!(!plans_too("cloud", true, false, false));
+        // A team's machine, work someone else gave, a security fix: CoderHelm plans.
+        assert!(!plans_too("mac", true, true, false));
+        assert!(!plans_too("", true, false, true));
     }
 
     fn rec() -> RunRecord {

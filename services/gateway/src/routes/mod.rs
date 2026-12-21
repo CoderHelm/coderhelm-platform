@@ -122,6 +122,8 @@ pub mod plans;
 pub mod plugin_pkgs;
 pub mod plugins;
 pub mod preview_access;
+#[cfg(test)]
+mod projection_walk;
 pub mod prs;
 pub mod prs_overview;
 pub mod readiness;

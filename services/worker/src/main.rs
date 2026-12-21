@@ -186,6 +186,9 @@ async fn handle_event(
     event: LambdaEvent<serde_json::Value>,
 ) -> Result<serde_json::Value, Error> {
     let (payload, context) = event.into_parts();
+    // Sandbox builds earlier events left running are theirs, never this
+    // event's to stop at its time limit.
+    clients::sandbox::new_invocation();
     common::public_urls::ensure().await;
     // The install's model provider (Settings, System, Models), read again
     // at most every 30 seconds.

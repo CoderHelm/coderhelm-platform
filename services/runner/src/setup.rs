@@ -23,7 +23,9 @@
 //!   team's rules, which come last and win.
 //!
 //! The person's real `~/.claude` is never the run's config folder, and the
-//! run's `disableAllHooks`, deny list and `--strict-mcp-config` stay.
+//! run's `disableAllHooks` and deny list stay. `--strict-mcp-config` stays
+//! too, except in a round that uses a connector of the person's Claude
+//! account (`own_mcp`), which denies every other server by name instead.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -893,7 +895,13 @@ impl Usage {
                 let name = s["name"].as_str().unwrap_or("");
                 let status = s["status"].as_str().unwrap_or("");
                 if !name.is_empty() && name != "coderhelm" && status != "connected" {
-                    self.failed.insert(name.to_string(), status.to_string());
+                    // A connector is `claude.ai Notion` here and
+                    // `claude_ai_Notion` in its tools and in the round's list.
+                    let name = match name.strip_prefix("claude.ai ") {
+                        Some(label) => runner_api::own_mcp::connector_name(label),
+                        None => name.to_string(),
+                    };
+                    self.failed.insert(name, status.to_string());
                 }
             }
         }

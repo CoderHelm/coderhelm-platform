@@ -137,7 +137,8 @@ impl Runner<'_> {
         )
         .with_egress(crate::agent::policy::sandbox_egress(self.state, self.team_id).await)
         // The proof step runs in the run's test environment too.
-        .with_test_env(env);
+        .with_test_env(env)
+        .with_run_page(self.state, self.team_id, self.run_id);
         let source = sandbox
             .ensure_source(self.run_id, sha, || {
                 self.github.download_tarball(self.owner, self.repo, sha)
@@ -146,7 +147,13 @@ impl Runner<'_> {
             .map_err(|e| format!("the commit couldn't be prepared ({e})"))?;
         let node = super::detect_node_version(self.github, self.owner, self.repo, sha).await;
         match sandbox
-            .run_checks(&source, script, node.as_deref(), None, None)
+            .run_checks(
+                &source,
+                script,
+                node.as_deref(),
+                None,
+                crate::clients::sandbox::step_deadline(None),
+            )
             .await
         {
             Ok(o) if o.ran => Ok(o.output),
