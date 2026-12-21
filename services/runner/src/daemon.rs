@@ -48,6 +48,10 @@ pub struct Status {
     /// The checks the daemon couldn't make, each with why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unchecked: Vec<runner_api::unchecked::Unchecked>,
+    /// A daemon that just started and hasn't finished its first checks and
+    /// poll: the rest is its last report before it, with no runs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starting: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -286,12 +290,24 @@ fn daemon_run(once: bool) -> i32 {
         return 1;
     }
     log::rotate();
+    // Said within seconds of starting, before the slow first checks.
+    starting_beat();
+    crate::unit::note_heal_outcome();
     // An install made by an older script, or a link deleted since, heals
     // here: `coderhelm` runs by name again (crate::onpath).
     crate::onpath::heal("start");
     // An agent written before 0.1.10 runs this daemon, and every run it
-    // starts, at background priority: written again and reloaded.
-    crate::unit::heal_at_start();
+    // starts, at background priority: written again and reloaded by a job
+    // of launchd's own, which stops this daemon and starts the new one.
+    // Nothing is started meanwhile; if the stop never comes, this one goes
+    // on as it is.
+    if crate::unit::heal_at_start() {
+        let until = Instant::now() + Duration::from_secs(90);
+        while Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        log::event("service_heal_no_restart", &[]);
+    }
     let crashing = note_start();
     let up_since = Instant::now();
     if crashing && home::state_dir().join("updated").exists() {
@@ -1051,6 +1067,56 @@ fn do_wipe(held: &mut HashMap<String, Held>, reason: &str) {
     let _ = notify::show(&t, &b, "");
 }
 
+/// Whether this daemon's own first report is out; held while either
+/// writes, so the start's beat never lands on top of it.
+static REPORTED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+/// The start's beat: the last report, with its time now, `starting` and no
+/// runs (none is held yet).
+fn starting_status(last: Status, at: &str) -> Status {
+    Status {
+        at: at.to_string(),
+        runs: Vec::new(),
+        starting: true,
+        ..last
+    }
+}
+
+/// From the start until the first report of the loop (its checks and its
+/// first poll can take a minute or more on a busy Mac), the last report is
+/// written again every 20 seconds marked `starting`, so `coderhelm status`
+/// never says the service stopped while it is starting. Ten minutes at
+/// most: a daemon stuck longer reads as stopped. Nothing when no report was
+/// ever written (a first setup waits for the real one).
+fn starting_beat() {
+    let beat = || -> bool {
+        let done = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+        if *done {
+            return false;
+        }
+        let Some(last) = read_status() else {
+            return false;
+        };
+        let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        if let Ok(b) = serde_json::to_vec_pretty(&starting_status(last, &at)) {
+            let _ = home::write_private(&status_path(), &b);
+        }
+        true
+    };
+    if !beat() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(600);
+        while Instant::now() < until {
+            std::thread::sleep(Duration::from_secs(20));
+            if !beat() {
+                return;
+            }
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_status(
     cfg: &home::Config,
@@ -1091,10 +1157,13 @@ fn write_status(
         verdict: verdict.cloned(),
         team_state: team.clone(),
         unchecked: crate::unknown::all(),
+        starting: false,
     };
+    let mut done = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(b) = serde_json::to_vec_pretty(&s) {
         let _ = home::write_private(&status_path(), &b);
     }
+    *done = true;
 }
 
 #[cfg(test)]
@@ -1143,6 +1212,29 @@ mod tests {
         assert!(!ended_uncleanly(Some("4242"), 10, alive));
         assert!(!ended_uncleanly(Some("10"), 10, dead));
         assert!(!ended_uncleanly(Some("garbage"), 10, dead));
+    }
+
+    #[test]
+    fn the_start_beat_keeps_the_last_report_with_no_runs() {
+        let last = Status {
+            at: "2026-12-21T12:00:00Z".into(),
+            machine: "Priya's MacBook".into(),
+            connected: true,
+            runs: vec![RunLine {
+                ticket_key: "FERN-12".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let s = starting_status(last, "2026-12-21T12:05:00Z");
+        assert_eq!(s.at, "2026-12-21T12:05:00Z");
+        assert!(s.starting && s.runs.is_empty() && s.connected);
+        assert_eq!(s.machine, "Priya's MacBook");
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(text.contains("\"starting\":true"));
+        // A real report doesn't carry the word at all.
+        let real = serde_json::to_string(&Status::default()).unwrap();
+        assert!(!real.contains("starting"), "{real}");
     }
 
     #[test]

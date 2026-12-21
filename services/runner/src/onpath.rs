@@ -144,6 +144,9 @@ pub struct Report {
     pub reachable: bool,
     /// The person asked the installer to leave PATH alone.
     pub left_alone: bool,
+    /// Other copies of the runner on PATH, different from the install's
+    /// (see [`copies`]).
+    pub copies: Vec<PathBuf>,
 }
 
 impl Report {
@@ -167,7 +170,18 @@ impl Report {
                 self.files.join(" ")
             ));
         }
-        if let Some(o) = &self.other_first {
+        for c in &self.copies {
+            out.push(format!(
+                "Two different coderhelm copies on this Mac: {} is a copy of its own, not a link to {}, which the background service runs. Fix: coderhelm update",
+                c.display(),
+                place.tilde(&place.bin())
+            ));
+        }
+        if let Some(o) = self
+            .other_first
+            .as_ref()
+            .filter(|o| !self.copies.contains(o))
+        {
             out.push(format!(
                 "This terminal finds another coderhelm first, at {}.",
                 o.display()
@@ -205,6 +219,9 @@ impl Report {
         }
         if self.other_first.is_some() {
             s.push_str(", another coderhelm comes first");
+        }
+        if !self.copies.is_empty() {
+            s.push_str(", two different coderhelm copies");
         }
         s
     }
@@ -364,6 +381,10 @@ pub fn ensure(place: &Place) -> Report {
             r.linked_now = new;
         }
     }
+    r.copies = copies(place)
+        .into_iter()
+        .filter(|c| differs(c, &bin))
+        .collect();
     let first = first_on_path(place);
     let own_dir_on_path = place.dirs().contains(&place.own_bin_dir());
     r.reachable = r.link.is_some() || own_dir_on_path;
@@ -397,6 +418,124 @@ pub fn heal(when: &str) -> Option<(Place, Report)> {
             ],
         );
     }
+    Some((place, r))
+}
+
+/// Bytes every runner binary holds (its service's label), and no other
+/// program named `coderhelm` would.
+const RUNNER_MARK: &[u8] = crate::unit::LABEL.as_bytes();
+
+/// Whether the file at `p` is a CoderHelm runner.
+fn is_runner(p: &Path) -> bool {
+    std::fs::read(p).is_ok_and(|b| b.windows(RUNNER_MARK.len()).any(|w| w == RUNNER_MARK))
+}
+
+fn differs(a: &Path, b: &Path) -> bool {
+    match (std::fs::read(a), std::fs::read(b)) {
+        (Ok(x), Ok(y)) => x != y,
+        _ => true,
+    }
+}
+
+/// Every `coderhelm` on PATH that is a CoderHelm runner but neither the
+/// install's binary nor a link to it: a second copy. An update made through
+/// one once replaced that copy and left the service's runner behind; it
+/// also misses every update after.
+pub fn copies(place: &Place) -> Vec<PathBuf> {
+    let canon = |p: &Path| std::fs::canonicalize(p).ok();
+    let ours = canon(&place.bin());
+    let mut out: Vec<PathBuf> = Vec::new();
+    for f in place.dirs().into_iter().map(|d| d.join("coderhelm")) {
+        if !f.is_file() || canon(&f) == ours || out.contains(&f) {
+            continue;
+        }
+        if is_runner(&f) {
+            out.push(f);
+        }
+    }
+    out
+}
+
+/// What [`relink_copies`] did with one copy.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Relinked {
+    /// Replaced by a link to the install's runner.
+    Linked(PathBuf),
+    /// Left, with why (not this user's to change, or a link to another
+    /// install such as Homebrew's).
+    Left(PathBuf, String),
+}
+
+impl Relinked {
+    pub fn line(&self, place: &Place) -> String {
+        let bin = place.tilde(&place.bin());
+        match self {
+            Relinked::Linked(p) => format!(
+                "Replaced the separate coderhelm copy at {} with a link to {bin}, so every coderhelm here is the one the service runs.",
+                p.display()
+            ),
+            Relinked::Left(p, why) => format!(
+                "Two different coderhelm copies on this Mac: {} ({why}) isn't the one the service runs. Remove it, or run: ln -sf {} {}",
+                p.display(),
+                place.bin().display(),
+                p.display()
+            ),
+        }
+    }
+}
+
+/// Replaces each second copy on PATH ([`copies`]) that is a file of its own
+/// with a link to the install's runner (`coderhelm update`), so whichever
+/// `coderhelm` a terminal finds is the one the service runs. A link to
+/// another install (Homebrew's) or a file this user can't change is left
+/// and said. Nothing when the person asked to leave PATH alone.
+pub fn relink_copies(place: &Place) -> Vec<Relinked> {
+    if place.root.join("state/no-modify-path").exists() {
+        return copies(place)
+            .into_iter()
+            .filter(|c| differs(c, &place.bin()))
+            .map(|c| Relinked::Left(c, "installed with --no-modify-path".into()))
+            .collect();
+    }
+    let bin = place.bin();
+    let mut out = Vec::new();
+    for c in copies(place) {
+        let meta = std::fs::symlink_metadata(&c);
+        if meta.as_ref().is_ok_and(|m| m.file_type().is_symlink()) {
+            if differs(&c, &bin) {
+                let to = std::fs::read_link(&c)
+                    .map(|t| t.display().to_string())
+                    .unwrap_or_default();
+                out.push(Relinked::Left(c, format!("a link to {to}")));
+            }
+            continue;
+        }
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        let mine = meta.is_ok_and(|m| m.uid() == me) && c.parent().is_some_and(owned_and_writable);
+        // A link made beside it, then moved over it: the copy is never
+        // gone without the link in its place.
+        let tmp = c.with_file_name(".coderhelm.link");
+        let _ = std::fs::remove_file(&tmp);
+        let done = mine
+            && std::os::unix::fs::symlink(&bin, &tmp).is_ok()
+            && std::fs::rename(&tmp, &c).is_ok();
+        let _ = std::fs::remove_file(&tmp);
+        if done {
+            log::event("copy_relinked", &[("at", &c.to_string_lossy())]);
+            out.push(Relinked::Linked(c));
+        } else if differs(&c, &bin) {
+            out.push(Relinked::Left(c, "not this user's to change".into()));
+        }
+    }
+    out
+}
+
+/// [`relink_copies`] for this machine; None when the runner isn't the
+/// installer's.
+pub fn relink_here() -> Option<(Place, Vec<Relinked>)> {
+    let place = Place::here()?;
+    let r = relink_copies(&place);
     Some((place, r))
 }
 
@@ -582,6 +721,120 @@ mod tests {
         assert!(r.left_alone && !r.changed() && !r.reachable, "{r:?}");
         assert!(!p.home.join(".local/bin").exists());
         assert!(!p.home.join(".profile").exists());
+    }
+
+    /// A runner binary of its own at `p` (it holds the runner's mark).
+    fn runner_copy(p: &Path, version: &str) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(
+            p,
+            format!(
+                "#!/bin/sh\n# {}\necho coderhelm {version}\n",
+                crate::unit::LABEL
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_second_runner_copy_on_path_is_said_and_relinked() {
+        let t = at("copies", "~/.local/bin:~/.coderhelm/bin:/usr/bin");
+        let p = &t.place;
+        runner_copy(&p.bin(), "0.1.10");
+        let stray = p.home.join(".local/bin/coderhelm");
+        runner_copy(&stray, "0.1.9");
+        let r = ensure(p);
+        assert_eq!(r.copies, vec![stray.clone()], "{r:?}");
+        let lines = r.lines(p);
+        assert!(
+            lines.iter().any(
+                |l| l.starts_with("Two different coderhelm copies on this Mac: ")
+                    && l.contains("~/.coderhelm/bin/coderhelm")
+                    && l.ends_with("Fix: coderhelm update")
+            ),
+            "{lines:?}"
+        );
+        // Said once, not also as "another coderhelm first".
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("coderhelm first"))
+                .count(),
+            0
+        );
+        assert!(r.summary().contains("two different coderhelm copies"));
+
+        let done = relink_copies(p);
+        assert_eq!(done, vec![Relinked::Linked(stray.clone())]);
+        assert_eq!(link_of(&stray), Some(p.bin()));
+        assert!(done[0]
+            .line(p)
+            .starts_with("Replaced the separate coderhelm copy at "));
+        assert!(!p.home.join(".local/bin/.coderhelm.link").exists());
+        let again = ensure(p);
+        assert!(
+            again.copies.is_empty() && again.other_first.is_none(),
+            "{again:?}"
+        );
+        assert!(relink_copies(p).is_empty());
+    }
+
+    #[test]
+    fn someone_elses_program_named_coderhelm_is_no_copy() {
+        let t = at("notours", "~/.local/bin");
+        let p = &t.place;
+        std::fs::create_dir_all(p.home.join(".local/bin")).unwrap();
+        std::fs::write(
+            p.home.join(".local/bin/coderhelm"),
+            "#!/bin/sh\necho theirs\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            p.home.join(".local/bin/coderhelm"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert!(copies(p).is_empty());
+        assert!(relink_copies(p).is_empty());
+        assert_eq!(
+            std::fs::read_to_string(p.home.join(".local/bin/coderhelm")).unwrap(),
+            "#!/bin/sh\necho theirs\n"
+        );
+    }
+
+    #[test]
+    fn a_copy_that_cant_be_changed_or_links_elsewhere_is_said_plainly() {
+        let t = at("left", "~/ro:~/other");
+        let p = &t.place;
+        runner_copy(&p.bin(), "0.1.10");
+        let ro = p.home.join("ro/coderhelm");
+        runner_copy(&ro, "0.1.9");
+        let elsewhere = t.dir.join("cellar/coderhelm");
+        runner_copy(&elsewhere, "0.1.8");
+        std::fs::create_dir_all(p.home.join("other")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, p.home.join("other/coderhelm")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p.home.join("ro"), std::fs::Permissions::from_mode(0o500))
+            .unwrap();
+        let done = relink_copies(p);
+        std::fs::set_permissions(p.home.join("ro"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        assert_eq!(done.len(), 2, "{done:?}");
+        assert!(
+            matches!(&done[0], Relinked::Left(c, why) if *c == ro && why.contains("not this user's"))
+        );
+        assert!(matches!(&done[1], Relinked::Left(_, why) if why.starts_with("a link to ")));
+        assert!(
+            done[0].line(p).contains("Remove it, or run: ln -sf "),
+            "{}",
+            done[0].line(p)
+        );
+        // Both are still there, untouched.
+        assert!(std::fs::read_to_string(&ro).unwrap().contains("0.1.9"));
+        assert_eq!(link_of(&p.home.join("other/coderhelm")), Some(elsewhere));
     }
 
     #[test]
