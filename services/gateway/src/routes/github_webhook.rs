@@ -4504,7 +4504,8 @@ impl Default for ReviewConfig {
             label: "ch-review".to_string(),
             trigger: common::review_config::Trigger::Label,
             killed: false,
-            auto_merge: false,
+            // CoderHelm's default for a repo nobody configured.
+            auto_merge: common::review_config::auto_merge(None),
         }
     }
 }
@@ -4555,11 +4556,7 @@ pub(crate) async fn load_review_config(
             .and_then(|v| v.as_bool().ok())
             .copied()
             .unwrap_or(d.killed),
-        auto_merge: item
-            .get("auto_merge")
-            .and_then(|v| v.as_bool().ok())
-            .copied()
-            .unwrap_or(d.auto_merge),
+        auto_merge: common::review_config::auto_merge(Some(&item)),
     })
 }
 

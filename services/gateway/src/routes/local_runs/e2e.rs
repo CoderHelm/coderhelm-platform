@@ -3634,7 +3634,8 @@ async fn a_jira_ticket_reaches_priyas_machine_and_answers_and_retries_stay_there
     w.run_on_the_machine(&t, RoundKind::Initial).await;
 
     // 2. The run asked a question; Priya answers it. The next run keeps
-    //    her as its assignee and goes to her machine again.
+    //    her as its assignee and goes to her machine again: her own start
+    //    is her choice of her Mac.
     let asked = common::run_questions::Asked {
         questions: vec![common::run_questions::Question {
             id: "q1".into(),
@@ -3676,7 +3677,7 @@ async fn a_jira_ticket_reaches_priyas_machine_and_answers_and_retries_stay_there
     let d = w.hand_off(&answered).await;
     assert_eq!(
         (d.executor, d.reason),
-        (Executor::Local, RouteReason::AssigneeRunner),
+        (Executor::Local, RouteReason::OverrideLocal),
         "{d:?}"
     );
     w.run_id = answered
@@ -3686,7 +3687,7 @@ async fn a_jira_ticket_reaches_priyas_machine_and_answers_and_retries_stay_there
     w.run_on_the_machine(&answered, RoundKind::Answer).await;
 
     // 3. That run failed later; Priya presses Retry. The retried run goes
-    //    to her machine too.
+    //    to her machine too, as her own choice.
     w.end_run("failed", &[("current_pass", "implement")]).await;
     let before = w.f.store.sent().len();
     let r = crate::routes::api::retry_run(
@@ -3706,7 +3707,7 @@ async fn a_jira_ticket_reaches_priyas_machine_and_answers_and_retries_stay_there
     let d = w.hand_off(&retried).await;
     assert_eq!(
         (d.executor, d.reason),
-        (Executor::Local, RouteReason::AssigneeRunner),
+        (Executor::Local, RouteReason::OverrideLocal),
         "{d:?}"
     );
 
@@ -3804,6 +3805,110 @@ async fn a_jira_ticket_reaches_priyas_machine_and_answers_and_retries_stay_there
         (Some(USER), None)
     );
     w.check_no_secret_stored().await;
+}
+
+/// The incident replayed: a Jira ticket started by its label, cancelled,
+/// then started again with Retry on the cancelled run (Start over,
+/// `POST /api/runs/{id}/reset`). The new run must still be Priya's, and as
+/// she started her own ticket by hand, it goes to her ready Mac: the plan is
+/// offered there (her "Plan on this Mac too" is on) and so is the code.
+/// Before the fix the reset built its ticket without the run's route, so
+/// the plan found no member and the run planned and coded in the cloud.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn label_cancel_retry_keeps_the_assignee_and_offers_the_plan_to_her_mac() {
+    use aws_sdk_dynamodb::types::AttributeValue as A;
+    use common::local_runs::route::{FIELD_ASSIGNEE, FIELD_ASSIGNEE_ACCOUNT};
+    require_runner();
+    let w = World::unrouted("label_cancel_retry", "run_label_cancel_1").await;
+    w.setup().await;
+    w.link_jira(USER, "code", USER, "Priya Raman");
+
+    // 1. The label: the run is Priya's, and its record keeps how it routes,
+    //    as the worker's `create_run_record` writes it.
+    let t = w.jira_label_event(TICKET, "Priya Raman").await;
+    assert_eq!(t.assignee_id.as_deref(), Some(USER));
+    // Seeded as the stand-in's own item (a test fixture, not a run start).
+    let mut item: Vec<(&str, Value)> = common::local_runs::route::carried_fields(&t)
+        .into_iter()
+        .map(|(k, v)| (k, json!(v)))
+        .collect();
+    item.extend([
+        ("team_id", json!(TEAM)),
+        ("run_id", json!(w.run_id)),
+        ("status", json!("running")),
+        ("ticket_source", json!("jira")),
+        ("ticket_id", json!(TICKET)),
+        ("title", json!(t.title)),
+        ("ticket_body", json!(t.body)),
+        ("repo", json!(REPO)),
+        ("installation_id", json!(INSTALLATION)),
+    ]);
+    w.f.store.put("runs", &item);
+    assert_eq!(w.run_text(FIELD_ASSIGNEE).await, USER);
+    assert_eq!(w.run_text(FIELD_ASSIGNEE_ACCOUNT).await, PRIYA_JIRA);
+
+    // 2. Cancelled.
+    w.end_run("cancelled", &[]).await;
+
+    // 3. Priya presses Retry on the cancelled run.
+    let before = w.f.store.sent().len();
+    let r = crate::routes::api::reset_and_rerun(
+        State(w.state.clone()),
+        axum::Extension(w.priya()),
+        axum::extract::Path(w.run_id.clone()),
+    )
+    .await;
+    assert!(r.is_ok(), "the retry was taken: {:?}", r.err());
+    let retried = w.queued_ticket(before);
+    assert_eq!(
+        (
+            retried.assignee_id.as_deref(),
+            retried.assignee_account.as_deref(),
+            retried.route_override.as_deref()
+        ),
+        (Some(USER), Some(PRIYA_JIRA), Some("local")),
+        "the retried run is Priya's, and her own start is her Mac"
+    );
+
+    // 4. The plan step's route (`plan_here::before_plan` asks the same
+    //    router): her ready Mac, with "Plan on this Mac too" on.
+    let d = w.hand_off(&retried).await;
+    assert_eq!(
+        (d.executor, d.reason),
+        (Executor::Local, RouteReason::OverrideLocal),
+        "{d:?}"
+    );
+    let settings = w.tables().settings_of(TEAM, USER).await.unwrap_or_default();
+    assert!(settings.plan_here, "the plan is offered to her Mac");
+
+    // 5. A record from before the route was kept whole (only the Jira
+    //    account): resolved again through the account's link.
+    let mut older = retried.clone();
+    older.assignee_id = None;
+    older.route_override = None;
+    let item: std::collections::HashMap<String, A> =
+        [(FIELD_ASSIGNEE_ACCOUNT.to_string(), s_attr(PRIYA_JIRA))]
+            .into_iter()
+            .collect();
+    crate::routes::local_runs::route_from_record(&w.state, USER, &mut older, &item).await;
+    assert_eq!(
+        (
+            older.assignee_id.as_deref(),
+            older.route_override.as_deref()
+        ),
+        (Some(USER), Some("local"))
+    );
+    // Someone else's Retry routes as the run did, without choosing her Mac.
+    let mut theirs = retried.clone();
+    theirs.route_override = None;
+    crate::routes::local_runs::route_from_record(&w.state, "USER#sam", &mut theirs, &item).await;
+    assert_eq!(
+        (
+            theirs.assignee_id.as_deref(),
+            theirs.route_override.as_deref()
+        ),
+        (Some(USER), None)
+    );
 }
 
 // ── Plans on Priya's machine (`runner_api::plan_here`) ─────────────────────

@@ -63,6 +63,7 @@ pub mod unit;
 pub mod unknown;
 pub mod update;
 pub mod upload;
+pub mod watch;
 pub mod wipe;
 
 /// At most `max_bytes` of `s`, on a character boundary (the server's

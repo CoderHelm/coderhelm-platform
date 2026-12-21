@@ -151,6 +151,88 @@ pub fn ticket_refers_to(ticket: &str, name: &str, catalog_id: &str, url: &str) -
     .any(|k| has_word(&text, k))
 }
 
+/// Error trackers: connections whose tools read the errors an app had.
+const ERROR_TRACKERS: &[&str] = &[
+    "sentry",
+    "bugsnag",
+    "rollbar",
+    "honeybadger",
+    "raygun",
+    "airbrake",
+];
+
+/// The connection is an error tracker (by its name, catalog entry or site).
+pub fn is_error_tracker(name: &str, catalog_id: &str, url: &str) -> bool {
+    let all = format!("{name} {catalog_id} {url}").to_ascii_lowercase();
+    ERROR_TRACKERS.iter().any(|t| all.contains(t))
+}
+
+/// Phrases that say the ticket is about an error an app had at run time.
+const ERROR_PHRASES: &[&str] = &[
+    "stack trace",
+    "stacktrace",
+    "traceback",
+    "backtrace",
+    "exception",
+    "exceptions",
+    "crash",
+    "crashes",
+    "crashed",
+    "crashing",
+    "panic",
+    "panicked",
+    "unhandled",
+    "uncaught",
+    "segfault",
+    "internal server error",
+    "server error",
+    "http 500",
+    "status 500",
+    "500 error",
+    "500 errors",
+    "5xx",
+    "error rate",
+    "errors in production",
+    "error in production",
+    "production error",
+    "production errors",
+    "throws",
+    "thrown",
+];
+
+/// The ticket describes an error an app had at run time (a crash, an
+/// exception, a stack trace, server errors), the kind an error tracker
+/// records. A ticket about error messages a person sees in a form is not.
+pub fn describes_errors(ticket: &str) -> bool {
+    let low = ticket.to_ascii_lowercase();
+    if ERROR_PHRASES.iter().any(|p| has_word(&low, p)) {
+        return true;
+    }
+    // A named error type: `TypeError`, `NullPointerException`.
+    ticket.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+        let named = |suffix: &str| {
+            w.len() > suffix.len()
+                && w.ends_with(suffix)
+                && w.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        };
+        named("Error") || named("Exception")
+    })
+}
+
+/// A run raises a sign-in suggestion for this connection: its ticket refers
+/// to it ([`ticket_refers_to`]), or it is an error tracker and the ticket
+/// describes the errors it would hold ([`describes_errors`]).
+pub fn run_could_use(ticket: &str, name: &str, catalog_id: &str, url: &str) -> bool {
+    ticket_refers_to(ticket, name, catalog_id, url)
+        || (is_error_tracker(name, catalog_id, url) && describes_errors(ticket))
+}
+
+/// What a run's suggestion says of a connection the team hasn't set up:
+/// the same words to every viewer (the run page adds who can connect it).
+pub fn run_team_missing_message(name: &str) -> String {
+    format!("{name} isn't connected for the team; this run goes on without it.")
+}
+
 /// Words too common to say a ticket means a connection.
 const GENERIC: &[&str] = &[
     "mcp", "api", "app", "www", "server", "tools", "docs", "remote",

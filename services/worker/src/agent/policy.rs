@@ -448,7 +448,8 @@ pub async fn gated_execute(
 
 /// Sign-in prompts for a run: each connection with tools the run could use
 /// that the person it works for hasn't connected (or the team hasn't set
-/// up) and that its ticket refers to (`signin::ticket_refers_to`), once per
+/// up) and that its ticket refers to, or an error tracker its ticket's
+/// errors would be in (`signin::run_could_use`), once per
 /// connection per run. Each is kept on the run (the run page shows it as a
 /// suggestion, never as a block) and posted to the team's Slack and Teams
 /// channels with a link. The run carries on without it.
@@ -490,7 +491,7 @@ pub async fn sign_in_prompts_for_run(
     for s in servers {
         if common::mcp_remote::tools::effective(&s).is_empty()
             || usable.contains(&s.id)
-            || !signin::ticket_refers_to(ticket, &s.name, &s.catalog_id, &s.url)
+            || !signin::run_could_use(ticket, &s.name, &s.catalog_id, &s.url)
         {
             continue;
         }
@@ -507,11 +508,10 @@ pub async fn sign_in_prompts_for_run(
         }
         let mut p = signin::prompt(&s.id, &s.name, need, false, "use it in this run");
         if need == Need::TeamMissing {
-            // A run never waits for it: no "then try again".
-            p.message = format!(
-                "{} isn't connected for the team. Ask an admin to connect it; this run goes on without it.",
-                p.server_name
-            );
+            // A run never waits for it: no "then try again". The same
+            // words for every viewer: the run page offers an admin Connect
+            // and tells anyone else to ask one.
+            p.message = signin::run_team_missing_message(&p.server_name);
         }
         prompts.push(p);
     }

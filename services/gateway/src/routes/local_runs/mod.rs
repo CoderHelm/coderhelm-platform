@@ -730,7 +730,89 @@ pub fn route_override_for(owner: &str, route: &str, assignee: Option<&str>) -> O
     }
 }
 
+/// A person's start of a ticket again from an earlier run's record (Retry,
+/// Start over, an answer, Start of a key CoderHelm has seen): the new run
+/// routes as that run did (its assignee, the Jira account, an unsettled
+/// link, the give's one-off route). A record that kept the Jira account but
+/// no member is resolved again through [`ticket_route`], as the label's
+/// event is. Then [`own_start`].
+pub async fn route_from_record(
+    state: &AppState,
+    by: &str,
+    m: &mut common::messages::TicketMessage,
+    item: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>,
+) {
+    common::local_runs::route::carry_route(m, |k| {
+        item.get(k)
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_default()
+    });
+    let account = m.assignee_account.clone().unwrap_or_default();
+    if m.assignee_id.is_none()
+        && m.assignee_link.is_none()
+        && matches!(m.source, common::messages::TicketSource::Jira)
+        && !account.is_empty()
+    {
+        let (standing, over, plan) = ticket_route(state, &m.team_id, &m.ticket_id, &account).await;
+        m.assignee_id = standing.member().map(str::to_string);
+        m.assignee_link = standing.problem().map(str::to_string);
+        if m.route_override.is_none() {
+            m.route_override = over;
+        }
+        if m.plan_on.is_none() {
+            m.plan_on = plan;
+        }
+    }
+    own_start(m, by);
+}
+
+/// A person starting a ticket assigned to them, by hand, chose to run it on
+/// their own Mac: the run's one-off route is `local`, as Give with "Run on
+/// my machine" is. Any choice already made (the cloud, one machine, a give)
+/// stands.
+pub fn own_start(m: &mut common::messages::TicketMessage, by: &str) {
+    let by = by.trim();
+    if !by.is_empty() && m.route_override.is_none() && m.assignee_id.as_deref() == Some(by) {
+        m.route_override = Some("local".into());
+    }
+}
+
 pub type Shared = Arc<AppState>;
+
+#[cfg(test)]
+mod own_start_tests {
+    use super::own_start;
+    use common::messages::TicketMessage;
+
+    fn ticket(assignee: Option<&str>, route: Option<&str>) -> TicketMessage {
+        TicketMessage {
+            assignee_id: assignee.map(str::to_string),
+            route_override: route.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_assignees_own_start_is_their_mac_and_nobody_elses_is() {
+        let dana = "USER#dana";
+        let mut m = ticket(Some(dana), None);
+        own_start(&mut m, dana);
+        assert_eq!(m.route_override.as_deref(), Some("local"));
+        // Someone else's start never puts it on Dana's Mac.
+        let mut m = ticket(Some(dana), None);
+        own_start(&mut m, "USER#sam");
+        assert_eq!(m.route_override, None);
+        // No assignee, nothing chosen.
+        let mut m = ticket(None, None);
+        own_start(&mut m, dana);
+        assert_eq!(m.route_override, None);
+        // A choice already made stands.
+        let mut m = ticket(Some(dana), Some("cloud"));
+        own_start(&mut m, dana);
+        assert_eq!(m.route_override.as_deref(), Some("cloud"));
+    }
+}
 
 #[cfg(test)]
 mod plan_on_tests {

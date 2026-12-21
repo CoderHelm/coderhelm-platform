@@ -37,12 +37,6 @@ pub(crate) fn validate_repo(repo: &str) -> Result<(), StatusCode> {
     Ok(())
 }
 
-fn item_bool(item: &HashMap<String, AttributeValue>, k: &str, d: bool) -> bool {
-    item.get(k)
-        .and_then(|v| v.as_bool().ok())
-        .copied()
-        .unwrap_or(d)
-}
 fn item_str(item: &HashMap<String, AttributeValue>, k: &str, d: &str) -> String {
     item.get(k)
         .and_then(|v| v.as_s().ok())
@@ -257,6 +251,11 @@ pub async fn update_config(
         &body,
         prior.as_ref(),
         &chrono::Utc::now().to_rfc3339(),
+        common::review_config::Who {
+            by: &claims.email,
+            how: common::review_config::How::Person,
+            field: None,
+        },
     )
     .map_err(|e| match e {
         common::review_config::Reject::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -966,7 +965,7 @@ pub async fn get_gate(
     let mut out = gate_detail(
         &q.repo,
         q.pr,
-        item_bool(&cfg, "auto_merge", false),
+        common::review_config::auto_merge(Some(&cfg)),
         gate.as_ref(),
         live.as_ref(),
         now,

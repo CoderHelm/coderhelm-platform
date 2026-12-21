@@ -50,7 +50,7 @@ Runs
   coderhelm giveback <ticket>   give it back: your changes go back and CoderHelm goes on
   coderhelm move <ticket> [--to here|mine|cloud|<machine>]   move a run before its coding starts
   coderhelm logs <ticket> [-f] [--full]   one run's log (followed while it runs)
-  coderhelm watch               every run here, live
+  coderhelm watch               every run here, live; keys follow, tell, take over, start, move
   coderhelm logs                the runner's own log
 
 Help
