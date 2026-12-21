@@ -158,6 +158,19 @@ pub(crate) fn was_claimed(st: Option<LocalState>) -> bool {
     )
 }
 
+/// A tracker's ticket that came with nobody it is assigned to: no member,
+/// no Jira account, no link that names one.
+pub(crate) fn no_assignee(msg: &TicketMessage) -> bool {
+    let none = |v: &Option<String>| v.as_deref().is_none_or(|s| s.trim().is_empty());
+    matches!(
+        msg.source,
+        crate::models::TicketSource::Jira | crate::models::TicketSource::Github
+    ) && msg.voyage_item.is_none()
+        && none(&msg.assignee_id)
+        && none(&msg.assignee_account)
+        && none(&msg.assignee_link)
+}
+
 /// The plan's place and reason on the run, for the run page.
 async fn record(t: &Tables, team: &str, run: &str, on: PlanOn, reason: PlanReason, state: &str) {
     let _ = t
@@ -290,6 +303,9 @@ pub(crate) async fn before_plan(
     let (Some(policy), Some(person)) = (a.policy.as_ref(), a.member.as_ref()) else {
         let why = if choice == Some(PlanOn::Cloud) {
             PlanReason::ChoseCloud
+        } else if no_assignee(msg) {
+            // Said on the run page, never a silent cloud.
+            PlanReason::NoAssignee
         } else {
             PlanReason::NotLocal
         };
@@ -523,6 +539,34 @@ async fn clear_route(state: &WorkerState, team: &str, run_id: &str) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tracker_ticket_with_nobody_assigned_says_no_assignee() {
+        use crate::models::{TicketMessage, TicketSource};
+        let t = |source, id: Option<&str>, account: Option<&str>| TicketMessage {
+            source,
+            assignee_id: id.map(str::to_string),
+            assignee_account: account.map(str::to_string),
+            ..Default::default()
+        };
+        assert!(super::no_assignee(&t(TicketSource::Jira, None, None)));
+        assert!(super::no_assignee(&t(
+            TicketSource::Github,
+            None,
+            Some(" ")
+        )));
+        assert!(!super::no_assignee(&t(
+            TicketSource::Jira,
+            Some("USER#dana"),
+            None
+        )));
+        assert!(!super::no_assignee(&t(
+            TicketSource::Jira,
+            None,
+            Some("712020:x")
+        )));
+        assert!(!super::no_assignee(&t(TicketSource::Alert, None, None)));
+    }
+
     use super::*;
 
     fn local(device: Option<&str>) -> Decision {
