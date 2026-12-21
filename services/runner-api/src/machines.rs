@@ -295,6 +295,12 @@ impl WhereWhy {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PlacementStage {
+    /// The run's first step: CoderHelm reads the ticket and its comments
+    /// (and picks a Jira ticket's repo) on its own servers. Nothing is
+    /// decided yet about where the plan and the code go; `next` names the
+    /// machine they go to when the router would send them to a ready one
+    /// now, and nothing is said otherwise.
+    Reading,
     /// Still planning: where its coding step goes if the hand-off after
     /// the plan were now (read again on each look).
     AfterPlan,
@@ -352,6 +358,25 @@ pub struct Placement {
     /// A move to a machine asked and on its way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moving: Option<Moving>,
+    /// While the run reads its ticket (`stage: reading`): the machine its
+    /// plan and code go to next, when the router would send them to a
+    /// machine that is ready for this repo now (named by `machine_name`,
+    /// `machine_os`, `person_name` and `mine`). Absent: not known yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<NextPlace>,
+    /// While the run reads its ticket: its repo isn't picked yet (a Jira
+    /// ticket's), so no machine can be named.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub choosing_repo: bool,
+}
+
+/// Where a run reading its ticket goes next (`Placement::next`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct NextPlace {
+    /// The machine writes the plan too ("Plan on this Mac too", or the
+    /// run's own choice); false: it codes after CoderHelm plans.
+    pub plans: bool,
 }
 
 /// `GET /api/runs/{run_id}/local` for a run local runs never touched: not
