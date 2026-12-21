@@ -99,6 +99,9 @@ pub struct FeatureView {
     /// The permission the viewer lacks to change it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub needs: Option<String>,
+    /// Who chose the main switch's value, and when, where recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chosen: Option<crate::review_config::Chosen>,
     pub settings: Vec<SettingView>,
 }
 
@@ -297,9 +300,9 @@ fn feature_words(f: Feature, cur: &dyn Fn(&str) -> Value, on: bool) -> String {
                 &cur("auto_merge.merge_method"),
             );
             if b("auto_merge.require_human_approval") {
-                format!("{m}, after a person approves")
+                format!("{m}, once the branch's rules are met; people's pull requests also wait for a person's approval")
             } else {
-                format!("{m}, once the reviewer approves")
+                format!("{m}, once the branch's rules are met")
             }
         }
         Feature::Tags if on => {
@@ -381,26 +384,48 @@ fn feature_words(f: Feature, cur: &dyn Fn(&str) -> Value, on: bool) -> String {
     }
 }
 
-/// Why a setting that acts on its own is off by default, in words.
+/// Why a setting is off when nothing in the repo or a person says so, in
+/// words: always the specific reason, never "left to you".
 fn off_by_default(f: Feature, e: &Entry) -> (String, String) {
     match f {
         Feature::Reminders => (
-            "Off by default: reminders post in your team's chat channel, so Setup leaves them to you.".into(),
-            "off by default".into(),
+            "Off: reminders post only to a Slack or Teams channel connected for this repo.".into(),
+            "no chat channel".into(),
         ),
         Feature::ReleaseNotes => (
-            "Off by default: notes are posted for each release tag, so Setup leaves them to you.".into(),
-            "off by default".into(),
+            "Off: notes are written for each release tag, and Setup found no release tags in this repo.".into(),
+            "no release tags".into(),
         ),
         Feature::Tags => (
-            "Off by default: CoderHelm pushes release tags only when you ask it to.".into(),
-            "off by default".into(),
+            "Off: CoderHelm tags releases where the repo already uses release tags and no workflow cuts them or deploys on them; Setup found no such tags here.".into(),
+            "no release tags".into(),
+        ),
+        Feature::AutoMerge => (
+            "Off: auto-merge is off for this repo.".into(),
+            "off".into(),
         ),
         _ if e.risk == Risk::Acts => (
-            "Off by default: it acts on its own, so Setup leaves it to you.".into(),
-            "off by default".into(),
+            format!("Off: {}", lower_first(e.help)),
+            "off".into(),
         ),
-        _ => ("Off: CoderHelm's default for this setting.".into(), "off by default".into()),
+        _ => ("Off: CoderHelm's default for this setting.".into(), "off".into()),
+    }
+}
+
+/// "Turned off by dana@fernway.test on 2026-12-10", for a value someone
+/// chose; an earlier save names only its date.
+fn chosen_words(c: &crate::review_config::Chosen) -> Option<String> {
+    let day = c.at.get(..10).unwrap_or(&c.at);
+    match c.how {
+        crate::review_config::How::Setup => None,
+        crate::review_config::How::Earlier if day.is_empty() => {
+            Some("saved before CoderHelm recorded who chose it".into())
+        }
+        crate::review_config::How::Earlier => Some(format!(
+            "saved on {day}, before CoderHelm recorded who chose it"
+        )),
+        crate::review_config::How::Person if day.is_empty() => Some(format!("chosen by {}", c.by)),
+        crate::review_config::How::Person => Some(format!("chosen by {} on {day}", c.by)),
     }
 }
 
@@ -495,6 +520,10 @@ pub fn repo_view(
             settings_href: href.clone(),
             switch_on: None,
             needs: None,
+            chosen: primary
+                .and_then(|p| current.get(p.id))
+                .and_then(|c| c.chosen.clone())
+                .filter(|c| c.how != crate::review_config::How::Setup),
             settings: settings.clone(),
         };
 
@@ -579,6 +608,17 @@ pub fn repo_view(
                 });
             }
             v.needs = switch_need;
+        } else if let Some(why) = current
+            .get(p.id)
+            .and_then(|c| c.blocked.clone())
+            .filter(|_| on)
+        {
+            // On, and nothing can happen yet: said as off, with why.
+            v = base(
+                State::Off,
+                format!("Off: {why}. It starts once one is connected."),
+                "no chat channel",
+            );
         } else if on {
             let why = match (pi, matches) {
                 (Some(i), Some(true)) => match first_text(&i.evidence) {
@@ -599,6 +639,10 @@ pub fn repo_view(
             };
             v.evidence = pi.map(|i| i.evidence.clone()).unwrap_or_default();
         } else {
+            let who = current
+                .get(p.id)
+                .and_then(|c| c.chosen.as_ref())
+                .and_then(chosen_words);
             v = off_view(
                 f,
                 p,
@@ -606,6 +650,7 @@ pub fn repo_view(
                 last,
                 set(p),
                 custom(p),
+                who,
                 needs.clone(),
                 &base,
                 &decision,
@@ -656,20 +701,35 @@ fn off_view(
     last: Option<LastPlan<'_>>,
     is_set: bool,
     is_custom: bool,
+    who: Option<String>,
     needs: Option<String>,
     base: &dyn Fn(State, String, &str) -> FeatureView,
     decision: &dyn Fn(&PlanItem) -> Decision,
 ) -> FeatureView {
     let Some(i) = pi else {
-        // Setup hasn't read this repo: the registry's own policy.
+        // Setup hasn't read this repo yet (it reads every connected repo by
+        // itself, within a day): someone's choice, or the specific reason.
+        if let Some(w) = who.filter(|_| is_set) {
+            let mut v = base(State::Off, format!("Off: {w}."), "yours");
+            v.mark = Some(Mark::Yours);
+            return v;
+        }
         let why = if truthy(&registry::policy_value(p)) {
-            "Off: CoderHelm recommends it on for every repo. Run Setup to turn it on.".to_string()
-        } else if p.risk == Risk::Acts {
-            off_by_default(f, p).0
+            "Off for now: CoderHelm turns it on when Setup reads this repo, which it does by itself shortly after the repo is connected.".to_string()
         } else {
-            "Off: Setup hasn't read this repo yet, so there's no recommendation for it.".to_string()
+            match f {
+                Feature::Tests => "Off for now: it turns on when Setup finds a test runner in this repo; Setup reads every connected repo by itself.".to_string(),
+                Feature::CiLabels => "Off for now: it turns on when Setup finds workflows that run on a label; Setup reads every connected repo by itself.".to_string(),
+                Feature::Security => "Off for now: it turns on when Setup finds a dependency lockfile or manifest; Setup reads every connected repo by itself.".to_string(),
+                Feature::Tags | Feature::ReleaseNotes => "Off for now: it turns on when Setup finds release tags in this repo; Setup reads every connected repo by itself.".to_string(),
+                _ => off_by_default(f, p).0,
+            }
         };
-        let mut v = base(State::Off, why, if is_set { "yours" } else { "not set up" });
+        let mut v = base(
+            State::Off,
+            why,
+            if is_set { "yours" } else { "not read yet" },
+        );
         v.mark = is_set.then_some(Mark::Yours);
         return v;
     };
@@ -692,13 +752,19 @@ fn off_view(
             )
         } else if is_custom {
             (
-                format!("Off: changed by hand after Setup turned it on.{because}"),
+                match &who {
+                    Some(w) => format!("Off: {w}, after Setup turned it on.{because}"),
+                    None => format!("Off: changed by hand after Setup turned it on.{because}"),
+                },
                 "yours".into(),
                 Some(Mark::Yours),
             )
         } else if l.applied && decision(i) == Decision::Keep {
             (
-                format!("Off: you kept your setting.{because}"),
+                match &who {
+                    Some(w) => format!("Off: {w}, and Setup keeps it.{because}"),
+                    None => format!("Off: you kept your setting.{because}"),
+                },
                 "kept yours".into(),
                 Some(Mark::Yours),
             )
@@ -727,6 +793,21 @@ fn off_view(
         v.evidence = ev;
         v
     };
+    // Release tags the repo uses, with a workflow that cuts them or runs on
+    // them: off, and the workflow named, never "not used".
+    if f == Feature::Tags && i.source == Source::Detected {
+        let mut v = base(
+            State::Off,
+            format!(
+                "Off: {} Turn it on if a tag from CoderHelm should do that.",
+                ev_text.unwrap_or_else(|| "a workflow already handles this repo's tags.".into())
+            ),
+            "a workflow uses tags",
+        );
+        v.mark = Some(Mark::Recommended);
+        v.evidence = ev;
+        return v;
+    }
     if i.source == Source::Detected {
         let short = match f {
             Feature::AutoMerge => "no required checks",
@@ -867,6 +948,7 @@ mod tests {
                         stored: v.is_some(),
                         row: v.is_some(),
                         value: v.unwrap_or_else(|| registry::default_value(e)),
+                        ..Default::default()
                     },
                 )
             })
@@ -962,9 +1044,10 @@ mod tests {
             item("reviewer.label", &cur, json!("ch-review"), Source::Detected, "Label ch-review exists"),
             item("stale_prs.enabled", &cur, json!(true), Source::Detected, "Over the last 14 days this would have marked 4 and closed 3 of the 12 open pull requests"),
             item("stale_prs.dry_run", &cur, json!(true), Source::Default, "Starts as a preview"),
-            item("auto_merge.enabled", &cur, json!(false), Source::Detected, "Branch protection on main requires no checks, so nothing would hold a merge back"),
+            item("auto_merge.enabled", &cur, json!(true), Source::Default, "CoderHelm merges its own pull requests once the repo's own rules are met"),
             item("code_graph.enabled", &cur, json!(true), Source::Default, "CoderHelm recommends this for every repo"),
             item("tags.auto_tag", &cur, json!(false), Source::Default, "CoderHelm's default"),
+            item("ci_labels.enabled", &cur, json!(false), Source::Default, "CoderHelm's default"),
             item("tags.tag_mode", &cur, json!("semver"), Source::Detected, "Tags like v1.2.3"),
             item("security.enabled", &cur, json!(true), Source::Detected, "npm lockfile package-lock.json"),
         ];
@@ -1003,14 +1086,10 @@ mod tests {
             })
         );
 
+        // Auto-merge reads on by default, as recommended.
         let a = feature(&v, Feature::AutoMerge);
-        assert_eq!(a.state, State::NotUsed);
-        assert!(
-            a.why
-                .starts_with("Not used here: Branch protection on main requires no checks"),
-            "{}",
-            a.why
-        );
+        assert_eq!((a.state, a.mark), (State::On, Some(Mark::Recommended)));
+        assert!(a.why.starts_with("On, as recommended"), "{}", a.why);
 
         // Recommended on, kept off by someone: theirs, with the reason.
         let g = feature(&v, Feature::CodeGraph);
@@ -1024,10 +1103,14 @@ mod tests {
             .why
             .contains("Recommended on: CoderHelm recommends this for every repo."));
 
-        // Off by default for a repo that has tags.
+        // Off for a repo with no tag evidence, with the specific reason.
         let t = feature(&v, Feature::Tags);
         assert_eq!((t.state, t.mark), (State::Off, Some(Mark::Recommended)));
-        assert!(t.why.starts_with("Off by default"), "{}", t.why);
+        assert!(
+            t.why.starts_with("Off: CoderHelm tags releases"),
+            "{}",
+            t.why
+        );
 
         // Security was recommended on but the repo isn't covered: Setup recommends it.
         let sec = feature(&v, Feature::Security);
@@ -1044,10 +1127,12 @@ mod tests {
             v.summary
         );
         assert!(v.summary.contains("1 preview"), "{}", v.summary);
+        // Nothing reads "left to you".
+        assert!(v.features.iter().all(|f| !f.why.contains("leaves it")));
     }
 
     #[test]
-    fn a_waiting_auto_merge_is_a_preview_and_a_custom_value_is_yours() {
+    fn auto_merge_reads_on_and_a_custom_value_is_yours() {
         let cur = current(&[
             ("reviewer.enabled", json!(true)),
             ("reviewer.label", json!("mine")),
@@ -1057,8 +1142,8 @@ mod tests {
                 "auto_merge.enabled",
                 &cur,
                 json!(true),
-                Source::Inferred,
-                "Over the last 14 days this would have merged 6 pull requests",
+                Source::Default,
+                "Over the last 14 days 6 pull requests merged here",
             ),
             item("reviewer.enabled", &cur, json!(true), Source::Default, "x"),
             item(
@@ -1086,12 +1171,9 @@ mod tests {
         };
         let v = repo_view("acme/api", &cur, Some(&applied), Some(last), &none);
         let a = feature(&v, Feature::AutoMerge);
-        assert_eq!(a.state, State::Preview);
-        assert!(a.why.contains("would have merged 6"), "{}", a.why);
-        assert_eq!(
-            a.switch_on.as_ref().map(|s| s.setting_id.as_str()),
-            Some("auto_merge.enabled")
-        );
+        assert_eq!((a.state, a.mark), (State::On, Some(Mark::Recommended)));
+        assert!(a.why.contains("6 pull requests merged here"), "{}", a.why);
+        assert_eq!(a.switch_on, None);
         let r = feature(&v, Feature::Reviewer);
         assert_eq!(
             (r.state, r.mark, r.matches),
@@ -1104,13 +1186,35 @@ mod tests {
             .unwrap();
         assert!(label.custom);
         assert_eq!(label.recommended_text.as_deref(), Some("ch-review"));
+    }
 
-        // A viewer who can't change it sees why, and no Switch on.
-        let lacks = |_: &str| Some("Manage agent settings".to_string());
-        let v = repo_view("acme/api", &cur, Some(&applied), Some(last), &lacks);
+    #[test]
+    fn reminders_with_no_channel_are_off_with_why_and_a_choice_names_who() {
+        let mut cur = current(&[]);
+        cur.get_mut("reminders.enabled").unwrap().blocked =
+            Some("no Slack or Teams channel is connected for this repo's reminders".into());
+        let am = cur.get_mut("auto_merge.enabled").unwrap();
+        am.value = json!(false);
+        am.stored = true;
+        am.chosen = Some(crate::review_config::Chosen {
+            by: "dana@fernway.test".into(),
+            at: "2026-12-10T17:37:09Z".into(),
+            how: crate::review_config::How::Person,
+        });
+        let v = repo_view("acme/api", &cur, None, None, &none);
+        let r = feature(&v, Feature::Reminders);
+        assert_eq!((r.state, r.mark), (State::Off, None));
+        assert_eq!(
+            r.why,
+            "Off: no Slack or Teams channel is connected for this repo's reminders. It starts once one is connected."
+        );
         let a = feature(&v, Feature::AutoMerge);
-        assert_eq!(a.switch_on, None);
-        assert_eq!(a.needs.as_deref(), Some("Manage agent settings"));
+        assert_eq!((a.state, a.mark), (State::Off, Some(Mark::Yours)));
+        assert_eq!(a.why, "Off: chosen by dana@fernway.test on 2026-12-10.");
+        assert_eq!(
+            a.chosen.as_ref().map(|c| c.by.as_str()),
+            Some("dana@fernway.test")
+        );
     }
 
     #[test]
@@ -1120,12 +1224,15 @@ mod tests {
         let g = feature(&v, Feature::CodeGraph);
         assert_eq!(g.state, State::Off);
         assert!(
-            g.why.contains("recommends it on for every repo"),
+            g.why.contains("turns it on when Setup reads this repo"),
             "{}",
             g.why
         );
-        let rem = feature(&v, Feature::Reminders);
-        assert!(rem.why.starts_with("Off by default"), "{}", rem.why);
+        let t = feature(&v, Feature::Tags);
+        assert!(t.why.starts_with("Off for now"), "{}", t.why);
+        assert!(!t.why.contains("hasn't read"), "{}", t.why);
+        assert_eq!(feature(&v, Feature::AutoMerge).state, State::On);
+        assert_eq!(feature(&v, Feature::Reminders).state, State::On);
         assert_eq!(v.counts.not_used, 0);
         assert!(v.run_id.is_none());
     }

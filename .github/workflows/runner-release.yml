@@ -265,6 +265,11 @@ jobs:
             # CoderHelm's icon is in the bundle, every size, and named.
             test -s "$app/Contents/Resources/AppIcon.icns" || { echo "::error::the $asset notifier has no AppIcon.icns"; exit 1; }
             [ "$(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist")" = AppIcon ] || { echo "::error::the $asset notifier's Info.plist names no icon"; exit 1; }
+            # The runner's version on the bundle, so macOS reads its icon
+            # again after an update rather than keeping the first one seen.
+            v="${GITHUB_REF_NAME#runner-v}"
+            case "$v" in [0-9]*.[0-9]*.[0-9]*) ;; *) v=$(sed -n 's/^version = "\(.*\)"$/\1/p' services/runner/Cargo.toml | head -n 1) ;; esac
+            [ "$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" = "$v" ] || { echo "::error::the $asset notifier's CFBundleVersion isn't $v"; exit 1; }
             check="$RUNNER_TEMP/check-$asset.iconset"
             iconutil -c iconset "$app/Contents/Resources/AppIcon.icns" -o "$check"
             [ "$(find "$check" -name '*.png' | wc -l)" -eq 10 ] || { echo "::error::the $asset notifier's icon is missing sizes"; find "$check"; exit 1; }

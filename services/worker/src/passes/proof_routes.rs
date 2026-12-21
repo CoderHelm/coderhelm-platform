@@ -242,7 +242,8 @@ async fn sandbox_route(
         &state.config.sandbox_bucket_name,
         &state.config.sandbox_project_name,
     )
-    .with_egress(crate::agent::policy::sandbox_egress(state, t.team_id).await);
+    .with_egress(crate::agent::policy::sandbox_egress(state, t.team_id).await)
+    .with_run_page(state, t.team_id, t.run_id);
     let source = match sandbox
         .ensure_source(t.run_id, head, || {
             github.download_tarball(owner, repo, head)
@@ -259,7 +260,13 @@ async fn sandbox_route(
     let script = common::ci_repro::script(&[("install", install), ("proof", cmd)]);
     let node = super::detect_node_version(github, owner, repo, t.branch).await;
     match sandbox
-        .run_checks(&source, &script, node.as_deref(), None, None)
+        .run_checks(
+            &source,
+            &script,
+            node.as_deref(),
+            None,
+            crate::clients::sandbox::step_deadline(None),
+        )
         .await
     {
         Ok(o) if o.ran => match common::ci_repro::split(&o.output, "proof") {

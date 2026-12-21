@@ -22,6 +22,14 @@
 //!   what one took out, lands only with a line `Undoes <sha>: <why>` in its
 //!   account. Rounds once undid each other's commits on a pull request
 //!   while the review raised the same finding again each time.
+//! - A CI fix is settled the same way ([`fixes_checks`]): what the fix for
+//!   the failing checks changed is not planned work left, and no later round
+//!   takes it back without saying why. A planned-work round once put a
+//!   plan's first reading back over the CI fix that had turned the
+//!   pull request's own end-to-end test green, and the same test went red
+//!   again. A CI fix is often one line (a class, an expected text), so the
+//!   round that reverses all of a fix in a file is caught however short it
+//!   is ([`undoes`]).
 
 use std::collections::HashMap;
 
@@ -38,6 +46,9 @@ pub struct TakenOut {
     /// a later round was refused for undoing its fix): any planned work in
     /// the file is the review's, whatever code it quotes.
     pub whole_file: bool,
+    /// Taken out by the fix for the failing checks ([`fixes_checks`]), not
+    /// a review.
+    pub by_checks: bool,
 }
 
 /// Fewer removed lines than this in a file is a trim, not taking work out.
@@ -50,6 +61,21 @@ pub fn answers_review(message: &str) -> bool {
         .lines()
         .next()
         .is_some_and(|l| l.contains("Address the review"))
+}
+
+/// Whether a commit is CoderHelm's fix for the failing checks: a CI fix
+/// round's one commit (`round::round_message`).
+pub fn fixes_checks(message: &str) -> bool {
+    message
+        .lines()
+        .next()
+        .is_some_and(|l| l.contains("Fix the failing checks"))
+}
+
+/// Whether a commit is a fix later rounds keep: a review's
+/// ([`answers_review`]) or the failing checks' ([`fixes_checks`]).
+pub fn settled_fix(message: &str) -> bool {
+    answers_review(message) || fixes_checks(message)
 }
 
 /// The lines a patch adds (`'+'`) or removes (`'-'`), trimmed, short ones
@@ -74,6 +100,26 @@ pub fn taken_out(
     review: &[(String, String)],
     sha: &str,
 ) -> Vec<TakenOut> {
+    taken_out_at(before, review, sha, MIN_LINES, false)
+}
+
+/// What a fix for the failing checks took out ([`taken_out`]): a CI fix is
+/// often one line, so any line it removed of the pull request's own counts.
+pub fn taken_out_by_checks(
+    before: &[(String, String)],
+    fix: &[(String, String)],
+    sha: &str,
+) -> Vec<TakenOut> {
+    taken_out_at(before, fix, sha, 1, true)
+}
+
+fn taken_out_at(
+    before: &[(String, String)],
+    review: &[(String, String)],
+    sha: &str,
+    min: usize,
+    by_checks: bool,
+) -> Vec<TakenOut> {
     let mut added: HashMap<&str, Vec<String>> = HashMap::new();
     for (path, patch) in before {
         added
@@ -94,12 +140,13 @@ pub fn taken_out(
                 lines.push(r);
             }
         }
-        if lines.len() >= MIN_LINES {
+        if lines.len() >= min {
             out.push(TakenOut {
                 path: path.clone(),
                 sha: sha.to_string(),
                 lines,
                 whole_file: false,
+                by_checks,
             });
         }
     }
@@ -170,6 +217,38 @@ pub fn kept_line(sha: &str, criterion: &str) -> String {
     )
 }
 
+/// The line added to an item whose code the fix for the failing checks
+/// changed, when a criterion still asks for the item: it is built so the
+/// checks stay green, never by putting back what that fix replaced.
+pub fn checks_kept_line(sha: &str, criterion: &str) -> String {
+    let short = common::truncate_str(sha, 7);
+    format!(
+        "(The fix for the failing checks in {short} changed this, and CI passed with it; the ticket's acceptance criterion \"{}\" still asks for it. Keep that fix: meet the criterion without putting back what {short} replaced. Only when that fix was wrong, say why on a line `Undoes {short}: <why>` in your account.)",
+        common::truncate_str(criterion.trim(), 160)
+    )
+}
+
+/// The line an item a take-out matched carries when a criterion keeps it.
+fn kept_for(t: &TakenOut, criterion: &str) -> String {
+    if t.by_checks {
+        checks_kept_line(&t.sha, criterion)
+    } else {
+        kept_line(&t.sha, criterion)
+    }
+}
+
+/// Where an item not built again was taken out, for the note.
+fn skipped_by(t: &TakenOut) -> String {
+    if t.by_checks {
+        format!(
+            "by the fix for the failing checks in {}",
+            common::truncate_str(&t.sha, 7)
+        )
+    } else {
+        t.sha.clone()
+    }
+}
+
 /// Sorts the items a planned-work round would build.
 pub fn sort(items: &[String], taken: &[TakenOut], criteria: &[String]) -> Sorted {
     let mut out = Sorted::default();
@@ -177,8 +256,8 @@ pub fn sort(items: &[String], taken: &[TakenOut], criteria: &[String]) -> Sorted
         match undone_by_review(item, taken) {
             None => out.build.push(item.clone()),
             Some(t) => match criterion_for(item, criteria) {
-                Some(c) => out.build.push(format!("{item} {}", kept_line(&t.sha, c))),
-                None => out.skipped.push((item.clone(), t.sha.clone())),
+                Some(c) => out.build.push(format!("{item} {}", kept_for(t, c))),
+                None => out.skipped.push((item.clone(), skipped_by(t))),
             },
         }
     }
@@ -208,14 +287,24 @@ pub fn sort_findings(
             None => keep.push(f),
             Some(t) => match criterion_for(&item, criteria) {
                 Some(c) => {
-                    f.detail = format!("{} {}", f.detail.trim(), kept_line(&t.sha, c));
+                    f.detail = format!("{} {}", f.detail.trim(), kept_for(t, c));
                     keep.push(f);
                 }
-                None => skipped.push((f.detail.clone(), t.sha.clone())),
+                None => skipped.push((f.detail.clone(), skipped_by(t))),
             },
         }
     }
     (keep, skipped)
+}
+
+/// Who took an item out, for the run's note: the review commit
+/// (`by the review in <short sha>`), or the words a take-out carries.
+fn taken_by(sha: &str) -> String {
+    if sha.contains(' ') {
+        sha.to_string()
+    } else {
+        format!("by the review in {}", common::truncate_str(sha, 7))
+    }
 }
 
 /// Where a take-out came from, for a note: `in <short sha>` for a review
@@ -256,6 +345,7 @@ pub fn settled_by_review(findings: &[String]) -> Vec<TakenOut> {
             sha: format!("by CoderHelm's review (\"{title}\")"),
             lines: Vec::new(),
             whole_file: true,
+            by_checks: false,
         });
     }
     out
@@ -294,6 +384,7 @@ pub fn undone_files(refusal: &str) -> Vec<TakenOut> {
             },
             lines: Vec::new(),
             whole_file: true,
+            by_checks: false,
         });
     }
     out
@@ -305,14 +396,14 @@ pub fn skipped_note(skipped: &[(String, String)]) -> String {
         .iter()
         .map(|(i, sha)| {
             format!(
-                "- {} (taken out by the review {})",
+                "- {} (taken out {})",
                 common::truncate_str(i, 200),
-                by_review(sha)
+                taken_by(sha)
             )
         })
         .collect();
     format!(
-        "Not built again: a review took this planned work out and no acceptance criterion asks for it:\n{}",
+        "Not built again: a review or the fix for the failing checks took this planned work out, and no acceptance criterion asks for it:\n{}",
         list.join("\n")
     )
 }
@@ -348,8 +439,9 @@ pub async fn read(
     let mut out = Vec::new();
     for c in commits
         .iter()
-        .filter(|c| answers_review(c["commit"]["message"].as_str().unwrap_or("")))
+        .filter(|c| settled_fix(c["commit"]["message"].as_str().unwrap_or("")))
     {
+        let checks = fixes_checks(c["commit"]["message"].as_str().unwrap_or(""));
         let sha = c["sha"].as_str().unwrap_or("");
         let parent = c["parents"][0]["sha"].as_str().unwrap_or("");
         if sha.is_empty() || parent.is_empty() {
@@ -362,7 +454,11 @@ pub async fn read(
             continue;
         };
         let own: Vec<(String, String)> = own.into_iter().map(|f| (f.path, f.patch)).collect();
-        out.extend(taken_out(&files_of(&before), &own, sha));
+        out.extend(if checks {
+            taken_out_by_checks(&files_of(&before), &own, sha)
+        } else {
+            taken_out(&files_of(&before), &own, sha)
+        });
     }
     out
 }
@@ -376,8 +472,9 @@ pub struct Undo {
 }
 
 /// What `ours` (the round's change, `(path, patch)`) undoes of each review
-/// fix (`(sha, its files)`): lines it removes that the fix added, or adds
-/// back that the fix removed, at least [`MIN_LINES`] in a file.
+/// or CI fix (`(sha, its files)`): lines it removes that the fix added, or
+/// adds back that the fix removed, at least [`MIN_LINES`] in a file, or
+/// every line the fix changed there (a one-line fix put back is undone).
 pub fn undoes(fixes: &[(String, Vec<(String, String)>)], ours: &[(String, String)]) -> Vec<Undo> {
     let mut out = Vec::new();
     for (sha, files) in fixes {
@@ -386,8 +483,10 @@ pub fn undoes(fixes: &[(String, Vec<(String, String)>)], ours: &[(String, String
                 continue;
             };
             let mut lines = Vec::new();
+            let mut fix_lines = 0;
             for (fix_sign, our_sign) in [('+', '-'), ('-', '+')] {
                 let mut pool = patch_lines(fix_patch, fix_sign);
+                fix_lines += pool.len();
                 for l in patch_lines(our_patch, our_sign) {
                     if let Some(i) = pool.iter().position(|x| *x == l) {
                         pool.swap_remove(i);
@@ -395,7 +494,8 @@ pub fn undoes(fixes: &[(String, Vec<(String, String)>)], ours: &[(String, String
                     }
                 }
             }
-            if lines.len() >= MIN_LINES {
+            let whole_fix = !lines.is_empty() && lines.len() == fix_lines;
+            if lines.len() >= MIN_LINES || whole_fix {
                 out.push(Undo {
                     sha: sha.clone(),
                     path: path.clone(),
@@ -447,20 +547,30 @@ pub fn undo_refusal(undos: &[Undo]) -> String {
     )
 }
 
-/// The review fixes on pull request `number`, newest last: each review
-/// commit's own files and patches (at most the last five).
+/// The review fixes on pull request `number`, and its CI fixes when
+/// `with_checks` ([`settled_fix`]), newest last: each one's own files and
+/// patches (at most the last five). A CI fix round revises the CI fixes
+/// before it freely (CI decides), so it asks without them.
 pub async fn review_fixes(
     github: &crate::clients::github::GitHubClient,
     owner: &str,
     repo: &str,
     number: u64,
+    with_checks: bool,
 ) -> Vec<(String, Vec<(String, String)>)> {
     let Ok(commits) = github.list_pr_commits(owner, repo, number).await else {
         return Vec::new();
     };
     let shas: Vec<String> = commits
         .iter()
-        .filter(|c| answers_review(c["commit"]["message"].as_str().unwrap_or("")))
+        .filter(|c| {
+            let m = c["commit"]["message"].as_str().unwrap_or("");
+            if with_checks {
+                settled_fix(m)
+            } else {
+                answers_review(m)
+            }
+        })
         .filter_map(|c| c["sha"].as_str().map(str::to_string))
         .collect();
     let mut out = Vec::new();

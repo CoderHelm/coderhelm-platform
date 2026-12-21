@@ -962,6 +962,52 @@ mod tests {
         }
     }
 
+    /// A claim that a check passed, with no recorded result showing it,
+    /// is gone from everything the rebuild saves: the written text, the
+    /// lead's summary and its "how to check", wherever it was written.
+    #[test]
+    fn an_unrecorded_pass_claim_leaves_the_saved_description() {
+        let files = files();
+        let floor = super::super::pr_risk::floor(&files, &HashMap::new());
+        let checks = vec![Check {
+            name: "unit tests".into(),
+            url: "https://ci.example.com/1".into(),
+            state: State::Failed,
+        }];
+        let f = facts(&inputs(&files, &floor, &checks));
+        let body = BODY
+            .replace(
+                "before it gives up.",
+                "before it gives up. CI is passing on this branch.",
+            )
+            .replace(
+                "1. Run `cargo test -p export`.",
+                "Confirmed: `cargo test -p export` exits 0 and CI passing.\n\n1. Run `cargo test -p export`.",
+            );
+        let s = shape(&body, "FWY-57: Export poller gives up", f.clone(), None);
+        let refuted: Vec<_> = s
+            .corrections
+            .iter()
+            .filter(|c| c.kind == common::pr_claims::Kind::CheckNotRecorded)
+            .collect();
+        assert_eq!(refuted.len(), 2, "{:?}", s.corrections);
+        for gone in ["CI is passing", "CI passing", "exits 0"] {
+            assert!(!s.body.contains(gone), "{gone} stayed:\n{}", s.body);
+        }
+        // The rest of each sentence's line stays.
+        assert!(s.body.contains("retries a timed-out poll"), "{}", s.body);
+        // Shaping the saved text again finds nothing left to correct.
+        let again = shape(&s.body, "FWY-57: Export poller gives up", f, None);
+        assert!(
+            again
+                .corrections
+                .iter()
+                .all(|c| c.kind != common::pr_claims::Kind::CheckNotRecorded),
+            "{:?}",
+            again.corrections
+        );
+    }
+
     #[test]
     fn an_ordinary_description_is_shaped_from_its_facts() {
         let files = files();

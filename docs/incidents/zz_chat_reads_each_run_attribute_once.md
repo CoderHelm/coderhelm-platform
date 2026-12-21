@@ -1,0 +1,5 @@
+# zz. `zz_chat_reads_each_run_attribute_once`
+
+**What happened:** For a week Chat could not look up any run, ticket or pull request. Its run lookup asked DynamoDB for the runs list's attributes plus a few of its own, and one of its own (`waiting_on`) had since been added to the list. DynamoDB refuses a read that names an attribute twice ("Two document paths overlap with each other"), so every lookup failed before it read anything, for every team, and Chat answered without its runs.
+
+**The guarantee:** Every projection the gateway builds from a list goes through one builder that keeps each attribute once, whatever the lists it is made from share. A test walks every attribute list and every literal projection in the gateway and fails on an attribute named twice or a path inside another; a projection built any other way fails the test until it is added to the walk. The gateway's AWS stand-in refuses an overlapping projection with DynamoDB's own error, and Chat's run lookups and its count of the team's runs are tested against it.

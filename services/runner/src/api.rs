@@ -137,7 +137,15 @@ impl Api {
         let status = r.status().as_u16();
         let bytes = r.bytes().map_err(|e| ApiError::Net(e.to_string()))?;
         if (200..300).contains(&status) {
-            return serde_json::from_slice(&bytes).map_err(|_| ApiError::Bad(status));
+            // A success with no body (204, as signout answers) reads as
+            // JSON null: a route whose answer is `serde_json::Value`, an
+            // `Option` or `()` takes it; one that needs a body still fails.
+            let body: &[u8] = if bytes.iter().all(u8::is_ascii_whitespace) {
+                b"null"
+            } else {
+                &bytes
+            };
+            return serde_json::from_slice(body).map_err(|_| ApiError::Bad(status));
         }
         match serde_json::from_slice::<ErrorBody>(&bytes) {
             Ok(body) => Err(classify(status, body)),
@@ -400,8 +408,11 @@ impl Api {
         self.call(dev, "/api/runner/settings", patch)
     }
 
-    pub fn signout(&self, dev: &str) -> Result<serde_json::Value, ApiError> {
-        self.call(dev, "/api/runner/signout", &serde_json::json!({}))
+    /// `coderhelm uninstall`: the machine is removed on the server, which
+    /// answers 204 with no body.
+    pub fn signout(&self, dev: &str) -> Result<(), ApiError> {
+        self.call::<_, serde_json::Value>(dev, "/api/runner/signout", &serde_json::json!({}))
+            .map(|_| ())
     }
 
     /// One JSON-RPC call to CoderHelm's MCP server with a run token. The
@@ -488,5 +499,81 @@ mod tests {
         );
         assert!(classify(503, b(ErrorCode::Unavailable)).transient());
         assert_eq!(seg("run_1/../x"), "run_1..x");
+    }
+
+    /// A server on a free local port that answers each of `answers` (raw
+    /// HTTP) to one request, in turn.
+    fn server(answers: Vec<&'static str>) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for a in answers {
+                let Ok((mut c, _)) = l.accept() else { return };
+                let mut buf = [0u8; 8192];
+                let mut got = Vec::new();
+                // Headers, then the body's Content-Length bytes.
+                loop {
+                    let n = c.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got).to_string();
+                    if let Some(h) = text.find("\r\n\r\n") {
+                        let len = text[..h]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if got.len() >= h + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let _ = c.write_all(a.as_bytes());
+            }
+        });
+        at
+    }
+
+    fn api_at(server: &str) -> Api {
+        let api = Api {
+            server: server.to_string(),
+            http: Client::builder().build().unwrap(),
+            access: Mutex::new(None),
+        };
+        *api.access.lock().unwrap() = Some(Access {
+            token: "tok".into(),
+            until: Instant::now() + Duration::from_secs(60),
+        });
+        api
+    }
+
+    #[test]
+    fn a_signout_answered_204_with_no_body_is_done() {
+        let at = server(vec!["HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"]);
+        assert_eq!(api_at(&at).signout("dev_maple"), Ok(()));
+        // A 200 with a body, as an older server might answer, too.
+        let at = server(vec![
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        ]);
+        assert_eq!(api_at(&at).signout("dev_maple"), Ok(()));
+        // A refusal is still one.
+        let at = server(vec![
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ]);
+        assert_eq!(api_at(&at).signout("dev_maple"), Err(ApiError::Bad(503)));
+        // A route that needs a body still says a bodiless 204 is wrong.
+        let at = server(vec!["HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"]);
+        let r: Result<runner_api::run::Finished, _> = api_at(&at).call(
+            "dev_maple",
+            "/api/runner/runs/r1/finish",
+            &serde_json::json!({}),
+        );
+        assert_eq!(r, Err(ApiError::Bad(204)));
     }
 }

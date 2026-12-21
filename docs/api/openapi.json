@@ -5103,6 +5103,13 @@
             ],
             "type": "boolean"
           },
+          "email": {
+            "description": "Their email, when their record has one.",
+            "examples": [
+              "dana@fernway.example"
+            ],
+            "type": "string"
+          },
           "github_linked": {
             "description": "GitHub is linked: CoderHelm can run on their machine.",
             "examples": [
@@ -5114,6 +5121,13 @@
             "description": "User id.",
             "examples": [
               "USER#dana"
+            ],
+            "type": "string"
+          },
+          "login": {
+            "description": "Their GitHub login, when they linked GitHub.",
+            "examples": [
+              "dana-ortiz"
             ],
             "type": "string"
           },
@@ -5146,13 +5160,16 @@
             "type": "string"
           },
           "open": {
-            "description": "Open voyage items they answer for, across running voyages.",
+            "description": "Open voyage items they answer for, across running voyages. Left out\nwhen the team's voyages couldn't be read: no count is better than a\nmade-up zero.",
             "examples": [
               3
             ],
             "format": "int32",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "you": {
             "description": "This is the caller.",
@@ -5167,7 +5184,6 @@
           "name",
           "github_linked",
           "machine_online",
-          "open",
           "accepts_without_asking",
           "can_be_given",
           "you"

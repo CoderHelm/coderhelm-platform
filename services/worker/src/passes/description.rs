@@ -137,7 +137,10 @@ fn note_corrections(number: u64, corrections: &[common::pr_claims::Correction]) 
             said = %common::truncate_str(&c.said, 200),
             why = %c.why,
             rewritten = c.wrote.is_some(),
-            "A statement in the description did not match the recorded facts"
+            // `removed`: the statement is taken out of the text saved;
+            // `rewritten`: it is replaced by what the facts say.
+            action = if c.wrote.is_some() { "rewritten" } else { "removed" },
+            "A statement in the description did not match the recorded facts; it was corrected"
         );
     }
 }
@@ -962,6 +965,14 @@ async fn resolve_own_description_threads(
     }
 }
 
+/// How many times a build starts again when a push lands while it reads
+/// the head: a build that lost that race once ended there, and the
+/// description kept every statement the facts had refuted until some later
+/// step happened to rebuild it.
+const HEAD_TRIES: u32 = 3;
+/// Why a build gave up after [`HEAD_TRIES`] heads.
+const HEAD_KEPT_MOVING: &str = "the head kept moving while the description was built";
+
 #[allow(clippy::too_many_arguments)]
 async fn build(
     state: &WorkerState,
@@ -980,118 +991,140 @@ async fn build(
     if number == 0 {
         return Reconciled::Current;
     }
-    let pr = match github.get_pull_request(owner, repo, number).await {
-        Ok(p) => p,
-        Err(e) => return Reconciled::Failed(format!("the pull request could not be read: {e}")),
-    };
-    if pr["state"].as_str().is_some_and(|s| s != "open") {
-        return Reconciled::Current;
-    }
-    let body = pr["body"].as_str().unwrap_or("").to_string();
-    let head = pr["head"]["sha"].as_str().unwrap_or("").to_string();
-    if head.is_empty() {
-        return Reconciled::Failed("the pull request names no head".into());
-    }
-    if !force && is_current(&body, &head) {
-        return Reconciled::Current;
-    }
-    // Read again here, as it is now: a person who edited it since the sweep
-    // looked is never written over.
-    if fresh && catch_up(&body, &head) != CatchUp::Rebuild {
-        return Reconciled::Current;
-    }
-    // Everything computed from the branch, for this head: a dependency
-    // pull request's table, counts, "What to check" and Proof, and the
-    // lockfile facts they are written from.
-    let computed = if common::security_fixes::is_ticket(ticket_id) {
-        super::security_fixes::at_head(
-            state,
-            github,
-            team_id,
-            &format!("{owner}/{repo}"),
-            number,
-            ticket_id,
-            &pr,
-            fresh,
-        )
-        .await
-    } else {
-        None
-    };
-    let (base, dependency) = match computed {
-        Some((b, d)) => (b, Some(d)),
-        None if fresh => (fresh_base(&body), None),
-        None => (body.clone(), None),
-    };
-    let base = ci_lines_for_head(state, github, team_id, owner, repo, number, &head, &base).await;
-    // The facts of this head, and the description as a view of them: every
-    // written sentence checked, the lead rendered, the rest collapsed.
-    let next = match gather(state, github, team_id, owner, repo, number).await {
-        Ok(g) if g.head() == head => {
-            let facts = g.facts_of(&base, dependency);
-            // The trace of this head, on the run for its API.
-            if let Some(t) = facts.trace.as_ref() {
-                save_trace(state, team_id, &g.run.run_id, t).await;
-                let gaps = record_trace_gaps(state, team_id, &g.run.run_id, owner, repo, t).await;
-                // Without a preview no two-way proof runs to send the trace's
-                // items with its own (`pr_watch`): the trace sends them.
-                if g.run.preview.is_none() && !gaps.is_empty() {
-                    let queued = super::resume::queue_own_review_round(
-                        state,
-                        github,
-                        team_id,
-                        &g.run.run_id,
-                        &head,
-                        &gaps,
-                    )
-                    .await;
-                    tracing::info!(
-                        pr_number = number,
-                        items = gaps.len(),
-                        fixing = matches!(queued, super::resume::OwnRound::Fixing),
-                        "The criteria trace sent work back to the coder"
-                    );
-                }
+    let mut reader = reader;
+    let mut built = None;
+    for attempt in 1..=HEAD_TRIES {
+        let pr = match github.get_pull_request(owner, repo, number).await {
+            Ok(p) => p,
+            Err(e) => {
+                return Reconciled::Failed(format!("the pull request could not be read: {e}"))
             }
-            let reply = match reader {
-                Some(r) => ask_reader(state, r, &facts, &base).await,
-                None => None,
-            };
-            // The repository's template, when it has one, is the
-            // description's structure (`pr_template`).
-            let template = match pr["base"]["ref"].as_str() {
-                Some(base_ref) => super::pr::fetch_pr_template(github, owner, repo, base_ref).await,
-                None => None,
-            };
-            let shaped = super::description_facts::shape_for(
-                &base,
-                pr["title"].as_str().unwrap_or(""),
-                facts,
-                reply.as_deref(),
-                template.as_deref(),
-            );
-            note_corrections(number, &shaped.corrections);
-            tracing::info!(
-                pr_number = number,
-                corrected = shaped.corrections.len(),
-                out_of_the_ordinary = common::pr_facts::anomalies(&shaped.facts).len(),
-                needed_from_a_person = common::pr_facts::needed_lines(&shaped.facts).len(),
-                "Description shaped from the facts of the head"
-            );
-            shaped.body
+        };
+        if pr["state"].as_str().is_some_and(|s| s != "open") {
+            return Reconciled::Current;
         }
-        // The head moved while it was read, or it could not be read: the
-        // computed sections are saved, and the next reconcile builds again.
-        Ok(_) => {
-            return Reconciled::Failed("the head moved while the description was built".into())
+        let body = pr["body"].as_str().unwrap_or("").to_string();
+        let head = pr["head"]["sha"].as_str().unwrap_or("").to_string();
+        if head.is_empty() {
+            return Reconciled::Failed("the pull request names no head".into());
         }
-        Err(why) => {
-            warn!(
-                pr_number = number,
-                why, "The facts of the head could not be read; the description keeps its shape"
-            );
-            base
+        if !force && is_current(&body, &head) {
+            return Reconciled::Current;
         }
+        // Read again here, as it is now: a person who edited it since the sweep
+        // looked is never written over.
+        if fresh && catch_up(&body, &head) != CatchUp::Rebuild {
+            return Reconciled::Current;
+        }
+        // Everything computed from the branch, for this head: a dependency
+        // pull request's table, counts, "What to check" and Proof, and the
+        // lockfile facts they are written from.
+        let computed = if common::security_fixes::is_ticket(ticket_id) {
+            super::security_fixes::at_head(
+                state,
+                github,
+                team_id,
+                &format!("{owner}/{repo}"),
+                number,
+                ticket_id,
+                &pr,
+                fresh,
+            )
+            .await
+        } else {
+            None
+        };
+        let (base, dependency) = match computed {
+            Some((b, d)) => (b, Some(d)),
+            None if fresh => (fresh_base(&body), None),
+            None => (body.clone(), None),
+        };
+        let base =
+            ci_lines_for_head(state, github, team_id, owner, repo, number, &head, &base).await;
+        // The facts of this head, and the description as a view of them: every
+        // written sentence checked, the lead rendered, the rest collapsed.
+        let next = match gather(state, github, team_id, owner, repo, number).await {
+            Ok(g) if g.head() == head => {
+                let facts = g.facts_of(&base, dependency);
+                // The trace of this head, on the run for its API.
+                if let Some(t) = facts.trace.as_ref() {
+                    save_trace(state, team_id, &g.run.run_id, t).await;
+                    let gaps =
+                        record_trace_gaps(state, team_id, &g.run.run_id, owner, repo, t).await;
+                    // Without a preview no two-way proof runs to send the trace's
+                    // items with its own (`pr_watch`): the trace sends them.
+                    if g.run.preview.is_none() && !gaps.is_empty() {
+                        let queued = super::resume::queue_own_review_round(
+                            state,
+                            github,
+                            team_id,
+                            &g.run.run_id,
+                            &head,
+                            &gaps,
+                        )
+                        .await;
+                        tracing::info!(
+                            pr_number = number,
+                            items = gaps.len(),
+                            fixing = matches!(queued, super::resume::OwnRound::Fixing),
+                            "The criteria trace sent work back to the coder"
+                        );
+                    }
+                }
+                let reply = match reader.take() {
+                    Some(r) => ask_reader(state, r, &facts, &base).await,
+                    None => None,
+                };
+                // The repository's template, when it has one, is the
+                // description's structure (`pr_template`).
+                let template = match pr["base"]["ref"].as_str() {
+                    Some(base_ref) => {
+                        super::pr::fetch_pr_template(github, owner, repo, base_ref).await
+                    }
+                    None => None,
+                };
+                let shaped = super::description_facts::shape_for(
+                    &base,
+                    pr["title"].as_str().unwrap_or(""),
+                    facts,
+                    reply.as_deref(),
+                    template.as_deref(),
+                );
+                note_corrections(number, &shaped.corrections);
+                tracing::info!(
+                    pr_number = number,
+                    corrected = shaped.corrections.len(),
+                    out_of_the_ordinary = common::pr_facts::anomalies(&shaped.facts).len(),
+                    needed_from_a_person = common::pr_facts::needed_lines(&shaped.facts).len(),
+                    "Description shaped from the facts of the head"
+                );
+                shaped.body
+            }
+            // Someone pushed while the head was read: what was computed is of
+            // the old head, so the build starts again on the new one.
+            Ok(g) => {
+                tracing::info!(
+                    pr_number = number,
+                    was = %common::truncate_str(&head, 12),
+                    now = %common::truncate_str(g.head(), 12),
+                    attempt,
+                    "The head moved while the description was built; building again on the new head"
+                );
+                continue;
+            }
+            Err(why) => {
+                warn!(
+                    pr_number = number,
+                    why, "The facts of the head could not be read; the description keeps its shape"
+                );
+                base
+            }
+        };
+        built = Some((next, head, body));
+        break;
+    }
+    let Some((next, head, body)) = built else {
+        return Reconciled::Failed(HEAD_KEPT_MOVING.into());
     };
     let next = with_stamp(&next, &head);
     if next == body {

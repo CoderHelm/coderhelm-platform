@@ -186,6 +186,9 @@ async fn handle_event(
     event: LambdaEvent<serde_json::Value>,
 ) -> Result<serde_json::Value, Error> {
     let (payload, context) = event.into_parts();
+    // Sandbox builds earlier events left running are theirs, never this
+    // event's to stop at its time limit.
+    clients::sandbox::new_invocation();
     common::public_urls::ensure().await;
     // The install's model provider (Settings, System, Models), read again
     // at most every 30 seconds.
@@ -1336,6 +1339,8 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
         models::WorkerMessage::DlqCleanup => {
             // The daily tick also deletes ended voyages' sources past retention.
             let deleted = passes::voyage_read::sweep(&state).await;
+            // And Setup reads the connected repos it hasn't read yet.
+            passes::setup::read_sweep(&state).await;
             info!(deleted, "Voyage sources past retention deleted");
             info!("DLQ cleanup");
             match passes::dlq_cleanup::run(&state).await {

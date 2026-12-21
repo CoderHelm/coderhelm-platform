@@ -184,12 +184,16 @@ Every moment of a run on your machine (a question, an ask, a pull request, a fai
 coderhelm uninstall
 ```
 
-(`coderhelm remove` stops running one repository on this machine; on its own it names this command.) The machine stops taking tickets, and the runner deletes its repository copies and CoderHelm's Claude folder.
+(`coderhelm remove` stops running one repository on this machine; on its own it names this command.) The machine stops taking tickets, and the runner deletes its repository copies and CoderHelm's Claude folder. CoderHelm marks the machine removed at once, and any run it held goes to the cloud. If CoderHelm can't be reached right then (the runner tries a few times), it treats a machine it hasn't heard from in 7 days as gone on its own; there is nothing for you to do.
 
 If the machine is lost, remove it from your page in CoderHelm (or ask an admin to, from the list of runners). That ends its access at once. If it ever connects again, the runner deletes everything CoderHelm put on it.
 
 ## Updates
 
 The runner updates itself between runs, from CoderHelm's signed GitHub releases only, and checks each update the way the install script does. It never moves to an older version.
+
+An update always goes into `~/.coderhelm/bin/coderhelm`, the runner the background service runs, whichever `coderhelm` you typed. `coderhelm update` also replaces any other copy of the runner on your PATH (a file of its own, not a link) with a link to that one, or says plainly which copy it couldn't change. `coderhelm status` and `coderhelm doctor` say when there are two different copies on the Mac. If the installed runner is ever older than the newest version this Mac ran, `coderhelm update` fetches and checks that version again rather than saying it is up to date.
+
+When a new version finds the background service written by a runner before 0.1.10 (background priority), it writes it again and has launchd reload it from a one-off job of its own, so the reload is never stopped halfway. The new daemon reports within seconds of starting (`coderhelm status` says it is starting until its first checks finish), and nothing needs a `coderhelm fix`.
 
 More on how all this is protected: [Local runs security](security.md).

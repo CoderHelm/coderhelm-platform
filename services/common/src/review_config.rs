@@ -6,13 +6,21 @@
 //! The reviewer route and Setup both use them, so a value Setup writes goes
 //! through exactly the checks the page's save does.
 //!
+//! Each save records which values someone chose (`chosen`, with who and
+//! when) and marks the item with [`DEFAULTS_VERSION`]. A value nobody chose
+//! follows CoderHelm's current default ([`FOLLOWS_DEFAULT`]), so a default
+//! that changes reaches every repo where nobody picked otherwise. Items saved
+//! before choices were recorded wrote every field, chosen or not: there a
+//! value counts as chosen only when it differs from the default of its time.
+//!
 //! The item also holds the reminder webhooks and the release notes email
 //! secret. [`build`] carries the secret over from the item before the save;
 //! the webhooks are written by the caller (`notify::store::save_attrs`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use aws_sdk_dynamodb::types::AttributeValue;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub type Item = HashMap<String, AttributeValue>;
@@ -134,7 +142,7 @@ fn item_num(item: &Item, k: &str, d: u64) -> u64 {
 /// The settings as the page shows them, defaults applied so the form is
 /// always whole and safe. Secrets are never in it: the email webhook secret
 /// shows only whether it is set, the reminder webhooks only a hint.
-pub fn view(item: &Item) -> Value {
+fn view_raw(item: &Item) -> Value {
     let log_groups: Vec<String> = item
         .get("health_log_groups")
         .and_then(|v| v.as_l().ok())
@@ -146,10 +154,10 @@ pub fn view(item: &Item) -> Value {
         "trigger": Trigger::of(item).as_str(),
         "killed": item_bool(item, "killed", false),
         "instructions": item_str(item, "instructions", ""),
-        "auto_merge": item_bool(item, "auto_merge", false),
+        "auto_merge": item_bool(item, "auto_merge", now_default("auto_merge")),
         "merge_method": item_str(item, "merge_method", "squash"),
         "require_human_approval": item_bool(item, "require_human_approval", true),
-        "retarget_stacked": item_bool(item, "retarget_stacked", false),
+        "retarget_stacked": item_bool(item, "retarget_stacked", now_default("retarget_stacked")),
         "auto_tag": item_bool(item, "auto_tag", false),
         "tag_mode": item_str(item, "tag_mode", "semver"),
         "tag_prefix": item_str(item, "tag_prefix", "v"),
@@ -174,12 +182,217 @@ pub fn view(item: &Item) -> Value {
         "deploy_label": item_str(item, "deploy_label", ""),
         "deploy_workflows": item_str(item, "deploy_workflows", ""),
         "health_log_groups": log_groups,
-        "reminders_enabled": item_bool(item, "reminders_enabled", false),
+        "reminders_enabled": item_bool(item, "reminders_enabled", now_default("reminders_enabled")),
         // Where reminders and release notes failures post. Shown only as a
         // hint: a webhook posts as the team.
         "webhooks": crate::notify::store::view(item),
         "reminder_cooldown_hours": item_num(item, "reminder_cooldown_hours", 4),
     })
+}
+
+/// The item's defaults version once choices are recorded per value.
+pub const DEFAULTS_VERSION: u64 = 2;
+
+/// Settings whose value follows CoderHelm's current default until someone
+/// chooses one: (field, the default before choices were recorded, now).
+///
+/// - `auto_merge`: CoderHelm merges once the repo's own rules are met (the
+///   approvals the branch requires and every check green); it never
+///   bypasses branch protection, and waits for a person where the repo
+///   needs one (`worker::passes::await_merge`).
+/// - `reminders_enabled`: reminders post only to a chat channel connected
+///   for the repo; with none, nothing is sent.
+/// - `retarget_stacked`: when a person's pull request merges, the open pull
+///   requests stacked on its branch move to its base instead of being left
+///   on a merged branch.
+pub const FOLLOWS_DEFAULT: &[(&str, bool, bool)] = &[
+    ("auto_merge", false, true),
+    ("reminders_enabled", false, true),
+    ("retarget_stacked", false, true),
+];
+
+fn now_default(field: &str) -> bool {
+    FOLLOWS_DEFAULT
+        .iter()
+        .find(|(f, _, _)| *f == field)
+        .is_some_and(|(_, _, now)| *now)
+}
+
+/// Fields that are not a setting someone picks: the kill switch (its own
+/// control), the derived ones, and the stored webhooks.
+const NOT_TRACKED: &[&str] = &[
+    "killed",
+    "webhooks",
+    "release_notes_email_webhook_secret_set",
+    "chosen",
+];
+
+/// How a value came to be chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum How {
+    /// A person saved it on the settings page.
+    Person,
+    /// A Setup run wrote it (its own record says whether a person picked it).
+    Setup,
+    /// Saved before choices were recorded, different from the default of
+    /// that time: someone set it, and nobody recorded who.
+    Earlier,
+}
+
+/// One chosen value: who and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chosen {
+    #[serde(default)]
+    pub by: String,
+    #[serde(default)]
+    pub at: String,
+    pub how: How,
+}
+
+/// Who a save is from.
+#[derive(Debug, Clone, Copy)]
+pub struct Who<'a> {
+    pub by: &'a str,
+    pub how: How,
+    /// The one value this save is for (a Setup write): recorded as chosen
+    /// even when it equals what was there.
+    pub field: Option<&'a str>,
+}
+
+fn recorded(item: &Item) -> bool {
+    item.get("defaults")
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse::<u64>().ok())
+        .is_some_and(|n| n >= DEFAULTS_VERSION)
+}
+
+/// The defaults of the time before choices were recorded.
+fn legacy_defaults() -> Value {
+    let mut d = view_raw(&Item::new());
+    for (f, before, _) in FOLLOWS_DEFAULT {
+        d[*f] = json!(before);
+    }
+    d
+}
+
+/// The values someone chose in this item, by field.
+pub fn choices(item: &Item) -> BTreeMap<String, Chosen> {
+    if recorded(item) {
+        return item
+            .get("chosen")
+            .and_then(|v| v.as_s().ok())
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+    }
+    // Saved whole before choices were recorded: a field counts only when it
+    // differs from the default of its time.
+    let raw = view_raw(item);
+    let before = legacy_defaults();
+    let at = item_str(item, "updated_at", "");
+    let mut out = BTreeMap::new();
+    if let Some(o) = raw.as_object() {
+        for (k, v) in o {
+            if NOT_TRACKED.contains(&k.as_str()) || !item.contains_key(k) {
+                continue;
+            }
+            if *v != before[k] {
+                out.insert(
+                    k.clone(),
+                    Chosen {
+                        by: String::new(),
+                        at: at.clone(),
+                        how: How::Earlier,
+                    },
+                );
+            }
+        }
+    }
+    out
+}
+
+/// The settings as the page shows them, defaults applied so the form is
+/// always whole and safe. Secrets are never in it: the email webhook secret
+/// shows only whether it is set, the reminder webhooks only a hint. A value
+/// nobody chose reads CoderHelm's current default; `chosen` says who chose
+/// the others, and when.
+pub fn view(item: &Item) -> Value {
+    let mut v = view_raw(item);
+    let ch = choices(item);
+    for (f, _, now) in FOLLOWS_DEFAULT {
+        if !ch.contains_key(*f) {
+            v[*f] = json!(now);
+        }
+    }
+    v["chosen"] = json!(ch);
+    v
+}
+
+/// Records, in a freshly built `item`, which values the save chose: each
+/// value that differs from what the page showed before (`prior`'s view) is
+/// chosen by `who` now; an earlier choice of an unchanged value is kept.
+fn record_choices(item: &mut Item, prior: Option<&Item>, who: Who<'_>, now: &str) {
+    let empty = Item::new();
+    let before = view(prior.unwrap_or(&empty));
+    let mut ch = prior.map(choices).unwrap_or_default();
+    let after = view_raw(item);
+    if let Some(o) = after.as_object() {
+        for (k, v) in o {
+            if NOT_TRACKED.contains(&k.as_str()) {
+                continue;
+            }
+            if *v != before[k] || who.field == Some(k.as_str()) {
+                ch.insert(
+                    k.clone(),
+                    Chosen {
+                        by: who.by.to_string(),
+                        at: now.to_string(),
+                        how: who.how,
+                    },
+                );
+            }
+        }
+    }
+    item.insert(
+        "defaults".to_string(),
+        AttributeValue::N(DEFAULTS_VERSION.to_string()),
+    );
+    item.insert(
+        "chosen".to_string(),
+        AttributeValue::S(serde_json::to_string(&ch).unwrap_or_else(|_| "{}".into())),
+    );
+}
+
+/// Takes `field` back to "nobody chose it" (an undo of a value that was
+/// never set): its stored value and its choice both go.
+pub fn forget(item: &mut Item, field: &str) {
+    item.remove(field);
+    if recorded(item) {
+        let mut ch = choices(item);
+        ch.remove(field);
+        item.insert(
+            "chosen".to_string(),
+            AttributeValue::S(serde_json::to_string(&ch).unwrap_or_else(|_| "{}".into())),
+        );
+    }
+}
+
+/// Whether CoderHelm merges approved pull requests in this repo by itself
+/// (`auto_merge`, chosen or the current default).
+pub fn auto_merge(item: Option<&Item>) -> bool {
+    let empty = Item::new();
+    view(item.unwrap_or(&empty))["auto_merge"]
+        .as_bool()
+        .unwrap_or(false)
+}
+
+/// Whether review reminders are on (`reminders_enabled`, chosen or the
+/// current default). They post only where a channel is connected.
+pub fn reminders_on(item: Option<&Item>) -> bool {
+    let empty = Item::new();
+    view(item.unwrap_or(&empty))["reminders_enabled"]
+        .as_bool()
+        .unwrap_or(false)
 }
 
 fn s(v: &str) -> AttributeValue {
@@ -196,6 +409,7 @@ pub fn build(
     body: &Value,
     prior: Option<&Item>,
     now: &str,
+    who: Who<'_>,
 ) -> Result<Item, Reject> {
     let instructions = body["instructions"].as_str().unwrap_or("");
     if instructions.len() > MAX_INSTRUCTIONS {
@@ -297,13 +511,16 @@ pub fn build(
     );
     put("killed", flag("killed", false));
     put("instructions", s(instructions));
-    put("auto_merge", flag("auto_merge", false));
+    put("auto_merge", flag("auto_merge", now_default("auto_merge")));
     put("merge_method", s(merge_method));
     put(
         "require_human_approval",
         flag("require_human_approval", true),
     );
-    put("retarget_stacked", flag("retarget_stacked", false));
+    put(
+        "retarget_stacked",
+        flag("retarget_stacked", now_default("retarget_stacked")),
+    );
     put("auto_tag", flag("auto_tag", false));
     put("tag_mode", s(tag_mode));
     put("tag_prefix", s(tag_prefix));
@@ -343,7 +560,10 @@ pub fn build(
         "release_notes_instructions",
         s(&bounded("release_notes_instructions", 5_000)),
     );
-    put("reminders_enabled", flag("reminders_enabled", false));
+    put(
+        "reminders_enabled",
+        flag("reminders_enabled", now_default("reminders_enabled")),
+    );
     put(
         "reminder_cooldown_hours",
         AttributeValue::N(reminder_cooldown_hours.to_string()),
@@ -371,12 +591,19 @@ pub fn build(
     if let Some(v) = prior.and_then(|it| it.get("graph_enabled")) {
         item.insert("graph_enabled".to_string(), v.clone());
     }
+    record_choices(&mut item, prior, who, now);
     Ok(item)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const W: Who<'static> = Who {
+        by: "dana@fernway.test",
+        how: How::Person,
+        field: None,
+    };
 
     #[test]
     fn a_saved_form_reads_back_the_same() {
@@ -388,7 +615,7 @@ mod tests {
             "reminders_enabled": true, "reminder_cooldown_hours": 12,
             "health_log_groups": ["/aws/lambda/x"],
         });
-        let item = build("T", "o/r", &body, None, "now").unwrap();
+        let item = build("T", "o/r", &body, None, "now", W).unwrap();
         let v = view(&item);
         for k in [
             "enabled",
@@ -409,7 +636,7 @@ mod tests {
             assert_eq!(v[k], body[k], "{k}");
         }
         // A save of the page's own view changes nothing.
-        let again = build("T", "o/r", &v, Some(&item), "now").unwrap();
+        let again = build("T", "o/r", &v, Some(&item), "now", W).unwrap();
         assert_eq!(again, item);
     }
 
@@ -422,6 +649,7 @@ mod tests {
                      "reminder_cooldown_hours": 0}),
             None,
             "now",
+            W,
         )
         .unwrap();
         let v = view(&item);
@@ -432,7 +660,7 @@ mod tests {
         assert_eq!(v["reminder_cooldown_hours"], 1);
         let long = "x".repeat(MAX_INSTRUCTIONS + 1);
         assert_eq!(
-            build("T", "o/r", &json!({ "instructions": long }), None, "now"),
+            build("T", "o/r", &json!({ "instructions": long }), None, "now", W),
             Err(Reject::TooLarge)
         );
         assert!(matches!(
@@ -441,7 +669,8 @@ mod tests {
                 "o/r",
                 &json!({"release_notes_email_webhook_url": "http://x"}),
                 None,
-                "now"
+                "now",
+                W
             ),
             Err(Reject::Bad(_))
         ));
@@ -452,7 +681,7 @@ mod tests {
         let mut prior = Item::new();
         prior.insert("release_notes_email_webhook_secret".into(), s("shh"));
         prior.insert("graph_enabled".into(), AttributeValue::Bool(false));
-        let kept = build("T", "o/r", &json!({}), Some(&prior), "now").unwrap();
+        let kept = build("T", "o/r", &json!({}), Some(&prior), "now", W).unwrap();
         assert_eq!(kept["release_notes_email_webhook_secret"], s("shh"));
         assert_eq!(kept["graph_enabled"], AttributeValue::Bool(false));
         assert_eq!(view(&kept)["release_notes_email_webhook_secret_set"], true);
@@ -462,6 +691,7 @@ mod tests {
             &json!({"release_notes_email_webhook_secret_clear": true}),
             Some(&prior),
             "now",
+            W,
         )
         .unwrap();
         assert_eq!(cleared["release_notes_email_webhook_secret"], s(""));
@@ -478,11 +708,11 @@ mod tests {
             ("always", "label"),
             ("", "label"),
         ] {
-            let item = build("T", "o/r", &json!({ "trigger": sent }), None, "now").unwrap();
+            let item = build("T", "o/r", &json!({ "trigger": sent }), None, "now", W).unwrap();
             assert_eq!(view(&item)["trigger"], kept, "{sent}");
             assert_eq!(Trigger::of(&item).as_str(), kept);
         }
-        let item = build("T", "o/r", &json!({}), None, "now").unwrap();
+        let item = build("T", "o/r", &json!({}), None, "now", W).unwrap();
         assert_eq!(view(&item)["trigger"], "label");
     }
 
@@ -514,5 +744,94 @@ mod tests {
                 assert!(!asks_review(t, other, false, true, false), "{other}");
             }
         }
+    }
+
+    /// An item saved whole before choices were recorded, as the page wrote
+    /// it: every field, chosen or not.
+    fn legacy(over: &[(&str, AttributeValue)]) -> Item {
+        let mut it = Item::new();
+        for (k, v) in [
+            ("enabled", AttributeValue::Bool(true)),
+            ("auto_merge", AttributeValue::Bool(false)),
+            ("require_human_approval", AttributeValue::Bool(true)),
+            ("reminders_enabled", AttributeValue::Bool(false)),
+            ("retarget_stacked", AttributeValue::Bool(false)),
+            ("verify_tests", AttributeValue::Bool(false)),
+            ("label", s(DEFAULT_LABEL)),
+            ("updated_at", s("2026-12-10T17:37:09Z")),
+        ] {
+            it.insert(k.into(), v);
+        }
+        for (k, v) in over {
+            it.insert((*k).into(), v.clone());
+        }
+        it
+    }
+
+    #[test]
+    fn untouched_values_follow_the_new_defaults_and_choices_are_kept() {
+        // Saved whole before: an old default is not a choice, so auto-merge,
+        // reminders and stacked retargeting read on; nothing counts as chosen
+        // but the reviewer switch, which differs from its old default.
+        let old = legacy(&[]);
+        let v = view(&old);
+        assert_eq!(v["auto_merge"], true);
+        assert_eq!(v["reminders_enabled"], true);
+        assert_eq!(v["retarget_stacked"], true);
+        assert_eq!(v["require_human_approval"], true);
+        let ch = choices(&old);
+        assert_eq!(ch.keys().collect::<Vec<_>>(), vec!["enabled"]);
+        assert_eq!(ch["enabled"].how, How::Earlier);
+        assert_eq!(ch["enabled"].at, "2026-12-10T17:37:09Z");
+        assert!(auto_merge(Some(&old)));
+        assert!(auto_merge(None));
+        // A value that differs from the old default was set by someone: kept.
+        let on = legacy(&[("reminders_enabled", AttributeValue::Bool(true))]);
+        assert!(choices(&on).contains_key("reminders_enabled"));
+
+        // A person turns auto-merge off: kept, with who and when, and only
+        // that value (and none the form merely carried) counts as chosen.
+        let mut body = view(&old);
+        body["auto_merge"] = json!(false);
+        let saved = build("T", "o/r", &body, Some(&old), "2026-12-21T10:00:00Z", W).unwrap();
+        let v = view(&saved);
+        assert_eq!(v["auto_merge"], false);
+        assert_eq!(v["reminders_enabled"], true);
+        let ch = choices(&saved);
+        assert_eq!(ch["auto_merge"].by, "dana@fernway.test");
+        assert_eq!(ch["auto_merge"].how, How::Person);
+        assert_eq!(ch["auto_merge"].at, "2026-12-21T10:00:00Z");
+        assert!(!ch.contains_key("reminders_enabled"));
+        assert!(!ch.contains_key("require_human_approval"));
+        assert_eq!(ch["enabled"].how, How::Earlier);
+        assert!(!auto_merge(Some(&saved)));
+
+        // Saving the page again as it reads changes no choice.
+        let again = build(
+            "T",
+            "o/r",
+            &view(&saved),
+            Some(&saved),
+            "2026-12-22T10:00:00Z",
+            W,
+        )
+        .unwrap();
+        assert_eq!(choices(&again), choices(&saved));
+    }
+
+    #[test]
+    fn a_setup_write_is_recorded_as_setup() {
+        let who = Who {
+            by: "automatic",
+            how: How::Setup,
+            field: None,
+        };
+        let mut body = view(&Item::new());
+        body["verify_tests"] = json!(true);
+        let item = build("T", "o/r", &body, None, "now", who).unwrap();
+        let ch = choices(&item);
+        assert_eq!(ch["verify_tests"].how, How::Setup);
+        assert_eq!(ch.len(), 1);
+        assert_eq!(view(&item)["auto_merge"], true);
     }
 }

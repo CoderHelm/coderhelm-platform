@@ -437,17 +437,20 @@ pub async fn run(
             &msg.repo_name,
         )
         .await;
-        Some(
-            crate::clients::sandbox::SandboxClient::new(
-                &state.codebuild,
-                &state.s3,
-                &state.logs,
-                &state.config.sandbox_bucket_name,
-                &state.config.sandbox_project_name,
-            )
-            .with_egress(crate::agent::policy::sandbox_egress(state, &msg.team_id).await)
-            .with_test_env(test_env.clone()),
+        let sb = crate::clients::sandbox::SandboxClient::new(
+            &state.codebuild,
+            &state.s3,
+            &state.logs,
+            &state.config.sandbox_bucket_name,
+            &state.config.sandbox_project_name,
         )
+        .with_egress(crate::agent::policy::sandbox_egress(state, &msg.team_id).await)
+        .with_test_env(test_env.clone());
+        // A check build stopped while it waited is said on the run page.
+        Some(match run_id {
+            Some(r) => sb.with_run_page(state, &msg.team_id, r),
+            None => sb,
+        })
     } else {
         None
     };
@@ -3784,7 +3787,7 @@ impl<'a> WriteToolExecutor<'a> {
                 &script,
                 self.node_version.as_deref(),
                 self.terraform_version.as_deref(),
-                self.deadline,
+                crate::clients::sandbox::step_deadline(self.deadline),
             )
             .await;
         let secs = started.elapsed().as_secs();
@@ -3815,7 +3818,11 @@ impl<'a> WriteToolExecutor<'a> {
                 if o.broken {
                     crate::clients::sandbox::NoResults::record(run_id, &o.reason);
                 }
-                note(LogOutcome::soft_fail("the sandbox gave no result"));
+                // A command stopped while it waited says on what.
+                note(LogOutcome::soft_fail(match &o.stall {
+                    Some(st) => st.headline(),
+                    None => "the sandbox gave no result".to_string(),
+                }));
                 Ok(json!(format!("The command gave no result: {}", o.output)))
             }
             Err(e) => {
@@ -4049,7 +4056,7 @@ impl<'a> WriteToolExecutor<'a> {
                 &effective_cmd,
                 self.node_version.as_deref(),
                 self.terraform_version.as_deref(),
-                self.deadline,
+                crate::clients::sandbox::step_deadline(self.deadline),
             )
             .await
         {
@@ -4247,7 +4254,7 @@ impl<'a> WriteToolExecutor<'a> {
                 &super::checks::script(steps),
                 self.node_version.as_deref(),
                 self.terraform_version.as_deref(),
-                self.deadline,
+                crate::clients::sandbox::step_deadline(self.deadline),
             )
             .await?;
         if !o.ran {
