@@ -63,14 +63,11 @@ pub async fn members(state: &AppState, team: &str) -> Vec<(Member, String, Strin
             continue;
         }
         let email = g("email");
-        let name = [g("name"), g("display_name")]
-            .into_iter()
-            .find(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| email.split('@').next().unwrap_or("").to_string());
+        let login = g("github_login");
+        let name = member_name(&g("name"), &g("display_name"), &email, &login);
         let role = Some(g("role"))
             .filter(|r| !r.is_empty())
             .unwrap_or_else(|| "member".into());
-        let login = g("github_login");
         out.push((
             Member {
                 id: g("sk"),
@@ -86,6 +83,20 @@ pub async fn members(state: &AppState, team: &str) -> Vec<(Member, String, Strin
     out
 }
 
+/// The words a member goes by in the picker and on items: their name, else
+/// their display name, their email, their GitHub login, never nothing. A
+/// member who signed in with GitHub alone has no name or email on their
+/// record; an empty name reads as a blank row and matches every other
+/// nameless member (and "nobody").
+pub fn member_name(name: &str, display_name: &str, email: &str, login: &str) -> String {
+    [name, display_name, email, login]
+        .into_iter()
+        .map(str::trim)
+        .find(|v| !v.is_empty())
+        .unwrap_or("A teammate without a name")
+        .to_string()
+}
+
 /// One person in the picker.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Person {
@@ -95,6 +106,14 @@ pub struct Person {
     /// Name.
     #[schema(example = json!("Dana Ortiz"))]
     pub name: String,
+    /// Their email, when their record has one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("dana@fernway.example"))]
+    pub email: String,
+    /// Their GitHub login, when they linked GitHub.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schema(example = json!("dana-ortiz"))]
+    pub login: String,
     /// GitHub is linked: CoderHelm can run on their machine.
     #[schema(example = json!(true))]
     pub github_linked: bool,
@@ -105,9 +124,12 @@ pub struct Person {
     /// The machine is online now.
     #[schema(example = json!(true))]
     pub machine_online: bool,
-    /// Open voyage items they answer for, across running voyages.
+    /// Open voyage items they answer for, across running voyages. Left out
+    /// when the team's voyages couldn't be read: no count is better than a
+    /// made-up zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(example = json!(3))]
-    pub open: u32,
+    pub open: Option<u32>,
     /// They accept voyage items others give them without being asked.
     #[schema(example = json!(false))]
     pub accepts_without_asking: bool,
@@ -137,13 +159,13 @@ pub fn middle(loads: &[u32]) -> u32 {
 pub fn people_of(
     members: &[(Member, String, String)],
     machines: &[(String, String, bool)],
-    load: &BTreeMap<String, u32>,
+    load: Option<&BTreeMap<String, u32>>,
     accepts: &BTreeMap<String, bool>,
     me: &str,
 ) -> Vec<Person> {
     members
         .iter()
-        .map(|(m, _, _)| {
+        .map(|(m, email, login)| {
             let mine: Vec<&(String, String, bool)> =
                 machines.iter().filter(|(p, _, _)| p == &m.id).collect();
             let online = mine.iter().find(|(_, _, on)| *on);
@@ -161,10 +183,12 @@ pub fn people_of(
             Person {
                 id: m.id.clone(),
                 name: m.name.clone(),
+                email: email.clone(),
+                login: login.clone(),
                 github_linked: m.github_linked,
                 machine: any.map(|(_, l, _)| l.clone()).unwrap_or_default(),
                 machine_online: online.is_some(),
-                open: load.get(&m.id).copied().unwrap_or(0),
+                open: load.map(|l| l.get(&m.id).copied().unwrap_or(0)),
                 accepts_without_asking: accepts.get(&m.id).copied().unwrap_or(false),
                 can_be_given: can,
                 note,
@@ -193,14 +217,22 @@ pub async fn people(state: &Arc<AppState>, claims: &Claims) -> Res<People> {
         super::run::pm::machines(state, team, t),
         store::list(&st, team)
     );
+    // The counts only when every voyage was read: a voyage that wasn't
+    // would make someone's count too low.
     let mut full = Vec::new();
+    let mut read_all = list.is_ok();
     for v in list.unwrap_or_default() {
-        if let Ok(Some(f)) = store::load(&st, team, &v.id).await {
-            full.push(f);
+        match store::load(&st, team, &v.id).await {
+            Ok(Some(f)) => full.push(f),
+            Ok(None) => {}
+            Err(e) => {
+                warn!(team, voyage = %v.id, error = %e, "Voyage people: voyage not read");
+                read_all = false;
+            }
         }
     }
     let refs: Vec<&Voyage> = full.iter().collect();
-    let load = va::load_by_person(&refs);
+    let load = read_all.then(|| va::load_by_person(&refs));
     let tables = crate::routes::local_runs::tables(state);
     let mut accepts = BTreeMap::new();
     for (m, _, _) in &ms {
@@ -212,11 +244,17 @@ pub async fn people(state: &Arc<AppState>, claims: &Claims) -> Res<People> {
         .into_iter()
         .map(|m| (m.person_id, m.label, m.online))
         .collect();
-    let people = people_of(&ms, &machines, &load, &accepts, &user_id(&claims.sub));
+    let people = people_of(
+        &ms,
+        &machines,
+        load.as_ref(),
+        &accepts,
+        &user_id(&claims.sub),
+    );
     let loads: Vec<u32> = people
         .iter()
         .filter(|p| p.can_be_given)
-        .map(|p| p.open)
+        .filter_map(|p| p.open)
         .collect();
     Ok(Json(People {
         middle: middle(&loads),
@@ -408,7 +446,7 @@ mod tests {
         ];
         let machines = vec![("USER#dana".into(), "Dana's MacBook".into(), true)];
         let load = BTreeMap::from([("USER#dana".to_string(), 3), ("USER#sam".to_string(), 1)]);
-        let p = people_of(&ms, &machines, &load, &BTreeMap::new(), "USER#sam");
+        let p = people_of(&ms, &machines, Some(&load), &BTreeMap::new(), "USER#sam");
         assert_eq!(p[0].machine, "Dana's MacBook");
         assert!(p[0].machine_online && p[0].note.is_empty());
         assert_eq!(
@@ -419,5 +457,52 @@ mod tests {
         assert_eq!(p[3].note, "No machine set up");
         assert!(p[3].you);
         assert_eq!(middle(&[3, 0, 1]), 1);
+    }
+
+    #[test]
+    fn every_member_has_words_to_be_picked_by() {
+        assert_eq!(
+            member_name("Dana Ortiz", "", "dana@fernway.example", "dana-ortiz"),
+            "Dana Ortiz"
+        );
+        assert_eq!(
+            member_name(" ", "Dana O.", "dana@fernway.example", ""),
+            "Dana O."
+        );
+        assert_eq!(
+            member_name("", "", "leo@fernway.example", "leo-park"),
+            "leo@fernway.example"
+        );
+        assert_eq!(member_name("", "", "", "sam-dev"), "sam-dev");
+        assert_eq!(member_name("", "", "", ""), "A teammate without a name");
+    }
+
+    #[test]
+    fn the_picker_carries_email_and_login_and_a_count_only_when_read() {
+        let ms = vec![(
+            Member {
+                id: "USER#4242".into(),
+                name: member_name("", "", "", "sam-dev"),
+                role_level: 1,
+                github_linked: true,
+            },
+            String::new(),
+            "sam-dev".to_string(),
+        )];
+        let unread = people_of(&ms, &[], None, &BTreeMap::new(), "USER#dana");
+        assert_eq!(unread[0].name, "sam-dev");
+        assert_eq!(unread[0].login, "sam-dev");
+        assert_eq!(unread[0].open, None);
+        let json = serde_json::to_value(&unread[0]).unwrap();
+        assert!(json.get("open").is_none(), "no made-up zero: {json}");
+        assert!(json.get("email").is_none());
+        let read = people_of(
+            &ms,
+            &[],
+            Some(&BTreeMap::new()),
+            &BTreeMap::new(),
+            "USER#dana",
+        );
+        assert_eq!(read[0].open, Some(0));
     }
 }

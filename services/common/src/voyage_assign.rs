@@ -175,7 +175,10 @@ pub fn assign(
     let before_name = it.assignee.clone();
     let same_person = match to {
         Some(m) => {
-            m.id == before_id || (before_id.is_empty() && m.name.eq_ignore_ascii_case(&before_name))
+            m.id == before_id
+                || (before_id.is_empty()
+                    && !before_name.trim().is_empty()
+                    && m.name.eq_ignore_ascii_case(before_name.trim()))
         }
         None => before_name.is_empty() && before_id.is_empty(),
     };

@@ -334,3 +334,20 @@ fn the_owner_changes_only_by_someone_who_may_and_to_a_member() {
         .unwrap_err()
         .contains("finished"));
 }
+
+#[test]
+fn a_member_with_no_words_is_still_someone_new_on_an_item_nobody_has() {
+    // An item nobody has, and a member whose record had no name: the empty
+    // names must not read as "the same person", or the pick saves nothing.
+    let mut it = item("2.2");
+    let nameless = Member {
+        id: "USER#4242".into(),
+        name: String::new(),
+        role_level: 1,
+        github_linked: true,
+    };
+    let a = assign(&mut it, Some(&nameless), None, &priya(), NOW).unwrap();
+    assert_eq!(it.assignee_id, "USER#4242");
+    assert!(a.asks);
+    assert_eq!(a.moved_from, None);
+}

@@ -312,13 +312,16 @@ pub async fn push_assignees_with(
     for it in items {
         let Some(t) = &it.ticket else { continue };
         let who = it.assignee.clone();
+        // Someone has it when they have an id or a name: a member's id
+        // with no words is still someone, never "clear the assignee".
+        let someone = !it.assignee_id.is_empty() || !it.assignee.trim().is_empty();
         if t.tracker == "github" {
             let Some(gh) = &ctx.github else { continue };
             let Some((repo, n)) = common::voyage::parse_github_key(&t.key) else {
                 continue;
             };
             let login = logins.get(&it.assignee_id).map(String::as_str);
-            if !it.assignee.is_empty() && login.is_none() {
+            if someone && login.is_none() {
                 notes.push(format!(
                     "{who} hasn't linked GitHub, so {} keeps its GitHub assignee.",
                     t.key
@@ -339,7 +342,7 @@ pub async fn push_assignees_with(
         } else {
             let Some(j) = &ctx.jira else { continue };
             let account = accounts.get(&it.assignee_id).cloned().flatten();
-            if !it.assignee.is_empty() && account.is_none() {
+            if someone && account.is_none() {
                 notes.push(format!(
                     "{who}'s Jira account isn't linked, so {} keeps its Jira assignee.",
                     t.key
