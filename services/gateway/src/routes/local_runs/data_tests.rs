@@ -175,7 +175,17 @@ async fn claimed(state: &Arc<AppState>, f: &fake_aws::Fake) -> token::RunClaims 
 
 async fn rpc(state: &Arc<AppState>, c: &token::RunClaims, body: Value) -> (StatusCode, Value) {
     let api = McpApi(axum::Router::new());
-    read(super::mcp::post(state, &api, c.clone(), &axum::http::HeaderMap::new(), body.to_string().as_bytes()).await).await
+    read(
+        super::mcp::post(
+            state,
+            &api,
+            c.clone(),
+            &axum::http::HeaderMap::new(),
+            body.to_string().as_bytes(),
+        )
+        .await,
+    )
+    .await
 }
 
 async fn call(state: &Arc<AppState>, c: &token::RunClaims, name: &str, args: Value) -> Value {

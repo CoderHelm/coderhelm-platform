@@ -8,12 +8,12 @@
 use super::protocol::{self, check, decode_header_value, Era, Message};
 use crate::fake_aws;
 use crate::mcp_oauth::{self, OAuthStore, StoredGrant, READ_SCOPE};
+use axum::response::IntoResponse;
 use axum::{
     body::Body,
     http::{header, HeaderMap, Method, Request, StatusCode},
     Router,
 };
-use axum::response::IntoResponse;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use tower::ServiceExt;
@@ -61,13 +61,29 @@ async fn refusal(h: &HeaderMap, body: &Value) -> (StatusCode, Value) {
 
 #[test]
 fn a_modern_request_with_matching_headers_is_served_as_2026_07_28() {
-    let (h, b) = modern("tools/call", json!({ "name": "list_runs", "arguments": {} }));
+    let (h, b) = modern(
+        "tools/call",
+        json!({ "name": "list_runs", "arguments": {} }),
+    );
     let c = checked(&h, &b).unwrap();
     assert_eq!(c.era, Era::Modern(MODERN));
     assert_eq!(c.method, "tools/call");
     let (h, b) = modern("server/discover", json!({}));
     assert_eq!(checked(&h, &b).unwrap().era, Era::Modern(MODERN));
 }
+
+#[test]
+fn the_versions_spoken_here_are_the_modern_then_the_legacy_ones() {
+    let both: Vec<&str> = protocol::MODERN_VERSIONS
+        .iter()
+        .chain(protocol::LEGACY_VERSIONS)
+        .copied()
+        .collect();
+    assert_eq!(protocol::supported_versions(), both);
+}
+
+/// Edits a modern request's headers or body.
+type Edit = Box<dyn Fn(&mut HeaderMap, &mut Value)>;
 
 #[test]
 fn legacy_requests_are_served_as_before() {
@@ -127,7 +143,7 @@ async fn an_unsupported_version_names_the_versions_spoken_here() {
 
 #[tokio::test]
 async fn headers_that_differ_from_the_body_are_a_header_mismatch() {
-    let cases: Vec<(&str, Box<dyn Fn(&mut HeaderMap, &mut Value)>)> = vec![
+    let cases: Vec<(&str, Edit)> = vec![
         (
             "version header differs",
             Box::new(|h, _| {
@@ -181,7 +197,10 @@ async fn headers_that_differ_from_the_body_are_a_header_mismatch() {
         ),
     ];
     for (what, edit) in cases {
-        let (mut h, mut b) = modern("tools/call", json!({ "name": "list_runs", "arguments": {} }));
+        let (mut h, mut b) = modern(
+            "tools/call",
+            json!({ "name": "list_runs", "arguments": {} }),
+        );
         edit(&mut h, &mut b);
         let (status, v) = refusal(&h, &b).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{what}");
@@ -204,8 +223,14 @@ async fn a_name_header_in_base64_is_decoded_before_it_is_compared() {
         decode_header_value("=?base64?SGVsbG8sIOS4lueVjA==?=").as_deref(),
         Some("Hello, 世界")
     );
-    assert_eq!(decode_header_value("list_runs").as_deref(), Some("list_runs"));
-    let (mut h, b) = modern("tools/call", json!({ "name": "list_runs", "arguments": {} }));
+    assert_eq!(
+        decode_header_value("list_runs").as_deref(),
+        Some("list_runs")
+    );
+    let (mut h, b) = modern(
+        "tools/call",
+        json!({ "name": "list_runs", "arguments": {} }),
+    );
     h.insert("mcp-name", "=?base64?bGlzdF9ydW5z?=".parse().unwrap());
     assert_eq!(checked(&h, &b).unwrap().era, Era::Modern(MODERN));
 }
@@ -247,16 +272,18 @@ async fn ping_is_not_part_of_2026_07_28() {
 async fn a_modern_answer_carries_result_type_server_info_and_cache_hints() {
     let server = super::server_info();
     let ok = |result: Value| {
-        axum::Json(json!({ "jsonrpc": "2.0", "id": 1, "result": result }))
-            .into_response()
+        axum::Json(json!({ "jsonrpc": "2.0", "id": 1, "result": result })).into_response()
     };
     let read = |r: axum::response::Response| async move {
         let status = r.status();
-        let b = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        let b = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
         (status, serde_json::from_slice::<Value>(&b).unwrap())
     };
     let m = Era::Modern(MODERN);
-    let (_, v) = read(protocol::finish(m, "tools/list", &server, ok(json!({"tools": []}))).await).await;
+    let (_, v) =
+        read(protocol::finish(m, "tools/list", &server, ok(json!({"tools": []}))).await).await;
     assert_eq!(v["result"]["resultType"], "complete");
     assert_eq!(v["result"]["ttlMs"], protocol::CACHE_TTL_MS);
     assert_eq!(v["result"]["cacheScope"], "private");
@@ -264,16 +291,28 @@ async fn a_modern_answer_carries_result_type_server_info_and_cache_hints() {
         v["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
         "coderhelm"
     );
-    let (_, v) = read(protocol::finish(m, "tools/call", &server, ok(json!({"content": [], "isError": false}))).await).await;
+    let (_, v) = read(
+        protocol::finish(
+            m,
+            "tools/call",
+            &server,
+            ok(json!({"content": [], "isError": false})),
+        )
+        .await,
+    )
+    .await;
     assert_eq!(v["result"]["resultType"], "complete");
     assert!(v["result"].get("ttlMs").is_none());
     // A method this server lacks is 404 in 2026-07-28.
-    let missing = axum::Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"no"}}))
-        .into_response();
+    let missing =
+        axum::Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"no"}}))
+            .into_response();
     let (status, _) = read(protocol::finish(m, "resources/list", &server, missing).await).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     // A legacy answer is left as it was.
-    let (status, v) = read(protocol::finish(Era::Legacy, "tools/list", &server, ok(json!({"tools": []}))).await).await;
+    let (status, v) =
+        read(protocol::finish(Era::Legacy, "tools/list", &server, ok(json!({"tools": []}))).await)
+            .await;
     assert_eq!(status, StatusCode::OK);
     assert!(v["result"].get("resultType").is_none());
 }
@@ -320,7 +359,12 @@ pub(crate) async fn served() -> (fake_aws::Fake, Router, String) {
     (f, crate::build_app(state), token)
 }
 
-async fn send(app: &Router, token: &str, h: HeaderMap, body: &Value) -> (StatusCode, HeaderMap, Value) {
+async fn send(
+    app: &Router,
+    token: &str,
+    h: HeaderMap,
+    body: &Value,
+) -> (StatusCode, HeaderMap, Value) {
     let mut b = Request::builder()
         .method(Method::POST)
         .uri("/mcp")
@@ -337,7 +381,9 @@ async fn send(app: &Router, token: &str, h: HeaderMap, body: &Value) -> (StatusC
         .unwrap();
     let status = r.status();
     let headers = r.headers().clone();
-    let bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+    let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let v = if bytes.is_empty() {
         Value::Null
     } else {
@@ -369,7 +415,10 @@ async fn a_2026_07_28_client_discovers_lists_and_calls_with_no_handshake() {
     assert!(r["instructions"].as_str().unwrap().contains("CoderHelm"));
     assert_eq!(r["cacheScope"], "private");
     assert!(r["ttlMs"].as_u64().is_some());
-    assert_eq!(r["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "coderhelm");
+    assert_eq!(
+        r["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "coderhelm"
+    );
     assert!(r["_meta"]["io.modelcontextprotocol/serverInfo"]["version"].is_string());
 
     // tools/list: the connection's tools, with the 2026-07-28 fields.
@@ -382,7 +431,10 @@ async fn a_2026_07_28_client_discovers_lists_and_calls_with_no_handshake() {
     assert_eq!(v["result"]["cacheScope"], "private");
 
     // tools/call of a tool that doesn't exist: invalid params, as before.
-    let (h, b) = modern("tools/call", json!({ "name": "no_such_tool", "arguments": {} }));
+    let (h, b) = modern(
+        "tools/call",
+        json!({ "name": "no_such_tool", "arguments": {} }),
+    );
     let (status, _, v) = send(&app, &token, h, &b).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["error"]["code"], -32602);
@@ -430,15 +482,33 @@ async fn a_2025_11_25_client_initializes_and_lists_as_before() {
     let note = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
     let (status, _, _) = send(&app, &token, h.clone(), &note).await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    let (status, _, v) = send(&app, &token, h.clone(), &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).await;
+    let (status, _, v) = send(
+        &app,
+        &token,
+        h.clone(),
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert!(v["result"]["tools"].as_array().unwrap().len() > 10);
     assert!(v["result"].get("resultType").is_none());
-    let (status, _, v) = send(&app, &token, h.clone(), &json!({"jsonrpc":"2.0","id":2,"method":"ping"})).await;
+    let (status, _, v) = send(
+        &app,
+        &token,
+        h.clone(),
+        &json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["result"], json!({}));
     // A method this server lacks stays a 200 with -32601 for legacy clients.
-    let (status, _, v) = send(&app, &token, h, &json!({"jsonrpc":"2.0","id":3,"method":"prompts/list"})).await;
+    let (status, _, v) = send(
+        &app,
+        &token,
+        h,
+        &json!({"jsonrpc":"2.0","id":3,"method":"prompts/list"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["error"]["code"], -32601);
 }
@@ -480,7 +550,12 @@ async fn a_browser_client_may_send_the_2026_07_28_headers() {
         .to_str()
         .unwrap()
         .to_ascii_lowercase();
-    for h in ["mcp-protocol-version", "mcp-method", "mcp-name", "authorization"] {
+    for h in [
+        "mcp-protocol-version",
+        "mcp-method",
+        "mcp-name",
+        "authorization",
+    ] {
         assert!(allowed.contains(h), "{h} in {allowed}");
     }
 }

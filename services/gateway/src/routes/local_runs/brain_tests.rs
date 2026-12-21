@@ -85,7 +85,17 @@ async fn tool(
 ) -> (StatusCode, Value) {
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}});
     let api = McpApi(axum::Router::new());
-    read(super::mcp::post(state, &api, c.clone(), &axum::http::HeaderMap::new(), body.to_string().as_bytes()).await).await
+    read(
+        super::mcp::post(
+            state,
+            &api,
+            c.clone(),
+            &axum::http::HeaderMap::new(),
+            body.to_string().as_bytes(),
+        )
+        .await,
+    )
+    .await
 }
 
 fn text(v: &Value) -> String {

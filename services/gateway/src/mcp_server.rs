@@ -252,15 +252,13 @@ pub(crate) mod brain;
 pub(crate) mod learned;
 /// A question to CoderHelm's planner: `ask_planner`.
 pub(crate) mod planner;
+/// The revision a request speaks, and the checks and answer fields of
+/// revision 2026-07-28.
+pub(crate) mod protocol;
 /// What the plugin's skills call from a person's own session:
 /// `get_pr_review_brief`, `ci_repro_brief`, `send_evidence`,
 /// `person_review_note` and `takeover`.
 pub(crate) mod session;
-/// The revision a request speaks, and the checks and answer fields of
-/// revision 2026-07-28.
-pub(crate) mod protocol;
-#[cfg(test)]
-mod protocol_tests;
 /// Planning the sprint from Claude: `sprint_get`, `sprint_propose`,
 /// `sprint_apply`, `sprint_undo`.
 pub(crate) mod sprint;
@@ -3663,7 +3661,14 @@ fn refused(headers: &HeaderMap, status: StatusCode, reason: &str) {
     let client = header_for_log(headers, "user-agent");
     let method = header_for_log(headers, "mcp-method");
     let status = status.as_u16();
-    tracing::info!(reason, status, version, client, method, "MCP request refused");
+    tracing::info!(
+        reason,
+        status,
+        version,
+        client,
+        method,
+        "MCP request refused"
+    );
 }
 
 /// Reads a POST to `/mcp` and checks it against the revision it speaks
@@ -3800,7 +3805,7 @@ async fn dispatch(
                         return insufficient_scope(s);
                     }
                 }
-                return lookup_call(&state, &id, a, name, &args).await;
+                return lookup_call(state, &id, a, name, &args).await;
             }
             if crate::mcp_knowledge::is_tool(name) {
                 return match caller {
@@ -3809,7 +3814,7 @@ async fn dispatch(
                             return insufficient_scope(KNOWLEDGE_SCOPE);
                         }
                         let claims = match member_claims(
-                            &state,
+                            state,
                             &a.grant.team_id,
                             &a.grant.user_id,
                             &a.grant.email,
@@ -3829,19 +3834,19 @@ async fn dispatch(
                         let claims =
                             crate::routes::oidc_signin::mark_session(claims, &a.grant.proof());
                         if let Err(r) =
-                            crate::routes::sign_in::check_member_session(&state, &claims).await
+                            crate::routes::sign_in::check_member_session(state, &claims).await
                         {
                             return r;
                         }
                         let proof = a.grant.proof();
                         if let Err(r) = crate::routes::sign_in::check_session(
-                            &state, &claims, &proof, None, true,
+                            state, &claims, &proof, None, true,
                         )
                         .await
                         {
                             return r;
                         }
-                        let holder = roles::holder_for(&state, &claims).await;
+                        let holder = roles::holder_for(state, &claims).await;
                         let reader = crate::mcp_knowledge::Reader {
                             team_id: claims.team_id.clone(),
                             person: crate::routes::knowledge::person(&claims),
@@ -3854,11 +3859,11 @@ async fn dispatch(
                             role_name: &a.grant.client_name,
                             detail: crate::mcp_knowledge::audit_detail(name, &args),
                         };
-                        knowledge_call(&state, &id, &claims, entry, reader, name, &args).await
+                        knowledge_call(state, &id, &claims, entry, reader, name, &args).await
                     }
                     Caller::Key(k) => {
                         let claims = match member_claims(
-                            &state,
+                            state,
                             &k.team_id,
                             &k.created_by,
                             &k.created_by_email,
@@ -3875,7 +3880,7 @@ async fn dispatch(
                                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
                             }
                         };
-                        let holder = roles::holder_for(&state, &claims).await;
+                        let holder = roles::holder_for(state, &claims).await;
                         let reader = crate::mcp_knowledge::Reader {
                             team_id: claims.team_id.clone(),
                             person: crate::routes::knowledge::person(&claims),
@@ -3888,7 +3893,7 @@ async fn dispatch(
                             role_name: &k.name,
                             detail: crate::mcp_knowledge::audit_detail(name, &args),
                         };
-                        knowledge_call(&state, &id, &claims, entry, reader, name, &args).await
+                        knowledge_call(state, &id, &claims, entry, reader, name, &args).await
                     }
                 };
             }
@@ -3914,7 +3919,7 @@ async fn dispatch(
             }
             let grant = authorized.grant;
             let claims = match member_claims(
-                &state,
+                state,
                 &grant.team_id,
                 &grant.user_id,
                 &grant.email,
@@ -3931,7 +3936,7 @@ async fn dispatch(
             };
             // Written before the call runs: nothing happens without a record.
             if roles::record(
-                &state,
+                state,
                 &claims,
                 AuditEntry {
                     action: "mcp_call",
@@ -3957,7 +3962,7 @@ async fn dispatch(
                 scopes: authorized.scopes,
                 tool_handlers: t.handlers,
             };
-            match run_tool(&api, &caller, t.name, &args).await {
+            match run_tool(api, &caller, t.name, &args).await {
                 Ok(v) => rpc_result(
                     &id,
                     json!({
@@ -4870,3 +4875,6 @@ mod tests {
         assert_eq!(r["serverInfo"]["name"], "coderhelm");
     }
 }
+
+#[cfg(test)]
+mod protocol_tests;

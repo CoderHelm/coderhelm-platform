@@ -494,7 +494,10 @@ async fn answer_request(
             )
         }
         "server/discover" => match check(state, &c, None).await {
-            Ok(_) => rpc_result(&id, crate::mcp_server::protocol::discover_result(INSTRUCTIONS)),
+            Ok(_) => rpc_result(
+                &id,
+                crate::mcp_server::protocol::discover_result(INSTRUCTIONS),
+            ),
             Err(r) => r,
         },
         "ping" if !era.is_modern() => rpc_result(&id, json!({})),

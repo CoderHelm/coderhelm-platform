@@ -65,11 +65,7 @@ const REMOVED_IN_MODERN: &[&str] = &[
 
 /// Every version this server speaks, newest first.
 pub fn supported_versions() -> Vec<&'static str> {
-    MODERN_VERSIONS
-        .iter()
-        .chain(LEGACY_VERSIONS)
-        .copied()
-        .collect()
+    super::PROTOCOL_VERSIONS.to_vec()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,7 +247,9 @@ pub fn check(headers: &HeaderMap, body: &[u8]) -> Result<Message, Refusal> {
         if h != m {
             return Err(mismatch(
                 &id,
-                &format!("MCP-Protocol-Version header value '{h}' does not match body value '{m}'."),
+                &format!(
+                    "MCP-Protocol-Version header value '{h}' does not match body value '{m}'."
+                ),
                 "a version header that differs from _meta",
             ));
         }
@@ -271,7 +269,7 @@ pub fn check(headers: &HeaderMap, body: &[u8]) -> Result<Message, Refusal> {
             "an unsupported protocol version",
         ));
     };
-    if LEGACY_VERSIONS.contains(&version) {
+    if !MODERN_VERSIONS.contains(&version) {
         return request(Era::Legacy);
     }
 
@@ -281,7 +279,9 @@ pub fn check(headers: &HeaderMap, body: &[u8]) -> Result<Message, Refusal> {
             StatusCode::BAD_REQUEST,
             &id,
             INVALID_PARAMS,
-            &format!("Protocol version {version} needs _meta[\"{VERSION_META}\"] on every request."),
+            &format!(
+                "Protocol version {version} needs _meta[\"{VERSION_META}\"] on every request."
+            ),
             None,
             "a modern request without its version in _meta",
         ));
@@ -293,7 +293,10 @@ pub fn check(headers: &HeaderMap, body: &[u8]) -> Result<Message, Refusal> {
             "a modern request without its version header",
         ));
     }
-    if !meta.and_then(|m| m.get(CAPABILITIES_META)).is_some_and(Value::is_object) {
+    if !meta
+        .and_then(|m| m.get(CAPABILITIES_META))
+        .is_some_and(Value::is_object)
+    {
         return Err(refuse(
             StatusCode::BAD_REQUEST,
             &id,
