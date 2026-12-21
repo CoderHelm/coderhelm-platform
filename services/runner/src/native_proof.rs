@@ -217,6 +217,34 @@ fn maestro_bin() -> Option<PathBuf> {
     })
 }
 
+/// What `coderhelm setup` says about app proof for the picked repos that
+/// hold an app: each platform ready, or what to install. Nothing when no
+/// repo holds one.
+pub fn setup_lines(t: &Toolchain, apps: &[(String, App)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (repo, app) in apps {
+        if app.stack() == Stack::MacApp {
+            out.push(format!("App proof for {repo}: {}, not clicked through yet.", app.line()));
+            continue;
+        }
+        for p in &app.platforms {
+            let miss = t.missing(*p, app.stack());
+            if miss.is_empty() {
+                out.push(format!("App proof for {repo}: {} ready.", p.words()));
+            } else {
+                let what: Vec<&str> = miss.iter().map(|m| m.what.as_str()).collect();
+                out.push(format!(
+                    "App proof for {repo}: {} needs {}. To add it: {}",
+                    p.words(),
+                    what.join(", "),
+                    miss[0].how
+                ));
+            }
+        }
+    }
+    out
+}
+
 // ── commands ─────────────────────────────────────────────────────────────
 
 /// The environment every command of a proof gets: the PATH and the tool
@@ -1198,11 +1226,11 @@ impl Session {
             }
         };
         if self.app.stack() == Stack::MacApp {
-            return finish(not_run(&format!("not verified: {}", native::MAC_APP)));
+            return finish(not_run(native::MAC_APP));
         }
         if !self.app.platforms.contains(&p) {
             return finish(not_run(&format!(
-                "not verified: {} has no {} app",
+                "{} has no {} app",
                 self.app.line(),
                 p.words()
             )));
@@ -1211,7 +1239,7 @@ impl Session {
         if !missing.is_empty() {
             let what: Vec<String> = missing.iter().map(|m| m.what.clone()).collect();
             return finish(not_run(&format!(
-                "not verified: this Mac doesn't have {} for the {} proof",
+                "this Mac doesn't have {} for the {} proof",
                 what.join(", "),
                 p.words()
             )));
@@ -1318,7 +1346,7 @@ impl Session {
         let device = match device {
             Ok(d) => d,
             Err(why) => {
-                let why = format!("not verified: {why}");
+                let why = why.to_string();
                 for (name, _, _) in sides {
                     out["sides"][*name] = json!({"how": "none", "why": why, "local": ""});
                 }
@@ -1489,7 +1517,7 @@ impl Session {
         let tools = home::root().join("tools").join("desktop-proof");
         let mut why_all = String::new();
         if let Err(e) = ensure_driver(r, &tools) {
-            why_all = format!("not verified: the desktop driver couldn't be set up ({e})");
+            why_all = format!("the desktop driver couldn't be set up ({e})");
         }
         let mut cfg_sides = Vec::new();
         for (name, side_dir, why0) in sides {
@@ -1889,11 +1917,15 @@ pub fn redact(results: &mut Value, media: &Path, held: &[String]) -> Vec<String>
         return dropped;
     };
     for sc in scs.iter_mut() {
+        let criterion = sc["criterion"].as_str().unwrap_or("").to_string();
         for side in ["head", "base"] {
+            // Named the way a person reads it, never by its file.
+            let where_ = format!("\"{criterion}\" on the {side}");
             let leg = &mut sc["sides"][side];
             if let Some(asserts) = leg["assertions"].as_array_mut() {
                 for a in asserts.iter_mut() {
-                    for k in ["phone", "desktop"] {
+                    let says = a["says"].as_str().unwrap_or("").to_string();
+                    for k in ["phone", "desktop", "desktop_full"] {
                         let Some(p) = a[k].as_str().filter(|p| !p.is_empty()).map(str::to_string)
                         else {
                             continue;
@@ -1910,7 +1942,7 @@ pub fn redact(results: &mut Value, media: &Path, held: &[String]) -> Vec<String>
                         if let Err(why) = r {
                             let _ = std::fs::remove_file(&file);
                             a[k] = json!("");
-                            dropped.push(format!("{p}: {why}"));
+                            dropped.push(format!("the frame of \"{says}\" ({where_}): {why}"));
                         }
                     }
                 }
@@ -1923,7 +1955,7 @@ pub fn redact(results: &mut Value, media: &Path, held: &[String]) -> Vec<String>
                 if let Some(why) = trace_hit(&media.join(&p), held) {
                     let _ = std::fs::remove_file(media.join(&p));
                     leg["trace"] = json!("");
-                    dropped.push(format!("the trace {p}: {why}"));
+                    dropped.push(format!("the trace of {where_}: {why}"));
                 }
             }
             if let Some(p) = leg["video"]
@@ -1939,7 +1971,7 @@ pub fn redact(results: &mut Value, media: &Path, held: &[String]) -> Vec<String>
                 if let Err(why) = r {
                     let _ = std::fs::remove_file(&file);
                     leg["video"] = json!("");
-                    dropped.push(format!("the video {p}: {why}"));
+                    dropped.push(format!("the video of {where_}: {why}"));
                 }
             }
         }
@@ -2294,10 +2326,7 @@ mod tests {
             json!({"scenarios": [{"criterion": "The cart shows one total line", "steps": []}]});
         let (text, err) = s.call("ios_proof", &sc);
         assert!(!err);
-        assert!(
-            text.contains("not verified: this Mac doesn't have Xcode"),
-            "{text}"
-        );
+        assert!(text.contains("this Mac doesn't have Xcode"), "{text}");
         let p = s.last().unwrap();
         assert_eq!(p.results["scenarios"][0]["sides"]["head"]["ran"], false);
         assert!(p.dir.join("results.json").is_file());
@@ -2310,6 +2339,29 @@ mod tests {
         let (text, err) = s.call("nothing", &sc);
         assert!(err && text.contains("isn't available"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn setup_says_what_each_apps_proof_needs() {
+        let expo = App {
+            stack: Some(Stack::Expo),
+            platforms: vec![Platform::Ios, Platform::Android],
+            ..Default::default()
+        };
+        let electron = App {
+            stack: Some(Stack::Electron),
+            platforms: vec![Platform::Desktop],
+            ..Default::default()
+        };
+        let t = Toolchain {
+            node: "22.1.0".into(),
+            ..Default::default()
+        };
+        let lines = setup_lines(&t, &[("fernway/mobile".into(), expo), ("fernway/desktop".into(), electron)]);
+        assert!(lines[0].starts_with("App proof for fernway/mobile: iOS needs Xcode, an iOS simulator runtime, Maestro. To add it: Install Xcode"), "{lines:?}");
+        assert!(lines[1].starts_with("App proof for fernway/mobile: Android needs the Android SDK"));
+        assert_eq!(lines[2], "App proof for fernway/desktop: desktop ready.");
+        assert!(setup_lines(&t, &[]).is_empty());
     }
 
     #[test]
@@ -2359,7 +2411,7 @@ mod tests {
                 part: 1,
                 parts: 1,
             },
-            &batches[1],
+            &batches[2],
         );
         assert!(ct.starts_with("multipart/form-data; boundary=coderhelm-"));
         let text = String::from_utf8_lossy(&body);

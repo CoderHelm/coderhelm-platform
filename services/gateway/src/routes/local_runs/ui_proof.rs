@@ -59,13 +59,13 @@ pub fn kind_ok(path: &str, bytes: &[u8]) -> bool {
     }
 }
 
+/// A post's media: `(path, bytes)` each.
+pub type Files = Vec<(String, Vec<u8>)>;
+
 /// The post's meta and files, checked: each file's path is one the
 /// results name and passes [`native::media_path_ok`], within the size
 /// limits, and the kind it says.
-pub fn read_post(
-    content_type: &str,
-    body: &[u8],
-) -> Result<(ProofPost, Vec<(String, Vec<u8>)>), String> {
+pub fn read_post(content_type: &str, body: &[u8]) -> Result<(ProofPost, Files), String> {
     let b = boundary(content_type)
         .ok_or("A UI proof post is multipart/form-data with a `meta` part.")?;
     let ps = parts(body, &b, 1 + FILE_PARTS).map_err(str::to_string)?;
@@ -282,5 +282,28 @@ mod tests {
             media_key("TEAM#t1", "run_1", "ab/../cd", "s0/head/a0.png"),
             "local-runs/t1/run_1/ui-proof/abcd/s0/head/a0.png"
         );
+    }
+
+    /// The run page's view of a native proof's state, for its pictures:
+    /// `NATIVE_SHOTS_OUT` holds `<name>.state.json`; `<name>.view.json` is
+    /// written beside it.
+    #[test]
+    #[ignore]
+    fn the_run_pages_view_of_a_native_proof() {
+        let Ok(out) = std::env::var("NATIVE_SHOTS_OUT") else {
+            return;
+        };
+        for name in ["desktop", "ios"] {
+            let st = common::ui_proof::State::from_json(
+                &std::fs::read_to_string(format!("{out}/{name}.state.json")).unwrap(),
+            )
+            .unwrap();
+            let v = crate::routes::run_ui_proof::view(&st);
+            std::fs::write(
+                format!("{out}/{name}.view.json"),
+                serde_json::to_string_pretty(&v).unwrap(),
+            )
+            .unwrap();
+        }
     }
 }

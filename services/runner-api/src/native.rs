@@ -339,9 +339,14 @@ pub fn detect(files: &[String], read: &dyn Fn(&str) -> Option<String>) -> Option
                     android_dir,
                 ));
             }
-            if ["electron", "electron-builder", "@electron-forge/cli", "electron-forge"]
-                .iter()
-                .any(|d| has_dep(pkg, d))
+            if [
+                "electron",
+                "electron-builder",
+                "@electron-forge/cli",
+                "electron-forge",
+            ]
+            .iter()
+            .any(|d| has_dep(pkg, d))
             {
                 return Some(App {
                     stack: Some(Stack::Electron),
@@ -1776,6 +1781,7 @@ pub fn media_paths(results: &Value) -> Vec<String> {
             };
             for a in leg["assertions"].as_array().into_iter().flatten() {
                 add(&a["desktop"]);
+                add(&a["desktop_full"]);
                 add(&a["phone"]);
             }
             add(&leg["video"]);

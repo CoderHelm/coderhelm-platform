@@ -290,6 +290,14 @@ pub(crate) async fn prove(
         reader: ui::READER,
         ..Default::default()
     };
+    // A run on a person's Mac proved a native app there and sent it with
+    // its change (`ui_proof_native`): that proof is the head's.
+    if let Some(mac) =
+        super::ui_proof_native::from_mac(state, github, p, &head, &base_ref, required).await
+    {
+        save(state, p.team_id, p.run_id, &mac).await;
+        return (Some(mac), true);
+    }
     // What the change touches.
     let changed: Vec<(String, String, String)> = github
         .compare_files_with_patches(p.owner, p.repo, &base_ref, &head)
@@ -352,6 +360,46 @@ pub(crate) async fn prove(
             }
         }
     }
+    // A native app: no simulator runs in the cloud. Its web build runs
+    // below, labelled as such; an Electron app runs in its own window in
+    // the sandbox; otherwise its screenshot tests, its mobile CI job, or
+    // "not verified" (`ui_proof_native::cloud`).
+    let native = super::ui_proof_native::app_of(github, (p.owner, p.repo, &head), &tree).await;
+    let desktop = native
+        .as_ref()
+        .filter(|(a, _, _)| a.stack() == common::local_runs::api::native::Stack::Electron)
+        .map(|(a, _, _)| a.clone());
+    let mut web_build = String::new();
+    if let Some((app, pkg, workflows)) = native.as_ref().filter(|_| desktop.is_none()) {
+        let crit: Vec<(String, String)> = criteria
+            .iter()
+            .map(|c| (c.text.clone(), c.page.clone().unwrap_or_default()))
+            .collect();
+        let plan = super::ui_proof_native::cloud(
+            github,
+            (p.owner, p.repo, &head, &base_sha),
+            (app, pkg.as_ref(), workflows),
+            &tree,
+            &paths,
+            &crit,
+            &mut st,
+            false,
+        )
+        .await;
+        match plan {
+            common::local_runs::api::native::Cloud::WebBuild { script } => web_build = script,
+            common::local_runs::api::native::Cloud::ScreenshotTests { .. } => {
+                super::ui_proof_native::keep_pictures(github, (p.owner, p.repo, p.number), &mut st)
+                    .await;
+                save(state, p.team_id, p.run_id, &st).await;
+                return (Some(st), true);
+            }
+            _ => {
+                save(state, p.team_id, p.run_id, &st).await;
+                return (Some(st), true);
+            }
+        }
+    }
     // Each side: where it runs.
     let configured = super::ci_repro::test_address(state, p.team_id, &repo_full).await;
     let (head_url, mut head_why) = if pv.url.starts_with("https://") {
@@ -388,9 +436,17 @@ pub(crate) async fn prove(
             ),
         },
     };
-    let need_local = head_url.is_empty() || base_url.is_empty();
+    let need_local = head_url.is_empty() || base_url.is_empty() || !web_build.is_empty();
     let local = if need_local {
         match local_of(github, (p.owner, p.repo, &head), &tree, &reach.visible).await {
+            Ok(l) if !web_build.is_empty() => Some(Local {
+                script: if web_build.contains(' ') {
+                    "web".into()
+                } else {
+                    web_build.clone()
+                },
+                ..l
+            }),
             Ok(l) => Some(l),
             Err(why) => {
                 if head_url.is_empty() {
@@ -486,6 +542,12 @@ pub(crate) async fn prove(
         _ => (common::preview_access::Kind::None, String::new()),
     };
     let hidden = hidden_fields(state, p.team_id).await;
+    // A desktop app: both sides are its window in the sandbox.
+    let sides = if desktop.is_some() {
+        super::ui_proof_native::desktop_sides()
+    } else {
+        sides
+    };
     let cfg = Config::new(scenarios.clone(), sides, &hidden, kind);
     let sandbox = crate::clients::sandbox::SandboxClient::new(
         &state.codebuild,
@@ -497,10 +559,18 @@ pub(crate) async fn prove(
     .with_egress(crate::agent::policy::sandbox_egress(state, p.team_id).await);
     // The source archives, when an app is started in the sandbox.
     let mut sources: Vec<(&str, String)> = Vec::new();
-    if local.is_some() {
+    if local.is_some() || desktop.is_some() {
         for (name, sha, wanted) in [
-            ("head", head.as_str(), head_url.is_empty()),
-            ("base", base_sha.as_str(), base_url.is_empty()),
+            (
+                "head",
+                head.as_str(),
+                head_url.is_empty() || desktop.is_some(),
+            ),
+            (
+                "base",
+                base_sha.as_str(),
+                base_url.is_empty() || desktop.is_some(),
+            ),
         ] {
             if !wanted || sha.is_empty() {
                 continue;
@@ -524,10 +594,23 @@ pub(crate) async fn prove(
     }
     let held = ui::redact::held_values(&secret);
     let bundle = drv::secret_bundle(&secret, &held, &sources);
-    let source = match super::skill_run::pack(&[
-        ("driver.mjs".to_string(), DRIVER.to_string()),
-        ("config.json".to_string(), cfg.to_json()),
-    ]) {
+    let packed = match &desktop {
+        Some(app) => super::skill_run::pack(&[
+            (
+                "electron.mjs".to_string(),
+                super::ui_proof_native::DESKTOP_DRIVER.to_string(),
+            ),
+            (
+                "config.json".to_string(),
+                super::ui_proof_native::desktop_config(&scenarios, app, &cfg.masks).to_string(),
+            ),
+        ]),
+        None => super::skill_run::pack(&[
+            ("driver.mjs".to_string(), DRIVER.to_string()),
+            ("config.json".to_string(), cfg.to_json()),
+        ]),
+    };
+    let source = match packed {
         Ok(b) => b,
         Err(e) => {
             st.why = format!("the driver couldn't be packed ({e})");
@@ -536,7 +619,19 @@ pub(crate) async fn prove(
         }
     };
     let key = format!("{}-ui-proof-{}", p.run_id, head.get(..12).unwrap_or(&head));
-    let cmd = ui::command();
+    let cmd = if desktop.is_some() {
+        super::ui_proof_native::desktop_command()
+    } else {
+        ui::command()
+    };
+    let mut hosts = ui::egress_hosts(&head_url, &base_url, local.is_some() || desktop.is_some());
+    if desktop.is_some() {
+        hosts.extend(
+            super::ui_proof_native::DESKTOP_HOSTS
+                .iter()
+                .map(|h| h.to_string()),
+        );
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(14 * 60);
     let out = sandbox
         .run_script(
@@ -545,7 +640,7 @@ pub(crate) async fn prove(
                 source,
                 cmd: &cmd,
                 secret: Some(bundle.as_str()),
-                hosts: ui::egress_hosts(&head_url, &base_url, local.is_some()),
+                hosts,
                 max_files: crate::clients::sandbox::MAX_SCRIPT_FILES,
             },
             Some(deadline),
@@ -588,6 +683,14 @@ pub(crate) async fn prove(
     let r = drv::read(&results, &cfg);
     st.head_side = r.head.clone();
     st.base_side = r.base.clone();
+    // A native app's web build: said plainly on both sides.
+    if !web_build.is_empty() {
+        for side in [&mut st.head_side, &mut st.base_side] {
+            if side.how.browsed() {
+                side.how = How::WebBuild;
+            }
+        }
+    }
     if !r.error.is_empty() {
         st.why = format!("the driver stopped: {}", hide(&r.error));
     }

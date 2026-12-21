@@ -1621,6 +1621,7 @@ pub mod review_visible;
 pub mod second_reading;
 pub mod ticket_approach;
 pub(crate) mod ui_proof;
+pub(crate) mod ui_proof_native;
 pub mod voyage_digest;
 pub mod voyage_epic_sync;
 pub(crate) mod voyage_run;

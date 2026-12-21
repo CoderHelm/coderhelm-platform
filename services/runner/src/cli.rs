@@ -481,6 +481,14 @@ pub fn setup(args: &[String]) -> i32 {
     for l in crate::unknown::lines(&p.unchecked) {
         println!("Couldn't check: {l}");
     }
+    // App proof: what a repo's mobile or desktop app needs on this Mac.
+    let apps: Vec<(String, runner_api::native::App)> = repos
+        .iter()
+        .filter_map(|r| crate::native_proof::detect_in(&home::clone_dir(r)).map(|a| (r.clone(), a)))
+        .collect();
+    for l in crate::native_proof::setup_lines(&crate::native_proof::probe_cached(), &apps) {
+        println!("{l}");
+    }
     crate::completion::install();
 
     let bin = std::env::current_exe()

@@ -148,10 +148,15 @@ impl How {
             How::Ci => "the CI end-to-end job",
             How::Simulator => "an iOS simulator on a Mac",
             How::Emulator => "an Android emulator on a Mac",
-            How::DesktopApp => "the desktop app on a Mac",
+            How::DesktopApp => "the desktop app's own window",
             How::ScreenshotTests => "the repository's screenshot tests",
             How::WebBuild => runner_api::native::WEB_NOT_NATIVE,
         }
+    }
+
+    /// A native app ran there (a simulator, an emulator, a desktop window).
+    pub fn native(self) -> bool {
+        matches!(self, How::Simulator | How::Emulator | How::DesktopApp)
     }
 
     /// A browser ran the scenarios there.

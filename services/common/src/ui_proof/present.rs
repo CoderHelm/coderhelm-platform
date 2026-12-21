@@ -107,7 +107,18 @@ fn decisive(leg: &super::Leg) -> Option<&super::Assertion> {
 /// the column, never up), with the whole page one click away.
 fn side_frame(title: &str, leg: &super::Leg, criterion: &str) -> String {
     let a = decisive(leg);
-    let frame = a.map(|a| a.desktop.as_str()).unwrap_or("");
+    // An app's frame is the device's own (`phone`, no desktop frame): shown
+    // at a phone's width so a tall screen stays readable beside the text.
+    let device = a.is_some_and(|a| a.desktop.is_empty() && !a.phone.is_empty());
+    let frame = a
+        .map(|a| {
+            if device {
+                a.phone.as_str()
+            } else {
+                a.desktop.as_str()
+            }
+        })
+        .unwrap_or("");
     let full = a.map(|a| a.desktop_full.as_str()).unwrap_or("");
     let mut out = format!("**{title}**");
     if let Some(u) = https(full) {
@@ -115,7 +126,8 @@ fn side_frame(title: &str, leg: &super::Leg, criterion: &str) -> String {
     }
     match https(frame) {
         Some(src) => out.push_str(&format!(
-            "\n\n<img src=\"{src}\" alt=\"{}\">",
+            "\n\n<img src=\"{src}\"{} alt=\"{}\">",
+            if device { " width=\"300\"" } else { "" },
             format!("{title}: {criterion}")
                 .replace('"', "'")
                 .replace(['<', '>', '`'], "")
@@ -181,7 +193,12 @@ pub fn block(st: &State, run_url: &str) -> Option<String> {
     }
     if let Some(u) = https(run_url) {
         out.push_str(&format!(
-            " The videos, traces and every frame at desktop and phone width are on the [run page]({u})."
+            " The videos, traces and every frame {} are on the [run page]({u}).",
+            if st.head_side.how.native() {
+                "at the device's own size"
+            } else {
+                "at desktop and phone width"
+            }
         ));
     }
     for (i, c) in st.criteria.iter().enumerate() {
