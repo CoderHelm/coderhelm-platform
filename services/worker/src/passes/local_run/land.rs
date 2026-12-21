@@ -452,7 +452,9 @@ async fn check(
             steps.push(st);
         }
     }
-    let sb = sandbox(state, &ticket.team_id).await;
+    let sb = sandbox(state, &ticket.team_id)
+        .await
+        .with_run_page(state, &ticket.team_id, run_id);
     let mut c = Checked {
         sandbox: sb.is_enabled(),
         ..Default::default()
@@ -482,7 +484,7 @@ async fn check(
             &crate::passes::checks::script(&steps),
             node.as_deref(),
             None,
-            None,
+            crate::clients::sandbox::step_deadline(None),
         )
         .await
     {

@@ -6995,7 +6995,11 @@ async fn run_budgeted(
     let out =
         match tokio::time::timeout(budget, run_once(state, msg, reviewed_head, live_job)).await {
             Ok(r) => r,
-            Err(_) => stopped_at_budget(&job, reviewed_head, live_job),
+            Err(_) => {
+                // Its sandbox build ends with it, never left running.
+                crate::clients::sandbox::stop_in_flight(state).await;
+                stopped_at_budget(&job, reviewed_head, live_job)
+            }
         };
     settle_job_claim(state, &job, keeps_job_claim(&out)).await;
     out

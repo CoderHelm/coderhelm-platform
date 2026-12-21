@@ -932,7 +932,8 @@ async fn run_suite(round: &Round<'_>, staged: &Staged) -> suite::Outcome {
         &state.config.sandbox_bucket_name,
         &state.config.sandbox_project_name,
     )
-    .with_egress(crate::agent::policy::sandbox_egress(state, round.team_id).await);
+    .with_egress(crate::agent::policy::sandbox_egress(state, round.team_id).await)
+    .with_run_page(state, round.team_id, round.run_id);
     if !sandbox.is_enabled() {
         return suite::Outcome::NotRun("the sandbox is not set up for this install".into());
     }
@@ -1042,7 +1043,7 @@ async fn run_suite(round: &Round<'_>, staged: &Staged) -> suite::Outcome {
                 &suite_shell::sandbox_command(&c.setup, &c.command),
                 node.as_deref(),
                 None,
-                round.deadline,
+                crate::clients::sandbox::step_deadline(round.deadline),
             )
             .await
         {

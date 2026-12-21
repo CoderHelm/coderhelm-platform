@@ -618,7 +618,8 @@ async fn sandbox_items(
         &state.config.sandbox_bucket_name,
         &state.config.sandbox_project_name,
     )
-    .with_egress(crate::agent::policy::sandbox_egress(state, &w.msg.team_id).await);
+    .with_egress(crate::agent::policy::sandbox_egress(state, &w.msg.team_id).await)
+    .with_run_page(state, &w.msg.team_id, w.run_id);
     let source = match sandbox
         .ensure_source(w.run_id, head, || {
             w.github.download_tarball(owner, repo, head)
@@ -646,7 +647,13 @@ async fn sandbox_items(
     );
     let node = super::detect_node_version(w.github, owner, repo, branch).await;
     match sandbox
-        .run_checks(&source, &script, node.as_deref(), None, None)
+        .run_checks(
+            &source,
+            &script,
+            node.as_deref(),
+            None,
+            crate::clients::sandbox::step_deadline(w.deadline),
+        )
         .await
     {
         Ok(o) if o.ran => {
