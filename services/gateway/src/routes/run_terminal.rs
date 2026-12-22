@@ -19,6 +19,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aws_sdk_dynamodb::types::AttributeValue;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -33,7 +34,6 @@ use tokio::time::Instant;
 use tracing::{error, warn};
 
 use super::plans::sse_event;
-use super::run_search::attr;
 use crate::auth::jwt::{self, SignInProof, TERMINAL_AUDIENCE};
 use crate::models::Claims;
 use crate::AppState;
@@ -113,6 +113,10 @@ fn store(state: &AppState, team: &str, run_id: &str) -> Store {
         team: team.to_string(),
         run: run_id.to_string(),
     }
+}
+
+fn attr(v: &str) -> AttributeValue {
+    AttributeValue::S(v.to_string())
 }
 
 /// Where to read from: the start, or the id of a piece.
