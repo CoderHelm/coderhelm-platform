@@ -826,6 +826,7 @@ fn a_blocked_merge_reads_the_standing_the_watch_stored() {
         link: String::new(),
         approvals: 0,
         blocked_why: Some(Blocked::Approvals { needed: 1 }),
+        file: String::new(),
     };
     let runs = std::collections::HashMap::from([(
         "run-1".to_string(),

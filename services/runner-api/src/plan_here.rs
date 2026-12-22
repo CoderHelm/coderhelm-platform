@@ -77,6 +77,9 @@ pub enum PlanReason {
     /// The run doesn't go to the person's machine at all (local runs off,
     /// not assigned, their machine switched off, the team's policy).
     NotLocal,
+    /// The ticket has no assignee CoderHelm could find (nobody in the
+    /// tracker, or nobody the run could read), so nobody's Mac takes it.
+    NoAssignee,
     /// The machine was offline past the short wait.
     MacOffline,
     /// The machine was busy with another ticket past the short wait.
@@ -95,6 +98,7 @@ impl PlanReason {
             PlanReason::ChoseCloud => "chose_cloud",
             PlanReason::SettingOff => "setting_off",
             PlanReason::NotLocal => "not_local",
+            PlanReason::NoAssignee => "no_assignee",
             PlanReason::MacOffline => "mac_offline",
             PlanReason::MacBusy => "mac_busy",
             PlanReason::MacNotReady => "mac_not_ready",
@@ -113,6 +117,7 @@ impl PlanReason {
             PlanReason::ChoseCloud => "you chose CoderHelm for this run",
             PlanReason::SettingOff => "Plan on this Mac too is off",
             PlanReason::NotLocal => "this run doesn't go to your Mac",
+            PlanReason::NoAssignee => "no assignee was found for this ticket",
             PlanReason::MacOffline => "your Mac was offline",
             PlanReason::MacBusy => "your Mac was busy with another ticket",
             PlanReason::MacNotReady => "your Mac reported a problem",

@@ -2153,6 +2153,16 @@ impl<'a> SandboxClient<'a> {
         }
     }
 
+    /// A short-lived URL that downloads exactly `key` and nothing else, for
+    /// a script handed it through its one-time secret (the UI proof's
+    /// source archives).
+    pub async fn presign(
+        &self,
+        key: &str,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        self.presigned_get(key).await
+    }
+
     /// A short-lived URL that downloads exactly `key` and nothing else.
     async fn presigned_get(
         &self,

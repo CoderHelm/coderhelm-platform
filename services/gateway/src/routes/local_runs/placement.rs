@@ -163,6 +163,8 @@ fn unknown_place() -> Placement {
         moving: None,
         next: None,
         choosing_repo: false,
+        repos: Vec::new(),
+        blocked_repo: String::new(),
     }
 }
 
@@ -312,6 +314,12 @@ pub async fn of_run(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
                     }),
                 next: None,
                 choosing_repo: false,
+                repos: run_repos(&run_repo(item, rec), &gs(item, "run_repos")),
+                blocked_repo: if executor == Executor::Cloud {
+                    gs(item, "route_repo")
+                } else {
+                    String::new()
+                },
             }
         }
         Known::AfterPlan => {
@@ -324,8 +332,11 @@ pub async fn of_run(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
                 &repo,
             );
             if first_step && !repo_known(&repo) {
-                // The repo isn't picked yet: no machine can be named.
-                return choosing_repo(rec, &claims.sub);
+                // The repo isn't picked yet: no machine can be named. A
+                // ticket naming several repositories chooses them.
+                let mut p = choosing_repo(rec, &claims.sub);
+                p.repos = run_repos("", &gs(item, "run_repos"));
+                return p;
             }
             after_plan(state, claims, item, rec, first_step).await
         }
@@ -339,6 +350,25 @@ pub fn choosing_repo(rec: &RunRecord, viewer: &str) -> Placement {
         mine: rec.route_assignee.as_deref() == Some(viewer),
         choosing_repo: true,
         ..unknown_place()
+    }
+}
+
+/// The repositories a run works in when it spans several: its own first,
+/// then the ones its plan or its ticket names (`run_repos`). Empty: one.
+pub fn run_repos(own: &str, named: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if repo_known(own) {
+        out.push(own.to_string());
+    }
+    for r in named.split(',').map(str::trim).filter(|r| repo_known(r)) {
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(r)) {
+            out.push(r.to_string());
+        }
+    }
+    if out.len() > 1 {
+        out
+    } else {
+        Vec::new()
     }
 }
 
@@ -482,6 +512,53 @@ async fn after_plan(
     };
     let assigned_by_other = route::assigned_by(&rec.route_override).is_some();
     let mut d = decide(over);
+    // A run across several repositories: the machine only when it is ready
+    // for every one of them, the repository it isn't ready for named.
+    let several = run_repos(&repo, &gs(item, "run_repos"));
+    let mut blocked = String::new();
+    if !several.is_empty() {
+        let mut readable: Vec<String> = Vec::new();
+        if let Some(m) = &member {
+            let installation = item
+                .get("installation_id")
+                .and_then(|v| v.as_n().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let login = m.github_login.clone().unwrap_or_default();
+            for r in &several {
+                match super::github_permission(state, installation, r, &login).await {
+                    Ok(p) if super::can_read(&p) => readable.push(r.to_ascii_lowercase()),
+                    Ok(_) => {}
+                    Err(_) => {
+                        failed.push("GitHub access");
+                        readable.push(r.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        let can_read = |r: &str| readable.contains(&r.to_ascii_lowercase());
+        let (dd, b) = route::decide_parts(
+            &route::Input {
+                kill_switch: policy.as_ref().is_some_and(|p| p.paused()),
+                policy: policy.as_ref().map(|p| &p.policy.local_runs),
+                repo: &repo,
+                assignee_name: &name,
+                assignee: who.clone(),
+                unlinked: route::unlinked_reason(Some(
+                    gs(item, route::FIELD_ASSIGNEE_LINK).as_str(),
+                )),
+                settings: Some(&settings),
+                machines: &machines,
+                over,
+                override_by_assignee: over == Some(Override::Local),
+                now: super::now(),
+            },
+            &several,
+            &can_read,
+        );
+        d = dd;
+        blocked = b;
+    }
     if assigned_by_other && rec.route_choice.is_empty() {
         d = Decision::cloud(RouteReason::AssignedByOther, WhereWhy::AssignedByOther);
     }
@@ -571,6 +648,7 @@ async fn after_plan(
         None => name.clone(),
     };
     let acts = claims.role_level() >= 1;
+    let several_now = !several.is_empty();
     let p = Placement {
         stage: PlacementStage::AfterPlan,
         executor: d.executor,
@@ -589,6 +667,7 @@ async fn after_plan(
         can_local: acts
             && mine
             && team_device.is_none()
+            && !several_now
             && d.executor == Executor::Cloud
             && decide(Some(Override::Local)).executor == Executor::Local,
         can_cloud: acts && d.executor == Executor::Local,
@@ -597,6 +676,8 @@ async fn after_plan(
         moving: None,
         next: None,
         choosing_repo: false,
+        repos: several.clone(),
+        blocked_repo: blocked,
     };
     let p = not_checked(p, &failed);
     if !first_step {
@@ -610,7 +691,12 @@ async fn after_plan(
         team_device.is_some(),
         assigned_by_other || common::security_fixes::is_ticket(&gs(item, "ticket_id")),
     );
-    as_reading(p, plans)
+    let mut p = as_reading(p, plans);
+    // The repositories are said while reading too ("for checkout and
+    // payments"); which one isn't ready is said once decided.
+    p.repos = several;
+    p.blocked_repo = String::new();
+    p
 }
 
 /// The run's kind of work ("Where work runs"), from its record.
@@ -657,6 +743,8 @@ mod tests {
             moving: None,
             next: None,
             choosing_repo: false,
+            repos: Vec::new(),
+            blocked_repo: String::new(),
         };
         let same = not_checked(p.clone(), &[]);
         assert_eq!(same, p);
@@ -751,6 +839,31 @@ mod tests {
             true,
         );
         assert_eq!(n.next, None);
+    }
+
+    #[test]
+    fn several_repositories_are_the_runs_own_first_each_once() {
+        assert_eq!(
+            run_repos(
+                "fernway/storefront",
+                "fernway/orders-api,Fernway/Storefront"
+            ),
+            vec![
+                "fernway/storefront".to_string(),
+                "fernway/orders-api".to_string()
+            ]
+        );
+        // One repository is no list.
+        assert!(run_repos("fernway/storefront", "").is_empty());
+        assert!(run_repos("fernway/storefront", "fernway/storefront").is_empty());
+        // No repo picked yet: the ticket's own names.
+        assert_eq!(
+            run_repos("/", "fernway/storefront,fernway/orders-api"),
+            vec![
+                "fernway/storefront".to_string(),
+                "fernway/orders-api".to_string()
+            ]
+        );
     }
 
     #[test]

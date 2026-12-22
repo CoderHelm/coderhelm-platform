@@ -2,6 +2,7 @@
   "$comment": "Generated from the MCP tool registry by services/gateway/src/mcp_reference.rs. Do not edit; run `UPDATE_MCP_TOOLS=1 cargo test -p gateway mcp_reference` in services/.",
   "calls_per_minute": 300,
   "protocol_versions": [
+    "2026-07-28",
     "2025-11-25",
     "2025-06-18",
     "2025-03-26"

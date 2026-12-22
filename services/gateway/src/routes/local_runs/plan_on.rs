@@ -382,6 +382,20 @@ pub struct PlanWhere {
     pub state: String,
 }
 
+/// Why the cloud planned a run with no assignee, after "Planned in
+/// CoderHelm's cloud: ".
+pub fn no_assignee_words(ticket: &str, source: &str) -> String {
+    let tracker = match source {
+        "jira" => " in Jira",
+        "github" => " on GitHub",
+        _ => "",
+    };
+    if ticket.trim().is_empty() {
+        return PlanReason::NoAssignee.words().to_string();
+    }
+    format!("no assignee was found for {}{tracker}", ticket.trim())
+}
+
 /// The run page's facts about its models and its plan's place
 /// (`GET /api/runs/{run_id}`).
 pub fn run_facts(item: &HashMap<String, AttributeValue>) -> (RunModels, PlanWhere) {
@@ -392,9 +406,11 @@ pub fn run_facts(item: &HashMap<String, AttributeValue>) -> (RunModels, PlanWher
             .unwrap_or_default()
     };
     let reason = g("plan_reason");
-    let reason_words = PlanReason::parse(&reason)
-        .map(|r| r.words().to_string())
-        .unwrap_or_default();
+    let reason_words = match PlanReason::parse(&reason) {
+        Some(PlanReason::NoAssignee) => no_assignee_words(&g("ticket_id"), &g("ticket_source")),
+        Some(r) => r.words().to_string(),
+        None => String::new(),
+    };
     (
         RunModels {
             planned_with: g("planned_with"),
@@ -464,6 +480,27 @@ mod tests {
         let mut done = facts("", "", "triage");
         done.planned_with = "claude-opus-5-5".into();
         assert!(done.can_move().is_err());
+    }
+
+    #[test]
+    fn a_run_with_no_assignee_says_so_on_the_run_page() {
+        let item: HashMap<String, AttributeValue> = [
+            ("plan_on", "cloud"),
+            ("plan_reason", "no_assignee"),
+            ("plan_state", "done"),
+            ("ticket_id", "SHOP-412"),
+            ("ticket_source", "jira"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), AttributeValue::S(v.into())))
+        .collect();
+        let (_, w) = run_facts(&item);
+        assert_eq!(w.reason, "no_assignee");
+        assert_eq!(w.reason_words, "no assignee was found for SHOP-412 in Jira");
+        assert_eq!(
+            super::no_assignee_words("GH-7", "github"),
+            "no assignee was found for GH-7 on GitHub"
+        );
     }
 
     #[test]

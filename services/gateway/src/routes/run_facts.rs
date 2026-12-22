@@ -82,6 +82,8 @@ pub struct RunFacts {
     pub round_incomplete: Option<RoundIncomplete>,
     pub codegen_env_missing: Option<CodegenEnvMissing>,
     pub own_review: Option<RunOwnReview>,
+    /// The UI proof of the pull request's head (`common::ui_proof`).
+    pub ui_proof: Option<super::run_ui_proof::RunUiProof>,
 }
 
 fn s<'a>(item: &'a Item, k: &str) -> Option<&'a str> {
@@ -158,6 +160,7 @@ pub fn of_item(item: &Item) -> RunFacts {
         round_incomplete: api::round_incomplete_of(item),
         codegen_env_missing: api::codegen_env_missing_of(item),
         own_review: own_review_of(item),
+        ui_proof: super::run_ui_proof::of_item(item),
     }
 }
 
@@ -186,6 +189,7 @@ impl RunFacts {
             round_incomplete,
             codegen_env_missing,
             own_review,
+            ui_proof,
         } = self;
         let mut out: Vec<(&'static str, String)> = Vec::new();
         if let Some(m) = merge_standing {
@@ -324,6 +328,31 @@ impl RunFacts {
                 l.push_str(&format!("\nIts open pull request: {}", clip(&p.line, 300)));
             }
             out.push(("no_change", l));
+        }
+        if let Some(u) = ui_proof.as_ref().filter(|u| u.screen) {
+            let mut l = format!(
+                "UI proof of {}: {}",
+                u.head.get(..7).unwrap_or(&u.head),
+                u.title
+            );
+            for c in &u.criteria {
+                l.push_str(&format!(
+                    "\n- {}: {}",
+                    clip(&c.criterion, 200),
+                    c.verdict_text
+                ));
+            }
+            if !u.unverified.is_empty() {
+                l.push_str("\nNot verified:");
+                l.push_str(&list(
+                    &u.unverified
+                        .iter()
+                        .map(|g| format!("{}: {}", g.what, g.why))
+                        .collect::<Vec<_>>(),
+                    6,
+                ));
+            }
+            out.push(("ui_proof", l));
         }
         if let Some(p) = preview {
             let checks: Vec<String> = p
@@ -530,6 +559,13 @@ mod tests {
             ..Default::default()
         };
         put(&mut i, common::preview::FIELD, json!(preview.to_json()));
+        let ui = common::ui_proof::State {
+            head: "abc1234def56".into(),
+            base_ref: "main".into(),
+            screen: true,
+            ..Default::default()
+        };
+        put(&mut i, common::ui_proof::FIELD, json!(ui.to_json()));
         let inc = common::run_round::Incomplete {
             number: 2,
             reason: "the review fix round ran out of time".into(),

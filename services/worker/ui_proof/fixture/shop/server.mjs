@@ -1,0 +1,49 @@
+// A made-up shop for the UI proof driver's end-to-end test. Three versions:
+// `base` (the cart shows two total lines, Place order does nothing), `head`
+// (one total line, Place order opens the order) and `leak` (the head, with
+// a real-looking email address printed on the cart page). The version comes
+// from VARIANT, else ./variant.txt. It listens on a free port and prints it
+// the way dev servers do, so the driver reads the port from that line.
+import { createServer } from 'node:http';
+import { readFileSync, existsSync } from 'node:fs';
+
+const variant = process.env.VARIANT || (existsSync('variant.txt') ? readFileSync('variant.txt', 'utf8').trim() : 'head');
+
+const page = (title, body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;margin:0;color:#111}main{max-width:720px;margin:0 auto;padding:24px}
+h1{font-size:28px;margin:0 0 16px}ul{padding:0;list-style:none}li{display:flex;justify-content:space-between;border-bottom:1px solid #ddd;padding:8px 0}
+.total{font-weight:700;font-size:20px;margin-top:12px}label{display:block;margin-top:12px}input,textarea{display:block;width:100%;padding:8px;font-size:16px;box-sizing:border-box}
+button{margin-top:16px;padding:10px 16px;font-size:16px;background:#0b5;color:#fff;border:0;border-radius:6px}.note{margin-top:16px;padding:12px;background:#f4f4f4}</style></head>
+<body><main>${body}</main></body></html>`;
+
+function cart() {
+  const lines = variant === 'base'
+    ? '<p class="total">Subtotal $42.00</p><p class="total">Total $42.00</p>'
+    : '<p class="total">Total $42.00</p>';
+  const leak = variant === 'leak' ? '<p>Questions about your order? Write to jane.doe@shopmail.io</p>' : '';
+  return page('Your cart', `<h1>Your cart</h1><ul aria-label="Cart items"><li><span>Blue mug</span><span>$12.00</span></li><li><span>Tea sampler</span><span>$30.00</span></li></ul>${lines}${leak}<a href="/checkout">Go to checkout</a>`);
+}
+
+function checkout() {
+  const action = variant === 'base' ? '#' : '/orders/1001';
+  return page('Checkout', `<h1>Checkout</h1><form method="get" action="${action}">
+<label for="email">Email</label><input id="email" name="email" type="email">
+<label for="password">Password</label><input id="password" name="password" type="password">
+<div class="note" data-private><label for="gift">Gift note</label><textarea id="gift" name="gift_note"></textarea></div>
+<button type="${variant === 'base' ? 'button' : 'submit'}">Place order</button></form>`);
+}
+
+const server = createServer((req, res) => {
+  const path = new URL(req.url, 'http://x').pathname;
+  const send = (code, html) => { res.writeHead(code, { 'content-type': 'text/html; charset=utf-8' }); res.end(html); };
+  if (path === '/' || path === '/cart') return send(200, cart());
+  if (path === '/checkout') return send(200, checkout());
+  if (path.startsWith('/orders/')) return send(200, page('Order placed', '<h1>Order placed</h1><p>Thank you. Your order number is 1001.</p>'));
+  send(404, page('Not found', '<h1>Not found</h1>'));
+});
+
+const port = Number(process.env.FIXTURE_PORT || 0);
+server.listen(port, '127.0.0.1', () => {
+  const p = server.address().port;
+  setTimeout(() => console.log(`\n  shop dev server (${variant})\n\n  Local:   http://localhost:${p}/\n`), 300);
+});

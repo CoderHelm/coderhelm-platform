@@ -18,7 +18,7 @@ use axum::Json;
 use common::local_runs::gate;
 use common::local_runs::lease::local_holder;
 use common::local_runs::store::{
-    action, Accepted, AcceptedCommit, Device, Enrol, RunRecord, Tables, Work, Write,
+    action, Accepted, AcceptedCommit, Device, Enrol, PartUpload, RunRecord, Tables, Work, Write,
 };
 use runner_api::enrol::{EnrolStart, EnrolStarted, EnrolToken, Refresh, Tokens};
 use runner_api::machines::{LocalState, Notice};
@@ -1368,8 +1368,18 @@ pub async fn claim(
     }
     // A repo-scoped, read-only token for the runner's own git.
     let (owner, name) = w.repo.split_once('/').unwrap_or(("", &w.repo));
+    // A round across several repositories reads each of them: one token
+    // for all of them (one installation), a clone credential per part.
+    let mut names = vec![name.to_string()];
+    for p in &brief.parts {
+        if let Some((_, n)) = p.repo.split_once('/') {
+            if !names.iter().any(|x| x.eq_ignore_ascii_case(n)) {
+                names.push(n.to_string());
+            }
+        }
+    }
     let body = common::hybrid::broker::MintBody {
-        repositories: vec![name.to_string()],
+        repositories: names,
         permissions: [
             ("contents".to_string(), "read".to_string()),
             ("metadata".to_string(), "read".to_string()),
@@ -1451,9 +1461,19 @@ pub async fn claim(
         clone: CloneGrant {
             url: format!("https://github.com/{owner}/{name}.git"),
             username: "x-access-token".into(),
-            token: clone_token,
-            expires_at,
+            token: clone_token.clone(),
+            expires_at: expires_at.clone(),
         },
+        part_clones: brief
+            .parts
+            .iter()
+            .map(|p| CloneGrant {
+                url: format!("https://github.com/{}.git", p.repo),
+                username: "x-access-token".into(),
+                token: clone_token.clone(),
+                expires_at: expires_at.clone(),
+            })
+            .collect(),
         brief,
     })
 }
@@ -1730,8 +1750,36 @@ pub async fn upload(
         }
         Err(e) => return unavailable("Waiting round not read", e),
     };
+    let brief: Option<Brief> = t
+        .blob(&Tables::blob_key(&team_id, &run_id, req.round, "brief"))
+        .await
+        .unwrap_or(None);
+    let brief = match brief {
+        Some(b) => b,
+        None => return unavailable("Run brief not read", "missing"),
+    };
+    // A round across several repositories uploads each part on its own
+    // (`req.repo`), then its own repository's.
+    let part = match req.repo.trim() {
+        "" => None,
+        r if r.eq_ignore_ascii_case(&w.repo) => None,
+        r => match brief.part(r) {
+            Some(p) => Some(p.clone()),
+            None => {
+                return fail(
+                    StatusCode::BAD_REQUEST,
+                    ErrorCode::Invalid,
+                    "That repository isn't part of this round.",
+                )
+            }
+        },
+    };
+    let repo = part
+        .as_ref()
+        .map(|p| p.repo.clone())
+        .unwrap_or_else(|| w.repo.clone());
     let login = c.member.github_login.clone().unwrap_or_default();
-    match super::github_permission(&state, w.installation_id, &w.repo, &login).await {
+    match super::github_permission(&state, w.installation_id, &repo, &login).await {
         Ok(p) if super::can_read(&p) => {}
         Ok(_) => {
             return fail(
@@ -1742,30 +1790,31 @@ pub async fn upload(
         }
         Err(e) => return unavailable("GitHub access not checked", e),
     }
-    let brief: Option<Brief> = t
-        .blob(&Tables::blob_key(&team_id, &run_id, req.round, "brief"))
-        .await
-        .unwrap_or(None);
-    let brief = match brief {
-        Some(b) => b,
-        None => return unavailable("Run brief not read", "missing"),
+    // The round's own final upload with nothing in its own repository,
+    // after its parts were kept: it lands the parts.
+    if part.is_none()
+        && !brief.parts.is_empty()
+        && req.kind == UploadKind::Final
+        && req.commits.is_empty()
+    {
+        return parts_only(&state, &c, &t, &run_id, &req, &brief, &w).await;
+    }
+    let (base_sha, plan, scope) = match &part {
+        Some(p) => (p.base_sha.clone(), p.plan.clone(), p.scope.clone()),
+        None => (
+            brief.base_sha.clone(),
+            brief.plan.clone(),
+            brief.scope.clone(),
+        ),
     };
-    let plan_files: Vec<String> = brief.plan.iter().flat_map(|p| p.files.clone()).collect();
+    let plan_files: Vec<String> = plan.iter().flat_map(|p| p.files.clone()).collect();
     let changed: BTreeSet<String> = req
         .commits
         .iter()
         .flat_map(|c| c.files.iter().map(|f| f.path.clone()))
         .filter_map(|p| runner_api::paths::normal(&p))
         .collect();
-    let before = match before_texts(
-        &state,
-        w.installation_id,
-        &w.repo,
-        &brief.base_sha,
-        &changed,
-    )
-    .await
-    {
+    let before = match before_texts(&state, w.installation_id, &repo, &base_sha, &changed).await {
         Ok(b) => b,
         Err(e) => return unavailable("Base files not read for the gate", e),
     };
@@ -1773,11 +1822,11 @@ pub async fn upload(
     let outcome = gate::check(
         &req,
         &gate::Context {
-            repo: &w.repo,
-            base_sha: &brief.base_sha,
+            repo: &repo,
+            base_sha: &base_sha,
             posted_hash: posted,
             plan_files: &plan_files,
-            scope: &brief.scope,
+            scope: &scope,
             policy: &team.policy.local_runs,
             before: &before,
         },
@@ -1838,18 +1887,40 @@ pub async fn upload(
         });
     }
     let upload_id = ulid::Ulid::new().to_string();
+    let kept = Accepted {
+        base_sha: base_sha.to_string(),
+        repo: repo.clone(),
+        installation_id: w.installation_id,
+        person_id: c.device.person_id.clone(),
+        commits: to_accepted(&outcome),
+    };
+    // A part: its final upload is kept for the round's own landing; a
+    // checkpoint of a part is never kept (the round's own carries the
+    // run on).
+    if let Some(p) = &part {
+        if req.kind == UploadKind::Final {
+            let key = Tables::part_key(&team_id, &run_id, req.round, &p.repo);
+            let up = PartUpload {
+                accepted: kept,
+                regenerate: outcome.regenerate.iter().cloned().collect(),
+                flags: outcome.flags.clone(),
+            };
+            if let Err(e) = t.put_blob(&key, &up).await {
+                return unavailable("Upload not kept", e);
+            }
+        }
+        return ok(UploadAnswer {
+            verdict: outcome.verdict,
+            upload_id,
+            notes: outcome.notes,
+            flags: outcome.flags,
+        });
+    }
     let name = match req.kind {
         UploadKind::Checkpoint => "checkpoint".to_string(),
         UploadKind::Final => format!("upload-{upload_id}"),
     };
     let key = Tables::blob_key(&team_id, &run_id, req.round, &name);
-    let kept = Accepted {
-        base_sha: brief.base_sha.clone(),
-        repo: w.repo.clone(),
-        installation_id: w.installation_id,
-        person_id: c.device.person_id.clone(),
-        commits: to_accepted(&outcome),
-    };
     if let Err(e) = t.put_blob(&key, &kept).await {
         return unavailable("Upload not kept", e);
     }
@@ -1901,6 +1972,92 @@ pub async fn upload(
         upload_id,
         notes: outcome.notes,
         flags: outcome.flags,
+    })
+}
+
+/// The round's own final upload with no commit in its own repository, in
+/// a round across several repositories: taken when at least one part's
+/// final upload was kept, and the landing lands the parts.
+async fn parts_only(
+    state: &AppState,
+    c: &Caller,
+    t: &Tables,
+    run_id: &str,
+    req: &UploadRequest,
+    brief: &Brief,
+    w: &common::local_runs::store::Work,
+) -> Response {
+    let team_id = c.device.team_id.clone();
+    let mut kept = 0;
+    for p in &brief.parts {
+        let key = Tables::part_key(&team_id, run_id, req.round, &p.repo);
+        if matches!(t.blob::<PartUpload>(&key).await, Ok(Some(_))) {
+            kept += 1;
+        }
+    }
+    if kept == 0 || req.base_sha != brief.base_sha {
+        return ok(UploadAnswer {
+            verdict: Verdict::Refused,
+            upload_id: String::new(),
+            notes: vec![runner_api::upload::GateNote {
+                code: "too_many".into(),
+                path: String::new(),
+                line: 0,
+                message: "The round changed nothing in any of its repositories.".into(),
+            }],
+            flags: Vec::new(),
+        });
+    }
+    let upload_id = ulid::Ulid::new().to_string();
+    let key = Tables::blob_key(&team_id, run_id, req.round, &format!("upload-{upload_id}"));
+    let own = Accepted {
+        base_sha: brief.base_sha.clone(),
+        repo: w.repo.clone(),
+        installation_id: w.installation_id,
+        person_id: c.device.person_id.clone(),
+        commits: Vec::new(),
+    };
+    if let Err(e) = t.put_blob(&key, &own).await {
+        return unavailable("Upload not kept", e);
+    }
+    match t
+        .fenced(
+            &team_id,
+            run_id,
+            &c.holder(),
+            req.epoch,
+            &[("local_state", s("uploading"))],
+            None,
+        )
+        .await
+    {
+        Ok(Write::Done) => {}
+        Ok(Write::Refused) => {
+            return fail(
+                StatusCode::CONFLICT,
+                ErrorCode::EpochMoved,
+                "This run moved on.",
+            )
+        }
+        Err(e) => return unavailable("Upload state not written", e),
+    }
+    let msg = common::messages::WorkerMessage::LocalLand(common::local_runs::LandMessage {
+        team_id: team_id.clone(),
+        run_id: run_id.to_string(),
+        round: req.round,
+        epoch: req.epoch,
+        upload_key: key,
+        regenerate: Vec::new(),
+        flags: Vec::new(),
+    });
+    if let Err(e) = super::to_worker(state, &msg).await {
+        return unavailable("Landing not queued", e);
+    }
+    ok(UploadAnswer {
+        verdict: Verdict::Accepted,
+        upload_id,
+        notes: Vec::new(),
+        flags: Vec::new(),
     })
 }
 

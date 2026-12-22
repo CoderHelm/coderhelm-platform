@@ -27,6 +27,7 @@ pub const FIELD: &str = "wait_escalation";
 /// code (`merge_standing`); a run question is `needs_input`.
 pub const KINDS: &[&str] = &[
     "conflict",
+    "conflict_refused",
     "review_changes_requested",
     "needs_person_approval",
     "repo_requires_person_review",
@@ -110,6 +111,9 @@ pub fn code_of(status: &str, standing_json: &str) -> Option<String> {
 pub fn what_words(code: &str) -> &'static str {
     match code {
         "conflict" => "The pull request has a merge conflict with its base.",
+        "conflict_refused" => {
+            "The pull request has a merge conflict CoderHelm refused to resolve; a person resolves it."
+        }
         "review_changes_requested" => "CoderHelm's review asks for changes.",
         "needs_person_approval" => "A person's approval is required before it merges.",
         "repo_requires_person_review" => "The repository requires a person's review.",
@@ -129,7 +133,8 @@ pub fn deadline_secs(code: &str) -> Option<i64> {
         | "repo_requires_person_review"
         | "needs_input"
         | "auto_merge_off"
-        | "plan_needs_access" => Some(PERSON_SECS),
+        | "plan_needs_access"
+        | "conflict_refused" => Some(PERSON_SECS),
         _ => None,
     }
 }
@@ -166,6 +171,7 @@ pub fn next(esc: &Escalation, now: i64) -> Step {
         | "needs_input"
         | "auto_merge_off"
         | "plan_needs_access"
+        | "conflict_refused"
             if !esc.reminded =>
         {
             Step::Remind
@@ -374,6 +380,9 @@ pub fn team_words(code: &str) -> &'static str {
             "is waiting for someone on the team to merge it, as the team's rule asks"
         }
         "plan_needs_access" => "is waiting for access to a repository CoderHelm cannot write to",
+        "conflict_refused" => {
+            "still has a merge conflict CoderHelm refused to resolve, waiting for a person"
+        }
         _ => "is still waiting for an approval after a reminder",
     }
 }
@@ -384,6 +393,7 @@ pub fn reminder_words(code: &str) -> &'static str {
         "needs_input" => "CoderHelm asked a question on this run a day ago and is still waiting for the answer.",
         "auto_merge_off" => "This pull request has waited a day for someone to merge it; the team's rule leaves the merge to a person.",
         "plan_needs_access" => "This run has waited a day for access to a repository CoderHelm cannot write to.",
+        "conflict_refused" => "This pull request has waited a day for a person to resolve a merge conflict CoderHelm refused to resolve.",
         _ => "This pull request has waited a day for your approval; CoderHelm cannot merge it without it.",
     }
 }

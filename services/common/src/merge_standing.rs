@@ -40,6 +40,10 @@ pub struct Facts {
     pub checks_running: bool,
     /// The pull request conflicts with its base.
     pub conflict: bool,
+    /// CoderHelm refused to merge the base in, and the refusal stands: the
+    /// same versions of the file it refused are still the ones in conflict
+    /// (`merge3::Refusals`). A person resolves it.
+    pub conflict_refused: Option<ConflictRefused>,
     /// The repository's auto-merge setting, and whether it asks for a
     /// person's approval before CoderHelm merges.
     pub auto_merge: bool,
@@ -64,12 +68,22 @@ pub struct Facts {
     pub plan_person: Option<PersonOnly>,
 }
 
+/// A conflict CoderHelm refused to resolve, as the standing names it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConflictRefused {
+    /// The file the refused merge was about.
+    pub path: String,
+    /// Why it was refused, as the run page said it.
+    pub why: String,
+}
+
 /// One standing, as shown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Standing {
     /// Stable code: `merged`, `closed`, `reviewing`, `fixing_review`,
     /// `review_changes_requested`, `checks_running`, `checks_failing`,
-    /// `conflict`, `draft`, `auto_merge_off`, `needs_person_approval`,
+    /// `conflict`, `conflict_refused`, `draft`, `auto_merge_off`,
+    /// `needs_person_approval`,
     /// `repo_requires_person_review`, `merging`.
     pub code: String,
     /// What is true now, one sentence.
@@ -92,6 +106,11 @@ pub struct Standing {
     /// reuses this one's reads says it again ([`kept_blocked_why`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_why: Option<crate::own_push::Blocked>,
+    /// The file a refused conflict is in (`conflict_refused`); empty
+    /// otherwise. Kept with the standing so its question names the file
+    /// on any later read.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -144,7 +163,13 @@ impl Standing {
             link,
             approvals: 0,
             blocked_why: None,
+            file: String::new(),
         }
+    }
+
+    fn with_file(mut self, path: &str) -> Standing {
+        self.file = path.to_string();
+        self
     }
 
     fn with_approvals(mut self, n: u32) -> Standing {
@@ -220,9 +245,23 @@ impl Standing {
             )
             .ok(),
             "plan_needs_access" => admit(Want::Grant(Grantor::OrgOwner), &self.text).ok(),
+            "conflict_refused" => admit(Want::ProductDecision, &conflict_question(&self.file)).ok(),
             _ => None,
         }
     }
+}
+
+/// The one question a refused conflict asks a person, about `path`.
+fn conflict_question(path: &str) -> String {
+    let file = if path.is_empty() {
+        "the conflicting file".to_string()
+    } else {
+        format!("`{path}`")
+    };
+    format!(
+        "resolve the conflict in {file} on the branch: keep this branch's lines, the base's, \
+         or combine them"
+    )
 }
 
 /// The standing of `repo`'s pull request, from the facts, first holder
@@ -272,6 +311,25 @@ fn decide_raw(repo: &str, f: &Facts) -> Standing {
             false,
             none(),
         );
+    }
+    if let Some(r) = f.conflict_refused.as_ref().filter(|_| f.conflict) {
+        let why = match r.why.trim().trim_end_matches('.') {
+            "" => "it can't merge the two sides safely",
+            w => w,
+        };
+        return Standing::new(
+            "conflict_refused",
+            format!(
+                "The pull request conflicts with its base branch in `{}`, and CoderHelm refused \
+                 to merge it: {why}.",
+                r.path
+            ),
+            "A person resolves the conflict on the branch (or answers the question on the pull \
+             request); CoderHelm reviews the new head and takes it from there.",
+            true,
+            String::new(),
+        )
+        .with_file(&r.path);
     }
     if f.conflict {
         return Standing::new(
@@ -511,6 +569,37 @@ mod tests {
         // Not working means no round runs: none is promised.
         assert!(!s.text.contains("next fix round"), "{}", s.text);
         assert!(s.text.contains("review notes"), "{}", s.text);
+    }
+
+    #[test]
+    fn a_conflict_coderhelm_refused_names_the_person_and_why() {
+        let mut f = clear();
+        f.conflict = true;
+        let s = decide("acme/shop", &f);
+        assert_eq!(s.code, "conflict");
+        assert!(!s.needs_person);
+        assert!(s.next.contains("CoderHelm merges the base branch in"));
+        f.conflict_refused = Some(ConflictRefused {
+            path: "web/src/cart.ts".into(),
+            why: "both sides changed the same lines with different intent".into(),
+        });
+        let s = decide("acme/shop", &f);
+        assert_eq!(s.code, "conflict_refused");
+        assert!(s.needs_person, "{s:?}");
+        assert!(s.text.contains("`web/src/cart.ts`"), "{}", s.text);
+        assert!(s.text.contains("different intent"), "{}", s.text);
+        assert!(!s.next.contains("CoderHelm merges the base branch in"));
+        assert!(s.next.contains("A person resolves the conflict"));
+        assert_eq!(s.file, "web/src/cart.ts");
+        let p = s.person_only().expect("a typed hand-off");
+        assert_eq!(p.code(), "product_decision");
+        assert!(p.line().contains("`web/src/cart.ts`"));
+        // Stored and read again: the same question.
+        let back = Standing::from_json(&s.to_json()).unwrap();
+        assert_eq!(back.person_only(), Some(p));
+        // A refusal that no longer matches a conflict says nothing.
+        f.conflict = false;
+        assert_ne!(decide("acme/shop", &f).code, "conflict_refused");
     }
 
     #[test]

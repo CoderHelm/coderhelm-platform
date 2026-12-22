@@ -94,7 +94,11 @@ async fn run_strings(
 /// the plan's criteria map (`ep::criteria_or_map`), so a run whose ticket
 /// text gives none (an empty issue body) is still proven on what its plan
 /// said it does.
-async fn criteria_of(state: &WorkerState, team_id: &str, run_id: &str) -> Vec<ep::Criterion> {
+pub(crate) async fn criteria_of(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+) -> Vec<ep::Criterion> {
     let v = run_strings(state, team_id, run_id, &["title", "ticket_body", "repo"]).await;
     let (title, body, repo) = (
         v[0].clone().unwrap_or_default(),

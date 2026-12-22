@@ -93,6 +93,12 @@ pub struct UploadRequest {
     /// [`diff_hash`] of `commits`.
     pub diff_hash: String,
     pub commits: Vec<UploadCommit>,
+    /// In a round across several repositories, the part this upload is
+    /// for (`owner/name`, one of the brief's parts), uploaded before the
+    /// round's own; empty: the brief's `repo`. A part's final upload is
+    /// kept and lands with the round's own final upload.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repo: String,
 }
 
 /// Why the gate refused an upload, or held one of its files. The words

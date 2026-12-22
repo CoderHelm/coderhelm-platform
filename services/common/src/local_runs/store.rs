@@ -977,6 +977,23 @@ impl Tables {
         format!("local-runs/{team}/{run}/{round}/{name}.json")
     }
 
+    /// Where a part's final upload is kept ([`PartUpload`]): one per
+    /// repository of the round, the latest kept.
+    pub fn part_key(team: &str, run: &str, round: u32, repo: &str) -> String {
+        let name = repo
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                    c
+                } else {
+                    '~'
+                }
+            })
+            .collect::<String>();
+        Self::blob_key(team, run, round, &format!("part-{name}"))
+    }
+
     pub async fn put_blob<T: Serialize>(&self, key: &str, v: &T) -> Result<(), String> {
         let body = serde_json::to_vec(v).map_err(err)?;
         self.s3
@@ -1200,6 +1217,21 @@ pub struct Accepted {
     pub installation_id: u64,
     pub person_id: String,
     pub commits: Vec<AcceptedCommit>,
+}
+
+/// One part's accepted final upload in a round across several
+/// repositories (`runner_api::run::Brief::parts`): kept at
+/// [`Tables::part_key`] until the round's own final upload lands it with
+/// the rest.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PartUpload {
+    pub accepted: Accepted,
+    /// Folders whose lockfile the server writes again in this repository.
+    #[serde(default)]
+    pub regenerate: Vec<String>,
+    /// The gate's flags for this repository's files.
+    #[serde(default)]
+    pub flags: Vec<runner_api::upload::GateNote>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

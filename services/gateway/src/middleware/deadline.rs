@@ -29,6 +29,9 @@ use serde_json::json;
 
 /// Kept back from the invocation's deadline to log and answer.
 pub const ANSWER_TIME: Duration = Duration::from_millis(1500);
+/// Kept back from the request's budget when work behind the route
+/// (`behind`) is given its time: the answer is never late for it.
+const BEHIND_MARGIN: Duration = Duration::from_millis(500);
 
 /// What one timed-out request logs (no content: the route's pattern,
 /// the method, durations and AWS operation names).
@@ -85,6 +88,10 @@ where
 {
     let calls = Calls::default();
     let started = Instant::now();
+    // What the route starts behind its answer finishes inside the request
+    // (`behind`), never past the time kept to answer.
+    let latest = budget.map(|b| started + b.saturating_sub(BEHIND_MARGIN));
+    let fut = crate::behind::scope(crate::behind::BUDGET, latest, fut);
     let work = call_clock::within(calls.clone(), fut);
     let Some(budget) = budget else {
         return Ok(work.await);
