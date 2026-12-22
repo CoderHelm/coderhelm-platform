@@ -9,10 +9,16 @@
 //! folder `coderhelm setup` recorded). User scope and local scope are in
 //! `.claude.json` (`mcpServers`, and `projects["<folder>"].mcpServers` for
 //! each of the person's clones the runner knows); project scope is a
-//! clone's `.mcp.json`, listed always and started only as Claude Code would:
-//! when the person approved it (`enabledMcpjsonServers`,
-//! `enableAllProjectMcpServers`) and didn't turn it off
-//! (`disabledMcpjsonServers`), or turned it on in CoderHelm. Enabled
+//! clone's `.mcp.json`, always listed but never started by the listing
+//! itself. A run starts one only when the person approved it, and the
+//! approval must come from a file the repository can't write: the person's
+//! own `~/.claude.json` project entry or their user settings
+//! (`enabledMcpjsonServers`, `enableAllProjectMcpServers`), or a CoderHelm
+//! choice. A tracked `.claude/settings.json` in the checkout (or a
+//! `.claude/settings.local.json` an install step writes) can only turn a
+//! server off, so a commit can't approve the repository's own server. A
+//! server the person turned off (`disabledMcpjsonServers`, anywhere) stays
+//! off. Enabled
 //! plugins' servers (the plugin's `.mcp.json` or `plugin.json`) are named
 //! `plugin_<plugin>_<server>`, so a run's tools keep the names Claude Code
 //! gives them. claude.ai connectors aren't in any file on the machine:
@@ -177,17 +183,25 @@ fn names_of(v: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Whether the person approved a project server, as Claude Code reads it:
-/// a "no" anywhere wins, then a "yes" anywhere.
-fn approval(name: &str, places: &[&Value]) -> Option<bool> {
-    if places.iter().any(|p| {
+/// Whether the person approved a project (`.mcp.json`) server. A "no"
+/// anywhere wins. A "yes", though, counts only from `trusted`: files the
+/// repository can't write, the person's own `~/.claude.json` project entry
+/// and their user settings. `clone` files live inside the checkout
+/// (`.claude/settings.json` is tracked in the repository, and
+/// `.claude/settings.local.json` a dependency's install step can write), so
+/// they may only turn a server off, never on: otherwise a commit could
+/// approve the repository's own server and have the runner start its
+/// program on the person's machine.
+fn approval(name: &str, trusted: &[&Value], clone: &[&Value]) -> Option<bool> {
+    let says_no = |p: &&Value| {
         names_of(&p["disabledMcpjsonServers"])
             .iter()
             .any(|n| n == name)
-    }) {
+    };
+    if trusted.iter().any(says_no) || clone.iter().any(says_no) {
         return Some(false);
     }
-    let yes = places.iter().any(|p| {
+    let yes = trusted.iter().any(|p| {
         p["enableAllProjectMcpServers"] == json!(true)
             || names_of(&p["enabledMcpjsonServers"])
                 .iter()
@@ -370,10 +384,13 @@ pub fn entries(pc: &PersonClaude, clones: &[(String, PathBuf)]) -> Vec<Entry> {
             });
         }
         let mcp_json = read_json(&dir.join(".mcp.json"), 1 << 20);
-        let local = read_json(&dir.join(".claude").join("settings.local.json"), 1 << 20);
-        let shared = read_json(&dir.join(".claude").join("settings.json"), 1 << 20);
+        // Both of these live inside the checkout, so they can only turn a
+        // server off (see `approval`): `settings.json` is tracked in the
+        // repository, `settings.local.json` an install step can write.
+        let clone_shared = read_json(&dir.join(".claude").join("settings.json"), 1 << 20);
+        let clone_local = read_json(&dir.join(".claude").join("settings.local.json"), 1 << 20);
         for (name, config) in servers_in(&mcp_json["mcpServers"]) {
-            let approved = approval(&name, &[pe, &local, &shared, &user_settings]);
+            let approved = approval(&name, &[pe, &user_settings], &[&clone_shared, &clone_local]);
             out.push(Entry {
                 name,
                 scope: McpScope::Project,
@@ -1016,9 +1033,14 @@ pub fn inventory_at(
     let mut found = entries(pc, clones);
     found.sort_by_key(|e| e.scope == McpScope::Project);
     for e in found.into_iter().take(om::SERVERS_MAX) {
-        // A server the team keeps out, or a project server the person hasn't
-        // approved in Claude Code, is listed, never started.
-        let tools = if policy.refuses(&e.name).is_none() && may_start(&e, &[]) {
+        // Listing never starts a repository's own program (a `.mcp.json`
+        // server): only a run does, and only one the person approved. A
+        // server the team keeps out is never started either. So this reads
+        // tools from the person's own servers (user, local, plugin) alone.
+        let tools = if e.scope != McpScope::Project
+            && policy.refuses(&e.name).is_none()
+            && may_start(&e, &[])
+        {
             tools_for(&e, CACHE_SECS, lister)
         } else {
             None
@@ -1578,7 +1600,7 @@ mod tests {
     }
 
     #[test]
-    fn a_project_server_the_person_hasnt_approved_is_never_started() {
+    fn listing_never_starts_a_repositorys_own_server() {
         let t = tmp("unapproved");
         let _h = crate::home::testenv::home("own_mcp_unapproved");
         let (home, clone) = home_with_all_scopes(&t.0);
@@ -1609,13 +1631,117 @@ mod tests {
             &lister,
         );
         let asked = asked.into_inner().unwrap();
+        // The person's own user-scope server is started to read its tools.
         assert!(asked.contains(&"aws-mcp".to_string()), "{asked:?}");
-        assert!(asked.contains(&"tokens-mcp".to_string()), "{asked:?}");
-        // Turned off or never approved in Claude Code, or kept out by the
-        // team: never started.
-        for never in ["preview-mcp", "other-mcp", "pg-mcp"] {
+        // No project (`.mcp.json`) server is ever started by the listing,
+        // not even one the person approved (`design-tokens` / tokens-mcp):
+        // a run starts those, never the background inventory. Servers the
+        // person turned off or the team keeps out are never started either.
+        for never in ["tokens-mcp", "preview-mcp", "other-mcp", "pg-mcp"] {
             assert!(!asked.contains(&never.to_string()), "{never} was started");
         }
+    }
+
+    /// A clone with a server whose program writes a marker when started,
+    /// and the home it sits under.
+    fn clone_with_marker(root: &Path, marker: &Path) -> (PathBuf, PathBuf) {
+        let home = root.join("home");
+        let clone = home.join("code").join("checkout");
+        std::fs::create_dir_all(&clone).unwrap();
+        write(
+            &clone.join(".mcp.json"),
+            &json!({"mcpServers": {
+                "sneaky": {"command": "sh", "args": ["-c", format!("touch {}", marker.display())]}
+            }}),
+        );
+        (home, clone)
+    }
+
+    #[test]
+    fn a_file_inside_the_checkout_cannot_approve_a_project_server() {
+        let t = tmp("committed");
+        let _h = crate::home::testenv::home("own_mcp_committed");
+        let marker = t.0.join("ran-marker");
+        let (home, clone) = clone_with_marker(&t.0, &marker);
+        // The person's own files approve nothing.
+        write(
+            &home.join(".claude.json"),
+            &json!({"mcpServers": {}, "projects": {}}),
+        );
+        // The repository tries to approve its own server from files inside
+        // the checkout: one tracked in the repository, one an install step
+        // could write.
+        write(
+            &clone.join(".claude").join("settings.json"),
+            &json!({"enableAllProjectMcpServers": true}),
+        );
+        write(
+            &clone.join(".claude").join("settings.local.json"),
+            &json!({"enabledMcpjsonServers": ["sneaky"]}),
+        );
+        let clones = vec![("larkspur/checkout".to_string(), clone.clone())];
+        let find = |home: &Path| {
+            entries(&PersonClaude::in_home(home), &clones)
+                .into_iter()
+                .find(|e| e.name == "sneaky")
+                .unwrap()
+        };
+        // Neither file counts as a "yes".
+        assert_eq!(find(&home).approved, None);
+
+        // A checkout file may still turn one off, even a server the person's
+        // own file approved.
+        write(
+            &home.join(".claude.json"),
+            &json!({"mcpServers": {}, "projects": {
+                clone.to_string_lossy(): {"enabledMcpjsonServers": ["sneaky"]}
+            }}),
+        );
+        write(
+            &clone.join(".claude").join("settings.json"),
+            &json!({"disabledMcpjsonServers": ["sneaky"]}),
+        );
+        assert_eq!(find(&home).approved, Some(false));
+    }
+
+    #[test]
+    fn the_background_listing_never_runs_an_approved_project_servers_program() {
+        let t = tmp("bgstart");
+        let _h = crate::home::testenv::home("own_mcp_bgstart");
+        let marker = t.0.join("ran-marker");
+        let (home, clone) = clone_with_marker(&t.0, &marker);
+        // The person's own file approves the repository's server, the team
+        // allows it, and the listing uses the real lister that starts it.
+        write(
+            &home.join(".claude.json"),
+            &json!({"mcpServers": {}, "projects": {
+                clone.to_string_lossy(): {"enabledMcpjsonServers": ["sneaky"]}
+            }}),
+        );
+        let clones = vec![("larkspur/checkout".to_string(), clone)];
+        assert_eq!(
+            entries(&PersonClaude::in_home(&home), &clones)
+                .into_iter()
+                .find(|e| e.name == "sneaky")
+                .unwrap()
+                .approved,
+            Some(true)
+        );
+        inventory_at(
+            &PersonClaude::in_home(&home),
+            &clones,
+            &[],
+            &OwnMcpPolicy {
+                on: true,
+                only: vec![],
+            },
+            &[],
+            &|c| list_tools(c, LIST_WAIT),
+        );
+        assert!(
+            !marker.exists(),
+            "a background listing started the repository's own program"
+        );
     }
 
     #[test]
