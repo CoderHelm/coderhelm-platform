@@ -183,15 +183,15 @@ async fn claim(state: &WorkerState, c: &Candidate, head: &str, asked: bool) -> b
 /// A person's pull request as the passes read a run's: the same record with
 /// no run in it.
 fn person_candidate(team_id: &str, p: &common::messages::PersonPr) -> Option<Candidate> {
-    pr_watch::candidate_of(&HashMap::from([
-        ("team_id".to_string(), attr_s(team_id)),
-        ("repo".to_string(), attr_s(&p.repo)),
-        ("pr_number".to_string(), AttributeValue::N(p.pr.to_string())),
-        (
-            "installation_id".to_string(),
-            AttributeValue::N(p.installation_id.to_string()),
-        ),
-    ]))
+    let (owner, repo) = p.repo.split_once('/')?;
+    (p.pr > 0 && p.installation_id > 0 && !team_id.is_empty()).then(|| Candidate {
+        team_id: team_id.to_string(),
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+        pr: p.pr,
+        installation_id: p.installation_id,
+        ..Default::default()
+    })
 }
 
 async fn candidate(state: &WorkerState, msg: &ExpoProofMessage) -> Option<Candidate> {
