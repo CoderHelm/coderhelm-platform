@@ -396,17 +396,13 @@ fn keys_in(text: &str) -> Vec<String> {
             .contains(&w)
     };
     let mut out: Vec<String> = Vec::new();
-    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || "._-[]".contains(c))) {
-        let word = word.trim_matches('.');
+    for word in text.split_whitespace() {
+        let word = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != ']');
         let mut parts = word.split(['.', '[', ']']).filter(|p| !p.is_empty());
         let Some(top) = parts.next().filter(|t| TOP_KEYS.contains(t)) else {
             continue;
         };
-        let rest: Vec<&str> = parts.collect();
-        if rest.is_empty() {
-            continue;
-        }
-        let said = rest.iter().map(|p| if known(p) { p } else { "*" });
+        let said = parts.map(|p| if known(p) { p } else { "*" });
         let line = [top].into_iter().chain(said).collect::<Vec<_>>().join(".");
         if !out.contains(&line) && out.len() < 3 {
             out.push(line);
@@ -1183,8 +1179,10 @@ pub fn sanitize(cfg: &Value, ctx: &CheckCtx) -> Value {
         m.remove("name");
     }
     for top in ["volumes", "networks", "secrets", "configs"] {
-        for v in c[top]
-            .as_object_mut()
+        // `get_mut`, since indexing would add the section, empty.
+        for v in c
+            .get_mut(top)
+            .and_then(|t| t.as_object_mut())
             .into_iter()
             .flat_map(|m| m.values_mut())
         {
@@ -1194,7 +1192,7 @@ pub fn sanitize(cfg: &Value, ctx: &CheckCtx) -> Value {
             }
         }
     }
-    if let Some(svcs) = c["services"].as_object_mut() {
+    if let Some(svcs) = c.get_mut("services").and_then(|s| s.as_object_mut()) {
         for s in svcs.values_mut() {
             let Some(o) = s.as_object_mut() else { continue };
             for k in [
@@ -1486,6 +1484,21 @@ mod tests {
     }
 
     #[test]
+    fn a_checked_file_gains_no_sections() {
+        let ctx = CheckCtx {
+            worktree: "/w".into(),
+            mirror: "/m".into(),
+            registries: vec![],
+            builds: false,
+        };
+        let cfg = json!({"name": "x", "services": {"db": {"image": "postgres:16"}}});
+        assert_eq!(
+            sanitize(&cfg, &ctx),
+            json!({"services": {"db": {"image": "postgres:16"}}})
+        );
+    }
+
+    #[test]
     fn what_compose_stopped_at_is_said_without_values() {
         let out = |code, stdout: &str, stderr: &str| super::super::docker::Out {
             code,
@@ -1507,6 +1520,13 @@ mod tests {
             "{e}"
         );
         assert!(!e.contains("hunter2") && !e.contains("s3cret"), "{e}");
+        let e = read_back(&out(
+            1,
+            "",
+            "validating /run/services/c.json: configs must be a mapping",
+        ))
+        .unwrap_err();
+        assert!(e.ends_with("stopped at configs."), "{e}");
         let e = read_back(&out(1, "", "it went wrong: hunter2")).unwrap_err();
         assert!(e.ends_with("ended with code 1."), "{e}");
         let e = read_back(&out(0, "hunter2 {}", "")).unwrap_err();
