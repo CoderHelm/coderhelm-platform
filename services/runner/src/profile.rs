@@ -373,10 +373,20 @@ impl RunProfile {
         for sub in ["state", "run", "logs", "reports", "bin", "config.json"] {
             cred_files.push(json!({"path": self.root.join(sub).to_string_lossy(), "mode": "deny"}));
         }
-        let deny_read: Vec<String> = ["state", "run", "logs", "reports", "bin", "config.json"]
-            .iter()
-            .map(|s| self.root.join(s).to_string_lossy().to_string())
-            .collect();
+        // `setup` holds the copied skills of every run going on; a run gets
+        // its own back (`setup::Mirrored::apply`).
+        let deny_read: Vec<String> = [
+            "state",
+            "run",
+            "setup",
+            "logs",
+            "reports",
+            "bin",
+            "config.json",
+        ]
+        .iter()
+        .map(|s| self.root.join(s).to_string_lossy().to_string())
+        .collect();
 
         // Git's own files, for Claude's tools and its commands alike.
         let keep: Vec<String> = crate::copies::guarded(&self.worktree)

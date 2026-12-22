@@ -667,7 +667,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             crate::project::owner_clone(worktree).unwrap_or_else(|| home::clone_dir(&b.repo));
         crate::project::remove_worktree_of(&owner, worktree);
         crate::project::remember_brought(&c.run_id, &[]);
-        home::remove(&home::run_dir().join(&c.run_id));
+        home::remove_run_files(&c.run_id);
         home::remove(&home::runs_state_dir().join(&c.run_id));
         if !ctx.team.keep_clones {
             home::remove(&home::clone_dir(&b.repo));
@@ -1384,7 +1384,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     write_journal(&journal);
 
     let mut parser = stream::Parser::new(&cwd, &home::user_home());
-    let mut own_usage = setup::Usage::default();
+    let mut own_usage = setup::Usage::of(own.plugin_dir.as_deref());
     let started = Instant::now();
     let mut last_progress = Instant::now();
     let wall = Duration::from_secs(u64::from(b.limits.wall_minutes.max(1)) * 60);
@@ -1732,6 +1732,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
     }
     home::remove(&mcp::socket_path(&c.run_id));
+    // Only Claude reads the copied skills; a round kept to send later
+    // leaves none behind.
+    home::remove(&home::setup_dir().join(&c.run_id));
     if stopped.as_ref().is_some_and(|e| e.code == "R-HANDED-OVER") {
         // The copy and Claude's conversation are the person's now.
         let h = crate::handover::keep(
@@ -1745,7 +1748,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             ctx.team.keep_sessions,
         );
         ob.buffer.delete();
-        home::remove(&home::run_dir().join(&c.run_id));
+        home::remove_run_files(&c.run_id);
         home::remove(&home::runs_state_dir().join(&c.run_id));
         home::remove(&scratch);
         crate::handover::send_copy(&ctx.api, &ctx.device_id, &h);

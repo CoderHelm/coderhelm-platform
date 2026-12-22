@@ -186,7 +186,15 @@ pub fn macos_profile(
     for h in HIDDEN {
         p.push_str(&format!("  (subpath \"{}\")\n", sbpl_str(&home.join(h))));
     }
-    for sub in ["state", "run", "logs", "reports", "bin", "config.json"] {
+    for sub in [
+        "state",
+        "run",
+        "setup",
+        "logs",
+        "reports",
+        "bin",
+        "config.json",
+    ] {
         p.push_str(&format!("  (subpath \"{}\")\n", sbpl_str(&root.join(sub))));
     }
     p.push_str(")\n");
@@ -263,7 +271,7 @@ pub fn wrap(
                     ]);
                 }
             }
-            for sub in ["state", "run", "logs", "reports", "bin"] {
+            for sub in ["state", "run", "setup", "logs", "reports", "bin"] {
                 let p = root.join(sub);
                 if p.is_dir() {
                     a.extend(["--tmpfs".into(), p.to_string_lossy().into()]);
