@@ -1068,23 +1068,12 @@ async fn say(state: &WorkerState, team: &str, gh: &GitHubClient, c: &mut Care, a
     if c.comment_said == body {
         return;
     }
-    let old = c.comment_id;
-    let edited = if old == 0 || anew {
-        false
-    } else {
-        gh.edit_issue_comment(owner, repo, old, &body).await.is_ok()
-    };
-    if !edited {
-        // The comment is gone, or never was.
-        match gh.create_issue_comment(owner, repo, c.number, &body).await {
-            Ok(v) => c.comment_id = v["id"].as_u64().unwrap_or(0),
-            Err(e) => {
-                warn!(repo = %c.repo, pr = c.number, error = %e, "Could not write the status comment");
-                return;
-            }
-        }
-        if old != 0 && old != c.comment_id {
-            let _ = gh.delete_issue_comment(owner, repo, old).await;
+    match super::conversation::keep_card(gh, owner, repo, c.number, c.comment_id, &body, anew).await
+    {
+        Ok(id) => c.comment_id = id,
+        Err(e) => {
+            warn!(repo = %c.repo, pr = c.number, error = %e, "Could not write the status comment");
+            return;
         }
     }
     c.comment_said = body.clone();
