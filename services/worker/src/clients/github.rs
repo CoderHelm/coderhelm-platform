@@ -1908,6 +1908,17 @@ impl GitHubClient {
         // the description of its pull request is rebuilt for the new head
         // (`passes::description::reconcile_moved`).
         let built = req.try_clone().and_then(|r| r.build().ok());
+        // A person cancelled the run this work is for (`common::run_stop`):
+        // nothing more is pushed, commented or merged. The refusal is a quiet
+        // stop, never a failure that is retried, alerted or ended as failed;
+        // a push whose branch moved before it stays, and one that didn't
+        // move it sent nothing.
+        if let Some(r) = &built {
+            if !common::run_stop::write_allowed(r.method().as_str(), r.url().path()) {
+                tracing::info!(method = %r.method(), path = %r.url().path(), "The run was cancelled: this write is not sent");
+                return Err(Box::new(common::run_stop::RunStopped));
+            }
+        }
         let moving = built.as_ref().and_then(|r| {
             let body = r.body().and_then(|b| b.as_bytes()).unwrap_or_default();
             branch_moved_by(r.method().as_str(), r.url().path(), body)

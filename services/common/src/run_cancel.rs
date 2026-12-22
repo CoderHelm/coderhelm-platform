@@ -35,10 +35,12 @@ pub async fn after_cancel(
             .key("team_id", s(team))
             .key("run_id", s(run))
     };
-    // This life of the run ends.
+    // This life of the run ends. A stop recorded for an earlier cancel
+    // (before a Retry) is cleared, so the page reads Cancelling again
+    // until this cancel's work has stopped.
     let r = key(dynamo.update_item())
         .update_expression(format!(
-            "SET {} ADD {}",
+            "SET {} REMOVE cancel_stopped_at ADD {}",
             crate::run_stop::CANCEL_SET,
             crate::run_stop::CANCEL_ADD
         ))

@@ -40,7 +40,10 @@ const MAX_WAIT: Duration = Duration::from_secs(12 * 60);
 /// Wait `d`, or less: a person cancelling the run (`common::run_stop`)
 /// ends the wait at once.
 async fn nap(d: Duration) {
-    tokio::time::sleep(d).await;
+    tokio::select! {
+        _ = tokio::time::sleep(d) => {}
+        _ = common::run_stop::until_stopped() => {}
+    }
 }
 
 /// What a running build's poll does next.
@@ -56,9 +59,11 @@ pub(crate) enum Next {
     Wait,
 }
 
-pub(crate) fn next(done: bool, _stopped: bool, past_time: bool) -> Next {
+pub(crate) fn next(done: bool, stopped: bool, past_time: bool) -> Next {
     if done {
         Next::Read
+    } else if stopped {
+        Next::StopForCancel
     } else if past_time {
         Next::StopForTime
     } else {

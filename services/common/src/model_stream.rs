@@ -326,18 +326,32 @@ pub fn time_left() -> Option<std::time::Duration> {
     deadline().map(|d| d.saturating_duration_since(tokio::time::Instant::now()))
 }
 
+/// Resolves at the deadline, or when a person cancels the run this call
+/// works for (`run_stop`): a call under way is dropped and recorded the same
+/// way either way.
 async fn until(d: Option<tokio::time::Instant>) {
-    match d {
-        Some(d) => tokio::time::sleep_until(d).await,
-        None => std::future::pending::<()>().await,
+    let deadline = async {
+        match d {
+            Some(d) => tokio::time::sleep_until(d).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        _ = deadline => {}
+        _ = crate::run_stop::until_stopped() => {}
     }
 }
 
+/// Past the deadline, or the run was cancelled: no new attempt starts.
 fn past(d: Option<tokio::time::Instant>) -> bool {
-    d.is_some_and(|d| tokio::time::Instant::now() >= d)
+    crate::run_stop::stopped() || d.is_some_and(|d| tokio::time::Instant::now() >= d)
 }
 
 fn deadline_error() -> ModelCallError {
+    if crate::run_stop::stopped() {
+        // The words every `cancelled by user` check reads as a cancel.
+        return ModelCallError::new(ModelErrorKind::Network, crate::run_stop::STOPPED_TEXT);
+    }
     ModelCallError::new(
         ModelErrorKind::Network,
         "stopped before the Lambda's time ran out",
@@ -648,6 +662,9 @@ pub async fn open_metered<F>(
 where
     F: Fn() -> reqwest::RequestBuilder,
 {
+    if crate::run_stop::stopped() {
+        return Err(deadline_error());
+    }
     meter.admit().await?;
     let resp = crate::model_retry::send_streaming(build, schedule, label).await?;
     let request_id = resp
