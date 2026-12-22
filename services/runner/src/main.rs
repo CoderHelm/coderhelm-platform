@@ -53,6 +53,7 @@ fn main() {
         },
         "runs" => coderhelm_runner::steer_cli::cmd_runs(rest),
         "say" => coderhelm_runner::steer_cli::cmd_say(rest),
+        "retry" => coderhelm_runner::steer_cli::cmd_retry(rest),
         "attach" => coderhelm_runner::steer_cli::cmd_attach(rest),
         "asks" => asks::list_cmd(),
         "allow" => asks::allow_cmd(rest),

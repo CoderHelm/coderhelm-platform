@@ -64,6 +64,11 @@ pub struct Dependency {
     /// all of these merged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<Dependency>,
+    /// Planned work left on the run's open pull request that needs these
+    /// changes: everything else is built, and once they merged the run goes
+    /// on with exactly this. Empty for a run that waits before it codes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planned: Vec<String>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -185,6 +190,13 @@ pub fn note(dep: &Dependency) -> String {
     if !dep.line.is_empty() {
         return dep.line.clone();
     }
+    if !dep.planned.is_empty() {
+        return format!(
+            "Waiting for {} to merge. The rest is built; this run adds what needs it by itself \
+             after that.",
+            dep.label()
+        );
+    }
     format!(
         "Waiting for {} to merge; this run continues by itself after that.",
         dep.label()
@@ -231,6 +243,48 @@ pub fn target_missing(cause: &str) -> bool {
         .collect::<Vec<_>>()
         .join(" ");
     not_there_yet().iter().any(|re| re.is_match(&t))
+}
+
+/// Whether a planned task left undone waits for another change. A task not
+/// done usually says its own file doesn't exist, so that alone is work to
+/// build: this one names the merge it needs ("import the hook once it
+/// merges"), or the ticket or pull request its missing part comes from.
+/// Work for after this same pull request merges waits for nobody else.
+pub fn task_waits(item: &str) -> bool {
+    static RES: std::sync::OnceLock<[regex::Regex; 2]> = std::sync::OnceLock::new();
+    let [merge, own] = RES.get_or_init(|| {
+        [
+            r"\b(?:until|once|after|when)\b[^.;]{0,60}?\b(?:merges?|(?:is|are|has|have|been) merged|lands?)\b",
+            r"\b(?:until|once|after|when)\s+(?:this|the)\s+(?:same\s+)?(?:pr|pull request|change|branch)\s+(?:merges?|is merged|has merged|lands?)\b",
+        ]
+        .map(|p| regex::Regex::new(p).expect("a fixed pattern"))
+    });
+    let t = item.to_lowercase();
+    if own.is_match(&t) {
+        return false;
+    }
+    merge.is_match(&t)
+        || (target_missing(item)
+            && (!ticket_keys(item).is_empty() || !pull_refs(item, "own/repo").is_empty()))
+}
+
+/// The part of a wait that planned work `items` needs: the changes the items
+/// name, and the ones with a pull request already open. A ticket of the same
+/// feature with no pull request may itself wait for this run (the feature's
+/// tests and rollout do), so it is waited for only when nothing else is
+/// found.
+pub fn for_planned(dep: &Dependency, items: &[String]) -> Dependency {
+    let named = ticket_keys(&items.join("\n"));
+    let parts: Vec<Dependency> = dep
+        .parts()
+        .into_iter()
+        .filter(|p| p.pr > 0 || named.iter().any(|k| k.eq_ignore_ascii_case(&p.ticket)))
+        .collect();
+    let mut out = Dependency::of_parts(parts).unwrap_or_else(|| dep.clone());
+    out.since = dep.since.clone();
+    out.noted = dep.noted;
+    out.planned = items.to_vec();
+    out
 }
 
 /// The pull requests `text` names, once each: `owner/repo#12`, a GitHub
@@ -487,6 +541,7 @@ pub fn settle_all(whole: &Dependency, each: Vec<(Dependency, Settled)>) -> (Depe
         let mut d = Dependency::of_parts(parts).unwrap_or_default();
         d.since = whole.since.clone();
         d.noted = whole.noted;
+        d.planned = whole.planned.clone();
         d
     };
     let pick = |f: &dyn Fn(&Settled) -> bool| -> Vec<Dependency> {

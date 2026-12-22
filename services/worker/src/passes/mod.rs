@@ -8720,8 +8720,15 @@ false,
     // own on the pull request (`finish_planned`): the first is parked for
     // the resume that follows. A parked security round goes first; the
     // planned-work round starts after it.
+    let mut planned_now = 0;
     let planned_round = if security_round.is_none() {
-        finish_planned::first_round(&unfinished, chrono::Utc::now())
+        // Work that needs another open change waits for it instead
+        // (`change_wait::hold_at_end`).
+        let (build, _) =
+            change_wait::split_planned(state, msg, run_id, &finish_planned::listed(&unfinished))
+                .await;
+        planned_now = build.len();
+        finish_planned::first_round_of(&build, chrono::Utc::now())
     } else {
         None
     };
@@ -8733,7 +8740,7 @@ false,
             run_id,
             &format!(
                 "{} planned task(s) are still not done: CoderHelm keeps working them on the pull request in rounds of its own",
-                finish_planned::listed(&unfinished).len()
+                planned_now
             ),
         )
         .await;
@@ -12316,6 +12323,34 @@ pub(crate) async fn add_progress_note(
         message,
     )
     .await;
+}
+
+/// [`add_progress_note`] for a fact that holds from one step to the next:
+/// said the first time, and again only when its words change. `field` is the
+/// run's attribute that keeps what was said.
+pub(crate) async fn add_progress_note_once(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    field: &str,
+    message: &str,
+) {
+    let new = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", AttributeValue::S(team_id.to_string()))
+        .key("run_id", AttributeValue::S(run_id.to_string()))
+        .update_expression("SET #f = :m")
+        .condition_expression("attribute_not_exists(#f) OR #f <> :m")
+        .expression_attribute_names("#f", field)
+        .expression_attribute_values(":m", AttributeValue::S(message.to_string()))
+        .send()
+        .await
+        .is_ok();
+    if new {
+        add_progress_note(state, team_id, run_id, message).await;
+    }
 }
 
 /// Write a conversation log to S3 for the agent log viewer: a new file per
