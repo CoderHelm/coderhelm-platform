@@ -115,7 +115,7 @@ fn adds_checks_only(message: &str) -> bool {
 /// The words and values of a code line.
 fn tokens(line: &str) -> BTreeSet<&str> {
     line.split(|c: char| !(c.is_alphanumeric() || "%._-#".contains(c)))
-        .map(|t| t.trim_matches(|c| c == '.' || c == '-' || c == '_'))
+        .map(|t| t.trim_matches(['.', '-', '_']))
         .filter(|t| t.len() > 1)
         .collect()
 }
@@ -438,18 +438,30 @@ async fn ask(
 /// The newest commits read at most.
 const MAX_COMMITS: usize = 30;
 
-/// The green fixes on pull request `number`. Empty when GitHub can't say.
-pub(crate) async fn read(github: &GitHubClient, owner: &str, repo: &str, number: u64) -> Standing {
-    let Ok(listed) = github.list_pr_commits(owner, repo, number).await else {
-        return Standing::default();
+/// The green fixes on pull request `number`. An error when GitHub didn't
+/// say: that is never "there are none", which would let a round take one
+/// back unseen.
+pub(crate) async fn read(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    number: u64,
+) -> Result<Standing, String> {
+    let unread = |what: &str, e: &dyn std::fmt::Display| {
+        tracing::warn!(owner, repo, number, error = %e, "Could not read {what} for the fixes the checks passed with");
+        format!("{what} couldn't be read from GitHub ({e})")
     };
+    let listed = github
+        .list_pr_commits(owner, repo, number)
+        .await
+        .map_err(|e| unread("the pull request's commits", &e))?;
     let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
     // Nothing before the first CI fix matters, and most have none.
     let from = listed
         .iter()
         .position(|c| fixes_checks(c["commit"]["message"].as_str().unwrap_or("")));
     let Some(from) = from.map(|f| f.max(listed.len().saturating_sub(MAX_COMMITS))) else {
-        return Standing::default();
+        return Ok(Standing::default());
     };
     let mut commits = Vec::new();
     for c in &listed[from..] {
@@ -458,14 +470,17 @@ pub(crate) async fn read(github: &GitHubClient, owner: &str, repo: &str, number:
             continue;
         }
         let (sha, message) = (text(&c["sha"]), text(&c["commit"]["message"]));
-        let Ok(files) = github.commit_changes(owner, repo, &sha).await else {
-            return Standing::default();
-        };
+        let files = github
+            .commit_changes(owner, repo, &sha)
+            .await
+            .map_err(|e| unread("a commit's files", &e))?;
         let green = fixes_checks(&message)
-            && github
-                .list_ci_for_ref(owner, repo, &sha)
-                .await
-                .is_ok_and(|v| all_passed(&v));
+            && all_passed(
+                &github
+                    .list_ci_for_ref(owner, repo, &sha)
+                    .await
+                    .map_err(|e| unread("a commit's checks", &e))?,
+            );
         commits.push(Commit {
             parent: text(&c["parents"][0]["sha"]),
             files: files.into_iter().map(|f| (f.path, f.patch)).collect(),
@@ -474,7 +489,7 @@ pub(crate) async fn read(github: &GitHubClient, owner: &str, repo: &str, number:
             message,
         });
     }
-    standing(&commits)
+    Ok(standing(&commits))
 }
 
 /// CI's own words before `fix`: what the run kept, else the error GitHub
@@ -526,25 +541,31 @@ pub(crate) fn said(text: &str) -> String {
 }
 
 /// The green fixes that hold on `branch`'s open pull request, with CI's
-/// words before each. `None` when there are none.
+/// words before each. `None` when there are none, an error when GitHub
+/// didn't say ([`read`]).
 pub(crate) async fn for_branch(
     state: &WorkerState,
     github: &GitHubClient,
     msg: &TicketMessage,
     run_id: &str,
     branch: &str,
-) -> Option<Kept> {
+) -> Result<Option<Kept>, String> {
     let (owner, repo) = (&msg.repo_owner, &msg.repo_name);
     let pr = github
         .find_open_pr_for_branch(owner, repo, branch)
         .await
-        .ok()??;
-    let number = pr["number"].as_u64()?;
-    let mut fixes = read(github, owner, repo, number).await.fixes;
+        .map_err(|e| {
+            tracing::warn!(run_id, branch, error = %e, "Could not read the branch's pull request");
+            format!("the branch's pull request couldn't be read from GitHub ({e})")
+        })?;
+    let Some(number) = pr.and_then(|p| p["number"].as_u64()) else {
+        return Ok(None);
+    };
+    let mut fixes = read(github, owner, repo, number).await?.fixes;
     for f in &mut fixes {
         f.before = before(state, github, msg, run_id, f).await;
     }
-    (!fixes.is_empty()).then_some(Kept { number, fixes })
+    Ok((!fixes.is_empty()).then_some(Kept { number, fixes }))
 }
 
 /// The check's findings without the planned work a green fix replaced; the
@@ -622,8 +643,16 @@ pub(crate) fn refusal(
     })
 }
 
+/// The seconds before each further read when GitHub didn't answer.
+const REREAD_SECS: [u64; 2] = [3, 10];
+
 /// [`refusal`], read from GitHub for a round that would land `ours` on pull
-/// request `number`, started from `base_sha`.
+/// request `number`, started from `base_sha`. When GitHub doesn't say what
+/// holds, it is asked twice more after a few seconds, with no model call;
+/// then the round doesn't land on a guess. The refusal carries GitHub's own
+/// error, so an outage or its limit is waited out (`round::github_wait_of`,
+/// a bounded number of waits), any other error takes one of the round's
+/// bounded steps, and the last one says on the run what couldn't be read.
 pub(crate) async fn refuses(
     github: &GitHubClient,
     (owner, repo, number): (&str, &str, u64),
@@ -634,13 +663,26 @@ pub(crate) async fn refuses(
     if !own_round(message) {
         return None;
     }
-    let fixes = read(github, owner, repo, number).await.fixes;
-    let green = adds_checks_only(message)
-        && !loosened(ours).is_empty()
-        && github
-            .list_ci_for_ref(owner, repo, base_sha)
-            .await
-            .is_ok_and(|v| all_passed(&v));
+    let mut found = read(github, owner, repo, number).await;
+    for wait in REREAD_SECS {
+        if found.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+        found = read(github, owner, repo, number).await;
+    }
+    let fixes = match found {
+        Ok(s) => s.fixes,
+        Err(why) => return Some(why),
+    };
+    let green = if adds_checks_only(message) && !loosened(ours).is_empty() {
+        match github.list_ci_for_ref(owner, repo, base_sha).await {
+            Ok(v) => all_passed(&v),
+            Err(e) => return Some(format!("the checks couldn't be read from GitHub ({e})")),
+        }
+    } else {
+        false
+    };
     refusal(message, &fixes, ours, green)
 }
 
@@ -654,7 +696,7 @@ pub(crate) async fn after_refusal(
     branch: &str,
     why: &str,
 ) {
-    let Some(kept) = for_branch(state, github, msg, run_id, branch).await else {
+    let Ok(Some(kept)) = for_branch(state, github, msg, run_id, branch).await else {
         return;
     };
     for f in &kept.fixes {
@@ -675,7 +717,7 @@ pub(crate) async fn put_back(
 ) -> Option<usize> {
     use crate::clients::github::FileOp;
     let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
-    let undone = read(github, owner, repo, number).await.undone;
+    let undone = read(github, owner, repo, number).await.ok()?.undone;
     let mut ops: Vec<FileOp> = Vec::new();
     for u in &undone {
         for path in &u.paths {

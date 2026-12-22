@@ -2298,10 +2298,9 @@ pub async fn run(
                 return Ok(());
             }
             CiVerdict::Green
-                if !super::green_fix::read(&github, &repo_owner, &repo_name, pr_number)
+                if super::green_fix::read(&github, &repo_owner, &repo_name, pr_number)
                     .await
-                    .undone
-                    .is_empty() =>
+                    .is_ok_and(|s| !s.undone.is_empty()) =>
             {
                 // A round took a check's fix back on this branch: the next
                 // resume takes the passed path, which puts it back.
@@ -7555,6 +7554,7 @@ async fn start_planned_work(
     } else {
         super::green_fix::for_branch(state, &ctx.github, &ctx.ticket_msg, &msg.run_id, pr.branch)
             .await
+            .unwrap_or_default()
     };
     let listed = match &kept {
         Some(kept) => {

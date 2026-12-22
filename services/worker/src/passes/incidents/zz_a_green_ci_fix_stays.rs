@@ -270,6 +270,23 @@ fn the_record_says_what_a_green_fix_was_made_for() {
     assert_eq!(green_fix::said(&annotations), CI_SAID);
 }
 
+/// GitHub not answering is never read as "no such fix": the round doesn't
+/// land, waits an outage or a limit out, and never settles as a refusal.
+#[test]
+fn a_read_github_refused_holds_the_landing_and_waits() {
+    let src = include_str!("../green_fix.rs");
+    let refuses = &src[src.find("pub(crate) async fn refuses(").unwrap()..];
+    let refuses = &refuses[..refuses.find("\n}\n").unwrap()];
+    assert!(refuses.contains("Err(why) => return Some(why)"));
+    assert!(refuses.contains("for wait in REREAD_SECS"));
+    use crate::passes::round::github_wait_of;
+    for error in ["(503 Service Unavailable)", "API rate limit exceeded"] {
+        let why = format!("the pull request's commits couldn't be read from GitHub ({error})");
+        assert!(github_wait_of(&why, None).is_some(), "{why}");
+        assert!(!why.contains(green_fix::GREEN_MARK));
+    }
+}
+
 /// Where each step sits in the run.
 #[test]
 fn the_steps_are_wired_in_the_order_they_need() {

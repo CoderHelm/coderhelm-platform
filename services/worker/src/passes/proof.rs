@@ -156,7 +156,9 @@ pub struct RunEvidence {
     /// when none ran.
     pub audits: Vec<String>,
     /// The fixes on the pull request that a failing check needed and that
-    /// turned it green, one line each (`green_fix::Kept::for_judge`).
+    /// turned it green, one line each (`green_fix::Kept::for_judge`). Only
+    /// [`judge`] fills it, from GitHub, each time it judges; elsewhere it is
+    /// empty and nothing reads it.
     pub check_fixes: Vec<String>,
 }
 
@@ -1945,7 +1947,14 @@ pub async fn judge(
     };
     // What a failing check needed is no deviation from the plan.
     let kept = super::green_fix::for_branch(state, github, msg, run_id, branch).await;
-    evidence.check_fixes = kept.as_ref().map(|k| k.for_judge()).unwrap_or_default();
+    // Set on every judgment: an empty list is "none", never "not read".
+    // What lands is guarded by GitHub's own record (`green_fix::refuses`),
+    // whatever this list says.
+    evidence.check_fixes = match &kept {
+        Ok(Some(k)) => k.for_judge(),
+        Ok(None) => Vec::new(),
+        Err(why) => vec![format!("(not known: {why})")],
+    };
     let evidence = &*evidence;
     let prompt = judge_prompt(
         &msg.title,
@@ -1973,7 +1982,7 @@ pub async fn judge(
                 );
             }
             match (parsed, &kept) {
-                (Some(found), Some(kept)) => {
+                (Some(found), Ok(Some(kept))) => {
                     Some(super::green_fix::settle(state, github, msg, run_id, kept, found).await)
                 }
                 (found, _) => found,
