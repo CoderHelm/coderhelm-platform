@@ -14,9 +14,9 @@
 //! # What is kept
 //!
 //! Output passes [`Cleaner`] before it is stored, never after: credential
-//! shapes are replaced ([`crate::log_findings::scrub`]), a private key's
-//! lines are dropped, and only control sequences that draw text (colours,
-//! cursor moves, erasing) are left. Titles, links, clipboard writes and
+//! shapes are replaced ([`hide`], also inside base64 and hex), a private
+//! key's lines are dropped, and only control sequences that draw text
+//! (colours, cursor moves, erasing) are left. Titles, links, clipboard writes and
 //! questions a terminal would answer are removed. A command keeps at most
 //! [`MAX_COMMAND_BYTES`] and a run [`MAX_RUN_BYTES`]; what is left out is
 //! said in the output.
@@ -133,11 +133,154 @@ pub fn overlap(after: &str) -> String {
 
 // ── Cleaning ──────────────────────────────────────────────────────────
 
+/// `text` with every credential shape CoderHelm knows replaced, in plain
+/// text, base64 or hex. A value of no known shape isn't found.
+pub fn hide(text: &str) -> String {
+    hide_encoded(&hide_plain(text))
+}
+
+fn hide_plain(text: &str) -> String {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    // The shapes the two shared scrubbers don't have.
+    static MORE: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+        [
+            (r"npm_[A-Za-z0-9]{30,}", "[redacted]"),
+            (r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}", "[redacted]"),
+            (r"sk-[a-z]+-[A-Za-z0-9_-]{16,}", "[redacted]"),
+            (r"xapp-[A-Za-z0-9-]{10,}", "[redacted]"),
+            (
+                r"hooks\.slack\.com/(?:services|workflows)/[A-Za-z0-9/_-]+",
+                "[redacted]",
+            ),
+            (r"SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}", "[redacted]"),
+            (
+                r"(?i)(x-amz-(?:signature|credential|security-token)=)[^&\s]+",
+                "${1}[redacted]",
+            ),
+            (r"(?i)(\b_auth\s*=\s*)\S+", "${1}[redacted]"),
+            // A token in place of the user in an address.
+            (r"(://)[^/\s:@\[]{16,}@", "${1}[redacted]@"),
+        ]
+        .into_iter()
+        .map(|(p, with)| (Regex::new(p).expect("valid pattern"), with))
+        .collect()
+    });
+    let mut out = crate::agent_log::redact_text(text);
+    for (re, with) in MORE.iter() {
+        out = re.replace_all(&out, *with).into_owned();
+    }
+    crate::log_findings::scrub(&out)
+}
+
+/// The shortest run of letters looked into: a token of 18 characters.
+const MIN_ENCODED: usize = 24;
+
+/// Every run of base64 or hex that reads as text with a secret in it,
+/// replaced whole.
+fn hide_encoded(text: &str) -> String {
+    let in_run = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '-' | '_');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(in_run) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let end = rest.find(|c: char| !in_run(c)).unwrap_or(rest.len());
+        let (run, after) = rest.split_at(end);
+        if run.len() >= MIN_ENCODED && encodes_secret(run) {
+            out.push_str("[encoded secret]");
+            rest = after.trim_start_matches('=');
+        } else {
+            out.push_str(run);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn encodes_secret(run: &str) -> bool {
+    let hex: Option<Vec<u8>> = run
+        .bytes()
+        .map(|b| (b as char).to_digit(16).map(|d| d as u8))
+        .collect();
+    if let Some(d) = hex {
+        // Printed from the first digit of a byte, or from its second.
+        let read =
+            |d: &[u8]| -> Vec<u8> { d.chunks_exact(2).map(|p| (p[0] << 4) | p[1]).collect() };
+        return reads_as_secret(&read(&d)) || reads_as_secret(&read(&d[1..]));
+    }
+    // What stands right before the encoded text can be part of the run.
+    (0..4).any(|from| reads_as_secret(&from_base64(&run.as_bytes()[from..])))
+}
+
+/// Base64 in either alphabet, to its last whole byte.
+fn from_base64(run: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(run.len() * 3 / 4);
+    let (mut held, mut bits) = (0u32, 0);
+    for b in run {
+        let six = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            _ => 63,
+        };
+        held = ((held << 6) | u32::from(six)) & 0xffff;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((held >> bits) as u8);
+        }
+    }
+    out
+}
+
+/// Whether the readable parts of `bytes` hold a secret.
+fn reads_as_secret(bytes: &[u8]) -> bool {
+    bytes
+        .split(|b| !matches!(b, b' '..=b'~' | b'\t'))
+        .filter(|part| part.len() >= 16)
+        .filter_map(|part| std::str::from_utf8(part).ok())
+        .any(|part| is_key_start(part) || hide_plain(part) != part)
+}
+
+/// A full row of base64 as the usual tools wrap it. A secret can go over from
+/// one row to the next, so none of such a text is shown.
+fn encoded_row(line: &str) -> bool {
+    matches!(line.len(), 64 | 76)
+        && line
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+        && line.bytes().any(|b| b.is_ascii_lowercase())
+        && line.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+/// Whether a line can belong to a private key's body: its letters, with or
+/// without a line number or a time before them, or one of the two headers
+/// an encrypted key has.
+fn key_line(line: &str) -> bool {
+    let of_key = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=');
+    let plain = plain(line);
+    let p = plain
+        .trim()
+        .trim_start_matches(|c: char| c.is_ascii_digit() || " \t:|>+-".contains(c));
+    p.starts_with("Proc-Type:")
+        || p.starts_with("DEK-Info:")
+        || p.bytes().all(of_key)
+        || p.as_bytes()
+            .split(|b| !of_key(*b))
+            .any(|run| run.len() >= 40)
+}
+
 /// Output made safe to keep and show, line by line. Holds whether the
-/// output is inside a private key, so its lines are dropped to the end.
+/// output is inside a private key or a wrapped text in base64, so its lines
+/// are dropped to the end.
 #[derive(Debug, Default)]
 pub struct Cleaner {
     in_key: bool,
+    /// The width of the rows of the encoded text the output is inside.
+    rows: Option<usize>,
 }
 
 impl Cleaner {
@@ -150,27 +293,64 @@ impl Cleaner {
         if self.in_key {
             if plain.contains("-----END") {
                 self.in_key = false;
+                return None;
             }
-            return None;
+            // Only the header was printed, or the key was cut short.
+            self.in_key = key_line(&plain);
+            if self.in_key {
+                return None;
+            }
         }
         if is_key_start(&plain) {
             // A key printed on one line ends where it starts.
             self.in_key = !plain.contains("-----END");
             return Some("[PRIVATE_KEY]".to_string());
         }
-        let scrubbed = crate::log_findings::scrub(&plain);
-        if scrubbed != plain {
-            return Some(scrubbed);
+        let row = plain.trim_end();
+        if let Some(width) = self.rows {
+            let letters = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=');
+            let goes_on = !row.is_empty() && row.len() <= width && row.bytes().all(letters);
+            // A shorter row is its last one.
+            self.rows = (goes_on && row.len() == width).then_some(width);
+            if goes_on {
+                return None;
+            }
         }
-        // Nothing found in what is read; a carriage return can still have
-        // drawn over part of a secret, which is still in the text.
+        if encoded_row(row) {
+            self.rows = Some(row.len());
+            return Some("[encoded text, not shown]".to_string());
+        }
+        let hidden = hide(&plain);
+        if hidden != plain {
+            return Some(hidden);
+        }
+        // Nothing found in what is read; a carriage return or a backspace can
+        // still have drawn over part of a secret, which is still in the text.
         let joined: String = plain.chars().filter(|c| !c.is_control()).collect();
-        let joined_scrubbed = crate::log_findings::scrub(&joined);
-        if joined_scrubbed != joined {
-            return Some(joined_scrubbed);
+        for other in [joined, rubbed_out(raw)] {
+            if other == plain {
+                continue;
+            }
+            let hidden = hide(&other);
+            if hidden != other {
+                return Some(hidden);
+            }
         }
         last_drawn(&drawing_only(raw))
     }
+}
+
+/// The text as backspaces leave it on the screen.
+fn rubbed_out(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in drawn(raw, true).chars() {
+        if c == '\u{8}' {
+            out.pop();
+        } else if !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// A line that drew over itself (a progress bar) as it was left: its last
@@ -286,6 +466,10 @@ pub fn drawing_only(raw: &str) -> String {
 /// The text without any control sequence, as a person reads it (tabs and
 /// carriage returns stay).
 pub fn plain(raw: &str) -> String {
+    drawn(raw, false)
+}
+
+fn drawn(raw: &str, backspaces: bool) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut it = raw.chars().peekable();
     while let Some(c) = it.next() {
@@ -294,6 +478,7 @@ pub fn plain(raw: &str) -> String {
                 read_seq(&mut it);
             }
             '\t' | '\r' | '\n' => out.push(c),
+            '\u{8}' if backspaces => out.push(c),
             c if c.is_control() => {}
             c => out.push(c),
         }
@@ -534,7 +719,7 @@ fn step_files(script: &str) -> Vec<(String, String)> {
 /// A command as shown: one line, scrubbed and clipped.
 pub fn label(cmd: &str) -> String {
     let one = plain(cmd).split_whitespace().collect::<Vec<_>>().join(" ");
-    let s = crate::log_findings::scrub(&one);
+    let s = hide(&one);
     let mut it = s.char_indices();
     match it.nth(MAX_LABEL) {
         Some((i, _)) => format!("{}...", &s[..i]),
@@ -851,6 +1036,130 @@ mod tests {
         ];
         let got: Vec<String> = lines.iter().filter_map(|l| c.line(l)).collect();
         assert_eq!(got, ["before", "[PRIVATE_KEY]", "after"]);
+    }
+
+    fn base64(text: &str) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(text)
+    }
+
+    #[test]
+    fn known_shapes_are_hidden_wherever_they_stand() {
+        let body = "a1B2c3D4e5".repeat(4);
+        for (before, after) in [
+            ("github_pat_", ""),
+            ("ghs_", ""),
+            ("npm_", ""),
+            ("sk_live_", ""),
+            ("sk-proj-", ""),
+            ("sk-ant-", ""),
+            ("xapp-1-", ""),
+            ("https://hooks.slack.com/services/T0/B0/", ""),
+            ("https://", "@git.fernway.example/shop"),
+            ("https://dana:", "@git.fernway.example/shop"),
+            ("https://files.example/x?X-Amz-Signature=", "&x=1"),
+            ("//registry.example/:_auth=", ""),
+            ("DATABASE_PASSWORD=", ""),
+        ] {
+            let l = format!("got {before}{body}{after} ok");
+            let got = clean(&l).unwrap();
+            assert!(!got.contains(&body[..20]), "{l}: {got}");
+            assert!(got.starts_with("got ") && got.ends_with(" ok"), "{got}");
+            assert_eq!(hide(&got), got, "hiding twice changes nothing");
+        }
+        for fine in [
+            "added 12 packages in 3s",
+            "src/app/checkout/BasketSummaryPanel/index.test.ts",
+            "integrity sha512-RkMzuJvCF5wOWXlVN3p2aPPMSmZlVpvS0dGkLzkBxSnNpOqVXrRm8d1XQe7tYd5kQ==",
+            "https://github.com/fernway/shop/pull/42",
+        ] {
+            assert_eq!(clean(fine).as_deref(), Some(fine));
+        }
+    }
+
+    #[test]
+    fn a_secret_in_base64_or_hex_is_hidden() {
+        let t = token();
+        let hex: String = t.bytes().map(|b| format!("{b:02x}")).collect();
+        let cut = base64(&format!("user:{t}\n"));
+        let coloured = format!("{}\u{1b}[31m{}", &cut[..30], &cut[30..]);
+        for l in [
+            base64(&t),
+            format!("B64={}", base64(&t)),
+            format!("abc{}", base64(&t)),
+            cut,
+            coloured,
+            base64(&format!("{{\"note\":\"\u{1}\",\"key\":\"{t}\"}}")),
+            hex.clone(),
+            hex.to_uppercase(),
+            format!("0{hex}"),
+        ] {
+            let got = clean(&l).unwrap();
+            assert!(got.contains("[encoded secret]"), "{l}: {got}");
+            assert!(got.len() < 60, "{got}");
+        }
+        let fine = base64("Fernway sells ferns, baskets and pots.");
+        assert_eq!(clean(&fine), Some(fine.clone()));
+    }
+
+    #[test]
+    fn a_wrapped_text_in_base64_shows_none_of_its_rows() {
+        let text = format!("{}{}{}", "x".repeat(40), token(), "y".repeat(60));
+        let all = base64(&text);
+        for width in [64, 76] {
+            let mut c = Cleaner::default();
+            let mut got: Vec<String> = Vec::new();
+            for row in all.as_bytes().chunks(width) {
+                got.extend(c.line(std::str::from_utf8(row).unwrap()));
+            }
+            got.extend(c.line("3 passed"));
+            assert_eq!(got, ["[encoded text, not shown]", "3 passed"]);
+        }
+    }
+
+    #[test]
+    fn a_secret_typed_over_with_backspaces_is_hidden() {
+        let t = token();
+        let l = format!("ghX\u{8}{} ok", &t[2..]);
+        let got = clean(&l).unwrap();
+        assert!(!got.contains(&t[6..]) && got.ends_with(" ok"), "{got}");
+    }
+
+    #[test]
+    fn a_numbered_key_stays_hidden_and_a_lone_header_hides_nothing_else() {
+        let begin = concat!("-----BEGIN RSA PRIVATE ", "KEY-----");
+        let row = "FERNWAYkeyBODY0123456789abcdefFERNWAY0123456789+/abcdefFERNWAY01";
+        let mut c = Cleaner::default();
+        let lines = [
+            format!("     1\t{begin}"),
+            format!("     2\t{row}"),
+            format!("config.ts:3:{row}"),
+            format!("2026-01-02T10:00:00Z {row}"),
+            "     5\tFERNWAYend==".into(),
+            "3 tests passed".into(),
+        ];
+        let got: Vec<String> = lines.iter().filter_map(|l| c.line(l)).collect();
+        assert_eq!(got, ["[PRIVATE_KEY]", "3 tests passed"]);
+    }
+
+    #[test]
+    fn a_commands_own_name_shows_no_secret() {
+        let begin = concat!("-----BEGIN RSA PRIVATE ", "KEY-----");
+        let end = concat!("-----END RSA PRIVATE ", "KEY-----");
+        let t = token();
+        for cmd in [
+            format!("curl -H 'Authorization: Bearer {t}' https://api.fernway.example"),
+            format!("echo {} | base64 -d", base64(&t)),
+            format!("cat > k <<E\n{begin}\nFERNWAYBODY\nFERNWAYBODY\n{end}\nE"),
+            format!("echo '{begin}\nFERNWAYBODY"),
+        ] {
+            let got = label(&cmd);
+            assert!(
+                !got.contains("a1B2c3D4") && !got.contains("FERNWAY"),
+                "{got}"
+            );
+            assert!(!got.contains(&base64(&t)[..20]), "{got}");
+        }
     }
 
     fn live(f: &str, t: &str) -> String {

@@ -49,7 +49,7 @@ const LOOK: Duration = Duration::from_millis(1500);
 /// How often it reads whether the run still works.
 const STATUS: Duration = Duration::from_secs(6);
 /// How often it checks the person may still read the run.
-const RECHECK: Duration = Duration::from_secs(30);
+const RECHECK: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 /// How long a stream stays open before the page connects again: under the
 /// streaming function's five minutes, so it is never cut mid answer.
 const OPEN_FOR: Duration = Duration::from_secs(240);

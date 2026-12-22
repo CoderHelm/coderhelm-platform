@@ -56,6 +56,18 @@ impl World {
         );
     }
 
+    async fn remove(&self, team: &str, user: &str) {
+        self.state
+            .dynamo
+            .delete_item()
+            .table_name(&self.state.config.users_table_name)
+            .key("pk", super::attr(team))
+            .key("sk", super::attr(user))
+            .send()
+            .await
+            .unwrap();
+    }
+
     fn status(&self, status: &str) {
         self.f.store.put(
             "runs",
@@ -247,15 +259,115 @@ async fn an_open_stream_is_checked_again() {
     let secret = &w.state.secrets.jwt_secret;
     let proof = jwt::read_scoped_proof(&token, jwt::TERMINAL_AUDIENCE, secret);
     assert!(super::allowed(&w.state, &claims, &proof).await.is_ok());
+    w.remove(TEAM, "USER#ann").await;
+    let gone = super::allowed(&w.state, &claims, &proof).await;
+    assert!(gone.is_err_and(|(c, _)| c.is_client_error()));
+}
+
+#[tokio::test]
+async fn a_person_removed_while_watching_is_cut_off_and_sees_nothing_later() {
+    let w = world("running").await;
+    w.print(Kind::Start, "npm test", None).await;
+    let token = w.token(TEAM, "USER#ann", jwt::TERMINAL_AUDIENCE);
+    let res = w.watch(&token, json!({ "run_id": RUN })).await;
+    let mut body = res.into_body().into_data_stream();
+    let mut got = String::new();
+    let mut removed = false;
+    let all = tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(Ok(b)) = body.next().await {
+            got.push_str(&String::from_utf8_lossy(&b));
+            if got.contains("npm test") && !removed {
+                removed = true;
+                w.remove(TEAM, "USER#ann").await;
+                tokio::time::sleep(super::RECHECK).await;
+                w.print(Kind::Out, "printed later\n", None).await;
+            }
+        }
+    })
+    .await;
+    assert!(all.is_ok(), "the stream ends: {got}");
+    assert!(got.trim_end().contains("event: refused"), "{got}");
+    assert!(!got.contains("printed later"), "{got}");
+    // Their page connects again with what it has: a good token, not over yet.
+    let again = w.watch(&token, json!({ "run_id": RUN })).await;
+    assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn an_old_link_opens_nothing() {
+    let w = world("completed").await;
+    w.print(Kind::Out, "3 passed\n", None).await;
+    let secret = &w.state.secrets.jwt_secret;
+    let claims = jwt::validate_token(&w.session(TEAM, "USER#ann"), secret).unwrap();
+    // A stream's token past its five minutes (and the minute clocks may be
+    // apart), and one signed with another key.
+    let old = jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &crate::models::Claims {
+            aud: jwt::TERMINAL_AUDIENCE.to_string(),
+            iat: claims.iat - 1_000,
+            exp: claims.iat - 700,
+            ..claims.clone()
+        },
+        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .unwrap();
+    let proof = SignInProof::new(false, "password");
+    let forged =
+        jwt::create_scoped_token(&claims, &proof, jwt::TERMINAL_AUDIENCE, "another key", 300)
+            .unwrap();
+    for t in [old, forged] {
+        let res = w.watch(&t, json!({ "run_id": RUN })).await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+    // A run that is gone, its output not yet.
+    let good = w.token(TEAM, "USER#ann", jwt::TERMINAL_AUDIENCE);
     w.state
         .dynamo
         .delete_item()
-        .table_name(&w.state.config.users_table_name)
-        .key("pk", super::attr(TEAM))
-        .key("sk", super::attr("USER#ann"))
+        .table_name(&w.state.config.runs_table_name)
+        .key("team_id", super::attr(TEAM))
+        .key("run_id", super::attr(RUN))
         .send()
         .await
         .unwrap();
-    let gone = super::allowed(&w.state, &claims, &proof).await;
-    assert!(gone.is_err_and(|(c, _)| c.is_client_error()));
+    let res = w.watch(&good, json!({ "run_id": RUN })).await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let path = format!("/api/runs/{RUN}/terminal");
+    let (code, v) = w.get(TEAM, "USER#ann", &path).await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "{v}");
+}
+
+#[tokio::test]
+async fn two_teams_with_one_run_id_each_read_their_own() {
+    let w = world("completed").await;
+    w.f.store.put(
+        "runs",
+        &[
+            ("team_id", json!(OTHER)),
+            ("run_id", json!(RUN)),
+            ("status", json!("completed")),
+        ],
+    );
+    w.print(Kind::Out, "fernway output\n", None).await;
+    super::store(&w.state, OTHER, RUN)
+        .add("c1", Kind::Out, "larkspur output\n", None)
+        .await
+        .unwrap();
+    let path = format!("/api/runs/{RUN}/terminal");
+    for (team, user, own) in [
+        (TEAM, "USER#ann", "fernway output\n"),
+        (OTHER, "USER#lee", "larkspur output\n"),
+    ] {
+        let (code, v) = w.get(team, user, &path).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(texts(&v), [own]);
+    }
+    // Nothing that reaches past the run's own key is taken as an id.
+    for id in ["", "TEAM%23fernway", "a%23b", "..%2F", "%24"] {
+        let (code, v) = w
+            .get(TEAM, "USER#ann", &format!("/api/runs/{id}/terminal"))
+            .await;
+        assert!(code.is_client_error(), "{id}: {code} {v}");
+    }
 }
