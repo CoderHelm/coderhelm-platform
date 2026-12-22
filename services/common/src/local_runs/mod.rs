@@ -18,6 +18,7 @@
 //! The wire types and the rules shared with the runner are in the
 //! `runner-api` crate, re-exported here as [`api`].
 
+pub mod assignee;
 pub mod cloud;
 pub mod evidence;
 pub mod fix_router;

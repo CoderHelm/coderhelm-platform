@@ -9,6 +9,7 @@
 //! CoderHelm writes every commit itself, as its App, with the person as the
 //! author, checks it in its own sandbox and only then moves a branch.
 
+pub(crate) mod assignee;
 pub(crate) mod brain;
 pub(crate) mod digest;
 pub(crate) mod evidence;

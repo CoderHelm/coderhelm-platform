@@ -33,12 +33,16 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request, or to main, cancels the analysis of the old
-# head: the next push's analysis covers the same code and more, and runs for
-# commits main already moved past held runners release work waited for.
+# A new push to a pull request cancels the analysis of its old head: the
+# next push's analysis covers the same code and more. Every other run (a
+# push to main, the weekly scan, a manual one) has a group of its own
+# commit, so a merge never cancels the scan of the merge before it, and
+# none waits as the one pending run a shared group keeps, which the next
+# merge would cancel: each commit on main ends with its own result, as it
+# did under the default setup.
 concurrency:
-  group: codeql-${{ github.event_name }}-${{ (github.event_name == 'pull_request' || github.event_name == 'push') && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+  group: codeql-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   analyze:

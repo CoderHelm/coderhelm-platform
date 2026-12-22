@@ -412,8 +412,47 @@ fn shape_hunk(path: &str, a: &[&str], b: &[&str]) -> (String, usize) {
     (b.concat(), 0)
 }
 
+/// Whether a formatter's file argument (`.`, `src`, `src/**/*.{ts,tsx}`)
+/// covers `path`: the folder before its first wildcard, and the endings it
+/// names.
+fn glob_covers(arg: &str, path: &str) -> bool {
+    let arg = arg.trim_start_matches("./");
+    if arg.is_empty() || arg == "." {
+        return true;
+    }
+    let Some(at) = arg.find(['*', '{', '?', '[']) else {
+        let dir = arg.trim_end_matches('/');
+        return path == dir
+            || path
+                .strip_prefix(dir)
+                .is_some_and(|rest| rest.starts_with('/'));
+    };
+    if !path.starts_with(&arg[..at]) {
+        return false;
+    }
+    match arg.rsplit_once("*.") {
+        None => true,
+        Some((_, ends)) => ends
+            .trim_matches(['{', '}', '(', ')', '@', '+'])
+            .split([',', '|'])
+            .any(|e| e.contains('*') || path.ends_with(&format!(".{}", e.trim()))),
+    }
+}
+
 /// The formatter checks of a CI command, by the languages they cover.
 fn covers(cmd: &str, path: &str) -> bool {
+    // A command run in a folder covers that folder, with its paths read
+    // from there.
+    if let Some((dir, inner)) = cmd
+        .strip_prefix("(cd '")
+        .and_then(|r| r.split_once("' && "))
+    {
+        let dir = dir.trim_start_matches("./").trim_end_matches('/');
+        return path
+            .strip_prefix(dir)
+            .and_then(|p| p.strip_prefix('/'))
+            .is_some_and(|p| covers(inner.trim_end_matches(')'), p));
+    }
     let c = cmd.to_ascii_lowercase();
     let e = ext(path);
     let any = |exts: &[&str]| exts.contains(&e.as_str());
@@ -426,21 +465,26 @@ fn covers(cmd: &str, path: &str) -> bool {
         || c.contains("format:check")
         || c.contains("format-check")
     {
-        // A prettier run scoped to folders covers only those folders.
+        // Formatting a lint plugin checks: the linter's own files only.
+        if c.contains("coderhelm_changed_code") {
+            return any(&["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts"]);
+        }
+        // A prettier run scoped to folders covers only those folders. A
+        // word that takes its files from elsewhere (`$FILES`, `$(git diff
+        // …)`), leaves files out (`!dist`), or is the program's own path
+        // names no folder.
+        let lower = path.to_ascii_lowercase();
         let scoped: Vec<&str> = c
+            .split("$(")
+            .next()
+            .unwrap_or("")
             .split_whitespace()
-            .filter(|w| !w.starts_with('-') && (w.contains('/') || *w == "."))
+            .map(|w| w.trim_matches(|ch| ch == '"' || ch == '\''))
+            .filter(|w| !w.starts_with(['-', '!', '$', '{']))
+            .filter(|w| w.contains('/') || w.contains('*') || *w == ".")
+            .filter(|w| !w.contains("node_modules") && !w.ends_with("/prettier"))
             .collect();
-        let in_scope = scoped.is_empty()
-            || scoped.iter().any(|s| {
-                let s = s.trim_matches(|ch| ch == '"' || ch == '\'');
-                s == "."
-                    || path.starts_with(
-                        s.trim_start_matches("./")
-                            .trim_end_matches("**")
-                            .trim_end_matches('/'),
-                    )
-            });
+        let in_scope = scoped.is_empty() || scoped.iter().any(|s| glob_covers(s, &lower));
         return any(&js) && in_scope;
     }
     if c.contains("cargo fmt") || c.contains("rustfmt") {

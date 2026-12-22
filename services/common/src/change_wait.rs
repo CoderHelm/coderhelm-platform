@@ -8,8 +8,10 @@
 //! something: the other change.
 //!
 //! [`find`] reads the planner's cause, the ticket and its links for the
-//! change that creates the target (a ticket key, with its open pull request
-//! when a run of the team has one). With one, the run waits
+//! changes that create the target: the ticket keys it names, the pull
+//! requests it names, and the team's open runs on the same feature (a
+//! ticket that tests or releases a feature waits for every ticket still
+//! building it). With one or more, the run waits
 //! ([`AWAITING_CHANGE`](crate::run_status::AWAITING_CHANGE)): the
 //! [`Dependency`] is kept on the run (`waiting_change`), the ticket hears
 //! [`note`] once, and [`settle`] decides what the run does when the
@@ -58,6 +60,10 @@ pub struct Dependency {
     /// merge"). Empty for a wait the planner found ([`Dependency::waiting_for`]).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub waits_for: String,
+    /// The other changes of the same wait: the run goes on once this one and
+    /// all of these merged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<Dependency>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -65,9 +71,52 @@ fn is_zero(n: &u64) -> bool {
 }
 
 impl Dependency {
-    /// What the ticket and the run page call it: `TK-1 (acme/site#12)`,
-    /// `TK-1`, or `acme/site#12`.
+    /// Every change of the wait, this one first.
+    pub fn parts(&self) -> Vec<Dependency> {
+        std::iter::once(Dependency {
+            also: Vec::new(),
+            ..self.clone()
+        })
+        .chain(self.also.iter().cloned())
+        .collect()
+    }
+
+    /// One wait for all of `parts` (`None` without any), each change once.
+    pub fn of_parts(parts: Vec<Dependency>) -> Option<Dependency> {
+        let mut once: Vec<Dependency> = Vec::new();
+        for p in parts {
+            if !once.iter().any(|o| o.one_is(&p)) {
+                once.push(p);
+            }
+        }
+        let mut parts = once.into_iter();
+        let mut first = parts.next()?;
+        first.also = parts.collect();
+        Some(first)
+    }
+
+    /// What the ticket and the run page call the wait: each change's own
+    /// name ([`Dependency::one`]), as one list ("TK-1, TK-2 and TK-3").
     pub fn label(&self) -> String {
+        let parts = self.parts();
+        if parts.len() == 1 {
+            return self.one();
+        }
+        let names: Vec<String> = parts
+            .iter()
+            .map(|p| {
+                if p.ticket.is_empty() {
+                    p.one()
+                } else {
+                    p.ticket.clone()
+                }
+            })
+            .collect();
+        and_list(&names)
+    }
+
+    /// This change alone: `TK-1 (acme/site#12)`, `TK-1`, or `acme/site#12`.
+    fn one(&self) -> String {
         let pr =
             (self.pr > 0 && !self.repo.is_empty()).then(|| format!("{}#{}", self.repo, self.pr));
         match (self.ticket.is_empty(), pr) {
@@ -89,8 +138,18 @@ impl Dependency {
         format!("{} to merge", self.label())
     }
 
-    /// The same change (a wait already noted for it is not noted again).
+    /// The same wait or a part of it: every change of `other` is one of
+    /// this wait's (a wait already noted for them is not noted again).
     pub fn same(&self, other: &Dependency) -> bool {
+        let mine = self.parts();
+        other
+            .parts()
+            .iter()
+            .all(|o| mine.iter().any(|m| m.one_is(o)))
+    }
+
+    /// The same single change.
+    fn one_is(&self, other: &Dependency) -> bool {
         (!self.ticket.is_empty() && self.ticket.eq_ignore_ascii_case(&other.ticket))
             || (self.pr > 0 && self.pr == other.pr && self.repo.eq_ignore_ascii_case(&other.repo))
     }
@@ -101,6 +160,15 @@ impl Dependency {
 
     pub fn from_json(s: &str) -> Option<Dependency> {
         serde_json::from_str(s).ok()
+    }
+}
+
+/// "a", "a and b", "a, b and c".
+fn and_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 
@@ -129,32 +197,91 @@ pub fn should_note(earlier: Option<&Dependency>, dep: &Dependency) -> bool {
     !earlier.is_some_and(|e| e.noted && e.same(dep))
 }
 
-/// Words a planner writes when what the ticket changes isn't there yet.
-const NOT_THERE_YET: &[&str] = &[
-    "doesn't exist yet",
-    "don't exist yet",
-    "does not exist yet",
-    "do not exist yet",
-    "isn't there yet",
-    "aren't there yet",
-    "not created yet",
-    "not yet created",
-    "isn't on main",
-    "aren't on main",
-    "not on main yet",
-    "hasn't merged",
-    "haven't merged",
-    "isn't merged",
-    "aren't merged",
-    "not merged yet",
-    "until it merges",
-    "once it merges",
-];
+/// How a planner says that what the ticket changes isn't there yet, by what
+/// the sentence means rather than one fixed wording: something not built,
+/// merged or created; not existing yet or not on `main`; only in an open
+/// pull request; or to be done once or after another change merges.
+fn not_there_yet() -> &'static [regex::Regex] {
+    static RES: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
+    RES.get_or_init(|| {
+        const NO: &str = r"(?:\bnot|n't|\bnever|\bnone of)\b";
+        [
+            format!(
+                r"{NO}(?:\s+\w+){{0,3}}?\s+(?:built|merged?|created|implemented|landed|shipped)\b"
+            ),
+            format!(r"{NO}(?:\s+\w+){{0,2}}?\s+(?:exist|there|available|present)\b[^.;]{{0,40}}?\b(?:yet|main)\b"),
+            format!(r"{NO}(?:\s+yet)?\s+(?:exist\s+)?(?:yet\s+)?(?:on|in)\s+(?:the\s+)?`?main\b"),
+            r"\bonly (?:exists? )?(?:in|on) (?:the |an? )?(?:still )?open (?:pr|pull request)\b".to_string(),
+            r"\b(?:until|once|after|when)\b[^.;]{0,60}?\b(?:merges?|(?:is|are|has|have|been) merged|lands?)\b"
+                .to_string(),
+            r"\b(?:still|yet) to be (?:built|merged|created|implemented)\b".to_string(),
+        ]
+        .iter()
+        .map(|p| regex::Regex::new(p).expect("a fixed pattern"))
+        .collect()
+    })
+}
 
 /// Whether the cause says the ticket's target doesn't exist yet.
 pub fn target_missing(cause: &str) -> bool {
-    let t = cause.to_lowercase().replace('’', "'");
-    NOT_THERE_YET.iter().any(|m| t.contains(m))
+    let t = cause
+        .to_lowercase()
+        .replace('\u{2019}', "'")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    not_there_yet().iter().any(|re| re.is_match(&t))
+}
+
+/// The pull requests `text` names, once each: `owner/repo#12`, a GitHub
+/// link, or `PR #12` in the run's own repository `own_repo`.
+pub fn pull_refs(text: &str, own_repo: &str) -> Vec<(String, u64)> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)|\b([\w.-]+/[\w.-]+)#(\d+)\b|\b(?:prs?|pull requests?)\s+#(\d+)\b",
+        )
+        .expect("a fixed pattern")
+    });
+    let mut out: Vec<(String, u64)> = Vec::new();
+    for c in re.captures_iter(text) {
+        let repo = c.get(1).or(c.get(3)).map_or(own_repo, |m| m.as_str());
+        let n = c.get(2).or(c.get(4)).or(c.get(5));
+        let Some(n) = n.and_then(|m| m.as_str().parse::<u64>().ok()) else {
+            continue;
+        };
+        let known = |(r, x): &(String, u64)| *x == n && r.eq_ignore_ascii_case(repo);
+        if n > 0 && repo.contains('/') && !out.iter().any(known) {
+            out.push((repo.to_string(), n));
+        }
+    }
+    out
+}
+
+/// The feature a ticket's title files it under: the words before its first
+/// colon ("Gift cards: the balance page"), two or more of them. `None` for
+/// a title without one, or a commit style prefix ("fix: ...").
+pub fn feature_of(title: &str) -> Option<String> {
+    let (head, rest) = title.split_once(':')?;
+    let head = head.trim();
+    (head.split_whitespace().count() >= 2 && head.chars().count() <= 80 && !rest.trim().is_empty())
+        .then(|| head.to_string())
+}
+
+/// The change folders of a spec (`openspec/changes/<name>`) `text` names.
+pub fn spec_changes(text: &str) -> Vec<String> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"openspec/changes/([A-Za-z0-9][\w-]*)").expect("a fixed pattern")
+    });
+    let mut out: Vec<String> = Vec::new();
+    for c in re.captures_iter(text) {
+        let name = c[1].to_string();
+        if name != "archive" && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
 }
 
 /// Ticket keys (`ABC-123`) in `text`, in order, once each.
@@ -198,63 +325,120 @@ pub struct OtherWork {
     pub repo: String,
     pub pr: u64,
     pub status: String,
+    /// The tickets this work waits for itself.
+    pub waits_on: Vec<String>,
 }
 
-/// The change a run waits for: a ticket the planner's cause names (else
-/// one the ticket's description or links name) whose work is the target,
-/// with its run and open pull request when the team has them. `None` when
-/// the cause doesn't say the target is missing, or names no other change.
-pub fn find(
-    cause: &str,
-    ticket_text: &str,
-    linked: &[String],
-    own_ticket: &str,
-    work: &[OtherWork],
-    now: &str,
-) -> Option<Dependency> {
-    if !target_missing(cause) {
+impl OtherWork {
+    /// Whether it still has a change to merge: not merged, closed or
+    /// cancelled, and not finished without a pull request.
+    pub fn is_open(&self) -> bool {
+        match self.status.as_str() {
+            "merged" | "closed" | "cancelled" | "no_change" | "needs_outside_change" => false,
+            "completed" => self.pr > 0,
+            _ => true,
+        }
+    }
+
+    fn dependency(&self) -> Dependency {
+        Dependency {
+            ticket: self.ticket.clone(),
+            repo: self.repo.clone(),
+            pr: self.pr,
+            run_id: self.run_id.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Where [`find`] looks for the changes a run waits for.
+#[derive(Debug, Clone, Default)]
+pub struct Sources<'a> {
+    /// The planner's cause.
+    pub cause: &'a str,
+    /// Tickets and pull requests the planner listed as what the run waits
+    /// for (`FixDecision::waits_for`), as text. With one, the cause needs no
+    /// wording of its own.
+    pub listed: &'a str,
+    /// The ticket's title and description.
+    pub ticket_text: &'a str,
+    /// Ticket keys the ticket links.
+    pub linked: &'a [String],
+    pub own_ticket: &'a str,
+    /// The team's newest run for each ticket named.
+    pub work: &'a [OtherWork],
+    /// The team's newest runs on the same feature or spec.
+    pub siblings: &'a [OtherWork],
+    /// Open pull requests the cause or the list names.
+    pub pulls: &'a [(String, u64)],
+}
+
+/// The changes a run waits for, as one wait:
+///
+/// - every ticket the planner's list or cause names that still has work open
+///   (else the first it names that no run of the team builds);
+/// - else a ticket the ticket's links or description name with open work;
+/// - else every open run on the same feature or spec;
+/// - and every open pull request the list or the cause names.
+///
+/// `None` when nothing says the target is missing, or no other change is
+/// found.
+pub fn find(from: &Sources<'_>, now: &str) -> Option<Dependency> {
+    if from.listed.trim().is_empty() && !target_missing(from.cause) {
         return None;
     }
-    let own = own_ticket.trim();
-    let mut keys: Vec<String> = ticket_keys(cause);
-    for k in linked.iter().cloned().chain(ticket_keys(ticket_text)) {
-        if !keys.contains(&k) {
-            keys.push(k);
-        }
-    }
-    keys.retain(|k| !k.eq_ignore_ascii_case(own));
-    // The first key with work (a run, best one with its pull request);
-    // else the first key the cause itself names.
-    let named_in_cause = ticket_keys(cause);
-    let with_work = keys.iter().find_map(|k| {
-        let mut runs: Vec<&OtherWork> = work
+    let own = from.own_ticket.trim();
+    let not_own = |k: &String| !k.eq_ignore_ascii_case(own);
+    let held_by_us = |w: &OtherWork| w.waits_on.iter().any(|k| k.eq_ignore_ascii_case(own));
+    let runs_of = |k: &str| -> Vec<&OtherWork> {
+        from.work
             .iter()
             .filter(|w| w.ticket.eq_ignore_ascii_case(k))
-            .collect();
-        runs.sort_by_key(|w| std::cmp::Reverse(w.pr > 0));
-        runs.first().map(|w| (k.clone(), (*w).clone()))
-    });
-    let dep = match with_work {
-        Some((k, w)) => Dependency {
-            ticket: k,
-            repo: w.repo,
-            pr: w.pr,
-            run_id: w.run_id,
-            since: now.to_string(),
-            noted: false,
-            ..Default::default()
-        },
-        None => {
-            let k = named_in_cause
-                .into_iter()
-                .find(|k| !k.eq_ignore_ascii_case(own))?;
-            Dependency {
-                ticket: k,
-                since: now.to_string(),
-                ..Default::default()
-            }
-        }
+            .collect()
     };
+    let open_of = |k: &String| -> Option<Dependency> {
+        let mut runs = runs_of(k);
+        runs.retain(|w| w.is_open() && !held_by_us(w));
+        runs.sort_by_key(|w| std::cmp::Reverse(w.pr > 0));
+        runs.first().map(|w| w.dependency())
+    };
+    let mut named = ticket_keys(from.listed);
+    named.extend(ticket_keys(from.cause));
+    named.retain(not_own);
+    let mut parts: Vec<Dependency> = named.iter().filter_map(open_of).collect();
+    if parts.is_empty() {
+        let mut others = from.linked.to_vec();
+        others.extend(ticket_keys(from.ticket_text));
+        others.retain(not_own);
+        parts.extend(others.iter().find_map(open_of));
+    }
+    if parts.is_empty() {
+        parts.extend(
+            from.siblings
+                .iter()
+                .filter(|w| not_own(&w.ticket) && w.is_open() && !held_by_us(w))
+                .map(OtherWork::dependency),
+        );
+    }
+    parts.extend(from.pulls.iter().map(|(repo, pr)| Dependency {
+        repo: repo.clone(),
+        pr: *pr,
+        ..Default::default()
+    }));
+    if parts.is_empty() {
+        // A ticket no run builds: it is waited for by its key.
+        parts.extend(
+            named
+                .iter()
+                .find(|k| runs_of(k).is_empty())
+                .map(|k| Dependency {
+                    ticket: k.clone(),
+                    ..Default::default()
+                }),
+        );
+    }
+    let mut dep = Dependency::of_parts(parts)?;
+    dep.since = now.to_string();
     Some(dep)
 }
 
@@ -281,12 +465,56 @@ pub fn settle(pr: Option<(&str, bool)>, dep_run_status: Option<&str>) -> Settled
         _ => {}
     }
     match dep_run_status {
-        Some(s @ ("failed" | "needs_input" | "cancelled" | "closed")) => Settled::DependencyStuck(
-            format!("the run building it stopped ({s}); CoderHelm resumes it when it can"),
-        ),
+        Some("needs_input") => {
+            Settled::DependencyStuck("the run building it waits for an answer".into())
+        }
+        Some("failed") => Settled::DependencyStuck("the run building it stopped".into()),
+        Some("cancelled" | "closed") => {
+            Settled::DependencyStuck("the run building it was closed".into())
+        }
         Some("merged") => Settled::Merged,
         _ => Settled::Waiting,
     }
+}
+
+/// Where a wait for several changes stands: each change with how it settled.
+/// The changes merged drop out, and what is left is the wait now. The run
+/// goes on when all merged; while one is still open it waits, whatever
+/// happened to the others; only when the rest merged does one closed
+/// without merging stop it.
+pub fn settle_all(whole: &Dependency, each: Vec<(Dependency, Settled)>) -> (Dependency, Settled) {
+    let kept = |parts: Vec<Dependency>| {
+        let mut d = Dependency::of_parts(parts).unwrap_or_default();
+        d.since = whole.since.clone();
+        d.noted = whole.noted;
+        d
+    };
+    let pick = |f: &dyn Fn(&Settled) -> bool| -> Vec<Dependency> {
+        each.iter()
+            .filter(|(_, s)| f(s))
+            .map(|(d, _)| d.clone())
+            .collect()
+    };
+    let open = pick(&|s| matches!(s, Settled::Waiting | Settled::DependencyStuck(_)));
+    let closed = pick(&|s| *s == Settled::ClosedUnmerged);
+    if !open.is_empty() {
+        // Said only when nothing else is moving: every open change is stuck.
+        let stuck: Vec<&(Dependency, Settled)> = each
+            .iter()
+            .filter(|(_, s)| matches!(s, Settled::DependencyStuck(_)))
+            .collect();
+        let settled = match stuck.first() {
+            Some((_, why)) if stuck.len() == open.len() => why.clone(),
+            _ => Settled::Waiting,
+        };
+        let mut left = open;
+        left.extend(closed);
+        return (kept(left), settled);
+    }
+    if !closed.is_empty() {
+        return (kept(closed), Settled::ClosedUnmerged);
+    }
+    (whole.clone(), Settled::Merged)
 }
 
 /// What a run that stopped because its dependency closed does when the
@@ -335,7 +563,12 @@ pub fn waits_on_close(action: &str) -> bool {
 /// reopen as GitHub reports it) is the change `dep` waits on. An empty repo
 /// or no number (the sweep) reads every dependency.
 pub fn moved_is(dep: &Dependency, repo: &str, pr: u64) -> bool {
-    repo.is_empty() || pr == 0 || (dep.pr == pr && dep.repo.eq_ignore_ascii_case(repo))
+    repo.is_empty()
+        || pr == 0
+        || dep
+            .parts()
+            .iter()
+            .any(|d| d.pr == pr && d.repo.eq_ignore_ascii_case(repo))
 }
 
 /// Whether a pull request event `action` asks the team's waiting runs to
@@ -448,19 +681,32 @@ mod tests {
             repo: "acme/infra".into(),
             pr: 12,
             status: "awaiting_ci".into(),
+            ..Default::default()
         }];
-        let d = find(CAUSE, "A follow-up of TK-10", &[], "TK-11", &work, "t").unwrap();
+        let from = |cause: &'static str, text: &'static str, work: &[OtherWork]| {
+            find(
+                &Sources {
+                    cause,
+                    ticket_text: text,
+                    own_ticket: "TK-11",
+                    work,
+                    ..Default::default()
+                },
+                "t",
+            )
+        };
+        let d = from(CAUSE, "A follow-up of TK-10", &work).unwrap();
         assert_eq!(d.label(), "TK-10 (acme/infra#12)");
         assert_eq!(
             note(&d),
             "Waiting for TK-10 (acme/infra#12) to merge; this run continues by itself after that."
         );
         // No run for it: the ticket alone.
-        let d = find(CAUSE, "", &[], "TK-11", &[], "t").unwrap();
+        let d = from(CAUSE, "", &[]).unwrap();
         assert_eq!(d.label(), "TK-10");
         // Its own key is never its dependency; nothing missing, no wait.
-        assert!(find("TK-11 doesn't exist yet", "", &[], "TK-11", &[], "t").is_none());
-        assert!(find("needs a vendor setting", "TK-10", &[], "TK-11", &work, "t").is_none());
+        assert!(from("TK-11 doesn't exist yet", "", &[]).is_none());
+        assert!(from("needs a vendor setting", "TK-10", &work).is_none());
     }
 
     #[test]
@@ -489,5 +735,90 @@ mod tests {
             ..Default::default()
         }));
         assert_eq!(Dependency::from_json(&d.to_json()), Some(d));
+    }
+
+    #[test]
+    fn a_missing_target_is_read_by_what_the_sentence_means() {
+        for says in [
+            "The screens and the endpoint haven't been built; the spec is only in the open PR #40.",
+            "The feature this ticket tests does not exist on `main` yet.",
+            "Nothing can be tested until the balance page is merged.",
+            "The hook has not yet been merged.",
+            "The table isn\u{2019}t on main yet.",
+        ] {
+            assert!(target_missing(says), "{says}");
+        }
+        for other in [
+            "The fix belongs in the vendor's dashboard.",
+            "The record does not exist in the supplier's system.",
+            "The price is wrong because the import job merged two editions.",
+            "The certificate expired and only its owner can renew it.",
+        ] {
+            assert!(!target_missing(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn pull_requests_features_and_specs_are_read_from_the_words() {
+        assert_eq!(
+            pull_refs(
+                "only in the open PR #40, acme/api#7 and https://github.com/acme/web/pull/3; \
+                 issue #9; PR #40",
+                "acme/app"
+            ),
+            vec![
+                ("acme/app".to_string(), 40),
+                ("acme/api".to_string(), 7),
+                ("acme/web".to_string(), 3)
+            ]
+        );
+        assert_eq!(
+            feature_of("Gift cards: the balance page").as_deref(),
+            Some("Gift cards")
+        );
+        assert_eq!(feature_of("fix: the balance"), None);
+        assert_eq!(feature_of("Add the balance page"), None);
+        assert_eq!(
+            spec_changes("Spec: openspec/changes/gift-cards/ (tasks 5 to 6)"),
+            vec!["gift-cards"]
+        );
+    }
+
+    #[test]
+    fn a_wait_for_several_ends_when_all_merged() {
+        let part = |t: &str| Dependency {
+            ticket: t.into(),
+            ..Default::default()
+        };
+        let mut whole =
+            Dependency::of_parts(vec![part("TK-1"), part("TK-2"), part("tk-1")]).unwrap();
+        whole.noted = true;
+        assert_eq!(whole.label(), "TK-1 and TK-2");
+        let (left, now) = settle_all(
+            &whole,
+            vec![
+                (part("TK-1"), Settled::Merged),
+                (part("TK-2"), Settled::Waiting),
+            ],
+        );
+        assert_eq!((left.label().as_str(), now), ("TK-2", Settled::Waiting));
+        assert!(left.noted && !should_note(Some(&whole), &left));
+        let (left, now) = settle_all(
+            &whole,
+            vec![
+                (part("TK-1"), Settled::ClosedUnmerged),
+                (part("TK-2"), Settled::Merged),
+            ],
+        );
+        assert_eq!(
+            (left.label().as_str(), now),
+            ("TK-1", Settled::ClosedUnmerged)
+        );
+        let all = vec![
+            (part("TK-1"), Settled::Merged),
+            (part("TK-2"), Settled::Merged),
+        ];
+        assert_eq!(settle_all(&whole, all).1, Settled::Merged);
+        assert_eq!(Dependency::from_json(&whole.to_json()), Some(whole));
     }
 }
