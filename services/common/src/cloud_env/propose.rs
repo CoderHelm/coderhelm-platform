@@ -229,14 +229,6 @@ fn job_of(workflows: &[(String, String)], source: &str) -> Option<(String, Value
     Some((path.to_string(), job))
 }
 
-/// The services the CI job of `env` declares: a run whose team set nothing
-/// starts them beside its tests, as CI does.
-pub fn ci_services(workflows: &[(String, String)], env: &TestEnv) -> Vec<Service> {
-    job_of(workflows, &env.source)
-        .map(|(_, job)| services(job.get("services"), job.get("container").is_some()).0)
-        .unwrap_or_default()
-}
-
 /// The names of the secrets a workflow text reads.
 fn secrets_in(v: &Value) -> Vec<String> {
     let text = serde_yaml::to_string(v).unwrap_or_default();

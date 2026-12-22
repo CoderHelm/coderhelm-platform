@@ -781,8 +781,8 @@ pub struct SandboxClient<'a> {
     /// (`common::test_env`): every check build runs inside it, restoring
     /// the cached install or saving the first one.
     test_env: Option<(common::test_env::TestEnv, String)>,
-    /// The environment prepared for the repository (`cloud`): every command
-    /// runs in it, and it replaces `test_env`.
+    /// The environment a team saved for the repository (`cloud`): every
+    /// command runs in it. What was prepared replaces `test_env`'s install.
     cloud: Option<cloud::Cloud>,
     /// The run whose page hears about a check build that was stopped while
     /// it waited, or not run again (`with_run_page`).
@@ -1116,6 +1116,7 @@ impl<'a> SandboxClient<'a> {
             env_var("ENV_CACHE_PUT_URL", &self.presigned_put(key).await?)?
         };
         info!(key = %key, cached, "sandbox: the run's test environment");
+        let env = self.under_the_teams(env.clone());
         Ok((env.wrap(checks_cmd), Some(var)))
     }
 
@@ -1823,27 +1824,32 @@ impl<'a> SandboxClient<'a> {
         self.poll_build(&build_id, deadline).await
     }
 
-    /// Starts a check build of the source at `key` and returns its id,
-    /// without waiting for it.
-    async fn start_check_build(
+    /// The start of a check build of the source at `key`.
+    async fn check_request(
         &self,
         key: &str,
         checks_cmd: &str,
         node_version: Option<&str>,
         terraform_version: Option<&str>,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let (cmd, cache) = match self.in_cloud(checks_cmd).await? {
+    ) -> Result<
+        aws_sdk_codebuild::operation::start_build::builders::StartBuildFluentBuilder,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        let (cmd, cache) = if self.is_prepared() {
+            (checks_cmd.to_string(), None)
+        } else {
+            self.in_test_env(checks_cmd).await?
+        };
+        let (cmd, cloud) = match self.in_cloud(&cmd).await? {
             Some(in_cloud) => in_cloud,
-            None => {
-                let (cmd, cache) = self.in_test_env(checks_cmd).await?;
-                (cmd, cache.into_iter().collect())
-            }
+            None => (cmd, Vec::new()),
         };
         let mut env = vec![
             env_var("SANDBOX_GET_URL", &self.presigned_get(key).await?)?,
             env_var("CHECKS_CMD", &cmd)?,
         ];
         env.extend(cache);
+        env.extend(cloud);
         env.extend(self.egress_env(Some(checks_cmd))?);
         // The command runs under the quiet watch: a command that waits on
         // something (a host the network refuses) says so and stops.
@@ -1868,12 +1874,26 @@ impl<'a> SandboxClient<'a> {
         if let Some(v) = terraform_version.filter(|v| crate::passes::terraform::is_exact(v)) {
             env.push(env_var("TERRAFORM_VERSION", v)?);
         }
-        let started = self
+        Ok(self
             .codebuild
             .start_build()
             .project_name(self.project)
             .set_compute_type_override(self.cloud_compute())
-            .set_environment_variables_override(Some(env))
+            .set_environment_variables_override(Some(env)))
+    }
+
+    /// Starts a check build of the source at `key` and returns its id,
+    /// without waiting for it.
+    async fn start_check_build(
+        &self,
+        key: &str,
+        checks_cmd: &str,
+        node_version: Option<&str>,
+        terraform_version: Option<&str>,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let started = self
+            .check_request(key, checks_cmd, node_version, terraform_version)
+            .await?
             .send()
             .await
             .map_err(|e| format!("codebuild start_build failed: {e}"))?;

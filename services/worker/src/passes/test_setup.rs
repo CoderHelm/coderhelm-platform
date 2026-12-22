@@ -2,7 +2,7 @@
 //!
 //! The first round that has a sandbox reads the repository's CI workflows
 //! and records how its tests install and run on the run, in the sandbox
-//! bucket (`env-cache/runs/<run>.3.json`), with one line in the run's notes.
+//! bucket (`env-cache/runs/<run>.2.json`), with one line in the run's notes.
 //! Every later round, continuation and proof step reads that record instead
 //! of working it out again. Each one names the install by its fingerprint, so
 //! every sandbox build restores the cached install, or saves it when it is
@@ -22,7 +22,7 @@ pub fn record_key(run_id: &str) -> String {
         .collect();
     // The number is the reading's: a record an earlier reading made (a
     // device farm's job taken for the tests) is never read again.
-    format!("env-cache/runs/{safe}.3.json")
+    format!("env-cache/runs/{safe}.2.json")
 }
 
 async fn read_record(state: &WorkerState, run_id: &str) -> Option<TestEnv> {
@@ -128,7 +128,7 @@ mod tests {
 
     #[test]
     fn one_record_per_run() {
-        assert_eq!(record_key("01ABC"), "env-cache/runs/01ABC.3.json");
-        assert_eq!(record_key("../x"), "env-cache/runs/x.3.json");
+        assert_eq!(record_key("01ABC"), "env-cache/runs/01ABC.2.json");
+        assert_eq!(record_key("../x"), "env-cache/runs/x.2.json");
     }
 }
