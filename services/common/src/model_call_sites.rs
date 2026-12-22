@@ -37,12 +37,19 @@ const UNGATED_HELPERS: &[&str] = &["services/common/src/embed.rs"];
 
 /// Model calls that are not CoderHelm's and have nothing to meter into:
 /// file, and why.
-const NOT_METERED: &[(&str, &str)] = &[(
-    "installer/lib/checks.mjs",
-    "the installer's one-token key and Bedrock checks, run on the installing \
-     admin's machine with the admin's own key or AWS login, before the \
-     install (and its analytics table) exists",
-)];
+const NOT_METERED: &[(&str, &str)] = &[
+    (
+        "installer/lib/checks.mjs",
+        "the installer's one-token key and Bedrock checks, run on the installing \
+         admin's machine with the admin's own key or AWS login, before the \
+         install (and its analytics table) exists",
+    ),
+    (
+        "services/worker/src/replay_local.rs",
+        "test code only: the local stand-in a replayed run's model calls reach, \
+         which counts them and calls no model",
+    ),
+];
 
 /// What a model call looks like in source.
 const RUST_CALLS: &[&str] = &[
@@ -487,6 +494,10 @@ const SPAWNS_WITHOUT_A_CALL: &[(&str, &str)] = &[
     (
         "services/worker/src/passes/mod.rs",
         "frees a run's writer slot",
+    ),
+    (
+        "services/worker/src/replay_local.rs",
+        "test code only: the local servers a replayed run talks to",
     ),
 ];
 

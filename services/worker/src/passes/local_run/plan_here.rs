@@ -237,15 +237,9 @@ pub(crate) async fn before_plan(
             let key = Tables::blob_key(&msg.team_id, run_id, PLAN_ROUND, "plan");
             return match t.blob::<Draft>(&key).await {
                 Ok(Some(d)) if !d.text.trim().is_empty() => {
-                    record(
-                        &t,
-                        &msg.team_id,
-                        run_id,
-                        PlanOn::Mac,
-                        PlanReason::MacSetting,
-                        "done",
-                    )
-                    .await;
+                    let _ = t
+                        .set_run(&msg.team_id, run_id, &[("plan_state", s("done"))])
+                        .await;
                     Before::Draft(d)
                 }
                 _ => {
@@ -268,6 +262,125 @@ pub(crate) async fn before_plan(
         }
         Mode::Decide(c) => c,
     };
+    let chosen = match choose(state, msg, run_id, github, choice).await {
+        Ok(c) => c,
+        Err(no) => {
+            record(&t, &msg.team_id, run_id, PlanOn::Cloud, no.reason, "").await;
+            if let Some((repo, note)) = &no.blocked {
+                let _ = t
+                    .set_run(&msg.team_id, run_id, &[("route_repo", s(repo))])
+                    .await;
+                crate::passes::add_progress_note(state, &msg.team_id, run_id, note).await;
+            }
+            return cloud_reads_first(state, msg, run_id, provider, no.reason).await;
+        }
+    };
+    let ask = format!(
+        "{ask}{BEFORE_PLANNING}{}",
+        crate::passes::stop_gate::open_work_note(msg, github).await
+    );
+    match offer(
+        state, msg, run_id, github, provider, system, &ask, team_repos, &chosen, choice,
+    )
+    .await
+    {
+        Ok(()) => {
+            crate::passes::add_progress_note(
+                state,
+                &msg.team_id,
+                run_id,
+                &format!(
+                    "Planning on {}'s machine, with their Claude account",
+                    super::person_label(&chosen.person)
+                ),
+            )
+            .await;
+            Before::Offered
+        }
+        Err(e) => {
+            warn!(run_id, error = %e, "Local runs: the plan round wasn't offered; the cloud plans it");
+            record(
+                &t,
+                &msg.team_id,
+                run_id,
+                PlanOn::Cloud,
+                PlanReason::MacNotReady,
+                "",
+            )
+            .await;
+            cloud_reads_first(state, msg, run_id, provider, PlanReason::MacNotReady).await
+        }
+    }
+}
+
+/// The cloud plans after all. When the run counted on the machine and so
+/// read nothing itself, it starts a step that reads the ticket and the code
+/// first; a plan is never written here on what was skipped for a machine.
+async fn cloud_reads_first(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    provider: &ModelProvider,
+    reason: PlanReason,
+) -> Before {
+    if !provider.on_machine() {
+        return Before::Cloud;
+    }
+    let mut next = msg.clone();
+    next.plan_on = Some(format!("{CLOUD_AFTER}{}", reason.as_str()));
+    let note = format!("Planning in CoderHelm's cloud: {}", reason.words());
+    match crate::passes::send_next_step(
+        state,
+        &next,
+        run_id,
+        &note,
+        crate::passes::run_guard::NextStep::Owed,
+        0,
+    )
+    .await
+    {
+        crate::passes::Handoff::Continued => Before::Offered,
+        crate::passes::Handoff::Stopped(why) => {
+            warn!(run_id, reason = %why, "Local runs: no new step to read in; planning now");
+            Before::Cloud
+        }
+    }
+}
+
+/// The machine a plan goes to, with what the offer needs.
+struct Chosen {
+    policy: common::agent_policy::TeamPolicy,
+    person: super::Member,
+    decision: Decision,
+    reason: PlanReason,
+}
+
+/// Why the cloud plans; `blocked` names the repository the machine isn't
+/// ready for, with the note that says so.
+struct NotHere {
+    reason: PlanReason,
+    blocked: Option<(String, String)>,
+}
+
+impl From<PlanReason> for NotHere {
+    fn from(reason: PlanReason) -> Self {
+        NotHere {
+            reason,
+            blocked: None,
+        }
+    }
+}
+
+/// Which machine plans this run, or why none does. Reads only: nothing is
+/// recorded or offered, so the run can ask before it does any work of its
+/// own ([`goes_to_machine`]).
+async fn choose(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    github: &GitHubClient,
+    choice: Option<PlanOn>,
+) -> Result<Chosen, NotHere> {
     // Work someone else gave for the assignee never runs on their machine
     // unasked; the dependency and security runs never do.
     if msg
@@ -277,31 +390,13 @@ pub(crate) async fn before_plan(
         .is_some()
         || common::security_fixes::is_ticket(&msg.ticket_id)
     {
-        record(
-            &t,
-            &msg.team_id,
-            run_id,
-            PlanOn::Cloud,
-            PlanReason::NotLocal,
-            "",
-        )
-        .await;
-        return Before::Cloud;
+        return Err(PlanReason::NotLocal.into());
     }
     // "Where work runs" decides this run's code (a team row for its kind,
     // or one machine chosen for it): its plan is written in the cloud, and
     // the team's route goes on deciding at the hand-off, first, as always.
     if super::team::decides(state, msg).await {
-        record(
-            &t,
-            &msg.team_id,
-            run_id,
-            PlanOn::Cloud,
-            PlanReason::NotLocal,
-            "",
-        )
-        .await;
-        return Before::Cloud;
+        return Err(PlanReason::NotLocal.into());
     }
     let (assignee_id, mut over) = super::hand_off::assignee_of(msg);
     if choice == Some(PlanOn::Mac) {
@@ -320,29 +415,23 @@ pub(crate) async fn before_plan(
         over == Some(Override::Local),
     )
     .await;
-    let (Some(policy), Some(person)) = (a.policy.as_ref(), a.member.as_ref()) else {
-        let why = if choice == Some(PlanOn::Cloud) {
+    let (Some(policy), Some(person)) = (a.policy, a.member) else {
+        return Err(if choice == Some(PlanOn::Cloud) {
             PlanReason::ChoseCloud
         } else if no_assignee(msg) {
             // Said on the run page, never a silent cloud.
             PlanReason::NoAssignee
         } else {
             PlanReason::NotLocal
-        };
-        record(&t, &msg.team_id, run_id, PlanOn::Cloud, why, "").await;
-        return Before::Cloud;
+        }
+        .into());
     };
+    let t = tables(state);
     let settings = t
         .settings_of(&msg.team_id, &person.user_id)
         .await
         .unwrap_or_default();
-    let reason = match decide(&a.decision, settings.plan_here, choice) {
-        Ok(r) => r,
-        Err(why) => {
-            record(&t, &msg.team_id, run_id, PlanOn::Cloud, why, "").await;
-            return Before::Cloud;
-        }
-    };
+    let reason = decide(&a.decision, settings.plan_here, choice)?;
     // A ticket naming several repositories: the machine plans it only when
     // it is ready for every one of them now.
     let named = super::land::rec_text(state, &msg.team_id, run_id, "run_repos").await;
@@ -360,56 +449,256 @@ pub(crate) async fn before_plan(
         )
         .await;
         if p.decision.executor != Executor::Local || p.decision.device.is_none() {
-            record(
-                &t,
-                &msg.team_id,
-                run_id,
-                PlanOn::Cloud,
-                PlanReason::MacNotReady,
-                "",
-            )
-            .await;
-            if !blocked.is_empty() {
-                let _ = t
-                    .set_run(&msg.team_id, run_id, &[("route_repo", s(&blocked))])
-                    .await;
-                crate::passes::add_progress_note(
-                    state,
-                    &msg.team_id,
-                    run_id,
-                    &format!(
-                        "{}; CoderHelm plans it in the cloud",
-                        super::multi::blocked_words(
-                            &super::person_label(person),
-                            &blocked,
-                            p.decision.why
-                        )
-                    ),
-                )
-                .await;
-            }
-            return Before::Cloud;
+            let said = (!blocked.is_empty()).then(|| {
+                let note = format!(
+                    "{}; CoderHelm plans it in the cloud",
+                    super::multi::blocked_words(
+                        &super::person_label(&person),
+                        &blocked,
+                        p.decision.why
+                    )
+                );
+                (blocked, note)
+            });
+            return Err(NotHere {
+                reason: PlanReason::MacNotReady,
+                blocked: said,
+            });
         }
     }
-    let base_sha = match github
-        .get_ref(&msg.repo_owner, &msg.repo_name, &msg.base_branch)
+    Ok(Chosen {
+        policy,
+        person,
+        decision: a.decision,
+        reason,
+    })
+}
+
+/// Whether this run's plan goes to a person's machine, asked before the run
+/// reads or thinks about anything. Then the cloud reads no code and calls no
+/// model for the plan: the planner on the machine has the whole clone and
+/// gets the same instructions ([`BEFORE_PLANNING`]). A plan the machine
+/// already wrote counts too: nothing is read again for its check.
+pub(crate) async fn goes_to_machine(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    github: &GitHubClient,
+) -> bool {
+    if run_id.is_empty() {
+        return false;
+    }
+    let on_page = super::land::rec_text(state, &msg.team_id, run_id, "plan_choice").await;
+    let said = msg
+        .plan_on
+        .clone()
+        .or_else(|| (!on_page.is_empty()).then_some(on_page));
+    match mode(said.as_deref()) {
+        // Planned already: by the machine, or here.
+        Mode::Settled => {
+            msg.plan_on.as_deref() == Some(PLANNED)
+                && super::land::rec_text(state, &msg.team_id, run_id, "plan_on").await
+                    == PlanOn::Mac.as_str()
+        }
+        Mode::Draft => true,
+        Mode::Decide(c) => choose(state, msg, run_id, github, c).await.is_ok(),
+    }
+}
+
+/// What the cloud reads before it plans, as the machine's planner's own
+/// first steps. The cloud does none of it for a machine that plans.
+pub(crate) const BEFORE_PLANNING: &str = "\n\n## Read this first, in the code\n\
+Nobody has read the code or sized this ticket for you. Do it before you plan:\n\
+1. **Already done?** Search for what the ticket asks for by its own names, and read `git log` for \
+the ticket's key and those names. When a change on this branch already does all of it, set \
+tasks.md to EXACTLY `NO_CHANGES_NEEDED: <reason>`, naming the commit or pull request and the \
+lines. When it does part, plan only the rest and say which part is there.\n\
+2. **The ticket's own diagnosis.** When the ticket states its root cause, a fix plan and \
+acceptance criteria, follow them. Leave them only for code that contradicts them, cited by file \
+and line.\n\
+3. **Who uses it.** Find every caller of what you change, in this repository and in the others \
+you may read, and name them in design.md with how each keeps working.\n\
+4. **What the ticket points to.** Read the tickets, pull requests and pages it links with the \
+tools you have. For one you can't open, ask CoderHelm with `ask_coderhelm`; say in design.md what \
+you couldn't read, never guess at it.\n\
+5. **Kind and size.** The kind of ticket named above was read by rule from its type and words; \
+when the ticket says otherwise, plan it as what it is. Decide how large the change is from the files it needs, and read as much as \
+that takes.\n\
+6. **A failing or flaky test:** read the test, what it exercises and its recent history before \
+you decide which of them is wrong.\n";
+
+/// How many times one run's machine is asked again for its plan.
+pub(crate) const ASK_AGAIN: u32 = 1;
+
+/// Where the plan a machine sent first is kept while it is asked again.
+fn first_plan_key(team: &str, run: &str) -> String {
+    Tables::blob_key(team, run, PLAN_ROUND, "plan_first")
+}
+
+/// The request of a round that asks for the plan again: the first request,
+/// the plan as sent, and what its check found missing.
+pub(crate) fn again_ask(ask: &str, draft: &str, gaps: &[String]) -> String {
+    let list = gaps
+        .iter()
+        .map(|g| format!("- {}", g.trim()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "{ask}\n\n## Your plan, sent back\n\
+         You planned this ticket already. CoderHelm checked the plan by rule and found this \
+         missing:\n\n{list}\n\n\
+         Read what these points need, then answer with the whole plan again, every file in full, \
+         keeping what was right.\n\n\
+         ### The plan you sent\n\n{}",
+        draft.trim()
+    )
+}
+
+/// Whether the machine may still be asked for its plan again.
+pub(crate) async fn may_ask_again(state: &WorkerState, msg: &TicketMessage, run_id: &str) -> bool {
+    super::land::rec_text(state, &msg.team_id, run_id, "plan_asked_again")
+        .await
+        .parse::<u32>()
+        .unwrap_or(0)
+        < ASK_AGAIN
+}
+
+/// Sends the machine's plan back to the machine with what its check found
+/// missing. `false` when that can't be done (asked already, the machine is
+/// no longer theirs to use): the plan goes on as it stands, and the gaps
+/// stay on it. The cloud never answers for the machine.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ask_again(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    github: &GitHubClient,
+    provider: &ModelProvider,
+    system: &str,
+    ask: &str,
+    team_repos: &[String],
+    draft: &Draft,
+    gaps: &[String],
+) -> bool {
+    if gaps.is_empty() || !may_ask_again(state, msg, run_id).await {
+        return false;
+    }
+    let Ok(mut chosen) = choose(state, msg, run_id, github, Some(PlanOn::Mac)).await else {
+        return false;
+    };
+    // The run says why the plan is on this machine as it did the first time.
+    let kept = super::land::rec_text(state, &msg.team_id, run_id, "plan_reason").await;
+    if let Some(r) = PlanReason::parse(&kept) {
+        chosen.reason = r;
+    }
+    let t = tables(state);
+    // The first plan is kept: it stands if the machine goes away now.
+    if let Err(e) = t
+        .put_blob(&first_plan_key(&msg.team_id, run_id), draft)
         .await
     {
-        Ok(sha) => sha,
-        Err(e) => {
-            warn!(run_id, error = %e, "Local runs: the base wasn't read; the cloud plans it");
-            record(
-                &t,
-                &msg.team_id,
-                run_id,
-                PlanOn::Cloud,
-                PlanReason::MacNotReady,
-                "",
-            )
-            .await;
-            return Before::Cloud;
+        warn!(run_id, error = %e, "Local runs: the machine's plan wasn't kept; it isn't asked again");
+        return false;
+    }
+    let plan_key = Tables::blob_key(&msg.team_id, run_id, PLAN_ROUND, "plan");
+    if t.put_blob(&plan_key, &Draft::default()).await.is_err() {
+        return false;
+    }
+    let _ = t
+        .set_run(
+            &msg.team_id,
+            run_id,
+            &[("plan_asked_again", s(&ASK_AGAIN.to_string()))],
+        )
+        .await;
+    let again = again_ask(&format!("{ask}{BEFORE_PLANNING}"), &draft.text, gaps);
+    // `plan_on` starts over: the round decides it when it ends.
+    let mut msg = msg.clone();
+    msg.plan_on = None;
+    if let Err(e) = offer(
+        state, &msg, run_id, github, provider, system, &again, team_repos, &chosen, None,
+    )
+    .await
+    {
+        warn!(run_id, error = %e, "Local runs: the plan wasn't sent back; it goes on as it stands");
+        let _ = t.put_blob(&plan_key, draft).await;
+        return false;
+    }
+    crate::passes::add_progress_note(
+        state,
+        &msg.team_id,
+        run_id,
+        &format!(
+            "Plan check by rule: {} missing. Asked {}'s machine for the plan again",
+            if gaps.len() == 1 {
+                "1 point".to_string()
+            } else {
+                format!("{} points", gaps.len())
+            },
+            super::person_label(&chosen.person)
+        ),
+    )
+    .await;
+    true
+}
+
+/// A plan from a machine that can't be used, asked for from the start: the
+/// ticket's next step offers it to the machine again. `None` when the plan
+/// wasn't a machine's.
+pub(crate) async fn start_over(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+) -> Option<TicketMessage> {
+    if super::land::rec_text(state, &msg.team_id, run_id, "plan_on").await != PlanOn::Mac.as_str() {
+        return None;
+    }
+    let t = tables(state);
+    for key in [
+        Tables::blob_key(&msg.team_id, run_id, PLAN_ROUND, "plan"),
+        first_plan_key(&msg.team_id, run_id),
+    ] {
+        if let Err(e) = t.put_blob(&key, &Draft::default()).await {
+            warn!(run_id, error = %e, "Local runs: an unusable plan wasn't cleared");
         }
-    };
+    }
+    let _ = t
+        .set_run(&msg.team_id, run_id, &[("plan_asked_again", s("0"))])
+        .await;
+    let mut next = msg.clone();
+    next.plan_on = None;
+    Some(next)
+}
+
+/// Offers the plan round to the machine and records it on the run.
+#[allow(clippy::too_many_arguments)]
+async fn offer(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    github: &GitHubClient,
+    provider: &ModelProvider,
+    system: &str,
+    ask: &str,
+    team_repos: &[String],
+    chosen: &Chosen,
+    choice: Option<PlanOn>,
+) -> Result<(), String> {
+    let t = tables(state);
+    let Chosen {
+        policy,
+        person,
+        decision,
+        reason,
+    } = chosen;
+    let settings = t
+        .settings_of(&msg.team_id, &person.user_id)
+        .await
+        .unwrap_or_default();
+    let base_sha = github
+        .get_ref(&msg.repo_owner, &msg.repo_name, &msg.base_branch)
+        .await
+        .map_err(|e| format!("the base wasn't read ({e})"))?;
     let own = format!("{}/{}", msg.repo_owner, msg.repo_name);
     let mut repos = vec![own.clone()];
     repos.extend(team_repos.iter().filter(|r| **r != own).cloned());
@@ -453,9 +742,9 @@ pub(crate) async fn before_plan(
     // A short wait: a plan never holds a run for the coding round's wait.
     let d = Decision {
         wait_minutes: Some(Some((PLAN_WAIT_SECS / 60).max(1) as u32)),
-        ..a.decision.clone()
+        ..decision.clone()
     };
-    if let Err(e) = super::hand_off::write_round(
+    super::hand_off::write_round(
         state,
         &t,
         msg,
@@ -468,20 +757,7 @@ pub(crate) async fn before_plan(
         None,
         None,
     )
-    .await
-    {
-        warn!(run_id, error = %e, "Local runs: the plan round wasn't offered; the cloud plans it");
-        record(
-            &t,
-            &msg.team_id,
-            run_id,
-            PlanOn::Cloud,
-            PlanReason::MacNotReady,
-            "",
-        )
-        .await;
-        return Before::Cloud;
-    }
+    .await?;
     let _ = t
         .set_run(
             &msg.team_id,
@@ -492,24 +768,14 @@ pub(crate) async fn before_plan(
                 ("plan_state", s("waiting")),
                 (
                     "plan_offered_ready",
-                    s(if a.decision.device.is_some() { "1" } else { "" }),
+                    s(if decision.device.is_some() { "1" } else { "" }),
                 ),
                 ("plan_choice", s(choice.map(PlanOn::as_str).unwrap_or(""))),
             ],
         )
         .await;
     info!(run_id, person = %person.user_id, "Local runs: the plan waits for the assignee's machine");
-    crate::passes::add_progress_note(
-        state,
-        &msg.team_id,
-        run_id,
-        &format!(
-            "Planning on {}'s machine, with their Claude account",
-            super::person_label(person)
-        ),
-    )
-    .await;
-    Before::Offered
+    Ok(())
 }
 
 /// A plan round ended (the machine finished it, stopped, or the wait ran
@@ -543,8 +809,19 @@ pub(crate) async fn after_round(
         }
     };
     let plan_key = Tables::blob_key(team, run_id, PLAN_ROUND, "plan");
-    let has_plan =
-        matches!(t.blob::<Draft>(&plan_key).await, Ok(Some(d)) if !d.text.trim().is_empty());
+    let written = |d: &Draft| !d.text.trim().is_empty();
+    let mut has_plan = matches!(t.blob::<Draft>(&plan_key).await, Ok(Some(d)) if written(&d));
+    // Asked again and it went away: the plan it sent first stands. The
+    // cloud never plans over a plan the machine wrote.
+    let mut first_stands = false;
+    if !has_plan {
+        if let Ok(Some(d)) = t.blob::<Draft>(&first_plan_key(team, run_id)).await {
+            if written(&d) && t.put_blob(&plan_key, &d).await.is_ok() {
+                has_plan = true;
+                first_stands = true;
+            }
+        }
+    }
     let _ = clear_route(state, team, run_id).await;
     let who = if rec.person_name.is_empty() {
         "The assignee".to_string()
@@ -554,7 +831,11 @@ pub(crate) async fn after_round(
     let note = if has_plan {
         ticket.plan_on = Some(DRAFT.to_string());
         let _ = t.set_run(team, run_id, &[("plan_state", s("done"))]).await;
-        format!("{who}'s machine wrote the plan; CoderHelm checks it as any plan")
+        if first_stands {
+            format!("{who}'s machine didn't send the plan again; the plan it wrote first stands")
+        } else {
+            format!("{who}'s machine wrote the plan; CoderHelm checks it by rule, with no model")
+        }
     } else {
         let ready = super::land::rec_text(state, team, run_id, "plan_offered_ready").await;
         let claimed = was_claimed(rec.state);
