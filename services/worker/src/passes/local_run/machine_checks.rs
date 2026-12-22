@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 
 use common::local_runs::api::recheck::{AskStep, Recheck, RecheckAsk, Without};
 use common::local_runs::store::Tables;
+use common::pr_facts::MachineCheck;
 use serde::{Deserialize, Serialize};
 
 use super::tables;
@@ -155,6 +156,13 @@ pub(crate) fn open_items(k: &Kept) -> Vec<Finding> {
             "",
         ));
     }
+    if !k.recheck.reviewed {
+        out.push(item(
+            format!("{}'s machine didn't review the change", k.person),
+            "A person's review covers it before CoderHelm merges.",
+            "",
+        ));
+    }
     if k.recheck.without == Without::PassedToo {
         out.push(item(
             "The change's tests also pass without the change".into(),
@@ -162,6 +170,43 @@ pub(crate) fn open_items(k: &Kept) -> Vec<Finding> {
             "tests",
         ));
     }
+    out
+}
+
+/// The machine's results as the pull request's Verification table shows
+/// them, each named as that machine's.
+pub(crate) fn rows(k: &Kept) -> Vec<MachineCheck> {
+    let row = |what: String, passed: Option<bool>, detail: &str| MachineCheck {
+        what,
+        person: k.person.clone(),
+        passed,
+        detail: detail.into(),
+    };
+    let mut out: Vec<MachineCheck> = k
+        .recheck
+        .steps
+        .iter()
+        .map(|s| {
+            let what = format!("`{}`", s.command);
+            match (s.passed(), s.failed()) {
+                (true, _) => row(what, Some(true), "in a fresh copy of the change"),
+                (_, true) => row(what, Some(false), "in a fresh copy of the change"),
+                _ => row(what, None, &s.not_run),
+            }
+        })
+        .collect();
+    let tests = "The change's tests, without the change".to_string();
+    match k.recheck.without {
+        Without::Failed => out.push(row(tests, Some(true), "they fail, as they should")),
+        Without::DidntStart => out.push(row(tests, Some(true), "they can't start, as they should")),
+        Without::PassedToo => out.push(row(tests, Some(false), "they pass without it too")),
+        Without::NotRun => {}
+    }
+    let review = "Review with the team's rules, for security too".to_string();
+    out.push(match k.recheck.reviewed {
+        true => row(review, Some(true), ""),
+        false => row(review, None, "the machine didn't review the change"),
+    });
     out
 }
 

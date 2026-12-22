@@ -273,7 +273,7 @@ fn a_new_run_waits_for_token_room_instead_of_starting_into_the_wall() {
     // again).
     let rp = fn_body(MOD, "\nasync fn run_passes(");
     let budget = rp
-        .find("check_budget_exceeded(state, &msg.team_id)")
+        .find("over_limit(state, &msg.team_id, run_id)")
         .unwrap();
     let room = rp
         .find("token_room::start_room(state, msg, run_id)")

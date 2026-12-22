@@ -405,6 +405,22 @@ pub struct Facts {
     /// this head (`crate::trace`): shown as a table with the checks.
     #[serde(default)]
     pub trace: Option<crate::trace::Trace>,
+    /// What the machine that wrote the change ran on it, in a fresh copy.
+    /// Shown as that machine's own results, never as a CI pass.
+    #[serde(default)]
+    pub on_machine: Vec<MachineCheck>,
+}
+
+/// One result from the machine a change was written on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineCheck {
+    /// What ran: a command, or the step in words.
+    pub what: String,
+    /// Whose machine.
+    pub person: String,
+    /// Its result; `None` when it didn't run there.
+    pub passed: Option<bool>,
+    pub detail: String,
 }
 
 impl Facts {
@@ -846,7 +862,19 @@ pub fn rows(f: &Facts) -> Vec<crate::pr_body::Row> {
             Outcome::DidNotRun => {}
         }
     }
-    let mut own: Vec<Row> = Vec::new();
+    let mut own: Vec<Row> = f
+        .on_machine
+        .iter()
+        .map(|c| Row {
+            check: format!("{} ({}'s machine)", one_line(&c.what), one_line(&c.person)),
+            outcome: match c.passed {
+                Some(true) => O::Passed,
+                Some(false) => O::Failed,
+                None => O::NotRun,
+            },
+            detail: one_line(&c.detail),
+        })
+        .collect();
     for c in &f.checked {
         let what = one_line(&c.what);
         let mut name = crate::pr_body::fit_words(what.trim_end_matches('.'), 14)

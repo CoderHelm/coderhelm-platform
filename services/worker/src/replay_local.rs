@@ -5,7 +5,6 @@
 //! local server, so the code under test is the worker's own from the queue
 //! message on. Invented data only: the shop is Fernway.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use common::local_runs::api::machines::RouteReason;
@@ -33,14 +32,17 @@ const ANA: &str = "USER#ana";
 
 // ── The model ──────────────────────────────────────────────────────────
 
-fn endpoints() -> &'static Mutex<HashMap<String, String>> {
-    static E: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    E.get_or_init(Default::default)
-}
+/// The Messages endpoint of each replay's own model key.
+static ENDPOINTS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 /// The Messages endpoint of a replay's own model key; `None` for any other.
 pub(crate) fn model_url(api_key: &str) -> Option<String> {
-    endpoints().lock().unwrap().get(api_key).cloned()
+    let known = ENDPOINTS.lock().unwrap();
+    known
+        .iter()
+        .rev()
+        .find(|(k, _)| k == api_key)
+        .map(|(_, u)| u.clone())
 }
 
 /// One call the worker made to the model.
@@ -130,7 +132,7 @@ async fn model(key: &str) -> Arc<Mutex<Vec<Call>>> {
     let calls: Arc<Mutex<Vec<Call>>> = Default::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
-    endpoints().lock().unwrap().insert(key.into(), url);
+    ENDPOINTS.lock().unwrap().push((key.into(), url));
     let kept = calls.clone();
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
@@ -239,7 +241,11 @@ fn deep<F: std::future::Future<Output = ()>>(replay: impl FnOnce() -> F + Send +
     let ran = std::thread::Builder::new()
         .stack_size(64 << 20)
         .spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
+            // As the worker's own: a step's end waits on its last writes
+            // (`block_in_place`), which one thread can't do.
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(64 << 20)
                 .enable_all()
                 .build()
                 .unwrap()
@@ -521,7 +527,7 @@ impl Replay {
             .expect("the machine takes the round");
         let file = |path: &str, text: &str| FileChange {
             path: path.into(),
-            mode: "100644".into(),
+            mode: crate::clients::git_mode::FILE.into(),
             content_b64: Some(base64::engine::general_purpose::STANDARD.encode(text)),
         };
         let key = Tables::blob_key(TEAM, &self.run, round, "upload-1");
@@ -897,7 +903,7 @@ fn a_whole_run_on_a_machine_uses_no_model_and_no_sandbox_in_the_cloud() {
         );
         assert!(
             pull.body
-                .contains("On Ana Moreau's machine, in a fresh copy"),
+                .contains("`npm test` (Ana Moreau's machine) | Passed"),
             "{}",
             pull.body
         );

@@ -803,7 +803,10 @@ pub(crate) fn probe_checks(
 ) -> ProbeChecks {
     let plan = repo.plan_with_suites(&changed);
     let mut steps = super::check_plan::steps(&plan);
-    steps.extend(checks::mirrored_steps(ci));
+    steps.extend(checks::with_changed_files(
+        &checks::mirrored_steps(ci),
+        &changed,
+    ));
     ProbeChecks {
         plan,
         steps,
@@ -1768,6 +1771,7 @@ pub async fn implement_result(
         writes: Default::default(),
         outside_plan: Vec::new(),
         refused: Vec::new(),
+        guarded: Vec::new(),
         owed: Vec::new(),
         description_rebuild: false,
         evidence: super::proof::RunEvidence {

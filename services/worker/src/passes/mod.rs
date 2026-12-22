@@ -1487,6 +1487,7 @@ pub mod fix_location;
 pub(crate) mod flaky;
 pub mod followup_dedupe;
 pub mod followups;
+pub(crate) mod format_fix;
 pub mod formatter;
 pub(crate) mod foryou_revert;
 pub(crate) mod generators;
@@ -1865,6 +1866,14 @@ pub async fn orchestrate_ticket(
             );
             return Ok(());
         }
+    }
+
+    // Who the run is for, settled once by the one step every new run of a
+    // ticket passes (`common::local_runs::assignee`): the tracker now, then
+    // what the message carried, then the ticket's earlier runs, then nobody.
+    // A continuation keeps the placement its run started with.
+    if !is_continuation {
+        local_run::assignee::settle(state, &mut msg).await;
     }
 
     if is_continuation {
@@ -5419,6 +5428,7 @@ false,
             writes: Default::default(),
             outside_plan: Vec::new(),
             refused: Vec::new(),
+            guarded: Vec::new(),
             owed: Vec::new(),
             description_rebuild: false,
             // The first attempt's lookups weren't kept; the proof check's
@@ -5794,6 +5804,28 @@ false,
                     )
                     .await;
                     fixed_by_code = !repair.written.is_empty() && !has_review_feedback;
+                } else if let Some(cause) = format_fix::cause(&feedback) {
+                    let done = format_fix::repair(
+                        &generators::LockWork {
+                            state,
+                            msg,
+                            github: &github,
+                            branch: &branch_name,
+                            run_id,
+                            deadline: implement_deadline,
+                            provider: &provider,
+                        },
+                        0,
+                    )
+                    .await;
+                    add_progress_note(
+                        state,
+                        &msg.team_id,
+                        run_id,
+                        &format_fix::repair_note(&cause, &done),
+                    )
+                    .await;
+                    fixed_by_code = !done.written.is_empty() && !has_review_feedback;
                 }
                 let fix_base =
                     round::branch_head(&github, &msg.repo_owner, &msg.repo_name, &branch_name)
@@ -7805,7 +7837,13 @@ false,
         step_state.carry.clone().filter(|_| !run_verify)
     {
         (c.security, c.security_round)
-    } else if dep_mechanical {
+    } else if dep_mechanical
+        || local_run::machine_checks::load(state, &msg.team_id, run_id)
+            .await
+            .is_some()
+    {
+        // A change its machine checked was reviewed there, for security too;
+        // one it didn't review is an open item (`machine_checks`).
         (security::Verdict::Passed, None)
     } else {
         // --- Security Audit (before PR — ensures only security-clean code is published) ---
@@ -8074,6 +8112,25 @@ false,
                 return Err(stopped_keeping(&why, &kept).into());
             }
         }
+        // CI checks formatting: the changed files are formatted by its own
+        // formatter before the pull request opens, never by a fix round
+        // after CI is red.
+        let format_work = plan_coverage::Work {
+            state,
+            msg,
+            github: &github,
+            plan: &plan_result,
+            branch: &branch_name,
+            rules: &rules,
+            repo_instructions: &repo_instructions,
+            provider: &provider,
+            file_cache: &file_cache,
+            run_id,
+            deadline: implement_deadline,
+        };
+        if let Some(n) = format_fix::before_pr(&format_work).await {
+            add_progress_note(state, &msg.team_id, run_id, &n).await;
+        }
     }
     // What is open whatever the checks find: tasks the plan marks optional and
     // the change left out, what the ticket needs that this run didn't do (a
@@ -8332,6 +8389,20 @@ false,
         )
         .await;
         record_open_pr(state, msg, run_id, &branch_name, &pr_result).await;
+        // The run is linked to it now: the description shows what the
+        // person's machine ran on the change, before CI has an answer.
+        if checked_there.is_some() {
+            description::rebuild_run(
+                state,
+                &github,
+                &msg.team_id,
+                run_id,
+                &msg.repo_owner,
+                &msg.repo_name,
+                pr_result.pr_number,
+            )
+            .await;
+        }
         two_attempts::label_pr(state, &github, msg, run_id, pr_result.pr_number).await;
         run_guard::progress(state, &msg.team_id, run_id, run_guard::Progress::PrOpen).await;
         // The outside steps CoderHelm does itself (a deploy, the end-to-end
@@ -8891,17 +8962,12 @@ async fn plan_again_or_stop(
 /// The run's error when it has no usable plan: what the plan lacked and
 /// what CoderHelm already did about it, as CoderHelm's own failure.
 pub(crate) fn plan_failure(why: &str, no_step: Option<&str>) -> String {
-    let tried = match no_step {
-        Some(reason) => format!(
-            "after asking the planner again for what was missing; it couldn't plan again in a \
-             fresh step ({reason})"
-        ),
-        None => "after asking the planner again for what was missing and planning again in a \
-                 fresh step"
-            .to_string(),
-    };
+    let no_step = no_step
+        .map(|reason| format!(" It couldn't plan again ({reason})."))
+        .unwrap_or_default();
+    let why = why.trim().trim_end_matches('.');
     format!(
-        "CoderHelm couldn't write a usable plan for this ticket: {why}, {tried}. This is \
+        "CoderHelm couldn't write a usable plan for this ticket: {why}.{no_step} This is \
          CoderHelm's own failure, not the ticket's."
     )
 }
@@ -9619,6 +9685,7 @@ async fn run_repo_pipeline(
             writes: Default::default(),
             outside_plan: Vec::new(),
             refused: Vec::new(),
+            guarded: Vec::new(),
             owed: Vec::new(),
             description_rebuild: false,
             evidence: proof::RunEvidence {
@@ -10040,6 +10107,23 @@ async fn run_repo_pipeline(
             .into());
         }
     };
+    // Formatting, by the formatter CI checks with (see the path above).
+    let format_work = plan_coverage::Work {
+        state,
+        msg,
+        github,
+        plan: &repo_plan,
+        branch: branch_name,
+        rules,
+        repo_instructions,
+        provider,
+        file_cache,
+        run_id,
+        deadline: implement_deadline,
+    };
+    if let Some(n) = format_fix::before_pr(&format_work).await {
+        add_progress_note(state, &msg.team_id, run_id, &n).await;
+    }
     // What is open whatever the checks find. What the ticket needs outside the
     // code is counted once: in the pull request of the repository its steps act
     // on (the same plan check the single-repository path makes).
@@ -10588,6 +10672,12 @@ async fn create_run_record(
     if let Some(l) = msg.assignee_link.as_deref().filter(|l| !l.is_empty()) {
         put = put.item(common::local_runs::route::FIELD_ASSIGNEE_LINK, attr_s(l));
     }
+    if let Some(r) = msg.route_from {
+        put = put.item(
+            common::local_runs::assignee::FIELD_ROUTE_FROM,
+            attr_s(r.as_str()),
+        );
+    }
     if let Some(ticket) = plan_ticket {
         if let Some((plan_id, title, by, task_id)) =
             plan_execute::plan_of_ticket(state, &msg.team_id, &ticket).await
@@ -10904,8 +10994,14 @@ async fn finish_without_code(
     // nothing". The run waits for that change (one note on the ticket) and
     // goes on by itself once it merges (`change_wait`).
     if outside {
-        if let Some(dep) =
-            change_wait::dependency_for(state, msg, run_id, decision.cause.trim()).await
+        if let Some(dep) = change_wait::dependency_for(
+            state,
+            msg,
+            run_id,
+            decision.cause.trim(),
+            &decision.waits_for,
+        )
+        .await
         {
             change_wait::begin(state, msg, run_id, dep, usage).await;
             return NoCodeEnd::Ended;
@@ -10962,7 +11058,7 @@ async fn finish_without_code(
                 return NoCodeEnd::PlanAgain(format!(
                     "the plan stopped on a change outside the code that leaves nothing for a \
                      person and waits for nothing ({})",
-                    decision.cause.trim()
+                    common::rendered::first_sentence(&decision.cause, 200)
                 ));
             }
         }

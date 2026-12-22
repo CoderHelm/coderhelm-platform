@@ -43,7 +43,7 @@ impl Waiter {
     /// that makes it before it rejects anything.
     fn plan_check(&mut self, work: &[OtherWork]) {
         self.plans += 1;
-        match cw::find(CAUSE, BODY, &["TK-20".into()], TICKET, work, "t0") {
+        match dependency(work) {
             Some(dep) => self.begin(dep),
             None => self.status = "failed",
         }
@@ -92,7 +92,22 @@ fn building(pr: u64, status: &str) -> Vec<OtherWork> {
         repo: "acme/infra-live".into(),
         pr,
         status: status.into(),
+        ..Default::default()
     }]
+}
+
+fn dependency(work: &[OtherWork]) -> Option<Dependency> {
+    cw::find(
+        &cw::Sources {
+            cause: CAUSE,
+            ticket_text: BODY,
+            linked: &["TK-20".into()],
+            own_ticket: TICKET,
+            work,
+            ..Default::default()
+        },
+        "t0",
+    )
 }
 
 #[tokio::test]
@@ -107,7 +122,7 @@ async fn the_run_waits_for_the_change_then_goes_on_when_it_merges() {
     // While it waits: sweeps, a redelivered step, the dependency's run
     // stopping and coming back. No re-plan, no second note.
     w.check(None, Some("running"));
-    w.begin(cw::find(CAUSE, BODY, &[], TICKET, &building(0, "running"), "t1").unwrap());
+    w.begin(dependency(&building(0, "running")).unwrap());
     w.check(None, Some("failed"));
     w.check(None, Some("failed"));
     assert!(w

@@ -407,8 +407,10 @@ async fn handle(
         None
     };
     // CodeBuild: a build is counted, and refused.
-    if target.starts_with("CodeBuild_") {
-        if target.ends_with(".StartBuild") {
+    // Newer clients name the call in the path, with a CBOR body.
+    let path = uri.path();
+    if target.starts_with("CodeBuild_") || path.contains("CodeBuild_") {
+        if target.ends_with(".StartBuild") || path.ends_with("/StartBuild") {
             let req = serde_json::from_slice(&body).unwrap_or(Value::Null);
             store.builds.lock().unwrap().push(req);
         }

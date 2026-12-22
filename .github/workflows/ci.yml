@@ -470,7 +470,9 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    # A run takes about 8 minutes, one with no cache well under the
+    # limit; a machine that stops answering holds the queue until it.
+    timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     defaults:
@@ -511,7 +513,7 @@ jobs:
           sh ../scripts/runner/test_install.sh
       - name: The install command in a new terminal, against a local gateway
         if: steps.changes.outputs.run == 'true'
-        timeout-minutes: 50
+        timeout-minutes: 40
         env:
           # The gateway's test build is large; two at a time fits the
           # runner's memory.

@@ -136,6 +136,172 @@ fn lines_of(run: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether a CI line runs tests, lint or type checks. Its words decide, not
+/// a path that has "test" in it: `cat out > test/.result-url` in a workflow
+/// that starts a device farm made that job "the test environment". A script
+/// run on a test file (`python tests/test_x.py`, a loop over them) counts.
+fn runs_checks(line: &str) -> bool {
+    if !crate::ci_cover::is_check_command(line) {
+        return false;
+    }
+    if loop_head(line).is_some() {
+        return true;
+    }
+    let words: Vec<&str> = line
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ';' | '|' | '&'))
+        .map(|w| w.trim_matches(['"', '\'', '`']))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let on_a_test_file = words.windows(2).any(|w| {
+        let script = w[1].rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+        SCRIPT_RUNNERS.contains(&w[0].rsplit('/').next().unwrap_or(""))
+            && !w[1].starts_with(".github/")
+            && script.contains("test")
+            && script.contains('.')
+    });
+    if on_a_test_file {
+        return true;
+    }
+    // Paths, assignments and quoted messages say what a line touches.
+    if ["echo ", "printf ", "cat ", "cp ", "mv ", "rm ", "mkdir "]
+        .iter()
+        .any(|p| line.trim_start().starts_with(p))
+        && !line.contains("&&")
+        && !line.contains(';')
+    {
+        return false;
+    }
+    let said: Vec<String> = words
+        .iter()
+        .filter(|w| !w.contains('=') || w.starts_with('-'))
+        .filter_map(|w| match w.rsplit_once('/') {
+            // A program named by its path (`node_modules/.bin/jest`).
+            Some((dir, base)) => dir.ends_with("bin").then(|| base.to_string()),
+            None => (!w.starts_with('.')).then(|| w.to_string()),
+        })
+        .collect();
+    crate::ci_cover::is_check_command(&format!(" {} ", said.join(" ")))
+}
+
+/// Whether a script's words name one of `programs` (`pip`, `python3`), read
+/// as whole words: `set -euo pipefail` names no `pip`.
+fn names_program(script: &str, programs: &[&str]) -> bool {
+    script
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ';' | '|' | '&' | '"' | '\''))
+        .map(|w| w.rsplit('/').next().unwrap_or(w))
+        .any(|w| programs.contains(&w))
+}
+
+const PYTHON_PROGRAMS: &[&str] = &[
+    "pip", "pip3", "pytest", "python", "python3", "poetry", "uv", "pipenv", "tox", "nox",
+];
+const NODE_PROGRAMS: &[&str] = &[
+    "npm", "npx", "pnpm", "yarn", "bun", "node", "vitest", "jest", "tsc", "corepack",
+];
+
+/// A job's steps with each step that is an action of this repository
+/// (`uses: ./.github/actions/setup`) put as that action's own steps: a
+/// repository that installs in one says nothing about it in the job.
+/// `files` holds the actions' texts beside the workflows'.
+fn own_steps(
+    steps: &[serde_yaml::Value],
+    files: &[(String, String)],
+    depth: u8,
+) -> Vec<serde_yaml::Value> {
+    let mut out = Vec::new();
+    for step in steps {
+        let uses = s(step.get("uses"));
+        let own = uses.strip_prefix("./").filter(|_| depth < 3).and_then(|d| {
+            let d = d.trim_end_matches('/');
+            files
+                .iter()
+                .find(|(p, _)| {
+                    p.strip_prefix(d)
+                        .is_some_and(|r| r == "/action.yml" || r == "/action.yaml")
+                })
+                .and_then(|(_, t)| serde_yaml::from_str::<serde_yaml::Value>(t).ok())
+        });
+        match own
+            .as_ref()
+            .and_then(|a| a.get("runs"))
+            .and_then(|r| r.get("steps"))
+            .and_then(|x| x.as_sequence())
+        {
+            Some(inner) => out.extend(own_steps(inner, files, depth + 1)),
+            None => out.push(step.clone()),
+        }
+    }
+    out
+}
+
+/// The folders of the repository's own actions its workflows use.
+pub fn own_actions(files: &[(String, String)]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (_, text) in files {
+        for l in text.lines() {
+            let l = l.trim().trim_start_matches("- ").trim();
+            let Some(u) = l.strip_prefix("uses:") else {
+                continue;
+            };
+            let u = u.split(" #").next().unwrap_or("");
+            let u = u.trim().trim_matches(['"', '\'']);
+            if let Some(d) = u.strip_prefix("./") {
+                let d = d.trim_end_matches('/').to_string();
+                let is_file = d.ends_with(".yml") || d.ends_with(".yaml");
+                if !is_file && !d.contains("..") && !out.contains(&d) {
+                    out.push(d);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How close a job is to the check a pull request waits on, less being
+/// closer: what starts its workflow (a pull request, a push, or only another
+/// workflow or a person), then what its test steps run (a unit suite, a type
+/// check or a linter alone, a browser or a device).
+fn standing(on: Option<&serde_yaml::Value>, test: &[String]) -> (u8, u8) {
+    let starts = |event: &str| {
+        on.is_some_and(|on| {
+            on.as_str() == Some(event)
+                || on.get(event).is_some()
+                || on
+                    .as_sequence()
+                    .is_some_and(|l| l.iter().any(|e| e.as_str() == Some(event)))
+        })
+    };
+    let trigger = if starts("pull_request") || starts("pull_request_target") {
+        0
+    } else if starts("push") {
+        1
+    } else {
+        2
+    };
+    let said = test.join(" ").to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| said.contains(w));
+    let unit = has(&[
+        " test", "vitest", "jest", "pytest", "unittest", "tests/", "test_",
+    ]);
+    let kind = if has(&[
+        "playwright",
+        "cypress",
+        "e2e",
+        "devicefarm",
+        "appium",
+        "wdio",
+        "maestro",
+        "detox",
+    ]) {
+        2
+    } else if unit {
+        0
+    } else {
+        1
+    };
+    (trigger, kind)
+}
+
 fn is_install(line: &str) -> bool {
     let l = line.to_ascii_lowercase();
     INSTALL_WORDS.iter().any(|w| l.contains(w))
@@ -247,7 +413,9 @@ pub fn from_workflows_for(
         .map(|f| f.trim_start_matches("./").to_string())
         .filter(|f| !f.is_empty())
         .collect();
-    let mut best: Option<(u8, TestEnv)> = None;
+    // Lower is better: how the job fits the change, then its standing.
+    type Rank = (u8, (u8, u8));
+    let mut best: Option<(Rank, TestEnv)> = None;
     for (path, text) in workflows {
         let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(text) else {
             continue;
@@ -274,7 +442,7 @@ pub fn from_workflows_for(
             };
             env.env.extend(plain_env(job.get("env")));
             let mut seen_test = false;
-            for step in steps {
+            for step in &own_steps(steps, workflows, 0) {
                 let uses = s(step.get("uses")).to_ascii_lowercase();
                 if uses.starts_with("actions/setup-python") {
                     env.python = s(step.get("with").and_then(|w| w.get("python-version")));
@@ -297,7 +465,7 @@ pub fn from_workflows_for(
                 // way the step runs it (`TestEnv::file_command`).
                 let step_tests = lines_of(&run)
                     .iter()
-                    .any(|l| crate::ci_cover::is_check_command(l) && !is_install(l));
+                    .any(|l| runs_checks(l) && !is_install(l));
                 for line in lines_of(&run) {
                     let line = if dir.is_empty() {
                         line
@@ -317,21 +485,25 @@ pub fn from_workflows_for(
                 continue;
             }
             let all = format!("{} {}", env.install.join(" "), env.test.join(" ")).to_lowercase();
-            env.kind = if !env.python.is_empty()
-                || ["pip", "pytest", "python", "poetry", "uv "]
-                    .iter()
-                    .any(|w| all.contains(w))
+            // What the tests themselves run decides; then the install; then
+            // the languages the job sets up.
+            let tests = env.test.join(" ").to_lowercase();
+            env.kind = if names_program(&tests, NODE_PROGRAMS)
+                && !names_program(&tests, PYTHON_PROGRAMS)
             {
+                Kind::Node
+            } else if !env.python.is_empty() || names_program(&all, PYTHON_PROGRAMS) {
                 Kind::Python
-            } else if !env.node.is_empty()
-                || ["npm", "pnpm", "yarn", "npx", "vitest", "jest"]
-                    .iter()
-                    .any(|w| all.contains(w))
-            {
+            } else if !env.node.is_empty() || names_program(&all, NODE_PROGRAMS) {
                 Kind::Node
             } else {
                 Kind::Other
             };
+            // A Node job whose install can't be read still needs its
+            // packages: the lockfile says how they are installed.
+            if env.kind == Kind::Node && !env.install.iter().any(|l| installs_node(l)) {
+                env.install.extend(lock_install(tree, &env.dir));
+            }
             let mut manifests: Vec<String> = env
                 .install
                 .iter()
@@ -355,16 +527,57 @@ pub fn from_workflows_for(
             } else {
                 env.dir.clone()
             };
-            let rank = fit(&filters, &dir, &focus);
+            let rank = (
+                fit(&filters, &dir, &focus),
+                standing(doc.get("on"), &env.test),
+            );
             if best.as_ref().is_none_or(|(r, _)| rank < *r) {
                 best = Some((rank, env));
-            }
-            if rank == 0 {
-                return best.map(|(_, e)| e);
             }
         }
     }
     best.map(|(_, e)| e)
+}
+
+/// Whether an install line fills `node_modules`.
+fn installs_node(line: &str) -> bool {
+    let l = line.to_ascii_lowercase();
+    [
+        "npm ci",
+        "npm install",
+        "npm i ",
+        "pnpm install",
+        "pnpm i",
+        "yarn",
+        "bun install",
+    ]
+    .iter()
+    .any(|w| l.contains(w))
+}
+
+/// The install a folder's lockfile names (the repository's root's when the
+/// folder has none).
+fn lock_install(tree: &[String], dir: &str) -> Option<String> {
+    let has = |d: &str, f: &str| {
+        let p = join(d, f);
+        tree.contains(&p)
+    };
+    let of = |d: &str| {
+        if has(d, "pnpm-lock.yaml") {
+            Some("pnpm install --frozen-lockfile")
+        } else if has(d, "yarn.lock") {
+            Some("yarn install --frozen-lockfile")
+        } else if has(d, "package-lock.json") {
+            Some("npm ci --no-audit --no-fund")
+        } else {
+            None
+        }
+    };
+    match of(dir) {
+        Some(i) => Some(i.to_string()),
+        None if !dir.is_empty() => of("").map(|i| format!("(cd \"$ROOT\" && {i})")),
+        None => None,
+    }
 }
 
 /// The folder every test step `cd`s into (`(cd <dir> && ...)`), when they
@@ -841,7 +1054,18 @@ impl TestEnv {
     /// whole in the virtual environment; a Node install keeps only the
     /// package store there and runs again (fast, from the store).
     pub fn restore_is_complete(&self) -> bool {
-        self.kind == Kind::Python
+        self.kind == Kind::Python && !self.install.iter().any(|l| installs_node(l))
+    }
+
+    /// The shell test that an install left the packages the tests need:
+    /// a Node folder whose manifest has dependencies and no installed
+    /// packages is a failed install, whatever the install's exit code.
+    fn packages_test(&self) -> &'static str {
+        if self.kind == Kind::Node {
+            "if [ $ICODE -eq 0 ] && grep -qs '\"[a-zA-Z]*ependencies\"' package.json && [ ! -d node_modules ] && [ ! -d \"$ROOT/node_modules\" ] && [ ! -f \"$ROOT/.pnp.cjs\" ]; then echo 'the install left no packages' >>/tmp/coderhelm-install.log; ICODE=1; fi"
+        } else {
+            ":"
+        }
     }
 
     fn activate(&self) -> String {
@@ -930,7 +1154,9 @@ if [ -n "$ENV_CACHE_GET_URL" ] && curl -fsS --retry 2 --noproxy "*" -o /tmp/code
 fi
 {activate}
 {cd}if [ -z "$RESTORED" ] || [ -z "{complete}" ]; then
-  ( {install} ) >/tmp/coderhelm-install.log 2>&1; ICODE=$?; tail -5 /tmp/coderhelm-install.log
+  ( {install} ) >/tmp/coderhelm-install.log 2>&1; ICODE=$?
+  {packages}
+  tail -5 /tmp/coderhelm-install.log
   if [ $ICODE -ne 0 ]; then echo "{INSTALL_FAILED} $ICODE"; tail -c 1500 /tmp/coderhelm-install.log; fi
   if [ $ICODE -eq 0 ] && [ -z "$RESTORED" ]; then
     echo "{INSTALLED}"
@@ -940,6 +1166,7 @@ fi
 cd "$ROOT"
 bash -c {cmd}"#,
             activate = self.activate(),
+            packages = self.packages_test(),
             cmd = quote(command),
         )
     }

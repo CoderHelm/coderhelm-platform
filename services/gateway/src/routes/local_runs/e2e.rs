@@ -3985,12 +3985,12 @@ async fn start_over_on_a_run_that_kept_no_route_still_reaches_her_mac() {
         ticket_id: TICKET.into(),
         ..Default::default()
     };
-    crate::routes::local_runs::route_with_jira(
+    crate::routes::local_runs::route_with(
         &w.state,
         USER,
         &mut m,
         &empty,
-        Some(PRIYA_JIRA.into()),
+        common::local_runs::assignee::Now::Jira(PRIYA_JIRA.into()),
     )
     .await;
     assert_eq!(
@@ -4005,8 +4005,14 @@ async fn start_over_on_a_run_that_kept_no_route_still_reaches_her_mac() {
         ticket_id: TICKET.into(),
         ..Default::default()
     };
-    crate::routes::local_runs::route_with_jira(&w.state, USER, &mut m, &empty, Some(String::new()))
-        .await;
+    crate::routes::local_runs::route_with(
+        &w.state,
+        USER,
+        &mut m,
+        &empty,
+        common::local_runs::assignee::Now::Jira(String::new()),
+    )
+    .await;
     assert_eq!(
         (
             m.assignee_id.as_deref(),
@@ -4014,6 +4020,170 @@ async fn start_over_on_a_run_that_kept_no_route_still_reaches_her_mac() {
             m.route_override.as_deref()
         ),
         (None, None, None)
+    );
+}
+
+impl World {
+    /// What the worker does with `t` before its record is written: the one
+    /// step (`common::local_runs::assignee::settle`) for a message no sender
+    /// settled. Jira isn't connected here, so the tracker is unread.
+    async fn intake(
+        &self,
+        mut t: common::messages::TicketMessage,
+    ) -> common::messages::TicketMessage {
+        super::settle(
+            &self.state,
+            &mut t,
+            common::local_runs::assignee::Now::Unread,
+        )
+        .await;
+        assert!(t.route_from.is_some(), "every new run is settled");
+        t
+    }
+
+    /// `t`, through the intake, ends on Priya's ready Mac.
+    async fn ends_on_her_mac(&self, path: &str, t: common::messages::TicketMessage) {
+        let t = self.intake(t).await;
+        assert_eq!(t.assignee_id.as_deref(), Some(USER), "{path}: {t:?}");
+        let d = self.hand_off(&t).await;
+        assert_eq!(d.executor, Executor::Local, "{path}: {d:?}");
+    }
+}
+
+/// Every way a run of Priya's ticket starts ends on her ready Mac, through
+/// the one step every new run passes; a continuation keeps the placement
+/// it started with. A path that skipped the step would leave the run with
+/// no assignee and fail here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_start_path_ends_on_the_assignees_ready_mac() {
+    use common::local_runs::assignee::Settled;
+    require_runner();
+    let w = World::unrouted("every_start_path", "run_paths_1").await;
+    w.setup().await;
+    w.link_jira(USER, "code", USER, "Priya Raman");
+    let settings = w.tables().settings_of(TEAM, USER).await.unwrap_or_default();
+    assert!(settings.plan_here, "plans are offered to her Mac too");
+
+    // The label (and Give, which starts by the label): the tracker said.
+    let label = w.jira_label_event(TICKET, "Priya Raman").await;
+    assert_eq!(label.route_from, Some(Settled::Tracker));
+    w.ends_on_her_mac("label", label.clone()).await;
+
+    // Runs on record: the label's, kept whole; and one the old Start over
+    // left with no route, cancelled.
+    let base = |run: &str| -> Vec<(&'static str, Value)> {
+        vec![
+            ("team_id", json!(TEAM)),
+            ("run_id", json!(run)),
+            ("status", json!("failed")),
+            ("current_pass", json!("implement")),
+            ("ticket_source", json!("jira")),
+            ("ticket_id", json!(TICKET)),
+            ("title", json!(label.title)),
+            ("ticket_body", json!(label.body)),
+            ("repo", json!(REPO)),
+            ("installation_id", json!(INSTALLATION)),
+        ]
+    };
+    let mut kept = base("run_paths_1");
+    kept.extend(
+        common::local_runs::route::carried_fields(&label)
+            .into_iter()
+            .map(|(k, v)| (k, json!(v))),
+    );
+    w.f.store.put("runs", &kept);
+    w.f.store.put("runs", &base("run_paths_2"));
+    let bare =
+        |run: &str| -> std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue> {
+            base(run)
+                .into_iter()
+                .map(|(k, v)| {
+                    let a = match v.as_str() {
+                        Some(s) => s_attr(s),
+                        None => aws_sdk_dynamodb::types::AttributeValue::N(v.to_string()),
+                    };
+                    (k.to_string(), a)
+                })
+                .collect()
+        };
+
+    // Retry, on the run that kept nothing.
+    let before = w.f.store.sent().len();
+    let _ = crate::routes::api::retry_run(
+        State(w.state.clone()),
+        axum::Extension(w.priya()),
+        axum::extract::Path("run_paths_2".to_string()),
+        axum::extract::Query(crate::routes::api::RetryWhere { run_where: None }),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("retry: {e:?}"));
+    w.ends_on_her_mac("retry", w.queued_ticket(before)).await;
+
+    // Start over, on it.
+    w.f.store.put("runs", &base("run_paths_2"));
+    let before = w.f.store.sent().len();
+    let _ = crate::routes::api::reset_and_rerun(
+        State(w.state.clone()),
+        axum::Extension(w.priya()),
+        axum::extract::Path("run_paths_2".to_string()),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("start over: {e:?}"));
+    let t = w.queued_ticket(before);
+    assert_eq!(t.route_override.as_deref(), Some("local"), "her own start");
+    w.ends_on_her_mac("start over", t).await;
+
+    // Start of the key: the dashboard, `coderhelm start` and the MCP
+    // tool all send POST /api/runs/start.
+    let item = bare("run_paths_2");
+    let mut started = crate::routes::api::retry_message(&w.state, &w.priya(), &item)
+        .await
+        .expect("the start's message");
+    assert_eq!(started.started_by.as_deref(), Some(USER));
+    started.route_from = None;
+    w.ends_on_her_mac("start", started).await;
+
+    // CoderHelm's own starts: a wake when what a run waited for arrived,
+    // a restart after a question's deadline, a voyage item, a re-queue
+    // from before the step. None is settled by its sender.
+    let woke =
+        crate::routes::api::retry_message_as(&w.state, TEAM, "coderhelm".into(), None, &item)
+            .await
+            .expect("the wake's message");
+    assert_eq!(woke.route_from, None);
+    w.ends_on_her_mac("wake", woke).await;
+    let restarted = common::messages::TicketMessage {
+        team_id: TEAM.into(),
+        source: common::messages::TicketSource::Jira,
+        ticket_id: TICKET.into(),
+        sender: "coderhelm".into(),
+        ..Default::default()
+    };
+    w.ends_on_her_mac("restart after a deadline", restarted)
+        .await;
+    let voyage = common::messages::TicketMessage {
+        team_id: TEAM.into(),
+        source: common::messages::TicketSource::Alert,
+        ticket_id: "HELM-7".into(),
+        assignee_id: Some(USER.into()),
+        voyage_item: Some("voy/item".into()),
+        ..Default::default()
+    };
+    w.ends_on_her_mac("voyage item", voyage).await;
+
+    // A continuation keeps its placement: settled once, never again, even
+    // when the records around it changed.
+    let first = w.intake(label.clone()).await;
+    let mut cont = first.clone();
+    cont.continuation = 1;
+    cont.continuation_run_id = Some("run_paths_1".into());
+    let wire: common::messages::TicketMessage =
+        serde_json::from_str(&serde_json::to_string(&cont).unwrap()).unwrap();
+    w.link_jira(USER, "manual", USER, "Theo Vance");
+    let again = w.intake(wire).await;
+    assert_eq!(
+        (again.assignee_id, again.route_from),
+        (first.assignee_id, first.route_from)
     );
 }
 

@@ -511,6 +511,9 @@ async fn start_fix(
         merged_note: None,
         attempt: None,
         voyage_item: None,
+        // A new run: the one step settles who it is for.
+        route_from: None,
+        started_by: None,
     };
     let Ok(body) = serde_json::to_string(&crate::models::WorkerMessage::Ticket(ticket)) else {
         return false;
