@@ -1,0 +1,953 @@
+//! Whole runs replayed against stand-ins, counting what CoderHelm's cloud
+//! does itself: every model call (which step asked, on which model) and every
+//! sandbox job. AWS is the stand-in the gateway's tests use, the model is a
+//! local Messages endpoint, and GitHub's address is answered over TLS by a
+//! local server, so the code under test is the worker's own from the queue
+//! message on. Invented data only: the shop is Fernway.
+
+use std::sync::{Arc, Mutex, OnceLock};
+
+use common::local_runs::api::machines::RouteReason;
+use common::local_runs::api::plan_here::PLAN_ROUND;
+use common::local_runs::api::poll::{ClaudeInfo, PollRequest, RepoReadiness};
+use common::local_runs::api::run::{Brief, RoundKind};
+use common::local_runs::store::{Device, Tables};
+use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use common::local_runs::api::evidence::RunResult;
+use common::local_runs::api::recheck::{Recheck, StepResult, Without};
+use common::local_runs::api::upload::FileChange;
+use common::local_runs::store::{Accepted, AcceptedCommit};
+use common::local_runs::LandMessage;
+use common::messages::{AwaitMergeMessage, WorkerMessage};
+
+use crate::models::{TicketMessage, TicketSource};
+use crate::passes::local_run::plan_here::{after_round, Draft, BEFORE_PLANNING};
+use crate::replay_git::Git;
+use crate::WorkerState;
+
+const TEAM: &str = "TEAM#fernway";
+const ANA: &str = "USER#ana";
+
+// ── The model ──────────────────────────────────────────────────────────
+
+/// The Messages endpoint of each replay's own model key.
+static ENDPOINTS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// The Messages endpoint of a replay's own model key; `None` for any other.
+pub(crate) fn model_url(api_key: &str) -> Option<String> {
+    let known = ENDPOINTS.lock().unwrap();
+    known
+        .iter()
+        .rev()
+        .find(|(k, _)| k == api_key)
+        .map(|(_, u)| u.clone())
+}
+
+/// One call the worker made to the model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Call {
+    step: &'static str,
+    model: String,
+}
+
+/// Which step a request is, by what its system prompt says it is.
+fn step_of(system: &str) -> &'static str {
+    let first = |s: &str| system.contains(s);
+    if first("You are the planning engineer") {
+        "plan"
+    } else if first("You are a ticket triage agent") {
+        "triage"
+    } else if first("You are a context-gathering agent") {
+        "context"
+    } else if first("You write a repository's code map") {
+        "code map"
+    } else if first("You are a repo-selection agent") {
+        "repository"
+    } else {
+        "other"
+    }
+}
+
+/// Reads one HTTP request: its method, path and body.
+async fn read_request<S: AsyncRead + Unpin>(s: &mut S) -> Option<(String, String, Vec<u8>)> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    let head = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        match s.read(&mut chunk).await {
+            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+            _ => return None,
+        }
+    };
+    let text = String::from_utf8_lossy(&buf[..head]).to_string();
+    let len = text
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    while buf.len() < head + len {
+        match s.read(&mut chunk).await {
+            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+            _ => return None,
+        }
+    }
+    let mut line = text.lines().next()?.split(' ');
+    let (method, path) = (line.next()?.to_string(), line.next()?.to_string());
+    Some((method, path, buf[head..head + len].to_vec()))
+}
+
+async fn answer<S: AsyncWrite + Unpin>(s: &mut S, status: u16, kind: &str, body: &str) {
+    let head = format!(
+        "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = s.write_all(head.as_bytes()).await;
+    let _ = s.write_all(body.as_bytes()).await;
+    let _ = s.flush().await;
+    let _ = s.shutdown().await;
+}
+
+fn streamed(text: &str) -> String {
+    [
+        json!({"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"x","content":[],"stop_reason":null,
+            "usage":{"input_tokens":10,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}),
+        json!({"type":"message_stop"}),
+    ]
+    .iter()
+    .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+    .collect()
+}
+
+/// The model's stand-in: answers each step, and keeps every call.
+async fn model(key: &str) -> Arc<Mutex<Vec<Call>>> {
+    let calls: Arc<Mutex<Vec<Call>>> = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+    ENDPOINTS.lock().unwrap().push((key.into(), url));
+    let kept = calls.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let kept = kept.clone();
+            tokio::spawn(async move {
+                let Some((_, _, body)) = read_request(&mut sock).await else {
+                    return;
+                };
+                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let step = step_of(&req["system"].to_string());
+                kept.lock().unwrap().push(Call {
+                    step,
+                    model: req["model"].as_str().unwrap_or("").to_string(),
+                });
+                let text = match step {
+                    "plan" => good_plan(),
+                    "triage" => json!({"complexity": "simple", "summary": "Show the gift note.",
+                        "branch_slug": "gift-note", "clarity": "clear", "questions": [],
+                        "intent": "feature"})
+                    .to_string(),
+                    _ => "{}".to_string(),
+                };
+                answer(&mut sock, 200, "text/event-stream", &streamed(&text)).await;
+            });
+        }
+    });
+    calls
+}
+
+// ── GitHub ─────────────────────────────────────────────────────────────
+
+/// A key and certificate made for this test run alone: a server's own
+/// certificate for the addresses the replays answer, not an authority's.
+fn self_signed() -> (String, String) {
+    static KEYS: OnceLock<(String, String)> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("replay-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (key, cert) = (dir.join("key.pem"), dir.join("cert.pem"));
+        let config = dir.join("cert.cnf");
+        std::fs::write(
+            &config,
+            "[req]\nprompt = no\ndistinguished_name = name\nx509_extensions = server\n\
+             [name]\nCN = api.github.com\n\
+             [server]\nbasicConstraints = critical, CA:FALSE\n\
+             extendedKeyUsage = serverAuth\n\
+             subjectAltName = DNS:api.github.com, DNS:registry.npmjs.org\n",
+        )
+        .unwrap();
+        let made = std::process::Command::new("openssl")
+            .args([
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+            ])
+            .arg("-config")
+            .arg(&config)
+            .arg("-keyout")
+            .arg(&key)
+            .arg("-out")
+            .arg(&cert)
+            .output()
+            .expect("openssl runs");
+        assert!(made.status.success(), "openssl made no certificate");
+        let out = (
+            std::fs::read_to_string(&key).unwrap(),
+            std::fs::read_to_string(&cert).unwrap(),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    })
+    .clone()
+}
+
+/// GitHub's stand-in: the HTTP client that reaches it at GitHub's own
+/// address.
+async fn github(git: Arc<Mutex<Git>>) -> reqwest::Client {
+    use tokio_rustls::rustls;
+    use tokio_rustls::rustls::pki_types::pem::PemObject;
+    let (key, cert) = self_signed();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![rustls::pki_types::CertificateDer::from_pem_slice(cert.as_bytes()).unwrap()],
+        rustls::pki_types::PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap(),
+    )
+    .unwrap();
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            let (tls, git) = (tls.clone(), git.clone());
+            tokio::spawn(async move {
+                let Ok(mut s) = tls.accept(sock).await else {
+                    return;
+                };
+                if let Some((method, path, sent)) = read_request(&mut s).await {
+                    let (status, body) = git.lock().unwrap().answer(&method, &path, &sent);
+                    answer(&mut s, status, "application/json", &body.to_string()).await;
+                }
+            });
+        }
+    });
+    reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_pem(cert.as_bytes()).unwrap())
+        .resolve("api.github.com", addr)
+        .user_agent("coderhelm-worker/test")
+        .build()
+        .unwrap()
+}
+
+/// Runs a replay on a thread with a deep stack: a whole step is one future,
+/// too deep unoptimised for a test's own thread.
+fn deep<F: std::future::Future<Output = ()>>(replay: impl FnOnce() -> F + Send + 'static) {
+    let ran = std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            // As the worker's own: a step's end waits on its last writes
+            // (`block_in_place`), which one thread can't do.
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(64 << 20)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(replay())
+        })
+        .unwrap()
+        .join();
+    if let Err(why) = ran {
+        std::panic::resume_unwind(why);
+    }
+}
+
+// ── The replay ─────────────────────────────────────────────────────────
+
+struct Replay {
+    aws: crate::fake_aws::Fake,
+    state: WorkerState,
+    git: Arc<Mutex<Git>>,
+    calls: Arc<Mutex<Vec<Call>>>,
+    run: String,
+    /// Queue messages already taken.
+    taken: usize,
+}
+
+impl Replay {
+    async fn new() -> Replay {
+        std::env::set_var("ANALYTICS_TABLE_NAME", "analytics");
+        let aws = crate::fake_aws::start().await;
+        let git = Arc::new(Mutex::new(Git::new()));
+        let key = format!("replay-{}", ulid::Ulid::new());
+        let calls = model(&key).await;
+        let state = crate::fake_aws_state::state_with(
+            &aws.url,
+            github(git.clone()).await,
+            &self_signed().0,
+        );
+        aws.store.put(
+            "settings",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!("SETTINGS#MODEL_PROVIDER")),
+                ("api_key", json!(key)),
+            ],
+        );
+        aws.store.put(
+            "users",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!(ANA)),
+                ("role", json!("member")),
+                ("status", json!("active")),
+                ("email", json!("ana@fernway.example")),
+                ("name", json!("Ana Moreau")),
+                ("github_login", json!("ana-moreau")),
+            ],
+        );
+        aws.store.put(
+            "repos",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!("REPO#fernway/shop")),
+                ("repo_name", json!("fernway/shop")),
+                ("enabled", json!(true)),
+            ],
+        );
+        Replay {
+            aws,
+            state,
+            git,
+            calls,
+            run: ulid::Ulid::new().to_string(),
+            taken: 0,
+        }
+    }
+
+    /// Ana's machine: on, idle and ready for the shop.
+    async fn ready_machine(&self) {
+        let t = self.tables();
+        let now = chrono::Utc::now().timestamp();
+        t.put_device(&Device {
+            device_id: "mbp".into(),
+            team_id: TEAM.into(),
+            person_id: ANA.into(),
+            person_name: "Ana Moreau".into(),
+            machine_name: "Ana's laptop".into(),
+            state: "active".into(),
+            refresh_until: now + 7 * 24 * 3600,
+            last_seen: now,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let beat = PollRequest {
+            protocol: common::local_runs::api::PROTOCOL,
+            runner_version: "0.1.10".into(),
+            claude: ClaudeInfo {
+                version: "2.1.345".into(),
+                auth: common::local_runs::api::AuthKind::OrgPlan,
+            },
+            repos: vec![RepoReadiness {
+                repo: "fernway/shop".into(),
+                ready: true,
+                code: None,
+                tool: String::new(),
+            }],
+            free_slots: 1,
+            ..Default::default()
+        };
+        t.beat(TEAM, "mbp", &beat, now).await.unwrap();
+    }
+
+    fn tables(&self) -> Tables {
+        crate::passes::local_run::tables(&self.state)
+    }
+
+    fn ticket(&self, assignee: Option<&str>) -> TicketMessage {
+        TicketMessage {
+            team_id: TEAM.into(),
+            ticket_id: "SHOP-42".into(),
+            title: "Add the gift note to the cart summary".into(),
+            body: "Shoppers can write a gift note. Show it under the item's name in the cart \
+                   summary.\n\nAcceptance criteria\n- The cart summary shows the gift note under \
+                   the item's name."
+                .into(),
+            source: TicketSource::Jira,
+            installation_id: 7,
+            repo_owner: "fernway".into(),
+            repo_name: "shop".into(),
+            base_branch: "main".into(),
+            assignee_id: assignee.map(str::to_string),
+            new_run_id: Some(self.run.clone()),
+            ..Default::default()
+        }
+    }
+
+    async fn step(&self, msg: TicketMessage) {
+        let r = Box::pin(crate::passes::orchestrate_ticket(&self.state, msg)).await;
+        if let Err(e) = r {
+            panic!("the step failed: {e}\n{}", self.story());
+        }
+    }
+
+    /// The next step the run queued for itself.
+    fn next(&mut self) -> TicketMessage {
+        let sent = self.aws.store.sent();
+        while self.taken < sent.len() {
+            let body = &sent[self.taken];
+            self.taken += 1;
+            let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            if v["continuation_run_id"] == json!(self.run) {
+                return serde_json::from_value(v).expect("the step's message reads");
+            }
+        }
+        panic!("the run queued no step\n{}", self.story());
+    }
+
+    fn row(&self) -> Value {
+        self.aws
+            .store
+            .rows("runs")
+            .into_iter()
+            .find(|r| r["run_id"] == json!(self.run))
+            .unwrap_or(Value::Null)
+    }
+
+    /// What the run's record says, for a failed assertion.
+    fn story(&self) -> String {
+        let r = self.row();
+        format!(
+            "status {} error {} notes {:#}\ncalls {:?}",
+            r["status"],
+            r["error_message"],
+            r["progress_notes"],
+            self.calls.lock().unwrap()
+        )
+    }
+
+    fn steps(&self) -> Vec<&'static str> {
+        self.calls.lock().unwrap().iter().map(|c| c.step).collect()
+    }
+
+    /// Sandbox jobs the cloud started.
+    fn sandbox_jobs(&self) -> usize {
+        self.aws.store.builds().len()
+    }
+
+    async fn brief(&self, round: u32) -> Option<Brief> {
+        self.tables()
+            .blob(&Tables::blob_key(TEAM, &self.run, round, "brief"))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// The machine sends `text` as its plan (or none) and its round ends.
+    async fn machine_ends_plan(&mut self, text: &str, why: RouteReason) -> TicketMessage {
+        let t = self.tables();
+        if !text.is_empty() {
+            let key = Tables::blob_key(TEAM, &self.run, PLAN_ROUND, "plan");
+            let d = Draft {
+                text: text.into(),
+                ..Default::default()
+            };
+            t.put_blob(&key, &d).await.unwrap();
+        }
+        let rec = t.run_local(TEAM, &self.run).await.unwrap().unwrap();
+        after_round(&self.state, &t, TEAM, &self.run, &rec, why).await;
+        self.next()
+    }
+}
+
+const NOTED: &str = "export function summary(cart: Cart): string[] {\n  return cart.lines.flatMap((l) => (l.note ? [l.name, l.note] : [l.name]));\n}\n";
+
+/// What Ana's machine found in its fresh copy: everything passed.
+fn all_passed() -> Recheck {
+    Recheck {
+        steps: vec![StepResult {
+            label: "tests".into(),
+            command: "npm test".into(),
+            in_ci: true,
+            result: Some(RunResult::default()),
+            ..Default::default()
+        }],
+        without: Without::Failed,
+        reviewed: true,
+        description: "## Summary\nThe cart summary shows an item's gift note under its name."
+            .into(),
+        ..Default::default()
+    }
+}
+
+impl Replay {
+    /// The machine plans, and the run offers it the code round.
+    async fn reach_the_code(&mut self) {
+        self.ready_machine().await;
+        self.step(self.ticket(Some(ANA))).await;
+        let next = self
+            .machine_ends_plan(&good_plan(), RouteReason::AssigneeRunner)
+            .await;
+        self.step(next).await;
+        // A first plan with nothing missing stands: the machine isn't asked
+        // again.
+        let asked = self.brief(PLAN_ROUND).await.and_then(|b| b.plan_prompt);
+        let asked = asked.map(|p| p.ask).unwrap_or_default();
+        let gaps = asked.split_once("## Your plan, sent back").map(|x| x.1);
+        assert!(gaps.is_none(), "{}", gaps.unwrap_or_default());
+        assert!(self.brief(1).await.is_some(), "{}", self.story());
+    }
+
+    /// The machine sends the finished work of `round`; it lands.
+    async fn machine_sends(&self, round: u32, text: &str, recheck: Option<Recheck>) {
+        use base64::Engine;
+        let t = self.tables();
+        let brief = self.brief(round).await.unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let lease = t
+            .claim_lease(TEAM, &self.run, "device:mbp", round, brief.kind, now, &[])
+            .await
+            .unwrap()
+            .expect("the machine takes the round");
+        let file = |path: &str, text: &str| FileChange {
+            path: path.into(),
+            mode: crate::clients::git_mode::FILE.into(),
+            content_b64: Some(base64::engine::general_purpose::STANDARD.encode(text)),
+        };
+        let key = Tables::blob_key(TEAM, &self.run, round, "upload-1");
+        let work = Accepted {
+            base_sha: brief.base_sha.clone(),
+            repo: "fernway/shop".into(),
+            installation_id: 7,
+            person_id: ANA.into(),
+            commits: vec![AcceptedCommit {
+                message: "Show the gift note in the cart summary".into(),
+                files: vec![
+                    file("src/cart/summary.ts", text),
+                    file(
+                        "src/cart/summary.test.ts",
+                        "import { summary } from \"./summary\";\ntest(\"names\", () => {});\ntest(\"shows the note\", () => {});\n",
+                    ),
+                ],
+            }],
+            recheck,
+        };
+        t.put_blob(&key, &work).await.unwrap();
+        crate::passes::local_run::land::run(
+            &self.state,
+            LandMessage {
+                team_id: TEAM.into(),
+                run_id: self.run.clone(),
+                round,
+                epoch: lease.epoch,
+                upload_key: key,
+                regenerate: vec![],
+                flags: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Works through what the run queued for itself, as the worker does,
+    /// until it queues nothing more.
+    async fn go_on(&mut self) {
+        for _ in 0..40 {
+            let sent = self.aws.store.sent();
+            let Some(body) = sent.get(self.taken) else {
+                return;
+            };
+            self.taken += 1;
+            match serde_json::from_str::<WorkerMessage>(body) {
+                Ok(WorkerMessage::Ticket(m)) => self.step(m).await,
+                Ok(WorkerMessage::Resume(m)) => {
+                    if let Err(e) = Box::pin(crate::passes::resume::run(&self.state, m)).await {
+                        panic!("the resume failed: {e}\n{}", self.story());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The team merges approved pull requests by itself and its Reviewer
+    /// approved the head; the merge gate reads it.
+    async fn merge_gate(&self) {
+        self.aws.store.put(
+            "settings",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!("REVIEW_CONFIG#REPO#fernway/shop")),
+                ("auto_merge", json!(true)),
+            ],
+        );
+        let head = self.git.lock().unwrap().head();
+        self.aws.store.put(
+            "settings",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!("REVIEW#fernway/shop#000001#1")),
+                ("verdict", json!("APPROVE")),
+                ("head_sha", json!(head)),
+            ],
+        );
+        let msg = AwaitMergeMessage {
+            team_id: TEAM.into(),
+            installation_id: 7,
+            repo_owner: "fernway".into(),
+            repo_name: "shop".into(),
+            pr_number: 1,
+            head_sha: head,
+            base_branch: "main".into(),
+            self_authored: true,
+            ..Default::default()
+        };
+        crate::passes::await_merge::run(&self.state, msg)
+            .await
+            .unwrap();
+    }
+
+    fn merged(&self) -> bool {
+        self.git
+            .lock()
+            .unwrap()
+            .pull
+            .as_ref()
+            .is_some_and(|p| p.merged)
+    }
+
+    /// The story with what GitHub was asked and doesn't know.
+    fn whole_story(&self) -> String {
+        let g = self.git.lock().unwrap();
+        format!(
+            "{}\npull {:#?}\nunknown {:#?}",
+            self.story(),
+            g.pull,
+            g.unknown
+        )
+    }
+}
+
+/// A plan the rules find nothing missing in.
+fn good_plan() -> String {
+    r#"```proposal.md
+# Show the gift note in the cart summary
+
+## Problem
+The summary lists item names only.
+
+## Proposed approach
+Add the note's line in `summary`.
+
+## Scope
+- In: the cart summary.
+```
+
+```design.md
+## Reuse
+- `src/cart/summary.ts` `summary`: the function that lists a cart's lines.
+
+## Closest sibling
+`summary` itself: it already renders one line per item.
+
+## Smallest change
+Change `summary` in `src/cart/summary.ts` to add the note's line after the name.
+
+## Consumers
+`summary` has no other caller.
+
+## Must not change
+Items without a note render as they do today.
+
+## Measure first
+None
+
+## Proof
+`src/cart/summary.test.ts` covers an item with a note and one without.
+
+## Out of scope
+None
+
+## Criteria map
+- The cart summary shows the gift note under the item's name | page: /cart | e2e: none: the shop has no end-to-end suite | asserts: the note under the name
+```
+
+```tasks.md
+- [ ] `src/cart/summary.ts`: [modify] Add the gift note under the item's name in `summary`
+- [ ] `src/cart/summary.test.ts`: [modify] Cover an item with a gift note and one without
+```
+
+```spec.md
+Given an item with a gift note, when the summary shows, then the note is under its name.
+```
+
+```fix_location.json
+{"fix_location": "code", "cause": "The summary never read the note.", "evidence": {"basis": "feature"}}
+```"#
+    .to_string()
+}
+
+#[test]
+fn a_ready_machine_plans_and_the_cloud_calls_no_model() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.ready_machine().await;
+        r.step(r.ticket(Some(ANA))).await;
+        assert_eq!(r.row()["plan_on"], "mac", "{}", r.story());
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
+        // What the cloud would have read is asked of the machine, with the
+        // ticket and the planner's own instructions.
+        let p = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap();
+        assert!(p
+            .system
+            .contains("You are the planning engineer for the fernway/shop"));
+        assert!(p.ask.contains("Add the gift note to the cart summary"));
+        assert!(p.ask.contains("shows the gift note under"));
+        assert!(p.ask.contains(BEFORE_PLANNING));
+
+        // A plan without its tasks goes back to the machine, not to a model here.
+        let whole = good_plan();
+        let cut = whole.replace("```tasks.md", "```notes.md");
+        let next = r.machine_ends_plan(&cut, RouteReason::AssigneeRunner).await;
+        r.step(next).await;
+        let again = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap().ask;
+        assert!(again.contains("## Your plan, sent back"), "{}", r.story());
+        assert!(again.contains("`tasks.md` is missing"), "{again}");
+        assert!(again.contains(BEFORE_PLANNING));
+        assert!(again.contains("The summary never read the note."));
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
+
+        // The whole plan stands, and the code goes to the machine too.
+        let next = r
+            .machine_ends_plan(&whole, RouteReason::AssigneeRunner)
+            .await;
+        r.step(next).await;
+        let code = r.brief(1).await.unwrap_or_else(|| panic!("{}", r.story()));
+        assert_eq!(code.kind, RoundKind::Initial);
+        assert_eq!(code.plan.len(), 2);
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
+        assert_eq!(r.sandbox_jobs(), 0);
+        assert_eq!(r.row()["cost_usd"].as_f64().unwrap_or(0.0), 0.0);
+    });
+}
+
+/// A first plan with nothing missing stands: the machine isn't asked again.
+#[test]
+fn a_whole_first_plan_stands() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.ready_machine().await;
+        r.step(r.ticket(Some(ANA))).await;
+        let next = r
+            .machine_ends_plan(&good_plan(), RouteReason::AssigneeRunner)
+            .await;
+        r.step(next).await;
+        let asked = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap().ask;
+        let gaps = asked.split_once("## Your plan, sent back");
+        assert!(gaps.is_none(), "{}", gaps.unwrap().1);
+        assert!(r.brief(1).await.is_some(), "{}", r.story());
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
+    });
+}
+
+#[test]
+fn a_second_plan_that_still_lacks_something_stands_with_its_gaps() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.ready_machine().await;
+        r.step(r.ticket(Some(ANA))).await;
+        let thin = good_plan().replace("## Smallest change", "## Change");
+        let next = r
+            .machine_ends_plan(&thin, RouteReason::AssigneeRunner)
+            .await;
+        r.step(next).await;
+        assert_eq!(r.row()["plan_asked_again"], "1", "{}", r.story());
+        let next = r
+            .machine_ends_plan(&thin, RouteReason::AssigneeRunner)
+            .await;
+        r.step(next).await;
+        assert!(r.brief(1).await.is_some(), "{}", r.story());
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
+    });
+}
+
+#[test]
+fn a_machine_that_goes_away_before_planning_leaves_the_reading_to_the_cloud() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.ready_machine().await;
+        r.step(r.ticket(Some(ANA))).await;
+        assert!(r.steps().is_empty());
+        let next = r
+            .machine_ends_plan("", RouteReason::AssigneeOfflineWaited)
+            .await;
+        assert_eq!(next.plan_on.as_deref(), Some("cloud:mac_busy"));
+        r.step(next).await;
+        let steps = r.steps();
+        // The ticket is read properly before the cloud plans it.
+        let at = |s: &str| steps.iter().position(|x| *x == s);
+        assert!(at("triage").is_some(), "{}", r.story());
+        assert!(at("triage") < at("plan"), "{}", r.story());
+    });
+}
+
+#[test]
+fn a_machine_asked_again_that_goes_away_keeps_its_first_plan() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.ready_machine().await;
+        r.step(r.ticket(Some(ANA))).await;
+        let thin = good_plan().replace("## Smallest change", "## Change");
+        let next = r
+            .machine_ends_plan(&thin, RouteReason::AssigneeRunner)
+            .await;
+        r.step(next).await;
+        let next = r
+            .machine_ends_plan("", RouteReason::AssigneeOfflineWaited)
+            .await;
+        assert_eq!(next.plan_on.as_deref(), Some("draft"));
+        r.step(next).await;
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
+    });
+}
+
+#[test]
+fn a_cloud_run_reads_and_plans_as_before() {
+    deep(|| async {
+        let r = Replay::new().await;
+        r.step(r.ticket(None)).await;
+        let steps = r.steps();
+        assert_eq!(steps.first(), Some(&"triage"), "{}", r.story());
+        assert!(steps.contains(&"plan"), "{}", r.story());
+    });
+}
+
+#[test]
+fn planning_in_the_cloud_and_coding_on_the_machine_is_as_before() {
+    deep(|| async {
+        let r = Replay::new().await;
+        r.ready_machine().await;
+        r.aws.store.put(
+            "settings",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!(format!("LOCAL_PERSON#{ANA}"))),
+                ("data", json!("{\"plan_here\":false}")),
+            ],
+        );
+        r.step(r.ticket(Some(ANA))).await;
+        let steps = r.steps();
+        assert_eq!(steps.first(), Some(&"triage"), "{}", r.story());
+        assert!(steps.contains(&"plan"), "{}", r.story());
+        assert_eq!(r.row()["plan_reason"], "setting_off", "{}", r.story());
+        assert_eq!(
+            r.brief(1).await.map(|b| b.kind),
+            Some(RoundKind::Initial),
+            "{}",
+            r.story()
+        );
+    });
+}
+
+/// The whole way, from the ticket to the merged pull request: the machine
+/// plans, codes, checks and reviews. The cloud asks no model and starts no
+/// sandbox; the repository's CI and a person's approval decide the merge.
+#[test]
+fn a_whole_run_on_a_machine_uses_no_model_and_no_sandbox_in_the_cloud() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        assert!(r.brief(1).await.unwrap().recheck.is_some());
+        r.machine_sends(1, NOTED, Some(all_passed())).await;
+        r.go_on().await;
+        let (head, pull) = {
+            let g = r.git.lock().unwrap();
+            (g.head(), g.pull.clone())
+        };
+        let pull = pull.unwrap_or_else(|| panic!("no pull request\n{}", r.whole_story()));
+        assert_eq!(r.git.lock().unwrap().author(&head), "Ana Moreau");
+        assert!(
+            pull.body.contains("shows an item's gift note"),
+            "{}",
+            pull.body
+        );
+        assert!(
+            pull.body
+                .contains("`npm test` (Ana Moreau's machine) | Passed"),
+            "{}",
+            pull.body
+        );
+        assert!(
+            !pull.body.contains("checked again by CoderHelm"),
+            "{}",
+            pull.body
+        );
+
+        // CI passes, someone else approves: it merges, and not before.
+        r.git.lock().unwrap().approved_by = vec!["devon-li"];
+        r.merge_gate().await;
+        assert!(!r.merged(), "CI is still running\n{}", r.whole_story());
+        r.git.lock().unwrap().ci = Some("success");
+        r.go_on().await;
+        r.git.lock().unwrap().pull.as_mut().unwrap().draft = false;
+        r.merge_gate().await;
+        assert!(r.merged(), "{}", r.whole_story());
+        assert_eq!(
+            r.git
+                .lock()
+                .unwrap()
+                .read("main", "src/cart/summary.ts")
+                .as_deref(),
+            Some(NOTED),
+            "main holds what the machine wrote"
+        );
+
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.whole_story());
+        assert_eq!(r.sandbox_jobs(), 0, "{}", r.whole_story());
+        assert_eq!(r.row()["cost_usd"].as_f64().unwrap_or(0.0), 0.0);
+    });
+}
+
+/// A runner from before the fresh copy sends no re-check: the cloud's
+/// sandbox checks the work, as it did.
+#[test]
+fn an_older_runners_work_is_checked_in_the_cloud() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        r.machine_sends(1, NOTED, None).await;
+        assert!(r.sandbox_jobs() > 0, "{}", r.whole_story());
+        assert!(r.row()["progress_notes"]
+            .to_string()
+            .contains("an update does it on the machine"));
+    });
+}
+
+/// "Check again in the cloud": the team's switch brings the sandbox back.
+#[test]
+fn the_teams_switch_checks_again_in_the_cloud() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        let store = common::agent_policy::store::DynamoStore::new(
+            r.state.dynamo.clone(),
+            r.state.config.settings_table_name.clone(),
+        );
+        let mut p = common::agent_policy::TeamPolicy::starting();
+        p.local_runs.cloud_recheck = true;
+        common::agent_policy::store::PolicyStore::save(&store, TEAM, &p, 0)
+            .await
+            .unwrap();
+        r.machine_sends(1, NOTED, Some(all_passed())).await;
+        assert!(r.sandbox_jobs() > 0, "{}", r.whole_story());
+    });
+}

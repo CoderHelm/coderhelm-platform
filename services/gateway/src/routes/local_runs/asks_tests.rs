@@ -74,6 +74,46 @@ async fn a_round_asks_its_person_and_always_writes_their_lists() {
     assert_eq!(cmd["can_always"], true);
     let cmd_id = cmd["ask_id"].as_str().unwrap().to_string();
 
+    // A setup command's ask is for one commit: never for good.
+    let (s, setup_ask) = read(
+        asks::ask(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN7".into()),
+            Json(post(
+                AskKind::Setup,
+                "pnpm install at commit 0123456789ab",
+                false,
+            )),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{setup_ask}");
+    assert_eq!(setup_ask["can_always"], false);
+    let setup_id = setup_ask["ask_id"].as_str().unwrap().to_string();
+    for (who, login, code) in [
+        (SAM, None, StatusCode::FORBIDDEN),
+        (PRIYA, Some("priya-raman"), StatusCode::OK),
+    ] {
+        let (s, a) = read(
+            asks::run_answer(
+                State(state.clone()),
+                Extension(claims(who, "member", login)),
+                Path(("RUN7".into(), setup_id.clone())),
+                Json(AskAnswerBody {
+                    answer: AskAnswer::Always,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(s, code, "{a}");
+        if code == StatusCode::OK {
+            assert_eq!(a["answer"], "once", "{a}");
+        }
+    }
+
     // A secret is never kept.
     let (s, _) = read(
         asks::ask(
@@ -191,6 +231,8 @@ async fn a_round_asks_its_person_and_always_writes_their_lists() {
         v["person"]["allowed_commands"][0]["shape"], "pnpm test:e2e *",
         "{v}"
     );
+    let kept = v["person"]["allowed_commands"].as_array().unwrap().len();
+    assert_eq!(kept, 1, "the setup command isn't kept: {v}");
     assert_eq!(
         v["person"]["allowed_domains"][0]["host"], "npm.registry.larkspur.example",
         "{v}"
@@ -205,7 +247,8 @@ async fn a_round_asks_its_person_and_always_writes_their_lists() {
         .await,
     )
     .await;
-    assert_eq!(mine["asks"].as_array().unwrap().len(), 2);
+    // The setup command's, the test command's and the host's.
+    assert_eq!(mine["asks"].as_array().unwrap().len(), 3);
     // A production-looking host can't be added for good.
     let (_, prod) = read(
         asks::ask(
@@ -289,8 +332,12 @@ async fn a_tool_of_the_persons_own_mcp_server_is_asked_and_always_allows_it_here
     assert_eq!(s, StatusCode::OK, "{a}");
     assert_eq!(a["answer"], "always");
     // The next poll carries the tool for this machine and repository; the
-    // arguments of that one call are not part of it.
-    let (_, v) = poll(&state, &tok, beat()).await;
+    // arguments of that one call are not part of it. The machine runs a
+    // version that handles "Use my MCP servers" safely, so the server
+    // delivers it (older runners get the feature turned off).
+    let mut poll_beat = beat();
+    poll_beat.runner_version = runner_api::own_mcp::MIN_SAFE_VERSION.into();
+    let (_, v) = poll(&state, &tok, poll_beat).await;
     let t = &v["person"]["allowed_tools"][0];
     assert_eq!(t["server"], "aws-admin", "{v}");
     assert_eq!(t["tool"], "delete_stack");

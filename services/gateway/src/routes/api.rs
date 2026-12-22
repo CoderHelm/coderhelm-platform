@@ -751,6 +751,11 @@ pub struct RunsQuery {
     /// `github`, `coderhelm`, `alert`, `plan`, `dashboard`, `chat`.
     #[param(example = "coderhelm,alert")]
     started_by: Option<String>,
+    /// Where the run runs: `local` (people's machines) or `cloud`, as each
+    /// run's `place` says it.
+    #[param(rename = "where", example = "local")]
+    #[serde(rename = "where")]
+    place: Option<String>,
 }
 
 /// One run in a list.
@@ -809,6 +814,9 @@ pub struct RunSummary {
     /// resumes by itself (`resumes_at`), so show it as paused, never as
     /// waiting for an answer. Null for every other run.
     pub pause: Option<RunPause>,
+    /// Where it runs: a person's machine or CoderHelm's cloud. Null while
+    /// that isn't decided, and for an old run it isn't known of.
+    pub place: Option<runner_api::machines::RunPlace>,
 }
 
 /// A page of runs.
@@ -823,6 +831,9 @@ pub struct RunsPage {
     /// How many runs were read to fill this page (searches and filters skip some).
     #[schema(example = 50)]
     pub scanned: usize,
+    /// What the team has at work now, by where it runs, whatever the search
+    /// and filters. On the first page only, and null when it couldn't be read.
+    pub running: Option<common::local_runs::place::RunningNow>,
 }
 
 /// GET /api/runs — list runs for the team (from runs table).
@@ -858,57 +869,26 @@ pub async fn list_runs(
         params.source.as_deref(),
     )
     .with_repo(params.repo.as_deref())
-    .with_started_by(params.started_by.as_deref());
-    let mut start = params.cursor.as_deref().filter(|c| c.len() <= 64).map(|c| {
-        std::collections::HashMap::from([
-            ("team_id".to_string(), attr_s(&claims.team_id)),
-            ("run_id".to_string(), attr_s(c)),
-        ])
-    });
-    let mut matched: Vec<run_search::Item> = Vec::new();
-    let mut read = 0;
-    let mut next: Option<String> = None;
-    let p = common::dynamo_projection::Projection::of(run_search::LIST_ATTRS.iter().copied());
-    loop {
-        let budget = run_search::SCAN_BUDGET - read;
-        let result = state
-            .dynamo
-            .query()
-            .table_name(&state.config.runs_table_name)
-            .key_condition_expression("team_id = :tid")
-            .expression_attribute_values(":tid", attr_s(&claims.team_id))
-            .projection_expression(&p.expression)
-            .set_expression_attribute_names(Some(p.names.clone()))
-            .scan_index_forward(false) // newest first (ULID sorts lexicographically)
-            .limit(budget.min(200) as i32)
-            .set_exclusive_start_key(start.take())
-            .send()
-            .await
-            .map_err(|e| {
-                error!("Failed to query runs: {e}");
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?;
-        let items = result.items();
-        let (found, n) = run_search::take_matches(items, &filter, want - matched.len(), budget);
-        read += n;
-        matched.extend(found.into_iter().cloned());
-        let last_read = n.checked_sub(1).and_then(|i| item_s(&items[i], "run_id"));
-        if n < items.len() {
-            // Stopped inside this page: carry on after the last run read.
-            next = last_read.map(str::to_string);
-            break;
-        }
-        match result.last_evaluated_key().filter(|k| !k.is_empty()) {
-            Some(key) if matched.len() < want && read < run_search::SCAN_BUDGET => {
-                start = Some(key.clone())
+    .with_started_by(params.started_by.as_deref())
+    .with_place(params.place.as_deref());
+    let who = super::run_places::Who::of(&claims);
+    // Read beside the list, not after it: the machines, and on the first
+    // page what is at work now.
+    let first = params.cursor.is_none();
+    let beside = async {
+        tokio::join!(who.devices(&state), async {
+            if first {
+                super::run_places::at_work(&state, &claims.team_id).await
+            } else {
+                None
             }
-            Some(_) => {
-                next = last_read.map(str::to_string);
-                break;
-            }
-            None => break,
-        }
-    }
+        })
+    };
+    let ((devices, at_work), page) = tokio::join!(
+        beside,
+        matching_runs(&state, &claims.team_id, &params, &filter, want)
+    );
+    let (matched, read, next) = page?;
 
     let str_of =
         |item: &run_search::Item, k: &str| item.get(k).and_then(|v| v.as_s().ok()).cloned();
@@ -940,6 +920,7 @@ pub async fn list_runs(
             current_pass: str_of(item, "current_pass"),
             created_at: str_of(item, "created_at"),
             pause: pause_of(item),
+            place: common::local_runs::place::Placed::of_item(item).map(|p| who.sees(&p, &devices)),
         })
         .collect();
 
@@ -947,7 +928,70 @@ pub async fn list_runs(
         runs,
         next,
         scanned: read,
+        running: at_work.map(|p| who.running(&p, &devices)),
     }))
+}
+
+/// The team's runs that pass `filter`, newest first, up to `want`: with how
+/// many were read, and where to read on.
+async fn matching_runs(
+    state: &AppState,
+    team_id: &str,
+    params: &RunsQuery,
+    filter: &run_search::RunFilter,
+    want: usize,
+) -> Result<(Vec<run_search::Item>, usize, Option<String>), StatusCode> {
+    let mut start = params.cursor.as_deref().filter(|c| c.len() <= 64).map(|c| {
+        std::collections::HashMap::from([
+            ("team_id".to_string(), attr_s(team_id)),
+            ("run_id".to_string(), attr_s(c)),
+        ])
+    });
+    let mut matched: Vec<run_search::Item> = Vec::new();
+    let mut read = 0;
+    let mut next: Option<String> = None;
+    let p = common::dynamo_projection::Projection::of(run_search::LIST_ATTRS.iter().copied());
+    loop {
+        let budget = run_search::SCAN_BUDGET - read;
+        let result = state
+            .dynamo
+            .query()
+            .table_name(&state.config.runs_table_name)
+            .key_condition_expression("team_id = :tid")
+            .expression_attribute_values(":tid", attr_s(team_id))
+            .projection_expression(&p.expression)
+            .set_expression_attribute_names(Some(p.names.clone()))
+            .scan_index_forward(false) // newest first (ULID sorts lexicographically)
+            .limit(budget.min(200) as i32)
+            .set_exclusive_start_key(start.take())
+            .send()
+            .await
+            .map_err(|e| {
+                error!("Failed to query runs: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+        let items = result.items();
+        let (found, n) = run_search::take_matches(items, filter, want - matched.len(), budget);
+        read += n;
+        matched.extend(found.into_iter().cloned());
+        let last_read = n.checked_sub(1).and_then(|i| item_s(&items[i], "run_id"));
+        if n < items.len() {
+            // Stopped inside this page: carry on after the last run read.
+            next = last_read.map(str::to_string);
+            break;
+        }
+        match result.last_evaluated_key().filter(|k| !k.is_empty()) {
+            Some(key) if matched.len() < want && read < run_search::SCAN_BUDGET => {
+                start = Some(key.clone())
+            }
+            Some(_) => {
+                next = last_read.map(str::to_string);
+                break;
+            }
+            None => break,
+        }
+    }
+    Ok((matched, read, next))
 }
 
 /// One step a run went through.
@@ -1686,6 +1730,7 @@ pub(crate) fn round_incomplete_of(item: &run_search::Item) -> Option<RoundIncomp
         .and_then(|v| v.as_n().ok())
         .and_then(|n| n.parse::<u64>().ok())
         .unwrap_or(0);
+    let can_resume = common::run_round::may_resume_kept(status, pr_number, &inc);
     Some(RoundIncomplete {
         kind: inc.kind.map(|k| k.as_str().to_string()),
         number: inc.number,
@@ -1702,7 +1747,7 @@ pub(crate) fn round_incomplete_of(item: &run_search::Item) -> Option<RoundIncomp
         files: inc.files,
         wip_branch: inc.wip_branch,
         at: inc.at,
-        can_resume: common::run_round::may_resume(status, pr_number, true),
+        can_resume,
     })
 }
 
@@ -2086,6 +2131,15 @@ pub struct RunAnswer {
     pub answered_at: String,
 }
 
+/// `?watching=true`: the run's page is in front of the signed-in person, so
+/// no notification about the run is sent to them
+/// (`common::local_runs::seen`).
+#[derive(serde::Deserialize, Default)]
+pub struct Watching {
+    #[serde(default)]
+    pub watching: bool,
+}
+
 /// GET /api/runs/:run_id — get single run detail (from runs table).
 #[utoipa::path(
     get,
@@ -2107,6 +2161,7 @@ pub async fn get_run(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
     axum::extract::Path(run_id): axum::extract::Path<String>,
+    axum::extract::Query(page): axum::extract::Query<Watching>,
 ) -> Result<Json<Run>, StatusCode> {
     let result = state
         .dynamo
@@ -2122,6 +2177,19 @@ pub async fn get_run(
         })?;
 
     let item = result.item().ok_or(StatusCode::NOT_FOUND)?;
+    if page.watching && claims.api_key.is_none() {
+        if let Err(e) = common::local_runs::seen::mark(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            &claims.team_id,
+            &run_id,
+            &claims.sub,
+        )
+        .await
+        {
+            warn!(run_id, error = %e, "Who has the run's page open wasn't kept");
+        }
+    }
 
     // Fallback: if run-level tokens are 0/missing, sum from per-pass traces
     let tokens_in = item
@@ -2898,12 +2966,40 @@ pub async fn retry_run(
             .and_then(|v| v.as_n().ok())
             .and_then(|n| n.parse::<u64>().ok())
             .unwrap_or(0);
-        if common::run_round::may_resume(status, pr_number, true) {
+        if common::run_round::may_resume_kept(status, pr_number, &inc) {
             resume_round(&state, &claims, &run_id, item, &inc, pr_number).await?;
             return Ok(Json(RunActionResult {
                 status: "resuming".into(),
             }));
         }
+    }
+    // The run stopped on its pull request's red check: Retry goes straight
+    // back to that check on the same run, with what its fixes learned.
+    let pr_number = item
+        .get("pr_number")
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(0);
+    let ending_reason = item
+        .get(common::run_ending::FIELD_ENDING)
+        .and_then(|v| v.as_m().ok())
+        .and_then(|m| m.get("reason"))
+        .and_then(|v| v.as_s().ok())
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    if common::run_round::may_retry_red_ci(status, pr_number, ending_reason) {
+        retry_red_ci(&state, &claims, &run_id, item).await?;
+        common::decision_log::on_run_acted(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            &claims.team_id,
+            &run_id,
+            common::decision_log::Outcome::Retried,
+        )
+        .await;
+        return Ok(Json(RunActionResult {
+            status: "resuming".into(),
+        }));
     }
     if !matches!(
         status,
@@ -3020,6 +3116,81 @@ pub async fn retry_run(
     Ok(Json(RunActionResult {
         status: "retrying".into(),
     }))
+}
+
+/// Sends a run that stopped on red CI back to its pull request's red
+/// check: the run waits on CI again under the same id, the worker reads the
+/// checks on the head (never running them again for an unchanged head) and
+/// goes straight to the fix loop with a fresh count of cycles and pushes.
+/// Nothing is planned, built or reviewed again.
+async fn retry_red_ci(
+    state: &AppState,
+    claims: &Claims,
+    run_id: &str,
+    item: &run_search::Item,
+) -> Result<(), StatusCode> {
+    let now = chrono::Utc::now().to_rfc3339();
+    state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(&claims.team_id))
+        .key("run_id", attr_s(run_id))
+        .condition_expression("#s = :from")
+        .update_expression(common::run_round::retry_red_ci_update())
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_names("#fresh", common::run_round::RETRY_RED_CI_FIELD)
+        .expression_attribute_values(":from", attr_s("failed"))
+        .expression_attribute_values(":s", attr_s("awaiting_ci"))
+        .expression_attribute_values(
+            ":sri",
+            common::run_ending::working(common::run_ending::Working::AwaitingCi, run_id).sri_attr(),
+        )
+        .expression_attribute_values(":p", attr_s("awaiting_ci"))
+        .expression_attribute_values(":t", attr_s(&now))
+        .expression_attribute_values(":zero", AttributeValue::N("0".into()))
+        .expression_attribute_values(":no", AttributeValue::Bool(false))
+        .send()
+        .await
+        .map_err(|e| {
+            if common::run_fail::is_condition_failed(&e) {
+                StatusCode::CONFLICT
+            } else {
+                error!("Failed to send the run back to its red check: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })?;
+    let mut installation_id = item
+        .get("installation_id")
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(0);
+    if installation_id == 0 {
+        installation_id = get_team_installation_id(state, &claims.team_id).await?;
+    }
+    let message = WorkerMessage::Resume(common::messages::ResumeMessage {
+        team_id: claims.team_id.clone(),
+        run_id: run_id.to_string(),
+        installation_id,
+        ..Default::default()
+    });
+    let body = serde_json::to_string(&message).map_err(|e| {
+        error!("Failed to serialize the red check retry: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    state
+        .sqs
+        .send_message()
+        .queue_url(&state.config.ticket_queue_url)
+        .message_body(&body)
+        .send()
+        .await
+        .map_err(|e| {
+            error!("Failed to enqueue the red check retry: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    info!(run_id, "Retry: back to the pull request's red check");
+    Ok(())
 }
 
 /// `POST /api/runs/{id}/retry?where=`: where this retry runs (`cloud`,
@@ -7002,6 +7173,7 @@ pub async fn get_model_provider(
             "heavy_model": null,
             "plan_model": null,
             "plan_model_default": common::plan_model::BEST,
+            "roles": model_roles(&Default::default()),
             "deployment_provider": deployment_provider(),
         })));
     };
@@ -7020,33 +7192,140 @@ pub async fn get_model_provider(
         }
     });
 
+    // A role nobody picked follows the recommended model; when the team's
+    // key refuses it, the one before it runs (checked here, recorded on the
+    // row, so runs and this page agree).
+    let mut item = item.clone();
+    if !common::model_provider::is_bedrock() {
+        if let Some(key) = item.get("api_key").and_then(|v| v.as_s().ok()).cloned() {
+            refresh_refused(&state, &claims.team_id, &mut item, &key).await;
+        }
+    }
+    let item = &item;
+
     // A retired saved id is shown as the model that now runs in its place,
     // with the old id, so the page can say it changed.
     let saved = |k: &str| item.get(k).and_then(|v| v.as_s().ok()).cloned();
-    let (primary_saved, heavy_saved) = (saved("primary_model"), saved("heavy_model"));
-    let current = |m: &Option<String>| -> Option<String> {
-        m.as_deref()
-            .map(|id| common::model_ids::current(id).to_string())
-    };
-    let retired: Vec<&String> = [&primary_saved, &heavy_saved]
+    let picked: Vec<String> = common::team_models::choices(item).into_keys().collect();
+    let retired: Vec<String> = [common::team_models::PRIMARY, common::team_models::HEAVY]
         .into_iter()
-        .flatten()
+        .filter(|r| picked.iter().any(|p| p == r))
+        .filter_map(saved)
         .filter(|m| common::model_ids::is_retired(m))
         .collect();
+    let roles = model_roles(item);
+    let shown = |role: &str| roles[role]["shown"].clone();
 
     Ok(Json(json!({
         "provider": provider,
         "api_key_masked": api_key_masked,
-        "primary_model": current(&primary_saved),
-        "heavy_model": current(&heavy_saved),
+        "primary_model": shown(common::team_models::PRIMARY),
+        "heavy_model": shown(common::team_models::HEAVY),
         "review_model_route": review_model_route(saved("review_model_route").as_deref()),
-        // The planning model: null when the team hasn't chosen (the plan then
-        // runs on `plan_model_default`, the strongest model).
-        "plan_model": saved("plan_model").filter(|m| !m.trim().is_empty()).map(|m| common::model_ids::current(&m).to_string()),
+        // The planning model: null when nobody picked one (the plan then
+        // runs on `plan_model_default`, the recommended model).
+        "plan_model": shown(common::team_models::PLAN),
         "plan_model_default": common::plan_model::BEST,
+        "roles": roles,
         "retired_models": retired,
         "deployment_provider": deployment_provider(),
     })))
+}
+
+/// Each role as Settings, AI models shows it: `shown` (the model in the
+/// select: the picked one, or the recommended one; null for a planning
+/// model nobody picked), `runs` (what calls run on), `recommended`,
+/// `follows_default`, `chosen` (who picked it and when; `how` is `earlier`
+/// for a pick made before picks were recorded) and `refused` (the
+/// recommended model the team's key refused, `runs` being the one before).
+fn model_roles(item: &common::team_models::Item) -> Value {
+    use common::team_models as tm;
+    let mut out = serde_json::Map::new();
+    for role in tm::ROLES {
+        let r = tm::resolve(Some(item), role);
+        let shown = match (&r.chosen, role) {
+            (Some(_), _) => json!(r.model),
+            (None, tm::PLAN) => Value::Null,
+            (None, _) => json!(tm::default_of(role)),
+        };
+        out.insert(
+            role.to_string(),
+            json!({
+                "shown": shown,
+                "runs": r.model,
+                "recommended": tm::default_of(role),
+                "follows_default": r.follows_default(),
+                "chosen": r.chosen,
+                "refused": r.refused,
+            }),
+        );
+    }
+    Value::Object(out)
+}
+
+/// Whether the key can use `model` (Models API, one quick try): `Some(true)`
+/// when it can't, `Some(false)` when it can, `None` when Anthropic didn't
+/// say (an outage keeps what was recorded).
+async fn key_refuses(http: &reqwest::Client, key: &str, model: &str) -> Option<bool> {
+    let r = http
+        .get(format!("https://api.anthropic.com/v1/models/{model}"))
+        .header("x-api-key", key)
+        .header("anthropic-version", "2023-06-01")
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?;
+    let s = r.status().as_u16();
+    if (200..300).contains(&s) {
+        Some(false)
+    } else if matches!(s, 400 | 403 | 404) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Checks the recommended model of every role nobody picked against the
+/// team's key, and records what changed on the row (`models_refused`).
+async fn refresh_refused(
+    state: &AppState,
+    team: &str,
+    item: &mut common::team_models::Item,
+    key: &str,
+) {
+    use common::team_models as tm;
+    let http = reqwest::Client::new();
+    let before = tm::refused(item);
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut asked: Vec<&str> = Vec::new();
+    for role in tm::ROLES {
+        let d = tm::default_of(role);
+        if !tm::resolve(Some(item), role).follows_default() || asked.contains(&d) {
+            continue;
+        }
+        asked.push(d);
+        if let Some(refused) = key_refuses(&http, key, d).await {
+            tm::set_refused(item, d, refused, &now);
+        }
+    }
+    if tm::refused(item) == before {
+        return;
+    }
+    if let Some(v) = item.get("models_refused").cloned() {
+        if let Err(e) = state
+            .dynamo
+            .update_item()
+            .table_name(&state.config.settings_table_name)
+            .key("pk", attr_s(team))
+            .key("sk", attr_s("SETTINGS#MODEL_PROVIDER"))
+            .update_expression("SET models_refused = :r")
+            .expression_attribute_values(":r", v)
+            .send()
+            .await
+        {
+            warn!(error = %e, "What the key refused wasn't recorded; the next read checks again");
+        }
+    }
 }
 
 /// Which model writes the team's reviews: "measured_light" (the default:
@@ -7161,22 +7440,37 @@ pub async fn update_model_provider(
     let review_route = review_route_to_save(&body, saved("review_model_route").as_deref())?;
     let plan_model = plan_model_to_save(&body, saved("plan_model").as_deref())?;
 
+    // The row this save writes. The form sends every role; only a role a
+    // person changed counts as their pick (`common::team_models`), and one
+    // set to the recommended model follows it from now on.
+    use common::team_models as tm;
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut row: tm::Item = [
+        ("pk", claims.team_id.as_str()),
+        ("sk", "SETTINGS#MODEL_PROVIDER"),
+        ("provider", provider),
+        ("primary_model", primary_model),
+        ("heavy_model", heavy_model),
+        ("review_model_route", review_route),
+        ("plan_model", plan_model.as_str()),
+        ("updated_at", now.as_str()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), attr_s(v)))
+    .collect();
+    tm::record(&mut row, existing.item(), &claims.email, &now);
+    if let Some(r) = existing.item().and_then(|i| i.get("models_refused")) {
+        row.insert("models_refused".into(), r.clone());
+    }
+
     // On Bedrock the install's own role calls the model: only the model
     // choices are saved, with no key to check.
     if common::model_provider::is_bedrock() {
-        let now = chrono::Utc::now().to_rfc3339();
         state
             .dynamo
             .put_item()
             .table_name(&state.config.settings_table_name)
-            .item("pk", attr_s(&claims.team_id))
-            .item("sk", attr_s("SETTINGS#MODEL_PROVIDER"))
-            .item("provider", attr_s(provider))
-            .item("primary_model", attr_s(primary_model))
-            .item("heavy_model", attr_s(heavy_model))
-            .item("review_model_route", attr_s(review_route))
-            .item("plan_model", attr_s(&plan_model))
-            .item("updated_at", attr_s(&now))
+            .set_item(Some(row))
             .send()
             .await
             .map_err(|e| {
@@ -7199,9 +7493,41 @@ pub async fn update_model_provider(
     // 408, 429, 529) is retried and, if it lasts, reported as the service
     // being unavailable, not as a bad key.
     let client = reqwest::Client::new();
+    // A role that follows the recommended model runs on the one before it
+    // while this key can't use it: checked first, said as a warning.
+    let mut fell_back = Vec::new();
+    let mut asked: Vec<&str> = Vec::new();
+    for role in tm::ROLES {
+        let d = tm::default_of(role);
+        if !tm::resolve(Some(&row), role).follows_default() || asked.contains(&d) {
+            continue;
+        }
+        asked.push(d);
+        if let Some(refused) = key_refuses(&client, &api_key, d).await {
+            tm::set_refused(&mut row, d, refused, &now);
+        }
+    }
+    for role in tm::ROLES {
+        let r = tm::resolve(Some(&row), role);
+        if let Some(d) = r.refused {
+            fell_back.push(KeyWarning {
+                message: format!(
+                    "This key can't use {d}, so {} runs instead until it can.",
+                    r.model
+                ),
+                model: d,
+                used_by: match role {
+                    tm::PRIMARY => PRIMARY_USE,
+                    tm::HEAVY => HEAVY_USE,
+                    _ => PLAN_USE,
+                },
+            });
+        }
+    }
+    let runs = |role: &str| tm::resolve(Some(&row), role).model;
     let models = with_planning(
-        models_in_use(primary_model, heavy_model, review_route),
-        &plan_model,
+        models_in_use(&runs(tm::PRIMARY), &runs(tm::HEAVY), review_route),
+        &runs(tm::PLAN),
     );
     let checked = check_key(&models, |model: String| {
         let client = client.clone();
@@ -7225,7 +7551,10 @@ pub async fn update_model_provider(
     })
     .await;
     let warnings = match checked {
-        KeyCheck::Saved { warnings } => warnings,
+        KeyCheck::Saved { mut warnings } => {
+            warnings.extend(fell_back);
+            warnings
+        }
         KeyCheck::Unreachable(e) => {
             error!("Anthropic validation request failed: {e}");
             return Err(StatusCode::INTERNAL_SERVER_ERROR);
@@ -7242,26 +7571,17 @@ pub async fn update_model_provider(
         }
     };
 
-    let now = chrono::Utc::now().to_rfc3339();
-
     // On hosted the key is sealed too; the plain field stays for one release
     // (`common::model_key_seal`).
-    let mut put = state
+    row.insert("api_key".into(), attr_s(&api_key));
+    for (k, v) in common::model_key_seal::fields_for_save(&claims.team_id, &api_key, &now).await {
+        row.insert(k.to_string(), attr_s(&v));
+    }
+    let put = state
         .dynamo
         .put_item()
         .table_name(&state.config.settings_table_name)
-        .item("pk", attr_s(&claims.team_id))
-        .item("sk", attr_s("SETTINGS#MODEL_PROVIDER"))
-        .item("provider", attr_s(provider))
-        .item("api_key", attr_s(&api_key))
-        .item("primary_model", attr_s(primary_model))
-        .item("heavy_model", attr_s(heavy_model))
-        .item("review_model_route", attr_s(review_route))
-        .item("plan_model", attr_s(&plan_model))
-        .item("updated_at", attr_s(&now));
-    for (k, v) in common::model_key_seal::fields_for_save(&claims.team_id, &api_key, &now).await {
-        put = put.item(k, attr_s(&v));
-    }
+        .set_item(Some(row));
     put.send().await.map_err(|e| {
         error!("Failed to save model provider settings: {e}");
         StatusCode::INTERNAL_SERVER_ERROR
@@ -8923,5 +9243,47 @@ mod repo_switch_tests {
         let mark = format!("REMOVE {}", common::billing::plan_effects::PAUSED_BY);
         assert!(REPO_ON_UPDATE.ends_with(&mark), "{REPO_ON_UPDATE}");
         assert!(REPO_OFF_UPDATE.ends_with(&mark), "{REPO_OFF_UPDATE}");
+    }
+}
+
+#[cfg(test)]
+mod model_roles_tests {
+    use super::*;
+    use aws_sdk_dynamodb::types::AttributeValue as A;
+
+    #[test]
+    fn the_page_shows_the_recommended_model_for_a_role_nobody_picked() {
+        // The form wrote the recommended models of their time, and the key
+        // was found unable to use Opus 5.6.
+        let mut row: common::team_models::Item = [
+            ("primary_model", "claude-sonnet-5-5"),
+            ("heavy_model", "claude-opus-5-5"),
+            ("plan_model", ""),
+            ("updated_at", "2026-11-02T10:00:00Z"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), A::S(v.into())))
+        .collect();
+        common::team_models::set_refused(&mut row, "claude-opus-5-6", true, "2026-12-22T15:00:00Z");
+        let r = model_roles(&row);
+        assert_eq!(r["primary_model"]["shown"], "claude-sonnet-5-6");
+        assert_eq!(r["primary_model"]["follows_default"], true);
+        assert_eq!(r["heavy_model"]["shown"], "claude-opus-5-6");
+        assert_eq!(r["heavy_model"]["runs"], "claude-opus-5-5");
+        assert_eq!(r["heavy_model"]["refused"], "claude-opus-5-6");
+        assert_eq!(r["plan_model"]["shown"], Value::Null);
+        // A pick shows the picked model and who.
+        let mut picked = row.clone();
+        picked.insert("heavy_model".into(), A::S("claude-fable-5-1".into()));
+        common::team_models::record(
+            &mut picked,
+            Some(&row),
+            "dana@fernway.example",
+            "2026-12-22T16:00:00Z",
+        );
+        let r = model_roles(&picked);
+        assert_eq!(r["heavy_model"]["shown"], "claude-fable-5-1");
+        assert_eq!(r["heavy_model"]["chosen"]["by"], "dana@fernway.example");
+        assert_eq!(r["heavy_model"]["chosen"]["how"], "person");
     }
 }

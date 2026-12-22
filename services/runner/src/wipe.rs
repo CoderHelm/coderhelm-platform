@@ -3,6 +3,9 @@
 
 use crate::{home, keystore, log};
 
+/// The reason when the server ended the sign-in on its own.
+pub const SIGNIN_REUSED: &str = "signinreused";
+
 /// Deletes clones, worktrees, run folders, buffers, the CoderHelm Claude
 /// folder and the tokens, and forgets the enrolment. The log stays (codes
 /// only) unless `everything`.
@@ -13,10 +16,16 @@ pub fn wipe(reason: &str, everything: bool) {
         return;
     }
     log::event("wipe", &[("reason", reason)]);
+    // After a refresh that is still under way, so it doesn't save its token
+    // once this is done; a wipe never waits long for it.
+    let _turn = crate::signin::take(std::time::Duration::from_secs(5));
     for d in [
         home::work_dir(),
+        home::root().join("fresh"),
+        home::state_dir().join("history"),
         home::repos_dir(),
         home::run_dir(),
+        home::setup_dir(),
         home::runs_state_dir(),
         home::claude_dir(),
         home::reports_dir(),
@@ -45,6 +54,7 @@ pub fn wipe(reason: &str, everything: bool) {
         proxy,
         ca,
         highest_version: highest,
+        signin_ended: reason == SIGNIN_REUSED,
         ..Default::default()
     };
     let _ = c.save();
@@ -94,5 +104,30 @@ mod tests {
         let after = home::Config::load();
         assert!(!after.enrolled());
         assert_eq!(after.server, "https://coderhelm.larkspur.example");
+    }
+
+    #[test]
+    fn a_sign_in_ended_by_the_server_is_said_until_setup() {
+        let _h = home::testenv::home("wipere");
+        home::ensure().unwrap();
+        let c = home::Config {
+            device_id: "dev_1".into(),
+            ..Default::default()
+        };
+        c.save().unwrap();
+        wipe(SIGNIN_REUSED, false);
+        let said = home::Config::load().not_connected("Not set up.");
+        assert!(said.contains("old copy of its sign-in"), "{said}");
+        assert!(said.ends_with("coderhelm setup"), "{said}");
+        // A machine somebody removed says nothing of it.
+        c.save().unwrap();
+        wipe("devicerevoked", false);
+        assert_eq!(
+            home::Config::load().not_connected("Not set up."),
+            "Not set up."
+        );
+        // The daemon's reason for it is this one.
+        let r = format!("{:?}", runner_api::poll::WipeReason::SignInReused).to_lowercase();
+        assert_eq!(r, SIGNIN_REUSED);
     }
 }

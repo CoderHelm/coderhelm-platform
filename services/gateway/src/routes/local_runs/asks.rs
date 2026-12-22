@@ -78,6 +78,8 @@ pub fn can_always(kind: AskKind, subject: &str) -> bool {
         // A tool of the person's own MCP server: "Always" lets runs of this
         // repository call it on this machine without asking again.
         AskKind::Tool => runner_api::own_mcp::split_subject(subject).is_some(),
+        // For one commit only.
+        AskKind::Setup => false,
     }
 }
 
@@ -285,6 +287,7 @@ pub async fn machine_answer(
         Ok(c) => c,
         Err(r) => return r,
     };
+    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
     answer(
         &state,
         &c.device.team_id,
@@ -427,6 +430,20 @@ async fn answer(
     let Some(i) = asks.iter().position(|a| a.ask_id == ask_id) else {
         return not_found("There's no such ask on this run.");
     };
+    if asks[i].kind == AskKind::Setup {
+        // It runs with the owner's own access.
+        let owner = match t.device(team, &asks[i].device_id).await {
+            Ok(d) => d.map(|d| d.person_id).unwrap_or_default(),
+            Err(e) => return unavailable("Machine not read", e),
+        };
+        if owner != person {
+            return fail(
+                StatusCode::FORBIDDEN,
+                ErrorCode::NotYours,
+                "Only the machine's owner can answer this.",
+            );
+        }
+    }
     if asks[i].answer.settled() {
         return fail(
             StatusCode::CONFLICT,
@@ -453,10 +470,11 @@ async fn answer(
                 }
                 AskKind::Command => "Allowed once: this command can't be a rule.".into(),
                 AskKind::Tool => "Allowed once: that tool can't be kept for good.".into(),
+                AskKind::Setup => "Allowed once, for this commit.".into(),
             };
         } else if let Some(only) = match asks[i].kind {
             AskKind::Command => team_narrows(state, team, &shape_of(&asks[i].subject)).await,
-            AskKind::Domain | AskKind::Tool => None,
+            AskKind::Domain | AskKind::Tool | AskKind::Setup => None,
         } {
             settled = AskAnswer::Once;
             asks[i].note = narrowed_note(&only);
@@ -557,6 +575,7 @@ pub fn add_to(set: &mut PersonSettings, a: &Ask, day: &str) {
                 });
             }
         }
+        AskKind::Setup => {}
         AskKind::Tool => {
             let Some((server, tool, _)) = runner_api::own_mcp::split_subject(&a.subject) else {
                 return;

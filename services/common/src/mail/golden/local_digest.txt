@@ -1,21 +1,19 @@
 From: "Acme CoderHelm" <notifications@notify.coderhelm.com>
-Subject: Acme CoderHelm: your runs on your machine today
+Subject: Acme CoderHelm: your runs this morning
 
-Your runs on your machine
-Larkspur
+2 runs to look at
+Monday 14 December
 
-2 things happened to the runs your machine took since your last digest.
-
-SINCE YOUR LAST DIGEST · 2
+YOUR RUNS · 2
 - SHOP-412: pull request ready
   https://helm.example.org/runs/run-1
-- SHOP-415: moved to CoderHelm's cloud
+- SHOP-415: needs your answer
   https://helm.example.org/runs/run-2
 
 Open CoderHelm: https://helm.example.org/local-runs/
 
 --
-You get this because the daily digest is on in your choices for runs on your machine.
-Notification choices: https://helm.example.org/local-runs/notifications/
+You get this because you turned the daily digest on in your notification settings.
+Notification choices: https://helm.example.org/settings/notifications/
 Unsubscribe: https://helm.example.org/email/unsubscribe?t=test
 Sent for the self-hosted CoderHelm install at helm.example.org; its links go only there. Questions go to its admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.

@@ -3,6 +3,7 @@
 //! It never listens on a TCP port, never pushes, and keeps the run token out
 //! of Claude's reach.
 
+pub mod again;
 pub mod api;
 pub mod asks;
 pub mod awake;
@@ -11,6 +12,7 @@ pub mod checkpoint;
 pub mod claude;
 pub mod cli;
 pub mod completion;
+pub mod copies;
 pub mod crypto;
 pub mod daemon;
 pub mod diagnose;
@@ -23,7 +25,10 @@ pub mod git;
 pub mod handover;
 pub mod home;
 pub mod keystore;
+#[cfg(test)]
+mod live_claude;
 pub mod log;
+pub mod mainline;
 pub mod mcp;
 pub mod models;
 pub mod moves;
@@ -54,7 +59,10 @@ pub mod services;
 pub mod setup;
 pub mod setup_show;
 pub mod setup_steps;
+pub mod signin;
 pub mod sqlcheck;
+#[cfg(test)]
+mod started_in;
 pub mod steer_cli;
 pub mod steer_io;
 pub mod stream;

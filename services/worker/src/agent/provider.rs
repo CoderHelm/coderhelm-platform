@@ -30,6 +30,10 @@ pub struct ModelProvider {
     /// The team's planning model (Settings, AI models, Planning): every pass
     /// that writes or revises a plan runs on it (`common::plan_model`).
     pub plan_model: String,
+    /// For each role that follows the recommended model: that model and the
+    /// one before it, run when a call on the new one is refused (the key or
+    /// the Bedrock account can't use it yet).
+    pub model_fallbacks: Vec<(String, String)>,
     /// Counts this team's model calls (set by `load_for_team`). Required:
     /// there is no provider, so no client, whose calls go uncounted.
     pub meter: common::usage::UsageMeter,
@@ -123,23 +127,32 @@ impl ModelProvider {
             return Err(Box::new(NoModelKey::KeyEmpty));
         }
 
-        // A retired saved id runs as its replacement (Anthropic refuses it).
-        let primary_model = item
-            .get("primary_model")
-            .and_then(|v| v.as_s().ok())
-            .map(|m| common::model_ids::current(m).to_string())
-            .unwrap_or_else(|| "claude-sonnet-5-6".to_string());
-        let heavy_saved = item.get("heavy_model").and_then(|v| v.as_s().ok());
-        let heavy_model_chosen = heavy_saved.is_some_and(|m| !m.trim().is_empty());
-        let heavy_model = heavy_saved
-            .filter(|m| !m.trim().is_empty())
-            .map(|m| common::model_ids::current(m).to_string())
-            .unwrap_or_else(|| "claude-opus-5-6".to_string());
-        let plan_model = common::plan_model::chosen(
-            item.get("plan_model")
-                .and_then(|v| v.as_s().ok())
-                .map(String::as_str),
-        );
+        // Each role: the model a person picked (a retired id as its
+        // replacement), else the recommended model, or the one before it
+        // when the key refused it (`common::team_models`).
+        use common::team_models as tm;
+        let roles: Vec<(&str, tm::Role)> = tm::ROLES
+            .iter()
+            .map(|r| (*r, tm::resolve(Some(item), r)))
+            .collect();
+        let role = |r: &str| {
+            roles
+                .iter()
+                .find(|(k, _)| *k == r)
+                .map(|(_, v)| v.clone())
+                .unwrap()
+        };
+        let primary_model = role(tm::PRIMARY).model;
+        let heavy = role(tm::HEAVY);
+        let heavy_model_chosen = !heavy.follows_default();
+        let heavy_model = heavy.model;
+        let plan_model = role(tm::PLAN).model;
+        // A role that follows the default runs on the previous one when a
+        // call on the new one is refused.
+        let model_fallbacks: Vec<(String, String)> = roles
+            .iter()
+            .filter_map(|(r, v)| v.fallback(r).map(|f| (v.model.clone(), f.to_string())))
+            .collect();
         let review_route = ReviewRoute::parse(
             item.get("review_model_route")
                 .and_then(|v| v.as_s().ok())
@@ -162,6 +175,7 @@ impl ModelProvider {
             review_route,
             review_override: None,
             plan_model,
+            model_fallbacks,
             meter: common::usage::UsageMeter::dynamo(dynamo.clone(), &analytics_table, team_id),
             scope: super::policy::PolicyScope {
                 team: team_id.to_string(),
@@ -340,6 +354,7 @@ impl ModelProvider {
             },
             ClientKind::Anthropic => AnthropicClient::new(self.api_key.clone(), meter),
         }
+        .with_model_fallbacks(self.model_fallbacks.clone())
     }
 }
 
@@ -823,6 +838,7 @@ mod client_tests {
     }
     fn provider(heavy: &str, chosen: bool) -> ModelProvider {
         ModelProvider {
+            model_fallbacks: Vec::new(),
             api_key: String::new(),
             primary_model: "claude-haiku-4-5".into(),
             heavy_model: heavy.into(),

@@ -868,7 +868,12 @@ impl World {
         if cfg!(target_os = "linux") {
             for tool in ["bwrap", "socat"] {
                 if on_path(tool).is_none() {
-                    write_exec(&self.bin_dir().join(tool), "#!/bin/sh\nexit 0\n");
+                    // The runner's git in a copy goes through bwrap: the
+                    // stand-in starts what follows `--`.
+                    write_exec(
+                        &self.bin_dir().join(tool),
+                        "#!/bin/sh\nwhile [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n[ $# -gt 1 ] || exit 0\nshift\nexec \"$@\"\n",
+                    );
                 }
             }
         }
@@ -3124,7 +3129,10 @@ async fn the_install_command_works_in_a_new_terminal() {
     let mut agent = w.runner_at(&installed, &["daemon"]).spawn().unwrap();
     let status_file = w.home().join(".coderhelm/state/status.json");
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(30)
+    // The first report comes after the agent's update check, its first look
+    // at the machine and one long poll (`LONG_POLL_SECS`): a slow machine
+    // needs room beyond those.
+    while started.elapsed() < Duration::from_secs(runner_api::LONG_POLL_SECS + 95)
         && !std::fs::read_to_string(&status_file)
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -3269,7 +3277,10 @@ async fn send_a_test_reaches_the_real_runner_and_says_what_macos_did() {
     let mut agent = daemon.spawn().unwrap();
     let status_file = w.home().join(".coderhelm/state/status.json");
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(30)
+    // The first report comes after the agent's update check, its first look
+    // at the machine and one long poll (`LONG_POLL_SECS`): a slow machine
+    // needs room beyond those.
+    while started.elapsed() < Duration::from_secs(runner_api::LONG_POLL_SECS + 95)
         && !std::fs::read_to_string(&status_file)
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -4994,4 +5005,50 @@ async fn the_teams_database_and_logs_reach_the_run_only_through_coderhelm() {
         let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap_or_default()).into_owned();
         assert!(!text.contains(KEY), "{} holds the team's key", f.display());
     }
+}
+
+/// Real `coderhelm` commands started at the same moment, against the real
+/// server: the machine stays connected and keeps its folders.
+/// `CODERHELM_E2E_OLD_RUNNER` adds a runner that doesn't take turns yet,
+/// alone and beside the new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_at_the_same_moment_keep_the_machine_connected() {
+    require_runner();
+    let w = World::new("sameminute", "", Edit::Plan).await;
+    w.setup().await;
+    let new = runner_bin();
+    let mut sets = vec![(vec![new.clone(); 3], true)];
+    if let Some(old) = std::env::var_os("CODERHELM_E2E_OLD_RUNNER").map(PathBuf::from) {
+        sets.push((vec![old.clone(); 3], false));
+        sets.push((vec![new, old.clone(), old], false));
+    }
+    let (mut refused, mut answered) = (0, 0);
+    for (bins, all_answer) in sets {
+        for round in 0..6 {
+            let all: Vec<Child> = bins
+                .iter()
+                .map(|b| w.runner_at(b, &["runs", "--json"]).spawn().unwrap())
+                .collect();
+            for c in all {
+                let e = wait(c, Duration::from_secs(60)).await;
+                let v: serde_json::Value = serde_json::from_str(&e.stdout).unwrap_or_default();
+                if v["team"].is_null() {
+                    refused += 1;
+                    assert!(
+                        !all_answer,
+                        "round {round}: no answer: {}\n{}\n{}",
+                        e.stdout,
+                        e.stderr,
+                        w.dump()
+                    );
+                } else {
+                    answered += 1;
+                }
+            }
+        }
+        let d = w.tables().devices(TEAM).await.unwrap();
+        assert!(d.len() == 1 && d[0].active(), "{}", w.dump());
+    }
+    println!("{answered} answered, {refused} told to try again");
+    assert!(w.home().join(".coderhelm/claude").is_dir());
 }

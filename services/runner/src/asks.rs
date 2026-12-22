@@ -207,6 +207,16 @@ impl Asker {
             Prompt::Deny(m) => return (false, m),
             Prompt::Ask(k, s) => (k, s),
         };
+        self.ask_person(kind, subject, waiting)
+    }
+
+    /// Puts one ask to the person and waits: `(allow, words for Claude)`.
+    pub fn ask_person(
+        &self,
+        kind: AskKind,
+        subject: String,
+        waiting: &dyn Fn(Waiting),
+    ) -> (bool, String) {
         if self.unanswered.load(Ordering::SeqCst) >= runner_api::asks::UNANSWERED_STOP {
             return (
                 false,
@@ -384,7 +394,10 @@ pub fn tool_def() -> Value {
 pub fn list_cmd() -> i32 {
     let cfg = crate::home::Config::load();
     if !cfg.enrolled() {
-        eprintln!("This machine isn't set up: coderhelm setup");
+        eprintln!(
+            "{}",
+            cfg.not_connected("This machine isn't set up: coderhelm setup")
+        );
         return 1;
     }
     let api = match Api::new(&cfg) {

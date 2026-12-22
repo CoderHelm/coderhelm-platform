@@ -192,6 +192,9 @@ pub fn keep(
     sessions_kept: bool,
 ) -> Handed {
     let _ = git::commit_all(worktree, &format!("{ticket}: work so far, handed over"));
+    // From here on the person's own git and editor look into the copy.
+    crate::copies::drop_nested(worktree);
+    crate::copies::put_back_link(worktree);
     let kept = sessions_kept && session_file(&home::claude_dir(), session_id).is_some();
     let copied = kept && copy_session(session_id, &person_claude_dir()).is_some();
     let h = Handed {
@@ -496,7 +499,10 @@ pub fn apply_from_here(ticket: &str, worktree: &Path) -> Option<usize> {
 fn api() -> Result<(Api, String), i32> {
     let cfg = home::Config::load();
     if !cfg.enrolled() {
-        eprintln!("This machine isn't set up for CoderHelm. Run: coderhelm setup");
+        eprintln!(
+            "{}",
+            cfg.not_connected("This machine isn't set up for CoderHelm. Run: coderhelm setup")
+        );
         return Err(1);
     }
     match Api::new(&cfg) {

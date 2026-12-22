@@ -479,6 +479,111 @@
         ],
         "type": "object"
       },
+      "CareAnswer": {
+        "description": "What CoderHelm does on a pull request it keeps ready to merge.",
+        "properties": {
+          "care": {
+            "additionalProperties": {},
+            "description": "The care in full: the run that works on it, the checks red because of\nthe pull request (`red`) and on the base branch too (`red_on_base`),\nwhat it needs from a person (`needs`), what it tried, and why a fix\nthat is written isn't pushed yet (`unpushed`).",
+            "examples": [
+              {
+                "needs": null,
+                "open_comments": 1,
+                "red": [
+                  "unit tests"
+                ],
+                "red_on_base": [
+                  "link check"
+                ],
+                "run_id": "01JF8Z3K",
+                "state": "on",
+                "status": "Fixing the failing checks",
+                "tried": [],
+                "unpushed": null
+              }
+            ],
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "The same in a sentence, with why when it was refused.",
+            "examples": [
+              "Fixing the failing checks"
+            ],
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why it was refused: `not_allowed`, `repository_off`,\n`not_connected`, `finished`, `fork`, `shared_branch`, `archived`,\n`already_kept`, `token_limit`, `too_many`, `not_found`, `not_on`,\n`no_question`, `unread` or `no_github_login`.",
+            "examples": [
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "`off` (nobody asked), `on`, `stopped`, `handed_over` (it needs an\nanswer), `finished` (merged or closed), or `refused`.",
+            "examples": [
+              "on"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "message"
+        ],
+        "type": "object"
+      },
+      "CareRequest": {
+        "properties": {
+          "answer": {
+            "description": "With `keep: true` on one that is `handed_over`: the answer to what it\nneeds, in plain words. CoderHelm goes on with it. At most 4000\ncharacters.",
+            "examples": [
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "keep": {
+            "description": "`true` to keep it ready to merge, `false` to stop.",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "number": {
+            "description": "The pull request's number.",
+            "examples": [
+              318
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repo": {
+            "description": "`owner/name`.",
+            "examples": [
+              "acme/web"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "number",
+          "keep"
+        ],
+        "type": "object"
+      },
       "Check": {
         "description": "One \"done when\" check, anchored to its source.",
         "properties": {
@@ -2695,6 +2800,14 @@
           "failed"
         ],
         "type": "object"
+      },
+      "Executor": {
+        "description": "Where a run (or round) executes.",
+        "enum": [
+          "cloud",
+          "local"
+        ],
+        "type": "string"
       },
       "Forecast": {
         "description": "The forecast: a likely date and an 8-in-10 date, never one date.",
@@ -4988,6 +5101,16 @@
         ],
         "type": "object"
       },
+      "Os": {
+        "description": "A machine's operating system.",
+        "enum": [
+          "macos",
+          "linux",
+          "wsl",
+          "other"
+        ],
+        "type": "string"
+      },
       "OverviewFile": {
         "description": "One row of the overview's file table.",
         "properties": {
@@ -5189,6 +5312,16 @@
           "you"
         ],
         "type": "object"
+      },
+      "PlaceStep": {
+        "description": "What a run does where its row says it runs (`RunPlace::step`).",
+        "enum": [
+          "planning",
+          "coding",
+          "checking",
+          "done"
+        ],
+        "type": "string"
       },
       "Plan": {
         "description": "A plan.",
@@ -6172,6 +6305,28 @@
                   "type": "object"
                 },
                 "type": "array"
+              },
+              "run_places": {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/RunPlace"
+                },
+                "description": "Where the tasks' runs run, by run id (`tasks[].runs[].run_id`). A run\nwhose place isn't decided or known is left out.",
+                "examples": [
+                  {
+                    "run_01": {
+                      "machine_os": "macos",
+                      "mine": true,
+                      "person_name": "Dana Ortiz",
+                      "place": "local",
+                      "step": "coding",
+                      "waits": false
+                    }
+                  }
+                ],
+                "propertyNames": {
+                  "type": "string"
+                },
+                "type": "object"
               },
               "tasks": {
                 "description": "The plan's tasks, in order.",
@@ -9994,6 +10149,73 @@
         ],
         "type": "object"
       },
+      "RunPlace": {
+        "description": "Where a run runs, for its row in a list: the place of the step it is on\nwhile it works, and the place its code was written once it is over.\nAbsent while nothing is decided (it reads its ticket, its repository\nisn't picked) and for an old run nothing is known of.",
+        "properties": {
+          "machine_name": {
+            "description": "The machine's own name, to its person and admins only.",
+            "examples": [
+              "Dana's MacBook Pro"
+            ],
+            "type": "string"
+          },
+          "machine_os": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Os",
+                "description": "The machine's system: a Mac is called a Mac."
+              }
+            ]
+          },
+          "mine": {
+            "description": "The machine this run was on is the viewer's own.",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "moved_from": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Executor",
+                "description": "Where it was before it moved."
+              }
+            ]
+          },
+          "person_name": {
+            "description": "The machine's person, when a machine had a part in it.",
+            "examples": [
+              "Dana Ortiz"
+            ],
+            "type": "string"
+          },
+          "place": {
+            "$ref": "#/components/schemas/Executor",
+            "description": "`local`: a person's machine; `cloud`: CoderHelm's cloud."
+          },
+          "step": {
+            "$ref": "#/components/schemas/PlaceStep"
+          },
+          "waits": {
+            "description": "It waits for that machine, which is off or stopped answering.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "place",
+          "step"
+        ],
+        "type": "object"
+      },
       "RunPrReview": {
         "description": "CoderHelm's latest review verdict on the run's pull request.",
         "properties": {
@@ -10339,6 +10561,17 @@
               {
                 "$ref": "#/components/schemas/RunPause",
                 "description": "A `needs_input` run paused on the team's monthly token limit: it\nresumes by itself (`resumes_at`), so show it as paused, never as\nwaiting for an answer. Null for every other run."
+              }
+            ]
+          },
+          "place": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunPlace",
+                "description": "Where it runs: a person's machine or CoderHelm's cloud. Null while\nthat isn't decided, and for an old run it isn't known of."
               }
             ]
           },
@@ -11215,6 +11448,80 @@
         ],
         "type": "object"
       },
+      "RunningNow": {
+        "description": "What runs now, by place, for the line above a list. A run that waits for\na machine doesn't run; one whose place isn't decided isn't counted.",
+        "properties": {
+          "cloud": {
+            "description": "In CoderHelm's cloud.",
+            "examples": [
+              1
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "local": {
+            "description": "On people's machines, the caller's included.",
+            "examples": [
+              3
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "macs": {
+            "description": "Every machine of the team is a Mac, so a page can say \"Mac\".",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "mine": {
+            "description": "On the caller's own machines.",
+            "examples": [
+              2
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "my_macs": {
+            "description": "Every machine of the caller's is a Mac, so it can say \"your Mac\".",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "waiting": {
+            "description": "Waiting for a machine that is off.",
+            "examples": [
+              0
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "waiting_mine": {
+            "description": "Those that wait for the caller's own machine.",
+            "examples": [
+              0
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "mine",
+          "local",
+          "cloud",
+          "waiting",
+          "waiting_mine",
+          "macs",
+          "my_macs"
+        ],
+        "type": "object"
+      },
       "RunsPage": {
         "description": "A page of runs.",
         "properties": {
@@ -11226,6 +11533,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "running": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunningNow",
+                "description": "What the team has at work now, by where it runs, whatever the search\nand filters. On the first page only, and null when it couldn't be read."
+              }
             ]
           },
           "runs": {
@@ -13963,6 +14281,28 @@
             },
             "type": "array"
           },
+          "run_places": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/RunPlace"
+            },
+            "description": "Where the items' runs run, by run id, as the caller may see it. Made\nfor each answer, never kept.",
+            "examples": [
+              {
+                "run_01": {
+                  "machine_os": "macos",
+                  "mine": true,
+                  "person_name": "Dana Ortiz",
+                  "place": "local",
+                  "step": "coding",
+                  "waits": false
+                }
+              }
+            ],
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
           "scope": {
             "$ref": "#/components/schemas/Scope",
             "description": "Scope."
@@ -15784,6 +16124,288 @@
         ]
       }
     },
+    "/api/prs/care": {
+      "get": {
+        "description": "Says whether CoderHelm keeps a pull request ready to merge and what it is doing there: the checks red because of the pull request, the ones red on the base branch too, and what it needs from a person.",
+        "operationId": "getPullRequestCare",
+        "parameters": [
+          {
+            "description": "`owner/name`.",
+            "example": "acme/web",
+            "in": "query",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The pull request's number.",
+            "example": 318,
+            "in": "query",
+            "name": "number",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CareAnswer"
+                }
+              }
+            },
+            "description": "Where it stands.",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The repository or number isn't one."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key is revoked or expired, or the person who made it left the team."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Over the key's rate limit (`rate_limited`), or, for endpoints that start work, over the team's monthly token limit (`token_limit_reached`).",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Retry-After": {
+                "description": "With `rate_limited`: seconds to wait before trying again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Something failed on CoderHelm's side. Safe to retry reads."
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "view"
+            ]
+          }
+        ],
+        "summary": "Read a kept pull request",
+        "tags": [
+          "Pull requests"
+        ]
+      },
+      "post": {
+        "description": "Asks CoderHelm to work on any pull request until it is ready to merge: checks green, review comments answered, conflicts with the base branch resolved. It only adds commits, never makes a check ask less, and never merges. `keep: false` stops it at once. The person asking (for an API key, the admin who made it) must have write access to the repository. Asking again while it is on changes nothing. On one that is `handed_over`, `answer` gives what it needs and it goes on. A refusal answers `200` with `state: refused` and why.",
+        "operationId": "keepPullRequestReady",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CareRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CareAnswer"
+                }
+              }
+            },
+            "description": "Started, stopped, or refused with the reason.",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The repository or number isn't one, or the answer is empty or too long."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key is revoked or expired, or the person who made it left the team."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Over the key's rate limit (`rate_limited`), or, for endpoints that start work, over the team's monthly token limit (`token_limit_reached`).",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Retry-After": {
+                "description": "With `rate_limited`: seconds to wait before trying again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Something failed on CoderHelm's side. Safe to retry reads."
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "runs"
+            ]
+          }
+        ],
+        "summary": "Keep a pull request ready to merge",
+        "tags": [
+          "Pull requests"
+        ]
+      }
+    },
     "/api/repos": {
       "get": {
         "description": "Lists the repositories connected to the team through the CoderHelm GitHub App, whether CoderHelm works on each, and where its tickets come from. Not paged: a team's repositories come back in one answer.",
@@ -16424,6 +17046,16 @@
             "example": "coderhelm,alert",
             "in": "query",
             "name": "started_by",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Where the run runs: `local` (people's machines) or `cloud`, as each\nrun's `place` says it.",
+            "example": "local",
+            "in": "query",
+            "name": "where",
             "required": false,
             "schema": {
               "type": "string"
@@ -25509,6 +26141,11 @@
       "description": "A run is one piece of work by CoderHelm's coder: a ticket or task turned into a pull request. Runs are listed newest first.",
       "name": "Runs",
       "x-displayName": "Runs"
+    },
+    {
+      "description": "Any pull request in the team's repositories, whoever opened it. CoderHelm can keep one ready to merge: checks green, review comments answered, conflicts resolved.",
+      "name": "Pull requests",
+      "x-displayName": "Pull requests"
     },
     {
       "description": "A plan is a set of tasks, each of which becomes a run once the plan is executed.",

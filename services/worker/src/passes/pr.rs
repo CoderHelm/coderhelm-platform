@@ -2734,9 +2734,14 @@ async fn fill_placeholders_once(
 }
 
 /// Every PR of a multi-repo run names its siblings and the order they merge
-/// in (the plan's repository order). Best effort per PR.
-pub async fn link_siblings(github: &GitHubClient, prs: &[(String, String, u64)]) {
-    if prs.len() < 2 {
+/// in (the plan's repository order), and the plan's repositories nothing
+/// changes in, each with why (`unchanged`). Best effort per PR.
+pub async fn link_siblings(
+    github: &GitHubClient,
+    prs: &[(String, String, u64)],
+    unchanged: &[(String, String)],
+) {
+    if prs.len() < 2 && unchanged.is_empty() {
         return;
     }
     let siblings: Vec<super::completeness::Sibling> = prs
@@ -2754,7 +2759,7 @@ pub async fn link_siblings(github: &GitHubClient, prs: &[(String, String, u64)])
         let new = super::completeness::with_section(
             body,
             super::completeness::Section::MergeOrder,
-            super::completeness::merge_order_section(&siblings, i),
+            super::completeness::siblings_section(&siblings, i, unchanged),
         );
         if new == body {
             continue;

@@ -245,6 +245,7 @@ pub async fn runner_move(
         Ok(c) => c,
         Err(r) => return r,
     };
+    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
     super::dash::where_as(&state, &c.member, &run_id, body).await
 }
 

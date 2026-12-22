@@ -71,6 +71,15 @@ pub fn for_moment(m: Moment, run_id: &str) -> Page<'_> {
     }
 }
 
+/// [`for_moment`], for a moment's own kind: an approval or a step named on
+/// the run is on the run's page, not in the answer box.
+pub fn for_kind<'a>(m: Moment, kind: &str, run_id: &'a str) -> Page<'a> {
+    match kind {
+        "needs_approval" | "needs_you" => Page::Run(run_id),
+        _ => for_moment(m, run_id),
+    }
+}
+
 /// The dashboard's pages (`dashboard_routes.txt`).
 pub fn dashboard_pages() -> Vec<&'static str> {
     include_str!("dashboard_routes.txt")
@@ -121,6 +130,13 @@ mod tests {
         for m in Moment::ALL {
             let link = for_moment(m, "run-1").url_on("https://app.example.com");
             assert!(page_of(&link).is_some(), "{m:?}: {link}");
+        }
+        for (kind, want) in [
+            ("needs_answer", Page::Answer("r")),
+            ("needs_approval", Page::Run("r")),
+            ("needs_you", Page::Run("r")),
+        ] {
+            assert_eq!(for_kind(Moment::NeedsAnswer, kind, "r"), want, "{kind}");
         }
         // What version 1 linked to, and isn't a page (gap 6).
         for dead in ["/runs/run-1", "/local-runs/", "/local-runs/notifications/"] {

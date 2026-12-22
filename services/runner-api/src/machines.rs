@@ -389,6 +389,55 @@ pub struct NextPlace {
     pub plans: bool,
 }
 
+/// What a run does where its row says it runs (`RunPlace::step`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceStep {
+    /// Its plan is written there.
+    Planning,
+    /// Its code is written there.
+    Coding,
+    /// CoderHelm checks or finishes code that was written on a machine.
+    Checking,
+    /// Nothing runs now: its code was written there.
+    Done,
+}
+
+/// Where a run runs, for its row in a list: the place of the step it is on
+/// while it works, and the place its code was written once it is over.
+/// Absent while nothing is decided (it reads its ticket, its repository
+/// isn't picked) and for an old run nothing is known of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RunPlace {
+    /// `local`: a person's machine; `cloud`: CoderHelm's cloud.
+    pub place: Executor,
+    pub step: PlaceStep,
+    /// The machine this run was on is the viewer's own.
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(example = true))]
+    pub mine: bool,
+    /// The machine's person, when a machine had a part in it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[cfg_attr(feature = "openapi", schema(example = "Dana Ortiz"))]
+    pub person_name: String,
+    /// The machine's own name, to its person and admins only.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[cfg_attr(feature = "openapi", schema(example = "Dana's MacBook Pro"))]
+    pub machine_name: String,
+    /// The machine's system: a Mac is called a Mac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_os: Option<Os>,
+    /// It waits for that machine, which is off or stopped answering.
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(example = false))]
+    pub waits: bool,
+    /// Where it was before it moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_from: Option<Executor>,
+}
+
 /// `GET /api/runs/{run_id}/local` for a run local runs never touched: not
 /// local, and where it codes and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -574,6 +623,9 @@ pub enum MachineNoteKind {
     CommitsUnsigned,
     /// The Mac stays awake while a run goes (on power).
     KeptAwake,
+    /// Local services wait for a newer runner
+    /// (`crate::services::MIN_RUNNER`); the server adds it.
+    ServicesNeedUpdate,
     /// A check the runner couldn't make (`crate::unchecked`): the server
     /// writes its words from the runner's `unchecked` list.
     Unchecked,
@@ -664,6 +716,11 @@ impl MachineNote {
                 "This Mac stays awake while a run goes, when it's plugged in.".into(),
                 "A closed lid still sleeps most Macs; the run picks up when it wakes.",
                 false,
+            ),
+            K::ServicesNeedUpdate => (
+                "Update coderhelm to use services.".into(),
+                "Until then, runs here go on without your repositories' services. Run: coderhelm update",
+                true,
             ),
             K::Unchecked => (
                 format!("CoderHelm couldn't check {}.", if d.is_empty() { "something on this machine" } else { d.as_str() }),
