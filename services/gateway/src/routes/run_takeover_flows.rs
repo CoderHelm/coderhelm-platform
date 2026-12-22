@@ -440,3 +440,61 @@ async fn every_call_asks_again_who_it_is() {
     assert!(h.is_held_by(DANA), "still theirs");
     assert_eq!(w.reached(), 0);
 }
+
+/// What the server logs, at the level it runs at (`RUST_LOG=info`).
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Lines {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn what_is_typed_never_reaches_the_servers_logs() {
+    let w = world(true).await;
+    w.held().await;
+    let dana = w.who(TEAM, DANA, "member");
+    let sam = w.who(TEAM, "USER#sam", "member");
+    let lines = Lines::default();
+    let to = lines.clone();
+    let _log = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || to.clone())
+            .finish(),
+    );
+    // The log is really read here.
+    tracing::info!("the log is on");
+    let text = format!("echo fernbasketline {}\r", secret());
+    // Typed and kept, refused, and too long.
+    assert_eq!(w.type_as(&dana, &text).await, StatusCode::NO_CONTENT);
+    assert_eq!(w.type_as(&sam, &text).await, StatusCode::CONFLICT);
+    let long = text.repeat(1 + MAX_INPUT / text.len());
+    assert_eq!(w.type_as(&dana, &long).await, StatusCode::BAD_REQUEST);
+    // The machine doesn't answer: the one place that logs an error.
+    store(&w.state)
+        .change(TEAM, RUN, |h| {
+            h.endpoint = "127.0.0.1:1".into();
+            true
+        })
+        .await
+        .unwrap();
+    let code = w.type_as(&dana, &text).await;
+    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+    let note = GiveBack { note: text.clone() };
+    let run = Path(RUN.to_string());
+    let back = give_back(State(w.state.clone()), Extension(dana), run, Json(note)).await;
+    assert!(back.is_ok());
+
+    let out = String::from_utf8_lossy(&lines.0.lock().unwrap()).into_owned();
+    assert!(out.contains("the log is on"), "{out}");
+    assert!(out.contains("the machine didn't take the input"), "{out}");
+    assert!(!out.contains("fernbasketline"), "{out}");
+    assert!(!out.contains("a1B2c3D4e5"), "{out}");
+}
