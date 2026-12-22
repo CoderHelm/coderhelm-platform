@@ -157,6 +157,11 @@ pub enum WorkerMessage {
     /// a wait longer than SQS allows is carried by `due_at`).
     #[serde(rename = "webhook_send")]
     WebhookSend(WebhookSendMessage),
+    /// Something happened in a chat, or to a run asked for in one
+    /// (`crate::chat_apps`), put on the webhooks queue. The worker hands it
+    /// back to the gateway, signed.
+    #[serde(rename = "chat_turn")]
+    ChatTurn(crate::chat_apps::turn::Turn),
     /// Coalesced release-tag sweep (self-scheduled with SQS delay). One is armed
     /// per repo by the first merge in a batch window; later merges in the window
     /// fold into it. When it fires it cuts ONE release tag at the default
@@ -643,6 +648,7 @@ impl WorkerMessage {
             | WorkerMessage::PlanWake(_)
             | WorkerMessage::WebhookEmit(_)
             | WorkerMessage::WebhookSend(_)
+            | WorkerMessage::ChatTurn(_)
             | WorkerMessage::GraphIndex(_)
             | WorkerMessage::WeeklySummary
             | WorkerMessage::DeployStatsBackfill(_)
@@ -729,6 +735,7 @@ impl WorkerMessage {
             | WorkerMessage::VoyageRead(_)
             | WorkerMessage::WebhookEmit(_)
             | WorkerMessage::WebhookSend(_)
+            | WorkerMessage::ChatTurn(_)
             | WorkerMessage::TagSweep(_)
             | WorkerMessage::Restack(_)
             | WorkerMessage::ReleaseNotes(_)

@@ -2418,6 +2418,32 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/runs/:run_id/local/rating",
             post(routes::local_runs::dash::run_rating),
         )
+        // CoderHelm in Slack and Teams: the connections, their channels,
+        // one's own links.
+        .route("/chat-apps", get(routes::chat_apps::status))
+        .route(
+            "/chat-apps/:platform",
+            delete(routes::chat_apps::disconnect),
+        )
+        .route("/chat-apps/:platform/app", put(routes::chat_apps::save_app))
+        .route(
+            "/chat-apps/:platform/package",
+            get(routes::chat_apps::package),
+        )
+        .route(
+            "/chat-apps/:platform/channels",
+            get(routes::chat_apps::channels),
+        )
+        .route(
+            "/chat-apps/:platform/channels/:id",
+            put(routes::chat_apps::set_channel),
+        )
+        .route(
+            "/chat-apps/:platform/me",
+            delete(routes::chat_apps::unlink_me),
+        )
+        // Only the gateway's own chat turns get past the handler.
+        .route("/chat/start", post(routes::chat_apps::caller::start))
         // What a person's own Claude session calls through the plugin.
         .route(
             "/runs/:run_id/local/session-evidence",
@@ -2452,6 +2478,14 @@ fn build_app(state: Arc<AppState>) -> Router {
             middleware::hosted_only::hosted_only_on_self_host,
         ));
 
+    // The tools of the MCP server call the API router as the person who
+    // connected the app, through its auth middleware (mcp_server::call).
+    let mcp_api = mcp_server::McpApi(
+        Router::new()
+            .nest("/api", api_routes.clone())
+            .with_state(state.clone()),
+    );
+
     // Webhook routes (public, verified by signature)
     let webhook_routes = Router::new()
         .route("/github", post(routes::github_webhook::handle))
@@ -2471,6 +2505,17 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/knowledge/:token",
             post(routes::knowledge_sources::webhook),
+        )
+        // CoderHelm in Slack and Teams: what people write and press, signed
+        // by Slack or with the Bot Framework's token
+        // (routes::chat_apps), and each turn back from the worker, signed
+        // with the install's own key.
+        .route("/slack/events", post(routes::chat_apps::events))
+        .route("/slack/actions", post(routes::chat_apps::actions))
+        .route("/teams/messages", post(routes::chat_apps::messages))
+        .route(
+            "/chat/turn",
+            post(routes::chat_apps::turn::receive).layer(axum::Extension(mcp_api.clone())),
         )
         // Plugin briefs from chat, verified with the team's own secrets
         .route("/slack/plugins", post(routes::plugin_pkgs::slack_command))
@@ -2504,6 +2549,20 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/atlassian-link/callback",
             get(routes::atlassian_link::callback),
+        )
+        // Adding CoderHelm to Slack, and a person proving their own Slack
+        // or Teams account (routes::chat_apps::link).
+        .route("/chat/slack/install", get(routes::chat_apps::link::install))
+        .route(
+            "/chat/slack/installed",
+            get(routes::chat_apps::link::installed),
+        )
+        .route("/chat/slack/link", get(routes::chat_apps::link::link))
+        .route("/chat/slack/linked", get(routes::chat_apps::link::linked))
+        .route("/chat/teams/link", get(routes::chat_apps::link::link_teams))
+        .route(
+            "/chat/teams/linked",
+            get(routes::chat_apps::link::linked_teams),
         )
         .route("/github", get(routes::auth::github_login))
         .route("/github/callback", get(routes::auth::github_callback))
@@ -2682,14 +2741,6 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/authorize", get(routes::mcp_oauth::authorize))
         .route("/token", post(routes::mcp_oauth::token))
         .route("/revoke", post(routes::mcp_oauth::revoke));
-
-    // The tools of the MCP server call the API router as the person who
-    // connected the app, through its auth middleware (mcp_server::call).
-    let mcp_api = mcp_server::McpApi(
-        Router::new()
-            .nest("/api", api_routes.clone())
-            .with_state(state.clone()),
-    );
 
     Router::new()
         // Root health/info

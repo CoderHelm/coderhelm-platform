@@ -33,6 +33,7 @@ pub const WORKER_MESSAGE_TYPES: &[&str] = &[
     "plan_wake",
     "webhook_emit",
     "webhook_send",
+    "chat_turn",
     "tool_proposals",
     "hidden_suggest",
     "deploy_stats_backfill",

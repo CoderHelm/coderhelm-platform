@@ -2542,6 +2542,10 @@ async fn handle_pull_request(
                 error!(team_id, run_id, pr_number, error = %e, "Could not record the merge on the run");
             } else {
                 info!(team_id, run_id, pr_number, "PR merged — run status updated");
+                let ticket = item.get("ticket_id").and_then(|v| v.as_s().ok());
+                if let Some(ticket) = ticket {
+                    super::chat_apps::run_moved(state, team_id, ticket, &run_id).await;
+                }
             }
             queue_reward_outcome(
                 state,

@@ -773,6 +773,12 @@ pub async fn close_run(
     let body = body.map(|Json(b)| b).unwrap_or_default();
     let ctx = ctx(&state, &claims, body.reason.as_deref(), body.close_pr).await;
     let result = ctx.close_one(&run_id).await;
+    if matches!(result.outcome, Outcome::Closed) {
+        if let Ok(Some(run)) = load_run(&state, &claims.team_id, &run_id).await {
+            super::chat_apps::run_moved(&state, &claims.team_id, &s(&run, "ticket_id"), &run_id)
+                .await;
+        }
+    }
     Ok((status_of(result.outcome), Json(json!(result))))
 }
 
@@ -1065,6 +1071,8 @@ pub async fn reopen_run(
     match res {
         Ok(_) => {
             info!(run_id, to, "Run reopened by a person");
+            let ticket = item.as_ref().map(|i| s(i, "ticket_id")).unwrap_or_default();
+            super::chat_apps::run_moved(&state, &claims.team_id, &ticket, &run_id).await;
             Ok((
                 StatusCode::OK,
                 Json(

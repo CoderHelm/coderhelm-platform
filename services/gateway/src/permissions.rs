@@ -458,6 +458,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "course::dismiss",
             "api::retry_run",
             "decisions::export_decisions",
+            "chat_apps::caller::start",
             "run_answer::answer_run",
             "run_messages::post_message",
             "api::reset_and_rerun",
@@ -545,6 +546,8 @@ pub const CAPABILITIES: &[Capability] = &[
         min_role: "member",
         handlers: &[
             "integrations::list",
+            "chat_apps::status",
+            "chat_apps::unlink_me",
             "jira_app_status::get_status",
             "aws_access::get_access",
             "aws_access::validate",
@@ -901,6 +904,11 @@ pub const CAPABILITIES: &[Capability] = &[
         min_role: "admin",
         handlers: &[
             "github::link_installation",
+            "chat_apps::save_app",
+            "chat_apps::package",
+            "chat_apps::channels",
+            "chat_apps::set_channel",
+            "chat_apps::disconnect",
             "api::get_jira_integration_check",
             "api::generate_jira_secret",
             "api::delete_jira_secret",

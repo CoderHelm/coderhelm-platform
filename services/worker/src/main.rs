@@ -1205,6 +1205,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 error!("Webhook send failed: {e:?}");
             }
         }
+        models::WorkerMessage::ChatTurn(turn) => {
+            info!(team_id = %turn.team_id, tries = turn.tries, "Chat turn");
+            passes::chat_turn::hand_over(&state, turn).await;
+        }
         models::WorkerMessage::RelayReplay(msg) => {
             info!(install = %msg.install_id, "Relay replay of held events");
             if let Err(e) = passes::relay_retry::replay(&state, &msg.install_id).await {

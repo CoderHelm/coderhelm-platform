@@ -24,6 +24,7 @@ pub mod app_map;
 pub mod app_map_use;
 /// How Chat reads a diagnosis's live evidence first, cuts a long result with
 /// a note on reading the rest, and sends back an answer that stops short.
+pub mod chat_apps;
 pub mod chat_evidence;
 /// What a Chat question asks for (an orientation, a status, a how-to, a
 /// correction of Chat itself, ...), read before the model answers.

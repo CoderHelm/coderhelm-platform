@@ -1682,6 +1682,11 @@ pub async fn call(
             message: e.to_string(),
         })?;
     req.extensions_mut().insert(caller.clone());
+    answer_of(api, req).await
+}
+
+/// The router's answer to a request the gateway makes itself.
+pub(crate) async fn answer_of(api: &McpApi, req: Request<Body>) -> Result<Value, CallError> {
     let res = match api.0.clone().oneshot(req).await {
         Ok(r) => r,
         Err(e) => match e {},

@@ -82,6 +82,14 @@ pub enum Signature {
     /// SNS signs the body, not a header: its `x-amz-sns-message-type` (one
     /// of SNS's three) and `x-amz-sns-topic-arn` (a topic's ARN) headers.
     Sns,
+    /// `X-Slack-Signature: v0=<64 hex>` and its timestamp.
+    Slack,
+    /// `Authorization: Bearer <JWT>`, the Bot Framework's token for a team's
+    /// bot in Microsoft Teams.
+    BotFramework,
+    /// `X-CoderHelm-Chat-Signature: t=<unix>,v1=<64 hex>`, from this
+    /// install's own worker.
+    Chat,
 }
 
 /// One route of the HTTP API.
@@ -299,6 +307,28 @@ pub fn signature_well_formed(sig: Signature, ask: &Ask) -> bool {
                     && p.iter().any(|(k, v)| *k == "d" && !v.is_empty())
                     && p.iter()
                         .any(|(k, v)| (*k == "v1" || *k == "v2") && hex64(v))
+            }),
+        Signature::Slack => {
+            ask.header("x-slack-signature")
+                .and_then(|h| h.strip_prefix("v0="))
+                .is_some_and(hex64)
+                && ask.header("x-slack-request-timestamp").is_some_and(digits)
+        }
+        Signature::BotFramework => ask.bearer().is_some_and(|t| {
+            let parts: Vec<&str> = t.split('.').collect();
+            parts.len() == 3
+                && parts.iter().all(|p| {
+                    !p.is_empty()
+                        && p.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                })
+        }),
+        Signature::Chat => ask
+            .header(common::chat_apps::turn::SIGNATURE_HEADER)
+            .and_then(pairs)
+            .is_some_and(|p| {
+                p.iter().any(|(k, v)| *k == "t" && digits(v))
+                    && p.iter().any(|(k, v)| *k == "v1" && hex64(v))
             }),
         Signature::Sns => {
             let kind_ok = ask.header("x-amz-sns-message-type").is_some_and(|t| {

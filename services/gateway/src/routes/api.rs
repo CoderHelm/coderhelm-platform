@@ -3874,6 +3874,7 @@ pub async fn cancel_run(
         .and_then(|i| i.get("ticket_id").and_then(|v| v.as_s().ok()).cloned());
     if let Some(ticket) = ticket {
         super::security::on_run_ended(&state, &claims.team_id, &ticket).await;
+        super::chat_apps::run_moved(&state, &claims.team_id, &ticket, &run_id).await;
     }
     common::decision_log::on_run_acted(
         &state.dynamo,
@@ -3938,12 +3939,18 @@ pub async fn list_repos(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
 ) -> Result<Json<ReposList>, StatusCode> {
+    let repos = list_repos_of(&state, &claims.team_id).await?;
+    Ok(Json(ReposList { repos }))
+}
+
+/// The repositories connected to a team.
+pub(crate) async fn list_repos_of(state: &AppState, team: &str) -> Result<Vec<Repo>, StatusCode> {
     let result = state
         .dynamo
         .query()
         .table_name(&state.config.repos_table_name)
         .key_condition_expression("pk = :pk AND begins_with(sk, :prefix)")
-        .expression_attribute_values(":pk", attr_s(&claims.team_id))
+        .expression_attribute_values(":pk", attr_s(team))
         .expression_attribute_values(":prefix", attr_s("REPO#"))
         .send()
         .await
@@ -3952,7 +3959,7 @@ pub async fn list_repos(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
-    let repos: Vec<Repo> = result
+    Ok(result
         .items()
         .iter()
         .filter_map(|item| {
@@ -3966,9 +3973,7 @@ pub async fn list_repos(
                 role: st("role"),
             })
         })
-        .collect();
-
-    Ok(Json(ReposList { repos }))
+        .collect())
 }
 
 /// POST /api/repos/sync — fetch repos from GitHub API and write missing ones to DynamoDB.

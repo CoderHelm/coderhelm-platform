@@ -1422,6 +1422,7 @@ pub mod billing_sweep;
 mod branch_update;
 /// A run waiting for another change to merge (`common::change_wait`).
 pub mod change_wait;
+pub mod chat_turn;
 mod check_plan;
 mod checks;
 pub(crate) mod ci_repro;
@@ -10582,6 +10583,7 @@ pub(crate) async fn update_pass(
         Some(("current_pass = :p", ":p", attr_s(pass))),
     )
     .await?;
+    chat_turn::on_run(state, team_id, run_id).await;
     // Going on with the pass a wait for GitHub interrupted is not a new pass
     // (the wait is GitHub's, not the run's): only the guard's stop holds.
     if run_guard::take_reentry(run_id, pass) {

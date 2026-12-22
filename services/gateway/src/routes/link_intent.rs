@@ -53,6 +53,13 @@ pub enum Purpose {
     /// (`routes::atlassian_link`). Its own kind, so no GitHub trip can be
     /// finished as one and no Atlassian trip as a GitHub link.
     AtlassianLink,
+    /// An admin adding CoderHelm to the team's Slack workspace
+    /// (`routes::chat_apps::link`).
+    ChatInstall,
+    /// A person proving their own Slack account.
+    ChatLink,
+    /// The same with Microsoft's, for Teams.
+    ChatLinkTeams,
 }
 
 impl Purpose {
@@ -60,6 +67,9 @@ impl Purpose {
         match raw {
             Some("user_link") => Purpose::UserLink,
             Some("atlassian_link") => Purpose::AtlassianLink,
+            Some("chat_install") => Purpose::ChatInstall,
+            Some("chat_link") => Purpose::ChatLink,
+            Some("chat_link_teams") => Purpose::ChatLinkTeams,
             _ => Purpose::Default,
         }
     }

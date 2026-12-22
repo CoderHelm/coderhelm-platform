@@ -16,6 +16,7 @@ pub mod billing;
 pub mod billing_admin;
 pub mod brain;
 pub mod chat_agent;
+pub mod chat_apps;
 pub mod chat_code;
 pub mod chat_docs;
 #[cfg(test)]
