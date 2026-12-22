@@ -1,5 +1,5 @@
 == busy
- CoderHelm  ● Ready  Priya's MacBook · Fernway    2 running
+ CoderHelm  ● Ready  Priya's MacBook         2 of 2 running
 ───────────────────────────────────────────────────────────
 
  Needs you  2
@@ -24,7 +24,7 @@
 ───────────────────────────────────────────────────────────
  enter look inside   s say   t take over   ? help   q quit
 == asked
- CoderHelm  ● Ready  Priya's MacBook · Fernway    2 running
+ CoderHelm  ● Ready  Priya's MacBook         2 of 2 running
 ───────────────────────────────────────────────────────────
 
  Needs you  2
@@ -125,56 +125,81 @@
  ? help   q quit
 == inside
  FERN-128  Let shoppers save a cart for later       12m 00s
- ⠋ Coding · editing src/cart/SavedItems.tsx
-   round 1 · fernway/shop · 416k tokens on your Claude plan
+ ⠋ Coding · fernway/shop · 416k tokens on your Claude plan
    https://app.coderhelm.com/runs/detail?id=r1
 ───────────────────────────────────────────────────────────
  Plan  3 of 7 done
- ✓ Add a saved list to the cart store
  ✓ Keep saved items after sign in
  ✓ Add the save and move back buttons
  ● Show saved items under the cart
  ○ Say when a saved item is sold out
  ○ Cover the list with tests
- ○ Describe it in the help page
 ───────────────────────────────────────────────────────────
- Log  live
- 00:00:00 ✓ Task 2 done: Keep saved items after sign in
- 00:00:00 › Priya: Use the same button we have on the wish
-            list
- 00:00:00 ‹ Claude: I'll reuse the wish list button for
-            saving and moving back.
- 00:00:00 · Task 4 started: Show saved items under the
-            cart
+▎  +   const items = useSaved();
+▎  +   return <SavedList items={items} />;
+ ✗ Run npm test -- cart  failed
+   RUN  cart
+    saved.test.ts
+     keeps the order
+     moves back
+   Tests  2 failed | 41 passed
+ ● Run npm run typecheck
+
+ ⠋ Checking the types  12s
 ───────────────────────────────────────────────────────────
- s say   t take over   x cancel   esc back   ? help
+ up down pick   enter open   e open all   esc back   ? help
 == typing
  FERN-128  Let shoppers save a cart for later       12m 00s
- ⠋ Coding · editing src/cart/SavedItems.tsx
-   round 1 · fernway/shop · 416k tokens on your Claude plan
+ ⠋ Coding · fernway/shop · 416k tokens on your Claude plan
    https://app.coderhelm.com/runs/detail?id=r1
 ───────────────────────────────────────────────────────────
  Plan  3 of 7 done
- ✓ Add a saved list to the cart store
  ✓ Keep saved items after sign in
  ✓ Add the save and move back buttons
  ● Show saved items under the cart
  ○ Say when a saved item is sold out
- ○ Cover the list with tests
- ○ Describe it in the help page
 ───────────────────────────────────────────────────────────
- Log  live
- 00:00:00 › Priya: Use the same button we have on the wish
-            list
- 00:00:00 ‹ Claude: I'll reuse the wish list button for
-            saving and moving back.
- 00:00:00 · Task 4 started: Show saved items under the
-            cart
+▎  +   const items = useSaved();
+▎  +   return <SavedList items={items} />;
+ ✗ Run npm test -- cart  failed
+   RUN  cart
+    saved.test.ts
+     keeps the order
+     moves back
+   Tests  2 failed | 41 passed
+ ● Run npm run typecheck
+
+ ⠋ Checking the types  12s
 ───────────────────────────────────────────────────────────
  To FERN-128 › Use the label from the wish list
  enter send   esc cancel
+== the whole log
+ FERN-128  Log  Let shoppers save a cart for later     live
+───────────────────────────────────────────────────────────
+ ‹ Claude: I'll reuse the wish list button for saving and
+   moving back.
+ · Task 4 started: Show saved items under the cart
+
+ ● The saved list can use the same row as the cart. I'll
+   read it, then add the list under it.
+
+ ● Read src/cart/CartLine.tsx  84 lines
+ ● Edit src/cart/SavedItems.tsx  +2 -1
+   -   return null;
+   +   const items = useSaved();
+   +   return <SavedList items={items} />;
+ ✗ Run npm test -- cart  failed
+   RUN  cart
+    saved.test.ts
+     keeps the order
+     moves back
+   Tests  2 failed | 41 passed
+ ● Run npm run typecheck
+───────────────────────────────────────────────────────────
+ Find › saved
+ enter find   esc don't
 == cancelling
- CoderHelm  ● Ready  Priya's MacBook · Fernway    2 running
+ CoderHelm  ● Ready  Priya's MacBook         2 of 2 running
 ───────────────────────────────────────────────────────────
 
  Needs you  2
@@ -201,12 +226,12 @@
 == inside a failed run
  FERN-117  Load the size chart without moving the…      40m
  ✗ failed: the same test kept failing
-   round 1 · fernway/shop · 802k tokens on your Claude plan
-   · 5h ago
+   fernway/shop · 802k tokens on your Claude plan · 5h ago
    https://app.coderhelm.com/runs/detail?id=r8
 ───────────────────────────────────────────────────────────
- Log
- No log is kept here for this run. Open its page to read…
+ This run's steps aren't kept here. Open its page to read
+ them.
+
 
 
 
@@ -222,4 +247,4 @@
 
 
 ───────────────────────────────────────────────────────────
- s say   o open   l whole log   esc back   ? help
+ s say   o open   l log   L copy link   esc back   ? help

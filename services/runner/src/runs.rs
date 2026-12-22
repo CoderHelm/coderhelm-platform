@@ -242,15 +242,21 @@ pub fn started(run_id: &str, b: &runner_api::run::Brief) {
         ..Default::default()
     });
     runlog::write(run_id, "start", &{
-        let what = doing(b.kind).to_lowercase();
         let n = match tasks {
             0 => String::new(),
             1 => ", 1 task".to_string(),
             n => format!(", {n} tasks"),
         };
-        format!("Round {} started on this machine: {what}{n}", b.round)
+        format!("{} on {}{n}", doing(b.kind), crate::view::here())
     });
     runlog::rotate();
+}
+
+/// What the runner does for a run before Claude starts (getting the code,
+/// the setup command): said as it begins, so a slow one is seen.
+pub fn preparing(run_id: &str, what: &str) {
+    runlog::write(run_id, "prep", what);
+    update(run_id, |e| e.action = runlog::clean(what));
 }
 
 /// The state a round's end leaves its row in.
@@ -277,15 +283,15 @@ pub fn ended(run_id: &str, outcome: runner_api::run::Outcome, code: &str) {
         kind = e.kind;
     });
     let here = here_words(kind, state, code);
-    runlog::write(
-        run_id,
-        "end",
-        &if code.is_empty() || state == "done" {
-            format!("The round ended: {}", here.words)
-        } else {
-            format!("The round ended: {} ({code})", here.words)
-        },
-    );
+    // With the code for whoever looks into it; the screens leave it out.
+    let mut words = here.words;
+    if let Some(a) = words.get(..1).map(str::to_uppercase) {
+        words.replace_range(..1, &a);
+    }
+    if !code.is_empty() && state != "done" {
+        words.push_str(&format!(" ({code})"));
+    }
+    runlog::write(run_id, "end", &words);
 }
 
 /// An offer waits for the person's yes (they ask before each start).

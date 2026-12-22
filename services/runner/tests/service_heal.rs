@@ -230,7 +230,7 @@ fn a_new_daemon_under_an_old_agent_ends_as_one_healthy_daemon_with_no_one_acting
     );
     let agent = std::fs::read_to_string(h.plist()).unwrap();
     assert!(
-        agent.contains("<key>ProcessType</key><string>Standard</string>"),
+        agent.contains("<key>ProcessType</key><string>Interactive</string>"),
         "{agent}"
     );
     assert!(h.loaded(LABEL));

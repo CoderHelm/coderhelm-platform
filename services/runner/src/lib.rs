@@ -77,6 +77,7 @@ pub mod upload;
 pub mod view;
 pub mod watch;
 pub mod wipe;
+pub mod work;
 
 /// At most `max_bytes` of `s`, on a character boundary (the server's
 /// `common::truncate_str`, which the compiled-in redaction rules use).

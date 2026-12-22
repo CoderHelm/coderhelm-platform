@@ -75,9 +75,9 @@ pub struct Parser {
     pub output_tokens: u64,
     /// The part of `input_tokens` read again from Claude's cache.
     pub cache_read_tokens: u64,
-    /// What Claude does now, in a few words made here (a tool, a file of
-    /// the repository, a kind of command): for this machine's own screen,
-    /// never sent.
+    /// What Claude does now, in a few words (a tool, a file of the
+    /// repository, what Claude says a command is for): for this machine's
+    /// own screen, never sent.
     pub doing: String,
     /// The tokens of each answer so far, by its message id: Claude Code
     /// repeats an answer's count once per block.
@@ -632,7 +632,11 @@ impl Parser {
                         }
                         _ => {}
                     }
-                    self.doing = doing(&t, self.rel(&t.path));
+                    self.doing = match input["description"].as_str().map(str::trim) {
+                        // Claude says what a command is for.
+                        Some(d) if name == "Bash" && !d.is_empty() => d.to_string(),
+                        _ => doing(&t, self.rel(&t.path)),
+                    };
                     self.tools.insert(id, t);
                 }
             }
