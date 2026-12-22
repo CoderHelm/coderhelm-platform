@@ -56,13 +56,17 @@ pub fn keep(run: &str, ticket: &str, copies: &[(&str, &Path, &str)]) -> Vec<Path
                 home::remove(&to);
                 let whole = dir().join(&stem);
                 home::remove(&whole);
+                // Its files only: git's in it may say what the run wanted,
+                // and the clone they point to can go.
+                crate::copies::drop_nested(copy);
+                home::remove(&copy.join(".git"));
                 if std::fs::rename(copy, &whole).is_ok() {
                     runlog::write(
                         run,
                         "kept",
                         &format!(
                             "Its unsent work in {name} couldn't be made into a patch. \
-                             The run's whole copy is kept instead: {}",
+                             All of its files are kept instead, without git's: {}",
                             whole.display()
                         ),
                     );
@@ -208,9 +212,11 @@ mod tests {
         assert!(!repo.exists());
         let saved = std::fs::read_to_string(kept[0].join("cart.ts")).unwrap();
         assert_eq!(saved, "two\n");
+        assert!(!kept[0].join(".git").exists());
         let (log, _) = runlog::read_from("r1", 0);
         assert!(
-            log.iter().any(|l| l.text.contains("whole copy is kept")),
+            log.iter()
+                .any(|l| l.text.contains("All of its files are kept")),
             "{log:?}"
         );
     }
