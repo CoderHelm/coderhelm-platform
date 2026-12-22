@@ -1649,6 +1649,7 @@ pub(crate) mod run_files;
 pub mod run_guard;
 pub(crate) mod run_lists;
 pub mod run_map;
+pub mod run_notice;
 pub mod run_wake;
 pub(crate) mod scope_ledger;
 mod security;
@@ -15458,8 +15459,7 @@ async fn day_new_tokens(state: &WorkerState, team_id: &str, day: &str) -> Option
 }
 
 /// A team's day that is several times its normal one: a warning in the log
-/// and one email to the team (the token warning's, which goes to everyone
-/// who has those emails on), once a day. Checked after every run; the first
+/// and one email to the team's admins and owners, once a day. Checked after every run; the first
 /// read is the day's marker, so a quiet day costs one read.
 async fn check_daily_usage_alarm(state: &WorkerState, team_id: &str) {
     use common::run_limits::{usage_alarm, ALARM_DAYS, ALARM_FLOOR_TOKENS};
@@ -15522,15 +15522,12 @@ async fn check_daily_usage_alarm(state: &WorkerState, team_id: &str) {
         marker = "TEAM_DAY_USAGE_ALARM",
         "A team's day usage is several times its normal"
     );
-    let event = crate::clients::email::EmailEvent::TokenWarning80 {
-        month: day.clone(),
-        limit_name: "daily usage".to_string(),
-        used_tokens: format_tokens(today),
-        limit_tokens: format!("{} (three times the usual)", format_tokens(median * 3)),
-        usage_pct: 99,
-        pace: format!(
-            "Today's usage is several times a normal day's ({} a day). A run may be looping; \
-             runs that use too much stop and wait for a person.",
+    let event = crate::clients::email::EmailEvent::TokenSpend {
+        headline: "Today's token use is several times a normal day's".to_string(),
+        detail: format!(
+            "{} new tokens so far today; a normal day uses {}. A run may be looping; runs that \
+             use too much stop and wait.",
+            format_tokens(today),
             format_tokens(median)
         ),
     };

@@ -1195,7 +1195,15 @@ async fn the_terminal_and_your_machine_give_the_same_answer() {
     assert_eq!(m["verdict"], v["verdict"]);
     assert_eq!(me["verdict"], v["verdict"]);
     // The bell's answer carries it too, for the menu on every page.
-    let (_, inbox) = read(dash::inbox(State(state.clone()), Extension(mine.clone())).await).await;
+    let (_, inbox) = read(
+        dash::inbox(
+            State(state.clone()),
+            Extension(mine.clone()),
+            Default::default(),
+        )
+        .await,
+    )
+    .await;
     assert_eq!(inbox["verdict"], v["verdict"]);
 
     // Signed out: the same reason and fix on both sides.

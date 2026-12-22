@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,6 +37,9 @@ pub trait Talk: Send + Sync {
 pub struct Remote {
     pub api: Arc<Api>,
     pub dev: String,
+    /// The person typed since the server was last told. A screen left open
+    /// goes on reading; that isn't the person being there.
+    pub typed: Arc<AtomicBool>,
 }
 
 fn words(e: ApiError) -> String {
@@ -64,6 +68,15 @@ fn q(s: &str) -> String {
         .collect()
 }
 
+/// What a read says of the person: that they typed, once for each time.
+fn told(typed: &AtomicBool) -> &'static str {
+    if typed.swap(false, Ordering::Relaxed) {
+        "&active=1"
+    } else {
+        ""
+    }
+}
+
 impl Talk for Remote {
     fn runs(&self) -> Result<Vec<RunRow>, String> {
         self.api
@@ -84,9 +97,7 @@ impl Talk for Remote {
     }
     fn conversation(&self, run: &str, after: &str) -> Result<Conversation, String> {
         let mut path = format!("/api/runner/runs/{}/conversation", clean(run));
-        if !after.is_empty() {
-            path.push_str(&format!("?after={}", q(after)));
-        }
+        path.push_str(&format!("?after={}{}", q(after), told(&self.typed)));
         self.api.get(&self.dev, &path).map_err(words)
     }
 }
@@ -103,7 +114,11 @@ impl Remote {
         self.api
             .get::<RunRows>(
                 &self.dev,
-                &format!("/api/runner/team-runs?mine=1&ids={}", ids.join(",")),
+                &format!(
+                    "/api/runner/team-runs?mine=1&ids={}{}",
+                    ids.join(","),
+                    told(&self.typed)
+                ),
             )
             .map(|r| r.runs)
             .map_err(words)
@@ -195,6 +210,7 @@ pub fn remote_of(cfg: &home::Config) -> Option<Remote> {
     Some(Remote {
         api: Arc::new(Api::new(cfg).ok()?),
         dev: cfg.device_id.clone(),
+        typed: Arc::new(AtomicBool::new(true)),
     })
 }
 
@@ -208,6 +224,7 @@ fn remote() -> Result<Remote, i32> {
         Ok(a) => Ok(Remote {
             api: Arc::new(a),
             dev: cfg.device_id.clone(),
+            typed: Arc::new(AtomicBool::new(true)),
         }),
         Err(e) => {
             eprintln!("{e}");
@@ -940,6 +957,14 @@ mod tests {
                 ..Default::default()
             })
         }
+    }
+
+    #[test]
+    fn a_screen_left_open_isnt_someone_there() {
+        let typed = AtomicBool::new(true);
+        assert_eq!((told(&typed), told(&typed)), ("&active=1", ""));
+        typed.store(true, Ordering::Relaxed);
+        assert_eq!(told(&typed), "&active=1");
     }
 
     #[test]

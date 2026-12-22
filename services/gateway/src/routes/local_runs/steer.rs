@@ -78,7 +78,8 @@ fn refused(r: run_messages::Refusal) -> Response {
 const LOOK_THROUGH: i32 = 150;
 const MINE: usize = 20;
 
-/// `?ids=a,b&mine=1`, or `?q=`.
+/// `?ids=a,b&mine=1`, or `?q=`; with `&active=1` when the person typed since
+/// the last time.
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct Which {
     #[serde(default)]
@@ -87,6 +88,16 @@ pub struct Which {
     pub mine: Option<String>,
     #[serde(default)]
     pub q: Option<String>,
+    #[serde(default)]
+    pub active: Option<String>,
+}
+
+/// A terminal says `active=1` when its person typed something since it last
+/// asked. The screen reads on by itself while nobody looks at it, and that
+/// must not hold back what they would be told
+/// (`common::local_runs::seen`).
+fn typed(active: Option<&str>) -> bool {
+    active == Some("1")
 }
 
 /// The fields a [`RunRow`] is made of.
@@ -246,7 +257,8 @@ async fn newest(state: &crate::AppState, team: &str) -> Result<Vec<Item>, String
 #[utoipa::path(get, path = "/api/runner/team-runs", tag = "Runner",
     params(("ids" = Option<String>, Query, description = "Run ids, comma separated, at most 30: these runs."),
         ("mine" = Option<String>, Query, description = "`1`: the person's own newest runs."),
-        ("q" = Option<String>, Query, description = "Search words, as on the runs page: a ticket key, title or status.")),
+        ("q" = Option<String>, Query, description = "Search words, as on the runs page: a ticket key, title or status."),
+        ("active" = Option<String>, Query, description = "`1`: the person typed something since the last time.")),
     responses((status = 200, body = RunRows)))]
 pub async fn team_runs(
     State(state): State<Shared>,
@@ -259,6 +271,10 @@ pub async fn team_runs(
     };
     let (team, person) = (&c.device.team_id, &c.device.person_id);
     let mine = which.mine.as_deref() == Some("1");
+    // The team's list and a search are only ever a command someone typed.
+    if typed(which.active.as_deref()) || (!mine && which.ids.is_none()) {
+        super::dash::by_hand(&state, team, person).await;
+    }
     let mut ids: Vec<String> = which
         .ids
         .as_deref()
@@ -328,6 +344,7 @@ pub async fn cancel(
         Ok(c) => c,
         Err(r) => return r,
     };
+    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
     match crate::routes::api::cancel_run(State(state), Extension(c.member), Path(run_id)).await {
         Ok(Json(r)) => ok(CancelAnswer { status: r.status }),
         Err(StatusCode::FORBIDDEN) => fail(
@@ -359,6 +376,7 @@ pub async fn retry(
         Ok(c) => c,
         Err(r) => return r,
     };
+    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
     // Where it was asked from, or as the run went before.
     let run_where = match req.place.as_str() {
         "" => None,
@@ -423,6 +441,7 @@ pub async fn say(
         Ok(c) => c,
         Err(r) => return r,
     };
+    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
     match run_messages::say(&state, &c.member, &run_id, &req.text, Source::Cli).await {
         Ok(s) => ok(SayAnswer {
             run_id: s.run_id,
@@ -434,16 +453,19 @@ pub async fn say(
     }
 }
 
-/// `?after=`.
+/// `?after=`, and `active=1` as in [`Which`].
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct After {
     #[serde(default)]
     pub after: Option<String>,
+    #[serde(default)]
+    pub active: Option<String>,
 }
 
 /// `GET /api/runner/runs/{run_id}/conversation`.
 #[utoipa::path(get, path = "/api/runner/runs/{run_id}/conversation", tag = "Runner",
-    params(("run_id" = String, Path), ("after" = Option<String>, Query)),
+    params(("run_id" = String, Path), ("after" = Option<String>, Query),
+        ("active" = Option<String>, Query, description = "`1`: the person typed something since the last time.")),
     responses((status = 200, body = Conversation), (status = 404, body = runner_api::ErrorBody)))]
 pub async fn conversation(
     State(state): State<Shared>,
@@ -455,6 +477,9 @@ pub async fn conversation(
         Ok(c) => c,
         Err(r) => return r,
     };
+    if typed(q.active.as_deref()) {
+        super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
+    }
     match run_messages::conversation(&state, &c.member.team_id, &run_id, q.after.as_deref()).await {
         Ok(conv) => {
             let v = serde_json::to_value(&conv).unwrap_or_default();

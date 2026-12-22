@@ -15,6 +15,8 @@ pub mod brain;
 mod brain_tests;
 #[cfg(test)]
 mod choices_tests;
+#[cfg(test)]
+mod cloud_notify_e2e;
 pub mod dash;
 pub mod dash_brain;
 pub mod data;

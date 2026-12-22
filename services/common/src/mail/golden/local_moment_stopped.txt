@@ -1,0 +1,14 @@
+From: "Acme CoderHelm" <notifications@notify.coderhelm.com>
+Subject: Acme CoderHelm: SHOP-415 stopped and needs you
+
+SHOP-415 stopped
+
+It ended without a result.
+
+Open the run: https://helm.example.org/runs/detail?id=run-2
+
+--
+CoderHelm emails you only when a run needs you and you haven't seen it, and never more than twice a day.
+Notification choices: https://helm.example.org/settings/notifications/
+Unsubscribe: https://helm.example.org/email/unsubscribe?t=test
+Sent for the self-hosted CoderHelm install at helm.example.org; its links go only there. Questions go to its admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.
