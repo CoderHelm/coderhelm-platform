@@ -6371,6 +6371,12 @@ false,
             // branch of the PR already open there for this ticket.
             let mut repo_branches: Vec<String> = Vec::new();
             for repo_task in &plan_result.repo_tasks {
+                if let Some(b) =
+                    repo_branch_of_run(state, msg, run_id, &repo_task.owner, &repo_task.name).await
+                {
+                    repo_branches.push(b);
+                    continue;
+                }
                 let (b, left) = resolve_run_branch(
                     &github,
                     &repo_task.owner,
@@ -15152,6 +15158,25 @@ pub(crate) async fn load_repo_checkpoint(
     load_checkpoint_at(state, team_id, &repo_checkpoint_key(run_id, owner, repo)).await
 }
 
+/// The branch this run already works on in one of its repositories, whoever
+/// its commits name: what the person's machine wrote is theirs by author,
+/// and the run's own work all the same. `None` in a run's first step there.
+pub(crate) async fn repo_branch_of_run(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    owner: &str,
+    repo: &str,
+) -> Option<String> {
+    if !msg.same_run() {
+        return None;
+    }
+    load_repo_checkpoint(state, &msg.team_id, run_id, owner, repo)
+        .await
+        .map(|(_, branch, _)| branch)
+        .filter(|b| !b.is_empty())
+}
+
 /// The run's checkpoint goes back to its plan (recovery): the next step
 /// starts the pass again from the plan it already has, never planning
 /// again. Its token counts and step marks are kept.
@@ -16093,12 +16118,15 @@ async fn load_cached_plan_files(state: &WorkerState, prefix: &str) -> Option<pla
         }
     }
 
+    let tasks = files.remove("tasks.md").unwrap_or_default();
     Some(plan::PlanResult {
         proposal: files.remove("proposal.md").unwrap_or_default(),
         design: files.remove("design.md").unwrap_or_default(),
-        tasks: files.remove("tasks.md").unwrap_or_default(),
+        // A plan across repositories is one after it is read back too: a
+        // later step that lost them worked in one repository only.
+        repo_tasks: plan::repo_tasks_of(&tasks),
+        tasks,
         spec: files.remove("spec.md").unwrap_or_default(),
-        repo_tasks: vec![],
         fix: read_s3_text(state, &format!("{prefix}/{}", fix_location::FILE))
             .await
             .and_then(|t| serde_json::from_str(&t).ok()),

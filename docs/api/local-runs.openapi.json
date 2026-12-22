@@ -107,7 +107,7 @@
         "tags": [
           "Runner"
         ],
-        "summary": "A new access token, and a new refresh token in place of the one given.\nA refresh token used twice removes the machine.",
+        "summary": "A new access token, and a new refresh token in place of the one given.\nOne already replaced is refused, and removes the machine when it can only\nbe a copy; an unknown one is only refused. The rule is in `signin.rs`.",
         "operationId": "refresh",
         "requestBody": {
           "content": {
@@ -4957,6 +4957,10 @@
           "message": {
             "type": "string",
             "description": "One plain sentence for a person."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why, where the code alone doesn't say ([`REFRESH_REUSED`])."
           }
         }
       },
@@ -12225,7 +12229,8 @@
         "enum": [
           "device_revoked",
           "member_removed",
-          "local_runs_off"
+          "local_runs_off",
+          "sign_in_reused"
         ]
       },
       "WorkKind": {
