@@ -1,0 +1,5 @@
+# zz. `zz_finished_and_person_waits_never_alert`
+
+**What happened:** The stall detector took "open" from the run's status, so a run that ended "completed" on a pull request a person later merged or closed still counted as open. A day on, its page said "No progress on this pull request ... its maintainers were alerted", an error said CoderHelm met a limit it owns, and the ready decision and the review were asked again on a pull request that was gone. A pull request waiting on a person's approval (the repository's rule) got the same error. And a conflict CoderHelm had refused to merge kept saying "CoderHelm merges the base branch in and resolves the conflict", with nobody asked to act.
+
+**The guarantee:** The pull request's own state decides. A merged or closed pull request never stalls, nothing is asked again on it, and the false stall note is taken off its page. A wait on a person is said once on the page with who must act, never alerted and never retried. A refused conflict that still stands says a person resolves it and why, the pull request's person is told once, and the wait is reminded and then handed to the team like any other wait on a person.

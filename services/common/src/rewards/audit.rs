@@ -33,9 +33,9 @@ pub const MIN_JUDGED: u64 = 20;
 pub const WEEKLY_SAMPLE: usize = 10;
 
 /// The judge of work done by the strongest model.
-pub const JUDGE_OF_OPUS: &str = "claude-sonnet-5-5";
+pub const JUDGE_OF_OPUS: &str = "claude-sonnet-5-6";
 /// The judge of work done by any other model.
-pub const JUDGE_OF_OTHERS: &str = "claude-opus-5-5";
+pub const JUDGE_OF_OTHERS: &str = "claude-opus-5-6";
 
 /// The tier a Claude model id belongs to: `opus` (the strongest models),
 /// `sonnet`, `haiku`, or `""` for anything else.
@@ -370,7 +370,7 @@ mod tests {
             outcome_contradicts: contradicts,
             outcome_checked: judge.is_some() || contradicts,
             judge_model: "other-model".into(),
-            worker_model: "claude-sonnet-5-5".into(),
+            worker_model: "claude-sonnet-5-6".into(),
             reason: "reason".into(),
             outcome_stood: false,
             pr: 0,
@@ -380,24 +380,24 @@ mod tests {
 
     #[test]
     fn a_judge_is_a_different_claude_model_than_the_worker() {
-        assert_eq!(judge_model_for("claude-opus-5-5"), "claude-sonnet-5-5");
+        assert_eq!(judge_model_for("claude-opus-5-6"), "claude-sonnet-5-6");
         assert_eq!(
             judge_model_for("us.anthropic.claude-opus-4-8-v1:0"),
-            "claude-sonnet-5-5"
+            "claude-sonnet-5-6"
         );
-        assert_eq!(judge_model_for("claude-sonnet-5-5"), "claude-opus-5-5");
-        assert_eq!(judge_model_for("claude-haiku-4-5"), "claude-opus-5-5");
-        assert_eq!(judge_model_for(""), "claude-opus-5-5");
+        assert_eq!(judge_model_for("claude-sonnet-5-6"), "claude-opus-5-6");
+        assert_eq!(judge_model_for("claude-haiku-4-5"), "claude-opus-5-6");
+        assert_eq!(judge_model_for(""), "claude-opus-5-6");
         for w in [
-            "claude-opus-5-5",
-            "claude-sonnet-5-5",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
             "claude-haiku-4-5",
             "claude-fable-5-1",
         ] {
             assert!(independent(w, judge_model_for(w)), "{w}");
         }
-        assert!(!independent("claude-sonnet-5-5", "claude-sonnet-5-5"));
-        assert!(!independent("claude-sonnet-5-5", "mystery-1"));
+        assert!(!independent("claude-sonnet-5-6", "claude-sonnet-5-6"));
+        assert!(!independent("claude-sonnet-5-6", "mystery-1"));
     }
 
     #[test]

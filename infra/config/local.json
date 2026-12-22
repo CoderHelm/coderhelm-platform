@@ -14,8 +14,8 @@
   "retainData": false,
   "models": {
     "provider": "anthropic",
-    "primary": "claude-opus-5-5",
-    "light": "claude-sonnet-5-5"
+    "primary": "claude-opus-5-6",
+    "light": "claude-sonnet-5-6"
   },
   "email": {
     "from": "noreply@coderhelm.com",

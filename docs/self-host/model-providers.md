@@ -27,16 +27,16 @@ The gateway, streaming, worker and log analyzer functions call Bedrock with thei
 
 **Before you deploy (or switch):** see [Bedrock model access](#bedrock-model-access) below, then pick the inference profile prefix for your region: `us.` for US regions, `eu.` for Europe, `apac.` for Asia Pacific, `global.` for the global profiles, or `""` to call a model in your region directly.
 
-**How model names map to Bedrock ids.** Teams and the config use Anthropic's model names (`claude-opus-5-5`). CoderHelm turns them into Bedrock ids:
+**How model names map to Bedrock ids.** Teams and the config use Anthropic's model names (`claude-opus-5-6`). CoderHelm turns them into Bedrock ids:
 
 - an entry in `models.bedrockModelIds` wins, for example an application inference profile ARN:
   ```json
   "bedrockModelIds": {
-    "claude-opus-5-5": "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"
+    "claude-opus-5-6": "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"
   }
   ```
 - a name that already is a Bedrock id (contains `anthropic.`) is used as it is;
-- otherwise it becomes `<prefix>anthropic.<name>`, so `claude-sonnet-5-5` with `us.` is `us.anthropic.claude-sonnet-5-5`. Models whose Bedrock id carries a date (Claude Haiku 4.5) are mapped to the dated id for you.
+- otherwise it becomes `<prefix>anthropic.<name>`, so `claude-sonnet-5-6` with `us.` is `us.anthropic.claude-sonnet-5-6`. Models whose Bedrock id carries a date (Claude Haiku 4.5) are mapped to the dated id for you.
 
 **What the roles may call:** `bedrock:InvokeModel` (which also covers the Converse API) and `bedrock:InvokeModelWithResponseStream` on Anthropic foundation models and your account's inference profiles, nothing else. Every self-hosted install gets this, even one that starts on Anthropic keys, so you can switch to Bedrock later without a redeploy. The roles never get `aws-marketplace:Subscribe` or the calls that accept a model agreement or submit the use case form.
 
@@ -46,9 +46,13 @@ With Bedrock, the **Settings, AI models** page says the install uses Bedrock and
 
 Before CoderHelm can call a Claude model on Bedrock, someone in your company does three things in the AWS console, once per account. CoderHelm never does them for you: it only links to the page and checks the result.
 
-1. **Model access.** In the Bedrock console of your region, open **Model access** and turn on the Claude models CoderHelm calls (by default Claude Opus 5.5 and Claude Sonnet 5.5).
+1. **Model access.** In the Bedrock console of your region, open **Model access** and turn on the Claude models CoderHelm calls (by default Claude Opus 5.6 and Claude Sonnet 5.6).
 2. **Use case form.** The first time an account asks for an Anthropic model, Bedrock asks for a short description of how you will use it (**Submit use case details** on the same page). A person fills it in; it applies to every Anthropic model in the account.
 3. **Anthropic's terms (AWS Marketplace).** Each Anthropic model is offered through AWS Marketplace. Accepting its terms subscribes your account; this needs a user allowed to subscribe in Marketplace and a valid payment method on the account. It can take a few minutes to finish.
+
+Claude Opus 5.6 also needs **30-day data retention**. Bedrock refuses it ("data retention mode 'default' is not available for this model") until an AWS admin turns on a Bedrock data retention mode that keeps prompts and responses, such as `aws_review`, for the account in your region; the model's card in [AWS's Anthropic model cards](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards-anthropic.html) says how. The setting covers every model in the account and region. CoderHelm never changes it. To keep zero retention, set the Bedrock id for `claude-opus-5-6` to Claude Opus 5.5 (for example `us.anthropic.claude-opus-5-5`) under **Advanced** in **Settings, System, Models**: runs, the update check and every team then call Opus 5.5 in its place.
+
+Each Claude model has its own terms. When a release starts calling a newer model (Claude Opus 5.6 and Claude Sonnet 5.6 replaced 5.5 as the defaults), accept that model's terms before you update: the update check calls each model the release uses and holds the update, naming the model, until it answers. Claude Opus 5.5 and Claude Sonnet 5.5 stay selectable, and a team that saved them keeps them.
 
 Turn on both Claude Opus and Claude Sonnet, not one of them. The independent check of credited results is made by a separate Claude model in a clean context: Opus work is judged by Sonnet, and Sonnet and Haiku work by Opus. If the judge's model is not enabled, the call is refused, nothing is judged, and the Learning board says the check reads from what people and CI did alone. Teams can turn the judge off or set its small daily budget on the board.
 

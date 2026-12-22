@@ -172,6 +172,7 @@ fn a_pull_request_quiet_for_a_day_is_diagnosed_and_retried() {
         "2030-03-01T09:00:00Z",
         "",
         "CoderHelm's review asks for changes",
+        None,
         "2030-03-02T10:00:00Z",
     )
     .unwrap();

@@ -324,6 +324,7 @@ mod tests {
                 link: String::new(),
                 approvals: 0,
                 blocked_why: None,
+                file: String::new(),
             };
             i.insert(common::merge_standing::FIELD.into(), attr_s(&s.to_json()));
         }

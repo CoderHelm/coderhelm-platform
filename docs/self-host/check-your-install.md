@@ -138,7 +138,7 @@ The last result is kept in `.coderhelm/doctor.json`.
 ### Claude
 
 - **Models enabled in Bedrock**\
-  *If it fails:* Model access isn't on for Claude Opus 5.5 or Claude Sonnet 5.5 in the region; each is named.\
+  *If it fails:* Model access isn't on for Claude Opus 5.6 or Claude Sonnet 5.6 in the region; each is named.\
   *Fix:* The Bedrock Model access page for the region.
 - **Claude answers**\
   *If it fails:* A real one-token call fails.\
@@ -282,7 +282,7 @@ For the [install guide](https://docs.coderhelm.com/self-host/install/) to poll f
   *Codes:* `ok`, `needs_app` (wait), `not_installed` (wait), `app_rejected`, `bad_key`, `github_unreachable` (warn)\
   *Fix:* Install the app on your repositories. `app_rejected` and `bad_key`: create a new app with `github-app --force`.
 - **`models`**\
-  *Codes:* `ok`, `use_case_required`, `access_denied`, `subscription_pending` (warn), `marketplace_failed`, `iam_denied`, `not_available`, `unknown`; `anthropic_keys_per_team` (skip)\
+  *Codes:* `ok`, `use_case_required`, `access_denied`, `subscription_pending` (warn), `marketplace_failed`, `retention_required`, `iam_denied`, `not_available`, `unknown`; `anthropic_keys_per_team` (skip)\
   *Fix:* Bedrock: one real one-token call (a pass is kept 10 minutes, a failure 20 seconds). Submit Anthropic's use case form or request access in the Bedrock console for your region, wait for the subscription, fix the payment method, or allow Bedrock model calls. With Anthropic API keys, each team adds its key after signing in.
 - **`email`**\
   *Codes:* never blocking. Through CoderHelm (Settings, Emails): `relay_ok` (pass), `relay_not_registered`, `relay_unreachable`, `relay_unverified`, `relay_paused` (warn). Through the install's own SES: `ok` (pass), `not_configured` (no `email.from`), `identity_missing`, `identity_unreadable`, `identity_unverified`, `dkim_pending`, `sandbox`, `account_unreadable` (warn). Never `unknown`: each way it can't be sure has its own code.\

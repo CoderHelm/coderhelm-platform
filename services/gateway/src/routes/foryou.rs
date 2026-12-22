@@ -2629,7 +2629,7 @@ pub async fn get_stuck(
         // quick); past that the page gets nothing yet and looks again.
         None => {
             let (st, cl) = (state.clone(), claims.clone());
-            let job = tokio::spawn(async move { make_stuck(&st, &cl, fresh).await });
+            let job = crate::behind::start_for(async move { make_stuck(&st, &cl, fresh).await });
             match tokio::time::timeout(STUCK_COLD_WAIT, job).await {
                 Ok(Ok(rows)) => (rows, t, false, "ok", ""),
                 _ => (Vec::new(), t, true, "ok", ""),

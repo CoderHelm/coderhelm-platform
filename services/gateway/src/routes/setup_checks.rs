@@ -706,7 +706,7 @@ pub fn model(bedrock: bool, region: &str, model_id: &str, probe: &ModelProbe) ->
                 detail,
                 "Every run calls this model; none can start until Bedrock allows it.",
                 Fix::text(format!(
-                    "Open Model access in the Bedrock console for {region} and enable the Anthropic models (Claude Opus 5.5 and Claude Sonnet 5.5), then check again."
+                    "Open Model access in the Bedrock console for {region} and enable the Anthropic models (Claude Opus 5.6 and Claude Sonnet 5.6), then check again."
                 ))
                 .url(bedrock_access_url(region)),
             )
@@ -1979,7 +1979,7 @@ async fn team_model(state: &AppState, team_id: &str) -> (Option<String>, String)
     };
     (
         get("api_key"),
-        get("primary_model").unwrap_or_else(|| "claude-sonnet-5-5".to_string()),
+        get("primary_model").unwrap_or_else(|| "claude-sonnet-5-6".to_string()),
     )
 }
 
@@ -2792,7 +2792,7 @@ async fn public_models_now(state: &AppState) -> PublicCheck {
     }
     // Metered like any call, on the install's own setup meter (no team yet).
     let meter = crate::model_call::chat_meter(state, "SETUP");
-    let p = crate::model_call::probe(&state.http, "", &meter, "claude-sonnet-5-5").await;
+    let p = crate::model_call::probe(&state.http, "", &meter, "claude-sonnet-5-6").await;
     *MODEL_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), p.clone()));
     public_models(true, Some(&p))
 }
@@ -3288,10 +3288,10 @@ mod tests {
     #[test]
     fn model_outcomes() {
         assert_eq!(
-            model(false, "us-east-1", "claude-sonnet-5-5", &ModelProbe::Ok).status,
+            model(false, "us-east-1", "claude-sonnet-5-6", &ModelProbe::Ok).status,
             Status::Pass
         );
-        let nokey = model(false, "us-east-1", "claude-sonnet-5-5", &ModelProbe::NoKey);
+        let nokey = model(false, "us-east-1", "claude-sonnet-5-6", &ModelProbe::NoKey);
         assert_eq!(nokey.status, Status::Fail);
         assert_eq!(nokey.fix.unwrap().href.unwrap(), "/settings/models");
         assert!(model(
@@ -3305,7 +3305,7 @@ mod tests {
         let bedrock = model(
             true,
             "eu-west-1",
-            "eu.anthropic.claude-sonnet-5-5",
+            "eu.anthropic.claude-sonnet-5-6",
             &ModelProbe::Refused(
                 403,
                 "AccessDeniedException: You don't have access to the model".into(),
@@ -3315,7 +3315,7 @@ mod tests {
         assert!(bedrock.detail.contains("model access isn't enabled"));
         let f = bedrock.fix.unwrap();
         assert!(f.url.unwrap().ends_with("region=eu-west-1#/modelaccess"));
-        assert!(f.text.contains("Claude Sonnet 5.5"));
+        assert!(f.text.contains("Claude Sonnet 5.6"));
         assert_eq!(
             model(
                 false,
@@ -3382,17 +3382,17 @@ mod tests {
             "model_check": {
                 "version": "v1.3.0", "ok": false,
                 "results": [
-                    {"model": "claude-opus-5-5", "status": "pass", "code": "ok"},
-                    {"model": "claude-sonnet-5-5", "status": "fail", "code": "marketplace_failed", "required": true,
-                     "detail": "Bedrock refused us.anthropic.claude-sonnet-5-5: Anthropic's terms for this model haven't been accepted in AWS Marketplace.",
-                     "fix": "Have someone allowed to subscribe in AWS Marketplace accept the terms for claude-sonnet-5-5 on the Bedrock console's Model access page, then check again.",
+                    {"model": "claude-opus-5-6", "status": "pass", "code": "ok"},
+                    {"model": "claude-sonnet-5-6", "status": "fail", "code": "marketplace_failed", "required": true,
+                     "detail": "Bedrock refused us.anthropic.claude-sonnet-5-6: Anthropic's terms for this model haven't been accepted in AWS Marketplace.",
+                     "fix": "Have someone allowed to subscribe in AWS Marketplace accept the terms for claude-sonnet-5-6 on the Bedrock console's Model access page, then check again.",
                      "url": "https://console.aws.amazon.com/bedrock/home?region=us-east-1#/modelaccess"},
                 ],
             },
         });
         let b = preflight(&[], Some(&status));
         assert_eq!(b.len(), 1);
-        assert_eq!(b[0].key, "model:claude-sonnet-5-5");
+        assert_eq!(b[0].key, "model:claude-sonnet-5-6");
         assert_eq!(b[0].severity, "block");
         assert!(b[0]
             .detail
@@ -3402,7 +3402,7 @@ mod tests {
         let c = update_models(Some(&status)).unwrap();
         assert_eq!(c.status, Status::Fail);
         assert!(c.detail.contains("Update to v1.3.0 needs your action"));
-        assert!(c.why.contains("claude-sonnet-5-5"));
+        assert!(c.why.contains("claude-sonnet-5-6"));
         assert_eq!(preflight(&[c], Some(&status)).len(), 1);
         // Passed, or never run.
         let ok = json!({"model_check": {"version": "v1.3.0", "ok": true, "results": []}});
@@ -3412,7 +3412,7 @@ mod tests {
         // updater's note, and no blocker.
         let skipped = json!({"model_check": {"version": "v1.3.0", "ok": true,
             "note": "No key to check the models with yet, so nothing holds the update.",
-            "results": [{"model": "claude-sonnet-5-5", "status": "skip", "code": "no_key"}]}});
+            "results": [{"model": "claude-sonnet-5-6", "status": "skip", "code": "no_key"}]}});
         let c = update_models(Some(&skipped)).unwrap();
         assert_eq!(c.status, Status::Skip);
         assert!(c.detail.contains("nothing holds the update"));
@@ -3420,7 +3420,7 @@ mod tests {
             .iter()
             .all(|b| !b.key.starts_with("model")));
         // A team without a key doesn't hold the install's update.
-        let nokey = model(false, "us-east-1", "claude-sonnet-5-5", &ModelProbe::NoKey);
+        let nokey = model(false, "us-east-1", "claude-sonnet-5-6", &ModelProbe::NoKey);
         assert!(preflight(&[nokey], Some(&skipped))
             .iter()
             .all(|b| b.key != "model"));

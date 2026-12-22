@@ -502,10 +502,11 @@ async fn hold_followup(
     }
 }
 
-/// Starts the team's sprint read in the background.
+/// Starts the team's sprint read behind the webhook's answer, inside its
+/// request (`behind`).
 fn read_team_sprint_again(state: &Arc<AppState>, team_id: &str) {
     let (state, team) = (state.clone(), team_id.to_string());
-    tokio::spawn(async move { super::team_jira::refresh_after_event(&state, &team).await });
+    crate::behind::start(async move { super::team_jira::refresh_after_event(&state, &team).await });
 }
 
 /// Shared payload processing for both token-based and Forge webhook paths.

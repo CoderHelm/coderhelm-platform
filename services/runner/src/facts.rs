@@ -40,6 +40,8 @@ pub struct Seen {
     pub ssh_locked: bool,
     /// The person's own git signs commits.
     pub gpgsign: bool,
+    /// The app that signs them, when git names one ("1Password").
+    pub signing_app: String,
     /// The machine is kept awake while runs go.
     pub keep_awake: bool,
 }
@@ -74,12 +76,35 @@ pub fn notes(s: &Seen) -> Vec<MachineNote> {
         v.push(MachineNote::new(K::SshPassphrase, ""));
     }
     if s.gpgsign {
-        v.push(MachineNote::new(K::CommitsUnsigned, ""));
+        v.push(MachineNote::new(K::CommitsUnsigned, &s.signing_app));
     }
     if s.keep_awake {
         v.push(MachineNote::new(K::KeptAwake, ""));
     }
     v
+}
+
+#[cfg(test)]
+mod signing_tests {
+    use super::*;
+
+    #[test]
+    fn the_signing_app_is_named_from_gits_program_never_as_a_path() {
+        assert_eq!(
+            signing_app("/Applications/1Password.app/Contents/MacOS/op-ssh-sign"),
+            "1Password"
+        );
+        assert_eq!(signing_app("/opt/homebrew/bin/gpg"), "GPG");
+        assert_eq!(signing_app("/usr/local/bin/my-signer"), "");
+        let s = Seen {
+            gpgsign: true,
+            signing_app: "1Password".into(),
+            ..Default::default()
+        };
+        let n = notes(&s);
+        assert_eq!(n[0].kind, K::CommitsUnsigned);
+        assert_eq!(n[0].detail, "1Password");
+    }
 }
 
 /// A proxy URL as `host:port`, without its scheme, credentials or path.
@@ -180,6 +205,21 @@ pub fn login_item_from(a: Result<unknown::Answer, String>) -> (bool, Option<Stri
     }
 }
 
+/// The signing app git's `gpg.ssh.program` or `gpg.program` names, as a
+/// person knows it; empty when it isn't one we know (never a path).
+pub fn signing_app(program: &str) -> String {
+    let p = program.to_ascii_lowercase();
+    if p.contains("1password") || p.contains("op-ssh-sign") {
+        "1Password".into()
+    } else if p.contains("secretive") {
+        "Secretive".into()
+    } else if p.contains("gpg") {
+        "GPG".into()
+    } else {
+        String::new()
+    }
+}
+
 /// `git config --global --get commit.gpgsign`: exit 1 is "not set"; any
 /// other failure is "couldn't check".
 pub fn gpgsign_from(a: Result<unknown::Answer, String>) -> (bool, Option<String>) {
@@ -218,6 +258,23 @@ pub fn gather(cfg: &home::Config, auth: AuthKind, keep_awake: bool) -> Seen {
         &["config", "--global", "--get", "commit.gpgsign"],
     ));
     unknown::set(Check::GitSigning, "", why.as_deref());
+    let program = |key: &str| {
+        unknown::probe_args("git", &["config", "--global", "--get", key])
+            .ok()
+            .filter(|a| a.ok())
+            .map(|a| a.stdout.trim().to_string())
+            .unwrap_or_default()
+    };
+    let signing_app = if gpgsign {
+        let ssh = signing_app(&program("gpg.ssh.program"));
+        if ssh.is_empty() {
+            signing_app(&program("gpg.program"))
+        } else {
+            ssh
+        }
+    } else {
+        String::new()
+    };
     Seen {
         mac,
         env_proxy: env_any(&["HTTPS_PROXY", "https_proxy"]),
@@ -235,6 +292,7 @@ pub fn gather(cfg: &home::Config, auth: AuthKind, keep_awake: bool) -> Seen {
         privacy_folder: privacy_folder(&home::root(), &user_home),
         ssh_locked: ssh_locked(&user_home),
         gpgsign,
+        signing_app,
         keep_awake: keep_awake && crate::awake::keep_awake_command(1).is_some(),
     }
 }

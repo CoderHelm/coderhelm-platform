@@ -1,0 +1,8 @@
+{
+  "name": "fixture-shop",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "dev": "node server.mjs"
+  }
+}

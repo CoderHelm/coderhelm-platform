@@ -160,6 +160,8 @@ impl Marks {
     pub const FINDINGS: &'static str = "watch_findings_head";
     pub const DEPLOY: &'static str = "watch_deploy_sha";
     pub const LIMIT: &'static str = "watch_limit_at";
+    /// The head whose refused conflict a person was told of, once.
+    pub const CONFLICT_TOLD: &'static str = "watch_conflict_told";
 
     pub fn of_item(item: &HashMap<String, AttributeValue>) -> Marks {
         let s = |k: &str| {
@@ -340,6 +342,21 @@ pub fn preview_due(stored: &str, head: &str, fresh: bool, now: &str) -> bool {
     }
 }
 
+/// Whether the head's UI proof is still to be made: its preview reading is
+/// settled on this head with a visible surface, and no UI proof of this
+/// head is kept (`common::ui_proof::due`).
+pub fn ui_proof_due(stored: &str, preview: &str, head: &str) -> bool {
+    let Some(pv) = common::preview::State::from_json(preview).filter(|p| p.head == head) else {
+        return false;
+    };
+    common::ui_proof::due(
+        stored,
+        head,
+        !pv.pending(),
+        pv.stage != common::preview::Stage::NotNeeded,
+    )
+}
+
 /// Whether the proof the run's own review asks for is owed on the head: the
 /// review asks for changes on this very head, its findings already had their
 /// fix round here (so nothing else picks them up), and one of them is a
@@ -415,6 +432,8 @@ pub struct Candidate {
     pub updated_at: String,
     /// The head's preview as last recorded (`preview_state`), "" when none.
     pub preview: String,
+    /// The head's UI proof as last recorded (`ui_proof`), "" when none.
+    pub ui_proof: String,
     /// Why the pull request is still a draft, as recorded (`draft_hold`).
     pub hold: Option<common::draft_hold::DraftHold>,
     /// The repository's checks passed on the head (`ci_last`).
@@ -433,6 +452,9 @@ pub struct Candidate {
     /// The merges of the pull request CoderHelm refused for good, each
     /// with the three versions it was about (`merge3::Refusals`).
     pub refused: super::merge3::Refusals,
+    /// The person the run's pull request is for: who started the run, when
+    /// the record says ("" otherwise).
+    pub person: String,
 }
 
 impl Candidate {
@@ -491,6 +513,7 @@ pub fn candidate_of(item: &HashMap<String, AttributeValue>) -> Option<Candidate>
         writer: s(DESCRIPTION_WRITER),
         updated_at: s("updated_at"),
         preview: s(common::preview::FIELD),
+        ui_proof: s(common::ui_proof::FIELD),
         hold: common::draft_hold::DraftHold::of_item(item),
         checks_passed: s("ci_last") == "passed",
         draft_held: item.contains_key(common::draft_hold::FIELD),
@@ -498,6 +521,11 @@ pub fn candidate_of(item: &HashMap<String, AttributeValue>) -> Option<Candidate>
         proof_plan: s(common::e2e::proof_routes::FIELD),
         plan: super::plan_continue::of_item(item),
         refused: super::merge3::Refusals::parse(&s(super::merge3::REFUSED_FIELD)),
+        person: ["started_by_login", "requested_by", "created_by"]
+            .iter()
+            .map(|k| s(k))
+            .find(|v| !v.is_empty())
+            .unwrap_or_default(),
     };
     (pr > 0 && c.installation_id > 0 && !c.team_id.is_empty() && !c.run_id.is_empty()).then_some(c)
 }
@@ -558,14 +586,16 @@ pub fn catch_up_picks(all: Vec<Candidate>, per_team: usize, max: usize) -> Vec<C
 }
 
 /// Names of checks failing in a listing (the newest run of each name).
-fn failing_names(listing: &serde_json::Value) -> (Vec<String>, bool) {
+pub(crate) fn failing_names(listing: &serde_json::Value) -> (Vec<String>, bool) {
     let checks = super::reviewer_guide::checks_of(listing);
     let running = checks
         .iter()
         .any(|c| c.state == super::reviewer_guide::State::Running);
+    // CoderHelm's own checks (its review, its UI proof) are never CI to fix.
     let failing = checks
         .into_iter()
         .filter(|c| c.state == super::reviewer_guide::State::Failed)
+        .filter(|c| !super::is_own_login(&c.name))
         .map(|c| c.name)
         .collect();
     (failing, running)
@@ -769,6 +799,75 @@ pub fn is_working(act: &Act, performed: Performed, status: &str) -> bool {
     started || common::run_status::IN_FLIGHT.contains(&status)
 }
 
+/// The conflict CoderHelm refused to resolve that still holds the pull
+/// request, for its standing: the pull request conflicts, nothing of
+/// CoderHelm's is working on it, and the refusal stands. It stands when this
+/// look found the refused files unchanged on the moved base (`stands_now`),
+/// or when a conflict round already took this very base (its mark) and the
+/// refusal it kept was made at this head. A branch that moved since is a
+/// new conflict: CoderHelm tries it again. Pure.
+pub fn conflict_refusal(
+    seen: &Seen,
+    marks: &Marks,
+    refused: &super::merge3::Refusals,
+    stands_now: bool,
+    working: bool,
+) -> Option<merge_standing::ConflictRefused> {
+    if !seen.open || seen.merged || !seen.conflict || working || seen.head.is_empty() {
+        return None;
+    }
+    let taken = !seen.base_sha.is_empty() && marks.conflict_base == seen.base_sha;
+    if !stands_now && !taken {
+        return None;
+    }
+    refused
+        .files
+        .iter()
+        .rev()
+        .find(|f| f.head == seen.head)
+        .map(|f| merge_standing::ConflictRefused {
+            path: f.path.clone(),
+            why: f.why.clone(),
+        })
+}
+
+/// What tells the pull request's person of a refused conflict, once per
+/// head: `None` when the round's own question already asked them (a
+/// contested hunk, shown with both versions on the pull request), else the
+/// note. Pure.
+pub fn conflict_note(
+    standing: &Standing,
+    refused: &super::merge3::Refusals,
+    head: &str,
+    person: &str,
+) -> Option<String> {
+    if standing.code != "conflict_refused" {
+        return None;
+    }
+    let asked = refused
+        .files
+        .iter()
+        .any(|f| f.head == head && f.contested.is_some());
+    if asked {
+        return None;
+    }
+    let who = if person.is_empty() || person.contains("[bot]") {
+        String::new()
+    } else {
+        format!("@{person}, ")
+    };
+    let ask = standing
+        .person_only()
+        .map(|p| p.line())
+        .unwrap_or_else(|| "Needs a person to resolve the conflict on the branch".into());
+    Some(format!(
+        "{who}{} {}. {}",
+        standing.text,
+        ask.trim_end_matches('.'),
+        standing.next
+    ))
+}
+
 /// The listed findings of a run that ended become review notes on the pull
 /// request, and the draft is decided again (`ready::settle`), which marks it
 /// ready when nothing a person must decide holds it.
@@ -931,6 +1030,9 @@ async fn perform(
 /// sandbox build for minutes, and a sweep looks at many pull requests.
 static CAPTURING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Runs at most one UI proof per process at a time, for the same reason.
+static UI_PROVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Moves the head's preview on: starts its checks, reads them, captures
 /// the pages once it is up. When what the description or the ready
 /// decision reads changed, the description is rebuilt and the ready
@@ -985,6 +1087,36 @@ async fn preview(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> P
                 )
                 .await;
                 info!(run_id = %c.run_id, pr = c.pr, items = items.len(), queued = ?matches!(queued, super::resume::OwnRound::Fixing), "PR watch: the two-way proof and the criteria trace sent work back to the coder");
+            }
+        }
+    }
+    // The UI proof of the head (`ui_proof`), once its preview reading is
+    // settled: scenarios per criterion on the head and the base, its check
+    // on the head, and what fails on the head back to the coder with the
+    // head's frames.
+    if !st.pending() && !UI_PROVING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        let (ui, fresh) = super::ui_proof::prove(state, github, p, &st, &pr).await;
+        UI_PROVING.store(false, std::sync::atomic::Ordering::SeqCst);
+        if let (Some(ui), true) = (ui, fresh) {
+            proved = true;
+            super::description::rebuild_run(
+                state, github, &c.team_id, &c.run_id, &c.owner, &c.repo, c.pr,
+            )
+            .await;
+            let app = common::public_urls::app_url(&state.config.stage);
+            let run_url = if app.is_empty() {
+                String::new()
+            } else {
+                format!("{app}/runs/detail?id={}", c.run_id)
+            };
+            super::ui_proof::check(github, &c.owner, &c.repo, &ui, &run_url).await;
+            let items = common::ui_proof::present::coder_items(&ui);
+            if !items.is_empty() {
+                let queued = super::resume::queue_own_review_round(
+                    state, github, &c.team_id, &c.run_id, &ui.head, &items,
+                )
+                .await;
+                info!(run_id = %c.run_id, pr = c.pr, items = items.len(), queued = ?matches!(queued, super::resume::OwnRound::Fixing), "PR watch: the UI proof sent work back to the coder with the head's frames");
             }
         }
     }
@@ -1144,6 +1276,8 @@ async fn standing(
     working: bool,
     // The approval the last look read, when nothing changed since.
     known_approval: Option<bool>,
+    // The conflict CoderHelm refused that still holds the pull request.
+    conflict_refused: Option<merge_standing::ConflictRefused>,
 ) -> (Standing, bool) {
     let cfg =
         super::review_actions::OnApproveConfig::load(state, &c.team_id, &c.owner, &c.repo).await;
@@ -1220,6 +1354,7 @@ async fn standing(
             failing: seen.failing.clone(),
             checks_running: seen.checks_running,
             conflict: seen.conflict,
+            conflict_refused,
             auto_merge: cfg.auto_merge,
             require_human_approval: cfg.require_human_approval,
             human_approved,
@@ -1348,13 +1483,14 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
             &chrono::Utc::now().to_rfc3339(),
         ) || common::preview::State::from_json(&c.preview).is_some_and(|st| {
             st.head == seen.head && super::preview::unread_failure(&st, &seen.failing)
-        }));
+        }) || ui_proof_due(&c.ui_proof, &c.preview, &seen.head));
     let mut act = resume_after_limit(&c.status, &seen, &c.marks, &c.limit_ended)
         .unwrap_or_else(|| decide_all(&c.status, &seen, &c.marks));
     if act == Act::Nothing && proof_due(&c.status, &seen, &c.marks, &c.owed_proofs, &c.proof_plan) {
         act = Act::ProveOwed;
     }
     let mut performed = Performed::NotStarted;
+    let mut stands_now = false;
     if matches!(act, Act::Preview | Act::ProveOwed) {
         performed = perform(state, github, c, &seen, &act).await;
     } else if let Some((field, value)) = act.claim(&seen) {
@@ -1366,6 +1502,7 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
             // is asked.
             info!(run_id = %c.run_id, pr = c.pr, "PR watch: the base moved under a conflict CoderHelm already refused, the refused files unchanged; no round is started");
             act = Act::Nothing;
+            stands_now = true;
         } else {
             performed = perform(state, github, c, &seen, &act).await;
             if performed == Performed::NotStarted {
@@ -1394,6 +1531,7 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
     if kept.is_none() {
         github.record_validators();
     }
+    let refusal = conflict_refusal(&seen, &c.marks, &c.refused, stands_now, working);
     let (s, human_approved) = standing(
         state,
         github,
@@ -1401,8 +1539,26 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
         &seen,
         working,
         kept.as_ref().map(|p| p.human_approved),
+        refusal,
     )
     .await;
+    // A refused conflict waits on a person: they are told once per head.
+    if let Some(note) = conflict_note(&s, &c.refused, &seen.head, &c.person) {
+        if claim(state, c, Marks::CONFLICT_TOLD, &seen.head).await {
+            if let Err(e) = super::conversation::github(
+                github,
+                &c.owner,
+                &c.repo,
+                c.pr,
+                common::conversation::Say::note("conflict-person", note),
+            )
+            .await
+            {
+                warn!(run_id = %c.run_id, error = %e, "PR watch: could not tell the person of the refused conflict");
+                release(state, c, Marks::CONFLICT_TOLD, &seen.head).await;
+            }
+        }
+    }
     let open = seen.open;
     let probe = match kept {
         // Unchanged: the probe stands as it is.

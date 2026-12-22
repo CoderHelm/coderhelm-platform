@@ -321,28 +321,15 @@ pub async fn on_github_event(state: &AppState, team: &str, event_type: &str) {
     }
 }
 
-/// Runs `work` in the background unless the same `key` is already running
-/// (one refresh at a time per kept read, on this instance). Returns whether
-/// it started.
+/// Renews a kept read behind the request unless the same `key` is already
+/// running on this instance (`behind::start_once`): it runs alongside the
+/// route and finishes inside the request, never frozen after the answer.
+/// Returns whether it started.
 pub fn spawn_once<F>(key: String, work: F) -> bool
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    static RUNNING: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
-        std::sync::LazyLock::new(Default::default);
-    let started = RUNNING
-        .lock()
-        .map(|mut r| r.insert(key.clone()))
-        .unwrap_or(false);
-    if started {
-        tokio::spawn(async move {
-            work.await;
-            if let Ok(mut r) = RUNNING.lock() {
-                r.remove(&key);
-            }
-        });
-    }
-    started
+    crate::behind::start_once(key, work)
 }
 
 /// A Jira event: the sprint and the tickets moved. What was kept is marked;

@@ -15,9 +15,15 @@ test("models.json lists the code's models with a Bedrock id for every prefix", (
   for (const model of m.calls) {
     assert.equal(m.anthropic[model], model);
     assert.deepEqual(Object.keys(m.bedrock[model]), PREFIXES);
-    assert.equal(m.bedrock[model]["eu."], `eu.anthropic.${model}`);
-    assert.equal(m.bedrock[model][""], `anthropic.${model}`);
+    assert.equal(m.bedrock[model]["us."], `us.anthropic.${model}`);
+    assert.equal(m.bedrock[model]["global."], `global.anthropic.${model}`);
   }
+  // Opus 5.6 is on Bedrock under us. and global. only: elsewhere the release
+  // check tests the model the install will call in its place.
+  assert.equal(m.bedrock["claude-opus-5-6"]["eu."], "eu.anthropic.claude-opus-5-5");
+  assert.equal(m.bedrock["claude-sonnet-5-6"]["apac."], "apac.anthropic.claude-sonnet-5-5");
+  assert.equal(m.bedrock["claude-sonnet-5-6"][""], "anthropic.claude-sonnet-5-5");
+  assert.equal(m.bedrock["claude-opus-5-5"]["eu."], "eu.anthropic.claude-opus-5-5");
   // A model whose Bedrock id carries a date gets it.
   assert.equal(m.bedrock["claude-haiku-4-5"]["us."], "us.anthropic.claude-haiku-4-5-20251001-v1:0");
 });

@@ -15,6 +15,7 @@ mod auth;
 mod authorizer;
 mod bases;
 mod bedrock_setup;
+mod behind;
 mod clients;
 #[cfg(test)]
 mod fake_aws;

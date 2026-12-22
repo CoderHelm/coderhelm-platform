@@ -568,7 +568,9 @@ pub enum MachineNoteKind {
     PrivacyFolder,
     /// Git over SSH may ask for a key's passphrase.
     SshPassphrase,
-    /// The person signs their own commits; run commits aren't signed.
+    /// The person signs their own commits (`detail`: the signing app, such
+    /// as 1Password, when git names it). Runs never use their key; the
+    /// commits CoderHelm pushes are signed by GitHub.
     CommitsUnsigned,
     /// The Mac stays awake while a run goes (on power).
     KeptAwake,
@@ -588,10 +590,30 @@ impl MachineNote {
         }
     }
 
-    /// The note with its words, for the dashboard.
-    pub fn said(mut self) -> MachineNote {
+    /// The note with its words, for the dashboard, with the policy's
+    /// default stall limit.
+    pub fn said(self) -> MachineNote {
+        self.said_for(15)
+    }
+
+    /// The note with its words, for the dashboard: `stall_minutes` is how
+    /// long a run that hears nothing waits before it stops (the team's
+    /// `stall_minutes`).
+    pub fn said_for(mut self, stall_minutes: u32) -> MachineNote {
         use MachineNoteKind as K;
         let d = self.detail.clone();
+        let keychain_fix = format!(
+            "If it asks, choose Always Allow. A run waits for that answer; after {} without one it stops and CoderHelm's cloud carries on.",
+            minutes(stall_minutes)
+        );
+        let signing_fix = format!(
+            "Runs never use your own signing key, so {} never holds one up.",
+            match d.as_str() {
+                "" => "your signing app",
+                "1Password" => "1Password or Touch ID",
+                app => app,
+            }
+        );
         let (line, fix, warn): (String, &str, bool) = match self.kind {
             K::ProxyNotSetUp => (
                 format!("Your shell uses an HTTPS proxy{} that CoderHelm wasn't given.", at(&d)),
@@ -619,9 +641,9 @@ impl MachineNote {
                 true,
             ),
             K::KeychainDialog => (
-                "Claude's sign-in for runs is in your login keychain.".into(),
-                "If macOS asks whether claude may use it, choose Always Allow. A run that meets that dialog waits, then stops at the stall limit.",
-                false,
+                "macOS may ask whether claude can use your login keychain, where Claude's sign-in for runs is kept.".into(),
+                &keychain_fix,
+                true,
             ),
             K::PrivacyFolder => (
                 format!("Runs read files from your {} folder, which macOS guards.", if d.is_empty() { "Documents" } else { d.as_str() }),
@@ -634,8 +656,8 @@ impl MachineNote {
                 false,
             ),
             K::CommitsUnsigned => (
-                "You sign your own commits; commits a run makes aren't signed.".into(),
-                "Nothing to do: a run never waits for Touch ID or a signing app. CoderHelm signs what it pushes as itself.",
+                "Commits CoderHelm pushes are signed and show Verified on GitHub.".into(),
+                &signing_fix,
                 false,
             ),
             K::KeptAwake => (
@@ -653,6 +675,15 @@ impl MachineNote {
         self.fix = fix.into();
         self.warn = warn;
         self
+    }
+}
+
+/// "10 minutes", "1 minute".
+fn minutes(n: u32) -> String {
+    if n == 1 {
+        "1 minute".into()
+    } else {
+        format!("{n} minutes")
     }
 }
 
@@ -1431,5 +1462,43 @@ mod defaults_tests {
         assert!(!back.accept_voyage_items);
         assert!(!back.my_db_on("dev_mac"));
         assert!(back.my_db_on("dev_other"));
+    }
+}
+
+#[cfg(test)]
+mod machine_note_words {
+    use super::*;
+
+    #[test]
+    fn signing_says_pushed_commits_are_verified_and_names_the_app() {
+        let n = MachineNote::new(MachineNoteKind::CommitsUnsigned, "1Password").said();
+        assert_eq!(
+            n.line,
+            "Commits CoderHelm pushes are signed and show Verified on GitHub."
+        );
+        assert_eq!(
+            n.fix,
+            "Runs never use your own signing key, so 1Password or Touch ID never holds one up."
+        );
+        assert!(!n.warn);
+        let n = MachineNote::new(MachineNoteKind::CommitsUnsigned, "").said();
+        assert_eq!(
+            n.fix,
+            "Runs never use your own signing key, so your signing app never holds one up."
+        );
+    }
+
+    #[test]
+    fn the_keychain_dialog_says_the_real_wait_and_can_stop_a_run() {
+        let n = MachineNote::new(MachineNoteKind::KeychainDialog, "").said_for(10);
+        assert!(n.warn);
+        assert!(
+            n.fix.contains("after 10 minutes without one it stops"),
+            "{}",
+            n.fix
+        );
+        assert!(!n.fix.contains("stall limit"));
+        // Staying awake never stops a run.
+        assert!(!MachineNote::new(MachineNoteKind::KeptAwake, "").said().warn);
     }
 }

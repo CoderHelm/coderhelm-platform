@@ -3688,7 +3688,7 @@ pub async fn plan_chat(
                 .or_else(|| item.get("primary_model").and_then(|v| v.as_s().ok()))
         })
         .cloned()
-        .unwrap_or_else(|| "claude-sonnet-5-5".to_string());
+        .unwrap_or_else(|| "claude-sonnet-5-6".to_string());
 
     // Agentic loop — up to 5 tool-use turns for plan chat (gateway has 30s timeout)
     let max_turns = 5;
@@ -4412,7 +4412,7 @@ pub async fn plan_chat_stream(
                 .or_else(|| item.get("primary_model").and_then(|v| v.as_s().ok()))
         })
         .cloned()
-        .unwrap_or_else(|| "claude-sonnet-5-5".to_string());
+        .unwrap_or_else(|| "claude-sonnet-5-6".to_string());
 
     // Move everything into the streaming task
     let team_id = claims.team_id.clone();

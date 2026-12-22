@@ -14,9 +14,21 @@ export const SOURCE = fileURLToPath(new URL("../../services/common/release_model
 /** The inference profile prefixes a release lists ids for ("" is in-region). */
 export const PREFIXES = ["us.", "eu.", "apac.", "global.", ""];
 
+/**
+ * The model a Bedrock install on `prefix` calls for `model`: the model, or its
+ * stand in where Bedrock doesn't offer it under that prefix
+ * (services/common/src/model_ids.rs, bedrock_model_for_prefix).
+ */
+export function bedrockModelFor(model, prefix, source) {
+  const only = source.bedrock_prefixes?.[model];
+  const standIn = source.bedrock_stand_ins?.[model];
+  return only && standIn && !only.includes(prefix) ? standIn : model;
+}
+
 /** The Bedrock id for a model name (services/common/src/model_provider.rs, map_model_id). */
-export function bedrockId(model, prefix, names) {
-  return `${prefix}anthropic.${names[model] ?? model}`;
+export function bedrockId(model, prefix, names, source = {}) {
+  const m = bedrockModelFor(model, prefix, source);
+  return `${prefix}anthropic.${names[m] ?? m}`;
 }
 
 /** models.json for a release, from the code's manifest. */
@@ -33,7 +45,7 @@ export function releaseModels(source, version) {
     calls: source.calls,
     selectable: source.selectable ?? [],
     anthropic: Object.fromEntries(models.map((m) => [m, m])),
-    bedrock: Object.fromEntries(models.map((m) => [m, Object.fromEntries(PREFIXES.map((p) => [p, bedrockId(m, p, names)]))])),
+    bedrock: Object.fromEntries(models.map((m) => [m, Object.fromEntries(PREFIXES.map((p) => [p, bedrockId(m, p, names, source)]))])),
   };
 }
 

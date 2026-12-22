@@ -515,7 +515,7 @@ mod tests {
 
     #[test]
     fn a_request_is_read_and_checked() {
-        let s = requested(&json!({"provider": "bedrock", "inference_prefix": " apac. ", "model_ids": {"claude-opus-5-5": "arn:aws:bedrock:ap-southeast-2:111122223333:application-inference-profile/x", "claude-sonnet-5-5": ""}})).unwrap();
+        let s = requested(&json!({"provider": "bedrock", "inference_prefix": " apac. ", "model_ids": {"claude-opus-5-6": "arn:aws:bedrock:ap-southeast-2:111122223333:application-inference-profile/x", "claude-sonnet-5-6": ""}})).unwrap();
         assert_eq!(s.inference_prefix, "apac.");
         assert_eq!(s.model_ids.len(), 1);
         assert!(requested(&json!({"provider": "openai"})).is_err());
@@ -525,7 +525,7 @@ mod tests {
                 .contains("prefix")
         );
         assert!(requested(
-            &json!({"provider": "bedrock", "model_ids": {"claude-opus-5-5": "gpt"}})
+            &json!({"provider": "bedrock", "model_ids": {"claude-opus-5-6": "gpt"}})
         )
         .is_err());
         // Keys: no Bedrock fields kept.
@@ -539,7 +539,14 @@ mod tests {
         let t = targets(&bedrock_eu());
         let models: Vec<&str> = t.iter().map(|(m, _)| m.as_str()).collect();
         assert_eq!(models, common::model_ids::release_calls());
-        assert!(t.iter().all(|(m, id)| id == &format!("eu.anthropic.{m}")));
+        // Opus 5.6 and Sonnet 5.6 aren't offered under eu.: the install
+        // calls (and so checks) Opus 5.5 and Sonnet 5.5 in their place.
+        assert!(t.iter().all(|(m, id)| id
+            == &format!(
+                "eu.anthropic.{}",
+                common::model_ids::bedrock_model_for_prefix(m, "eu.")
+            )));
+        assert!(t.iter().any(|(_, id)| id == "eu.anthropic.claude-opus-5-5"));
     }
 
     #[tokio::test]
@@ -578,7 +585,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(code, StatusCode::CONFLICT);
-        assert!(body["error"].as_str().unwrap().contains("claude-opus-5-5"));
+        assert!(body["error"].as_str().unwrap().contains("claude-opus-5-6"));
         let bad = body["results"]
             .as_array()
             .unwrap()
@@ -667,7 +674,7 @@ mod tests {
         );
         b.inference_prefix = String::new();
         b.model_ids
-            .insert("claude-opus-5-5".into(), "anthropic.claude-opus-5-5".into());
+            .insert("claude-opus-5-6".into(), "anthropic.claude-opus-5-6".into());
         assert!(audit_detail(&b, &keys).contains("in-region ids, 1 model id override(s)"));
     }
 
@@ -682,7 +689,7 @@ mod tests {
         assert_eq!(v["source"], "settings");
         assert_eq!(v["updated_by"], "a@example.com");
         assert_eq!(
-            v["bedrock_ids"]["claude-opus-5-5"],
+            v["bedrock_ids"]["claude-opus-5-6"],
             "eu.anthropic.claude-opus-5-5"
         );
         assert!(v["prefixes"].as_array().unwrap().contains(&json!("")));
