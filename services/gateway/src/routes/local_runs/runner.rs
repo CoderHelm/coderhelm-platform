@@ -1015,6 +1015,16 @@ async fn ask_start_by_email(
     }
 }
 
+/// Whether a runner of this version handles "Use my MCP servers" safely:
+/// it approves a repository's own server only from the person's own files,
+/// never from one inside the checkout, and never starts a repository's
+/// program from a background listing. Older runners don't, so the server
+/// turns the feature off for them until the machine updates. An unreadable
+/// version is treated as old.
+fn own_mcp_safe_runner(runner_version: &str) -> bool {
+    runner_api::at_least(runner_version, runner_api::own_mcp::MIN_SAFE_VERSION)
+}
+
 /// The long poll and heartbeat.
 #[utoipa::path(post, path = "/api/runner/poll", tag = "Runner", request_body = PollRequest,
     responses((status = 200, body = PollResponse), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody)))]
@@ -1069,10 +1079,18 @@ pub async fn poll(
     {
         return revoked();
     }
-    let team = match super::team(&state, &c.device.team_id).await {
+    let mut team = match super::team(&state, &c.device.team_id).await {
         Ok(t) => t,
         Err(e) => return unavailable("Team policy not read for a poll", e),
     };
+    // Older runners approved a repository's own MCP server from a file inside
+    // the checkout and started its program from a background listing. Until
+    // such a machine updates, turn "Use my MCP servers" off for it, whatever
+    // the team's policy says: the runner's TeamState and this person's served
+    // servers and tools all follow from `own_mcp.on`.
+    if !own_mcp_safe_runner(&req.runner_version) {
+        team.policy.local_runs.own_mcp.on = false;
+    }
     if !team.on() {
         // Turned off for the team: the machine wipes.
         return ok(PollResponse {
@@ -2658,6 +2676,42 @@ mod services_tests {
         assert_eq!(g[0].repo, "acme/web");
         assert_eq!(g[0].cpus, 4);
         assert_eq!(person_state(&set, &device, &team).services, g);
+    }
+
+    #[test]
+    fn old_runners_lose_own_mcp_until_they_update() {
+        // The version gate the poll applies before serving the team state
+        // and this person's servers.
+        assert!(!own_mcp_safe_runner("0.1.12"));
+        assert!(!own_mcp_safe_runner("0.1.13"));
+        assert!(!own_mcp_safe_runner(""));
+        assert!(!own_mcp_safe_runner("not a version"));
+        assert!(own_mcp_safe_runner("0.1.14"));
+        assert!(own_mcp_safe_runner("0.2.0"));
+
+        // Off for an old runner means the person is served no servers or
+        // tools, so its background listing and runs get nothing.
+        let device = Device {
+            device_id: "dev_mac".into(),
+            ..Default::default()
+        };
+        let mut set = PersonSettings::default();
+        set.mcp.insert(
+            "dev_mac".into(),
+            vec![runner_api::own_mcp::McpChoice {
+                server: "aws-readonly".into(),
+                on: true,
+            }],
+        );
+        let mut team = super::super::Team {
+            policy: Default::default(),
+        };
+        team.policy.local_runs.own_mcp.on = true;
+        // New runner: the person's choice is served.
+        assert!(!person_state(&set, &device, &team).mcp.is_empty());
+        // Old runner: the gate turns it off, and nothing is served.
+        team.policy.local_runs.own_mcp.on = false;
+        assert!(person_state(&set, &device, &team).mcp.is_empty());
     }
 
     #[test]
