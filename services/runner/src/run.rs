@@ -482,7 +482,6 @@ fn finish(ctx: &Ctx, c: &Claimed, shared: &Shared, e: &End) -> bool {
 }
 
 /// Commits, posts the diff summary, uploads. Returns the gate's verdict.
-#[allow(clippy::too_many_arguments)]
 fn upload_work(
     ctx: &Ctx,
     c: &Claimed,
@@ -491,7 +490,6 @@ fn upload_work(
     ob: &mut Outbox,
     kind: UploadKind,
     parts_sent: bool,
-    recheck: Option<runner_api::recheck::Recheck>,
 ) -> Result<Option<Verdict>, ApiError> {
     let msg = match kind {
         UploadKind::Final => format!("{}: finish the round", c.brief.ticket_key),
@@ -510,14 +508,13 @@ fn upload_work(
         return Ok(None);
     }
     crate::runs::update(&c.run_id, |e| e.state = "uploading".into());
-    let mut req = upload::request(
+    let req = upload::request(
         c.round,
         shared.epoch.load(Ordering::SeqCst),
         kind,
         &c.brief.base_sha,
         commits,
     );
-    req.recheck = recheck;
     ob.push(
         Summary::Diff {
             hash: req.diff_hash.clone(),
@@ -1889,74 +1886,6 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         review::ReviewEnd::Skipped("R-REVIEW-OFF")
     };
     end.upload = review::upload_after_review(end.upload, &review_end);
-    // The same commands CI runs, in a fresh copy of the finished change,
-    // with a fix session for what fails (`recheck`). Advisory as well: CI
-    // on the pull request decides.
-    let rechecked = match &b.recheck {
-        Some(ask)
-            if end.upload == Some(UploadKind::Final) && end.outcome == Outcome::Done && !multi =>
-        {
-            shared.alive.store(true, Ordering::SeqCst);
-            let _ = git::commit_all(&worktree, &format!("{}: finish the round", b.ticket_key));
-            crate::runs::update(&c.run_id, |e| e.state = "checking".into());
-            let stop = || shared.current().is_some();
-            let rc = review::ReviewCtx {
-                claude: &bin,
-                runner_bin: &ctx.runner_bin,
-                run_id: &c.run_id,
-                worktree: &worktree,
-                run_dir: &run_dir,
-                prof: &prof,
-                settings_file: &settings_file,
-                env: profile::claude_env(&ctx.cfg),
-                brief: b,
-                stop: &stop,
-                low_priority: ctx.person.low_priority,
-            };
-            let mut fix_parser = stream::Parser::new(&worktree, &home::user_home());
-            let minutes = (started.elapsed().as_secs() / 60) as u32;
-            let _ = home::private_dir(&scratch);
-            let mut env = ready.env.clone();
-            env.extend(crate::project::git_env(false));
-            let r = crate::recheck::run(
-                b,
-                ask,
-                &worktree,
-                &stop,
-                &mut |dir, cmd| {
-                    let r = crate::recheck::sandboxed(dir, &scratch, &b.base_sha, &env, cmd);
-                    crate::runlog::write(
-                        &c.run_id,
-                        "check",
-                        &match &r {
-                            Ok(x) => format!("{cmd}: exit {} in a fresh copy", x.exit),
-                            Err(why) => format!("{cmd}: not run, {why}"),
-                        },
-                    );
-                    r
-                },
-                &mut |text| {
-                    let args = rc.prof.args(
-                        rc.settings_file,
-                        &run_dir.join("mcp.json"),
-                        crate::recheck::FIX_LINE,
-                    );
-                    let _ = review::session(&rc, args, text, rv_minutes(), &mut |l: &str| {
-                        for item in fix_parser.feed(l, minutes) {
-                            ob.push(item.summary, item.urgent);
-                        }
-                    });
-                },
-            );
-            shared.alive.store(false, Ordering::SeqCst);
-            r.map(|mut r| {
-                r.reviewed = matches!(review_end, review::ReviewEnd::Reviewed(_));
-                r.description = runner_api::recheck::description_of(&parser.result_text);
-                r.clean()
-            })
-        }
-        _ => None,
-    };
     let own_items = own_evidence::items(
         c.round,
         match &review_end {
@@ -1998,7 +1927,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             Ok(Some(0))
         };
         let own = match parts_sent {
-            Ok(Some(n)) => upload_work(ctx, c, shared, &worktree, &mut ob, kind, n > 0, rechecked),
+            Ok(Some(n)) => upload_work(ctx, c, shared, &worktree, &mut ob, kind, n > 0),
             // A part the gate refused: nothing of the round lands.
             Ok(None) => Ok(Some(Verdict::Refused)),
             Err(e) => Err(e),
@@ -2083,11 +2012,6 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         cleanup(&worktree);
     }
     end
-}
-
-/// How long a session that fixes what the re-check found may take.
-fn rv_minutes() -> u64 {
-    runner_api::review::FIX_MINUTES
 }
 
 /// The hosts the person lets runs reach for `repo` on this machine.

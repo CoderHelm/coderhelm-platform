@@ -1987,7 +1987,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "coderhelm-runner"
-version = "0.1.16"
+version = "0.1.13"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -6379,7 +6379,6 @@ dependencies = [
  "aws-sdk-sts",
  "aws-smithy-types",
  "aws_lambda_events",
- "axum",
  "base64 0.22.1",
  "chrono",
  "chrono-tz",
@@ -6389,7 +6388,6 @@ dependencies = [
  "http",
  "jsonwebtoken",
  "lambda_runtime 1.5.0",
- "md5",
  "mentedb",
  "mentedb-core",
  "mentedb-embedding",
@@ -6402,7 +6400,6 @@ dependencies = [
  "tar",
  "thiserror 2.0.21",
  "tokio",
- "tokio-rustls",
  "toml",
  "tracing",
  "tracing-subscriber",
