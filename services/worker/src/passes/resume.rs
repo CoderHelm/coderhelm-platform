@@ -1081,23 +1081,35 @@ pub(crate) fn failure_excerpt(logs: &str) -> String {
         };
         t.trim().to_string()
     };
-    let lines: Vec<String> = logs
-        .lines()
-        // A warning that says "prone to errors" and a download's progress
-        // say nothing failed.
-        .filter(|l| !common::format_check::is_noise(l))
-        .map(clean)
-        .filter(|l| !l.is_empty() && !l.starts_with("##[group]") && !l.starts_with("##[endgroup]"))
-        .collect();
-    let Some(i) = lines.iter().position(|l| {
+    let read = |raw: &mut dyn Iterator<Item = &str>| -> Vec<String> {
+        raw
+            // A warning that says "prone to errors" and a download's
+            // progress say nothing failed.
+            .filter(|l| !common::format_check::is_noise(l))
+            .map(clean)
+            .filter(|l| {
+                !l.is_empty() && !l.starts_with("##[group]") && !l.starts_with("##[endgroup]")
+            })
+            .collect()
+    };
+    let says_failed = |l: &String| {
         let low = l.to_lowercase();
         MARKS.iter().any(|m| low.contains(m))
             && !low.contains("0 failed")
             && !low.contains("failed: 0")
             && !zero_errors(&low)
             && !low.contains("potentially fixable")
-    }) else {
-        return String::new();
+    };
+    // The step that failed says why first; the job's other steps (installs,
+    // caches, a tool's warnings) only when it printed nothing that does.
+    let step = read(&mut common::format_check::failing_step_output(logs).into_iter());
+    let all = read(&mut logs.lines());
+    let (lines, i) = match step.iter().position(says_failed) {
+        Some(i) => (step, i),
+        None => match all.iter().position(says_failed) {
+            Some(i) => (all, i),
+            None => return String::new(),
+        },
     };
     // Only the runner's own line says it failed: the command says what.
     if lines[i].starts_with("##[error]Process completed") {
@@ -1651,6 +1663,34 @@ mod ci_triage_tests {
         assert_eq!(without_links("no links"), "no links");
         let reason = ci_failing_reason(&["Preview checks".into()], e, Tally::default());
         assert!(!reason.contains("http"), "{reason}");
+    }
+
+    #[test]
+    fn the_failure_excerpt_is_read_from_the_step_that_failed() {
+        // An earlier step's output says "error" and "failed" in passing; the
+        // lint step's own report is the cause.
+        let logs = "2030-03-11T19:50:01.1234567Z ##[group]Run npm ci\n\
+2030-03-11T19:50:01.1234567Z \u{1b}[36;1mnpm ci\u{1b}[0m\n\
+2030-03-11T19:50:01.1234567Z ##[endgroup]\n\
+2030-03-11T19:50:02.1234567Z (node:2166) [DEP0169] DeprecationWarning: `url.parse()` behavior is not standardized and prone to errors\n\
+2030-03-11T19:50:02.1234567Z Received 1342 of 4194304 (0.0%), 0.1 MBs/sec\n\
+2030-03-11T19:50:03.1234567Z retrying a failed download of fernway-icons\n\
+2030-03-11T19:51:00.1234567Z ##[group]Run npm run lint\n\
+2030-03-11T19:51:00.1234567Z \u{1b}[36;1mnpm run lint\u{1b}[0m\n\
+2030-03-11T19:51:00.1234567Z ##[endgroup]\n\
+2030-03-11T19:51:04.1234567Z /home/runner/work/shop/src/cart/total.ts\n\
+2030-03-11T19:51:04.1234567Z   12:7  error  'tax' is assigned a value but never used  no-unused-vars\n\
+2030-03-11T19:51:04.1234567Z ✖ 1 problem (1 error, 0 warnings)\n\
+2030-03-11T19:51:05.1234567Z ##[error]Process completed with exit code 1.\n";
+        let e = failure_excerpt(logs);
+        assert!(
+            e.contains("'tax' is assigned a value but never used"),
+            "{e}"
+        );
+        assert!(
+            !e.contains("DeprecationWarning") && !e.contains("download"),
+            "{e}"
+        );
     }
 
     #[test]
