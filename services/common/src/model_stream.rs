@@ -1109,6 +1109,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cancel_drops_a_call_under_way_and_records_it_and_starts_no_other() {
+        // A cancel in the middle of a model call: before run_stop, the call
+        // ran on until its reply ended (here, never).
+        let (url, _) = server(vec![Reply::Hang(
+            start(10, 500, 0) + &text_block("thinking about it"),
+        )])
+        .await;
+        let (meter, calls) = UsageMeter::memory("t1");
+        let stop = crate::run_stop::Stop::new("run-1", 0);
+        let firing = std::sync::Arc::clone(&stop);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            firing.fire();
+        });
+        let began = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            crate::run_stop::scope(std::sync::Arc::clone(&stop), call(&url, &[0, 0], &meter)),
+        )
+        .await
+        .expect("the cancel dropped the call; it didn't run on")
+        .unwrap_err();
+        assert!(began.elapsed() < std::time::Duration::from_secs(5));
+        assert!(err.message.contains("cancelled by user"), "{err}");
+        let got = calls.lock().unwrap().clone();
+        assert_eq!(got.len(), 1, "dropped once, never retried after the cancel");
+        assert!(got[0].estimated);
+        assert_eq!(got[0].usage.cache_read, 500);
+        // After the stop, no new call starts.
+        let again = crate::run_stop::scope(stop, call(&url, &[], &meter)).await;
+        assert!(again.unwrap_err().message.contains("cancelled by user"));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_call_dropped_by_its_caller_still_records_its_usage() {
         let (url, _) = server(vec![Reply::Hang(start(10, 0, 0) + &text_block("abcdef"))]).await;
         let (meter, calls) = UsageMeter::memory("t1");

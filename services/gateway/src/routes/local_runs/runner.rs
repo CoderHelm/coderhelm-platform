@@ -819,6 +819,20 @@ async fn renew_held(
                 continue;
             }
         };
+        // A person cancelled or closed the run: Stop, which every runner
+        // knows, on this beat (`common::run_cancel` moved the epoch too).
+        if common::run_status::ended_by_person(&rec.status) {
+            out.push(LeaseAnswer {
+                run_id: h.run_id.clone(),
+                verdict: LeaseVerdict::Stop,
+                epoch: h.epoch,
+                lease_until: String::new(),
+                run_token: String::new(),
+                reason: CANCELLED_REASON.into(),
+                steer: Vec::new(),
+            });
+            continue;
+        }
         if !rec.lease.is(&holder, h.epoch) {
             // The person took the run over: a runner that keeps the copy
             // for them is told so (`runner_api::handed`).
@@ -844,12 +858,22 @@ async fn renew_held(
             });
             continue;
         }
-        match t
-            .renew(&c.device.team_id, &h.run_id, &holder, h.epoch, t_now)
-            .await
-        {
+        // A held run beats every few seconds (`HELD_POLL_MS`): the lease is
+        // written again only once it has run a while, not on every beat.
+        let fresh = renew_due(rec.lease.until, t_now);
+        let renewed = if fresh {
+            t.renew(&c.device.team_id, &h.run_id, &holder, h.epoch, t_now)
+                .await
+        } else {
+            Ok(Write::Done)
+        };
+        match renewed {
             Ok(Write::Done) => {
-                let until = t_now + runner_api::LEASE_SECS;
+                let until = if fresh {
+                    t_now + runner_api::LEASE_SECS
+                } else {
+                    rec.lease.until
+                };
                 // The data claims are worked out again: an admin who turned
                 // a source off, or a person who lost access, is seen here.
                 // A failed read renews with no data claims for this lease
@@ -895,6 +919,20 @@ pub fn hands_over(rec: &RunRecord, person: &str, req: &PollRequest) -> bool {
             .iter()
             .any(|c| c == runner_api::handed::CAN_HAND_OVER)
 }
+
+/// Whether a held lease is written again on this beat: once it has used 30
+/// seconds of its time.
+pub fn renew_due(until: i64, now: i64) -> bool {
+    until - now <= runner_api::LEASE_SECS - 30
+}
+
+/// What a runner is told when a person cancelled its run.
+pub const CANCELLED_REASON: &str = "The run was cancelled.";
+
+/// How often a runner holding a run beats: often enough that a Cancel
+/// reaches it within about five seconds. Older runners take the smaller of
+/// this and their own 30 seconds, so they beat this often too.
+pub const HELD_POLL_MS: u64 = 4_000;
 
 fn moved(h: &runner_api::poll::HeldRun, why: &str) -> LeaseAnswer {
     LeaseAnswer {
@@ -1320,7 +1358,7 @@ pub async fn poll(
                 next_poll_ms: if req.held.is_empty() {
                     1000
                 } else {
-                    runner_api::HEARTBEAT_SECS * 1000
+                    HELD_POLL_MS
                 },
             });
         }
@@ -3009,5 +3047,43 @@ mod end_code_tests {
         assert_eq!(end_code("R-<script>"), None);
         assert_eq!(end_code("hello"), None);
         assert_eq!(end_code(&format!("R-{}", "A".repeat(50))), None);
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+
+    /// A Cancel reaches a machine on its next beat, within about five
+    /// seconds: a held run beats every `HELD_POLL_MS` (an older runner takes
+    /// the smaller of that and its own 30 seconds), and the beat answers
+    /// Stop, which every runner knows, before anything about the lease.
+    #[test]
+    fn a_cancelled_run_is_answered_stop_on_a_beat_a_few_seconds_apart() {
+        assert!(HELD_POLL_MS <= 5_000);
+        assert!(HELD_POLL_MS <= runner_api::HEARTBEAT_SECS * 1000);
+        let src = include_str!("runner.rs");
+        let body = &src[src.find("async fn renew_held(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let stop = body
+            .find("ended_by_person(&rec.status)")
+            .expect("the status is read");
+        let lease = body.find("rec.lease.is(&holder, h.epoch)").unwrap();
+        assert!(
+            stop < lease,
+            "a cancel is answered before the lease is looked at"
+        );
+        assert!(body[stop..lease].contains("LeaseVerdict::Stop"));
+    }
+
+    /// Beating often costs one read per beat: the lease is written again
+    /// only once 30 seconds of it are used.
+    #[test]
+    fn a_lease_is_written_again_only_once_it_has_run_a_while() {
+        let now = 1_000;
+        assert!(!renew_due(now + runner_api::LEASE_SECS, now));
+        assert!(!renew_due(now + runner_api::LEASE_SECS - 29, now));
+        assert!(renew_due(now + runner_api::LEASE_SECS - 30, now));
+        assert!(renew_due(0, now));
     }
 }

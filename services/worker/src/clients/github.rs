@@ -8488,6 +8488,66 @@ mod body_limit_tests {
         (format!("http://{addr}"), count)
     }
 
+    /// A cancel right before a push: the blobs, tree and commit made before
+    /// it are harmless objects, the branch update after it is never sent, and
+    /// the run knows which write it held back. Before `run_stop`, the
+    /// branch moved after the person cancelled.
+    #[tokio::test]
+    async fn a_cancel_right_before_a_push_sends_nothing_that_moves_the_branch() {
+        use std::sync::atomic::Ordering;
+        let (base, count) = answering(vec![200]).await;
+        let stop = common::run_stop::Stop::new("run-1", 0);
+        let firing = std::sync::Arc::clone(&stop);
+        let c = client();
+        common::run_stop::scope(std::sync::Arc::clone(&stop), async {
+            c.post(
+                &format!("{base}/repos/o/r/git/commits"),
+                &json!({"message": "m"}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            firing.fire();
+            let e = c
+                .patch(
+                    &format!("{base}/repos/o/r/git/refs/heads/coderhelm/fix-1"),
+                    &json!({"sha": "abc"}),
+                )
+                .await
+                .unwrap_err();
+            assert!(common::run_stop::is_stop(&*e), "{e}");
+            let e = c
+                .post(
+                    &format!("{base}/repos/o/r/issues/1/comments"),
+                    &json!({"body": "x"}),
+                )
+                .await
+                .unwrap_err();
+            assert!(common::run_stop::is_stop(&*e), "{e}");
+            // Reads, and ending our own check run, still go.
+            c.get(&format!("{base}/repos/o/r/pulls/1")).await.unwrap();
+            c.patch(
+                &format!("{base}/repos/o/r/check-runs/9"),
+                &json!({"status": "completed"}),
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            3,
+            "the push and the comment never reached GitHub"
+        );
+        assert_eq!(
+            stop.held(),
+            vec![
+                "PATCH /repos/o/r/git/refs/heads/coderhelm/fix-1".to_string(),
+                "POST /repos/o/r/issues/1/comments".to_string(),
+            ]
+        );
+    }
+
     /// GitHub's 502 for a moment (a pull request sync's search, a review
     /// check's listing, a status comment's edit) is sent again and the
     /// caller gets the answer, with no warning for the blip; a call that

@@ -37,6 +37,35 @@ const SHOW_WAIT_MAX: Duration = Duration::from_secs(48);
 /// step's deadline.
 const MAX_WAIT: Duration = Duration::from_secs(12 * 60);
 
+/// Wait `d`, or less: a person cancelling the run (`common::run_stop`)
+/// ends the wait at once.
+async fn nap(d: Duration) {
+    tokio::time::sleep(d).await;
+}
+
+/// What a running build's poll does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// It ended: its result is read (a build that finished stands).
+    Read,
+    /// The run was cancelled: the build is stopped now, its output kept.
+    StopForCancel,
+    /// The step's time ran out: the build is stopped.
+    StopForTime,
+    /// Still running: wait and look again.
+    Wait,
+}
+
+pub(crate) fn next(done: bool, _stopped: bool, past_time: bool) -> Next {
+    if done {
+        Next::Read
+    } else if past_time {
+        Next::StopForTime
+    } else {
+        Next::Wait
+    }
+}
+
 /// The step's real deadline for a sandbox build: the pass's own deadline
 /// when it has one, never later than the invocation's (the Lambda's
 /// deadline less its margin, `common::model_stream`). Outside a Lambda
@@ -1467,6 +1496,11 @@ impl<'a> SandboxClient<'a> {
                 }
                 return Ok(script_outcome(&log, captured));
             }
+            if common::run_stop::stopped() {
+                warn!(build_id = %build_id, "sandbox: the run was cancelled, stopping the script");
+                let _ = self.codebuild.stop_build().id(&build_id).send().await;
+                return Err(Box::new(common::run_stop::RunStopped));
+            }
             if Instant::now() >= poll_until {
                 warn!(build_id = %build_id, "sandbox: script deadline reached, stopping");
                 let _ = self.codebuild.stop_build().id(&build_id).send().await;
@@ -1475,7 +1509,7 @@ impl<'a> SandboxClient<'a> {
                     ..Default::default()
                 });
             }
-            tokio::time::sleep(POLL_INTERVAL).await;
+            nap(POLL_INTERVAL).await;
         }
     }
 
@@ -1774,12 +1808,17 @@ impl<'a> SandboxClient<'a> {
                     .read_codegen_outcome(&group, &stream, out_key, build_succeeded)
                     .await;
             }
+            if common::run_stop::stopped() {
+                warn!(build_id = %build_id, "sandbox: the run was cancelled, stopping codegen");
+                let _ = self.codebuild.stop_build().id(&build_id).send().await;
+                return Err(Box::new(common::run_stop::RunStopped));
+            }
             if Instant::now() >= poll_until {
                 warn!(build_id = %build_id, "sandbox: codegen deadline reached, stopping");
                 let _ = self.codebuild.stop_build().id(&build_id).send().await;
                 return Ok(CodegenOutcome::not_run("codegen exceeded the time budget"));
             }
-            tokio::time::sleep(POLL_INTERVAL).await;
+            nap(POLL_INTERVAL).await;
         }
     }
 
@@ -1964,6 +2003,21 @@ impl<'a> SandboxClient<'a> {
                 return outcome;
             }
 
+            if next(false, common::run_stop::stopped(), false) == Next::StopForCancel {
+                warn!(build_id = %build_id, "sandbox: the run was cancelled, stopping build");
+                let _ = self.codebuild.stop_build().id(&build_id).send().await;
+                // The terminal keeps what the command printed so far.
+                if let Some(s) = screen {
+                    let (group, stream) = build
+                        .logs()
+                        .and_then(|l| {
+                            Some((l.group_name()?.to_string(), l.stream_name()?.to_string()))
+                        })
+                        .unzip_or_default();
+                    s.read(self.logs, &group, &stream).await;
+                }
+                return Err(Box::new(common::run_stop::RunStopped));
+            }
             if Instant::now() >= poll_until {
                 warn!(build_id = %build_id, "sandbox: deadline reached, stopping build");
                 let _ = self.codebuild.stop_build().id(&build_id).send().await;
@@ -1987,7 +2041,7 @@ impl<'a> SandboxClient<'a> {
                 return Ok(o);
             }
             let Some(s) = screen else {
-                tokio::time::sleep(POLL_INTERVAL).await;
+                nap(POLL_INTERVAL).await;
                 continue;
             };
             let (group, stream) = build
@@ -1998,10 +2052,10 @@ impl<'a> SandboxClient<'a> {
             loop {
                 s.read(self.logs, &group, &stream).await;
                 let left = again.saturating_duration_since(Instant::now());
-                if left.is_zero() {
+                if left.is_zero() || common::run_stop::stopped() {
                     break;
                 }
-                tokio::time::sleep(left.min(SHOW_EVERY)).await;
+                nap(left.min(SHOW_EVERY)).await;
             }
         }
     }
@@ -2823,6 +2877,36 @@ impl<A: Default, B: Default> UnzipOrDefault<A, B> for Option<(A, B)> {
 
 #[cfg(test)]
 mod tests {
+    /// A cancel in the middle of a long command: the poll stops waiting at
+    /// once, and the build is stopped, never waited out. Before
+    /// `run_stop`, the wait ran its whole interval and the build ran on to
+    /// its own time limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_stops_a_long_command_at_once_and_never_waits_it_out() {
+        use std::sync::Arc;
+        let stop = common::run_stop::Stop::new("run-1", 0);
+        let firing = Arc::clone(&stop);
+        let began = tokio::time::Instant::now();
+        common::run_stop::scope(stop, async move {
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                firing.fire();
+            });
+            // A command that would run for many polls.
+            super::nap(super::POLL_INTERVAL * 100).await;
+            assert_eq!(
+                super::next(false, common::run_stop::stopped(), false),
+                super::Next::StopForCancel
+            );
+        })
+        .await;
+        assert!(began.elapsed() < std::time::Duration::from_secs(2));
+        // A build that already finished stands; time running out still stops one.
+        assert_eq!(super::next(true, true, false), super::Next::Read);
+        assert_eq!(super::next(false, false, true), super::Next::StopForTime);
+        assert_eq!(super::next(false, false, false), super::Next::Wait);
+    }
+
     use super::*;
 
     #[test]
