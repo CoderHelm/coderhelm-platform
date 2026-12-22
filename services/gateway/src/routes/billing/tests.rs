@@ -1010,6 +1010,7 @@ fn no_billing_route_is_open_to_api_keys_or_connected_apps() {
         last_used_at: None,
         rate_limit_per_minute: 60,
         hint: String::new(),
+        repos: Vec::new(),
     };
     let holder = crate::api_keys::key_holder(&key, &Holder::builtin("owner"));
     assert!(!holder.holds(BILLING_MANAGE));
