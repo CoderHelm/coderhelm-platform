@@ -76,6 +76,7 @@ pub mod summary;
 pub mod team_work;
 pub mod unchecked;
 pub mod upload;
+pub mod usage;
 pub mod verdict;
 
 use serde::{Deserialize, Serialize};
@@ -110,7 +111,14 @@ pub struct ErrorBody {
     pub code: ErrorCode,
     /// One plain sentence for a person.
     pub message: String,
+    /// Why, where the code alone doesn't say ([`REFRESH_REUSED`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
 }
+
+/// The reason of a `device_revoked` nobody asked for: a sign-in of the
+/// machine that was replaced long before was used again.
+pub const REFRESH_REUSED: &str = "refresh_reused";
 
 /// Why the server refused a runner call. The runner acts on the code, never
 /// on the message.
@@ -162,6 +170,7 @@ impl ErrorBody {
         Self {
             code,
             message: message.into(),
+            reason: String::new(),
         }
     }
 }
