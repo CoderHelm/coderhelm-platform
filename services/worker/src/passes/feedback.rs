@@ -1259,7 +1259,15 @@ Rules:
                 branch: &branch,
             },
             &feedback_round,
-            &common::run_round::out_of_time(&feedback_round, ""),
+            &if kept {
+                // The next round goes on from what this one wrote.
+                format!(
+                    "{} before its changes were checked",
+                    common::pr_care::TIME_UP
+                )
+            } else {
+                common::run_round::out_of_time(&feedback_round, "")
+            },
         )
         .await;
         super::webhooks::emit_run(state, &msg.team_id, &msg.run_id, "completed").await;

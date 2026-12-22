@@ -466,3 +466,36 @@ fn an_answer_never_takes_the_rules_away() {
     assert!(!told.contains("\n## New rules"), "{told}");
     assert_eq!(round_rules(&[]), ROUND_RULES);
 }
+
+/// Three endings, three sentences: out of time with nothing, out of time
+/// with a fix, and a fix a person is asked about.
+#[test]
+fn an_unpushed_fix_is_never_said_as_nothing_found() {
+    let mut c = Care::default();
+    c.note_unfinished("ran out of time", false);
+    assert!(c.unfinished && c.unpushed.is_empty());
+    assert_eq!(c.tried, ["ran out of time before it had a change"]);
+    c.note_unfinished("ran out of time before its checks finished", true);
+    assert_eq!(c.unpushed, "ran out of time before its checks finished");
+    assert!(c.tried[1].starts_with("wrote a fix that isn't pushed yet"));
+    assert!(status_comment(&c, "").contains("A fix is written and not pushed yet"));
+    // It is tried again, from what it wrote, before anyone is asked.
+    let red = Seen {
+        red: vec!["unit".into()],
+        ..seen()
+    };
+    assert_eq!(next(&c, &red), Next::FixChecks);
+    c.tries.insert(failure_key(&red.red), MAX_SAME_FAILURE);
+    let Next::HandOver { needs } = next(&c, &red) else {
+        panic!("handed over");
+    };
+    assert!(
+        needs.contains("wrote a fix for `unit` that isn't pushed yet"),
+        "{needs}"
+    );
+    // A person's push starts over, on a run of its own.
+    c.head = "a0".into();
+    c.run_id = "R1".into();
+    c.note_head("a9", false);
+    assert!(!c.unfinished && c.unpushed.is_empty() && c.run_id.is_empty());
+}

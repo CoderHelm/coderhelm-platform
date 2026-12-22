@@ -1081,6 +1081,39 @@ pub(crate) async fn land(pr: &Pr<'_>, wip: &str, base_sha: &str, message: &str) 
     }
 }
 
+/// What a round that used its time does with what it wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TimeUp {
+    /// Its checks passed on its last edit and nothing is left to do: it is
+    /// pushed, never left behind because the time ended before the round
+    /// said it was done.
+    Push,
+    /// Written and not ready to push, and why: it stays on its WIP branch
+    /// for the next round.
+    Keep(String),
+    /// It wrote nothing.
+    Nothing,
+}
+
+/// Pure: the decision, from the files the round changed, what it said is
+/// left (`owed`) and the push gate every fix passes.
+pub(crate) fn time_up(files: &[String], owed: &str, gate: &super::push_checks::Gate) -> TimeUp {
+    use super::push_checks::Gate;
+    if files.is_empty() {
+        return TimeUp::Nothing;
+    }
+    let up = common::pr_care::TIME_UP;
+    match gate {
+        Gate::Hold(h) => TimeUp::Keep(format!("{up}: {}", h.said)),
+        _ if !owed.trim().is_empty() => TimeUp::Keep(format!("{up}: {}", owed.trim())),
+        // The line also says which suites ran on a checked fix.
+        Gate::Push(Some(line)) if line.starts_with("Unverified") => {
+            TimeUp::Keep(format!("{up} before its checks finished"))
+        }
+        Gate::Push(_) => TimeUp::Push,
+    }
+}
+
 /// The one commit message a round lands with, in the team's commit style.
 pub(crate) async fn round_message(
     state: &WorkerState,
@@ -1114,6 +1147,47 @@ mod tests {
     /// GitHub's hourly limit, as every place words it, is GitHub being
     /// busy: the round's work is kept, and the round waits for the reset
     /// instead of spending an attempt.
+    /// The time ended after the checks passed and before the round said it
+    /// was done: the fix is pushed. Anything else is kept and said as what
+    /// it is, never as "found nothing to change".
+    #[test]
+    fn a_checked_fix_is_pushed_when_the_time_ends() {
+        use super::super::push_checks::{Gate, Hold};
+        let files = vec!["src/cart.ts".to_string()];
+        assert_eq!(time_up(&files, "", &Gate::Push(None)), TimeUp::Push);
+        assert_eq!(time_up(&[], "", &Gate::Push(None)), TimeUp::Nothing);
+        let kept = |t: TimeUp| match t {
+            TimeUp::Keep(why) => why,
+            other => panic!("{other:?}"),
+        };
+        let ran = Gate::Push(Some("Checked before this push:\nunit: 12 passed".into()));
+        assert_eq!(time_up(&files, "", &ran), TimeUp::Push);
+        let unchecked = Gate::Push(Some(common::push_gate::unverified_line("no tests ran")));
+        assert!(kept(time_up(&files, "", &unchecked)).contains("before its checks finished"));
+        let red = Gate::Hold(Hold {
+            said: "the unit tests fail".into(),
+            ..Default::default()
+        });
+        assert!(kept(time_up(&files, "", &red)).contains("the unit tests fail"));
+        let owed = kept(time_up(&files, "the email test", &Gate::Push(None)));
+        assert!(owed.contains("the email test"));
+    }
+
+    /// The endings of both rounds on a person's pull request ask before
+    /// they end.
+    #[test]
+    fn a_kept_round_out_of_time_never_drops_its_fix() {
+        let ci = include_str!("resume.rs");
+        let from = ci.find("if result.timed_out =>").unwrap();
+        let part = &ci[from..];
+        let asks = part.find("pr_care::at_time_up(").expect("asks");
+        assert!(asks < part.find("hand_off_red_ci(").unwrap());
+        let fb = include_str!("feedback.rs");
+        let from = fb.find("if feedback_round.may_continue() {").unwrap();
+        let end = &fb[from..from + fb[from..].find("return Ok(());\n    }\n").unwrap()];
+        assert!(end.contains("common::pr_care::TIME_UP"));
+    }
+
     #[test]
     fn githubs_limit_is_a_wait_that_keeps_the_rounds_work() {
         use common::github_wait::{waiting_text, Cause};

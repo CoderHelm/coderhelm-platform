@@ -3699,6 +3699,28 @@ pub async fn run(
                             .await?;
                             return Ok(());
                         }
+                        // On a person's pull request a checked fix goes out
+                        // now, and any other stays on record as written.
+                        let gh = super::round::Pr {
+                            github: &github,
+                            owner: &repo_owner,
+                            repo: &repo_name,
+                            branch: &branch,
+                        };
+                        if super::pr_care::at_time_up(
+                            state,
+                            &ticket_msg,
+                            &msg.run_id,
+                            &gh,
+                            pr_number,
+                            &ci_round,
+                            &result,
+                            &failing_keys,
+                        )
+                        .await
+                        {
+                            return Ok(());
+                        }
                         // Its invocations are used with the checks still red:
                         // the supervisor's ending (what broke the checks comes
                         // out, else the run ends with exactly what fails).
@@ -10019,7 +10041,8 @@ async fn hand_off_red_ci(
     tried: &[String],
     needed: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if super::pr_care::let_go(state, &msg.run_id, super::pr_care::End::red(tried, needed)).await {
+    let end = super::pr_care::End::red(tried, needed);
+    if super::pr_care::let_go(state, &msg.run_id, end).await {
         mark_events_processed(state, &msg.run_id, events).await;
         return Ok(());
     }

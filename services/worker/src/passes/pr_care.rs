@@ -161,6 +161,76 @@ pub async fn let_go(state: &WorkerState, run_id: &str, end: End<'_>) -> bool {
     true
 }
 
+/// A round on the failing checks used its time and may not go on: its fix is
+/// pushed when its checks passed (`round::time_up`), after the same last
+/// look as every push; otherwise it stays on record as written and not
+/// pushed, and the next round goes on from it. False when this isn't a
+/// round on a kept pull request.
+#[allow(clippy::too_many_arguments)]
+pub async fn at_time_up(
+    state: &WorkerState,
+    ticket: &TicketMessage,
+    run_id: &str,
+    pr: &super::round::Pr<'_>,
+    number: u64,
+    round: &common::run_round::Round,
+    result: &super::implement::ImplementResult,
+    failing: &[String],
+) -> bool {
+    use super::round::{Landed, TimeUp};
+    if kept::current().is_none_or(|k| k.run_id != run_id) {
+        return false;
+    }
+    let team = &ticket.team_id;
+    let files = super::round::round_files(
+        pr,
+        &round.wip_branch,
+        &round.base_sha,
+        &result.files_modified,
+    )
+    .await;
+    let gate = super::push_checks::before_push(
+        pr,
+        &round.wip_branch,
+        &round.base_sha,
+        &result.evidence.sandbox,
+        &result.evidence.checks,
+        &files,
+    )
+    .await;
+    let owed = super::implement::owed_line(&result.owed);
+    let why = match super::round::time_up(&files, &owed, &gate) {
+        TimeUp::Push => {
+            let message = super::round::round_message(state, team, ticket, round).await;
+            let landed = super::round::land_agreeing(
+                pr,
+                &round.wip_branch,
+                &round.base_sha,
+                &message,
+                number,
+                result.evidence.latest_notes(),
+            )
+            .await;
+            match landed {
+                Landed::Pushed { .. } => {
+                    super::push_checks::record_push(state, team, run_id, failing).await;
+                    super::held_fix::landed(state, team, run_id).await;
+                    return let_go(state, run_id, End::Done).await;
+                }
+                Landed::Nothing => care::TIME_UP.to_string(),
+                Landed::Refused(why) if care::is_stop(&why) => {
+                    return let_go(state, run_id, End::Stopped(&why)).await;
+                }
+                Landed::Refused(why) => format!("{}: {why}", care::TIME_UP),
+            }
+        }
+        TimeUp::Keep(why) => why,
+        TimeUp::Nothing => care::TIME_UP.to_string(),
+    };
+    super::round::finish_incomplete(state, team, run_id, pr, round, &why).await;
+    true
+}
+
 /// How a round ended.
 pub enum End<'a> {
     /// It did what it was for.
@@ -455,6 +525,15 @@ async fn look_at(state: &WorkerState, team: &str, mut c: Care) -> Result<(), Err
             stop(state, team, &c).await?;
             say(state, team, &gh, &mut c, false).await;
             return Ok(());
+        }
+    }
+
+    // Its last round ended before it was finished: what it was for is still
+    // to do, and a fix it wrote is said as that.
+    if status == common::run_status::COMPLETED {
+        if let Some(inc) = common::run_round::Incomplete::from_item(&run) {
+            let written = !inc.wip_branch.is_empty() && (inc.held || !inc.files.is_empty());
+            c.note_unfinished(&inc.reason, written);
         }
     }
 
@@ -779,8 +858,10 @@ fn asked_in(threads: &[Value], reviews: &Value, talk: &[Value], c: &Care) -> Vec
         }
     }
     // A thread shows whether it was answered; the rest is answered by the
-    // round it went to.
-    out.retain(|a| !a.comment.path.is_empty() || !c.handed_comments.contains(&a.comment.id));
+    // round it went to, unless that round didn't finish.
+    out.retain(|a| {
+        c.unfinished || !a.comment.path.is_empty() || !c.handed_comments.contains(&a.comment.id)
+    });
     out
 }
 
@@ -833,6 +914,8 @@ async fn start(
         }
         _ => return Ok(()),
     }
+    c.unfinished = false;
+    c.unpushed.clear();
     // Written before the round is sent: a stop that came in meanwhile wins,
     // and the same need is never started twice.
     if !save(state, team, c).await? {

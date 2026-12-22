@@ -166,6 +166,11 @@ pub struct Care {
     /// commit, and the question it was left with ("" when none).
     pub gave_up: bool,
     pub question: String,
+    /// The last round ended before it was finished: what it was for is
+    /// still to do.
+    pub unfinished: bool,
+    /// Why a fix that is written isn't pushed yet ("" when there is none).
+    pub unpushed: String,
     /// What people answered when it was handed over, newest last.
     pub answers: Vec<Answered>,
     /// Rounds started for each set of failing checks, and for each conflict.
@@ -213,7 +218,7 @@ impl Care {
         } else if !self.head.is_empty() {
             // A run that already tried on this pull request spent its
             // rounds on the commit before: the next need gets its own.
-            if self.pushes > 0 || self.gave_up || !self.tries.is_empty() {
+            if self.pushes > 0 || self.gave_up || self.unfinished || !self.tries.is_empty() {
                 self.run_id.clear();
             }
             self.pushes = 0;
@@ -222,6 +227,8 @@ impl Care {
             self.needs.clear();
         }
         self.gave_up = false;
+        self.unfinished = false;
+        self.unpushed.clear();
         self.question.clear();
         self.head = head.to_string();
         self.red.clear();
@@ -257,6 +264,22 @@ impl Care {
         true
     }
 
+    /// A round ended before it was finished, for `reason`. `written`: a fix
+    /// of its waits on its own branch, and the next round goes on from it.
+    pub fn note_unfinished(&mut self, reason: &str, written: bool) {
+        let reason = reason.trim().trim_end_matches('.');
+        self.unfinished = true;
+        self.unpushed.clear();
+        if written {
+            self.unpushed = crate::truncate_str(reason, 300).to_string();
+            self.note_tried(&format!("wrote a fix that isn't pushed yet: {reason}"));
+        } else if reason.starts_with(TIME_UP) {
+            self.note_tried(&format!("{TIME_UP} before it had a change"));
+        } else {
+            self.note_tried(reason);
+        }
+    }
+
     pub fn note_tried(&mut self, what: &str) {
         let what = what.trim().trim_end_matches('.');
         if what.is_empty() || self.tried.iter().any(|t| t == what) {
@@ -267,6 +290,9 @@ impl Care {
         self.tried.drain(..over);
     }
 }
+
+/// How a round that used its time says so.
+pub const TIME_UP: &str = "ran out of time";
 
 /// The longest answer kept, the same as a run's question takes.
 pub const MAX_ANSWER_CHARS: usize = 4000;
@@ -539,7 +565,13 @@ pub fn next(care: &Care, seen: &Seen) -> Next {
             .unwrap_or(0);
         return if care.gave_up || tries >= MAX_SAME_FAILURE {
             Next::HandOver {
-                needs: if care.question.is_empty() {
+                needs: if care.question.is_empty() && !care.unpushed.is_empty() {
+                    format!(
+                        "CoderHelm wrote a fix for {} that isn't pushed yet: {}. Say whether it should go on with it, or push a change.",
+                        names(&seen.red),
+                        care.unpushed
+                    )
+                } else if care.question.is_empty() {
                     format!(
                         "{} still {} after what CoderHelm tried. Say what the right behavior is, or push a change.",
                         names(&seen.red),
@@ -860,6 +892,12 @@ pub fn status_comment(c: &Care, page: &str) -> String {
             ));
         }
     }
+    if !c.unpushed.is_empty() && c.state == State::On {
+        lines.push(format!(
+            "A fix is written and not pushed yet: {}",
+            c.unpushed
+        ));
+    }
     if !c.needs.is_empty() && c.state != State::Finished {
         lines.push(format!("Needed: {}", c.needs));
     }
@@ -925,6 +963,7 @@ pub fn json(c: &Care) -> Value {
         "open_comments": c.comments,
         "needs": (!c.needs.is_empty()).then_some(&c.needs),
         "tried": c.tried,
+        "unpushed": (!c.unpushed.is_empty()).then_some(&c.unpushed),
         "pushes": c.pushes,
     })
 }
