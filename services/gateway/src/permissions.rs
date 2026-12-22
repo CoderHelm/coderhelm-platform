@@ -132,6 +132,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "run_activity::activity",
             "run_takeover::get",
             "run_takeover::get_policy",
+            "run_terminal::terminal",
+            "run_terminal::stream_token",
             "api::get_agent_log",
             "api::list_repos",
             "api::get_stats",

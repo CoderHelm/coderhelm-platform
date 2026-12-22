@@ -9,7 +9,8 @@
 //! - [`gate`]: the upload gate.
 //! - [`store`]: where it is all kept.
 //! - [`notify`], [`send`], [`links`]: telling the person, once per change;
-//!   [`inbox`]: every moment told, for the dashboard's bell.
+//!   [`inbox`]: every moment told, for the dashboard's bell; [`cloud`]: the
+//!   same for runs in the cloud; [`seen`]: who has the run's page open.
 //! - [`repro`]: the repro brief a CI fix round reproduces the check from.
 //! - [`evidence`]: typed evidence a machine sent back: where it is kept and
 //!   the words it becomes (never a pass).
@@ -18,6 +19,7 @@
 //! `runner-api` crate, re-exported here as [`api`].
 
 pub mod assignee;
+pub mod cloud;
 pub mod evidence;
 pub mod fix_router;
 pub mod follow;
@@ -28,10 +30,12 @@ pub mod lease;
 pub mod links;
 pub mod move_run;
 pub mod notify;
+pub mod place;
 pub mod proposals;
 pub mod push;
 pub mod repro;
 pub mod route;
+pub mod seen;
 pub mod send;
 pub mod store;
 pub mod team_route;

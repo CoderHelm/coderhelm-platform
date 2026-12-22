@@ -31,6 +31,10 @@ pub mod chat_intent;
 /// A repository's code map: sections stamped with the commit they describe,
 /// rebuilt only where a change touched them, given to the planner and coder.
 pub mod code_map;
+/// A person holding a cloud run, from taking it over to giving it back.
+pub mod hold;
+/// An isolated cloud machine for one command, or held by one person.
+pub mod machine;
 /// Distributed fencing lock for a team+repo memory snapshot. Lives in common
 /// because BOTH writers must honor it: the worker's run-scoped memory open and
 /// the gateway's dashboard memory-delete (an unlocked delete raced a concurrent
@@ -44,6 +48,9 @@ pub mod model_key_seal;
 /// Non-functional checklists a plan answers when its change reaches
 /// infrastructure, performance, data, security or observability.
 pub mod nfr_check;
+/// A run's terminal: every command it runs and what it prints, live and
+/// played back (the worker writes it, the gateway serves it).
+pub mod terminal;
 /// Each acceptance criterion traced to the code, the tests and the proof.
 pub mod trace;
 

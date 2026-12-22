@@ -2596,7 +2596,10 @@ async fn record_settled(state: &WorkerState, team_id: &str, run_id: &str, how: &
         .send()
         .await;
     match res {
-        Ok(_) => return,
+        Ok(_) => {
+            super::run_notice::on_run(state, team_id, run_id, common::run_status::COMPLETED).await;
+            return;
+        }
         Err(e) if conditional_failed(&e) => {}
         Err(e) => {
             warn!(run_id, error = %e, "Could not record that the PR is settled");
@@ -2614,10 +2617,13 @@ async fn record_settled(state: &WorkerState, team_id: &str, run_id: &str, how: &
         .expression_attribute_values(":ds", attr_s(how))
         .send()
         .await;
-    if let Err(e) = res {
-        if !conditional_failed(&e) {
-            warn!(run_id, error = %e, "Could not record that the PR is settled");
+    match res {
+        // Finished while its pull request was held as a draft: ready now.
+        Ok(_) => {
+            super::run_notice::on_run(state, team_id, run_id, common::run_status::COMPLETED).await;
         }
+        Err(e) if conditional_failed(&e) => {}
+        Err(e) => warn!(run_id, error = %e, "Could not record that the PR is settled"),
     }
 }
 

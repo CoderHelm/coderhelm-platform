@@ -150,6 +150,10 @@ pub struct RunFact {
     /// Where it runs, once local runs applied to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runs_on: Option<RunsOn>,
+    /// The same, with whose machine it is: made each viewer's own words
+    /// before it is sent (`Placed::seen_by`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed: Option<crate::local_runs::place::Placed>,
 }
 
 /// Where a run runs: a person's machine or CoderHelm's cloud.

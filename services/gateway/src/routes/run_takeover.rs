@@ -352,6 +352,17 @@ async fn input_with(
             ),
             other => refusal(run_id, other),
         })?;
+    // Kept as theirs before it is typed: nothing runs that isn't on record.
+    let term = common::terminal::Store {
+        dynamo: state.dynamo.clone(),
+        table: state.config.traces_table_name.clone(),
+        team: team.clone(),
+        run: run_id.to_string(),
+    };
+    let kept = common::terminal::typed(&body.text);
+    term.add(&h.by_name, common::terminal::Kind::Typed, &kept, None)
+        .await
+        .map_err(|e| broken("what was typed wasn't kept", run_id, e))?;
     let token = machines
         .token(team, &h.machine, &[LIVE_PORT], 5)
         .await
@@ -444,3 +455,7 @@ pub async fn put_policy(
     audit(&state, &claims, hold::AUDIT_POLICY, "", &text).await;
     Ok(Json(json!({ "on": p.on, "limits": p.limits })))
 }
+
+#[cfg(test)]
+#[path = "run_takeover_flows.rs"]
+mod flows;
