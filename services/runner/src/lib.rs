@@ -54,6 +54,8 @@ pub mod setup;
 pub mod setup_show;
 pub mod setup_steps;
 pub mod sqlcheck;
+#[cfg(test)]
+mod started_in;
 pub mod steer_cli;
 pub mod steer_io;
 pub mod stream;

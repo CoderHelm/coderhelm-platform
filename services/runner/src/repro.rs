@@ -510,7 +510,7 @@ fn this_tz() -> String {
 }
 
 /// The version of `tool` on this machine's PATH, asked the tool itself
-/// (never installed).
+/// (never installed), and never from a repository's folder.
 pub fn have_version(tool: &str, path: &str) -> String {
     let (bin, args): (&str, &[&str]) = match tool {
         "node" => ("node", &["--version"]),
@@ -524,8 +524,12 @@ pub fn have_version(tool: &str, path: &str) -> String {
         "bun" => ("bun", &["--version"]),
         _ => return String::new(),
     };
+    let Some(bin) = crate::project::which(bin, path) else {
+        return String::new();
+    };
     let out = Command::new(bin)
         .args(args)
+        .current_dir(crate::home::NO_REPO)
         .env_clear()
         .env("PATH", path)
         .stdin(Stdio::null())

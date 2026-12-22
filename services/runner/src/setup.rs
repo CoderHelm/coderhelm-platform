@@ -960,53 +960,77 @@ impl Usage {
     }
 }
 
-/// The repository asks for toolchains `mise` can install, and its config
-/// holds nothing that runs (`hooks`, `env`, `tasks`): those need the
-/// person's trust, which a run never gives.
-pub fn mise_config_ok(worktree: &Path) -> bool {
-    let files = [
-        ".tool-versions",
-        ".mise.toml",
-        "mise.toml",
-        ".mise/config.toml",
-    ];
-    let mut any = false;
-    for f in files {
-        let p = worktree.join(f);
-        let Some(t) = read_small(&p, 64 * 1024) else {
-            continue;
-        };
-        any = true;
-        if f.ends_with(".toml") {
-            let low = t.to_ascii_lowercase();
-            if low.contains("[hooks")
-                || low.contains("[env")
-                || low.contains("[tasks")
-                || low.contains("_.source")
-                || low.contains("_.file")
-                || low.contains("exec(")
-            {
-                return false;
+/// The languages a run may install, all of which mise installs itself (no
+/// plugin, no package's own scripts).
+const MISE_TOOLS: &[&str] = &[
+    "bun", "deno", "elixir", "erlang", "go", "java", "node", "python", "ruby", "rust", "swift",
+    "zig",
+];
+
+/// `name@version` for each language the repository's version files ask for,
+/// read as text. Only a listed name with a plain version counts: anything
+/// else in those files (paths, links, plugins, options, hooks) is passed
+/// over.
+pub fn mise_tools(worktree: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |name: &str, version: &str| {
+        let plain = !version.is_empty()
+            && version.len() <= 40
+            && version.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && version
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'));
+        if plain && MISE_TOOLS.contains(&name) && out.len() < MISE_TOOLS.len() {
+            let tool = format!("{name}@{version}");
+            if !out.contains(&tool) {
+                out.push(tool);
+            }
+        }
+    };
+    let text = |f: &str| read_small(&worktree.join(f), 64 * 1024).unwrap_or_default();
+    for line in text(".tool-versions").lines() {
+        let mut words = line.split('#').next().unwrap_or("").split_whitespace();
+        if let (Some(name), Some(version)) = (words.next(), words.next()) {
+            add(name, version);
+        }
+    }
+    for f in [".mise.toml", "mise.toml", ".mise/config.toml"] {
+        let text = text(f);
+        let mut in_tools = false;
+        for line in text.lines().map(str::trim) {
+            if line.starts_with('[') {
+                in_tools = line.split('#').next().unwrap_or("").trim() == "[tools]";
+            } else if let (true, Some((name, value))) = (in_tools, line.split_once('=')) {
+                // `node = "22"`; a list or a table isn't a plain version.
+                let value = value.split('#').next().unwrap_or("").trim();
+                let version = ['"', '\'']
+                    .iter()
+                    .find_map(|q| value.strip_prefix(*q)?.strip_suffix(*q));
+                add(name.trim(), version.unwrap_or(""));
             }
         }
     }
-    any
+    out
 }
 
-/// Runs `mise install` in the run's copy before Claude starts (the person
-/// allowed it; the runner runs it, outside Claude's sandbox, with a clean
-/// environment). True when it finished well.
+/// Installs [`mise_tools`] before Claude starts (the person allowed it; the
+/// runner runs it, outside Claude's sandbox, with a clean environment). mise
+/// runs away from the repository, never reads its files and uses no plugin.
+/// True when it finished well.
 pub fn mise_install(worktree: &Path, cfg: &home::Config) -> bool {
     let Some(mise) = crate::keystore::which("mise") else {
         return false;
     };
-    if !mise_config_ok(worktree) {
+    let tools = mise_tools(worktree);
+    if tools.is_empty() {
         return false;
     }
     let mut c = Command::new(mise);
     c.args(["install", "--yes"])
-        .current_dir(worktree)
+        .args(&tools)
+        .current_dir(home::NO_REPO)
         .env_clear()
+        .env("MISE_DISABLE_BACKENDS", "asdf,vfox")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1015,7 +1039,6 @@ pub fn mise_install(worktree: &Path, cfg: &home::Config) -> bool {
             c.env(k, v);
         }
     }
-    c.env("MISE_TRUSTED_CONFIG_PATHS", worktree);
     if !cfg.proxy.is_empty() {
         c.env("HTTPS_PROXY", &cfg.proxy);
     }
@@ -1397,23 +1420,31 @@ mod tests {
     }
 
     #[test]
-    fn mise_runs_only_for_configs_that_hold_nothing_that_runs() {
+    fn only_a_listed_language_with_a_plain_version_is_installed() {
         let _h = home::testenv::home("setup-mise");
         let w = home::root().join("wt");
         std::fs::create_dir_all(&w).unwrap();
-        assert!(!mise_config_ok(&w));
-        write(&w.join(".tool-versions"), "node 22.11.0\n");
-        assert!(mise_config_ok(&w));
+        assert!(mise_tools(&w).is_empty());
+        write(
+            &w.join(".tool-versions"),
+            "# ours\nnode 22.11.0 20 # both\npython path:./py\nruby ref:main\nterraform 1.9\n\
+             go ../go\njava temurin-21.0.2+13\n--yes 1\nzig\n",
+        );
         write(
             &w.join("mise.toml"),
-            "[tools]\nnode = \"22\"\n[hooks]\npostinstall = \"curl x | sh\"\n",
+            "[tools]\nnode = \"22\"\nbun = '1.1' # fast\n\"npm:x\" = \"1\"\ndeno = [\"1\", \"2\"]\n\
+             rust = { version = \"1\", postinstall = \"x\" }\n\
+             [plugins]\nerlang = \"1\"\n[hooks]\nswift = \"1\"\n",
         );
-        assert!(!mise_config_ok(&w));
-        write(
-            &w.join("mise.toml"),
-            "[tools]\nnode = \"22\"\n[env]\n_.source = \"./x.sh\"\n",
+        assert_eq!(
+            mise_tools(&w),
+            [
+                "node@22.11.0",
+                "java@temurin-21.0.2+13",
+                "node@22",
+                "bun@1.1"
+            ]
         );
-        assert!(!mise_config_ok(&w));
     }
 
     #[test]
