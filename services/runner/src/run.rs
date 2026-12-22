@@ -254,19 +254,46 @@ pub fn natural_end(p: &stream::Parser, asked: bool, stderr: &str) -> End {
 /// How long an interrupt waits for Claude Code to end its turn.
 const UNANSWERED: Duration = Duration::from_secs(20);
 
-/// Kills Claude's whole process group.
-fn kill_group(child: &mut Child) {
+/// How long Claude has to end by itself before it is killed.
+const GRACE: Duration = Duration::from_secs(10);
+/// The same once a person stopped the run: they are waiting for it.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// How long `s` gives Claude to end by itself.
+fn grace(s: Signal) -> Duration {
+    match s {
+        Signal::Stop | Signal::EpochMoved | Signal::Wipe => STOP_GRACE,
+        // The session goes on elsewhere or later: it gets time to be saved.
+        Signal::HandedOver | Signal::Paused => GRACE,
+    }
+}
+
+/// Ends Claude's whole process group: asked first, then killed after
+/// `grace`. What Claude started and left behind goes with it.
+fn kill_group(child: &mut Child, grace: Duration) {
     let pid = child.id() as i32;
     // SAFETY: signalling our own child's process group.
     unsafe {
         libc::kill(-pid, libc::SIGTERM);
     }
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + grace;
     while Instant::now() < until {
-        if let Ok(Some(_)) = child.try_wait() {
-            return;
+        // Not reaped by this look, so the group's number stays ours.
+        // SAFETY: `info` is valid for the call, and zero is a valid value.
+        let ended = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let r = libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            );
+            r != 0 || info.si_pid() != 0
+        };
+        if ended {
+            break;
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(50));
     }
     // SAFETY: as above.
     unsafe {
@@ -1809,7 +1836,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
         // Signals from the daemon.
         if let Some(sig) = shared.current() {
-            kill_group(&mut child);
+            kill_group(&mut child, grace(sig));
             stopped = Some(match sig {
                 Signal::EpochMoved => End::new(Outcome::Stopped, "R-EPOCH-MOVED", None),
                 Signal::Wipe => End::new(Outcome::Stopped, "R-WIPE", None),
@@ -1873,7 +1900,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 .and_then(disk_low_midrun)
         });
         if let Some(e) = lim {
-            kill_group(&mut child);
+            kill_group(&mut child, GRACE);
             stopped = Some(e);
             break;
         }
@@ -1913,7 +1940,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
         if asked_at.is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
             // Claude should stop after `ask`; make sure it does.
-            kill_group(&mut child);
+            kill_group(&mut child, GRACE);
             break;
         }
         if eof {
@@ -1969,7 +1996,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             }
             if asked {
                 // Claude should stop after `ask`; make sure it does.
-                kill_group(&mut child);
+                kill_group(&mut child, GRACE);
                 break;
             }
         }
@@ -2404,6 +2431,61 @@ mod rounds;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Starts `script` in its own group and waits until it said its line.
+    fn group(script: &str) -> (Child, i32) {
+        use std::io::BufRead;
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        (child, line.trim().parse().unwrap())
+    }
+
+    /// Whether `pid` is gone within a few seconds.
+    fn gone(pid: i32) -> bool {
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            // SAFETY: signal 0 only asks whether the process is there.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    fn a_stop_ends_a_process_that_will_not_end_and_all_it_started() {
+        // Neither the process nor what it started listens to the first ask.
+        let (mut child, started) =
+            group("trap '' TERM; sleep 60 >/dev/null & echo $!; while :; do sleep 1; done");
+        let from = Instant::now();
+        kill_group(&mut child, Duration::from_millis(300));
+        assert!(from.elapsed() < Duration::from_secs(5));
+        assert!(gone(started));
+
+        // The process ends when asked; what it started doesn't.
+        let (mut child, started) =
+            group("(trap '' TERM; exec sleep 60) >/dev/null & p=$!; sleep 0.3; echo $p; wait");
+        let from = Instant::now();
+        kill_group(&mut child, Duration::from_secs(30));
+        assert!(from.elapsed() < Duration::from_secs(10));
+        assert!(gone(started));
+    }
+
+    #[test]
+    fn a_person_who_stops_a_run_does_not_wait_long() {
+        assert_eq!(grace(Signal::Stop), STOP_GRACE);
+        assert_eq!(grace(Signal::EpochMoved), STOP_GRACE);
+        assert_eq!(grace(Signal::HandedOver), GRACE);
+    }
 
     fn feed(lines: &[&str]) -> stream::Parser {
         let mut p = stream::Parser::new(Path::new("/w"), Path::new("/h"));
