@@ -1764,6 +1764,7 @@ pub async fn implement_result(
     super::implement::ImplementResult {
         files_modified: files,
         timed_out: false,
+        ended_by_itself: true,
         conversation_log: vec![],
         writes: Default::default(),
         outside_plan: Vec::new(),

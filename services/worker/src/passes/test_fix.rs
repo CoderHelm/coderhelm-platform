@@ -1126,6 +1126,15 @@ async fn read_ticket(
     provider: &ModelProvider,
     usage: &mut TokenUsage,
 ) -> Option<TicketRead> {
+    // The person's machine reads the ticket. A link to a failing run is
+    // read here all the same: its report goes away with time.
+    if provider.on_machine() {
+        let links = fix_ticket::run_links(&format!("{}\n{}", msg.title, msg.body));
+        return Some(TicketRead {
+            about_tests: !links.is_empty(),
+            ..Default::default()
+        });
+    }
     let reply = provider::converse_simple(
         state,
         provider,

@@ -76,6 +76,7 @@ pub mod summary;
 pub mod team_work;
 pub mod unchecked;
 pub mod upload;
+pub mod usage;
 pub mod verdict;
 
 use serde::{Deserialize, Serialize};

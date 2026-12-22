@@ -1393,14 +1393,18 @@ pub(crate) struct Tally {
     pub rounds: u32,
     pub pushed: u32,
     pub held: String,
+    /// A round ran out of time before it had a fix.
+    pub short: bool,
 }
 
 /// [`Tally`] from the run record.
 pub(crate) async fn ci_tally(state: &WorkerState, team_id: &str, run_id: &str) -> Tally {
+    let held = super::held_fix::load(state, team_id, run_id).await;
     Tally {
         rounds: run_number(state, team_id, run_id, "ci_fix_attempts").await,
         pushed: run_number(state, team_id, run_id, "ci_fix_commits").await,
-        held: super::held_fix::load(state, team_id, run_id).await.why,
+        held: held.why,
+        short: held.out_of_time,
     }
 }
 
@@ -1416,7 +1420,8 @@ pub(crate) fn ci_failing_reason(checks: &[String], excerpt: &str, tally: Tally) 
     if !excerpt.trim().is_empty() {
         r.push_str(&format!(": {}", common::truncate_str(excerpt.trim(), 240)));
     }
-    let rounds = common::ci_unrelated::rounds_said(tally.rounds, tally.pushed, &tally.held);
+    let rounds =
+        common::ci_unrelated::rounds_said(tally.rounds, tally.pushed, &tally.held, tally.short);
     if !rounds.is_empty() {
         r.push_str(&format!(". {rounds}"));
     }
@@ -3645,6 +3650,77 @@ pub async fn run(
                 }
                 Err(e) => Err(e),
             };
+            // A step that ended at its time is decided once
+            // (`round::time_up`): finished work goes to the push gate like
+            // any other, never dropped for the clock; unchecked work gets a
+            // step for its checks and the push with no model call.
+            let ran = match ran {
+                Ok(mut result) if result.timed_out => {
+                    let gh = super::round::Pr {
+                        github: &github,
+                        owner: &repo_owner,
+                        repo: &repo_name,
+                        branch: &branch,
+                    };
+                    match at_time(state, &msg, &gh, &ci_round, &result, &start).await {
+                        AtTime::Finished => {
+                            result.timed_out = false;
+                            Ok(result)
+                        }
+                        AtTime::GoOn | AtTime::OutOfTime => Ok(result),
+                        AtTime::Park => {
+                            write_pass_trace(
+                                state,
+                                &msg.team_id,
+                                &msg.run_id,
+                                &format!("ci_fix:{}", cycle + 1),
+                                pass_start,
+                                &usage_before,
+                                &usage,
+                                None,
+                            )
+                            .await;
+                            mark_events_processed(state, &msg.run_id, &events).await;
+                            park_round(
+                                state,
+                                &msg,
+                                (&ticket_msg, &usage),
+                                &pr_ref,
+                                &ci_round,
+                                false,
+                                created_at,
+                                &start,
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                        AtTime::Keep(why) => {
+                            mark_events_processed(state, &msg.run_id, &events).await;
+                            super::round::clear(state, &msg.team_id, &msg.run_id).await;
+                            // On the record, so Retry goes on from the kept fix.
+                            super::round::hold(state, &msg.team_id, &msg.run_id, &ci_round, &why)
+                                .await;
+                            tried.push(format!("attempt {attempt} wasn't pushed: {why}"));
+                            return hand_off_red_ci(
+                                state,
+                                &msg,
+                                &ticket_msg,
+                                &github,
+                                &pr_ref,
+                                &usage,
+                                wall_clock_secs(created_at, &start),
+                                &events,
+                                super::GaveUp::Held,
+                                &excerpt_line,
+                                &tried,
+                                &super::held_fix::needed(&why, &ci_round.wip_branch),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                other => other,
+            };
             // A fault inside the attempt (its changes couldn't land, the
             // pass errored) leaves here with its text: the round takes the
             // way around it below, never "the round didn't finish".
@@ -3834,6 +3910,15 @@ pub async fn run(
                                         return Ok(());
                                     }
                                     super::round::clear(state, &msg.team_id, &msg.run_id).await;
+                                    // On the record, so Retry goes on from the kept fix.
+                                    super::round::hold(
+                                        state,
+                                        &msg.team_id,
+                                        &msg.run_id,
+                                        &ci_round,
+                                        &hold.said,
+                                    )
+                                    .await;
                                     super::webhooks::emit_ci_fix_completed(
                                         state, &ci_fix, "held", 0,
                                     )
@@ -5423,6 +5508,108 @@ async fn park_round(
     Ok(RoundEnd::Parked)
 }
 
+/// What a CI fix round does next with a step that ended at its time, once
+/// [`round::time_up`](super::round::time_up) decided it and what that
+/// needs is saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AtTime {
+    /// Finished: on to the push gate like any finished step.
+    Finished,
+    /// A step for the checks and the push, or the push alone, with no
+    /// model call: the round is parked without spending an attempt.
+    Park,
+    /// Cut short mid-work with steps left: a fresh step goes on.
+    GoOn,
+    /// Written and not pushed, kept on its WIP branch, and why.
+    Keep(String),
+    /// Out of time before it had a fix.
+    OutOfTime,
+}
+
+/// What [`round::time_up`](super::round::time_up) reads of a step that
+/// ended at its time: `files` the round has on its WIP branch, `head` that
+/// branch's head after the step, `check_left` whether the round still has
+/// its one step for checks alone. Whether steps remain is the round's own
+/// count after this step (`round_step::after_step`).
+pub(crate) fn ended_at_time(
+    round: &run_round::Round,
+    head: &str,
+    result: &super::implement::ImplementResult,
+    files: Vec<String>,
+    check_left: bool,
+) -> super::round::Ended {
+    super::round::Ended {
+        files,
+        owed: result.owed.clone(),
+        unchecked: result.evidence.sandbox.refused_for_time,
+        by_itself: result.ended_by_itself,
+        may_continue: super::round_step::after_step(round, head, result).may_continue(),
+        check_left,
+    }
+}
+
+/// Decides a CI fix step that ended at its time (`round::time_up`) and
+/// keeps what the next step or the run's words need on the held fix:
+/// the owed checks, the push owed for want of time, or that the round ran
+/// out of time.
+async fn at_time(
+    state: &WorkerState,
+    msg: &ResumeMessage,
+    gh: &super::round::Pr<'_>,
+    round: &run_round::Round,
+    result: &super::implement::ImplementResult,
+    start: &std::time::Instant,
+) -> AtTime {
+    use super::round::TimeUp;
+    let head = super::round::branch_head(gh.github, gh.owner, gh.repo, &round.wip_branch).await;
+    let files = super::round::round_files(
+        gh,
+        &round.wip_branch,
+        &round.base_sha,
+        &result.files_modified,
+    )
+    .await;
+    let held = super::held_fix::load(state, &msg.team_id, &msg.run_id).await;
+    let ended = ended_at_time(round, &head, result, files, held.check_left());
+    let waiting = || super::held_fix::Waiting {
+        head: head.clone(),
+        sandbox: result.evidence.sandbox.clone(),
+        checks: result.evidence.checks.clone(),
+        notes: result.evidence.notes.clone(),
+    };
+    let decided = super::round::time_up(&ended);
+    info!(run_id = msg.run_id, decided = ?decided, files = ended.files.len(), by_itself = ended.by_itself, "A CI fix step ended at its time");
+    match decided {
+        TimeUp::Gate if ended.files.is_empty() => AtTime::Finished,
+        TimeUp::Gate if super::round::may_push(*start, std::time::Instant::now()) => {
+            AtTime::Finished
+        }
+        // Checked and whole, with no time left in this invocation to push:
+        // only the push waits for the next one.
+        TimeUp::Gate => {
+            let held = held.owe_push(waiting());
+            super::held_fix::save(state, &msg.team_id, &msg.run_id, &held).await;
+            AtTime::Park
+        }
+        TimeUp::GoOn => AtTime::GoOn,
+        TimeUp::Check => {
+            let held = held.owe_checks("its checks hadn't run on its last edit", waiting());
+            super::held_fix::save(state, &msg.team_id, &msg.run_id, &held).await;
+            AtTime::Park
+        }
+        TimeUp::Keep(why) => {
+            let held = held.held(&why, &[], None);
+            super::held_fix::save(state, &msg.team_id, &msg.run_id, &held).await;
+            AtTime::Keep(why)
+        }
+        TimeUp::Nothing => {
+            let held = held.ran_out();
+            super::held_fix::save(state, &msg.team_id, &msg.run_id, &held).await;
+            AtTime::OutOfTime
+        }
+    }
+}
+
 /// Keeps a held CI fix for the round's next step (`held_fix`): what held it,
 /// and its result when a red step still waits to be compared with the code
 /// before it.
@@ -5639,6 +5826,47 @@ async fn run_fix_round(
         repo: pr.repo,
         branch: pr.branch,
     };
+    // A step that ended at its time is decided once (`round::time_up`):
+    // finished work goes on like any finished step, never dropped or kept
+    // for the clock alone.
+    let mut result = result;
+    if let Ok(r) = &mut result {
+        if r.timed_out && round.kind == run_round::Kind::CiFix {
+            match at_time(state, msg, &gh, &round, r, start).await {
+                AtTime::Finished => r.timed_out = false,
+                AtTime::GoOn | AtTime::OutOfTime => {}
+                AtTime::Park => {
+                    return park_round(
+                        state,
+                        msg,
+                        (&ctx.ticket_msg, &ctx.usage),
+                        pr,
+                        &round,
+                        false,
+                        created_at,
+                        start,
+                    )
+                    .await;
+                }
+                AtTime::Keep(why) => {
+                    super::round::clear(state, &msg.team_id, &msg.run_id).await;
+                    // On the record, so Retry goes on from the kept fix.
+                    super::round::hold(state, &msg.team_id, &msg.run_id, &round, &why).await;
+                    return Ok(RoundEnd::Held {
+                        why,
+                        wip: round.wip_branch.clone(),
+                    });
+                }
+            }
+        } else if r.timed_out {
+            let head =
+                super::round::branch_head(&ctx.github, pr.owner, pr.repo, &round.wip_branch).await;
+            let ended = ended_at_time(&round, &head, r, r.files_modified.clone(), false);
+            if super::round::time_up(&ended) == super::round::TimeUp::Gate {
+                r.timed_out = false;
+            }
+        }
+    }
     match result {
         Ok(mut r) if r.timed_out => {
             // What this step was too short to start is owed: the next step
@@ -5847,6 +6075,9 @@ async fn run_fix_round(
                             .await;
                         }
                         super::round::clear(state, &msg.team_id, &msg.run_id).await;
+                        // On the record, so Retry goes on from the kept fix.
+                        super::round::hold(state, &msg.team_id, &msg.run_id, &round, &hold.said)
+                            .await;
                         return Ok(RoundEnd::Held {
                             why: hold.said,
                             wip: round.wip_branch.clone(),
@@ -10351,7 +10582,8 @@ async fn stop_red(
             .await;
     }
     let tally = ci_tally(state, &ticket_msg.team_id, run_id).await;
-    let rounds = common::ci_unrelated::rounds_said(tally.rounds, tally.pushed, &tally.held);
+    let rounds =
+        common::ci_unrelated::rounds_said(tally.rounds, tally.pushed, &tally.held, tally.short);
     let context = context.trim().trim_end_matches('.');
     let reason = [red.reason(), rounds, context.to_string()]
         .into_iter()
@@ -13568,4 +13800,144 @@ mod own_round_tests {
 /// a person's machine didn't take (`local_run::fix_route`).
 pub(crate) async fn resume_again(state: &WorkerState, msg: &ResumeMessage, delay_seconds: i32) {
     send_delayed_resume(state, msg, delay_seconds).await
+}
+
+#[cfg(test)]
+mod at_time_tests {
+    use super::super::implement::{checked_alone, ImplementResult};
+    use super::super::proof::SandboxRecord;
+    use super::super::push_checks::{self, Gate};
+    use super::super::round::{time_up, TimeUp};
+    use super::*;
+    use crate::passes::checks::CheckKind;
+
+    const FILES: [&str; 2] = ["src/cart/total.ts", "src/cart/total.test.ts"];
+
+    fn green() -> SandboxRecord {
+        SandboxRecord {
+            ran: vec![CheckKind::Typecheck, CheckKind::Tests],
+            passed: vec![CheckKind::Typecheck, CheckKind::Tests],
+            ..Default::default()
+        }
+    }
+
+    /// A CI fix round on a check that needs a browser on the preview: one
+    /// step in all (`CI_ONLY_MAX_STEPS`), its first step taken.
+    fn ci_only_round() -> run_round::Round {
+        let mut r = run_round::Round::start(
+            run_round::Kind::CiFix,
+            1,
+            "base",
+            "Fix the preview check.",
+            true,
+            chrono::Utc::now(),
+        );
+        r.ci_only = "the failing check needs a browser on the preview".into();
+        r.wip_branch = run_round::wip_branch("feat/cart");
+        r
+    }
+
+    /// The step edited its files, the sandbox ran green on the last edit,
+    /// and the coder closed with its own account, inside the wrap-up
+    /// window: `implement::run` says timed out with nothing owed.
+    fn finished_in_the_window() -> ImplementResult {
+        let mut r = checked_alone("Fixed the total.".into(), Vec::new(), green());
+        r.files_modified = FILES.iter().map(|f| f.to_string()).collect();
+        r.timed_out = true;
+        r.ended_by_itself = true;
+        r
+    }
+
+    fn files() -> Vec<String> {
+        FILES.iter().map(|f| f.to_string()).collect()
+    }
+
+    /// The exact case: one step, used; finished, checked work at the
+    /// wrap-up window. It goes to the push gate, which pushes it, and the
+    /// round never says it changed no code.
+    #[test]
+    fn a_finished_step_in_the_wrap_up_window_reaches_the_push_gate() {
+        let round = ci_only_round();
+        let result = finished_in_the_window();
+        let ended = ended_at_time(&round, "head-1", &result, files(), true);
+        assert!(!ended.may_continue, "the round's one step is used");
+        assert_eq!(time_up(&ended), TimeUp::Gate);
+        match push_checks::decide(&result.evidence.sandbox, &result.evidence.checks, &files()) {
+            Gate::Push(_) => {}
+            other => panic!("a green, finished fix is pushed: {other:?}"),
+        }
+        // The gate keeps its own rules: a red last run is still held.
+        let red = SandboxRecord {
+            passed: vec![CheckKind::Typecheck],
+            ..green()
+        };
+        assert!(matches!(
+            push_checks::decide(&red, &[], &files()),
+            Gate::Hold(_)
+        ));
+    }
+
+    /// Written, never checked on the last edit: a step for the checks and
+    /// the push with no model call; once it is used, the fix is kept on its
+    /// WIP branch with its reason.
+    #[test]
+    fn an_unchecked_fix_gets_its_checks_then_is_kept() {
+        let round = ci_only_round();
+        let mut result = finished_in_the_window();
+        result.evidence.sandbox.refused_for_time = true;
+        let ended = ended_at_time(&round, "head-1", &result, files(), true);
+        assert_eq!(time_up(&ended), TimeUp::Check);
+        let spent = ended_at_time(&round, "head-1", &result, files(), false);
+        match time_up(&spent) {
+            TimeUp::Keep(why) => {
+                let said = common::ci_unrelated::rounds_said(1, 0, &why, false);
+                assert!(said.contains("isn't pushed"), "{said}");
+                assert!(!said.contains("no change"), "{said}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Cut off mid-work: a fresh step while steps remain; with none left
+    /// and nothing written, the words say it ran out of time.
+    #[test]
+    fn a_cut_step_goes_on_or_says_it_ran_out_of_time() {
+        let mut round = ci_only_round();
+        round.ci_only.clear();
+        let mut result = finished_in_the_window();
+        result.ended_by_itself = false;
+        result.files_modified.clear();
+        let ended = ended_at_time(&round, "head-1", &result, Vec::new(), true);
+        assert!(ended.may_continue);
+        assert_eq!(time_up(&ended), TimeUp::GoOn);
+        let last = ended_at_time(&ci_only_round(), "head-1", &result, Vec::new(), true);
+        assert_eq!(time_up(&last), TimeUp::Nothing);
+        let said = common::ci_unrelated::rounds_said(1, 0, "", true);
+        assert!(
+            said.contains("ran out of time before it had a fix"),
+            "{said}"
+        );
+        // Closed by itself with no edits: the one ending that found nothing.
+        let mut quiet = finished_in_the_window();
+        quiet.files_modified.clear();
+        let none = ended_at_time(&ci_only_round(), "head-1", &quiet, Vec::new(), true);
+        assert_eq!(time_up(&none), TimeUp::Gate);
+        assert!(common::ci_unrelated::rounds_said(1, 0, "", false).contains("changed no code"));
+    }
+
+    /// Both CI fix steps decide a step at its time before anything ends
+    /// the round, and a kept fix is on the record for Retry.
+    #[test]
+    fn every_ci_fix_step_decides_at_its_time_first() {
+        let src = include_str!("resume.rs");
+        let first = &src[src.find("let ran = match ran {").expect("the first step")..];
+        let first = &first[..first.find("let fault: Option<String>").unwrap()];
+        assert!(first.contains("at_time(state"));
+        assert!(first.contains("super::round::hold("));
+        let later = &src[src.find("async fn run_fix_round(").expect("later steps")..];
+        let later = &later[..later.find("\nasync fn ").unwrap_or(later.len())];
+        let decided = later.find("at_time(state").expect("later steps decide");
+        let ended = later.find("stop_landing").expect("the old ending");
+        assert!(decided < ended);
+    }
 }
