@@ -15,12 +15,19 @@
 // (getByRole, getByLabel, ...). Every address is a path on the side's own
 // host.
 //
+// Every scenario is clicked and typed the way a person does it. The one or
+// two marked `film` are also filmed: the page's own pictures (the DevTools
+// screencast) with their times, drawn again on a blank page of the driver's
+// own with a pointer, a ring on each click and a caption. Nothing is added to
+// the page under test for the video's sake. A saved sign-in runs first, in a
+// browser context that is never filmed.
+//
 // What it writes to $CODERHELM_OUT: results.json (per scenario and side,
-// every assertion's result, its frames, the video, the GIF, the trace, the
+// every assertion's result, its frames, the video, the trace, the
 // console errors and failed requests; what a budget cut; what the redaction
 // dropped) and the media as a base64 tar.gz in numbered parts
 // (media.b64.000, ...). Nothing leaves before the redaction: masks on every
-// page and frame, then OCR over every frame, video and GIF; a frame that
+// page and frame, then OCR over every frame and video; a frame that
 // still shows a held secret, an email address or a phone number is dropped
 // and named.
 
@@ -33,6 +40,8 @@ import zlib from 'node:zlib';
 const now = () => Date.now();
 // The secret values, once read: every line written out is scrubbed of them.
 let HELD = [];
+// The servers started here, stopped however the driver ends.
+const CHILDREN = [];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ── helpers (exported for driver.test.mjs) ─────────────────────────────────
@@ -137,6 +146,69 @@ export function zipTexts(buf) {
   return out;
 }
 
+// ── the film's timing (pure) ───────────────────────────────────────────────
+
+/** Pictures per second of the video. */
+export const FPS = 20;
+/** The longest a still page is held, in ms: what is left of a wait. */
+export const STILL_MS = 1200;
+/** The longest one chapter runs, in ms: a longer one is played faster. */
+export const CHAPTER_MS = 9000;
+
+/** Maps the run's clock to the video's. `times`: when anything changed
+ *  (frames, pointer moves, step ends), in ms; `ends`: when each chapter
+ *  ends. A stretch where nothing changes is held `STILL_MS` at most, and a
+ *  chapter still longer than `CHAPTER_MS` (a page that keeps moving while it
+ *  loads) is played faster. Returns `[run ms, video ms]` points in order. */
+export function timeline(times, ends) {
+  const all = [...new Set([...times, ...ends])].sort((a, b) => a - b);
+  if (!all.length) return [];
+  const kept = [[all[0], 0]];
+  for (let i = 1; i < all.length; i++) {
+    kept.push([all[i], kept[i - 1][1] + Math.min(all[i] - all[i - 1], STILL_MS)]);
+  }
+  const out = [[kept[0][0], 0]];
+  const stops = [...new Set([...ends, all[all.length - 1]])].sort((a, b) => a - b);
+  let from = 0;
+  let base = 0;
+  let k = 1;
+  for (const stop of stops) {
+    const to = onVideo(kept, stop);
+    const speed = to - from > CHAPTER_MS ? CHAPTER_MS / (to - from) : 1;
+    for (; k < kept.length && kept[k][0] <= stop; k++) out.push([kept[k][0], base + (kept[k][1] - from) * speed]);
+    base += (to - from) * speed;
+    from = to;
+  }
+  return out;
+}
+
+/** Where `t` (run ms) falls in the video, in ms. */
+export function onVideo(map, t) {
+  if (!map.length || t <= map[0][0]) return 0;
+  for (let i = 1; i < map.length; i++) {
+    const [t1, v1] = map[i];
+    if (t <= t1) {
+      const [t0, v0] = map[i - 1];
+      return t1 === t0 ? v1 : v0 + ((v1 - v0) * (t - t0)) / (t1 - t0);
+    }
+  }
+  return map[map.length - 1][1];
+}
+
+/** The chapters of a video as ffmpeg's metadata: one per check, titled with
+ *  what it expects. `ends` in video ms. */
+export function chapterFile(titles, ends) {
+  const esc = (t) => String(t).replace(/([=;#\\\n])/g, '\\$1');
+  let from = 0;
+  let out = ';FFMETADATA1\n';
+  titles.forEach((t, i) => {
+    const to = Math.max(from + 1, Math.round(ends[i]));
+    out += `[CHAPTER]\nTIMEBASE=1/1000\nSTART=${Math.round(from)}\nEND=${to}\ntitle=${esc(t)}\n`;
+    from = to;
+  });
+  return out;
+}
+
 /** The style painted on every page: masked elements become solid blocks in
  *  the video and the trace too, not only in the frames Playwright masks. */
 export function maskCss(selectors) {
@@ -152,7 +224,69 @@ export function maskCss(selectors) {
   const clear = 'background: transparent !important; color: transparent !important; -webkit-text-fill-color: transparent !important; caret-color: transparent !important; text-shadow: none !important; border-color: transparent !important; box-shadow: none !important; outline: none !important;';
   const media = selectors.map((s) => `${s} img, ${s} svg, ${s} video, ${s} canvas, ${s} picture`).join(',\n');
   const holders = selectors.map((s) => `${s}::placeholder, ${s} *::placeholder`).join(',\n');
-  return `${list} { ${paint} }\n${inner} { ${clear} }\n${media} { opacity: 0 !important; }\n${holders} { color: transparent !important; }`;
+  return `${list} { ${paint} }\n${inner} { ${clear} }\n${media} { opacity: 0 !important; }\n${holders} { color: transparent !important; }\n${PRIVATE_TEXT}`;
+}
+
+/** Email addresses and phone numbers in a page's text are marked through
+ *  the CSS highlight registry, so the page's own elements never change, and
+ *  painted over before the first picture of them is made. */
+const PRIVATE_TEXT = '::highlight(coderhelm-private) { color: transparent; -webkit-text-fill-color: transparent; background-color: #d1d5db; text-shadow: none; }';
+
+/** Runs in the page before its own scripts: marks what `PRIVATE_TEXT`
+ *  paints over, and hides a field whose value is one. */
+function markPrivate({ email, phone, reserved }) {
+  if (typeof Highlight === 'undefined' || !CSS.highlights) return;
+  const mark = new Highlight();
+  const E = new RegExp(email, 'g');
+  const P = new RegExp(phone, 'g');
+  const ok = (m) => {
+    const d = m.split('@').pop().toLowerCase();
+    return reserved.some((r) => (r.startsWith('.') ? d === r.slice(1) || d.endsWith(r) : d === r || d.endsWith(`.${r}`)));
+  };
+  const held = new WeakMap();
+  const text = (n) => {
+    for (const r of held.get(n) || []) mark.delete(r);
+    const t = n.nodeValue || '';
+    const found = [];
+    const add = (m) => {
+      const r = new Range();
+      r.setStart(n, m.index);
+      r.setEnd(n, m.index + m[0].length);
+      mark.add(r);
+      found.push(r);
+    };
+    if (t.length > 6) {
+      if (t.includes('@')) for (const m of t.matchAll(E)) if (!ok(m[0])) add(m);
+      for (const m of t.matchAll(P)) add(m);
+    }
+    if (found.length) held.set(n, found);
+    else held.delete(n);
+  };
+  const field = (el) => {
+    const v = el.value || '';
+    const hit = [...v.matchAll(E)].some((m) => !ok(m[0])) || v.search(P) >= 0;
+    if (hit) el.style.setProperty('-webkit-text-security', 'square', 'important');
+    else if (el.style.getPropertyValue('-webkit-text-security')) el.style.removeProperty('-webkit-text-security');
+  };
+  const walk = (root) => {
+    if (root.nodeType === 3) return text(root);
+    if (root.nodeType !== 1 && root.nodeType !== 9) return;
+    const w = document.createTreeWalker(root, 4);
+    for (let n = w.nextNode(); n; n = w.nextNode()) text(n);
+    if (root.matches && root.matches('input,textarea')) field(root);
+    root.querySelectorAll('input,textarea').forEach(field);
+  };
+  new MutationObserver((list) => {
+    for (const m of list) {
+      if (m.type === 'characterData') text(m.target);
+      else for (const n of m.addedNodes) walk(n);
+    }
+  }).observe(document, { subtree: true, childList: true, characterData: true });
+  document.addEventListener('input', (e) => { const t = e.target; if (t && t.matches && t.matches('input,textarea')) field(t); }, true);
+  // A value a script sets fires no event: looked at again before a picture.
+  document.addEventListener('__coderhelm_look', () => document.querySelectorAll('input,textarea').forEach(field));
+  CSS.highlights.set('coderhelm-private', mark);
+  walk(document);
 }
 
 /** Puts the mask style into every open shadow root too, where the page's
@@ -251,8 +385,36 @@ async function poll(check, timeout) {
   }
 }
 
+/** A hand nobody films: no pauses. */
+const QUIET = { move() {}, press() {}, travel: 0, key: 0 };
+
+/** Brings the pointer to an element the way a hand does, told to `hand`
+ *  (the film). */
+async function reach(page, l, timeout, hand) {
+  await l.waitFor({ state: 'visible', timeout });
+  await l.scrollIntoViewIfNeeded({ timeout }).catch(() => {});
+  const b = await l.boundingBox();
+  if (!b) return;
+  const x = b.x + b.width / 2, y = b.y + b.height / 2;
+  hand.move(x, y);
+  await page.mouse.move(x, y, { steps: 4 });
+  await sleep(hand.travel);
+  hand.press(x, y);
+}
+
+/** Types into a field key by key, after clearing it. A field that takes no
+ *  typed text (a date, a colour, a range) is filled in one go. */
+async function type(page, l, value, timeout, hand) {
+  await reach(page, l, timeout, hand);
+  const kind = await l.evaluate((e) => (e.tagName === 'INPUT' ? e.type : '')).catch(() => '');
+  if (/^(date|time|datetime-local|month|week|color|range)$/.test(kind)) return l.fill(value, { timeout });
+  await l.click({ timeout });
+  await l.fill('', { timeout });
+  await l.pressSequentially(value, { delay: hand.key, timeout });
+}
+
 /** Runs one step; throws with a one-line reason when it fails. */
-async function step(page, s, base, timeout, wrap = (u) => u) {
+async function step(page, s, base, timeout, wrap = (u) => u, hand = QUIET) {
   switch (s.do) {
     case 'goto': {
       const url = joinPath(base, s.path);
@@ -262,14 +424,23 @@ async function step(page, s, base, timeout, wrap = (u) => u) {
       await page.waitForLoadState('networkidle', { timeout: Math.min(3000, timeout) }).catch(() => {});
       return;
     }
-    case 'click': return locate(page, s.target).first().click({ timeout });
-    case 'fill': return locate(page, s.target).first().fill(s.value, { timeout });
+    case 'click': {
+      const l = locate(page, s.target).first();
+      await reach(page, l, timeout, hand);
+      return l.click({ timeout });
+    }
+    case 'fill': return type(page, locate(page, s.target).first(), s.value, timeout, hand);
     case 'select': {
       const l = locate(page, s.target).first();
+      await reach(page, l, timeout, hand);
       try { await l.selectOption({ label: s.option }, { timeout }); } catch { await l.selectOption(s.option, { timeout }); }
       return;
     }
-    case 'check': return locate(page, s.target).first().check({ timeout });
+    case 'check': {
+      const l = locate(page, s.target).first();
+      await reach(page, l, timeout, hand);
+      return l.check({ timeout });
+    }
     case 'press': return page.keyboard.press(s.key === 'Space' ? ' ' : s.key);
     case 'expect': {
       const l = locate(page, s.target);
@@ -306,9 +477,9 @@ async function matchesMask(page, s, masks) {
   } catch { return false; }
 }
 
-function contextOptions(side, access, viewport, video) {
+function contextOptions(side, access, viewport, session) {
   const o = { viewport: { width: viewport[0], height: viewport[1] } };
-  if (video) o.recordVideo = { dir: video, size: o.viewport };
+  if (session) o.storageState = session;
   if (access.kind === 'basic' && access.secret && side.access) {
     const i = access.secret.indexOf(':');
     o.httpCredentials = { username: access.secret.slice(0, i), password: access.secret.slice(i + 1), origin: new URL(side.url).origin };
@@ -372,13 +543,11 @@ async function focusOf(page, s) {
   });
 }
 
-/** One run of a scenario on one side at one width. */
-async function runOnce(env, sc, side, width, legEnd, rec, dir) {
-  const { browser, cfg, access, held } = env;
-  const viewport = width === 'phone' ? cfg.phone : cfg.desktop;
-  const videoDir = rec ? join(dir, 'video-raw') : null;
-  if (videoDir) mkdirSync(videoDir, { recursive: true });
-  const context = await browser.newContext(contextOptions(side, access, viewport, videoDir));
+/** A browser context for one side: its access, its session when a sign-in
+ *  was saved, and what is private painted over from the first picture. */
+async function open(env, side, viewport, session) {
+  const { browser, cfg, access } = env;
+  const context = await browser.newContext(contextOptions(side, access, viewport, session));
   await context.addInitScript((css) => {
     // Before the page's own scripts, and again once its head exists: the
     // style never throws into the page's console.
@@ -393,21 +562,83 @@ async function runOnce(env, sc, side, width, legEnd, rec, dir) {
     document.addEventListener('DOMContentLoaded', put);
     try { put(); } catch {}
   }, maskCss(cfg.masks));
+  await context.addInitScript(markPrivate, cfg.patterns);
   await guard(context, side, access);
+  return context;
+}
+
+/** The page's own pictures while a scenario runs, each with its time, and
+ *  where the pointer went. */
+async function startFilm(context, page, viewport, dir) {
+  mkdirSync(dir, { recursive: true });
+  const cdp = await context.newCDPSession(page);
+  const film = { frames: [], hand: [], travel: 420, key: 45 };
+  cdp.on('Page.screencastFrame', (f) => {
+    const file = join(dir, `${String(film.frames.length).padStart(5, '0')}.jpg`);
+    try {
+      writeFileSync(file, Buffer.from(f.data, 'base64'));
+      film.frames.push({ t: (f.metadata.timestamp || now() / 1000) * 1000, file });
+    } catch {}
+    cdp.send('Page.screencastFrameAck', { sessionId: f.sessionId }).catch(() => {});
+  });
+  film.move = (x, y) => film.hand.push({ t: now(), x, y, what: 'move' });
+  film.press = (x, y) => film.hand.push({ t: now(), x, y, what: 'press' });
+  film.stop = () => cdp.send('Page.stopScreencast').catch(() => {});
+  await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 92, maxWidth: viewport[0], maxHeight: viewport[1], everyNthFrame: 1 });
+  return film;
+}
+
+/** Why a failed step says nothing about the change, or '': the page needed
+ *  a host the sandbox can't reach, went to another site, or asked to sign
+ *  in. Then the check couldn't be made; it didn't fail. */
+async function notTheChange(page, sc, side, blocked, sentTo) {
+  if (blocked.size) return `the page needs ${[...blocked].slice(0, 3).join(', ')}, which the sandbox couldn't reach; add it to the hosts the sandbox may reach`;
+  try {
+    const at = new URL(page.url());
+    if (/^https?:$/.test(at.protocol) && at.host !== new URL(side.url).host) return `the page went to ${at.host}, outside the site under test`;
+  } catch {}
+  const fills = sc.steps.some((s) => s.do === 'fill' && /pass/i.test(JSON.stringify(s.target)));
+  // A flow that types a password of its own still counts as asked to sign in
+  // when opening its page led somewhere else and it is still there.
+  const sent = sentTo !== '' && page.url().split(/[?#]/)[0] === sentTo;
+  if ((!fills || sent) && (await page.locator('input[type="password"]').first().isVisible().catch(() => false))) {
+    return 'the page asked to sign in; save a test account in Preview access';
+  }
+  return '';
+}
+
+/** One run of a scenario on one side at one width. */
+async function runOnce(env, sc, side, width, legEnd, rec, dir) {
+  const { cfg, held, access } = env;
+  const viewport = width === 'phone' ? cfg.phone : cfg.desktop;
+  const context = await open(env, side, viewport, env.sessions[side.name]);
   if (rec) await context.tracing.start({ screenshots: true, snapshots: true });
   const page = await context.newPage();
   const consoleErrors = [];
   const failed = [];
+  const blocked = new Set();
   const pat = cfg.patterns;
   page.on('console', (m) => { if (m.type() === 'error' && consoleErrors.length < 20) consoleErrors.push(scrub(m.text(), held, pat).slice(0, 300)); });
   page.on('pageerror', (e) => { if (consoleErrors.length < 20) consoleErrors.push(scrub(String(e.message || e), held, pat).slice(0, 300)); });
-  page.on('requestfailed', (r) => { if (failed.length < 20) failed.push(scrub(`${r.method()} ${bareUrl(r.url())}: ${(r.failure() || {}).errorText || 'failed'}`, held, pat)); });
+  page.on('requestfailed', (r) => {
+    const why = (r.failure() || {}).errorText || 'failed';
+    if (/ERR_TUNNEL_CONNECTION_FAILED|ERR_PROXY/.test(why) && /^(document|script|xhr|fetch)$/.test(r.resourceType())) {
+      try { blocked.add(new URL(r.url()).host); } catch {}
+    }
+    if (failed.length < 20) failed.push(scrub(`${r.method()} ${bareUrl(r.url())}: ${why}`, held, pat));
+  });
   page.on('response', (r) => { if (r.status() >= 400 && failed.length < 20) failed.push(scrub(`${r.request().method()} ${bareUrl(r.url())}: ${r.status()}`, held, pat)); });
+  const film = rec && sc.film ? await startFilm(context, page, viewport, join(dir, 'film-raw')) : null;
+  const hand = film || QUIET;
   const started = now();
   const asserts = [];
   const typed = [];
+  // What the caption says when: each step, and each check with its result.
+  const said = [];
   let why = '';
   let stopped = '';
+  // Where opening a page led when that isn't the page that was asked for.
+  let sentTo = '';
   const wrap = (u) => withQuery(u, side, access);
   for (let i = 0; i < sc.steps.length; i++) {
     const s = sc.steps[i];
@@ -424,44 +655,106 @@ async function runOnce(env, sc, side, width, legEnd, rec, dir) {
       continue;
     }
     if (await matchesMask(page, s, cfg.masks)) typed.push(s.value);
+    const from = now();
     let err = '';
     try {
       // A goto adds the query secret to its own address only.
-      await step(page, s, side.url, t, wrap);
+      await step(page, s, side.url, t, wrap, hand);
+      if (s.do === 'goto') {
+        const at = page.url().split(/[?#]/)[0];
+        const end = (u) => new URL(u, side.url).pathname.replace(/\/$/, '');
+        sentTo = end(at) === end(s.path) ? '' : at;
+      }
     } catch (e) {
       err = scrub(String(e.message || e).split('\n')[0], held, pat).slice(0, 300);
     }
+    const other = err ? await notTheChange(page, sc, side, blocked, sentTo) : '';
     if (isAssert) {
-      const a = { says: s.says, passed: !err, error: err, at: now() - started, frame: '', full: '', clip: null };
+      const a = { says: s.says, passed: err ? (other ? null : false) : true, error: other || err, at: now(), end: 0, frame: '', full: '', clip: null };
       const base = `a${asserts.length}-${width}`;
-      const shoot = {};
       await maskShadows(page, maskCss(cfg.masks));
+      await page.evaluate(() => document.dispatchEvent(new Event('__coderhelm_look'))).catch(() => {});
       try {
-        await page.screenshot({ path: join(dir, `${base}-full.png`), ...shoot });
+        const box = await focusOf(page, s);
+        a.clip = focusClip(box, viewport[0], viewport[1]);
+        if (film) {
+          // Long enough to read what was checked and its result.
+          await sleep(left(legEnd, 1100));
+          const ring = s.do === 'expect' && !err && (s.state || 'visible') === 'visible';
+          said.push({ i, from, to: now(), check: { passed: a.passed, box: ring ? box : null, at: a.at } });
+        }
+        a.end = now();
+        await page.screenshot({ path: join(dir, `${base}-full.png`) });
         a.full = `${base}-full.png`;
-        a.clip = focusClip(await focusOf(page, s), viewport[0], viewport[1]);
-        await page.screenshot({ path: join(dir, `${base}.png`), clip: a.clip, ...shoot });
+        await page.screenshot({ path: join(dir, `${base}.png`), clip: a.clip });
         a.frame = `${base}.png`;
       } catch {}
       asserts.push(a);
-      if (err) stopped = 'an earlier assertion failed';
-    } else if (err) {
-      stopped = `step ${i + 1} (${s.do}) failed: ${err}`;
-      why = stopped;
+      if (err) stopped = other || 'an earlier check failed';
+      if (other) why = other;
+    } else {
+      if (film) {
+        await sleep(left(legEnd, 350));
+        said.push({ i, from, to: now(), check: null });
+      }
+      if (err) {
+        stopped = other || `step ${i + 1} (${s.do}) failed: ${err}`;
+        why = stopped;
+      }
     }
   }
-  // Hold on the result for a moment, so the video ends on what was
-  // checked rather than cutting off the instant it passed.
-  if (rec) await sleep(Math.min(1500, left(legEnd, 1500)));
+  const ended = now();
+  if (film) await film.stop();
   let trace = '';
   if (rec) {
     try { await context.tracing.stop({ path: join(dir, 'trace.zip') }); trace = 'trace.zip'; } catch {}
   }
-  const video = page.video();
   await context.close();
-  let webm = '';
-  if (video) { try { webm = await video.path(); } catch {} }
-  return { asserts, consoleErrors, failed, why, trace, webm, typed, secs: (now() - started) / 1000 };
+  return { asserts, consoleErrors, failed, why, trace, film, said, started, ended, typed, secs: (ended - started) / 1000 };
+}
+
+// ── the saved sign-in ─────────────────────────────────────────────────────
+
+/** Signs in once per side with the team's saved steps and test account, in
+ *  a context that is never filmed, traced or photographed. The session is
+ *  used by every scenario on that side. Returns why it didn't work, or ''. */
+async function signIn(env, side) {
+  const { cfg, account } = env;
+  const how = cfg.sign_in;
+  const end = now() + 45000;
+  const host = new URL(side.url).host;
+  const context = await open(env, side, cfg.desktop, null);
+  try {
+    const page = await context.newPage();
+    const t = () => Math.max(1, Math.min(cfg.budget.step_ms, end - now()));
+    // The account is only ever typed on the site under test.
+    const away = () => {
+      const at = new URL(page.url()).host;
+      return at === host ? '' : `the sign-in page went to ${at}, and the test account is only typed on the site itself`;
+    };
+    const url = joinPath(side.url, how.page);
+    if (!url) return `the saved sign-in page \`${how.page}\` isn't a path on the site`;
+    await page.goto(withQuery(url, side, env.access), { waitUntil: 'load', timeout: t() });
+    if (away()) return away();
+    await type(page, page.getByLabel(how.user_field).first(), account.user, t(), QUIET);
+    const pass = page.getByLabel(how.password_field).first();
+    const button = page.getByRole('button', { name: how.button }).first();
+    // A page that asks for the password after the name: go on to it.
+    if (!(await pass.isVisible().catch(() => false))) {
+      await button.click({ timeout: t() });
+      await pass.waitFor({ state: 'visible', timeout: t() });
+      if (away()) return away();
+    }
+    await type(page, pass, account.password, t(), QUIET);
+    await button.click({ timeout: t() });
+    await page.getByText(how.signed_in).first().waitFor({ state: 'visible', timeout: t() });
+    env.sessions[side.name] = await context.storageState();
+    return '';
+  } catch (e) {
+    return `the saved sign-in didn't work (${scrub(String(e.message || e).split('\n')[0], [...env.held, account.user], cfg.patterns).slice(0, 160)})`;
+  } finally {
+    await context.close().catch(() => {});
+  }
 }
 
 function ffmpegPath() {
@@ -476,35 +769,198 @@ function ff(bin, args) {
   return r.status === 0 ? '' : (r.stderr || 'ffmpeg failed').split('\n')[0];
 }
 
-/** The MP4 of the run and the GIF of its decisive moment (`at` ms in). */
-function encode(env, leg, webm, dir, at, clip) {
-  const out = {};
-  const bin = env.ffmpeg;
-  if (!bin || !webm) { out.why = bin ? 'no video was recorded' : 'the video encoder isn\'t installed'; return out; }
+/** Draws one picture of the video: the page, the ring around what a check
+ *  is about, the pointer, and the caption under it. Runs on a blank page of
+ *  the driver's own. */
+function studio({ w, h, bar }) {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h + bar;
+  const g = c.getContext('2d');
+  const font = (px, weight = 500) => `${weight} ${px}px "Liberation Sans", "Helvetica Neue", Arial, "DejaVu Sans", sans-serif`;
+  const COLORS = { passed: '#16a34a', failed: '#dc2626', unchecked: '#b45309' };
+  let img = null;
+  const fit = (t, max) => {
+    if (g.measureText(t).width <= max) return t;
+    let s = t;
+    while (s.length > 1 && g.measureText(`${s}...`).width > max) s = s.slice(0, -1);
+    return `${s.trimEnd()}...`;
+  };
+  const pill = (t, x, mid, color) => {
+    const wide = g.measureText(t).width + 28;
+    g.fillStyle = color;
+    g.beginPath();
+    g.roundRect(x, mid - 18, wide, 36, 18);
+    g.fill();
+    g.fillStyle = '#ffffff';
+    g.fillText(t, x + 14, mid + 1);
+    return wide;
+  };
+  window.__page = async (b64) => {
+    const i = new Image();
+    i.src = `data:image/jpeg;base64,${b64}`;
+    await i.decode();
+    img = i;
+  };
+  window.__draw = (d) => {
+    const color = COLORS[d.how] || '#2563eb';
+    g.fillStyle = '#ffffff';
+    g.fillRect(0, 0, w, h);
+    if (img) g.drawImage(img, 0, 0, w, h);
+    if (d.box) {
+      const p = 8;
+      const x = Math.max(2, d.box.x - p), y = Math.max(2, d.box.y - p);
+      g.lineWidth = 4;
+      g.strokeStyle = color;
+      g.globalAlpha = d.fade;
+      g.beginPath();
+      g.roundRect(x, y, Math.min(w - 2 - x, d.box.width + 2 * p), Math.min(h - 2 - y, d.box.height + 2 * p), 8);
+      g.stroke();
+      g.globalAlpha = 1;
+    }
+    if (d.ripple >= 0) {
+      g.globalAlpha = 1 - d.ripple;
+      g.lineWidth = 5;
+      g.strokeStyle = '#2563eb';
+      g.fillStyle = 'rgba(37,99,235,.25)';
+      g.beginPath();
+      g.arc(d.x, d.y, 8 + 26 * d.ripple, 0, 7);
+      g.fill();
+      g.stroke();
+      g.globalAlpha = 1;
+    }
+    if (d.x !== null) {
+      g.save();
+      g.translate(d.x, d.y);
+      g.scale(1.5, 1.5);
+      g.beginPath();
+      [[0, 0], [0, 17], [4, 13.2], [6.8, 19.6], [9.6, 18.4], [6.9, 12.2], [12, 12]].forEach(([px, py], i) => (i ? g.lineTo(px, py) : g.moveTo(px, py)));
+      g.closePath();
+      g.shadowColor = 'rgba(0,0,0,.35)';
+      g.shadowBlur = 4;
+      g.fillStyle = '#111827';
+      g.fill();
+      g.shadowBlur = 0;
+      g.lineWidth = 1.2;
+      g.strokeStyle = '#ffffff';
+      g.stroke();
+      g.restore();
+    }
+    g.fillStyle = '#111827';
+    g.fillRect(0, h, w, bar);
+    g.fillStyle = '#374151';
+    g.fillRect(0, h, w, 4);
+    g.fillStyle = '#60a5fa';
+    g.fillRect(0, h, Math.round(w * d.done), 4);
+    g.textBaseline = 'middle';
+    const mid = h + bar / 2 + 2;
+    g.font = font(20, 600);
+    const side = fit(d.side, 260);
+    const right = w - 24 - (g.measureText(side).width + 28);
+    pill(side, right, mid, '#374151');
+    const x = d.word ? 24 + pill(d.word, 24, mid, color) + 14 : 24;
+    g.font = font(26);
+    g.fillStyle = '#ffffff';
+    g.fillText(fit(d.text, right - 20 - x), x, mid + 1);
+    return c.toDataURL('image/jpeg', 0.93).slice(23);
+  };
+}
+
+const HOW = (p) => (p === true ? ['passed', 'Passed'] : p === false ? ['failed', 'Failed'] : ['unchecked', "Couldn't check"]);
+
+/** The height of the caption under the page. */
+const BAR = 72;
+
+/** The video of a filmed run: still time cut, a pointer and a ring on each
+ *  click, a caption for each step, chapters that match the checks. Sets
+ *  where each check is in the video (`film_from`, `film_at`, seconds). */
+async function makeVideo(env, run, side, words, dir) {
+  const { film, said, asserts, started, ended } = run;
+  const [w, h] = env.cfg.desktop;
+  if (!env.ffmpeg) return { why: "the video encoder isn't installed" };
+  if (!film.frames.length) return { why: 'the page gave no picture' };
+  const inRun = (t) => Math.max(started, Math.min(ended, t));
+  const done = asserts.filter((a) => a.end);
+  const map = timeline(
+    [started, ended, ...film.frames.map((f) => inRun(f.t)), ...film.hand.map((p) => p.t), ...said.flatMap((l) => [l.from, l.to]), ...done.map((a) => a.at)],
+    done.map((a) => a.end),
+  );
+  const v = (t) => onVideo(map, t);
+  const total = map[map.length - 1][1];
+  const ends = done.map((a) => v(a.end));
+  if (ends.length) ends[ends.length - 1] = total;
   const mp4 = join(dir, 'video.mp4');
-  const e = ff(bin, ['-i', webm, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-preset', 'veryfast', '-crf', '30', mp4]);
-  if (e) { out.why = `the video couldn't be encoded (${e})`; return out; }
-  out.video = 'video.mp4';
-  const start = Math.max(0, at / 1000 - 4);
-  const gif = join(dir, 'moment.gif');
-  // Cut to what the assertion is about, as its frame is, never the whole
-  // mostly empty page. GitHub shows a GIF's first frame while it loads, so
-  // the GIF opens on the result (a second held at the deciding moment), then
-  // plays the steps that led there.
-  const crop = clip ? `crop=${clip.width}:${clip.height}:${clip.x}:${clip.y},` : '';
-  const at_s = (at / 1000).toFixed(2);
-  for (const [fps, width] of [[8, env.cfg.gif.width], [6, 520], [4, 400]]) {
-    const look = `${crop}fps=${fps},scale='min(${width},iw)':-2:flags=lanczos,setsar=1`;
-    const g = ff(bin, [
-      '-ss', at_s, '-t', '1', '-i', webm,
-      '-ss', start.toFixed(2), '-t', '5', '-i', webm,
-      '-filter_complex', `[0:v]${look}[r];[1:v]${look}[c];[r][c]concat=n=2:v=1[v];[v]split[a][b];[a]palettegen=max_colors=128[p];[b][p]paletteuse`,
-      '-loop', '0', gif,
-    ]);
-    if (!g && existsSync(gif) && statSync(gif).size <= env.cfg.gif.max_bytes) { out.gif = 'moment.gif'; break; }
+  const meta = join(dir, 'chapters.txt');
+  writeFileSync(meta, chapterFile(done.map((a) => a.says), ends));
+  const enc = spawn(env.ffmpeg, ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'image2pipe', '-framerate', String(FPS), '-c:v', 'mjpeg', '-i', '-', '-i', meta, '-map', '0:v', '-map_metadata', '1',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'veryfast', '-crf', '24', '-movflags', '+faststart', mp4], { stdio: ['pipe', 'ignore', 'pipe'] });
+  let bad = '';
+  enc.stderr.on('data', (b) => { bad = (bad + b).slice(0, 400); });
+  enc.stdin.on('error', () => {});
+  const closed = new Promise((ok) => { enc.on('close', ok); enc.on('error', () => ok(-1)); });
+  const page = await env.studio(w, h);
+  const shots = film.frames.map((f) => ({ v: v(inRun(f.t)), file: f.file }));
+  const hand = film.hand.map((p) => ({ ...p, v: v(p.t) }));
+  const lines = said.map((l) => ({ ...l, to: v(l.to), hit: l.check ? v(l.check.at) : 0 }));
+  let shown = -1;
+  let key = '';
+  let picture = null;
+  let late = false;
+  for (let n = 0; n <= Math.ceil((total / 1000) * FPS); n++) {
+    if (env.late()) { late = true; break; }
+    const at = (n * 1000) / FPS;
+    let k = Math.max(0, shown);
+    while (k + 1 < shots.length && shots[k + 1].v <= at) k++;
+    if (k !== shown) {
+      await page.evaluate((b) => window.__page(b), readFileSync(shots[k].file).toString('base64'));
+      shown = k;
+    }
+    // The pointer, easing to each place it was sent.
+    let x = null, y = null, ripple = -1;
+    let rest = { x: w * 0.5, y: h * 0.62 };
+    for (const p of hand) {
+      if (p.v > at) break;
+      if (p.what === 'move') {
+        const f = 1 - (1 - Math.min(1, (at - p.v) / (film.travel * 0.9))) ** 3;
+        x = rest.x + (p.x - rest.x) * f;
+        y = rest.y + (p.y - rest.y) * f;
+        rest = p;
+      } else {
+        x = p.x;
+        y = p.y;
+        const f = (at - p.v) / 450;
+        ripple = f < 1 ? f : -1;
+      }
+    }
+    const line = lines.find((l) => at < l.to) || lines[lines.length - 1];
+    const result = line && line.check && at >= line.hit ? HOW(line.check.passed) : null;
+    const round = (q, by) => (q === null ? null : Math.round(q * by) / by);
+    const d = {
+      x: round(x, 2), y: round(y, 2), ripple: round(ripple, 20),
+      box: result ? line.check.box : null, fade: result ? round(Math.min(1, (at - line.hit + 50) / 200), 5) : 0,
+      how: result ? result[0] : '', word: result ? result[1] : line && line.check ? 'Checking' : '',
+      text: line ? String(words[line.i] || '').replace(/^Expect: /, '').replace(/`/g, '') : '', side, done: round(at / total, 200),
+    };
+    const next = `${shown}|${JSON.stringify(d)}`;
+    if (next !== key) {
+      picture = Buffer.from(await page.evaluate((q) => window.__draw(q), d), 'base64');
+      key = next;
+    }
+    if (!enc.stdin.write(picture)) await Promise.race([new Promise((ok) => enc.stdin.once('drain', ok)), closed]);
   }
-  if (!out.gif) out.gifWhy = `the GIF of the decisive moment stayed over ${Math.round(env.cfg.gif.max_bytes / 1048576)} MB`;
-  return out;
+  if (late) enc.kill();
+  else enc.stdin.end();
+  const code = await closed;
+  rmSync(meta, { force: true });
+  if (late || code !== 0) {
+    rmSync(mp4, { force: true });
+    return { why: late ? 'the time for the whole proof ran out while it was being made' : `it couldn't be encoded (${bad.split('\n')[0] || 'the encoder stopped'})` };
+  }
+  done.forEach((a, i) => {
+    a.film_from = (i ? ends[i - 1] : 0) / 1000;
+    a.film_at = Math.min(total, v(a.at) + 300) / 1000;
+  });
+  return { video: 'video.mp4', secs: total / 1000 };
 }
 
 /** One scenario on one side: the desktop run with its video and trace,
@@ -514,7 +970,7 @@ async function runLeg(env, sc, side, sidx, totalEnd) {
   const dir = join(env.media, `s${sidx}`, side.name);
   mkdirSync(dir, { recursive: true });
   const legEnd = Math.min(now() + cfg.budget.side_ms, totalEnd);
-  const leg = { ran: true, why: '', assertions: [], video: '', gif: '', trace: '', console_errors: [], failed_requests: [], secs: 0 };
+  const leg = { ran: true, why: '', assertions: [], video: '', film_secs: 0, trace: '', console_errors: [], failed_requests: [], secs: 0 };
   let d;
   try {
     d = await runOnce(env, sc, side, 'desktop', legEnd, true, dir);
@@ -527,7 +983,7 @@ async function runLeg(env, sc, side, sidx, totalEnd) {
   leg.secs = d.secs;
   env.typed.push(...d.typed);
   const rel = (f) => (f ? `s${sidx}/${side.name}/${f}` : '');
-  leg.assertions = d.asserts.map((a) => ({ says: a.says, passed: a.passed, error: a.error || '', desktop: rel(a.frame), desktop_full: rel(a.full), phone: '', phone_full: '', phone_passed: null, dropped: '' }));
+  leg.assertions = d.asserts.map((a) => ({ says: a.says, passed: a.passed, error: a.error || '', desktop: rel(a.frame), desktop_full: rel(a.full), phone: '', phone_full: '', phone_passed: null, dropped: '', film_from: 0, film_at: 0 }));
   if (d.trace) {
     const size = statSync(join(dir, d.trace)).size;
     if (size > cfg.trace_max) {
@@ -535,13 +991,22 @@ async function runLeg(env, sc, side, sidx, totalEnd) {
       env.cut.push(`the trace of "${sc.criterion}" on ${sideWords(cfg, side.name)} was ${Math.round(size / 1048576)} MB, over the ${Math.round(cfg.trace_max / 1048576)} MB kept`);
     } else leg.trace = rel(d.trace);
   }
-  const decisive = d.asserts.find((a) => a.passed === false) || d.asserts[d.asserts.length - 1];
-  const enc = encode(env, leg, d.webm, dir, decisive ? decisive.at : 0, decisive && decisive.clip);
-  leg.video = rel(enc.video);
-  leg.gif = side.name === 'head' ? rel(enc.gif) : '';
-  if (side.name === 'base' && enc.gif) rmSync(join(dir, enc.gif));
-  if (enc.why) env.cut.push(`no video of "${sc.criterion}" on ${sideWords(cfg, side.name)}: ${enc.why}`);
-  if (side.name === 'head' && enc.gifWhy) env.cut.push(`no GIF of "${sc.criterion}": ${enc.gifWhy}`);
+  // The same flow passing on the base shows nothing the head's video doesn't.
+  if (d.film && side.name === 'base' && !d.asserts.some((a) => a.passed === false)) {
+    rmSync(join(dir, 'film-raw'), { recursive: true, force: true });
+  } else if (d.film) {
+    let made;
+    try {
+      made = await makeVideo(env, d, side.name === 'head' ? 'This pull request' : cfg.base_ref || 'Before', (cfg.words || [])[sidx] || [], dir);
+    } catch (e) { made = { why: `it couldn't be made (${scrub(String(e.message || e).split('\n')[0], env.held, cfg.patterns).slice(0, 160)})` }; }
+    rmSync(join(dir, 'film-raw'), { recursive: true, force: true });
+    if (made.video) {
+      const tenth = (n) => Math.round((n || 0) * 10) / 10;
+      leg.video = rel(made.video);
+      leg.film_secs = tenth(made.secs);
+      d.asserts.forEach((a, i) => { leg.assertions[i].film_from = tenth(a.film_from); leg.assertions[i].film_at = tenth(a.film_at); });
+    } else env.cut.push(`no video of "${sc.criterion}" on ${sideWords(cfg, side.name)}: ${made.why}`);
+  }
   // The phone-width frames, in what is left of the side's budget.
   if (left(legEnd, cfg.budget.side_ms) > 2000) {
     try {
@@ -581,9 +1046,9 @@ async function startLocal(env, side) {
   const root = `/tmp/ch-app-${side.name}`;
   rmSync(root, { recursive: true, force: true });
   mkdirSync(root, { recursive: true });
-  const fetchIt = spawnSync('bash', ['-c', `curl -sSfL "$SRC" | tar xz -C "${root}" --strip-components=1`], { env: { ...process.env, SRC: src }, encoding: 'utf8', timeout: 180000 });
+  const fetchIt = spawnSync('bash', ['-c', `curl -sSfL --noproxy "*" "$SRC" | tar xz -C "${root}" --strip-components=1`], { env: { ...process.env, SRC: src }, encoding: 'utf8', timeout: Math.max(1000, left(env.end, 180000)) });
   if (fetchIt.status !== 0) return { why: `the source couldn't be fetched (${(fetchIt.stderr || '').split('\n')[0].slice(0, 160)})` };
-  const install = spawnSync('bash', ['-c', INSTALL[l.manager] || INSTALL.npm], { cwd: root, encoding: 'utf8', timeout: 600000 });
+  const install = spawnSync('bash', ['-c', INSTALL[l.manager] || INSTALL.npm], { cwd: root, encoding: 'utf8', timeout: Math.max(1000, left(env.end, 300000)) });
   if (install.status !== 0) return { why: `the install failed (${(install.stderr || install.stdout || '').trim().split('\n').pop().slice(0, 160)})` };
   const cwd = join(root, l.dir || '');
   const child = spawn(l.manager || 'npm', ['run', l.script], { cwd, env: { ...process.env, BROWSER: 'none', CI: '1', FORCE_COLOR: '0' }, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -591,7 +1056,7 @@ async function startLocal(env, side) {
   let tail = '';
   const port = await new Promise((resolve) => {
     const done = (p) => { clearTimeout(timer); resolve(p); };
-    const timer = setTimeout(() => done(0), env.cfg.ready_ms);
+    const timer = setTimeout(() => done(0), left(env.end, env.cfg.ready_ms));
     const read = (b) => {
       const s = b.toString();
       tail = (tail + s).slice(-1500);
@@ -607,7 +1072,7 @@ async function startLocal(env, side) {
   const words = `${l.manager || 'npm'} run ${l.script}`;
   if (!port) return { why: `\`${words}\` printed no address or port to read in ${Math.round(env.cfg.ready_ms / 1000)} s (${tail.replace(ANSI, '').trim().split('\n').pop() || 'no output'})` };
   const url = `http://localhost:${port}`;
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 60 && !env.late(); i++) {
     try { await fetch(url, { redirect: 'manual' }); return { url, local: `${words}, port ${port}` }; } catch {}
     await sleep(1000);
   }
@@ -638,12 +1103,12 @@ function sampleFrames(env, file, fps, max) {
   return { files: readdirSync(dir).sort().map((f) => join(dir, f)), dir };
 }
 
-/** The OCR over every frame, video and GIF, and the scan of every trace.
+/** The OCR over every frame and video, and the scan of every trace.
  *  What matches, or wasn't read in the budget, is deleted and named. */
 async function redact(env, results) {
   const { cfg, held } = env;
   const pat = cfg.patterns;
-  const end = now() + cfg.budget.ocr_ms;
+  const end = Math.min(now() + cfg.budget.ocr_ms, env.last);
   const ocr = await makeOcr();
   const drop = (rel, what, why) => {
     try { rmSync(join(env.media, rel), { force: true }); } catch {}
@@ -673,9 +1138,9 @@ async function redact(env, results) {
           }
         }
       }
-      for (const [key, fps, max] of [['video', 1, 40], ['gif', 2, 12]]) {
-        if (!leg[key]) continue;
-        const s = env.ffmpeg ? sampleFrames(env, join(env.media, leg[key]), fps, max) : { error: 'no video encoder to sample it' };
+      if (leg.video) {
+        // Twice a second: a check's result stays up longer than that.
+        const s = env.ffmpeg ? sampleFrames(env, join(env.media, leg.video), 2, 240) : { error: 'no video encoder to sample it' };
         let hit = s.error ? `it couldn't be sampled for the OCR (${s.error})` : '';
         for (const f of s.files || []) {
           if (hit) break;
@@ -684,9 +1149,10 @@ async function redact(env, results) {
         }
         if (s.dir) rmSync(s.dir, { recursive: true, force: true });
         if (hit) {
-          drop(leg[key], `the ${key === 'gif' ? 'GIF' : 'video'} of ${where}`, hit);
-          leg[key] = '';
-          if (key === 'video' && leg.gif) { drop(leg.gif, `the GIF of ${where}`, 'it is cut from a video that was dropped'); leg.gif = ''; }
+          drop(leg.video, `the video of ${where}`, hit);
+          leg.video = '';
+          leg.film_secs = 0;
+          for (const a of leg.assertions) { a.film_from = 0; a.film_at = 0; }
         }
       }
       if (leg.trace) {
@@ -715,12 +1181,21 @@ export async function main() {
   const held = (bundle.held || []).filter((h) => typeof h === 'string' && h.length >= 6);
   if (bundle.access) held.push(bundle.access);
   HELD = held;
+  // The saved test account: its password is held like any secret; its own
+  // address may show, since it is nobody's.
+  const account = cfg.sign_in && bundle.account && bundle.account.user && bundle.account.password ? bundle.account : null;
+  if (account) held.push(account.password);
   const access = { kind: cfg.access_kind || 'none', secret: bundle.access || '' };
   const media = process.env.UI_PROOF_MEDIA || '/tmp/ch-ui-proof';
   rmSync(media, { recursive: true, force: true });
   mkdirSync(media, { recursive: true });
-  const env = { cfg, held, access, media, sources: bundle.sources || {}, children: [], cut: [], dropped: [], typed: [], ffmpeg: process.env.UI_PROOF_FFMPEG || ffmpegPath() };
   const t0 = now();
+  const env = { cfg, held, access, media, account, sessions: {}, sources: bundle.sources || {}, children: CHILDREN, cut: [], dropped: [], typed: [], ffmpeg: process.env.UI_PROOF_FFMPEG || ffmpegPath() };
+  // Everything ends inside the build's own time, and the scenarios early
+  // enough for the redaction to read what they made: nothing unread leaves.
+  env.last = t0 + cfg.budget.wall_ms;
+  env.end = env.last - Math.min(cfg.budget.ocr_ms, cfg.budget.wall_ms / 3);
+  env.late = () => now() >= env.end;
   const results = { sides: {}, scenarios: [], cut: env.cut, dropped: env.dropped, secs: 0 };
   // Each side: its address, or the app started here, or why it can't run.
   for (const side of cfg.sides) {
@@ -734,8 +1209,26 @@ export async function main() {
   }
   const pw = await import(createRequire(join(process.cwd(), 'package.json')).resolve('playwright'));
   const chromium = pw.chromium || (pw.default && pw.default.chromium);
-  env.browser = await chromium.launch();
-  const totalEnd = now() + cfg.budget.total_ms;
+  // A limited sandbox network is a proxy: the browser goes through it like
+  // every other tool, and an app started here is reached directly.
+  const proxy = process.env.HTTPS_PROXY || process.env.https_proxy || '';
+  env.browser = await chromium.launch(proxy ? { proxy: { server: proxy, bypass: 'localhost,127.0.0.1' } } : {});
+  env.studio = async (w, h) => {
+    if (!env.drawing) {
+      env.drawing = await (await env.browser.newContext()).newPage();
+      await env.drawing.evaluate(studio, { w, h, bar: BAR });
+    }
+    return env.drawing;
+  };
+  for (const side of cfg.sides) {
+    if (!side.url || !account) continue;
+    const why = await signIn(env, side);
+    if (why) {
+      side.url = '';
+      Object.assign(results.sides[side.name], { how: 'none', why });
+    }
+  }
+  const totalEnd = Math.min(now() + cfg.budget.total_ms, env.end);
   let totalCut = false;
   for (let i = 0; i < cfg.scenarios.length; i++) {
     const sc = cfg.scenarios[i];
@@ -757,12 +1250,11 @@ export async function main() {
     results.scenarios.push(entry);
   }
   await env.browser.close();
-  for (const c of env.children) { try { process.kill(-c.pid); } catch {} }
   await redact(env, results);
   results.secs = (now() - t0) / 1000;
-  // Raw videos never leave: only the encoded, checked ones.
+  // The film's raw pictures never leave: only the encoded, checked video.
   for (const d of readdirSync(media, { recursive: true })) {
-    if (String(d).endsWith('.webm') || String(d).includes('video-raw')) rmSync(join(media, String(d)), { recursive: true, force: true });
+    if (String(d).includes('film-raw')) rmSync(join(media, String(d)), { recursive: true, force: true });
   }
   writeFileSync(join(out, 'results.json'), JSON.stringify(results));
   const tar = spawnSync('tar', ['czf', '-', '-C', media, '.'], { maxBuffer: 512 * 1024 * 1024 });
@@ -772,11 +1264,16 @@ export async function main() {
 }
 
 if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href) {
-  main().catch((e) => {
+  main().then(() => 0, (e) => {
     const out = process.env.CODERHELM_OUT || '.';
     let msg = String(e.message || e).split('\n')[0].slice(0, 300);
     for (const h of HELD) if (h) msg = msg.split(h).join('***');
     writeFileSync(join(out, 'results.json'), JSON.stringify({ error: msg }));
-    process.exitCode = 1;
+    return 1;
+  }).then((code) => {
+    // A server or a browser still open would keep this process, and the
+    // build that waits for it, alive until its time limit.
+    for (const c of CHILDREN) { try { process.kill(-c.pid); } catch {} }
+    process.exit(code);
   });
 }

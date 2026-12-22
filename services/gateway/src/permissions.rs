@@ -468,6 +468,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "run_close::reopen_run",
             "run_close::close_superseded",
             "followup_dedupe::dedupe",
+            // A UI proof video of one pull request (see routes::run_ui_proof).
+            "run_ui_proof::ask_video",
         ],
     },
     Capability {

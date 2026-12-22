@@ -2,11 +2,13 @@
 //! for a change that touches a screen, the model writes a short scenario
 //! per acceptance criterion, CoderHelm's driver (`ui_proof/driver.mjs`)
 //! runs it in the sandbox on the head and on the base, and the frames,
-//! videos, GIFs and traces that pass the redaction are kept on CoderHelm's
-//! own screenshots ref.
+//! videos and traces that pass the redaction are kept in the install's own
+//! bucket for a month (`common::ui_proof::media`), never on GitHub.
 //!
-//! - [`prove`] runs once per head, from the pull request watch, once the
-//!   head's preview reading is settled. Each step is recorded on the run
+//! - [`prove`] runs only for a repository that turned UI proof on, once per
+//!   head, from the pull request watch, once the head's preview reading is
+//!   settled and its CI is green. The plan is kept on the run before the
+//!   browser starts. Each step is recorded on the run
 //!   (`ui_proof`), whatever happens: a side that couldn't be reached, a
 //!   budget cut, a dropped frame are all said.
 //! - The head is the preview the watch found (`preview_find`), else the app
@@ -16,7 +18,7 @@
 //!   else the base started in the sandbox.
 //! - [`check`] puts the "CoderHelm UI proof" check on the head: neutral
 //!   unless the repository turned on "UI proof required".
-//! - What fails on the head goes back to the coder with the head's frames
+//! - What fails on the head goes back to the coder with the steps
 //!   (`common::ui_proof::present::coder_items`).
 
 use std::collections::HashMap;
@@ -34,7 +36,11 @@ use crate::WorkerState;
 
 /// The diff given to the scenario writer, in characters at most.
 const MAX_DIFF: usize = 24_000;
-/// Media kept on the screenshots ref per head, in bytes at most.
+/// The changed screens' code given to the scenario writer, in characters at
+/// most, and per file.
+const MAX_SCREENS: usize = 48_000;
+const MAX_SCREEN: usize = 16_000;
+/// Media kept per head, in bytes at most.
 const MAX_MEDIA: usize = 150 * 1024 * 1024;
 
 /// The proof kept on the run.
@@ -55,6 +61,66 @@ pub(crate) async fn load(state: &WorkerState, team_id: &str, run_id: &str) -> Op
         .ok()?
         .item?;
     State::from_json(item.get(ui::FIELD)?.as_s().ok()?)
+}
+
+/// A person's ask for a video on this run's pull request.
+async fn load_ask(state: &WorkerState, team_id: &str, run_id: &str) -> Option<ui::Ask> {
+    let item = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .projection_expression("#f")
+        .expression_attribute_names("#f", ui::ASK_FIELD)
+        .send()
+        .await
+        .ok()?
+        .item?;
+    serde_json::from_str(item.get(ui::ASK_FIELD)?.as_s().ok()?).ok()
+}
+
+/// The ask was answered: with a video, or with why there is none.
+async fn clear_ask(state: &WorkerState, team_id: &str, run_id: &str) {
+    if let Err(e) = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression("REMOVE #f")
+        .expression_attribute_names("#f", ui::ASK_FIELD)
+        .send()
+        .await
+    {
+        warn!(run_id, error = %e, "UI proof: the ask couldn't be cleared");
+    }
+}
+
+/// Counts one more proof for the team today; false, counting nothing, when
+/// the day's are used up. A count that can't be kept is a no: the limit
+/// holds when in doubt.
+async fn count_today(state: &WorkerState, team_id: &str) -> bool {
+    let now = chrono::Utc::now();
+    let n = |v: i64| aws_sdk_dynamodb::types::AttributeValue::N(v.to_string());
+    state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", attr_s(team_id))
+        .key(
+            "sk",
+            attr_s(&format!("UIPROOFDAY#{}", now.format("%Y%m%d"))),
+        )
+        .update_expression("ADD made :one SET #t = :ttl")
+        .condition_expression("attribute_not_exists(made) OR made < :max")
+        .expression_attribute_names("#t", "ttl")
+        .expression_attribute_values(":one", n(1))
+        .expression_attribute_values(":max", n(ui::MAX_PER_DAY.into()))
+        .expression_attribute_values(":ttl", n(now.timestamp() + 3 * 86_400))
+        .send()
+        .await
+        .is_ok()
 }
 
 async fn save(state: &WorkerState, team_id: &str, run_id: &str, st: &State) {
@@ -182,11 +248,16 @@ async fn ci_job(gh: &GitHubClient, owner: &str, repo: &str, head: &str) -> Optio
         })
 }
 
-/// Asks the team's model for the scenarios.
+/// Asks the team's model for the scenarios: its light model first, its
+/// strongest (`careful`) only for the rewrite, when the light one named
+/// something the code doesn't hold.
 async fn write_scenarios(
+    _go: &ui::Allowed,
     state: &WorkerState,
     team_id: &str,
     prompt: &str,
+    careful: bool,
+    usage: &mut crate::models::TokenUsage,
 ) -> Result<serde_json::Value, String> {
     let provider = crate::agent::provider::ModelProvider::load_for_team(
         &state.dynamo,
@@ -195,17 +266,20 @@ async fn write_scenarios(
     )
     .await
     .map_err(|e| format!("no model to write the scenarios with ({e})"))?;
-    let mut usage = crate::models::TokenUsage::default();
     crate::agent::anthropic::converse_json(
         &provider.client(),
-        provider.judgment_model_id(),
+        if careful {
+            provider.judgment_model_id()
+        } else {
+            provider.primary_model_id()
+        },
         scenario::SYSTEM,
         prompt,
         &scenario::schema(),
         true,
         common::stop_judge::JUDGMENT_EFFORT,
         8192,
-        &mut usage,
+        usage,
     )
     .await
     .map_err(|e| format!("the scenario writer didn't answer ({e})"))
@@ -260,6 +334,98 @@ pub fn unpack_media(files: &[(String, String)]) -> Result<Vec<(String, Vec<u8>)>
     Ok(out)
 }
 
+/// The changed screens' files on the head, whole, for the scenario writer:
+/// the names of buttons and fields are often outside the changed lines.
+async fn screens_code(
+    gh: &GitHubClient,
+    (owner, repo, head): (&str, &str, &str),
+    paths: &[String],
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut left = MAX_SCREENS;
+    for p in paths {
+        if left == 0 || out.len() == 8 {
+            break;
+        }
+        if let Ok(t) = gh.read_file(owner, repo, p, head).await {
+            let t = common::truncate_str(&t, MAX_SCREEN.min(left)).to_string();
+            left = left.saturating_sub(t.len());
+            out.push((p.clone(), t));
+        }
+    }
+    out
+}
+
+/// Keeps the media of a head in the install's bucket; the names kept.
+async fn keep_media(
+    _go: &ui::Allowed,
+    state: &WorkerState,
+    p: &super::preview::Pr<'_>,
+    head: &str,
+    files: Vec<(String, Vec<u8>)>,
+) -> std::collections::HashSet<String> {
+    let mut kept = std::collections::HashSet::new();
+    for (name, bytes) in files {
+        let (Some(key), Some(kind)) = (
+            ui::media::key(p.team_id, p.run_id, head, &name),
+            ui::media::content_type(&name),
+        ) else {
+            continue;
+        };
+        let put = state
+            .s3
+            .put_object()
+            .bucket(&state.config.bucket_name)
+            .key(key)
+            .content_type(kind)
+            .body(bytes.into())
+            .send()
+            .await;
+        match put {
+            Ok(_) => {
+                kept.insert(name);
+            }
+            Err(e) => warn!(run_id = p.run_id, error = %e, "UI proof: a file couldn't be kept"),
+        }
+    }
+    kept
+}
+
+/// Whether the head's CI is green: nothing failing, nothing running, but
+/// for CoderHelm's own checks. `None` when it couldn't be read.
+async fn ci_green(gh: &GitHubClient, owner: &str, repo: &str, head: &str) -> Option<bool> {
+    let listing = gh.list_check_runs_for_ref(owner, repo, head).await.ok()?;
+    let theirs: Vec<serde_json::Value> = listing["check_runs"]
+        .as_array()?
+        .iter()
+        .filter(|c| !super::is_own_login(c["name"].as_str().unwrap_or("")))
+        .cloned()
+        .collect();
+    let (failing, running) =
+        super::pr_watch::failing_names(&serde_json::json!({ "check_runs": theirs }));
+    Some(failing.is_empty() && !running)
+}
+
+/// Why no proof may be made now, `None` when one may (and it is counted):
+/// this pull request's own limit, the team's token limit, the day's.
+async fn limit_reached(state: &WorkerState, team_id: &str, made: u32) -> Option<String> {
+    if made >= ui::MAX_PER_PR {
+        return Some(format!(
+            "this pull request has used its {} UI proofs",
+            ui::MAX_PER_PR
+        ));
+    }
+    if super::check_budget_exceeded(state, team_id).await.is_some() {
+        return Some("the team has reached its token limit for this month".into());
+    }
+    (!count_today(state, team_id).await).then(|| {
+        format!(
+            "the team has used its {} UI proofs for today",
+            ui::MAX_PER_DAY
+        )
+    })
+}
+
 /// Makes the UI proof of the head once, after the preview reading settled.
 /// Returns the proof and whether it was made now.
 pub(crate) async fn prove(
@@ -269,17 +435,82 @@ pub(crate) async fn prove(
     pv: &PreviewState,
     pr: &serde_json::Value,
 ) -> (Option<State>, bool) {
+    let ask = load_ask(state, p.team_id, p.run_id).await;
+    let (team_id, run_id) = (p.team_id, p.run_id);
+    let (st, fresh) = prove_wanted(state, github, p, pv, pr, ask.as_ref()).await;
+    if fresh && ask.is_some() {
+        clear_ask(state, team_id, run_id).await;
+    }
+    (st, fresh)
+}
+
+async fn prove_wanted(
+    state: &WorkerState,
+    github: &GitHubClient,
+    p: super::preview::Pr<'_>,
+    pv: &PreviewState,
+    pr: &serde_json::Value,
+    ask: Option<&ui::Ask>,
+) -> (Option<State>, bool) {
     let kept = load(state, p.team_id, p.run_id).await;
     let visible = pv.stage != common::preview::Stage::NotNeeded;
     let settled = !pv.pending();
     let stored = kept.as_ref().map(State::to_json).unwrap_or_default();
-    if !ui::due(&stored, &pv.head, settled, visible) {
+    if !ui::due(&stored, &pv.head, settled, visible, ask.is_some()) {
         return (kept, false);
     }
     let repo_full = format!("{}/{}", p.owner, p.repo);
     let access = super::preview::load_access(state, p.team_id, &repo_full).await;
     let required = access.as_ref().is_some_and(|(a, _)| a.ui_proof_required);
     let head = pv.head.clone();
+    let go = ui::allowed(access.as_ref().map(|(a, _)| a), ask);
+    let made = kept.as_ref().map_or(0, |k| k.made);
+    let Some(go) = go else {
+        // Off spends nothing: no model, no sandbox, no storage, no request
+        // to GitHub. It is kept for this head, so the watch doesn't ask
+        // again; turning it on takes effect with the next push.
+        let st = State {
+            head,
+            off: true,
+            required,
+            made,
+            at: chrono::Utc::now().to_rfc3339(),
+            reader: ui::READER,
+            ..Default::default()
+        };
+        save(state, p.team_id, p.run_id, &st).await;
+        if required {
+            // Branch protection may wait for the check since before UI proof
+            // was off: a neutral one lets the merge go on.
+            check(github, p.owner, p.repo, &st, "").await;
+        }
+        return (Some(st), false);
+    };
+    let film = go.video();
+    if ci_green(github, p.owner, p.repo, &head).await != Some(true) {
+        return (kept, false);
+    }
+    let last = kept.clone();
+    // A proof of this head that was cut off is tried once more, then said.
+    let before = kept.filter(|k| k.head == head && k.recording);
+    let tries = before.as_ref().map_or(0, |b| b.tries);
+    if let Some(mut st) = before.filter(|_| tries >= ui::MAX_TRIES) {
+        st.recording = false;
+        st.why = "the recording was cut off twice before it finished".into();
+        st.criteria = st
+            .scenarios
+            .iter()
+            .map(|s| ui::CriterionProof {
+                criterion: s.criterion.clone(),
+                page: s.page.clone(),
+                steps: s.words(),
+                why: st.why.clone(),
+                ..Default::default()
+            })
+            .collect();
+        save(state, p.team_id, p.run_id, &st).await;
+        return (Some(st), true);
+    }
     let base_ref = pr["base"]["ref"].as_str().unwrap_or("main").to_string();
     let base_sha = pr["base"]["sha"].as_str().unwrap_or("").to_string();
     let mut st = State {
@@ -287,6 +518,11 @@ pub(crate) async fn prove(
         base_ref: base_ref.clone(),
         at: chrono::Utc::now().to_rfc3339(),
         required,
+        tries: tries + 1,
+        video: film,
+        asked_by: ask.map(|a| a.by.clone()).unwrap_or_default(),
+        made,
+        made_on: head.clone(),
         reader: ui::READER,
         ..Default::default()
     };
@@ -308,6 +544,32 @@ pub(crate) async fn prove(
         return (Some(st), true);
     }
     st.screen = true;
+    let screens: Vec<(&str, &str)> = changed
+        .iter()
+        .filter(|(path, _, _)| {
+            reach.visible.contains(path) || reach.screens.iter().any(|t| &t.by == path)
+        })
+        .map(|(path, _, patch)| (path.as_str(), patch.as_str()))
+        .collect();
+    st.screens = ui::fingerprint(&screens).unwrap_or_default();
+    // A push that leaves the screens alone keeps the proof there is.
+    if let Some(before) = last.filter(|b| ui::still_good(b, &st.screens, film)) {
+        let same = State {
+            made_on: before.media_head().to_string(),
+            head,
+            required,
+            ..before
+        };
+        save(state, p.team_id, p.run_id, &same).await;
+        return (Some(same), true);
+    }
+    // The limits, before anything is spent.
+    if let Some(limit) = limit_reached(state, p.team_id, made).await {
+        st.limit = limit;
+        save(state, p.team_id, p.run_id, &st).await;
+        return (Some(st), true);
+    }
+    st.made = made + 1;
     let tree: Vec<String> = github
         .get_tree(p.owner, p.repo, &head)
         .await
@@ -332,21 +594,46 @@ pub(crate) async fn prove(
         })
         .map(|(path, _, patch)| format!("--- {path}\n{patch}\n"))
         .collect();
-    let prompt = scenario::prompt(&criteria, &map, &routes, &diff, MAX_DIFF);
-    let answer = match write_scenarios(state, p.team_id, &prompt).await {
+    let sign_in = access.as_ref().and_then(|(a, _)| a.sign_in.clone());
+    let account = match &sign_in {
+        Some(_) => super::preview::load_account(state, p.team_id, &repo_full).await,
+        None => None,
+    };
+    let screens = screens_code(github, (p.owner, p.repo, &head), &reach.visible).await;
+    let code = scenario::Code {
+        screens: &screens,
+        diff: common::truncate_str(&diff, MAX_DIFF),
+    };
+    let signed_in = sign_in.is_some() && account.is_some();
+    let prompt = scenario::prompt(&criteria, &map, &routes, signed_in, &code);
+    let mut usage = crate::models::TokenUsage::default();
+    let mut answer = match write_scenarios(&go, state, p.team_id, &prompt, false, &mut usage).await {
         Ok(v) => v,
         Err(why) => {
             warn!(run_id = p.run_id, %why, "UI proof: no scenarios");
             serde_json::json!({"scenarios": []})
         }
     };
+    // A name the code doesn't hold is asked about once: a guessed button
+    // would read as a broken page.
+    let guessed = scenario::unfounded(&scenario::read(&answer, &criteria, &map).0, &code);
+    if !guessed.is_empty() {
+        let again = format!("{prompt}{}", scenario::rewrite(&guessed));
+        if let Ok(v) = write_scenarios(&go, state, p.team_id, &again, true, &mut usage).await {
+            answer = v;
+        }
+    }
+    st.tokens = usage.total_tokens();
     let (written, cuts) = scenario::read(&answer, &criteria, &map);
     st.cut.extend(cuts);
     let mut scenarios = Vec::new();
     let mut none: Vec<(String, String, String)> = Vec::new();
     for (w, c) in written.into_iter().zip(criteria.iter()) {
         match w {
-            Written::Ok(s) => scenarios.push(s),
+            Written::Ok(mut s) => {
+                s.film &= film;
+                scenarios.push(s)
+            }
             Written::No(why) => {
                 none.push((c.text.clone(), c.page.clone().unwrap_or_default(), why))
             }
@@ -488,6 +775,7 @@ pub(crate) async fn prove(
     let hidden = hidden_fields(state, p.team_id).await;
     let mut cfg = Config::new(scenarios.clone(), sides, &hidden, kind);
     cfg.base_ref = base_ref.clone();
+    cfg.sign_in = sign_in.filter(|_| account.is_some());
     let sandbox = crate::clients::sandbox::SandboxClient::new(
         &state.codebuild,
         &state.s3,
@@ -523,8 +811,9 @@ pub(crate) async fn prove(
             }
         }
     }
-    let held = ui::redact::held_values(&secret);
-    let bundle = drv::secret_bundle(&secret, &held, &sources);
+    let mut held = ui::redact::held_values(&secret);
+    held.extend(account.iter().map(|a| a.password.clone()));
+    let bundle = drv::secret_bundle(&secret, &held, &sources, account.as_ref());
     let source = match super::skill_run::pack(&[
         ("driver.mjs".to_string(), DRIVER.to_string()),
         ("config.json".to_string(), cfg.to_json()),
@@ -537,8 +826,15 @@ pub(crate) async fn prove(
         }
     };
     let key = format!("{}-ui-proof-{}", p.run_id, head.get(..12).unwrap_or(&head));
-    let cmd = ui::command();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(14 * 60);
+    let cmd = ui::command(&go);
+    // The plan is on the run before anything is run: what is expected was
+    // written first, and a step cut off here leaves its trace.
+    st.scenarios = scenarios.clone();
+    st.recording = true;
+    save(state, p.team_id, p.run_id, &st).await;
+    st.recording = false;
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_secs(14 * 60);
     let out = sandbox
         .run_script(
             crate::clients::sandbox::ScriptRun {
@@ -552,6 +848,7 @@ pub(crate) async fn prove(
             Some(deadline),
         )
         .await;
+    st.build_secs = started.elapsed().as_secs();
     let hide = |t: &str| {
         let mut t = t.to_string();
         for h in &held {
@@ -613,7 +910,7 @@ pub(crate) async fn prove(
             }
         }
     }
-    // Keep the media on the screenshots ref and link it.
+    // Keep the media, for a month, where only the run's own people read it.
     let media = match unpack_media(&out.files) {
         Ok(m) => m,
         Err(e) => {
@@ -624,42 +921,23 @@ pub(crate) async fn prove(
         }
     };
     let wanted = drv::media_paths(&criteria);
-    let short = head.get(..12).unwrap_or(&head).to_string();
     let files: Vec<(String, Vec<u8>)> = media
         .into_iter()
-        .filter(|(path, _)| wanted.contains(path))
-        .map(|(path, b)| (format!("pr-{}/{short}/ui-proof/{path}", p.number), b))
+        .filter(|(path, _)| wanted.contains(path) && ui::media::name_ok(path))
         .collect();
-    let mut linked: HashMap<String, String> = HashMap::new();
-    if !files.is_empty() {
-        match super::preview::keep_on_ref(
-            github,
-            p.owner,
-            p.repo,
-            &format!("UI proof of #{} at {short}", p.number),
-            &files,
-        )
-        .await
-        {
-            Ok(commit) => {
-                for (path, _) in &files {
-                    let rel = path
-                        .split_once("/ui-proof/")
-                        .map(|(_, r)| r.to_string())
-                        .unwrap_or_default();
-                    linked.insert(
-                        rel,
-                        super::preview::image_url(p.owner, p.repo, &commit, path),
-                    );
-                }
-            }
-            Err(e) => st.cut.push(format!(
-                "the frames and videos couldn't be kept on the repository ({})",
-                common::truncate_str(&e.to_string(), 120)
-            )),
-        }
+    let (count, bytes) = (files.len(), files.iter().map(|(_, b)| b.len() as u64).sum());
+    let there = keep_media(&go, state, &p, &head, files).await;
+    if there.len() < count {
+        st.cut.push(format!(
+            "{} of the {count} frames and videos couldn't be kept",
+            count - there.len()
+        ));
     }
-    drv::link(&mut criteria, &|path| linked.get(path).cloned());
+    if !there.is_empty() {
+        st.bytes = bytes;
+        st.kept_until = ui::media::kept_until(chrono::Utc::now());
+    }
+    drv::only_kept(&mut criteria, &|name| there.contains(name));
     st.criteria = criteria;
     info!(
         run_id = p.run_id,
@@ -696,7 +974,7 @@ pub(crate) async fn check(
     st: &State,
     run_url: &str,
 ) {
-    if st.head.is_empty() || (!st.screen && !st.required) {
+    if st.head.is_empty() || st.recording || (!st.screen && !st.required) {
         return;
     }
     let body = ui::present::check_body(st, run_url);
@@ -763,6 +1041,43 @@ mod tests {
         assert!(unpack_media(&[("results.json".into(), "{}".into())])
             .unwrap()
             .is_empty());
+    }
+
+    /// No proof of any kind starts while the setting is off: leave
+    /// (`ui::Allowed`) is given before anything that spends, and every pass
+    /// that makes a proof asks for it.
+    #[test]
+    fn no_proof_of_any_kind_starts_while_the_setting_is_off() {
+        assert_eq!(ui::allowed(None, None), None);
+        assert_eq!(ui::allowed(Some(&Default::default()), None), None);
+        let all = include_str!("ui_proof.rs");
+        let code = &all[..all.find("mod tests").unwrap()];
+        let start = code.find("async fn prove_wanted(").unwrap();
+        let body = &code[start..];
+        let leave = body.find("let Some(go) = go else").unwrap();
+        for spends in [
+            "ci_green(",
+            "compare_files_with_patches(",
+            "write_scenarios(",
+            "count_today(",
+            "limit_reached(",
+            ".run_script(",
+            "ensure_source(",
+            "keep_media(",
+        ] {
+            if let Some(at) = body.find(spends) {
+                assert!(at > leave, "{spends} comes before leave is given");
+            }
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/passes");
+        for f in std::fs::read_dir(dir).unwrap() {
+            let p = f.unwrap().path();
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
+            if name.starts_with("ui_proof") && name.ends_with(".rs") {
+                let text = std::fs::read_to_string(&p).unwrap();
+                assert!(text.contains("ui::Allowed"), "{name} makes a proof without leave");
+            }
+        }
     }
 
     #[test]

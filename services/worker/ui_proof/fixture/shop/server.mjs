@@ -1,7 +1,10 @@
 // A made-up shop for the UI proof driver's end-to-end test. Three versions:
 // `base` (the cart shows two total lines, Place order does nothing), `head`
-// (one total line, Place order opens the order) and `leak` (the head, with
-// a real-looking email address printed on the cart page). The version comes
+// (one total line, Place order opens the order), `leak` (the head, with a
+// real-looking email address in the cart page's text), `picture` (the same
+// address inside an image, where only the OCR can find it), `members` (the
+// head behind a sign-in, its shopper's address in the header) and `busy`
+// (the head, with a spinner that turns for ten seconds before the order). The version comes
 // from VARIANT, else ./variant.txt. It listens on a free port and prints it
 // the way dev servers do, so the driver reads the port from that line.
 import { createServer } from 'node:http';
@@ -20,7 +23,8 @@ function cart() {
   const lines = variant === 'base'
     ? '<p class="total">Subtotal $42.00</p><p class="total">Total $42.00</p>'
     : '<p class="total">Total $42.00</p>';
-  const leak = variant === 'leak' ? '<p>Questions about your order? Write to jane.doe@shopmail.io</p>' : '';
+  const leak = variant === 'leak' ? '<p>Questions about your order? Write to jane.doe@shopmail.io or call (555) 010-0199</p>'
+    : variant === 'picture' ? `<img alt="Contact" width="520" height="60" src="data:image/svg+xml,${encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' width='520' height='60'><text x='0' y='38' font-family='Arial' font-size='28'>jane.doe@shopmail.io</text></svg>")}">` : '';
   return page('Your cart', `<h1>Your cart</h1><ul aria-label="Cart items"><li><span>Blue mug</span><span>$12.00</span></li><li><span>Tea sampler</span><span>$30.00</span></li></ul>${lines}${leak}<a href="/checkout">Go to checkout</a>`);
 }
 
@@ -33,9 +37,34 @@ function checkout() {
 <button type="${variant === 'base' ? 'button' : 'submit'}">Place order</button></form>`);
 }
 
+const signIn = (step) => page('Sign in', `<h1>Sign in</h1><form method="post" action="/signin">
+${step === 1 ? '<label for="user">Work email</label><input id="user" name="user" type="text"><button type="submit">Continue</button>'
+    : '<label for="pw">Your password</label><input id="pw" name="pw" type="password"><button type="submit">Continue</button>'}</form>`);
+
 const server = createServer((req, res) => {
   const path = new URL(req.url, 'http://x').pathname;
-  const send = (code, html) => { res.writeHead(code, { 'content-type': 'text/html; charset=utf-8' }); res.end(html); };
+  const cookie = req.headers.cookie || '';
+  const send = (code, html, headers = {}) => {
+    const who = variant === 'members' && cookie.includes('in=yes') ? '<p>Signed in as tester@shopmail.io</p>' : '';
+    res.writeHead(code, { 'content-type': 'text/html; charset=utf-8', ...headers });
+    res.end(html.replace('<main>', `<main>${who}`));
+  };
+  if (path === '/signin' && req.method === 'POST') {
+    let body = '';
+    req.on('data', (b) => { body += b; });
+    req.on('end', () => {
+      const f = new URLSearchParams(body);
+      if (f.get('user') === 'tester@shopmail.io') return send(200, signIn(2), { 'set-cookie': 'user=ok; Path=/' });
+      if (cookie.includes('user=ok') && f.get('pw') === 'made-up-pass-9') { res.writeHead(303, { location: '/cart', 'set-cookie': 'in=yes; Path=/' }); return res.end(); }
+      send(200, signIn(1));
+    });
+    return;
+  }
+  if (path === '/signin') return send(200, signIn(1));
+  if (variant === 'members' && !cookie.includes('in=yes')) { res.writeHead(302, { location: '/signin' }); return res.end(); }
+  if (variant === 'busy' && path.startsWith('/orders/') && !req.url.includes('ready')) {
+    return send(200, page('Placing your order', `<style>i{display:block;width:60px;height:60px;border:8px solid #ddd;border-top-color:#0b5;border-radius:50%;animation:t 1s linear infinite}@keyframes t{to{transform:rotate(1turn)}}</style><h1>Placing your order</h1><i></i><script>setTimeout(()=>{location.href='/orders/1001?ready'},7000)</script>`));
+  }
   if (path === '/' || path === '/cart') return send(200, cart());
   if (path === '/checkout') return send(200, checkout());
   if (path.startsWith('/orders/')) return send(200, page('Order placed', '<h1>Order placed</h1><p>Thank you. Your order number is 1001.</p>'));

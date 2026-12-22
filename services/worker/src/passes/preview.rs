@@ -203,6 +203,36 @@ pub(crate) fn hidden_failures(listing: &serde_json::Value, covers: &[pv::Coverin
         .collect()
 }
 
+/// The repository's test account, opened, for the saved sign-in.
+pub(crate) async fn load_account(
+    state: &WorkerState,
+    team_id: &str,
+    repo: &str,
+) -> Option<pa::Account> {
+    let item = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", attr_s(team_id))
+        .key("sk", attr_s(&pa::sk(repo)))
+        .send()
+        .await
+        .ok()?
+        .item?;
+    let sealed = item.get(pa::ACCOUNT_ATTR)?.as_s().ok()?;
+    let kms = common::mcp_credentials::Kms {
+        client: &state.kms,
+        key_id: &state.config.secrets_key_id,
+    };
+    match pa::open_account(&kms, team_id, repo, sealed).await {
+        Ok(a) => Some(a),
+        Err(e) => {
+            warn!(repo, error = %e, "Could not open the preview's test account");
+            None
+        }
+    }
+}
+
 /// The repository's preview access with its opened secret ("" when it has
 /// none). None when the team saved none.
 pub(crate) async fn load_access(

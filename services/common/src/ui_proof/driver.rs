@@ -7,15 +7,15 @@
 //! end-to-end test reads (`services/worker/ui_proof/fixture/config.shop.json`).
 //!
 //! [`read`] turns the driver's `results.json` into each criterion's legs,
-//! with the media named by their paths in the media archive; the worker
-//! keeps the media and replaces those paths with addresses.
+//! with the media named by their paths in the media archive, which stay
+//! their names in [`super::media`].
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::redact::{self, Patterns};
 use super::scenario::Scenario;
-use super::{Assertion, Budget, CriterionProof, How, Leg, Side, BUDGET};
+use super::{media, Assertion, Budget, CriterionProof, How, Leg, Side, BUDGET};
 
 /// Characters of one media part the driver writes (each part is one file the
 /// sandbox brings back, at most 5 MB).
@@ -53,27 +53,24 @@ pub struct DriverSide {
     pub local: Option<Local>,
 }
 
-/// The GIF's limits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Gif {
-    pub width: u32,
-    pub max_bytes: u64,
-}
-
 /// `config.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     pub scenarios: Vec<Scenario>,
+    /// Each scenario's steps in words: the video's captions.
+    pub words: Vec<Vec<String>>,
     pub sides: Vec<DriverSide>,
     pub masks: Vec<String>,
     pub patterns: Patterns,
     pub budget: Budget,
-    pub gif: Gif,
     pub trace_max: u64,
     pub desktop: [u32; 2],
     pub phone: [u32; 2],
     /// How the preview is protected (`crate::preview_access::Kind`).
     pub access_kind: String,
+    /// The saved sign-in, run before anything is filmed; its account comes
+    /// in the one-time secret.
+    pub sign_in: Option<crate::preview_access::SignIn>,
     pub ready_ms: u64,
     pub part_chars: usize,
     /// The base branch, for the driver's own lines ("on `main`").
@@ -89,19 +86,17 @@ impl Config {
         access: crate::preview_access::Kind,
     ) -> Config {
         Config {
+            words: scenarios.iter().map(Scenario::words).collect(),
             scenarios,
             sides,
             masks: redact::mask_selectors(hidden),
             patterns: redact::patterns(),
             budget: BUDGET,
-            gif: Gif {
-                width: super::GIF_WIDTH,
-                max_bytes: super::GIF_MAX_BYTES,
-            },
             trace_max: super::TRACE_MAX_BYTES,
             desktop: [crate::preview::DESKTOP.0, crate::preview::DESKTOP.1],
             phone: [crate::preview::PHONE.0, crate::preview::PHONE.1],
             access_kind: access.as_str().to_string(),
+            sign_in: None,
             ready_ms: READY_MS,
             part_chars: PART_CHARS,
             base_ref: String::new(),
@@ -114,13 +109,20 @@ impl Config {
 }
 
 /// The one-time secret handed to the driver: the preview's access, the
-/// values the OCR looks for, and the source archives' addresses.
-pub fn secret_bundle(access: &str, held: &[String], sources: &[(&str, String)]) -> String {
+/// values the OCR looks for, the source archives' addresses, and the test
+/// account a saved sign-in uses.
+pub fn secret_bundle(
+    access: &str,
+    held: &[String],
+    sources: &[(&str, String)],
+    account: Option<&crate::preview_access::Account>,
+) -> String {
     let src: serde_json::Map<String, Value> = sources
         .iter()
         .map(|(k, v)| (k.to_string(), Value::String(v.clone())))
         .collect();
-    serde_json::json!({"access": access, "held": held, "sources": src}).to_string()
+    serde_json::json!({"access": access, "held": held, "sources": src, "account": account})
+        .to_string()
 }
 
 /// What `results.json` gives back.
@@ -173,11 +175,14 @@ fn leg_of(v: &Value) -> Leg {
                     phone_full: t("phone_full"),
                     phone_passed: a["phone_passed"].as_bool(),
                     dropped: t("dropped"),
+                    film_from: a["film_from"].as_f64().unwrap_or(0.0) as f32,
+                    film_at: a["film_at"].as_f64().unwrap_or(0.0) as f32,
+                    does: Vec::new(),
                 }
             })
             .collect(),
         video: s("video"),
-        gif: s("gif"),
+        film_secs: v["film_secs"].as_f64().unwrap_or(0.0) as f32,
         trace: s("trace"),
         console_errors: strings(&v["console_errors"]),
         failed_requests: strings(&v["failed_requests"]),
@@ -245,6 +250,15 @@ pub fn read(results: &Value, cfg: &Config) -> Results {
     r
 }
 
+/// A leg with each check told what is done right before it.
+fn told(leg: &Leg, s: &Scenario) -> Leg {
+    let mut leg = leg.clone();
+    for (a, does) in leg.assertions.iter_mut().zip(s.leads()) {
+        a.does = does;
+    }
+    leg
+}
+
 /// The criteria's proofs from the scenarios and what the driver gave back;
 /// `none` holds the criteria with no scenario and why.
 pub fn proofs(
@@ -259,8 +273,8 @@ pub fn proofs(
             criterion: s.criterion.clone(),
             page: s.page.clone(),
             steps: s.words(),
-            head: head.clone(),
-            base: base.clone(),
+            head: told(head, s),
+            base: told(base, s),
             why: String::new(),
         })
         .collect();
@@ -292,32 +306,36 @@ pub fn media_paths(criteria: &[CriterionProof]) -> Vec<String> {
                 add(&a.phone_full);
             }
             add(&leg.video);
-            add(&leg.gif);
             add(&leg.trace);
         }
     }
     out
 }
 
-/// Replaces each media path with its address (`url_of`); a path with no
-/// address (not kept) is cleared.
-pub fn link(criteria: &mut [CriterionProof], url_of: &dyn Fn(&str) -> Option<String>) {
-    let swap = |p: &mut String| {
-        if !p.is_empty() {
-            *p = url_of(p).unwrap_or_default();
+/// Clears each medium that wasn't kept, or whose name isn't one.
+pub fn only_kept(criteria: &mut [CriterionProof], kept: &dyn Fn(&str) -> bool) {
+    let see = |p: &mut String| {
+        if !p.is_empty() && !(media::name_ok(p) && kept(p)) {
+            p.clear();
         }
     };
     for c in criteria {
         for leg in [&mut c.head, &mut c.base] {
             for a in &mut leg.assertions {
-                swap(&mut a.desktop);
-                swap(&mut a.desktop_full);
-                swap(&mut a.phone);
-                swap(&mut a.phone_full);
+                see(&mut a.desktop);
+                see(&mut a.desktop_full);
+                see(&mut a.phone);
+                see(&mut a.phone_full);
             }
-            swap(&mut leg.video);
-            swap(&mut leg.gif);
-            swap(&mut leg.trace);
+            see(&mut leg.trace);
+            see(&mut leg.video);
+            if leg.video.is_empty() {
+                leg.film_secs = 0.0;
+                for a in &mut leg.assertions {
+                    a.film_from = 0.0;
+                    a.film_at = 0.0;
+                }
+            }
         }
     }
 }

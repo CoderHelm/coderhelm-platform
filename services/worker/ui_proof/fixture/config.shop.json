@@ -37,7 +37,8 @@
           "state": "hidden",
           "says": "The cart shows one total line"
         }
-      ]
+      ],
+      "film": false
     },
     {
       "criterion": "Place order opens the order page",
@@ -88,7 +89,8 @@
           "state": "visible",
           "says": "The order is placed"
         }
-      ]
+      ],
+      "film": true
     }
   ],
   "sides": [
@@ -236,11 +238,8 @@
     "side_ms": 90000,
     "total_ms": 360000,
     "step_ms": 10000,
-    "ocr_ms": 240000
-  },
-  "gif": {
-    "width": 640,
-    "max_bytes": 5242880
+    "ocr_ms": 240000,
+    "wall_ms": 600000
   },
   "trace_max": 26214400,
   "desktop": [
@@ -254,5 +253,22 @@
   "access_kind": "header",
   "ready_ms": 180000,
   "part_chars": 4800000,
-  "base_ref": ""
+  "base_ref": "",
+  "sign_in": null,
+  "words": [
+    [
+      "Open `/cart`",
+      "Expect: The cart opens",
+      "Expect: The total shows",
+      "Expect: The cart shows one total line"
+    ],
+    [
+      "Open `/checkout`",
+      "Type \"buyer@example.com\" in the field labelled \"Email\"",
+      "Type a made-up value in the field labelled \"Password\"",
+      "Click the button \"Place order\"",
+      "Expect: The order page opens",
+      "Expect: The order is placed"
+    ]
+  ]
 }

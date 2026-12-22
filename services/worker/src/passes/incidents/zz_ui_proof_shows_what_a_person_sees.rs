@@ -11,12 +11,14 @@
 //! - each criterion gets a scenario the model writes as data (3 to 12 steps
 //!   on the accessibility tree), run by CoderHelm's own driver on the head
 //!   and on the base, never by the model;
-//! - the description shows, per criterion, the base's and the head's
-//!   decisive frames side by side and one GIF of the decisive moment;
+//! - it runs only where an admin turned it on, or for one pull request a
+//!   person asked a video of; off spends nothing;
+//! - the description says what was checked and links the video on the run
+//!   page: no picture of the app is put on GitHub;
 //! - the "CoderHelm UI proof" check is neutral unless the repository
 //!   requires it, and always says what wasn't verified and why;
-//! - a criterion failing on the head goes back to the coder with the head's
-//!   frames, and CoderHelm's own red check is never taken for CI to fix;
+//! - a criterion failing on the head goes back to the coder with the steps
+//!   that led there, and CoderHelm's own red check is never taken for CI to fix;
 //! - a frame that shows an email address after masking never leaves the
 //!   sandbox, and the check names it.
 
@@ -58,12 +60,12 @@ fn results() -> serde_json::Value {
         "scenarios": [
             {"criterion": "The cart shows one total line", "sides": {
                 "head": {"ran": true, "assertions": [a("The total shows", Some(true), "head", 0, 0), a("The cart shows one total line", Some(true), "head", 1, 0)],
-                         "video": "s0/head/video.mp4", "gif": "s0/head/moment.gif", "trace": "s0/head/trace.zip", "console_errors": [], "failed_requests": [], "secs": 6.1},
+                         "video": "s0/head/video.mp4", "trace": "s0/head/trace.zip", "console_errors": [], "failed_requests": [], "secs": 6.1},
                 "base": {"ran": true, "assertions": [a("The total shows", Some(true), "base", 0, 0), a("The cart shows one total line", Some(false), "base", 1, 0)],
-                         "video": "s0/base/video.mp4", "gif": "", "trace": "s0/base/trace.zip", "console_errors": [], "failed_requests": [], "secs": 14.0}}},
+                         "video": "s0/base/video.mp4", "trace": "s0/base/trace.zip", "console_errors": [], "failed_requests": [], "secs": 14.0}}},
             {"criterion": "Place order opens the order page", "sides": {
-                "head": {"ran": true, "assertions": [a("The order is placed", Some(false), "head", 0, 1)], "video": "s1/head/video.mp4", "gif": "s1/head/moment.gif", "trace": "", "console_errors": ["TypeError: submit is not a function"], "failed_requests": [], "secs": 12.0},
-                "base": {"ran": true, "assertions": [a("The order is placed", Some(false), "base", 0, 1)], "video": "s1/base/video.mp4", "gif": "", "trace": "", "console_errors": [], "failed_requests": [], "secs": 12.0}}}
+                "head": {"ran": true, "assertions": [a("The order is placed", Some(false), "head", 0, 1)], "video": "s1/head/video.mp4", "trace": "", "console_errors": ["TypeError: submit is not a function"], "failed_requests": [], "secs": 12.0},
+                "base": {"ran": true, "assertions": [a("The order is placed", Some(false), "base", 0, 1)], "video": "s1/base/video.mp4", "trace": "", "console_errors": [], "failed_requests": [], "secs": 12.0}}}
         ],
         "cut": [],
         "dropped": ["the phone frame of \"The total shows\" (\"The cart shows one total line\" on the head): an email address still showed after masking"],
@@ -104,11 +106,7 @@ fn proof(required: bool) -> State {
     r["scenarios"][0]["sides"]["head"]["assertions"][0]["phone"] = json!("");
     let got = drv::read(&r, &cfg);
     let mut criteria = drv::proofs(&scenarios, &got, &[]);
-    drv::link(&mut criteria, &|p| {
-        Some(format!(
-            "https://github.com/acme/shop/blob/c0ffee/pr-7/abc1234def56/ui-proof/{p}?raw=true"
-        ))
-    });
+    drv::only_kept(&mut criteria, &|_| true);
     State {
         head: "abc1234def56".into(),
         base_ref: "main".into(),
@@ -134,18 +132,13 @@ fn each_criterion_is_clicked_through_on_head_and_base() {
 }
 
 #[test]
-fn the_description_shows_before_and_after_and_the_decisive_moment() {
+fn the_description_says_what_was_checked_and_shows_no_picture_of_the_app() {
     let st = proof(false);
     let b = present::block(&st, "https://app.shop.example/runs/detail?id=r7").unwrap();
-    assert!(
-        b.contains("**Before \u{b7} `main` on staging**")
-            && b.contains("**After \u{b7} this pull request on the preview**")
-            && b.contains("[whole page](https://"),
-        "{b}"
-    );
-    assert!(b.contains("s0/base/a1-desktop.png"));
-    assert!(b.contains("s0/head/a1-desktop.png"));
-    assert!(b.contains("s0/head/moment.gif"));
+    assert!(b.contains("Passed: The cart shows one total line"), "{b}");
+    assert!(b.contains("Failed: The order is placed"), "{b}");
+    assert!(b.contains("https://app.shop.example/runs/detail?id=r7#ui-proof"), "{b}");
+    assert!(!b.contains(".png") && !b.contains(".mp4") && !b.contains("<img"), "{b}");
     assert!(!b.contains("preview checked"));
     // Through the description builder, under the screenshots.
     let body = common::pr_body::render(&common::pr_body::Body {
@@ -171,11 +164,11 @@ fn the_check_is_neutral_by_default_and_names_what_wasnt_verified() {
 }
 
 #[test]
-fn a_failure_on_the_head_goes_to_the_coder_with_its_frames_and_never_reads_as_ci() {
+fn a_failure_on_the_head_goes_to_the_coder_with_its_steps_and_never_reads_as_ci() {
     let st = proof(false);
     let items = present::coder_items(&st);
     assert_eq!(items.len(), 1);
-    assert!(items[0].contains("s1/head/a0-desktop.png"), "{}", items[0]);
+    assert!(items[0].contains("Click the button \"Place order\""), "{}", items[0]);
     assert!(items[0].contains("submit is not a function"));
     // CoderHelm's own red check on the head is not a failing CI check.
     let listing = json!({"check_runs": [
@@ -197,13 +190,15 @@ fn it_runs_once_the_preview_settles_and_again_on_a_new_head() {
     assert!(crate::passes::pr_watch::ui_proof_due(
         "",
         &pv,
-        "abc1234def56"
+        "abc1234def56",
+        false,
     ));
     let done = proof(false).to_json();
     assert!(!crate::passes::pr_watch::ui_proof_due(
         &done,
         &pv,
-        "abc1234def56"
+        "abc1234def56",
+        false,
     ));
     let pending = common::preview::State {
         head: "abc1234def56".into(),
@@ -214,6 +209,7 @@ fn it_runs_once_the_preview_settles_and_again_on_a_new_head() {
     assert!(!crate::passes::pr_watch::ui_proof_due(
         "",
         &pending,
-        "abc1234def56"
+        "abc1234def56",
+        false,
     ));
 }

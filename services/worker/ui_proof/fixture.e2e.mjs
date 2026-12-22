@@ -8,7 +8,8 @@
 //
 // Cases: base and head on two addresses (as a preview and staging), the
 // app started from its dev script with the port read from its ready line,
-// a head that prints an email address (its frames are dropped), masked
+// an email address in the page's text (painted over) and in a picture (its
+// frames and video dropped), a sign-in, a page that keeps moving, masked
 // fields typed into (the frame is kept, the text isn't readable, the trace
 // is dropped), and the budgets cut. UI_PROOF_RECORD=1 writes the first case's
 // results.json to common/src/ui_proof/testdata, where the Rust tests read it.
@@ -23,6 +24,9 @@ import { readyPort } from './driver.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 const DEPS = process.env.UI_PROOF_DEPS;
 if (!DEPS) throw new Error('set UI_PROOF_DEPS to a folder to install the driver\'s packages into');
+// Its own folder of browsers: an install into the shared one removes builds
+// other checkouts on this machine use.
+process.env.PLAYWRIGHT_BROWSERS_PATH = join(DEPS, 'browsers');
 const RECORD = process.env.UI_PROOF_RECORD === '1';
 const golden = JSON.parse(readFileSync(join(here, 'fixture', 'config.shop.json'), 'utf8'));
 const PLAYWRIGHT = process.env.UI_PROOF_PLAYWRIGHT || '1.49.1';
@@ -30,7 +34,7 @@ const PACKAGES = ['tesseract.js@7.0.0', '@tesseract.js-data/eng@1.0.0', '@ffmpeg
 
 function install() {
   mkdirSync(DEPS, { recursive: true });
-  if (!existsSync(join(DEPS, 'node_modules', 'playwright'))) {
+  if (!existsSync(join(DEPS, 'browsers'))) {
     spawnSync('bash', ['-c', `npm init -y >/dev/null 2>&1; npm i --no-save --no-audit --no-fund playwright@${PLAYWRIGHT} ${PACKAGES.join(' ')}`], { cwd: DEPS, stdio: 'inherit' });
     spawnSync('npx', ['--no-install', 'playwright', 'install', 'chromium'], { cwd: DEPS, stdio: 'inherit' });
   }
@@ -71,12 +75,37 @@ const leg = (r, i, side) => r.scenarios[i].sides[side];
 test.before(install);
 test.after(() => { for (const c of children) { try { c.kill(); } catch {} } });
 
-test('base and head as a preview and staging: the change shows, frames, video, GIF kept; the typed password keeps the trace in', async () => {
+const FF = () => join(DEPS, 'node_modules', '@ffmpeg-installer', `${process.platform}-${process.arch}`, 'ffmpeg');
+
+/** What the encoder says about a video: its length, size and chapters. */
+function probe(file) {
+  const t = spawnSync(FF(), ['-hide_banner', '-i', file], { encoding: 'utf8' }).stderr;
+  const [, h, m, s] = t.match(/Duration: (\d+):(\d+):([\d.]+)/);
+  return { secs: Number(h) * 3600 + Number(m) * 60 + Number(s), size: t.match(/Video: h264.*?, (\d+x\d+)/)?.[1], chapters: [...t.matchAll(/Chapter #0:\d+: start ([\d.]+), end ([\d.]+)[\s\S]*?title\s*: (.*)/g)].map((c) => ({ from: Number(c[1]), to: Number(c[2]), title: c[3].trim() })) };
+}
+
+async function reader() {
+  const tess = await import(join(DEPS, 'node_modules', 'tesseract.js', 'src', 'index.js'));
+  const createWorker = tess.createWorker || tess.default.createWorker;
+  const w = await createWorker('eng', 1, { langPath: join(DEPS, 'node_modules', '@tesseract.js-data', 'eng', '4.0.0_best_int'), gzip: true, cacheMethod: 'none' });
+  return { text: async (f) => (await w.recognize(f)).data.text, stop: () => w.terminate() };
+}
+
+/** Pictures of a video, `fps` a second. */
+function pictures(file, fps, name) {
+  const dir = join(DEPS, 'pictures', name);
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  spawnSync(FF(), ['-hide_banner', '-loglevel', 'error', '-i', file, '-vf', `fps=${fps}`, join(dir, '%03d.png')]);
+  return readdirSync(dir).sort().map((f) => join(dir, f));
+}
+
+test('base and head as a preview and staging: the change shows, frames kept, the marked flow filmed on both; the typed password keeps the trace in', async () => {
   const [head, base] = await Promise.all([serve('head'), serve('base')]);
   const cfg = { ...golden, access_kind: 'none', sides: sides(head, base) };
   const { results, media, parts } = drive(cfg, { held: ['bypass-7f3a9c'] }, 'preview');
   assert.ok(!results.error, results.error);
-  // The cart: one total line on the head, two on the base.
+  // The cart: one total line on the head, two on the base. Not filmed.
   const cartHead = leg(results, 0, 'head');
   const cartBase = leg(results, 0, 'base');
   assert.ok(cartHead.assertions.every((a) => a.passed === true), JSON.stringify(cartHead));
@@ -85,18 +114,42 @@ test('base and head as a preview and staging: the change shows, frames, video, G
     assert.ok(a.desktop && existsSync(join(media, a.desktop)), `desktop frame of ${a.says}`);
     assert.ok(a.phone && existsSync(join(media, a.phone)), `phone frame of ${a.says}`);
   }
-  assert.ok(cartHead.video.endsWith('.mp4') && existsSync(join(media, cartHead.video)));
-  assert.ok(cartHead.gif.endsWith('.gif'));
-  assert.ok(statSync(join(media, cartHead.gif)).size <= golden.gif.max_bytes);
+  assert.equal(cartHead.video, '');
   assert.ok(cartHead.trace.endsWith('trace.zip'));
-  // Checkout: Place order works on the head only.
-  assert.ok(leg(results, 1, 'head').assertions.every((a) => a.passed === true));
-  assert.equal(leg(results, 1, 'base').assertions[0].passed, false);
+  // Checkout: Place order works on the head only, and is filmed on both.
+  const h = leg(results, 1, 'head');
+  const b = leg(results, 1, 'base');
+  assert.ok(h.assertions.every((a) => a.passed === true), JSON.stringify(h));
+  assert.equal(b.assertions[0].passed, false);
+  assert.equal(b.assertions[1].passed, null, 'what comes after a failed check was not checked');
+  for (const l of [h, b]) {
+    const file = join(media, l.video);
+    assert.ok(l.video.endsWith('.mp4') && existsSync(file), JSON.stringify(results.cut));
+    const p = probe(file);
+    assert.equal(p.size, '1280x872');
+    assert.ok(Math.abs(p.secs - l.film_secs) < 0.3 && p.secs < 25, `${p.secs} s, said ${l.film_secs}`);
+    assert.ok(statSync(file).size < 3 * 1024 * 1024);
+    const run = l.assertions.filter((a) => a.passed !== null);
+    assert.deepEqual(p.chapters.map((c) => c.title), run.map((a) => a.says));
+    run.forEach((a, i) => {
+      assert.ok(Math.abs(p.chapters[i].from - a.film_from) < 0.15, 'a chapter starts where the page says');
+      assert.ok(a.film_at > a.film_from && a.film_at <= p.chapters[i].to + 0.1, 'a check is inside its chapter');
+    });
+  }
   // The password typed into a masked field is in the trace's actions, so
   // the trace never leaves; that is said.
-  assert.equal(leg(results, 1, 'head').trace, '');
+  assert.equal(h.trace, '');
   assert.ok(results.dropped.some((d) => d.includes('trace') && d.includes('masked field')), JSON.stringify(results.dropped));
   assert.ok(parts.length >= 1, 'the media came back in parts');
+  assert.ok(!readdirSync(media, { recursive: true }).some((f) => String(f).includes('film-raw')), 'no raw picture is left');
+  // Read the head's video as a person would: the steps, the result, and
+  // nothing of what was typed in the masked fields.
+  const w = await reader();
+  let text = '';
+  for (const f of pictures(join(media, h.video), 2, 'preview')) text += `${await w.text(f)}\n`;
+  await w.stop();
+  assert.ok(['Place order', 'Passed', 'The order is placed', 'This pull request'].every((t) => text.includes(t)), text.slice(0, 2000));
+  assert.ok(!text.includes('made-up-pass-1'), 'the typed password never shows');
   if (RECORD) {
     writeFileSync(join(here, '..', '..', 'common', 'src', 'ui_proof', 'testdata', 'results.json'), JSON.stringify(results, null, 2) + '\n');
     writeFileSync(join(DEPS, 'recorded-media.txt'), media);
@@ -122,34 +175,84 @@ test('masked fields typed into: the frame is kept and what was typed is not read
   // A phone number typed into a [data-private] field would drop the frame
   // if it showed; it is masked, so the frame is kept.
   assert.ok(a.desktop && existsSync(join(media, a.desktop)), JSON.stringify(results.dropped));
-  const tess = await import(join(DEPS, 'node_modules', 'tesseract.js', 'src', 'index.js'));
-  const createWorker = tess.createWorker || tess.default.createWorker;
-  const w = await createWorker('eng', 1, { langPath: join(DEPS, 'node_modules', '@tesseract.js-data', 'eng', '4.0.0_best_int'), gzip: true, cacheMethod: 'none' });
+  const w = await reader();
   // The frame cut to the button and the whole page: neither shows what was typed.
   assert.ok(a.desktop_full && existsSync(join(media, a.desktop_full)));
-  const crop = (await w.recognize(join(media, a.desktop))).data.text;
-  const text = (await w.recognize(join(media, a.desktop_full))).data.text;
-  await w.terminate();
+  const crop = await w.text(join(media, a.desktop));
+  const text = await w.text(join(media, a.desktop_full));
+  await w.stop();
   // The page still reads as a page: its heading and button are there.
   assert.ok(text.includes('Checkout') && (text.includes('Place order') || crop.includes('Place order')), text);
   for (const t of [crop, text]) assert.ok(!t.includes('010-0199') && !t.includes('Leave it'), t);
 });
 
-test('a head that prints an email address: its frames, video and GIF are dropped and named', async () => {
+const filmed = (i) => [{ ...golden.scenarios[i], film: true }];
+
+test('an email address and a phone number in the page text are painted over, in the frames and the video, and nothing is lost', async () => {
   const [head, base] = await Promise.all([serve('leak'), serve('base')]);
-  const cfg = { ...golden, access_kind: 'none', scenarios: [golden.scenarios[0]], sides: sides(head, base) };
+  const cfg = { ...golden, access_kind: 'none', scenarios: filmed(0), words: [golden.words[0]], sides: sides(head, base) };
   const { results, media } = drive(cfg, { held: [] }, 'leak');
   const h = leg(results, 0, 'head');
+  assert.ok(h.assertions.every((a) => a.passed === true && a.desktop_full && a.phone_full), JSON.stringify([h.assertions, results.dropped]));
+  assert.ok(h.video, JSON.stringify([results.dropped, results.cut]));
+  const w = await reader();
+  let text = await w.text(join(media, h.assertions[0].desktop_full));
+  assert.ok(text.includes('Questions about your order'), text);
+  for (const f of pictures(join(media, h.video), 4, 'leak')) text += await w.text(f);
+  await w.stop();
+  assert.ok(!/shopmail|jane|0199/.test(text), text);
+});
+
+test('an email address only the OCR can find: the frames and the video that show it are dropped and named', async () => {
+  const [head, base] = await Promise.all([serve('picture'), serve('base')]);
+  const cfg = { ...golden, access_kind: 'none', scenarios: filmed(0), words: [golden.words[0]], sides: sides(head, base) };
+  const { results, media } = drive(cfg, { held: [] }, 'picture');
+  const h = leg(results, 0, 'head');
   assert.ok(h.assertions.every((a) => a.passed === true));
-  // Every whole page showed the address: dropped. A frame cut to an element
-  // away from it is kept, and the OCR found nothing in it.
   assert.ok(h.assertions.every((a) => a.desktop_full === '' && a.phone_full === ''), JSON.stringify(h.assertions));
   assert.equal(h.video, '');
-  assert.equal(h.gif, '');
-  assert.ok(results.dropped.some((d) => d.includes('email address')), JSON.stringify(results.dropped));
-  assert.ok(!readdirSync(join(media, 's0', 'head')).some((f) => f.endsWith('-full.png') || f.endsWith('.mp4') || f.endsWith('.gif')));
-  // The base never printed it: its frames stay.
-  assert.ok(leg(results, 0, 'base').assertions.some((a) => a.desktop !== ''));
+  assert.equal(h.film_secs, 0);
+  assert.ok(results.dropped.some((d) => d.startsWith('the video of') && d.includes('email address')), JSON.stringify(results.dropped));
+  assert.ok(!readdirSync(join(media, 's0', 'head')).some((f) => f.endsWith('-full.png') || f.endsWith('.mp4')));
+  // The base never printed it: its frames and video stay.
+  assert.ok(leg(results, 0, 'base').video);
+});
+
+const SIGN_IN = { page: '/signin', user_field: 'Work email', password_field: 'Your password', button: 'Continue', signed_in: 'Signed in as' };
+
+test('a saved sign-in runs first, off camera; without one, a page that asks to sign in is "could not check", never "failed"', async () => {
+  const site = await serve('members');
+  const cfg = { ...golden, access_kind: 'none', scenarios: filmed(1), words: [golden.words[1]], sides: sides(site, site), sign_in: SIGN_IN };
+  const account = { user: 'tester@shopmail.io', password: 'made-up-pass-9' };
+  const { results, media } = drive(cfg, { held: [], account }, 'members');
+  const h = leg(results, 0, 'head');
+  assert.ok(h.assertions.every((a) => a.passed === true), JSON.stringify([h, results.sides]));
+  assert.ok(h.video, JSON.stringify([results.dropped, results.cut]));
+  const w = await reader();
+  let text = '';
+  for (const f of pictures(join(media, h.video), 2, 'members')) text += await w.text(f);
+  await w.stop();
+  assert.ok(!/Your password|Work email/.test(text), 'the sign-in is not in the video');
+  assert.ok(!/shopmail/.test(text), 'the test account\'s address is painted over like any other');
+  assert.ok(!JSON.stringify(results).includes(account.password));
+  // The wrong password: said, and every check is "could not check".
+  const wrong = drive(cfg, { held: [], account: { ...account, password: 'not-the-password' } }, 'members-wrong').results;
+  assert.match(leg(wrong, 0, 'head').why, /saved sign-in didn't work/);
+  assert.ok(!JSON.stringify(wrong).includes('not-the-password'));
+  // None saved.
+  const none = drive({ ...cfg, sign_in: null }, { held: [] }, 'members-none').results;
+  const n = leg(none, 0, 'head');
+  assert.ok(n.assertions.every((a) => a.passed === null), JSON.stringify(n));
+  assert.match(n.why, /asked to sign in/);
+});
+
+test('a page that keeps moving while it loads is played faster, not shown in full', async () => {
+  const [head, base] = await Promise.all([serve('busy'), serve('base')]);
+  const cfg = { ...golden, access_kind: 'none', scenarios: filmed(1), words: [golden.words[1]], sides: sides(head, base) };
+  const { results, media } = drive(cfg, { held: [] }, 'busy');
+  const h = leg(results, 0, 'head');
+  assert.ok(h.assertions.every((a) => a.passed === true), JSON.stringify(h));
+  assert.ok(h.secs > 11 && probe(join(media, h.video)).secs < 19, `${h.secs} s of run, ${h.film_secs} s of video`);
 });
 
 test('the app started from its dev script: the port is read from its ready line', () => {

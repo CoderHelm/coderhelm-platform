@@ -575,6 +575,14 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/runs/:run_id/outputs/file",
             get(routes::run_outputs::get_output),
         )
+        .route(
+            "/runs/:run_id/ui-proof/media",
+            get(routes::run_ui_proof::media),
+        )
+        .route(
+            "/runs/:run_id/ui-proof/video",
+            post(routes::run_ui_proof::ask_video),
+        )
         .route("/runs/:run_id/retry", post(routes::api::retry_run))
         .route("/runs/:run_id/answer", post(routes::run_answer::answer_run))
         .route(

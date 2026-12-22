@@ -4,26 +4,92 @@
       "criterion": 1,
       "page": "/cart",
       "steps": [
-        {"do": "goto", "path": "/cart"},
-        {"do": "expect", "target": {"by": "role", "role": "heading", "name": "Your cart"}, "says": "The cart opens"},
-        {"do": "expect", "target": {"by": "text", "text": "Total $42.00"}, "says": "The total shows"},
-        {"do": "expect", "target": {"by": "text", "text": "Subtotal"}, "state": "hidden", "says": "The cart shows one total line"}
+        {
+          "do": "goto",
+          "path": "/cart"
+        },
+        {
+          "do": "expect",
+          "target": {
+            "by": "role",
+            "role": "heading",
+            "name": "Your cart"
+          },
+          "says": "The cart opens"
+        },
+        {
+          "do": "expect",
+          "target": {
+            "by": "text",
+            "text": "Total $42.00"
+          },
+          "says": "The total shows"
+        },
+        {
+          "do": "expect",
+          "target": {
+            "by": "text",
+            "text": "Subtotal"
+          },
+          "state": "hidden",
+          "says": "The cart shows one total line"
+        }
       ]
     },
     {
       "criterion": 2,
       "page": "/checkout",
       "steps": [
-        {"do": "goto", "path": "/checkout"},
-        {"do": "fill", "target": {"by": "label", "text": "Email"}, "value": "buyer@example.com"},
-        {"do": "fill", "target": {"by": "label", "text": "Password"}, "value": "made-up-pass-1"},
-        {"do": "click", "target": {"by": "role", "role": "button", "name": "Place order"}},
-        {"do": "expect_url", "contains": "/orders/", "says": "The order page opens"},
-        {"do": "expect", "target": {"by": "role", "role": "heading", "name": "Order placed"}, "says": "The order is placed"}
-      ]
+        {
+          "do": "goto",
+          "path": "/checkout"
+        },
+        {
+          "do": "fill",
+          "target": {
+            "by": "label",
+            "text": "Email"
+          },
+          "value": "buyer@example.com"
+        },
+        {
+          "do": "fill",
+          "target": {
+            "by": "label",
+            "text": "Password"
+          },
+          "value": "made-up-pass-1"
+        },
+        {
+          "do": "click",
+          "target": {
+            "by": "role",
+            "role": "button",
+            "name": "Place order"
+          }
+        },
+        {
+          "do": "expect_url",
+          "contains": "/orders/",
+          "says": "The order page opens"
+        },
+        {
+          "do": "expect",
+          "target": {
+            "by": "role",
+            "role": "heading",
+            "name": "Order placed"
+          },
+          "says": "The order is placed"
+        }
+      ],
+      "film": true
     }
   ],
   "skipped": [
-    {"criterion": 3, "why": "it is a mail job with no page"}
+    {
+      "criterion": 3,
+      "why": "it is a mail job with no page"
+    }
   ]
 }

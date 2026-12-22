@@ -344,8 +344,8 @@ pub fn preview_due(stored: &str, head: &str, fresh: bool, now: &str) -> bool {
 
 /// Whether the head's UI proof is still to be made: its preview reading is
 /// settled on this head with a visible surface, and no UI proof of this
-/// head is kept (`common::ui_proof::due`).
-pub fn ui_proof_due(stored: &str, preview: &str, head: &str) -> bool {
+/// head is kept, or a person asked for a video (`common::ui_proof::due`).
+pub fn ui_proof_due(stored: &str, preview: &str, head: &str, asked: bool) -> bool {
     let Some(pv) = common::preview::State::from_json(preview).filter(|p| p.head == head) else {
         return false;
     };
@@ -354,6 +354,7 @@ pub fn ui_proof_due(stored: &str, preview: &str, head: &str) -> bool {
         head,
         !pv.pending(),
         pv.stage != common::preview::Stage::NotNeeded,
+        asked,
     )
 }
 
@@ -434,6 +435,8 @@ pub struct Candidate {
     pub preview: String,
     /// The head's UI proof as last recorded (`ui_proof`), "" when none.
     pub ui_proof: String,
+    /// A person asked for a video of it (`common::ui_proof::Ask`).
+    pub video_asked: bool,
     /// Why the pull request is still a draft, as recorded (`draft_hold`).
     pub hold: Option<common::draft_hold::DraftHold>,
     /// The repository's checks passed on the head (`ci_last`).
@@ -514,6 +517,7 @@ pub fn candidate_of(item: &HashMap<String, AttributeValue>) -> Option<Candidate>
         updated_at: s("updated_at"),
         preview: s(common::preview::FIELD),
         ui_proof: s(common::ui_proof::FIELD),
+        video_asked: item.contains_key(common::ui_proof::ASK_FIELD),
         hold: common::draft_hold::DraftHold::of_item(item),
         checks_passed: s("ci_last") == "passed",
         draft_held: item.contains_key(common::draft_hold::FIELD),
@@ -1092,8 +1096,7 @@ async fn preview(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> P
     }
     // The UI proof of the head (`ui_proof`), once its preview reading is
     // settled: scenarios per criterion on the head and the base, its check
-    // on the head, and what fails on the head back to the coder with the
-    // head's frames.
+    // on the head, and what fails on the head back to the coder.
     if !st.pending() && !UI_PROVING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         let (ui, fresh) = super::ui_proof::prove(state, github, p, &st, &pr).await;
         UI_PROVING.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1116,7 +1119,7 @@ async fn preview(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> P
                     state, github, &c.team_id, &c.run_id, &ui.head, &items,
                 )
                 .await;
-                info!(run_id = %c.run_id, pr = c.pr, items = items.len(), queued = ?matches!(queued, super::resume::OwnRound::Fixing), "PR watch: the UI proof sent work back to the coder with the head's frames");
+                info!(run_id = %c.run_id, pr = c.pr, items = items.len(), queued = ?matches!(queued, super::resume::OwnRound::Fixing), "PR watch: the UI proof sent work back to the coder");
             }
         }
     }
@@ -1483,7 +1486,7 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
             &chrono::Utc::now().to_rfc3339(),
         ) || common::preview::State::from_json(&c.preview).is_some_and(|st| {
             st.head == seen.head && super::preview::unread_failure(&st, &seen.failing)
-        }) || ui_proof_due(&c.ui_proof, &c.preview, &seen.head));
+        }) || ui_proof_due(&c.ui_proof, &c.preview, &seen.head, c.video_asked));
     let mut act = resume_after_limit(&c.status, &seen, &c.marks, &c.limit_ended)
         .unwrap_or_else(|| decide_all(&c.status, &seen, &c.marks));
     if act == Act::Nothing && proof_due(&c.status, &seen, &c.marks, &c.owed_proofs, &c.proof_plan) {

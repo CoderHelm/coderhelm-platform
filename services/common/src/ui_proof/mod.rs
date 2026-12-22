@@ -1,6 +1,8 @@
 //! UI proof: each acceptance criterion a person can see, shown in a real
 //! browser on the pull request's head and on its base, with the frames,
-//! a video and a trace kept as the evidence.
+//! a short video of the one or two flows that prove the change, and a trace
+//! kept as the evidence. A choice per repository: off (the
+//! default, nothing is spent), screenshots, or screenshots and video.
 //!
 //! A change to a page used to be checked by loading the page and taking a
 //! picture (`crate::preview`): nothing was clicked, nothing was typed, and
@@ -21,9 +23,12 @@
 //!   the base branch's own preview, else the base started in the sandbox.
 //! - **Per assertion** ([`Assertion`]): a frame at 1280 and at 390 wide (cut
 //!   to the element it checks, the whole viewport kept beside it), its
-//!   result and error; per scenario and side a video (MP4) with a GIF of the
-//!   decisive moment, a Playwright trace, the console errors and the failed
-//!   requests.
+//!   result and error: passed, failed, or couldn't check, which is never
+//!   counted as either. Per scenario and side a Playwright trace, the
+//!   console errors and the failed requests.
+//! - **The film** ([`MAX_FILMS`]): the scenarios that prove the change are
+//!   filmed on both sides, every click visible, still time cut, a chapter
+//!   per check. A saved sign-in runs before it, never on it.
 //! - **Budgets** ([`BUDGET`]): at most [`MAX_SCENARIOS`] scenarios, 90
 //!   seconds per scenario on each side, six minutes in all. What a budget
 //!   cut is named, never dropped silently ([`State::cut`]).
@@ -32,19 +37,23 @@
 //!   every frame and in the video; every frame is read by OCR for the
 //!   secret values CoderHelm holds and for email and phone patterns, and a
 //!   frame that still matches is dropped and named ([`State::dropped`]).
+//! - **Private** ([`media`]): frames, videos and traces are kept in the
+//!   install's own bucket for [`KEEP_DAYS`] days and opened only through the
+//!   run page. GitHub gets words and a link: it can't promise that a picture
+//!   put in a repository stays with the people who may see the run.
 //! - **On the pull request** ([`present`]): a "UI proof" block rebuilt on
-//!   every push (a before and after table per criterion and one inline GIF),
-//!   and a "CoderHelm UI proof" check, neutral unless the repository turned
+//!   every push (what was checked, and the link to the video), and a "CoderHelm UI proof" check, neutral unless the repository turned
 //!   on "UI proof required", always saying what wasn't verified and why.
 //! - **Egress** ([`egress_hosts`]): the hosts the found preview and base
 //!   live on are added to the sandbox's allowlist for this run's build only.
 //!
 //! Pure: no I/O. The worker's `passes::ui_proof` reads GitHub, runs the
-//! sandbox and keeps the media on CoderHelm's own screenshots ref.
+//! sandbox and keeps the media.
 
 use serde::{Deserialize, Serialize};
 
 pub mod driver;
+pub mod media;
 pub mod present;
 pub mod redact;
 pub mod scenario;
@@ -61,7 +70,14 @@ pub const CHECK_NAME: &str = "CoderHelm UI proof";
 pub const HEADING: &str = "### UI proof";
 
 /// Scenarios run per head at most: each runs on two sides.
-pub const MAX_SCENARIOS: usize = 6;
+pub const MAX_SCENARIOS: usize = 3;
+/// Scenarios filmed per head at most: the one that proves the change.
+pub const MAX_FILMS: usize = 1;
+/// Proofs made for one pull request at most, and in one day for a team, on
+/// top of the team's own token limits. Past either, nothing runs and it is
+/// said.
+pub const MAX_PER_PR: u32 = 3;
+pub const MAX_PER_DAY: u32 = 10;
 /// Steps a scenario has at least and at most.
 pub const MIN_STEPS: usize = 3;
 pub const MAX_STEPS: usize = 12;
@@ -77,6 +93,8 @@ pub struct Budget {
     pub step_ms: u64,
     /// The redaction's OCR over every frame, after the scenarios.
     pub ocr_ms: u64,
+    /// Everything the driver does, inside the sandbox build's own time.
+    pub wall_ms: u64,
 }
 
 /// 90 seconds per scenario and side, six minutes in all.
@@ -85,24 +103,29 @@ pub const BUDGET: Budget = Budget {
     total_ms: 360_000,
     step_ms: 10_000,
     ocr_ms: 240_000,
+    wall_ms: 540_000,
 };
 
-/// The GIF of the deciding moment: at most this size, this wide.
-pub const GIF_MAX_BYTES: u64 = 5 * 1024 * 1024;
-pub const GIF_WIDTH: u32 = 640;
+/// Days the frames, videos and traces are kept, then deleted: the bucket's
+/// lifecycle rule on [`media::ROOT`] (`infra/lib/storage-stack.ts`).
+pub const KEEP_DAYS: i64 = 30;
+/// Times one head's proof is started before it is given up: a step cut off
+/// by its time limit left nothing, and asked the model again on every look.
+pub const MAX_TRIES: u8 = 2;
+/// How long a proof being recorded is left alone before it counts as cut
+/// off.
+pub const RECORDING_SECS: i64 = 20 * 60;
 /// A trace larger than this is not kept (it is named instead).
 pub const TRACE_MAX_BYTES: u64 = 25 * 1024 * 1024;
 
 /// The packages the driver installs, pinned: CoderHelm's own, never the
 /// repository's.
-pub const PACKAGES: &[&str] = &[
-    "tesseract.js@7.0.0",
-    "@tesseract.js-data/eng@1.0.0",
-    "@ffmpeg-installer/ffmpeg@1.1.0",
-];
+pub const PACKAGES: &[&str] = &["tesseract.js@7.0.0", "@tesseract.js-data/eng@1.0.0"];
+/// Installed too when a scenario is filmed.
+pub const ENCODER: &str = "@ffmpeg-installer/ffmpeg@1.1.0";
 
 /// The reading's version: a state of an older one is made again.
-pub const READER: u32 = 1;
+pub const READER: u32 = 2;
 
 // ── where each side runs ─────────────────────────────────────────────────
 
@@ -182,15 +205,18 @@ impl Side {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Assertion {
-    /// What a person sees, as the scenario says it.
+    /// What a person sees, as the scenario says it: written before anything
+    /// ran.
     pub says: String,
-    /// `None`: not run (a budget, an earlier step that failed).
+    /// What is done right before it, in words.
+    pub does: Vec<String>,
+    /// `None`: not run (a budget, an earlier step that failed, a page
+    /// that asked to sign in): couldn't check.
     pub passed: Option<bool>,
     /// Why it failed or wasn't run, one line.
     pub error: String,
     /// The frame at 1280 wide, cut to what the assertion is about (the
-    /// element it checks, or the page's content): an address once kept, a
-    /// file name before.
+    /// element it checks, or the page's content): its name in [`media`].
     pub desktop: String,
     /// The whole viewport at 1280 wide.
     pub desktop_full: String,
@@ -203,6 +229,10 @@ pub struct Assertion {
     /// Why a frame of it was dropped by the redaction ("an email address
     /// still showed after masking"), "" when none was.
     pub dropped: String,
+    /// Where its chapter starts in the video, in seconds.
+    pub film_from: f32,
+    /// Where its result shows in the video, in seconds; 0 when not filmed.
+    pub film_at: f32,
 }
 
 /// One scenario on one side.
@@ -214,10 +244,10 @@ pub struct Leg {
     /// Why it didn't run, or was cut, one line.
     pub why: String,
     pub assertions: Vec<Assertion>,
-    /// The video of the run (MP4).
+    /// The video of the run (MP4); "" when it wasn't filmed.
     pub video: String,
-    /// The deciding moment as a GIF.
-    pub gif: String,
+    /// The video's length in seconds.
+    pub film_secs: f32,
     /// The Playwright trace (zip).
     pub trace: String,
     pub console_errors: Vec<String>,
@@ -356,6 +386,27 @@ pub struct State {
     pub base_ref: String,
     /// When it was made (RFC 3339).
     pub at: String,
+    /// The repository hasn't turned UI proof on: nothing ran, nothing is
+    /// shown.
+    pub off: bool,
+    /// A video was wanted, and who asked for it on this pull request alone
+    /// ("" when the repository's setting did).
+    pub video: bool,
+    pub asked_by: String,
+    /// Proofs made for this pull request so far, this one included.
+    pub made: u32,
+    /// Why nothing was made: a limit was reached. "" otherwise.
+    pub limit: String,
+    /// The changed screens' fingerprint ([`fingerprint`]) and the commit the
+    /// proof was made on: a push that leaves the screens alone keeps it.
+    pub screens: String,
+    pub made_on: String,
+    /// The plan is written and the browser is running.
+    pub recording: bool,
+    /// Times this head's proof was started.
+    pub tries: u8,
+    /// The scenarios, as written before anything ran.
+    pub scenarios: Vec<scenario::Scenario>,
     /// The change touches a screen. False: nothing ran and [`State::why`]
     /// says why.
     pub screen: bool,
@@ -372,6 +423,13 @@ pub struct State {
     /// The repository requires the proof ("UI proof required").
     pub required: bool,
     pub secs: f32,
+    /// What it cost: the sandbox's minutes, the model's tokens (counted on
+    /// the run and the team like every call), and what is stored.
+    pub build_secs: u64,
+    pub tokens: u64,
+    pub bytes: u64,
+    /// The day the media are deleted (`2027-01-21`); "" when none was kept.
+    pub kept_until: String,
     pub reader: u32,
 }
 
@@ -429,21 +487,57 @@ impl State {
         out
     }
 
-    /// The proof is settled for `head`: a reading of this version made it.
-    pub fn settled(&self, head: &str) -> bool {
-        self.head == head && self.reader >= READER
+    /// The commit the media were made on.
+    pub fn media_head(&self) -> &str {
+        if self.made_on.is_empty() {
+            &self.head
+        } else {
+            &self.made_on
+        }
+    }
+
+    /// The proof is settled for `head`: a reading of this version made it,
+    /// or is making it now (started less than [`RECORDING_SECS`] ago).
+    pub fn settled(&self, head: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+        self.head == head && self.reader >= READER && !(self.recording && self.cut_off(now))
+    }
+
+    /// A proof that was being recorded and never finished.
+    pub fn cut_off(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        self.recording
+            && chrono::DateTime::parse_from_rfc3339(&self.at)
+                .map_or(true, |t| (now - t.to_utc()).num_seconds() > RECORDING_SECS)
+    }
+
+    /// The filmed scenarios' videos, `(head, base)` lengths in seconds, for
+    /// those with a video on the head or the base.
+    pub fn films(&self) -> Vec<(&CriterionProof, f32, f32)> {
+        self.criteria
+            .iter()
+            .filter(|c| !c.head.video.is_empty() || !c.base.video.is_empty())
+            .map(|c| (c, c.head.film_secs, c.base.film_secs))
+            .collect()
     }
 }
 
 /// Whether the UI proof of `head` is still to be made: the head's preview
 /// reading is settled (`preview_settled`), the change has a visible surface
 /// (`visible`, the preview's stage isn't "not needed"), and the proof kept
-/// (`stored`) is of another head or an older reading.
-pub fn due(stored: &str, head: &str, preview_settled: bool, visible: bool) -> bool {
-    if head.is_empty() || !preview_settled || !visible {
+/// (`stored`) is of another head or an older reading. `asked`: a person
+/// asked for a video of this pull request, which is made once whatever the
+/// setting and the last proof are.
+pub fn due(stored: &str, head: &str, preview_settled: bool, visible: bool, asked: bool) -> bool {
+    if head.is_empty() || !preview_settled {
         return false;
     }
-    State::from_json(stored).is_none_or(|s| !s.settled(head))
+    if asked {
+        return State::from_json(stored)
+            .is_none_or(|s| !(s.head == head && s.recording) || s.cut_off(chrono::Utc::now()));
+    }
+    if !visible {
+        return false;
+    }
+    State::from_json(stored).is_none_or(|s| !s.settled(head, chrono::Utc::now()))
 }
 
 // ── egress ───────────────────────────────────────────────────────────────
@@ -487,14 +581,102 @@ pub fn egress_hosts(head_url: &str, base_url: &str, local: bool) -> Vec<String> 
     out
 }
 
+/// The run's field that holds a person's ask for a video on its pull
+/// request alone ([`Ask`]).
+pub const ASK_FIELD: &str = "ui_proof_ask";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ask {
+    pub by: String,
+    pub at: String,
+}
+
+/// Leave to make a proof of a head. Only [`allowed`] gives one, and what
+/// spends anything (the model, the sandbox, the storage) asks for it, so no
+/// kind of proof can start for a repository that has it off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Allowed {
+    video: bool,
+}
+
+impl Allowed {
+    /// A video is wanted beside the pictures.
+    pub fn video(&self) -> bool {
+        self.video
+    }
+}
+
+/// Whether a proof may be made: the repository's setting, or a video for
+/// this pull request alone when a person asked for one. `None`: off.
+pub fn allowed(
+    setting: Option<&crate::preview_access::PreviewAccess>,
+    ask: Option<&Ask>,
+) -> Option<Allowed> {
+    use crate::preview_access::Proof;
+    let level = match ask {
+        Some(_) => Proof::Video,
+        None => setting.map_or(Proof::Off, |a| a.proof),
+    };
+    (level != Proof::Off).then_some(Allowed {
+        video: level == Proof::Video,
+    })
+}
+
+/// The changed screens as one short text: the changes made to each, without
+/// where in the file they are, so moving the base alone changes nothing.
+/// `None` when a change can't be read (too large for GitHub to show): the
+/// screens then count as changed.
+pub fn fingerprint(changes: &[(&str, &str)]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for (path, patch) in changes {
+        if patch.is_empty() {
+            return None;
+        }
+        h.update(path.as_bytes());
+        h.update([0]);
+        for l in patch
+            .lines()
+            .filter(|l| l.starts_with('+') || l.starts_with('-'))
+        {
+            h.update(l.as_bytes());
+            h.update([b'\n']);
+        }
+    }
+    Some(format!("{:x}", h.finalize()))
+}
+
+/// The proof an earlier head already has, for a new head whose screens are
+/// the same: nothing is run again. Not one that failed or couldn't run (the
+/// push may be its fix), nor one without the video that is now wanted.
+pub fn still_good(before: &State, screens: &str, video: bool) -> bool {
+    !screens.is_empty()
+        && before.screens == screens
+        && before.reader >= READER
+        && !before.recording
+        && (before.video || !video)
+        && before.criteria.iter().any(|c| c.head.ran)
+        && !before
+            .criteria
+            .iter()
+            .any(|c| matches!(c.verdict(), Verdict::Fails(_)))
+        && crate::ui_proof::media::kept(&before.kept_until)
+}
+
 /// The command that runs the driver (saved as `driver.mjs`, its config as
 /// `config.json`): CoderHelm's pinned Playwright and browser, the OCR and
-/// the video encoder, all from the package registry.
-pub fn command() -> String {
+/// the video encoder, all from the package registry. What can't be
+/// installed is said on the last line, which the proof repeats.
+pub fn command(go: &Allowed) -> String {
+    let mut packages = PACKAGES.to_vec();
+    if go.video() {
+        packages.push(ENCODER);
+    }
     format!(
-        "npm init -y >/dev/null 2>&1; npm i --no-save --no-audit --no-fund playwright@{} {} >/dev/null 2>&1 && {} && node driver.mjs",
+        "npm init -y >/dev/null 2>&1; npm i --no-save --no-audit --no-fund playwright@{} {} >/tmp/ch-npm.log 2>&1 || {{ echo \"the browser's packages couldn't be installed: $(grep -m1 -i error /tmp/ch-npm.log)\"; exit 1; }}; {} || {{ echo \"the browser couldn't be downloaded\"; exit 1; }}; node driver.mjs",
         crate::preview::PLAYWRIGHT,
-        PACKAGES.join(" "),
+        packages.join(" "),
         crate::e2e::test_package::BROWSER_INSTALL
     )
 }

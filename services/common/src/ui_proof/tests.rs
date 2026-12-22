@@ -82,11 +82,7 @@ fn state(required: bool) -> State {
     let (s, none, cuts) = scenarios();
     let r = driver::read(&serde_json::from_str(RESULTS).unwrap(), &cfg);
     let mut criteria = driver::proofs(&s, &r, &none);
-    driver::link(&mut criteria, &|p| {
-        Some(format!(
-            "https://github.com/acme/shop/blob/c0ffee/pr-7/abc1234/ui-proof/{p}?raw=true"
-        ))
-    });
+    driver::only_kept(&mut criteria, &|_| true);
     let mut cut = cuts;
     cut.extend(r.cut.clone());
     State {
@@ -111,7 +107,13 @@ fn the_criteria_map_gives_the_criteria_and_the_prompt_names_each_with_its_page()
     let (c, map) = criteria();
     assert_eq!(c.len(), 3);
     assert_eq!(c[0].page.as_deref(), Some("/cart"));
-    let p = scenario::prompt(&c, &map, &["/cart".into()], "+ <p>Total</p>", 20_000);
+    let code = scenario::Code {
+        screens: &[("src/Cart.tsx".into(), "<h1>Your cart</h1>".into())],
+        diff: "+ <p>Total</p>",
+    };
+    let p = scenario::prompt(&c, &map, &["/cart".into()], true, &code);
+    assert!(p.contains("<screen file=\"src/Cart.tsx\">") && p.contains("Your cart"));
+    assert!(p.contains("already signed in"), "{p}");
     assert!(
         p.contains("1. The cart shows one total line (page: /cart)"),
         "{p}"
@@ -220,6 +222,7 @@ fn a_criterion_the_model_left_out_gets_the_plans_own_scenario() {
 fn budgets_cut_steps_scenarios_and_name_what_they_cut() {
     assert_eq!(BUDGET.side_ms, 90_000);
     assert_eq!(BUDGET.total_ms, 360_000);
+    assert!(BUDGET.wall_ms < 12 * 60_000, "inside the sandbox's own wait");
     // Fourteen steps: the last two are cut and the cut is said.
     let mut steps = vec![Step::Goto {
         path: "/cart".into(),
@@ -238,11 +241,12 @@ fn budgets_cut_steps_scenarios_and_name_what_they_cut() {
         criterion: "Lines".into(),
         page: String::new(),
         steps,
+        film: false,
     })
     .unwrap();
     assert_eq!(s.steps.len(), MAX_STEPS);
     assert!(cut.unwrap().contains("after the 12th were left out"));
-    // Eight criteria: two past the sixth aren't run, and that is said.
+    // Eight criteria: five past the third aren't run, and that is said.
     let many: Vec<ep::Criterion> = (0..8)
         .map(|i| ep::Criterion {
             text: format!("Card {i} shows"),
@@ -254,7 +258,7 @@ fn budgets_cut_steps_scenarios_and_name_what_they_cut() {
     assert_eq!(w.len(), MAX_SCENARIOS);
     assert!(
         cuts.iter()
-            .any(|c| c.contains("2 criteria past the first 6")),
+            .any(|c| c.contains("5 criteria past the first 3")),
         "{cuts:?}"
     );
     // A leg the side's budget stopped is unverified with the budget named.
@@ -319,7 +323,9 @@ fn the_egress_allowlist_adds_this_runs_hosts_only() {
     );
     // The command installs CoderHelm's pinned browser and tools, never the
     // repository's.
-    let cmd = command();
+    let cmd = command(&Allowed { video: false });
+    // Pictures alone install no video encoder.
+    assert!(!cmd.contains("ffmpeg") && command(&Allowed { video: true }).contains(ENCODER));
     assert!(cmd.contains(&format!("playwright@{}", crate::preview::PLAYWRIGHT)));
     assert!(cmd.contains("tesseract.js@7.0.0") && cmd.ends_with("node driver.mjs"));
 }
@@ -347,19 +353,22 @@ fn the_recorded_run_reads_as_each_criterions_two_sides() {
     assert_eq!(st.criteria.len(), 3);
     let cart = &st.criteria[0];
     assert_eq!(cart.verdict(), Verdict::Shown, "{cart:?}");
-    assert!(
-        cart.head.video.ends_with(".mp4?raw=true"),
-        "{}",
-        cart.head.video
-    );
-    assert!(cart.head.gif.ends_with(".gif?raw=true"));
+    // Only the flow that proves the change is filmed.
+    assert!(cart.head.video.is_empty());
     assert!(cart
         .head
         .assertions
         .iter()
-        .all(|a| a.desktop.starts_with("https://")));
+        .all(|a| media::name_ok(&a.desktop)));
     let order = &st.criteria[1];
     assert_eq!(order.verdict(), Verdict::Shown, "{order:?}");
+    assert!(order.head.video.ends_with("video.mp4") && order.head.film_secs > 0.0);
+    // The base failed it, so its video shows the change too.
+    assert!(!order.base.video.is_empty());
+    // What a masked password field gets is said without it.
+    let does = &order.head.assertions[0].does;
+    assert!(does.iter().any(|d| d.starts_with("Type a made-up value")), "{does:?}");
+    assert!(!does.concat().contains("made-up-pass"));
     // The password typed into a masked field is in the trace: it never
     // leaves, and that is said.
     assert!(order.head.trace.is_empty());
@@ -378,7 +387,7 @@ fn the_recorded_run_reads_as_each_criterions_two_sides() {
 // ── the pull request ──────────────────────────────────────────────────────
 
 #[test]
-fn the_pr_block_has_a_before_and_after_table_and_one_gif_per_criterion() {
+fn the_pr_block_says_what_was_checked_and_links_the_video_with_no_picture_of_the_app() {
     let st = state(false);
     let b = present::block(&st, "https://app.coderhelm.example/runs/detail?id=r1").unwrap();
     // Written out for a look at how GitHub renders it, when asked.
@@ -390,22 +399,24 @@ fn the_pr_block_has_a_before_and_after_table_and_one_gif_per_criterion() {
         b.contains("Checked on `abc1234`: this pull request on the preview, `main` on staging."),
         "{b}"
     );
-    assert!(
-        b.contains("**Before \u{b7} `main` on staging**")
-            && b.contains("**After \u{b7} this pull request on the preview**")
-            && b.contains("[whole page](https://"),
-        "{b}"
-    );
+    assert!(b.contains("**[Watch it before and after the change ("), "{b}");
+    assert!(b.contains("](https://app.coderhelm.example/runs/detail?id=r1#ui-proof)**"), "{b}");
     assert!(b.contains("Works now: broken on `main`, works on this pull request."));
-    assert_eq!(b.matches("alt=\"The deciding moment:").count(), 2, "{b}");
-    assert!(b.contains("[run page](https://app.coderhelm.example/runs/detail?id=r1)"));
+    assert!(b.contains("\n   - Passed: The order is placed"), "{b}");
     assert!(b.contains("**Couldn't check:**"));
     assert!(
         b.contains("\"The order email is sent once\": it can't be shown in a browser"),
         "{b}"
     );
-    // Only https images: a path that wasn't kept shows no image.
-    assert!(!b.contains("src=\"s0/"));
+    // GitHub can't promise who sees a file: it gets none, and no name of one.
+    for no in ["<img", "![", ".png", ".mp4", ".zip", "github.com"] {
+        assert!(!b.contains(no), "{no}: {b}");
+    }
+    // Pictures only: the run page is still linked, no video is promised.
+    let mut still = state(false);
+    driver::only_kept(&mut still.criteria, &|n| !n.ends_with(".mp4"));
+    let b = present::block(&still, "https://app.coderhelm.example/r").unwrap();
+    assert!(b.contains("The pictures are on the [run page]") && !b.contains("Watch"), "{b}");
     // No screen: no block.
     let none = State {
         head: "abc".into(),
@@ -457,22 +468,19 @@ fn the_check_is_neutral_by_default_red_only_when_required_and_says_what_wasnt_ve
 }
 
 #[test]
-fn the_coder_gets_the_failing_assertion_and_the_heads_frames() {
+fn the_coder_gets_the_failing_assertion_and_the_steps() {
     let mut st = state(false);
     st.criteria[0].head.assertions[2].passed = Some(false);
     st.criteria[0].head.assertions[2].error = "it is still visible".into();
     let items = present::coder_items(&st);
     assert_eq!(items.len(), 1);
     assert!(
-        items[0].contains("\"The cart shows one total line\" failed: it is still visible"),
+        items[0].contains("\"The cart shows one total line\" failed: it is still visible")
+            && items[0].contains("the scenario: Open `/cart`"),
         "{}",
         items[0]
     );
-    assert!(
-        items[0].contains("https://github.com/acme/shop/blob/"),
-        "{}",
-        items[0]
-    );
+    assert!(!items[0].contains("https://"), "{}", items[0]);
 }
 
 // ── redaction ─────────────────────────────────────────────────────────────
@@ -518,9 +526,7 @@ fn ocr_text_drops_a_frame_for_a_held_value_a_real_email_or_a_phone() {
     assert!(got.legs[0].0.assertions[2].desktop.is_empty());
     let (s, none, _) = scenarios();
     let mut crit = driver::proofs(&s, &got, &none);
-    driver::link(&mut crit, &|p| {
-        Some(format!("https://github.com/acme/shop/blob/c/{p}?raw=true"))
-    });
+    driver::only_kept(&mut crit, &|_| true);
     assert!(crit[0].head.assertions[2].desktop.is_empty());
     let st = State {
         head: "abc".into(),
@@ -536,6 +542,7 @@ fn ocr_text_drops_a_frame_for_a_held_value_a_real_email_or_a_phone() {
 
 #[test]
 fn it_runs_once_per_head_after_the_preview_settles_on_a_visible_change() {
+    let due = |stored: &str, head: &str, settled, visible| super::due(stored, head, settled, visible, false);
     assert!(due("", "abc", true, true));
     assert!(!due("", "abc", false, true));
     assert!(!due("", "abc", true, false));
@@ -543,17 +550,170 @@ fn it_runs_once_per_head_after_the_preview_settles_on_a_visible_change() {
         head: "abc".into(),
         reader: READER,
         ..Default::default()
-    }
-    .to_json();
-    assert!(!due(&done, "abc", true, true));
-    assert!(due(&done, "def", true, true));
+    };
+    assert!(!due(&done.to_json(), "abc", true, true));
+    assert!(due(&done.to_json(), "def", true, true));
+    // Asked for a video: made even for a head that is settled, not twice at
+    // once.
+    assert!(super::due(&done.to_json(), "abc", true, true, true));
     let old = State {
-        head: "abc".into(),
         reader: 0,
+        ..done.clone()
+    };
+    assert!(due(&old.to_json(), "abc", true, true));
+    // One being recorded is left alone, until it must have been cut off.
+    let at = |mins: i64| State {
+        recording: true,
+        at: (chrono::Utc::now() - chrono::Duration::minutes(mins)).to_rfc3339(),
+        ..done.clone()
+    };
+    assert!(!due(&at(5).to_json(), "abc", true, true));
+    assert!(!super::due(&at(5).to_json(), "abc", true, true, true));
+    assert!(due(&at(30).to_json(), "abc", true, true));
+}
+
+#[test]
+fn nothing_is_wanted_until_an_admin_picks_a_level_or_a_person_asks_for_one_video() {
+    use crate::preview_access::{PreviewAccess, Proof};
+    assert_eq!(allowed(None, None), None);
+    // Saved by an earlier version, "required" on: still off.
+    let old = PreviewAccess {
+        ui_proof_required: true,
         ..Default::default()
+    };
+    assert_eq!(allowed(Some(&old), None), None);
+    let pictures = PreviewAccess {
+        proof: Proof::Screenshots,
+        ..Default::default()
+    };
+    assert_eq!(allowed(Some(&pictures), None), Some(Allowed { video: false }));
+    let ask = Ask::default();
+    assert_eq!(allowed(Some(&pictures), Some(&ask)), Some(Allowed { video: true }));
+    assert_eq!(allowed(None, Some(&ask)), Some(Allowed { video: true }));
+    // Off reads as nothing at all, and never holds a merge.
+    let off = State {
+        head: "abc1234".into(),
+        off: true,
+        required: true,
+        ..Default::default()
+    };
+    assert!(present::block(&off, "https://app.example/r").is_none());
+    assert_eq!(present::conclusion(&off), "neutral");
+    assert!(present::title(&off).contains("off"));
+}
+
+#[test]
+fn a_push_that_leaves_the_screens_alone_keeps_the_proof() {
+    let a = fingerprint(&[("src/Cart.tsx", "@@ -1,2 +1,2 @@\n ctx\n-a\n+b")]).unwrap();
+    // The same change further down the file is the same change.
+    let moved = fingerprint(&[("src/Cart.tsx", "@@ -9,2 +9,2 @@\n other\n-a\n+b")]).unwrap();
+    assert_eq!(a, moved);
+    let other = fingerprint(&[("src/Cart.tsx", "@@ -1,2 +1,2 @@\n ctx\n-a\n+c")]).unwrap();
+    assert_ne!(a, other);
+    // A change GitHub doesn't show counts as changed.
+    assert_eq!(fingerprint(&[("src/Cart.tsx", "")]), None);
+    let before = State {
+        screens: a.clone(),
+        ..state(false)
+    };
+    assert!(still_good(&before, &a, false));
+    assert!(!still_good(&before, &other, false));
+    assert!(!still_good(&before, "", false));
+    // It has no video and one is wanted now.
+    assert!(!still_good(&before, &a, true));
+    // It failed: the push may be the fix, whatever it touches.
+    let mut failed = before.clone();
+    failed.criteria[0].head.assertions[0].passed = Some(false);
+    assert!(!still_good(&failed, &a, false));
+    // Its pictures are deleted.
+    let gone = State {
+        kept_until: "2020-01-01".into(),
+        ..before.clone()
+    };
+    assert!(!still_good(&gone, &a, false));
+    // On the new head it says which commit was looked at.
+    let next = State {
+        made_on: before.head.clone(),
+        head: "def5678abc".into(),
+        ..before
+    };
+    let b = present::block(&next, "").unwrap();
+    assert!(b.contains("Checked on `abc1234` (the screens are the same on `def5678`)"), "{b}");
+}
+
+#[test]
+fn a_limit_stops_it_and_says_so_and_never_holds_a_merge() {
+    let st = State {
+        head: "abc1234def".into(),
+        screen: true,
+        required: true,
+        limit: "the team has used its 10 UI proofs for today".into(),
+        ..Default::default()
+    };
+    assert_eq!(present::conclusion(&st), "neutral");
+    assert!(present::block(&st, "").unwrap().contains("Nothing was made: the team has used its 10"));
+    assert!(present::summary(&st, "").contains("10 UI proofs for today"));
+}
+
+#[test]
+fn media_are_kept_under_the_run_for_a_month_and_only_the_drivers_names_count() {
+    assert_eq!(
+        media::key("team-1", "r1", "abc1234def5678", "s0/head/video.mp4").unwrap(),
+        "ui-proof/team-1/r1/abc1234def56/s0/head/video.mp4"
+    );
+    for bad in [
+        "https://github.com/acme/shop/blob/c/a.png?raw=true",
+        "s0/head/../../../x.png",
+        "../s0/head/a.png",
+        "s0/other/a.png",
+        "s0/head/a.html",
+        "s0/head/",
+        "",
+    ] {
+        assert!(media::key("team-1", "r1", "abc", bad).is_none(), "{bad}");
     }
-    .to_json();
-    assert!(due(&old, "abc", true, true));
+    // A team or run can't climb out of its folder.
+    assert!(media::key("../x", "a/b", "abc", "s0/head/a.png")
+        .unwrap()
+        .starts_with("ui-proof/---x/a-b/"));
+    let day: chrono::DateTime<chrono::Utc> = "2026-12-22T10:00:00Z".parse().unwrap();
+    assert_eq!(media::kept_until(day), "2027-01-21");
+    // The bucket's own rule deletes them, whatever the setting is by then.
+    let infra = include_str!("../../../../infra/lib/storage-stack.ts");
+    let rule = &infra[infra.find("prefix: \"ui-proof/\"").unwrap()..];
+    assert!(rule[..120].contains(&format!("Duration.days({KEEP_DAYS})")));
+}
+
+#[test]
+fn a_name_the_code_doesnt_hold_is_asked_about_once_and_one_flow_is_filmed() {
+    let (c, map) = criteria();
+    let (written, _) = scenario::read(&serde_json::from_str(ANSWER).unwrap(), &c, &map);
+    let code = |text: &str| {
+        let screens = vec![("src/Checkout.tsx".to_string(), text.to_string())];
+        let code = scenario::Code {
+            screens: &screens,
+            diff: "",
+        };
+        scenario::unfounded(&written, &code)
+    };
+    assert!(code("Email Password <button>Place  order</button>").is_empty());
+    let g = code("Email Password <button>Buy now</button>");
+    assert_eq!(g, vec![(2, "Place order".to_string())]);
+    assert!(scenario::rewrite(&g).contains("criterion 2: \"Place order\""));
+    let filmed = |w: &[Written]| {
+        w.iter()
+            .filter(|w| matches!(w, Written::Ok(s) if s.film))
+            .count()
+    };
+    assert_eq!(filmed(&written), MAX_FILMS);
+    // Every scenario marked, or none: still one.
+    let mut v: Value = serde_json::from_str(ANSWER).unwrap();
+    for on in [true, false] {
+        for s in v["scenarios"].as_array_mut().unwrap() {
+            s["film"] = json!(on);
+        }
+        assert_eq!(filmed(&scenario::read(&v, &c, &map).0), MAX_FILMS);
+    }
 }
 
 #[test]

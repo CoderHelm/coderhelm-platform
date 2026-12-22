@@ -3,12 +3,11 @@
 //! gets back.
 //!
 //! - The block is rebuilt from the run's [`State`] on every push: a line on
-//!   what ran where, then per criterion its verdict, the base's and the
-//!   head's decisive frames, cut to what the assertion is about so they read
-//!   on a phone too (images on CoderHelm's private screenshots ref, shown
-//!   only to people who can read the repository, the whole page one click
-//!   away), and one GIF of the deciding moment, cut the same way; the video,
-//!   the trace and every frame are on the run page.
+//!   what ran where, the link to the video when there is one, then what was
+//!   checked, each with its result. No picture or video of the app is ever
+//!   put on GitHub: whoever can read a repository isn't always allowed to
+//!   see the run, and a file GitHub was given can't be taken back for sure.
+//!   They are on the run page.
 //! - The check is neutral unless the repository requires the proof, then
 //!   green only when every criterion passes on the head. Its text always
 //!   says what wasn't verified and why ([`State::unverified`]); "nothing"
@@ -25,16 +24,6 @@ fn short(sha: &str) -> &str {
 /// Only an https address is linked or shown.
 fn https(u: &str) -> Option<&str> {
     u.starts_with("https://").then_some(u)
-}
-
-fn img(src: &str, alt: &str, width: u32) -> String {
-    match https(src) {
-        Some(s) => format!(
-            "<img src=\"{s}\" width=\"{width}\" alt=\"{}\">",
-            alt.replace('"', "'").replace(['<', '>'], "")
-        ),
-        None => String::new(),
-    }
 }
 
 /// The verdict in a few words, from the change's side.
@@ -153,106 +142,103 @@ fn sides_line(st: &State) -> String {
         "the base branch not reached".to_string()
     };
     format!(
-        "Checked on `{}`: this pull request on {head}, {base}.",
-        short(&st.head)
+        "Checked on `{}`{}: this pull request on {head}, {base}.",
+        short(st.media_head()),
+        if st.media_head() == st.head {
+            String::new()
+        } else {
+            format!(" (the screens are the same on `{}`)", short(&st.head))
+        }
     )
 }
 
-/// The decisive assertion of a leg: its first failure, else its last.
-fn decisive(leg: &super::Leg) -> Option<&super::Assertion> {
-    leg.failed().or_else(|| leg.assertions.last())
+/// A length as a person says it: "14 seconds", "1 minute 5 seconds".
+fn length(secs: f32) -> String {
+    let s = (secs.round() as u64).max(1);
+    let n = |k: u64, w: &str| format!("{k} {w}{}", if k == 1 { "" } else { "s" });
+    match (s / 60, s % 60) {
+        (0, s) => n(s, "second"),
+        (m, 0) => n(m, "minute"),
+        (m, s) => format!("{} {}", n(m, "minute"), n(s, "second")),
+    }
 }
 
-/// One side's decisive frame, cut to what the assertion is about and shown
-/// at its own size (readable on a phone too: GitHub scales an image down to
-/// the column, never up), with the whole page one click away.
-fn side_frame(title: &str, leg: &super::Leg, criterion: &str) -> String {
-    let a = decisive(leg);
-    let frame = a.map(|a| a.desktop.as_str()).unwrap_or("");
-    let full = a.map(|a| a.desktop_full.as_str()).unwrap_or("");
-    let mut out = format!("**{title}**");
-    if let Some(u) = https(full) {
-        out.push_str(&format!(" \u{b7} [whole page]({u})"));
-    }
-    match https(frame) {
-        Some(src) => out.push_str(&format!(
-            "\n\n<img src=\"{src}\" alt=\"{}\">",
-            format!("{title}: {criterion}")
-                .replace('"', "'")
-                .replace(['<', '>', '`'], "")
-        )),
-        None if !leg.ran => out.push_str(&format!(
-            ": not run{}",
-            if leg.why.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", crate::pr_body::one_line(&leg.why))
-            }
-        )),
-        None => match a.map(|a| a.dropped.trim()).filter(|d| !d.is_empty()) {
-            Some(d) => out.push_str(&format!(": hidden, {}", d.trim_end_matches('.'))),
-            None => out.push_str(": no picture was taken"),
-        },
-    }
-    out
+/// The link to the videos on the run page, one line; "" when none was kept.
+fn film_line(st: &State, run_url: &str) -> String {
+    let films = st.films();
+    let (Some((_, head, base)), Some(url)) = (films.first(), https(run_url)) else {
+        return String::new();
+    };
+    let what = match (films.len(), *head > 0.0, *base > 0.0) {
+        (1, true, true) => format!(
+            "Watch it before and after the change ({} and {})",
+            length(*base),
+            length(*head)
+        ),
+        (1, true, false) => format!("Watch it on this pull request ({})", length(*head)),
+        (1, false, _) => format!("Watch it before the change ({})", length(*base)),
+        _ => format!("Watch the {} videos", films.len()),
+    };
+    format!("**[{what}]({url}#ui-proof)**. It opens in CoderHelm, for people who can see this run.")
 }
 
+/// A criterion with what was checked on the pull request, each marked
+/// passed, failed or couldn't check.
 fn criterion_block(i: usize, c: &CriterionProof, st: &State) -> String {
-    let v = c.verdict();
     let mut out = format!(
-        "**{}. {}** {}",
+        "{}. **{}.** {}",
         i + 1,
         c.criterion.trim().trim_end_matches('.'),
-        verdict_words(&v, &st.base_ref)
+        verdict_words(&c.verdict(), &st.base_ref)
     );
-    if c.head.ran || c.base.ran {
-        let base = format!(
-            "Before \u{b7} `{}` on {}",
-            if st.base_ref.is_empty() {
-                "base"
-            } else {
-                &st.base_ref
-            },
-            st.base_side.label()
-        );
-        let head = format!("After \u{b7} this pull request on {}", st.head_side.label());
-        out.push_str("\n\n");
-        out.push_str(&side_frame(&base, &c.base, &c.criterion));
-        out.push_str("\n\n");
-        out.push_str(&side_frame(&head, &c.head, &c.criterion));
-    }
-    let gif = img(
-        &c.head.gif,
-        &format!("The deciding moment: {}", c.criterion),
-        super::GIF_WIDTH,
-    );
-    if !gif.is_empty() {
-        out.push_str(&format!(
-            "\n\n**The deciding moment on this pull request**\n\n{gif}"
-        ));
+    if c.head.ran {
+        for a in &c.head.assertions {
+            out.push_str(&format!(
+                "\n   - {}: {}",
+                result_words(a.passed),
+                crate::pr_body::one_line(&a.says)
+            ));
+        }
     }
     out
+}
+
+/// A check's result as it reads everywhere.
+pub fn result_words(passed: Option<bool>) -> &'static str {
+    match passed {
+        Some(true) => "Passed",
+        Some(false) => "Failed",
+        None => "Couldn't check",
+    }
 }
 
 /// The "UI proof" block of the description, `None` when the change
-/// touches no screen. `run_url`: the run page, where the video, trace and
-/// every frame are.
+/// touches no screen, or while it is being recorded. `run_url`: the run
+/// page, where the video, trace and every frame are.
 pub fn block(st: &State, run_url: &str) -> Option<String> {
-    if !st.screen || st.head.is_empty() {
+    if !st.screen || st.off || st.recording || st.head.is_empty() {
         return None;
+    }
+    if !st.limit.is_empty() {
+        return Some(format!("{HEADING}\n\nNothing was made: {}.", st.limit));
     }
     let mut out = format!("{HEADING}\n\n{}", sides_line(st));
     if !st.criteria.is_empty() {
         out.push_str(&format!(" {}", tally(st)));
     }
-    if let Some(u) = https(run_url) {
+    let film = film_line(st, run_url);
+    if !film.is_empty() {
+        out.push_str(&format!("\n\n{film}"));
+    } else if let Some(u) = https(run_url) {
         out.push_str(&format!(
-            " The videos, traces and every frame at desktop and phone width are on the [run page]({u})."
+            " The pictures are on the [run page]({u}#ui-proof)."
         ));
     }
+    if !st.criteria.is_empty() {
+        out.push_str("\n");
+    }
     for (i, c) in st.criteria.iter().enumerate() {
-        out.push_str("\n\n");
-        out.push_str(&criterion_block(i, c, st));
+        out.push_str(&format!("\n{}", criterion_block(i, c, st)));
     }
     let open = st.unverified();
     if !open.is_empty() {
@@ -281,9 +267,9 @@ fn upper_first(s: &str) -> String {
 
 /// The check's conclusion: neutral unless the repository requires the
 /// proof; then success only when there are criteria and every one passes
-/// on the head.
+/// on the head. Off, or stopped by a limit, it never holds a merge.
 pub fn conclusion(st: &State) -> &'static str {
-    if !st.required {
+    if !st.required || st.off || !st.limit.is_empty() {
         return "neutral";
     }
     if !st.screen {
@@ -299,6 +285,12 @@ pub fn conclusion(st: &State) -> &'static str {
 
 /// The check's title, one line.
 pub fn title(st: &State) -> String {
+    if st.off {
+        return "UI proof is off for this repository".into();
+    }
+    if !st.limit.is_empty() {
+        return "Nothing was made: a limit was reached".into();
+    }
     if !st.screen {
         return "No screen changed".into();
     }
@@ -312,6 +304,13 @@ pub fn title(st: &State) -> String {
 /// The check's summary: each criterion's verdict, then what wasn't
 /// verified and why, always.
 pub fn summary(st: &State, run_url: &str) -> String {
+    if st.off {
+        return "Nothing ran. An admin can turn it on in Settings, Repositories, Preview access."
+            .into();
+    }
+    if !st.limit.is_empty() {
+        return format!("Nothing ran on `{}`: {}.", short(&st.head), st.limit);
+    }
     let mut out = String::new();
     if !st.screen {
         out.push_str(&format!(
@@ -349,7 +348,7 @@ pub fn summary(st: &State, run_url: &str) -> String {
     }
     if let Some(u) = https(run_url) {
         out.push_str(&format!(
-            "\n\nVideos, traces and every frame: [the run page]({u})."
+            "\n\nVideos, traces and every frame: [the run page]({u}#ui-proof)."
         ));
     }
     crate::truncate_str(&out, 60_000).to_string()
@@ -374,8 +373,8 @@ pub fn check_body(st: &State, run_url: &str) -> Value {
 }
 
 /// What goes back to the coder: each criterion failing on the head, with
-/// the assertion, its error and the head's frames, so its next round sees
-/// what the browser saw.
+/// the assertion, its error, what the page's console said and the steps
+/// that led there.
 pub fn coder_items(st: &State) -> Vec<String> {
     st.criteria
         .iter()
@@ -386,14 +385,6 @@ pub fn coder_items(st: &State) -> Vec<String> {
                     st.head_side.label(),
                     c.criterion.trim().trim_end_matches('.')
                 );
-                let frames: Vec<String> = [c.head.decisive("desktop"), c.head.decisive("phone")]
-                    .into_iter()
-                    .filter_map(https)
-                    .map(str::to_string)
-                    .collect();
-                if !frames.is_empty() {
-                    line.push_str(&format!("; the head's frames: {}", frames.join(" , ")));
-                }
                 if let Some(e) = c.head.console_errors.first() {
                     line.push_str(&format!(
                         "; the console said: {}",

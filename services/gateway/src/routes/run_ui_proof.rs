@@ -1,16 +1,26 @@
 //! The run page's UI proof panel (`common::ui_proof`): each criterion's
 //! scenario on the head and the base, every frame at desktop and phone
-//! width, the video, the GIF of the decisive moment and the trace, and what
-//! wasn't verified and why. Media addresses are on CoderHelm's private
-//! screenshots ref: they open only for people who can read the repository.
+//! width, the video with where each check is in it, the trace, what wasn't
+//! verified and why, and what the proof cost.
+//!
+//! The run gives the media by name; [`media`] gives each name an address
+//! signed for an hour, to someone who may open the run. They are deleted a
+//! month after they were made.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::{Extension, Json};
 use common::ui_proof::{self as ui, Verdict};
 use serde::Serialize;
 
-/// Only an https address is passed to the page.
-fn https(u: &str) -> String {
-    if u.starts_with("https://") {
-        u.to_string()
+/// Only a medium's name is passed to the page: an older proof kept
+/// addresses on GitHub, which aren't shown any more.
+fn name(n: &str) -> String {
+    if ui::media::name_ok(n) {
+        n.to_string()
     } else {
         String::new()
     }
@@ -22,16 +32,18 @@ pub struct RunUiProofAssertion {
     /// What a person sees, as the scenario says it.
     #[schema(example = "The cart shows one total line")]
     pub says: String,
-    /// True passed, false failed, null not run.
+    /// What is done right before it, in words.
+    #[schema(example = json!(["Open `/cart`"]))]
+    pub does: Vec<String>,
+    /// True passed, false failed, null couldn't check.
     #[schema(example = true)]
     pub passed: Option<bool>,
     /// Why it failed or wasn't run.
     #[schema(example = "")]
     pub error: String,
-    /// The frame at 1280 wide; empty when none was kept.
-    #[schema(
-        example = "https://github.com/acme/shop/blob/c0ffee/pr-7/abc1234def56/ui-proof/s0/head/a2-desktop.png?raw=true"
-    )]
+    /// The frame at 1280 wide, by name (see `/ui-proof/media`); empty when
+    /// none was kept.
+    #[schema(example = "s0/head/a2-desktop.png")]
     /// The frame at 1280 wide.
     pub desktop: String,
     /// The frame at 390 wide; empty when none was kept.
@@ -46,6 +58,12 @@ pub struct RunUiProofAssertion {
     /// Why a frame of it was hidden by the redaction; empty when none was.
     #[schema(example = "")]
     pub dropped: String,
+    /// Where its chapter starts in the video, in seconds.
+    #[schema(example = 3.2)]
+    pub film_from: f32,
+    /// Where its result shows in the video, in seconds.
+    #[schema(example = 6.4)]
+    pub film_at: f32,
 }
 
 /// One scenario on one side.
@@ -62,9 +80,9 @@ pub struct RunUiProofLeg {
     /// The video (MP4); empty when none was kept.
     #[schema(example = "")]
     pub video: String,
-    /// The decisive moment as a GIF (head only).
-    #[schema(example = "")]
-    pub gif: String,
+    /// The video's length in seconds.
+    #[schema(example = 14.0)]
+    pub film_secs: f32,
     /// The Playwright trace (zip) to download.
     #[schema(example = "")]
     pub trace: String,
@@ -166,6 +184,39 @@ pub struct RunUiProof {
     /// The repository requires the proof ("UI proof required").
     #[schema(example = false)]
     pub required: bool,
+    /// It is being recorded now; the steps are what will be done.
+    #[schema(example = false)]
+    pub recording: bool,
+    /// What it cost: seconds in the sandbox, model tokens (already in the
+    /// run's own) and bytes kept.
+    #[schema(example = 210)]
+    pub build_secs: u64,
+    #[schema(example = 9200)]
+    pub tokens: u64,
+    #[schema(example = 640000)]
+    pub bytes: u64,
+    /// The day the videos and pictures are deleted.
+    #[schema(example = "2027-01-21")]
+    pub kept_until: String,
+    /// A video was made, or is being made; false: pictures only.
+    #[schema(example = false)]
+    pub video: bool,
+    /// Who asked for it on this pull request alone; empty when the
+    /// repository's setting did.
+    #[schema(example = "")]
+    pub asked_by: String,
+    /// A person asked for a video that isn't made yet.
+    #[schema(example = false)]
+    pub video_asked: bool,
+    /// Why nothing was made: a limit was reached. Empty otherwise.
+    #[schema(example = "")]
+    pub limit: String,
+    /// The commit it was made on, when the screens haven't changed since.
+    #[schema(example = "abc1234def56")]
+    pub made_on: String,
+    /// They are deleted already.
+    #[schema(example = false)]
+    pub media_gone: bool,
 }
 
 fn side(s: &ui::Side) -> RunUiProofSide {
@@ -188,22 +239,41 @@ fn leg(l: &ui::Leg) -> RunUiProofLeg {
             .iter()
             .map(|a| RunUiProofAssertion {
                 says: a.says.clone(),
+                does: a.does.clone(),
                 passed: a.passed,
                 error: a.error.clone(),
-                desktop: https(&a.desktop),
-                phone: https(&a.phone),
-                desktop_full: https(&a.desktop_full),
-                phone_full: https(&a.phone_full),
+                desktop: name(&a.desktop),
+                phone: name(&a.phone),
+                desktop_full: name(&a.desktop_full),
+                phone_full: name(&a.phone_full),
                 dropped: a.dropped.clone(),
+                film_from: a.film_from,
+                film_at: a.film_at,
             })
             .collect(),
-        video: https(&l.video),
-        gif: https(&l.gif),
-        trace: https(&l.trace),
+        video: name(&l.video),
+        film_secs: l.film_secs,
+        trace: name(&l.trace),
         console_errors: l.console_errors.clone(),
         failed_requests: l.failed_requests.clone(),
         secs: l.secs,
     }
+}
+
+/// The plan of a proof being recorded, as criteria nothing is known of yet.
+fn planned(st: &ui::State) -> Vec<RunUiProofCriterion> {
+    st.scenarios
+        .iter()
+        .map(|s| RunUiProofCriterion {
+            criterion: s.criterion.clone(),
+            page: s.page.clone(),
+            verdict: "unverified".into(),
+            verdict_text: "Being recorded now.".into(),
+            steps: s.words(),
+            head: leg(&ui::Leg::default()),
+            base: leg(&ui::Leg::default()),
+        })
+        .collect()
 }
 
 /// The panel's view of a kept proof.
@@ -215,46 +285,247 @@ pub fn view(st: &ui::State) -> RunUiProof {
         why: st.why.clone(),
         head_side: side(&st.head_side),
         base_side: side(&st.base_side),
-        criteria: st
-            .criteria
-            .iter()
-            .map(|c| {
-                let v = c.verdict();
-                RunUiProofCriterion {
-                    criterion: c.criterion.clone(),
-                    page: c.page.clone(),
-                    verdict: match &v {
-                        Verdict::Shown => "shown",
-                        Verdict::AlreadyTrue => "already_true",
-                        Verdict::HeadOnly(_) => "head_only",
-                        Verdict::Fails(_) => "fails",
-                        Verdict::Unverified(_) => "unverified",
+        criteria: if st.recording {
+            planned(st)
+        } else {
+            st.criteria
+                .iter()
+                .map(|c| {
+                    let v = c.verdict();
+                    RunUiProofCriterion {
+                        criterion: c.criterion.clone(),
+                        page: c.page.clone(),
+                        verdict: match &v {
+                            Verdict::Shown => "shown",
+                            Verdict::AlreadyTrue => "already_true",
+                            Verdict::HeadOnly(_) => "head_only",
+                            Verdict::Fails(_) => "fails",
+                            Verdict::Unverified(_) => "unverified",
+                        }
+                        .into(),
+                        verdict_text: ui::present::verdict_words(&v, &st.base_ref),
+                        steps: c.steps.clone(),
+                        head: leg(&c.head),
+                        base: leg(&c.base),
                     }
-                    .into(),
-                    verdict_text: ui::present::verdict_words(&v, &st.base_ref),
-                    steps: c.steps.clone(),
-                    head: leg(&c.head),
-                    base: leg(&c.base),
-                }
-            })
-            .collect(),
+                })
+                .collect()
+        },
         unverified: st
             .unverified()
             .into_iter()
             .map(|(what, why)| RunUiProofGap { what, why })
             .collect(),
-        title: ui::present::title(st),
+        title: if st.recording {
+            "Recording it now".into()
+        } else {
+            ui::present::title(st)
+        },
         conclusion: ui::present::conclusion(st).into(),
         required: st.required,
+        recording: st.recording,
+        build_secs: st.build_secs,
+        tokens: st.tokens,
+        bytes: st.bytes,
+        kept_until: st.kept_until.clone(),
+        media_gone: !st.kept_until.is_empty() && !ui::media::kept(&st.kept_until),
+        video: st.video,
+        asked_by: st.asked_by.clone(),
+        video_asked: false,
+        limit: st.limit.clone(),
+        made_on: st.media_head().to_string(),
     }
 }
 
-/// The UI proof recorded on a run, for the run page. None before one ran.
+/// The UI proof recorded on a run, for the run page. None before one ran and
+/// for a repository that hasn't turned it on, unless a person asked for a
+/// video here.
 pub fn of_item(item: &super::run_search::Item) -> Option<RunUiProof> {
-    item.get(ui::FIELD)
+    let asked = item.contains_key(ui::ASK_FIELD);
+    let st = item
+        .get(ui::FIELD)
         .and_then(|v| v.as_s().ok())
         .and_then(|s| ui::State::from_json(s))
-        .map(|st| view(&st))
+        .filter(|st| !st.off);
+    let st = match st {
+        Some(st) => st,
+        None if asked => ui::State {
+            screen: true,
+            ..Default::default()
+        },
+        None => return None,
+    };
+    Some(RunUiProof {
+        video_asked: asked,
+        ..view(&st)
+    })
+}
+
+type Refusal = (StatusCode, Json<serde_json::Value>);
+
+fn refuse(status: StatusCode, message: &str) -> Refusal {
+    (
+        status,
+        Json(serde_json::json!({ "error": message, "code": crate::openapi::default_code(status) })),
+    )
+}
+
+/// Why a video can't be asked for on this run, `None` when it can.
+fn no_video(item: &super::run_search::Item) -> Option<&'static str> {
+    let s = |k: &str| item.get(k).and_then(|v| v.as_s().ok()).map(String::as_str);
+    let pr = item
+        .get("pr_number")
+        .and_then(|v| v.as_n().ok())
+        .is_some_and(|n| n != "0");
+    let st = s(ui::FIELD).and_then(ui::State::from_json);
+    if !pr {
+        return Some("This run has no pull request yet.");
+    }
+    if matches!(
+        s("status"),
+        Some("merged") | Some(common::run_status::CLOSED)
+    ) {
+        return Some("This pull request is closed.");
+    }
+    let st = st?;
+    if st.recording {
+        return Some("It is being recorded now.");
+    }
+    (st.made >= ui::MAX_PER_PR).then_some("This pull request has used all its UI proofs.")
+}
+
+/// POST /api/runs/:run_id/ui-proof/video: a video of this pull request
+/// alone, whatever its repository's setting. Made once its checks are green;
+/// asking twice is one ask.
+pub async fn ask_video(
+    State(state): State<Arc<crate::AppState>>,
+    Extension(claims): Extension<crate::models::Claims>,
+    Path(run_id): Path<String>,
+) -> Result<Json<serde_json::Value>, Refusal> {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    claims
+        .require_role(1)
+        .map_err(|_| refuse(StatusCode::FORBIDDEN, "Only members can ask for a video."))?;
+    let wrong = |e: String| {
+        tracing::error!(error = %e, "Failed to ask for a UI proof video");
+        refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Something went wrong on our side. Try again.",
+        )
+    };
+    let item = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", AttributeValue::S(claims.team_id.clone()))
+        .key("run_id", AttributeValue::S(run_id.clone()))
+        .send()
+        .await
+        .map_err(|e| wrong(e.to_string()))?
+        .item
+        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "That run isn't here."))?;
+    if let Some(why) = no_video(&item) {
+        return Err(refuse(StatusCode::CONFLICT, why));
+    }
+    let ask = ui::Ask {
+        by: claims.email.clone(),
+        at: chrono::Utc::now().to_rfc3339(),
+    };
+    state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", AttributeValue::S(claims.team_id.clone()))
+        .key("run_id", AttributeValue::S(run_id.clone()))
+        .update_expression("SET #f = :v")
+        .condition_expression("attribute_exists(run_id)")
+        .expression_attribute_names("#f", ui::ASK_FIELD)
+        .expression_attribute_values(
+            ":v",
+            AttributeValue::S(serde_json::to_string(&ask).unwrap_or_default()),
+        )
+        .send()
+        .await
+        .map_err(|e| wrong(e.to_string()))?;
+    super::preview_access::audit(
+        &state,
+        &claims,
+        "ui_proof.video_asked",
+        format!("A UI proof video for run {run_id}"),
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "asked": true })))
+}
+
+/// The names of every medium a proof shows.
+fn names(st: &ui::State) -> Vec<String> {
+    ui::driver::media_paths(&st.criteria)
+        .into_iter()
+        .filter(|n| ui::media::name_ok(n))
+        .collect()
+}
+
+/// GET /api/runs/:run_id/ui-proof/media: an address for each of the proof's
+/// frames, videos and traces, signed for an hour. Only for the run's own
+/// team; 404 for any other.
+pub async fn media(
+    State(state): State<Arc<crate::AppState>>,
+    Extension(claims): Extension<crate::models::Claims>,
+    Path(run_id): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    let broken = |what: &'static str| {
+        move |e: String| {
+            tracing::error!(error = %e, "{what}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    };
+    let item = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", AttributeValue::S(claims.team_id.clone()))
+        .key("run_id", AttributeValue::S(run_id.clone()))
+        .projection_expression("run_id, #f")
+        .expression_attribute_names("#f", ui::FIELD)
+        .send()
+        .await
+        .map_err(|e| e.to_string())
+        .map_err(broken("Failed to read a run for its UI proof"))?
+        .item
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let st = item
+        .get(ui::FIELD)
+        .and_then(|v| v.as_s().ok())
+        .and_then(|s| ui::State::from_json(s))
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let mut urls = BTreeMap::new();
+    for n in names(&st) {
+        let Some(key) = ui::media::key(&claims.team_id, &run_id, st.media_head(), &n) else {
+            continue;
+        };
+        let cfg = aws_sdk_s3::presigning::PresigningConfig::expires_in(
+            std::time::Duration::from_secs(ui::media::SIGNED_SECS),
+        )
+        .map_err(|e| e.to_string())
+        .map_err(broken("Failed to sign a UI proof address"))?;
+        let mut get = state
+            .s3
+            .get_object()
+            .bucket(&state.config.bucket_name)
+            .key(key)
+            .response_cache_control("private, max-age=3600");
+        if n.ends_with(".zip") {
+            get = get.response_content_disposition("attachment; filename=\"trace.zip\"");
+        }
+        let req = get
+            .presigned(cfg)
+            .await
+            .map_err(|e| e.to_string())
+            .map_err(broken("Failed to sign a UI proof address"))?;
+        urls.insert(n, req.uri().to_string());
+    }
+    Ok(Json(serde_json::json!({ "head": st.head, "urls": urls })))
 }
 
 #[cfg(test)]
@@ -262,7 +533,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_panel_shows_https_media_only_and_every_gap() {
+    fn the_panel_gives_media_by_name_never_an_address_and_every_gap() {
         let st = ui::State {
             head: "abc1234def56".into(),
             base_ref: "main".into(),
@@ -277,6 +548,7 @@ mod tests {
                         passed: Some(true),
                         desktop: "https://github.com/acme/shop/blob/c/a.png?raw=true".into(),
                         phone: "s0/head/a0-phone.png".into(),
+                        phone_full: "s0/head/../../x.png".into(),
                         ..Default::default()
                     }],
                     video: "javascript:alert(1)".into(),
@@ -297,11 +569,47 @@ mod tests {
         };
         let v = view(&st);
         let a = &v.criteria[0].head.assertions[0];
-        assert!(a.desktop.starts_with("https://"));
-        assert!(a.phone.is_empty());
+        // An older proof's file on GitHub isn't shown any more.
+        assert!(a.desktop.is_empty());
+        assert_eq!(a.phone, "s0/head/a0-phone.png");
+        assert!(a.phone_full.is_empty());
+        assert_eq!(names(&st), vec!["s0/head/a0-phone.png".to_string()]);
         assert!(v.criteria[0].head.video.is_empty());
         assert_eq!(v.criteria[0].verdict, "head_only");
         assert!(v.unverified.iter().any(|g| g.what == "Hidden for privacy"));
         assert_eq!(v.conclusion, "neutral");
+    }
+
+    #[test]
+    fn a_video_is_asked_for_once_on_an_open_pull_request() {
+        use aws_sdk_dynamodb::types::AttributeValue::{N, S};
+        let item = |status: &str, st: Option<ui::State>| {
+            let mut i = super::super::run_search::Item::new();
+            i.insert("status".into(), S(status.into()));
+            i.insert("pr_number".into(), N("7".into()));
+            if let Some(st) = st {
+                i.insert(ui::FIELD.into(), S(st.to_json()));
+            }
+            i
+        };
+        let off = ui::State {
+            head: "abc".into(),
+            off: true,
+            ..Default::default()
+        };
+        assert_eq!(no_video(&item("completed", None)), None);
+        assert_eq!(no_video(&item("completed", Some(off.clone()))), None);
+        assert!(no_video(&item("merged", None)).is_some());
+        assert!(no_video(&Default::default()).unwrap().contains("no pull request"));
+        let used = ui::State {
+            made: ui::MAX_PER_PR,
+            ..off.clone()
+        };
+        assert!(no_video(&item("completed", Some(used))).unwrap().contains("used all"));
+        // Off shows nothing; asked, the page says one is coming.
+        let mut i = item("completed", Some(off));
+        assert!(of_item(&i).is_none());
+        i.insert(ui::ASK_FIELD.into(), S("{}".into()));
+        assert!(of_item(&i).unwrap().video_asked);
     }
 }
