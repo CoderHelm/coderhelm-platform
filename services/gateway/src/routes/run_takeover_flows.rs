@@ -26,6 +26,15 @@ struct World {
     typed: Got,
 }
 
+fn secret() -> String {
+    format!("gh{}_{}", "p", "a1B2c3D4e5".repeat(4))
+}
+
+/// All the machine's terminal printed.
+fn printed() -> String {
+    format!("$ env\r\nKEY={}\r\n$ ls\r\nbasket.ts\r\n$ ", secret())
+}
+
 /// The program in the machine: keeps what it is sent.
 async fn machine() -> (String, Got) {
     let got: Got = Arc::default();
@@ -33,7 +42,17 @@ async fn machine() -> (String, Got) {
         .route(
             "/input",
             post(|State(g): State<Got>, h: HeaderMap, b: String| async move {
+                let lines: Vec<String> = b.split_terminator('\r').map(Into::into).collect();
                 g.lock().unwrap().push((h, b));
+                axum::Json(lines)
+            }),
+        )
+        .route(
+            "/output",
+            axum::routing::get(|| async {
+                let all = printed();
+                let places = [("x-from", "0".into()), ("x-to", all.len().to_string())];
+                (places, all)
             }),
         )
         .with_state(got.clone());
@@ -128,6 +147,7 @@ impl World {
         let body = Typed {
             id: format!("typed-{}", ulid::Ulid::new()),
             text: text.into(),
+            size: None,
         };
         match input_with(&self.state, c, RUN, body, &self.machines).await {
             Ok(code) => code,
@@ -186,7 +206,7 @@ async fn what_the_holder_types_is_kept_as_theirs_and_reaches_the_machine() {
     let w = world(true).await;
     w.held().await;
     let dana = w.who(TEAM, DANA, "member");
-    let secret = format!("gh{}_{}", "p", "a1B2c3D4e5".repeat(4));
+    let secret = secret();
     let line = format!("export KEY={secret}\r");
     assert_eq!(w.type_as(&dana, &line).await, StatusCode::NO_CONTENT);
     {
@@ -233,4 +253,46 @@ async fn the_page_never_gets_the_way_into_the_machine() {
     let v = shown(&h, &dana, Policy::default(), true).to_string();
     assert!(v.contains("Dana Ortiz"), "{v}");
     assert!(!v.contains(&endpoint) && !v.contains(&h.machine), "{v}");
+}
+
+/// What a page gets of the screen that says it is at `place`.
+async fn screen_from(w: &World, place: u64) -> String {
+    let h = read(&w.state, TEAM, RUN).await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let place = Arc::new(std::sync::atomic::AtomicU64::new(place));
+    crate::routes::run_screen::relay(&w.state, &w.machines, TEAM, &h, &place, &tx)
+        .await
+        .unwrap();
+    drop(tx);
+    let mut all = String::new();
+    while let Some(Ok(e)) = rx.recv().await {
+        all.push_str(&format!("{e:?}"));
+    }
+    all
+}
+
+#[tokio::test]
+async fn a_watcher_sees_the_screen_without_its_secrets_from_any_place() {
+    let w = world(true).await;
+    w.held().await;
+    let all = screen_from(&w, 0).await;
+    assert!(all.contains("basket.ts"), "{all}");
+    let start = printed().find("KEY=").unwrap() as u64;
+    for place in [0, start, start + 9, start + 24, start + 40, 1 << 40] {
+        let got = screen_from(&w, place).await;
+        assert!(got.contains("basket.ts"), "{place}: {got}");
+        assert!(!got.contains("a1B2c3D4e5"), "{place}: {got}");
+    }
+}
+
+#[tokio::test]
+async fn another_teams_machine_answers_nobody_else() {
+    let w = world(true).await;
+    w.held().await;
+    let h = read(&w.state, TEAM, RUN).await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let got =
+        crate::routes::run_screen::relay(&w.state, &w.machines, OTHER, &h, &Arc::default(), &tx)
+            .await;
+    assert!(got.is_err());
 }

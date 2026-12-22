@@ -22,7 +22,10 @@ struct State {
     kept: VecDeque<u8>,
     /// Bytes printed before the first one kept.
     gone: u64,
-    ids: VecDeque<String>,
+    /// What the last typed pieces were, and the lines each one ended.
+    typed: VecDeque<(String, Vec<String>)>,
+    /// The line being typed. Kept here only, until it is entered.
+    typing: String,
     size: (u16, u16),
 }
 
@@ -78,6 +81,59 @@ fn open_pty(cols: u16, rows: u16) -> io::Result<(OwnedFd, OwnedFd)> {
     }
 }
 
+/// Whether the program asks for something it doesn't show (a password):
+/// whole lines, without an echo. The shell's own prompt reads key by key.
+fn asks_unseen(pty: &File) -> bool {
+    // SAFETY: the descriptor is open, and the struct is only read after the
+    // call filled it.
+    unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        libc::tcgetattr(pty.as_raw_fd(), &mut t) == 0
+            && t.c_lflag & libc::ICANON != 0
+            && t.c_lflag & libc::ECHO == 0
+    }
+}
+
+/// The longest line kept while it is typed.
+const MAX_TYPING: usize = 32 * 1024;
+
+/// The lines `bytes` end, with the keys that take back what was typed
+/// applied. What was typed unseen is never in them.
+fn lines_of(typing: &mut String, bytes: &[u8], unseen: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    let text = String::from_utf8_lossy(bytes);
+    let mut it = text.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '\r' | '\n' => {
+                let line = std::mem::take(typing);
+                if unseen {
+                    lines.push("(typed unseen, not kept)".to_string());
+                } else if !line.trim().is_empty() {
+                    lines.push(line);
+                }
+            }
+            '\u{3}' => {
+                lines.push(format!("{}^C", std::mem::take(typing)));
+            }
+            '\u{8}' | '\u{7f}' => {
+                typing.pop();
+            }
+            '\u{15}' => typing.clear(),
+            // An arrow or another key with a sequence of its own.
+            '\u{1b}' => {
+                if matches!(it.next(), Some('[' | 'O')) {
+                    it.by_ref().find(|c| ('\u{40}'..='\u{7e}').contains(c));
+                }
+            }
+            '\t' => typing.push(' '),
+            c if c.is_control() || unseen || typing.len() >= MAX_TYPING => {}
+            c => typing.push(c),
+        }
+    }
+    lines
+}
+
 impl Shell {
     pub fn new(dir: PathBuf) -> Self {
         Self {
@@ -86,7 +142,8 @@ impl Shell {
                 pty: None,
                 kept: VecDeque::new(),
                 gone: 0,
-                ids: VecDeque::new(),
+                typed: VecDeque::new(),
+                typing: String::new(),
                 size: (100, 30),
             })),
             printed: watch::channel(0).0,
@@ -151,24 +208,27 @@ impl Shell {
     }
 
     /// Types `bytes`, once for each `id` (an empty id is never remembered).
-    pub fn write(&self, id: &str, bytes: &[u8]) -> io::Result<()> {
-        let pty = {
+    /// Returns the lines this ended, the same ones when it is sent again.
+    pub fn write(&self, id: &str, bytes: &[u8]) -> io::Result<Vec<String>> {
+        let (pty, lines) = {
             let mut s = lock(&self.state);
+            if let Some((_, l)) = s.typed.iter().find(|(x, _)| !id.is_empty() && x == id) {
+                return Ok(l.clone());
+            }
+            let Some(pty) = s.pty.clone() else {
+                return Err(io::Error::other("the shell ended"));
+            };
+            let lines = lines_of(&mut s.typing, bytes, asks_unseen(&pty));
             if !id.is_empty() {
-                if s.ids.iter().any(|x| x == id) {
-                    return Ok(());
-                }
-                s.ids.push_back(id.to_string());
-                if s.ids.len() > IDS {
-                    s.ids.pop_front();
+                s.typed.push_back((id.to_string(), lines.clone()));
+                if s.typed.len() > IDS {
+                    s.typed.pop_front();
                 }
             }
-            s.pty.clone()
+            (pty, lines)
         };
-        match pty {
-            Some(p) => (&*p).write_all(bytes),
-            None => Err(io::Error::other("the shell ended")),
-        }
+        (&*pty).write_all(bytes)?;
+        Ok(lines)
     }
 
     pub fn size(&self, cols: u16, rows: u16) -> io::Result<()> {
@@ -213,5 +273,23 @@ impl Shell {
             .collect();
         let end = from + bytes.len() as u64;
         (bytes, end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_keys_become_the_lines_a_person_entered() {
+        let mut typing = String::new();
+        assert!(lines_of(&mut typing, b"npm tst", false).is_empty());
+        assert!(lines_of(&mut typing, b"\x7f\x7fest", false).is_empty());
+        let got = lines_of(&mut typing, b"\x1b[D\x1b[C\rls\rsleep 9\x03", false);
+        assert_eq!(got, ["npm test", "ls", "sleep 9^C"]);
+        assert!(lines_of(&mut typing, b"\r", false).is_empty());
+        let got = lines_of(&mut typing, b"hunter2\r", true);
+        assert_eq!(got, ["(typed unseen, not kept)"]);
+        assert!(typing.is_empty());
     }
 }

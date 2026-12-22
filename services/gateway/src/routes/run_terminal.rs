@@ -7,7 +7,8 @@
 //! - `POST /api/runs/terminal/token`: a short-lived token for the stream.
 //! - `POST /api/runs/terminal/stream`: new output as server-sent events,
 //!   from the streaming function: `pieces`, then `end` once the run stopped
-//!   working and everything was sent, `again` when the caller should connect
+//!   working and everything was sent, `hold` when a person takes the run over
+//!   or gives it back, `screen` with their machine's screen (`run_screen`), `again` when the caller should connect
 //!   again from its last piece, or `refused` when its session ended.
 //!
 //! Who may read it: whoever may open the run (`view`), read again for every
@@ -16,6 +17,7 @@
 //! changed or whose session ended is cut off within that time.
 
 use std::collections::HashSet;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +27,7 @@ use axum::{
     response::sse::{Event, KeepAlive, Sse},
     Extension, Json,
 };
+use common::hold::{self, Hold, Stage};
 use common::steer::{self, Route};
 use common::terminal::{self, Page, Store};
 use serde::Deserialize;
@@ -70,8 +73,9 @@ fn unread(run_id: &str, e: &str) -> Fault {
     )
 }
 
-/// Whether the team's run still works; not found for any other run.
-async fn working(state: &AppState, team: &str, run_id: &str) -> Result<bool, Fault> {
+/// Whether the team's run still works (a person holding it counts), and who
+/// holds it; not found for any other run.
+async fn working(state: &AppState, team: &str, run_id: &str) -> Result<(bool, Hold), Fault> {
     if run_id.is_empty()
         || run_id.len() > 64
         || !run_id
@@ -86,7 +90,8 @@ async fn working(state: &AppState, team: &str, run_id: &str) -> Result<bool, Fau
         .table_name(&state.config.runs_table_name)
         .key("team_id", attr(team))
         .key("run_id", attr(run_id))
-        .projection_expression("run_id, #s")
+        .projection_expression("run_id, #s, #h")
+        .expression_attribute_names("#h", hold::FIELD)
         .expression_attribute_names("#s", "status")
         .send()
         .await
@@ -103,7 +108,9 @@ async fn working(state: &AppState, team: &str, run_id: &str) -> Result<bool, Fau
         .and_then(|v| v.as_s().ok())
         .map(String::as_str)
         .unwrap_or("");
-    Ok(matches!(steer::route_for(status, 0), Ok(Route::Live)))
+    let hold = hold::of_item(&item);
+    let live = matches!(steer::route_for(status, 0), Ok(Route::Live));
+    Ok((live || hold.active(), hold))
 }
 
 fn store(state: &AppState, team: &str, run_id: &str) -> Store {
@@ -155,7 +162,7 @@ pub async fn terminal(
 ) -> Result<Json<Value>, Fault> {
     let at = cursor(q.after.as_deref())?;
     // Before the pieces: a run seen as finished has nothing after them.
-    let working = working(&state, &claims.team_id, &run_id).await?;
+    let (working, _) = working(&state, &claims.team_id, &run_id).await?;
     let page = store(&state, &claims.team_id, &run_id)
         .follow(&at, PAGE)
         .await
@@ -221,6 +228,10 @@ async fn allowed(state: &AppState, claims: &Claims, minted_by: &SignInProof) -> 
 pub struct Watch {
     run_id: String,
     after: Option<String>,
+    /// The hold whose screen the page shows, and where it is in it.
+    hold: Option<String>,
+    #[serde(default)]
+    screen_at: u64,
 }
 
 /// POST /api/runs/terminal/stream — the run's new output as it is kept.
@@ -241,8 +252,9 @@ pub async fn stream(
     let works = working(&state, &claims.team_id, &run_id).await?;
 
     let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let seen = (body.hold.unwrap_or_default(), body.screen_at);
     tokio::spawn(async move {
-        let last = follow(&state, &claims, &minted_by, &run_id, at, works, &tx).await;
+        let last = follow(&state, &claims, &minted_by, &run_id, at, works, seen, &tx).await;
         // Nobody left to tell is fine.
         let _ = tx.send(sse_event(last, json!({}))).await;
     });
@@ -250,17 +262,70 @@ pub async fn stream(
     Ok(Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("")))
 }
 
-type Sender = tokio::sync::mpsc::Sender<Result<Event, std::convert::Infallible>>;
+pub(super) type Sender = tokio::sync::mpsc::Sender<Result<Event, std::convert::Infallible>>;
+
+/// The held machine's screen, sent on by a task that ends with this.
+struct Screen {
+    /// The hold it is of, and where the page is in it.
+    hold: String,
+    place: Arc<AtomicU64>,
+    /// What the page was last told of the hold.
+    told: Option<(String, Stage)>,
+    task: tokio::task::JoinSet<()>,
+}
+
+impl Screen {
+    /// Starts, keeps or ends the screen as the hold is now.
+    async fn follow(&mut self, state: &Arc<AppState>, team: &str, h: &Hold, tx: &Sender) {
+        let now = (h.id.clone(), h.stage);
+        let first = self.told.is_none();
+        if self.told.as_ref() != Some(&now) {
+            self.told = Some(now);
+            if !(first && h.id.is_empty()) {
+                let said = json!({ "hold": h.id, "stage": h.stage, "by": h.by_name });
+                let _ = tx.send(sse_event("hold", said)).await;
+            }
+        }
+        if h.stage != Stage::Held || h.id.is_empty() {
+            self.task.abort_all();
+            return;
+        }
+        if self.hold != h.id {
+            self.task.abort_all();
+            self.hold = h.id.clone();
+            self.place = Arc::default();
+        }
+        while self.task.try_join_next().is_some() {}
+        if !self.task.is_empty() {
+            return;
+        }
+        let (state, team, h) = (state.clone(), team.to_string(), h.clone());
+        let (place, tx) = (self.place.clone(), tx.clone());
+        self.task.spawn(async move {
+            let Some(m) = super::run_takeover::machines(&state) else {
+                return;
+            };
+            // Tried again at the next look while it is held.
+            if let Err(e) =
+                super::run_screen::relay(&state, m.as_ref(), &team, &h, &place, &tx).await
+            {
+                warn!(hold = %h.id, error = %e, "takeover: the screen wasn't read");
+            }
+        });
+    }
+}
 
 /// Sends what the terminal gains until the stream is over; the name of its
 /// last event.
+#[allow(clippy::too_many_arguments)]
 async fn follow(
-    state: &AppState,
+    state: &Arc<AppState>,
     claims: &Claims,
     minted_by: &SignInProof,
     run_id: &str,
     mut at: String,
-    mut works: bool,
+    (mut works, hold): (bool, Hold),
+    seen: (String, u64),
     tx: &Sender,
 ) -> &'static str {
     let store = store(state, &claims.team_id, run_id);
@@ -269,6 +334,13 @@ async fn follow(
     let mut status_at = Instant::now();
     let mut sent: HashSet<String> = HashSet::new();
     let mut failed = 0;
+    let mut screen = Screen {
+        hold: seen.0,
+        place: Arc::new(AtomicU64::new(seen.1)),
+        told: None,
+        task: tokio::task::JoinSet::new(),
+    };
+    screen.follow(state, &claims.team_id, &hold, tx).await;
     loop {
         if tx.is_closed() || Instant::now() >= until {
             return "again";
@@ -286,7 +358,10 @@ async fn follow(
         if works && status_at.elapsed() >= STATUS {
             status_at = Instant::now();
             match working(state, &claims.team_id, run_id).await {
-                Ok(w) => works = w,
+                Ok((w, h)) => {
+                    works = w;
+                    screen.follow(state, &claims.team_id, &h, tx).await;
+                }
                 Err((StatusCode::NOT_FOUND, _)) => return "end",
                 Err(_) => return "again",
             }

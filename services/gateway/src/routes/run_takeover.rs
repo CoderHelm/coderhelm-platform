@@ -13,10 +13,12 @@
 //! Every call reads the team from the session, the role from the member's
 //! record and the holder from the run, each time: an open page is never
 //! enough. The browser never gets the machine's address or token. What a
-//! person types is kept on the run's terminal as theirs, secrets masked,
-//! before it reaches the machine.
+//! person types is kept on the run's terminal as theirs, a line at a time and
+//! secrets masked: the machine's program puts the keys together, so a secret
+//! typed key by key is still known, and leaves out what is typed unseen.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use axum::{
     extract::{Path, State},
@@ -24,7 +26,7 @@ use axum::{
     Extension, Json,
 };
 use common::hold::{self, Due, Ending, Hold, Limits, Policy, Refused, Stage, Store};
-use common::machine::{Fault, Machines, LIVE_PORT};
+use common::machine::{Fault, Machines, Token, LIVE_PORT};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tracing::{error, warn};
@@ -44,7 +46,7 @@ fn store(state: &AppState) -> Store {
 }
 
 /// The cloud machines this install can start; none turns takeover off.
-fn machines(_state: &AppState) -> Option<Box<dyn Machines>> {
+pub(super) fn machines(_state: &AppState) -> Option<Box<dyn Machines>> {
     None
 }
 
@@ -291,7 +293,37 @@ pub async fn give_back(
 pub struct Typed {
     /// Unique for each call, so one sent twice is typed once.
     id: String,
+    #[serde(default)]
     text: String,
+    /// The page's terminal now has this many columns and rows.
+    size: Option<(u16, u16)>,
+}
+
+/// A token to the machine's program. Used again for as long as it lasts, or
+/// each key would wait for a new one. It is no permission: who may do what
+/// is checked on every call, and the end of a hold stops the machine.
+pub(super) async fn token(machines: &dyn Machines, team: &str, id: &str) -> Result<Token, Fault> {
+    static KEPT: Mutex<Option<HashMap<(String, String), Token>>> = Mutex::new(None);
+    let key = (team.to_string(), id.to_string());
+    let kept = |f: &mut dyn FnMut(&mut HashMap<(String, String), Token>)| {
+        f(KEPT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new))
+    };
+    let mut found = None;
+    kept(&mut |k| {
+        k.retain(|_, t| t.expires_at > now() + 60);
+        found = k.get(&key).cloned();
+    });
+    if let Some(t) = found {
+        return Ok(t);
+    }
+    let t = machines.token(team, id, &[LIVE_PORT], 5).await?;
+    kept(&mut |k| {
+        k.insert(key.clone(), t.clone());
+    });
+    Ok(t)
 }
 
 /// POST /api/runs/:run_id/takeover/input
@@ -321,7 +353,7 @@ async fn input_with(
             .id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    if !good_id || body.text.is_empty() || body.text.len() > MAX_INPUT {
+    if !good_id || (body.text.is_empty() && body.size.is_none()) || body.text.len() > MAX_INPUT {
         return Err(refuse(
             StatusCode::BAD_REQUEST,
             "Paste at most 32 KB at a time.",
@@ -352,19 +384,7 @@ async fn input_with(
             ),
             other => refusal(run_id, other),
         })?;
-    // Kept as theirs before it is typed: nothing runs that isn't on record.
-    let term = common::terminal::Store {
-        dynamo: state.dynamo.clone(),
-        table: state.config.traces_table_name.clone(),
-        team: team.clone(),
-        run: run_id.to_string(),
-    };
-    let kept = common::terminal::typed(&body.text);
-    term.add(&h.by_name, common::terminal::Kind::Typed, &kept, None)
-        .await
-        .map_err(|e| broken("what was typed wasn't kept", run_id, e))?;
-    let token = machines
-        .token(team, &h.machine, &[LIVE_PORT], 5)
+    let token = token(machines, team, &h.machine)
         .await
         .map_err(|e| match e {
             Fault::Busy(_) => refuse(
@@ -373,34 +393,64 @@ async fn input_with(
             ),
             e => broken("no token for the machine", run_id, e.to_string()),
         })?;
-    let sent = hold::request(
-        &state.http,
-        reqwest::Method::POST,
-        &h.endpoint,
-        LIVE_PORT,
-        &token,
-        "/input",
-    )
-    .header("x-id", &body.id)
-    .body(body.text)
-    .timeout(std::time::Duration::from_secs(10))
-    .send()
-    .await
-    .map_err(|e| {
-        broken(
-            "the machine didn't take the input",
-            run_id,
-            e.without_url().to_string(),
+    let post = |path: &str, text: String| {
+        let ask = hold::request(
+            &state.http,
+            reqwest::Method::POST,
+            &h.endpoint,
+            LIVE_PORT,
+            &token,
+            path,
         )
-    })?;
-    if !sent.status().is_success() {
-        return Err(broken(
-            "the machine refused the input",
-            run_id,
-            sent.status().to_string(),
-        ));
+        .header("x-id", &body.id)
+        .body(text)
+        .timeout(std::time::Duration::from_secs(10));
+        async move {
+            let sent = ask.send().await.and_then(|r| r.error_for_status());
+            sent.map_err(|e| {
+                broken(
+                    "the machine didn't take the input",
+                    run_id,
+                    e.without_url().to_string(),
+                )
+            })
+        }
+    };
+    if let Some((cols, rows)) = body.size {
+        post(&format!("/size?cols={cols}&rows={rows}"), String::new()).await?;
+    }
+    if body.text.is_empty() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let lines = lines_of(post("/input", body.text.clone()).await?).await;
+    let said = common::terminal::typed(&lines);
+    if !said.is_empty() {
+        // Not kept is an error: sent again with its id, the machine types
+        // nothing twice and answers with the same lines.
+        common::terminal::Store {
+            dynamo: state.dynamo.clone(),
+            table: state.config.traces_table_name.clone(),
+            team: team.clone(),
+            run: run_id.to_string(),
+        }
+        .add(&h.by_name, common::terminal::Kind::Typed, &said, None)
+        .await
+        .map_err(|e| broken("what was typed wasn't kept", run_id, e))?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The lines the machine says were typed. Its word: whoever holds a machine
+/// is root in it, so this is a record for the team, not proof against them.
+async fn lines_of(mut res: reqwest::Response) -> Vec<String> {
+    let mut body = Vec::new();
+    while let Ok(Some(part)) = res.chunk().await {
+        body.extend_from_slice(&part);
+        if body.len() > 4 * MAX_INPUT {
+            return vec!["(more was typed than is kept)".into()];
+        }
+    }
+    serde_json::from_slice(&body).unwrap_or_default()
 }
 
 /// GET /api/settings/cloud-takeover

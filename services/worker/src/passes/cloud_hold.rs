@@ -12,7 +12,7 @@
 //! The machine ends only after its changes are on the branch, or kept as a
 //! patch the person can download when they can't be committed.
 
-use common::hold::{Due, Ending, Hold, Limits, Stage, Store};
+use common::hold::{Due, Ending, Hold, Limits, Refused, Stage, Store};
 use common::local_runs::store::{AcceptedCommit, Tables};
 use common::local_runs::{Tick, TickMessage};
 use common::machine::{Fault, Machines, Purpose, Size, Start, State as Up, LIVE_PORT};
@@ -67,25 +67,34 @@ pub(crate) async fn cloud_stopped(state: &WorkerState, msg: &TicketMessage, run_
     if let Err(e) = t.put_blob(&ticket_key(team, run_id), msg).await {
         warn!(run_id, error = %e, "Takeover: the ticket to go on from wasn't kept");
     }
-    let _ = store(state)
+    agent_stopped(state, team, run_id, false).await;
+}
+
+/// The hold hears that the agent stopped. One given back in the meantime
+/// had left the run to an agent that no longer works: it goes on now.
+async fn agent_stopped(state: &WorkerState, team: &str, run_id: &str, in_round: bool) {
+    let told = store(state)
         .change(team, run_id, |h| {
             h.agent_stopped = true;
+            h.in_round = in_round;
             h.active()
         })
         .await;
+    if let Err(Refused::Not(h)) = told {
+        if h.stage == Stage::Back && !h.agent_stopped {
+            let h = Hold { in_round, ..*h };
+            if let Err(e) = carry_on(state, &h, team, run_id).await {
+                warn!(run_id, error = %e, "Takeover: the run didn't go on");
+            }
+            return;
+        }
+    }
     local_run::send_tick(state, &next_tick(team, run_id), 0).await;
 }
 
 /// A round on the run's pull request stopped because a person took it over.
 pub(crate) async fn round_stopped(state: &WorkerState, team: &str, run_id: &str) {
-    let _ = store(state)
-        .change(team, run_id, |h| {
-            h.agent_stopped = true;
-            h.in_round = true;
-            h.active()
-        })
-        .await;
-    local_run::send_tick(state, &next_tick(team, run_id), 0).await;
+    agent_stopped(state, team, run_id, true).await;
 }
 
 /// What a tick does next, from the record alone.
@@ -159,7 +168,7 @@ async fn run_of(state: &WorkerState, team: &str, run_id: &str) -> Result<Run, Bo
 pub(crate) async fn tick(state: &WorkerState, team: &str, run_id: &str) -> Result<(), BoxError> {
     match crate::clients::machines::of(state) {
         Some(m) => run(state, m.as_ref(), team, run_id).await,
-        None => over(state, &store(state), team, run_id, Ending::NoMachine).await,
+        None => over(state, None, &store(state), team, run_id, Ending::NoMachine).await,
     }
 }
 
@@ -176,7 +185,7 @@ pub(crate) async fn run(
     let limits = limits_of(state, team).await;
     match next(&h) {
         Next::Drop => Ok(()),
-        Next::Settle => settle(state, &holds, &h, limits, team, run_id).await,
+        Next::Settle => settle(state, machines, &holds, &h, limits, team, run_id).await,
         Next::Start => start(state, machines, &holds, &h, limits, team, run_id).await,
         Next::Watch => watch(state, machines, &holds, &h, limits, team, run_id).await,
         Next::Save => save(state, machines, &holds, &h, limits, team, run_id).await,
@@ -202,6 +211,7 @@ async fn limits_of(state: &WorkerState, team: &str) -> Limits {
 
 async fn settle(
     state: &WorkerState,
+    machines: &dyn Machines,
     holds: &Store,
     h: &Hold,
     limits: Limits,
@@ -209,7 +219,7 @@ async fn settle(
     run_id: &str,
 ) -> Result<(), BoxError> {
     if let Due::End(why) = h.due(limits, now()) {
-        return over(state, holds, team, run_id, why).await;
+        return over(state, Some(machines), holds, team, run_id, why).await;
     }
     let r = run_of(state, team, run_id).await?;
     if r.working && !h.agent_stopped {
@@ -250,8 +260,7 @@ async fn start(
     run_id: &str,
 ) -> Result<(), BoxError> {
     if let Due::End(why) = h.due(limits, now()) {
-        end_machine(machines, team, &h.machine).await;
-        return over(state, holds, team, run_id, why).await;
+        return over(state, Some(machines), holds, team, run_id, why).await;
     }
     if h.machine.is_empty() {
         let r = run_of(state, team, run_id).await?;
@@ -284,7 +293,15 @@ async fn start(
             }
             Err(e) => {
                 warn!(run_id, error = %e, "Takeover: no machine");
-                return over(state, holds, team, run_id, Ending::NoMachine).await;
+                return over(
+                    state,
+                    Some(machines),
+                    holds,
+                    team,
+                    run_id,
+                    Ending::NoMachine,
+                )
+                .await;
             }
         };
         let id = h.id.clone();
@@ -339,8 +356,11 @@ async fn watch(
     let lost = lost_the_right(state, team, &h.by).await;
     let why = match h.due(limits, now()) {
         _ if lost => Ending::NotAllowed,
+        // Turned off for the team since.
+        Due::End(_) if limits.max_min == 0 => Ending::Admin,
         Due::End(why) => why,
         _ => {
+            keep(state, machines, holds, h, team, run_id, false).await;
             local_run::send_tick(state, &next_tick(team, run_id), LOOK).await;
             return Ok(());
         }
@@ -465,24 +485,31 @@ async fn save(
     team: &str,
     run_id: &str,
 ) -> Result<(), BoxError> {
+    if h.held_at == 0 {
+        // Over before the machine was theirs: nothing in it to save.
+        return finish(state, Some(machines), holds, h, team, run_id, "", 0, "").await;
+    }
     let c = match changes(state, machines, team, h).await {
-        Ok(c) => c,
+        Ok(c) => {
+            keep(state, machines, holds, h, team, run_id, true).await;
+            c
+        }
         Err(Read::Gone) => {
             // The machine stopped by itself: what it held went with it.
             let said = "Its machine stopped before the changes could be saved.";
-            return finish(state, machines, holds, h, team, run_id, "", 0, said).await;
+            return finish(state, Some(machines), holds, h, team, run_id, "", 0, said).await;
         }
         Err(Read::Later(why)) => return again(state, holds, h, team, run_id, &why).await,
     };
     // A stopped round's work goes on the pull request even when the person
     // changed nothing on top of it.
     if c.files.is_empty() && h.base == h.tip {
-        return finish(state, machines, holds, h, team, run_id, "", 0, "").await;
+        return finish(state, Some(machines), holds, h, team, run_id, "", 0, "").await;
     }
     match land_it(state, h, &c, team, run_id).await {
         Ok(sha) => {
             let n = c.files.len() as u32;
-            finish(state, machines, holds, h, team, run_id, &sha, n, "").await
+            finish(state, Some(machines), holds, h, team, run_id, &sha, n, "").await
         }
         Err(why) => {
             // The person is there and has time: theirs to put right.
@@ -498,7 +525,7 @@ async fn save(
                 return again(state, holds, h, team, run_id, &why).await;
             }
             let said = format!("{why} They are kept as a patch to download.");
-            finish(state, machines, holds, h, team, run_id, "", 0, &said).await
+            finish(state, Some(machines), holds, h, team, run_id, "", 0, &said).await
         }
     }
 }
@@ -528,6 +555,100 @@ async fn changes(
         .map_err(late)?;
     serde_json::from_slice(&body)
         .map_err(|e| Read::Later(format!("The changes couldn't be read ({e}).")))
+}
+
+/// Keeps what the machine's terminal printed since the last look with the
+/// run, for everybody who reads it later. Nothing waits for it.
+async fn keep(
+    state: &WorkerState,
+    machines: &dyn Machines,
+    holds: &Store,
+    h: &Hold,
+    team: &str,
+    run_id: &str,
+    last: bool,
+) {
+    let read = read_screen(state, machines, team, h).await;
+    let (from, bytes) = match read {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(run_id, error = %e, "Takeover: the terminal wasn't read");
+            return;
+        }
+    };
+    let mut kept = h.kept.clone();
+    let text = common::terminal::keep_screen(&mut kept, from, &bytes, last);
+    if kept == h.kept {
+        return;
+    }
+    // Recorded first: two looks at once never keep the same lines twice.
+    let (id, was) = (h.id.clone(), h.kept.clone());
+    let ours = holds
+        .change(team, run_id, |h| {
+            let ok = h.id == id && h.kept == was;
+            h.kept = kept.clone();
+            ok
+        })
+        .await;
+    if ours.is_err() || text.is_empty() {
+        return;
+    }
+    let term = common::terminal::Store {
+        dynamo: state.dynamo.clone(),
+        table: state.config.traces_table_name.clone(),
+        team: team.to_string(),
+        run: run_id.to_string(),
+    };
+    let name = format!("{}'s terminal", h.by_name);
+    if let Err(e) = term
+        .add(&name, common::terminal::Kind::Out, &text, None)
+        .await
+    {
+        warn!(run_id, error = %e, "Takeover: the terminal wasn't kept");
+    }
+}
+
+/// The terminal from where it was last kept: where that starts, and what
+/// was printed until nothing more came for a moment.
+async fn read_screen(
+    state: &WorkerState,
+    machines: &dyn Machines,
+    team: &str,
+    h: &Hold,
+) -> Result<(u64, Vec<u8>), String> {
+    let token = machines
+        .token(team, &h.machine, &[LIVE_PORT], 5)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut res = common::hold::request(
+        &state.http,
+        reqwest::Method::GET,
+        &h.endpoint,
+        LIVE_PORT,
+        &token,
+        &format!("/output?after={}", h.kept.at),
+    )
+    .timeout(std::time::Duration::from_secs(20))
+    .send()
+    .await
+    .map_err(|e| e.without_url().to_string())?;
+    let from = res
+        .headers()
+        .get("x-from")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .filter(|_| res.status().is_success())
+        .ok_or("the machine didn't answer")?;
+    let mut bytes = Vec::new();
+    let quiet = std::time::Duration::from_millis(700);
+    while let Ok(Ok(Some(part))) = tokio::time::timeout(quiet, res.chunk()).await {
+        bytes.extend_from_slice(&part);
+        // The machine keeps no more than this either.
+        if bytes.len() >= 2 * 1024 * 1024 {
+            break;
+        }
+    }
+    Ok((from, bytes))
 }
 
 /// One read from the machine's own program.
@@ -630,7 +751,7 @@ async fn again(
 #[allow(clippy::too_many_arguments)]
 async fn finish(
     state: &WorkerState,
-    machines: &dyn Machines,
+    machines: Option<&dyn Machines>,
     holds: &Store,
     h: &Hold,
     team: &str,
@@ -653,22 +774,37 @@ async fn finish(
         // Another tick finished it.
         return Ok(());
     };
-    end_machine(machines, team, &h.machine).await;
+    if let Some(m) = machines {
+        // As recorded now: it may have come after this look at the hold.
+        end_machine(m, team, &back.machine).await;
+    }
     go_on(state, &back, team, run_id).await
 }
 
-/// The hold ended before the person had a machine.
+/// The hold ends without a machine the person worked in.
 async fn over(
     state: &WorkerState,
+    machines: Option<&dyn Machines>,
     holds: &Store,
     team: &str,
     run_id: &str,
     why: Ending,
 ) -> Result<(), BoxError> {
-    match holds.change(team, run_id, |h| h.end(why, "", now())).await {
-        Ok(h) if !h.active() => go_on(state, &h, team, run_id).await,
-        _ => Ok(()),
-    }
+    let ended = holds
+        .change(team, run_id, |h| {
+            h.stage == Stage::Saving || h.end(why, "", now())
+        })
+        .await;
+    let Ok(h) = ended else {
+        return Ok(());
+    };
+    // A machine that can't be reached any more: what it held is lost.
+    let said = if h.held_at > 0 {
+        "Its machine can't be reached any more."
+    } else {
+        ""
+    };
+    finish(state, machines, holds, &h, team, run_id, "", 0, said).await
 }
 
 async fn end_machine(machines: &dyn Machines, team: &str, id: &str) {
@@ -699,6 +835,16 @@ async fn go_on(state: &WorkerState, h: &Hold, team: &str, run_id: &str) -> Resul
         ),
     )
     .await;
+    // An agent that never stopped is still working: it goes on by itself,
+    // or says so in `agent_stopped`.
+    if h.held_at == 0 && h.was_working && !h.agent_stopped {
+        return Ok(());
+    }
+    carry_on(state, h, team, run_id).await
+}
+
+async fn carry_on(state: &WorkerState, h: &Hold, team: &str, run_id: &str) -> Result<(), BoxError> {
+    let t = tables(state);
     let mut said = common::steer::Message::new(
         &h.by,
         &h.by_name,

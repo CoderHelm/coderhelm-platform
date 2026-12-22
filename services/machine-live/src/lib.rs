@@ -2,8 +2,9 @@
 //!
 //! - `GET /output?after=<n>`: the shell's output from byte `n` on, as it is
 //!   printed. `x-from` says where the answer starts: later than asked when
-//!   that much is no longer kept.
+//!   that much is no longer kept. `x-to` says how much was printed so far.
 //! - `POST /input` (`x-id`): bytes typed into the shell, each `x-id` once.
+//!   Answers with the lines they ended, for the record of what was typed.
 //! - `POST /size?cols=&rows=`
 //! - `GET /ports`: the ports programs in the machine listen on.
 //! - `GET /changes`: what differs from the commit the machine started at,
@@ -73,11 +74,13 @@ async fn output(State(l): State<Live>, Query(q): Query<After>) -> Response {
     }
     let shell = l.shell.clone();
     let from = shell.first(q.after);
+    let to = shell.first(u64::MAX);
     let body = futures::stream::unfold((shell, from), |(shell, at)| async move {
         let (bytes, at) = shell.next(at).await;
         Some((Ok::<_, std::convert::Infallible>(bytes), (shell, at)))
     });
-    ([("x-from", from.to_string())], Body::from_stream(body)).into_response()
+    let places = [("x-from", from.to_string()), ("x-to", to.to_string())];
+    (places, Body::from_stream(body)).into_response()
 }
 
 async fn input(State(l): State<Live>, headers: HeaderMap, body: Bytes) -> Response {
@@ -93,7 +96,7 @@ async fn input(State(l): State<Live>, headers: HeaderMap, body: Bytes) -> Respon
     })
     .await;
     match done {
-        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(lines)) => Json(lines).into_response(),
         Ok(Err(e)) => broken(e),
         Err(e) => broken(std::io::Error::other(e)),
     }

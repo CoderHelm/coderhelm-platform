@@ -158,6 +158,8 @@ pub struct Hold {
     /// The commit with their changes; empty when nothing changed.
     pub commit: String,
     pub files: u32,
+    /// How much of its terminal is kept with the run.
+    pub kept: crate::terminal::Kept,
 }
 
 /// What a hold needs done now.
@@ -210,20 +212,15 @@ impl Hold {
         true
     }
 
-    /// Starts the save. A hold whose machine never came has nothing to save
-    /// and ends at once.
+    /// Starts the save. One that ends before the machine was theirs goes the
+    /// same way: a machine may be starting, and the run has to go on.
     pub fn end(&mut self, why: Ending, note: &str, now: i64) -> bool {
         match self.stage {
-            Stage::Held => {
+            Stage::Stopping | Stage::Starting | Stage::Held => {
                 self.ending = Some(why);
                 self.note = note.trim().chars().take(MAX_NOTE).collect();
                 self.save_problem.clear();
                 self.to(Stage::Saving, now);
-                true
-            }
-            Stage::Stopping | Stage::Starting => {
-                self.ending = Some(why);
-                self.to(Stage::Back, now);
                 true
             }
             Stage::Saving | Stage::Back => false,
@@ -689,6 +686,9 @@ mod tests {
         assert_eq!(h.due(l, T + 60), Due::Nothing);
         assert_eq!(h.due(l, T + START_WITHIN_SECS), Due::End(Ending::NoMachine));
         assert!(h.end(Ending::NoMachine, "", T + 400));
+        // The worker ends a machine that may still come, and goes on.
+        assert_eq!(h.stage, Stage::Saving);
+        assert!(h.active() && h.saved("", 0, T + 401));
         assert_eq!((h.stage, h.minutes(T + 500)), (Stage::Back, 0));
     }
 

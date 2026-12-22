@@ -578,17 +578,431 @@ pub fn shown(script: &str) -> String {
         .unwrap_or_else(|_| title_of(script))
 }
 
-/// What a person typed, safe to keep: secrets masked, keys that draw
-/// nothing left out.
-pub fn typed(text: &str) -> String {
+/// The screen of a machine a person holds, safe to send on as it is printed:
+/// the bytes of its terminal in, text for the page's terminal out.
+///
+/// A line is looked through whole when it ends, before any of what is new in
+/// it is sent. A line still being written (a prompt, what is typed, a program
+/// that draws the whole screen) is sent once nothing more came for a moment
+/// ([`LiveScreen::quiet`]). So a secret printed in one go never leaves, and
+/// one that comes slowly, key by key, is taken off the line once it can be
+/// known, with the rest of it never sent.
+#[derive(Debug, Default)]
+pub struct LiveScreen {
+    /// The end of a character cut in two.
+    half: Vec<u8>,
+    /// The line being written, and how much of it was sent.
+    line: String,
+    sent: usize,
+    /// Where the line starts in all the terminal printed.
+    start: u64,
+    /// The last thing was a secret: what goes on without a break is part of
+    /// it.
+    masked: bool,
+    /// Inside a private key printed line by line.
+    in_key: bool,
+    /// A key started in this line, which a program draws row by row.
+    drawn_key: bool,
+    /// What is read starts in the middle of a line.
+    cut: bool,
+}
+
+/// The longest line looked through in one piece. A program that draws the
+/// whole screen never ends its line.
+const MAX_LIVE_LINE: usize = 64 * 1024;
+/// How much of such a line is kept to look through with what comes next.
+const LINE_BEFORE: usize = 4 * 1024;
+
+impl LiveScreen {
+    /// A screen read from byte `at` on, the first one the machine still has.
+    /// Whatever it is in the middle of there (a line, a key) isn't sent.
+    pub fn from(at: u64) -> Self {
+        Self {
+            start: at,
+            cut: at > 0,
+            in_key: at > 0,
+            ..Self::default()
+        }
+    }
+
+    /// Where a page that connects again reads on from: the start of the
+    /// line being written, which it draws again.
+    pub fn place(&self) -> u64 {
+        self.start
+    }
+
+    /// Goes past what a page already has. It is still looked through, so a
+    /// place in the middle of a secret or a key shows nothing of it.
+    pub fn skip(&mut self, bytes: &[u8]) {
+        self.read(bytes);
+        self.sent = self.line.len();
+    }
+
+    /// What can be sent of what was just printed: the lines that ended.
+    pub fn read(&mut self, bytes: &[u8]) -> String {
+        self.half.extend_from_slice(bytes);
+        let mut out = String::new();
+        for part in self.decode().split_inclusive('\n') {
+            self.line.push_str(self.after_secret(part));
+            if part.ends_with('\n') {
+                self.end(&mut out);
+            } else if self.line.len() > MAX_LIVE_LINE {
+                out.push_str(&self.quiet());
+                self.shorten();
+            }
+        }
+        out
+    }
+
+    /// Nothing more came for a moment: the line so far.
+    pub fn quiet(&mut self) -> String {
+        if self.cut || self.sent >= self.line.len() {
+            return String::new();
+        }
+        if self.in_key {
+            if key_line(&self.line) {
+                return String::new();
+            }
+            self.in_key = false;
+        }
+        let to = whole_sequences(&self.line);
+        if to <= self.sent {
+            return String::new();
+        }
+        let (out, hid) = self.shown(to);
+        self.sent = to;
+        if hid {
+            // Only what goes on without a break belongs to the secret.
+            self.masked = true;
+            self.start += to as u64;
+            self.line.drain(..to);
+            self.sent = 0;
+        }
+        out
+    }
+
+    /// The whole characters read so far. A byte that is no character becomes
+    /// one of the same length, so places in the text are places in the bytes.
+    fn decode(&mut self) -> String {
+        let bytes = std::mem::take(&mut self.half);
+        let mut text = String::with_capacity(bytes.len());
+        let mut rest = &bytes[..];
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(t) => {
+                    text.push_str(t);
+                    return text;
+                }
+                Err(e) => {
+                    let (good, bad) = rest.split_at(e.valid_up_to());
+                    text.push_str(&String::from_utf8_lossy(good));
+                    let Some(n) = e.error_len() else {
+                        // Cut in two at the end: the rest is still to come.
+                        self.half = bad.to_vec();
+                        return text;
+                    };
+                    text.extend(std::iter::repeat_n('?', n));
+                    rest = &bad[n..];
+                }
+            }
+        }
+    }
+
+    /// `part` without what still belongs to a secret taken off the line.
+    fn after_secret<'a>(&mut self, part: &'a str) -> &'a str {
+        if !self.masked {
+            return part;
+        }
+        let end = part.find(|c: char| c.is_whitespace() || c.is_control());
+        let at = end.unwrap_or(part.len());
+        self.masked = end.is_none();
+        self.start += at as u64;
+        &part[at..]
+    }
+
+    /// What to send of the line from `sent` to `to`, and whether a secret
+    /// was left out of it.
+    fn shown(&mut self, to: usize) -> (String, bool) {
+        let line = &self.line[..to];
+        let read = as_read(line);
+        let begins = read.rfind("-----BEGIN ").filter(|_| is_key_start(&read));
+        let key = self.drawn_key || begins.is_some();
+        self.drawn_key = key && read.rfind("-----END").is_none_or(|e| Some(e) < begins);
+        let fresh = &line[self.sent..];
+        if !key && !holds_secret(line) {
+            return (screen_only(fresh), false);
+        }
+        // Its own place on the screen stays, when the secret is all in here.
+        let masked = mask_runs(fresh, key);
+        let whole = format!("{}{masked}", &line[..self.sent]);
+        if !holds_secret(&whole) {
+            let hid = masked != fresh;
+            return (screen_only(&masked), hid);
+        }
+        let safe = plain(&mask_runs(line, key)).replace(['\r', '\n'], "");
+        let safe = crate::log_findings::scrub(&safe);
+        (format!("\r\u{1b}[2K{safe}"), true)
+    }
+
+    fn end(&mut self, out: &mut String) {
+        let len = self.line.len();
+        let text = self.line.trim_end_matches(['\r', '\n']).len();
+        if self.cut {
+            self.cut = false;
+        } else if self.in_key && key_line(&self.line[..text]) {
+            // Nothing of a key's lines is sent.
+        } else {
+            if self.sent < text {
+                out.push_str(&self.shown(text).0);
+            }
+            out.push_str(&self.line[self.sent.max(text)..]);
+            // A key that started in this line goes on in the next ones.
+            let read = plain(&self.line[..text]);
+            self.in_key = if is_key_start(&read) {
+                !read.contains("-----END")
+            } else {
+                self.drawn_key
+            };
+        }
+        self.start += len as u64;
+        self.line.clear();
+        self.sent = 0;
+        self.drawn_key = false;
+    }
+
+    fn shorten(&mut self) {
+        let mut from = self.line.len().saturating_sub(LINE_BEFORE);
+        while !self.line.is_char_boundary(from) {
+            from += 1;
+        }
+        // What wasn't sent (a sequence never finished) is given up with it.
+        self.line.drain(..from);
+        self.start += from as u64;
+        self.sent = self.line.len();
+    }
+}
+
+/// How far a held machine's output was kept, and what it was inside of.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Kept {
+    pub at: u64,
+    in_key: bool,
+    /// A program that uses the whole screen (an editor) is open.
+    full: bool,
+}
+
+/// What to keep of a held machine's output `bytes`, printed from byte `from`
+/// on, for a person who reads the run later: its whole lines without
+/// secrets, and one line in place of a program that drew the whole screen.
+/// `last` takes the line still being written too.
+pub fn keep_screen(kept: &mut Kept, from: u64, bytes: &[u8], last: bool) -> String {
+    let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    // An editor may never end its line.
+    let all = last || bytes.len() - whole > MAX_LIVE_LINE;
+    let to = if all { bytes.len() } else { whole };
+    // Some was printed and gone before it was read: in the middle of a line.
+    let cut = from > kept.at;
+    if cut {
+        kept.in_key = true;
+    }
+    kept.at = from + to as u64;
+    let mut out = String::new();
+    for raw in String::from_utf8_lossy(&bytes[..to])
+        .split_inclusive('\n')
+        .skip(usize::from(cut))
+    {
+        let closes = raw.rfind("\u{1b}[?1049l");
+        if let Some(opens) = raw.rfind("\u{1b}[?1049h") {
+            if !kept.full {
+                out.push_str("(a program that used the whole screen)\n");
+            }
+            kept.full = closes.is_none_or(|c| c < opens);
+            continue;
+        }
+        if kept.full {
+            kept.full = closes.is_none();
+            continue;
+        }
+        let text = raw.trim_end_matches(['\r', '\n']);
+        let mut cleaner = Cleaner {
+            in_key: kept.in_key && key_line(text),
+        };
+        if let Some(l) = cleaner.line(text) {
+            out.push_str(&l);
+            out.push('\n');
+        }
+        kept.in_key = cleaner.in_key;
+    }
+    out
+}
+
+/// Whether a line can belong to a private key's body: its letters, or one
+/// of the two headers an encrypted key has.
+fn key_line(line: &str) -> bool {
+    let p = plain(line);
+    let p = p.trim();
+    p.starts_with("Proc-Type:") || p.starts_with("DEK-Info:") || p.bytes().all(in_base64)
+}
+
+fn in_base64(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
+}
+
+/// The text as a person reads it on the screen: going somewhere else on it
+/// is a break, a colour in the middle of a word isn't.
+fn as_read(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut it = raw.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\u{1b}' => {
+                if let Seq::Csi(_, 'A'..='H' | 'd' | 'e' | 'f' | '`' | 'J') = read_seq(&mut it) {
+                    out.push('\n');
+                }
+            }
+            '\t' | '\r' | '\n' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Whether the line holds something never shown, also when it goes on past
+/// the edge of the screen (the shell returns there and goes on).
+fn holds_secret(raw: &str) -> bool {
+    let read = as_read(raw);
+    if crate::log_findings::scrub(&read) != read {
+        return true;
+    }
+    let joined = read.replace(" \r", "").replace('\r', "");
+    joined != read && crate::log_findings::scrub(&joined) != joined
+}
+
+/// `raw` with its secrets masked where they stand, each run of text between
+/// two sequences by itself. In a private key, every long run of its letters.
+fn mask_runs(raw: &str, key: bool) -> String {
+    let mask = |run: &str, out: &mut String| {
+        let run = crate::log_findings::scrub(run);
+        if key {
+            for word in run.split_inclusive(|c: char| !c.is_ascii() || !in_base64(c as u8)) {
+                if word.len() > 16 {
+                    out.push_str("[PRIVATE_KEY]");
+                    out.extend(word.chars().last().filter(|c| !c.is_ascii_alphanumeric()));
+                } else {
+                    out.push_str(word);
+                }
+            }
+        } else {
+            out.push_str(&run);
+        }
+    };
+    let mut out = String::with_capacity(raw.len());
+    let mut run = String::new();
+    let mut it = raw.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\u{1b}' {
+            run.push(c);
+            continue;
+        }
+        mask(&std::mem::take(&mut run), &mut out);
+        // The keypad and cursor keys' two-character sequences pass as they
+        // are; `screen_only` decides about them.
+        if let Some(k @ ('7' | '8' | '=' | '>' | 'M')) = it.peek().copied() {
+            it.next();
+            out.extend(['\u{1b}', k]);
+        } else if let Seq::Csi(p, last) = read_seq(&mut it) {
+            out.push_str(&format!("\u{1b}[{p}{last}"));
+        }
+    }
+    mask(&run, &mut out);
+    out
+}
+
+/// How far `text` goes without an escape sequence cut short at its end.
+fn whole_sequences(text: &str) -> usize {
+    let Some(at) = text.rfind('\u{1b}') else {
+        return text.len();
+    };
+    let rest = &text[at + 1..];
+    let ended = match rest.chars().next() {
+        None => false,
+        Some('[') => rest[1..]
+            .chars()
+            .any(|c| ('\u{40}'..='\u{7e}').contains(&c)),
+        Some(']' | 'P' | 'X' | '^' | '_') => rest.contains(['\u{7}', '\u{9c}']),
+        Some('(' | ')' | '*' | '+' | '#' | ' ' | '%') => rest.chars().nth(1).is_some(),
+        Some(_) => true,
+    };
+    if ended {
+        text.len()
+    } else {
+        at
+    }
+}
+
+/// What a person's own terminal may draw: unlike [`drawing_only`], going
+/// anywhere on the screen and clearing it (an editor does), but still no
+/// title, link, clipboard write, or question the page's terminal would
+/// answer into the machine.
+fn screen_only(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut it = raw.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\u{1b}' => {
+                // Save and restore the cursor; the keypad's two modes.
+                if let Some(k @ ('7' | '8' | '=' | '>' | 'M')) = it.peek().copied() {
+                    it.next();
+                    out.push('\u{1b}');
+                    out.push(k);
+                    continue;
+                }
+                if let Seq::Csi(p, last) = read_seq(&mut it) {
+                    let private = p.starts_with(['?', '>', '=', '<']);
+                    let fine = match last {
+                        'h' | 'l' => p.starts_with('?') || !private,
+                        'A'..='H'
+                        | 'J'..='M'
+                        | 'P'
+                        | 'S'
+                        | 'T'
+                        | 'X'
+                        | '@'
+                        | 'd'
+                        | 'e'
+                        | 'f'
+                        | '`'
+                        | 'm'
+                        | 'r'
+                        | 's'
+                        | 'u' => !private,
+                        _ => false,
+                    };
+                    if fine {
+                        out.push_str("\u{1b}[");
+                        out.push_str(&p);
+                        out.push(last);
+                    }
+                }
+            }
+            '\t' | '\r' | '\n' | '\u{8}' | '\u{7}' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The lines a person typed, safe to keep.
+pub fn typed(lines: &[String]) -> String {
     let mut cleaner = Cleaner::default();
-    text.split_inclusive(['\n', '\r'])
-        .filter_map(|l| {
-            let end = if l.ends_with(['\n', '\r']) { "\n" } else { "" };
-            let line = plain(l.trim_end_matches(['\n', '\r']));
-            cleaner.line(&line).map(|l| l + end)
-        })
-        .collect()
+    lines
+        .iter()
+        .filter_map(|l| cleaner.line(&plain(l)))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 // ── The store ─────────────────────────────────────────────────────────
@@ -952,12 +1366,303 @@ mod tests {
     }
 
     #[test]
+    fn a_held_screen_never_sends_a_secret_that_comes_in_two_parts() {
+        let t = token();
+        let (a, b) = t.split_at(14);
+        let mut s = LiveScreen::default();
+        let mut out = s.read(format!("ok\r\nkey {a}").as_bytes());
+        assert_eq!(out, "ok\r\n", "the unfinished line waits");
+        out.push_str(&s.read(format!("{b} end\r\nnext\r\n").as_bytes()));
+        assert!(!out.contains(a) && !out.contains(b), "{out}");
+        assert!(
+            out.contains(" end\r\n") && out.ends_with("next\r\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_secret_known_only_late_is_taken_off_the_line() {
+        let t = token();
+        let (a, b) = t.split_at(14);
+        let mut s = LiveScreen::default();
+        s.read(a.as_bytes());
+        assert_eq!(s.quiet(), a);
+        s.read(b.as_bytes());
+        let again = s.quiet();
+        assert!(again.starts_with("\r\u{1b}[2K"), "{again:?}");
+        assert!(!again.contains(b), "{again:?}");
+        assert_eq!(s.quiet(), "");
+        // The rest of it never shows; what comes after a break does.
+        assert_eq!(s.read(b"more"), "");
+        assert_eq!(s.quiet(), "");
+        s.read(b" and");
+        assert_eq!(s.quiet(), " and");
+        assert_eq!(s.read(b"\r\nls\r\n"), "\r\nls\r\n");
+    }
+
+    #[test]
+    fn a_secret_an_editor_draws_is_masked_where_it_stands() {
+        let t = token();
+        let mut s = LiveScreen::default();
+        s.read(format!("\u{1b}[2;1Hit is {t}\u{1b}[3;1Hnext row").as_bytes());
+        let out = s.quiet();
+        assert!(!out.contains(&t[4..]), "{out:?}");
+        assert!(
+            out.contains("\u{1b}[2;1Hit is [") && out.ends_with("\u{1b}[3;1Hnext row"),
+            "{out:?}"
+        );
+        s.read(b"\x1b[4;1Hmore");
+        assert_eq!(s.quiet(), "\u{1b}[4;1Hmore", "it goes on");
+        // A search result coloured in the middle of it.
+        let (a, b) = t.split_at(9);
+        let out = LiveScreen::default().read(format!("{a}\u{1b}[31m{b}\u{1b}[m\r\n").as_bytes());
+        assert!(!out.contains(b), "{out:?}");
+    }
+
+    #[test]
+    fn a_key_an_editor_draws_row_by_row_is_masked() {
+        let begin = ["-----BEGIN RSA PRIV", "ATE KEY-----"].concat();
+        let row = "FERNWAYkeyBODY0123456789abcdefFERNWAY+/";
+        let mut s = LiveScreen::default();
+        s.read(format!("\u{1b}[1;1H{begin}\u{1b}[2;1H{row}").as_bytes());
+        let mut out = s.quiet();
+        s.read(format!("\u{1b}[3;1H{row}").as_bytes());
+        out.push_str(&s.quiet());
+        assert!(!out.contains("FERNWAY"), "{out:?}");
+        // Left without its end on the screen: the shell still shows.
+        s.read(b"\x1b[?1049l\r\n$ ls\r\n$ ");
+        assert_eq!(s.quiet(), "$ ");
+    }
+
+    #[test]
+    fn a_page_that_connects_again_sees_nothing_it_should_not() {
+        let t = token();
+        let begin = ["-----BEGIN RSA PRIV", "ATE KEY-----"].concat();
+        let all = format!("one\r\nK={t}\r\n{begin}\r\nFERNWAYBODY\r\nFERNWAYBODY\r\n$ two");
+        for at in 0..=all.len() {
+            let mut s = LiveScreen::default();
+            s.skip(&all.as_bytes()[..at]);
+            let mut out = s.read(&all.as_bytes()[at..]);
+            out.push_str(&s.quiet());
+            assert!(!out.contains("FERNWAY"), "{at}: {out:?}");
+            for part in t.as_bytes().chunks(10).filter(|c| c.len() == 10) {
+                let part = std::str::from_utf8(part).unwrap();
+                assert!(!out.contains(part), "{at}: {out:?}");
+            }
+        }
+        // The machine no longer has the start: the first line, and the rest
+        // of a key it may be in, are left out.
+        let mut s = LiveScreen::from(900);
+        let out = s.read(b"7890abc\r\nFERNWAYBODY\r\nhello there\r\nabc\r\n");
+        assert_eq!(out, "hello there\r\nabc\r\n");
+    }
+
+    #[test]
+    fn a_held_screen_is_kept_line_by_line_without_editors_or_secrets() {
+        let t = token();
+        let mut k = Kept::default();
+        let one = format!("$ ls\r\nK={t}\r\nhalf {}", &t[..12]);
+        let got = keep_screen(&mut k, 0, one.as_bytes(), false);
+        assert!(got.starts_with("$ ls\n") && !got.contains(&t[4..]), "{got}");
+        assert!(!got.contains("half"), "{got}");
+        // Read again from where whole lines ended.
+        let at = k.at;
+        let two = format!("half {t}\r\n\u{1b}[?1049hrows\r\nrows");
+        let got = keep_screen(&mut k, at, two.as_bytes(), false);
+        assert!(got.contains("half [") && !got.contains("rows"), "{got}");
+        let at = k.at;
+        let got = keep_screen(&mut k, at, b"rows\x1b[?1049l\r\n$ exit", true);
+        assert_eq!(got, "$ exit\n");
+        // Some of it was gone: the cut line isn't kept.
+        let at = k.at + 50;
+        assert_eq!(
+            keep_screen(&mut k, at, b"cut\nnext one\n", false),
+            "next one\n"
+        );
+    }
+
+    #[test]
+    fn the_place_is_where_the_line_starts_in_bytes() {
+        let mut s = LiveScreen::default();
+        s.read(b"ab\xff\r\n\xc3\xa9x");
+        assert_eq!(s.place(), 5);
+        s.quiet();
+        assert_eq!(s.place(), 5);
+        s.read(b"\n");
+        assert_eq!(s.place(), 9);
+    }
+
+    #[test]
+    fn a_private_key_leaves_no_line_behind() {
+        let mut c = Cleaner::default();
+        let lines = [
+            "before",
+            concat!("-----BEGIN RSA PRIVATE ", "KEY-----"),
+            "MIIEpAIBAAKCAQEA",
+            "short",
+            concat!("-----END RSA PRIVATE ", "KEY-----"),
+            "after",
+        ];
+        let got: Vec<String> = lines.iter().filter_map(|l| c.line(l)).collect();
+        assert_eq!(got, ["before", "[PRIVATE_KEY]", "after"]);
+    }
+
+    fn live(f: &str, t: &str) -> String {
+        format!("{LIVE_MARK}{}", serde_json::json!({"f": f, "t": t}))
+    }
+
+    #[test]
+    fn a_check_script_shows_each_step_as_it_runs_and_not_the_reprint() {
+        let script = "( npm ci && npm run build ) > /tmp/coderhelm-step-1.log 2>&1; ch_s1=$?\n\
+                      ( npm test ) > /tmp/coderhelm-step-2.log 2>&1; ch_s2=$?\n";
+        let mut b = BuildLog::of(script);
+        let log = [
+            "[Container] Running command set +e".to_string(),
+            CHECKS_START.to_string(),
+            live("coderhelm-step-1", "added 12 packages"),
+            live("coderhelm-step-2", "1 failed"),
+            "--- Tests failed (exit 1), last output ---".into(),
+            "1 failed".into(),
+            "CODERHELM_STEP 1 0".into(),
+            format!("{CHECKS_END}1==="),
+            "[Container] Phase complete".into(),
+        ];
+        let out = b.read(log.iter().map(String::as_str));
+        assert_eq!(
+            plain(&out),
+            "$ npm ci && npm run build\nadded 12 packages\n$ npm test\n1 failed\n"
+        );
+        assert!(b.ended());
+        assert_eq!(b.exit(), Some(1));
+    }
+
+    #[test]
+    fn a_step_too_quick_to_follow_is_never_shown_twice_nor_lost() {
+        let script = "( npm test ) > /tmp/coderhelm-step-1.log 2>&1; ch_s1=$?\n";
+        // The reprint came first.
+        let mut b = BuildLog::of(script);
+        let l = live("coderhelm-step-1", "1 failed");
+        let out = b.read([
+            CHECKS_START,
+            "1 failed",
+            &l,
+            "===CODERHELM_CHECKS_END exit=1===",
+        ]);
+        assert_eq!(plain(&out), "$ npm test\n1 failed\n");
+        // No live line at all: what the script printed stands.
+        let mut b = BuildLog::of(script);
+        let out = b.read([
+            CHECKS_START,
+            "1 failed",
+            "===CODERHELM_CHECKS_END exit=1===",
+        ]);
+        assert_eq!(out, "1 failed\n");
+    }
+
+    #[test]
+    fn a_command_after_an_install_shows_both() {
+        let script = "timeout 480 bash -c '{ npm ci ; } > /tmp/coderhelm-setup.log 2>&1 || { exit 1; }; npm run lint'";
+        let mut b = BuildLog::of(script);
+        let out = b.read([
+            CHECKS_START,
+            &live("coderhelm-setup", "added 12 packages"),
+            "no problems",
+            "CODERHELM_EGRESS_BLOCKED api.pay.example",
+        ]);
+        assert_eq!(
+            plain(&out),
+            "Installing first: npm ci\nadded 12 packages\nno problems\nThe team's network list refused api.pay.example.\n"
+        );
+        assert!(!b.ended());
+    }
+
+    #[tokio::test]
+    async fn a_command_has_the_name_it_was_asked_by() {
+        assert_eq!(shown("npm test"), "npm test");
+        assert_eq!(title_of("( a ) > /tmp/coderhelm-step-1.log 2>&1; x=$?"), "");
+        assert_eq!(
+            title_of("printf x | base64 -d > /tmp/a.sh"),
+            "a check script of CoderHelm's"
+        );
+        let got = shown_as("npm run lint", async { shown("timeout 480 bash -c '...'") }).await;
+        assert_eq!(got, "npm run lint");
+    }
+
+    #[test]
+    fn a_held_screen_never_sends_a_secret_that_comes_in_two_parts() {
+        let t = token();
+        let (a, b) = t.split_at(14);
+        let mut s = LiveScreen::default();
+        let mut out = s.read(format!("ok\r\nkey {a}").as_bytes());
+        assert_eq!(out, "ok\r\n", "the unfinished line waits");
+        out.push_str(&s.read(format!("{b} end\r\nnext\r\n").as_bytes()));
+        assert!(!out.contains(a) && !out.contains(b), "{out}");
+        assert!(
+            out.contains(" end\r\n") && out.ends_with("next\r\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_secret_known_only_late_is_taken_off_the_line() {
+        let t = token();
+        let (a, b) = t.split_at(14);
+        let mut s = LiveScreen::default();
+        s.read(a.as_bytes());
+        assert_eq!(s.quiet(), a);
+        s.read(b.as_bytes());
+        let again = s.quiet();
+        assert!(again.starts_with("\r\u{1b}[2K"), "{again:?}");
+        assert!(!again.contains(b), "{again:?}");
+        assert_eq!(s.quiet(), "");
+        assert_eq!(s.read(b"more\r\n"), "\r\n");
+        assert_eq!(s.read(b"ls\r\n"), "ls\r\n");
+    }
+
+    #[test]
+    fn a_private_key_leaves_nothing_on_a_held_screen() {
+        let begin = ["-----BEGIN RSA PRIV", "ATE KEY-----"].concat();
+        let end = ["-----END RSA PRIV", "ATE KEY-----"].concat();
+        let mut s = LiveScreen::default();
+        let mut out = s.read(format!("{begin}\r\nFERNWAYKEYBODY").as_bytes());
+        out.push_str(&s.quiet());
+        out.push_str(&s.read(format!("ONE\r\n{end}\r\nafter\r\n").as_bytes()));
+        assert!(!out.contains("FERNWAY") && !out.contains("ONE"), "{out}");
+        assert!(out.ends_with("after\r\n"), "{out}");
+    }
+
+    #[test]
+    fn a_held_screen_draws_an_editor_and_answers_no_question() {
+        let mut s = LiveScreen::default();
+        // A prompt shows after a moment, a character cut in two once whole.
+        s.read(b"$ caf\xc3");
+        assert_eq!(s.quiet(), "$ caf");
+        s.read(b"\xa9\x1b[2");
+        assert_eq!(s.quiet(), "\u{e9}");
+        s.read(b"J\x1b[?1049h\x1b[5;1Hx");
+        assert_eq!(s.quiet(), "\u{1b}[2J\u{1b}[?1049h\u{1b}[5;1Hx");
+        s.read(b"\x1b[6n\x1b[c\x1b[>c\x1b]0;t\x07\x1b]52;c;aGk=\x07y");
+        assert_eq!(s.quiet(), "y");
+    }
+
+    #[test]
+    fn a_line_that_never_ends_keeps_going() {
+        let mut s = LiveScreen::default();
+        let mut got = 0;
+        for _ in 0..40 {
+            got += s.read(&[b'x'; 8 * 1024]).len();
+            got += s.quiet().len();
+        }
+        assert_eq!(got, 40 * 8 * 1024);
+        assert!(s.line.len() <= MAX_LIVE_LINE + 8 * 1024);
+    }
+
+    #[test]
     fn what_a_person_types_is_kept_without_its_secrets() {
         let t = token();
-        let got = typed(&format!("export KEY={t}\rls\u{1b}[A\r"));
+        let got = typed(&[format!("export KEY={t}"), "ls".into()]);
         assert!(!got.contains(&t[4..]), "{got}");
-        assert!(got.ends_with("ls\n"), "{got}");
-        assert_eq!(typed("npm te"), "npm te");
+        assert!(got.ends_with("\nls"), "{got}");
     }
 
     #[test]

@@ -69,7 +69,7 @@ async fn what_is_typed_runs_once_and_shows_again_to_who_connects_later() {
     // The sum shows only when the shell ran it.
     for _ in 0..2 {
         let code = post(&app, "/input", "a1", "echo sum=$((20+22))\n").await;
-        assert_eq!(code, StatusCode::NO_CONTENT);
+        assert_eq!(code, StatusCode::OK);
     }
     let (_, from) = until(&app, 0, "sum=42").await;
     assert_eq!(from, 0);
@@ -89,6 +89,17 @@ async fn what_is_typed_runs_once_and_shows_again_to_who_connects_later() {
         all.contains(dir.file_name().unwrap().to_str().unwrap()),
         "{all}"
     );
+    // A password is asked for: what is typed then is in no answer.
+    post(&app, "/input", "p1", "read -s P; echo len=${#P}\n").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let req = Request::post("/input")
+        .header("x-id", "p2")
+        .body(Body::from("fernway\n"))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap().into_body();
+    let said = axum::body::to_bytes(res, 1024).await.unwrap();
+    assert!(!String::from_utf8_lossy(&said).contains("fernway"));
+    until(&app, 0, "len=7").await;
     // Leaving the shell starts another, in the same terminal.
     post(&app, "/input", "a3", "exit\n").await;
     until(&app, 0, "The shell ended.").await;
