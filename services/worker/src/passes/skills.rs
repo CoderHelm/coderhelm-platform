@@ -2244,6 +2244,7 @@ mod tests {
         assert!(!system.contains("WebFetch"), "{system}");
         assert!(system.contains("You have no tools"));
         let p = crate::agent::provider::ModelProvider {
+            model_fallbacks: Vec::new(),
             api_key: String::new(),
             primary_model: "team-primary".into(),
             heavy_model: "team-heavy".into(),

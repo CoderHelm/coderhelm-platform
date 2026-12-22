@@ -2696,6 +2696,14 @@
         ],
         "type": "object"
       },
+      "Executor": {
+        "description": "Where a run (or round) executes.",
+        "enum": [
+          "cloud",
+          "local"
+        ],
+        "type": "string"
+      },
       "Forecast": {
         "description": "The forecast: a likely date and an 8-in-10 date, never one date.",
         "properties": {
@@ -4988,6 +4996,16 @@
         ],
         "type": "object"
       },
+      "Os": {
+        "description": "A machine's operating system.",
+        "enum": [
+          "macos",
+          "linux",
+          "wsl",
+          "other"
+        ],
+        "type": "string"
+      },
       "OverviewFile": {
         "description": "One row of the overview's file table.",
         "properties": {
@@ -5189,6 +5207,16 @@
           "you"
         ],
         "type": "object"
+      },
+      "PlaceStep": {
+        "description": "What a run does where its row says it runs (`RunPlace::step`).",
+        "enum": [
+          "planning",
+          "coding",
+          "checking",
+          "done"
+        ],
+        "type": "string"
       },
       "Plan": {
         "description": "A plan.",
@@ -6172,6 +6200,28 @@
                   "type": "object"
                 },
                 "type": "array"
+              },
+              "run_places": {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/RunPlace"
+                },
+                "description": "Where the tasks' runs run, by run id (`tasks[].runs[].run_id`). A run\nwhose place isn't decided or known is left out.",
+                "examples": [
+                  {
+                    "run_01": {
+                      "machine_os": "macos",
+                      "mine": true,
+                      "person_name": "Dana Ortiz",
+                      "place": "local",
+                      "step": "coding",
+                      "waits": false
+                    }
+                  }
+                ],
+                "propertyNames": {
+                  "type": "string"
+                },
+                "type": "object"
               },
               "tasks": {
                 "description": "The plan's tasks, in order.",
@@ -9994,6 +10044,73 @@
         ],
         "type": "object"
       },
+      "RunPlace": {
+        "description": "Where a run runs, for its row in a list: the place of the step it is on\nwhile it works, and the place its code was written once it is over.\nAbsent while nothing is decided (it reads its ticket, its repository\nisn't picked) and for an old run nothing is known of.",
+        "properties": {
+          "machine_name": {
+            "description": "The machine's own name, to its person and admins only.",
+            "examples": [
+              "Dana's MacBook Pro"
+            ],
+            "type": "string"
+          },
+          "machine_os": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Os",
+                "description": "The machine's system: a Mac is called a Mac."
+              }
+            ]
+          },
+          "mine": {
+            "description": "The machine this run was on is the viewer's own.",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "moved_from": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Executor",
+                "description": "Where it was before it moved."
+              }
+            ]
+          },
+          "person_name": {
+            "description": "The machine's person, when a machine had a part in it.",
+            "examples": [
+              "Dana Ortiz"
+            ],
+            "type": "string"
+          },
+          "place": {
+            "$ref": "#/components/schemas/Executor",
+            "description": "`local`: a person's machine; `cloud`: CoderHelm's cloud."
+          },
+          "step": {
+            "$ref": "#/components/schemas/PlaceStep"
+          },
+          "waits": {
+            "description": "It waits for that machine, which is off or stopped answering.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "place",
+          "step"
+        ],
+        "type": "object"
+      },
       "RunPrReview": {
         "description": "CoderHelm's latest review verdict on the run's pull request.",
         "properties": {
@@ -10339,6 +10456,17 @@
               {
                 "$ref": "#/components/schemas/RunPause",
                 "description": "A `needs_input` run paused on the team's monthly token limit: it\nresumes by itself (`resumes_at`), so show it as paused, never as\nwaiting for an answer. Null for every other run."
+              }
+            ]
+          },
+          "place": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunPlace",
+                "description": "Where it runs: a person's machine or CoderHelm's cloud. Null while\nthat isn't decided, and for an old run it isn't known of."
               }
             ]
           },
@@ -11215,6 +11343,80 @@
         ],
         "type": "object"
       },
+      "RunningNow": {
+        "description": "What runs now, by place, for the line above a list. A run that waits for\na machine doesn't run; one whose place isn't decided isn't counted.",
+        "properties": {
+          "cloud": {
+            "description": "In CoderHelm's cloud.",
+            "examples": [
+              1
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "local": {
+            "description": "On people's machines, the caller's included.",
+            "examples": [
+              3
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "macs": {
+            "description": "Every machine of the team is a Mac, so a page can say \"Mac\".",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "mine": {
+            "description": "On the caller's own machines.",
+            "examples": [
+              2
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "my_macs": {
+            "description": "Every machine of the caller's is a Mac, so it can say \"your Mac\".",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "waiting": {
+            "description": "Waiting for a machine that is off.",
+            "examples": [
+              0
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "waiting_mine": {
+            "description": "Those that wait for the caller's own machine.",
+            "examples": [
+              0
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "mine",
+          "local",
+          "cloud",
+          "waiting",
+          "waiting_mine",
+          "macs",
+          "my_macs"
+        ],
+        "type": "object"
+      },
       "RunsPage": {
         "description": "A page of runs.",
         "properties": {
@@ -11226,6 +11428,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "running": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunningNow",
+                "description": "What the team has at work now, by where it runs, whatever the search\nand filters. On the first page only, and null when it couldn't be read."
+              }
             ]
           },
           "runs": {
@@ -13963,6 +14176,28 @@
             },
             "type": "array"
           },
+          "run_places": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/RunPlace"
+            },
+            "description": "Where the items' runs run, by run id, as the caller may see it. Made\nfor each answer, never kept.",
+            "examples": [
+              {
+                "run_01": {
+                  "machine_os": "macos",
+                  "mine": true,
+                  "person_name": "Dana Ortiz",
+                  "place": "local",
+                  "step": "coding",
+                  "waits": false
+                }
+              }
+            ],
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
           "scope": {
             "$ref": "#/components/schemas/Scope",
             "description": "Scope."
@@ -16424,6 +16659,16 @@
             "example": "coderhelm,alert",
             "in": "query",
             "name": "started_by",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Where the run runs: `local` (people's machines) or `cloud`, as each\nrun's `place` says it.",
+            "example": "local",
+            "in": "query",
+            "name": "where",
             "required": false,
             "schema": {
               "type": "string"

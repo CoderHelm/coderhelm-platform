@@ -1,0 +1,20 @@
+From: "Acme CoderHelm" <notifications@notify.coderhelm.com>
+Subject: Acme CoderHelm: 2 runs need you
+
+2 runs need you
+
+They wait for you before they go on.
+
+YOUR RUNS · 2
+- SHOP-412 needs your answer
+  https://helm.example.org/foryou/answer?run=run-1
+- SHOP-415 stopped
+  https://helm.example.org/runs/detail?id=run-2
+
+See what they need: https://helm.example.org/foryou/
+
+--
+CoderHelm emails you only when a run needs you and you haven't seen it, and never more than twice a day.
+Notification choices: https://helm.example.org/settings/notifications/
+Unsubscribe: https://helm.example.org/email/unsubscribe?t=test
+Sent for the self-hosted CoderHelm install at helm.example.org; its links go only there. Questions go to its admin, admin@example.org. CoderHelm never asks for your password or sign-in codes by email.

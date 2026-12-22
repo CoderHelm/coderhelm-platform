@@ -8,7 +8,7 @@ license.workspace = true
 # For you: Jira names compared without accents
 unicode-normalization = "0.1"
 # local_runs: the wire contract shared with the runner
-runner-api = { path = "../runner-api" }
+runner-api = { path = "../runner-api", features = ["openapi"] }
 sha2 = "0.10"
 # unsubscribe: signed links in emails
 hmac = "0.12"
