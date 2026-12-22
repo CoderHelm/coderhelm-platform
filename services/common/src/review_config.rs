@@ -23,7 +23,7 @@ use aws_sdk_dynamodb::types::AttributeValue;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::after_deploy::{self, Who};
+use crate::after_deploy;
 
 pub type Item = HashMap<String, AttributeValue>;
 
@@ -166,7 +166,7 @@ fn view_raw(item: &Item) -> Value {
         "tag_batch_minutes": item_num(item, "tag_batch_minutes", 15),
         "health_check": item_bool(item, "health_check", false),
         // Watching a merged change after it deploys (`crate::after_deploy`).
-        "after_deploy": Who::parse(&item_str(item, "after_deploy", "")).as_str(),
+        "after_deploy": after_deploy::Who::parse(&item_str(item, "after_deploy", "")).as_str(),
         "after_deploy_hours": after_deploy::hours(item_num(item, "after_deploy_hours", 0)),
         "after_deploy_auto_fix": item_bool(item, "after_deploy_auto_fix", false),
         "verify_tests": item_bool(item, "verify_tests", false),
@@ -544,7 +544,7 @@ pub fn build(
     };
     put(
         "after_deploy",
-        s(Who::parse(now_or_kept("after_deploy").as_str().unwrap_or("")).as_str()),
+        s(after_deploy::Who::parse(now_or_kept("after_deploy").as_str().unwrap_or("")).as_str()),
     );
     put(
         "after_deploy_hours",
