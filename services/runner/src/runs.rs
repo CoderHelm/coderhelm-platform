@@ -538,6 +538,7 @@ fn why(code: &str) -> &'static str {
         "R-WIPE" => "this machine was removed",
         "R-EPOCH-MOVED" => "the run went on elsewhere",
         "R-MCP-SOCKET" => "the run's tools didn't start",
+        "R-GIT-MOVED" => "its copy's git folder changed, so nothing was sent",
         _ => "",
     }
 }
