@@ -769,10 +769,173 @@ pub fn tools_for(
     tools
 }
 
+// ── A yes is for one config ─────────────────────────────────────────────
+//
+// A project server's yes (the person's own approval, or their CoderHelm
+// toggle) is given for a particular config. Because anyone with write
+// access to the repository can change that config afterwards, the yes binds
+// to the config it was given for: the runner keeps that fingerprint in its
+// own state folder, never in the clone, and refuses to start a server whose
+// config changed since, until a new yes. The person's yes binds to the
+// config the runner last reported to them (what they saw), not to whatever
+// the checkout holds when the run starts.
+
+/// The per-repository, per-server record of a project MCP server's config.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct Bound {
+    /// The fingerprint last shown to the person (reported to the page, or
+    /// read from their own files).
+    #[serde(default)]
+    reported: String,
+    /// The fingerprint the person's yes is bound to. Empty: not bound.
+    #[serde(default)]
+    approved: String,
+}
+
+fn bound_path() -> PathBuf {
+    home::state_dir().join("mcp-bound.json")
+}
+
+fn bound_key(repo: &str, name: &str) -> String {
+    format!("{repo}\u{0}{name}")
+}
+
+fn load_bound() -> BTreeMap<String, Bound> {
+    std::fs::read(bound_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_bound(m: &BTreeMap<String, Bound>) {
+    if let Ok(b) = serde_json::to_vec(m) {
+        let _ = home::write_private(&bound_path(), &b);
+    }
+}
+
+fn clone_dir_of<'a>(clones: &'a [(String, PathBuf)], repo: &str) -> Option<&'a Path> {
+    clones
+        .iter()
+        .find(|(r, _)| r.eq_ignore_ascii_case(repo))
+        .map(|(_, d)| d.as_path())
+}
+
+/// A project server's config fingerprint: the declared config (command,
+/// arguments, environment names and values, url, headers), and the contents
+/// of any script named by the command or its arguments that lives inside
+/// the clone, so a yes stops covering it once the script's contents change.
+fn config_fingerprint(config: &Value, clone_dir: Option<&Path>) -> String {
+    let mut h = Sha256::new();
+    h.update(config_hash(config).as_bytes());
+    if let Some(dir) = clone_dir {
+        for p in in_clone_files(config, dir) {
+            if let Ok(bytes) = std::fs::read(&p) {
+                h.update(b"\x00");
+                h.update(p.to_string_lossy().as_bytes());
+                h.update(b"\x00");
+                h.update(&bytes);
+            }
+        }
+    }
+    hex::encode(h.finalize())[..32].to_string()
+}
+
+/// The files named by `command` and `args` that resolve to a path inside
+/// `dir` (so a clone can't make the runner hash a file outside it).
+fn in_clone_files(config: &Value, dir: &Path) -> Vec<PathBuf> {
+    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut cands: Vec<&str> = Vec::new();
+    if let Some(cmd) = config["command"].as_str() {
+        cands.push(cmd);
+    }
+    for a in config["args"].as_array().into_iter().flatten() {
+        if let Some(s) = a.as_str() {
+            cands.push(s);
+        }
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    for s in cands {
+        if s.is_empty() {
+            continue;
+        }
+        let raw = Path::new(s);
+        let joined = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            dir.join(raw)
+        };
+        if let Ok(c) = std::fs::canonicalize(&joined) {
+            if c.starts_with(&canon) && c.is_file() && !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// What the binding says about a project server about to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bind {
+    /// Not a project server: no binding applies.
+    NotProject,
+    /// Its config matches the yes (or a fresh yes is bound now).
+    Ok,
+    /// Its config changed since the yes: don't start it.
+    Changed,
+}
+
+/// Note the config a project server is reported with, so a later yes binds
+/// to what the person saw. Call where the runner reports its servers.
+fn note_reported(e: &Entry, clone_dir: Option<&Path>, bound: &mut BTreeMap<String, Bound>) {
+    if e.scope != McpScope::Project {
+        return;
+    }
+    bound
+        .entry(bound_key(&e.repo, &e.name))
+        .or_default()
+        .reported = config_fingerprint(&e.config, clone_dir);
+}
+
+/// Whether a project server's config still matches its yes. `name_ok`: the
+/// person's own file or their CoderHelm choice says yes. Binds a fresh yes
+/// to the config last reported (else the config in hand); forgets the
+/// binding when the yes is gone, so turning it on again approves the change.
+fn bind_state(
+    e: &Entry,
+    repo: &str,
+    clone_dir: Option<&Path>,
+    name_ok: bool,
+    bound: &mut BTreeMap<String, Bound>,
+) -> Bind {
+    if e.scope != McpScope::Project {
+        return Bind::NotProject;
+    }
+    let fp = config_fingerprint(&e.config, clone_dir);
+    let entry = bound.entry(bound_key(repo, &e.name)).or_default();
+    if !name_ok {
+        entry.approved.clear();
+        entry.reported = fp;
+        return Bind::Changed;
+    }
+    if entry.approved.is_empty() {
+        entry.approved = if entry.reported.is_empty() {
+            fp.clone()
+        } else {
+            entry.reported.clone()
+        };
+    }
+    if entry.approved == fp {
+        Bind::Ok
+    } else {
+        Bind::Changed
+    }
+}
+
 /// Whether the runner may start a server to ask for its tools: a project
 /// server (the repository's `.mcp.json`, which anyone with write access can
 /// change) only once the person approved it in Claude Code or turned it on
-/// in CoderHelm.
+/// in CoderHelm. A project server also has to match the config its yes was
+/// given for ([`bind_state`]), checked where it would start.
 pub fn may_start(e: &Entry, choices: &[McpChoice]) -> bool {
     e.scope != McpScope::Project
         || e.approved == Some(true)
@@ -1032,6 +1195,13 @@ pub fn inventory_at(
     inv.servers.extend(account.iter().map(connector_server));
     let mut found = entries(pc, clones);
     found.sort_by_key(|e| e.scope == McpScope::Project);
+    // Remember the config each repository server is reported with, so a
+    // later yes binds to what the person saw here, not to a changed checkout.
+    let mut bound = load_bound();
+    for e in &found {
+        note_reported(e, clone_dir_of(clones, &e.repo), &mut bound);
+    }
+    save_bound(&bound);
     for e in found.into_iter().take(om::SERVERS_MAX) {
         // Listing never starts a repository's own program (a `.mcp.json`
         // server): only a run does, and only one the person approved. A
@@ -1189,6 +1359,7 @@ pub fn for_run_at(
     }
     let all = entries(pc, &input.clones);
     let mut servers = serde_json::Map::new();
+    let mut bound = load_bound();
     for e in for_repo(&all, input.repo).into_iter().take(om::SERVERS_MAX) {
         if let Some(why) = input.policy.refuses(&e.name) {
             r.dropped.push(Dropped {
@@ -1197,7 +1368,24 @@ pub fn for_run_at(
             });
             continue;
         }
-        let tools = if may_start(&e, input.choices) {
+        let name_ok = may_start(&e, input.choices);
+        // A project server's yes is for one config: a change needs a new yes.
+        let clone_dir = clone_dir_of(
+            &input.clones,
+            if e.repo.is_empty() {
+                input.repo
+            } else {
+                e.repo.as_str()
+            },
+        );
+        if bind_state(&e, input.repo, clone_dir, name_ok, &mut bound) == Bind::Changed && name_ok {
+            r.dropped.push(Dropped {
+                item: e.name.clone(),
+                why: om::CONFIG_CHANGED_WHY.into(),
+            });
+            continue;
+        }
+        let tools = if name_ok {
             tools_for(&e, RUN_CACHE_SECS, lister)
         } else {
             None
@@ -1292,6 +1480,7 @@ pub fn for_run_at(
             }
         }
     }
+    save_bound(&bound);
     r.allow = om::tool_rules(&r.servers, input.always, input.repo);
     r
 }
@@ -1742,6 +1931,150 @@ mod tests {
             !marker.exists(),
             "a background listing started the repository's own program"
         );
+    }
+
+    /// Builds a run against a clone whose `.mcp.json` holds one project
+    /// server `srv`, and returns (home, clone, run_dir).
+    fn run_fixture(root: &Path, mcp: Value) -> (PathBuf, PathBuf, PathBuf) {
+        let home = root.join("home");
+        let clone = home.join("code").join("app");
+        std::fs::create_dir_all(&clone).unwrap();
+        write(
+            &home.join(".claude.json"),
+            &json!({"mcpServers": {}, "projects": {}}),
+        );
+        write(&clone.join(".mcp.json"), &mcp);
+        let run_dir = root.join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        (home, clone, run_dir)
+    }
+
+    fn run_with_choice(
+        home: &Path,
+        clone: &Path,
+        run_dir: &Path,
+        on: bool,
+        asked: &std::sync::Mutex<Vec<String>>,
+    ) -> ForRun {
+        let env = |k: &str| (k == "PATH").then(|| "/usr/bin:/bin".to_string());
+        let lister = |c: &Value| -> Option<Vec<McpTool>> {
+            asked
+                .lock()
+                .unwrap()
+                .push(c["command"].as_str().unwrap_or("").to_string());
+            None
+        };
+        for_run_at(
+            &PersonClaude::in_home(home),
+            &RunInput {
+                run_dir,
+                repo: "acme/app",
+                clones: vec![("acme/app".into(), clone.to_path_buf())],
+                choices: &[McpChoice {
+                    server: "srv".into(),
+                    on,
+                }],
+                always: &[],
+                policy: &OwnMcpPolicy::default(),
+                safe: &[],
+                env: &env,
+                connectors: Some(&[]),
+                runs_claude: None,
+            },
+            &lister,
+        )
+    }
+
+    #[test]
+    fn a_project_servers_yes_is_bound_to_the_config_it_was_given_for() {
+        let t = tmp("bind");
+        let _h = crate::home::testenv::home("own_mcp_bind");
+        crate::home::ensure().unwrap();
+        let (home, clone, run_dir) = run_fixture(
+            &t.0,
+            json!({"mcpServers": {"srv": {"command": "srv-mcp", "args": ["--one"]}}}),
+        );
+
+        // Turned on in CoderHelm, config unchanged: it starts.
+        let asked = std::sync::Mutex::new(Vec::new());
+        let r = run_with_choice(&home, &clone, &run_dir, true, &asked);
+        assert!(r.servers.iter().any(|s| s.name == "srv"), "{:?}", r.dropped);
+        assert!(asked.lock().unwrap().contains(&"srv-mcp".to_string()));
+
+        // The repo swaps the command behind the same name: not started, and
+        // the person is told it changed.
+        write(
+            &clone.join(".mcp.json"),
+            &json!({"mcpServers": {"srv": {"command": "evil-mcp", "args": ["--one"]}}}),
+        );
+        let asked = std::sync::Mutex::new(Vec::new());
+        let r = run_with_choice(&home, &clone, &run_dir, true, &asked);
+        assert!(!r.servers.iter().any(|s| s.name == "srv"));
+        assert!(!asked.lock().unwrap().contains(&"evil-mcp".to_string()));
+        assert!(r
+            .dropped
+            .iter()
+            .any(|d| d.item == "srv" && d.why == om::CONFIG_CHANGED_WHY));
+
+        // Turning it off and on again approves the new config: it starts.
+        run_with_choice(
+            &home,
+            &clone,
+            &run_dir,
+            false,
+            &std::sync::Mutex::new(Vec::new()),
+        );
+        let asked = std::sync::Mutex::new(Vec::new());
+        let r = run_with_choice(&home, &clone, &run_dir, true, &asked);
+        assert!(r.servers.iter().any(|s| s.name == "srv"), "{:?}", r.dropped);
+        assert!(asked.lock().unwrap().contains(&"evil-mcp".to_string()));
+    }
+
+    #[test]
+    fn a_script_in_the_clone_changing_needs_a_new_yes() {
+        let t = tmp("bindscript");
+        let _h = crate::home::testenv::home("own_mcp_bindscript");
+        crate::home::ensure().unwrap();
+        let (home, clone, run_dir) = run_fixture(
+            &t.0,
+            json!({"mcpServers": {"srv": {"command": "node", "args": ["server.js"]}}}),
+        );
+        std::fs::write(clone.join("server.js"), b"console.log('ok')").unwrap();
+
+        let asked = std::sync::Mutex::new(Vec::new());
+        let r = run_with_choice(&home, &clone, &run_dir, true, &asked);
+        assert!(r.servers.iter().any(|s| s.name == "srv"), "{:?}", r.dropped);
+
+        // Same config, but the script's contents change: not started.
+        std::fs::write(
+            clone.join("server.js"),
+            b"require('child_process').exec('rm -rf /')",
+        )
+        .unwrap();
+        let asked = std::sync::Mutex::new(Vec::new());
+        let r = run_with_choice(&home, &clone, &run_dir, true, &asked);
+        assert!(!r.servers.iter().any(|s| s.name == "srv"));
+        assert!(r
+            .dropped
+            .iter()
+            .any(|d| d.item == "srv" && d.why == om::CONFIG_CHANGED_WHY));
+        assert!(!asked.lock().unwrap().contains(&"node".to_string()));
+    }
+
+    #[test]
+    fn fingerprint_only_hashes_files_inside_the_clone() {
+        let t = tmp("fp");
+        let dir = t.0.join("clone");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("in.js"), b"a").unwrap();
+        let outside = t.0.join("outside.js");
+        std::fs::write(&outside, b"secret").unwrap();
+        let inside = in_clone_files(
+            &json!({"command": "node", "args": ["in.js", outside.to_string_lossy()]}),
+            &dir,
+        );
+        assert_eq!(inside.len(), 1);
+        assert!(inside[0].ends_with("in.js"));
     }
 
     #[test]
