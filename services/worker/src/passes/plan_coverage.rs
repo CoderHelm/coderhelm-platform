@@ -586,6 +586,26 @@ pub fn with_deferred(tasks_md: &str, defer: &[(String, String)]) -> String {
         .join("\n")
 }
 
+/// [`with_deferred`] on one repository's part of a plan with `## owner/name`
+/// sections: the same path in another repository keeps its task.
+pub fn with_deferred_in(tasks_md: &str, repo: &str, defer: &[(String, String)]) -> String {
+    let mut here = false;
+    tasks_md
+        .lines()
+        .map(|line| {
+            if let Some(head) = line.strip_prefix("## ") {
+                here = head.trim().eq_ignore_ascii_case(repo);
+            }
+            if here {
+                with_deferred(line, defer)
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The run's status when it stops with planned work not done: plain, and
 /// naming the tasks (the run record keeps up to 500 characters; the full
 /// list is in [`progress_note`]).
