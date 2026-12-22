@@ -1,0 +1,323 @@
+//! What the sandbox driver (`services/worker/ui_proof/driver.mjs`) is given
+//! and what it gives back.
+//!
+//! [`Config`] is `config.json`, written beside the driver: the scenarios,
+//! the two sides, the masks, the OCR patterns, the budgets. Its shape is
+//! the contract with the driver, kept in a golden file the driver's own
+//! end-to-end test reads (`services/worker/ui_proof/fixture/config.shop.json`).
+//!
+//! [`read`] turns the driver's `results.json` into each criterion's legs,
+//! with the media named by their paths in the media archive; the worker
+//! keeps the media and replaces those paths with addresses.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::redact::{self, Patterns};
+use super::scenario::Scenario;
+use super::{Assertion, Budget, CriterionProof, How, Leg, Side, BUDGET};
+
+/// Characters of one media part the driver writes (each part is one file the
+/// sandbox brings back, at most 5 MB).
+pub const PART_CHARS: usize = 4_800_000;
+/// How long the app started in the sandbox gets to print its address.
+pub const READY_MS: u64 = 180_000;
+
+/// How the app is started in the sandbox for one side.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Local {
+    /// The package's folder in the repository ("" for its root).
+    pub dir: String,
+    /// Its serve script (`dev`).
+    pub script: String,
+    /// `npm`, `pnpm`, `yarn` or `bun`.
+    pub manager: String,
+    /// Which source archive: `head` or `base`.
+    pub source: String,
+}
+
+/// One side as the driver gets it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverSide {
+    /// `head` or `base`.
+    pub name: String,
+    /// Its address; "" when the app is started in the sandbox or the side
+    /// can't be reached.
+    pub url: String,
+    pub how: How,
+    /// The preview's access secret goes to this side's host.
+    pub access: bool,
+    /// Why the earlier ways weren't used, or why it can't be reached.
+    pub why: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local: Option<Local>,
+}
+
+/// The GIF's limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gif {
+    pub width: u32,
+    pub max_bytes: u64,
+}
+
+/// `config.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Config {
+    pub scenarios: Vec<Scenario>,
+    pub sides: Vec<DriverSide>,
+    pub masks: Vec<String>,
+    pub patterns: Patterns,
+    pub budget: Budget,
+    pub gif: Gif,
+    pub trace_max: u64,
+    pub desktop: [u32; 2],
+    pub phone: [u32; 2],
+    /// How the preview is protected (`crate::preview_access::Kind`).
+    pub access_kind: String,
+    pub ready_ms: u64,
+    pub part_chars: usize,
+    /// The base branch, for the driver's own lines ("on `main`").
+    pub base_ref: String,
+}
+
+impl Config {
+    /// The config for `scenarios` on `sides`, masking `hidden` fields.
+    pub fn new(
+        scenarios: Vec<Scenario>,
+        sides: Vec<DriverSide>,
+        hidden: &[String],
+        access: crate::preview_access::Kind,
+    ) -> Config {
+        Config {
+            scenarios,
+            sides,
+            masks: redact::mask_selectors(hidden),
+            patterns: redact::patterns(),
+            budget: BUDGET,
+            gif: Gif {
+                width: super::GIF_WIDTH,
+                max_bytes: super::GIF_MAX_BYTES,
+            },
+            trace_max: super::TRACE_MAX_BYTES,
+            desktop: [crate::preview::DESKTOP.0, crate::preview::DESKTOP.1],
+            phone: [crate::preview::PHONE.0, crate::preview::PHONE.1],
+            access_kind: access.as_str().to_string(),
+            ready_ms: READY_MS,
+            part_chars: PART_CHARS,
+            base_ref: String::new(),
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+}
+
+/// The one-time secret handed to the driver: the preview's access, the
+/// values the OCR looks for, and the source archives' addresses.
+pub fn secret_bundle(access: &str, held: &[String], sources: &[(&str, String)]) -> String {
+    let src: serde_json::Map<String, Value> = sources
+        .iter()
+        .map(|(k, v)| (k.to_string(), Value::String(v.clone())))
+        .collect();
+    serde_json::json!({"access": access, "held": held, "sources": src}).to_string()
+}
+
+/// What `results.json` gives back.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Results {
+    /// Each scenario's head and base, in the config's order.
+    pub legs: Vec<(Leg, Leg)>,
+    pub head: Side,
+    pub base: Side,
+    pub cut: Vec<String>,
+    pub dropped: Vec<String>,
+    pub secs: f32,
+    /// The driver stopped as a whole (one line).
+    pub error: String,
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str())
+        .map(|s| crate::truncate_str(s, 300).to_string())
+        .collect()
+}
+
+fn leg_of(v: &Value) -> Leg {
+    if v.is_null() {
+        return Leg {
+            why: "it wasn't run".into(),
+            ..Default::default()
+        };
+    }
+    let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+    Leg {
+        ran: v["ran"].as_bool().unwrap_or(false),
+        why: crate::truncate_str(&s("why"), 300).to_string(),
+        assertions: v["assertions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|a| {
+                let t = |k: &str| a[k].as_str().unwrap_or("").to_string();
+                Assertion {
+                    says: t("says"),
+                    passed: a["passed"].as_bool(),
+                    error: crate::truncate_str(&t("error"), 300).to_string(),
+                    desktop: t("desktop"),
+                    desktop_full: t("desktop_full"),
+                    phone: t("phone"),
+                    phone_full: t("phone_full"),
+                    phone_passed: a["phone_passed"].as_bool(),
+                    dropped: t("dropped"),
+                }
+            })
+            .collect(),
+        video: s("video"),
+        gif: s("gif"),
+        trace: s("trace"),
+        console_errors: strings(&v["console_errors"]),
+        failed_requests: strings(&v["failed_requests"]),
+        secs: v["secs"].as_f64().unwrap_or(0.0) as f32,
+    }
+}
+
+fn side_of(v: &Value, given: &DriverSide) -> Side {
+    let how = serde_json::from_value::<How>(v["how"].clone()).unwrap_or(given.how);
+    Side {
+        how,
+        host: if how == How::LocalApp {
+            String::new()
+        } else {
+            super::host_of(&given.url).unwrap_or_default()
+        },
+        why: v["why"].as_str().unwrap_or(&given.why).to_string(),
+        local: v["local"].as_str().unwrap_or("").to_string(),
+        ci: String::new(),
+    }
+}
+
+/// Reads `results.json` against the config it was run with.
+pub fn read(results: &Value, cfg: &Config) -> Results {
+    let mut r = Results {
+        error: results["error"].as_str().unwrap_or("").to_string(),
+        cut: strings(&results["cut"]),
+        dropped: strings(&results["dropped"]),
+        secs: results["secs"].as_f64().unwrap_or(0.0) as f32,
+        ..Default::default()
+    };
+    for s in &cfg.sides {
+        let side = side_of(&results["sides"][&s.name], s);
+        if s.name == "head" {
+            r.head = side;
+        } else {
+            r.base = side;
+        }
+    }
+    let got: Vec<&Value> = results["scenarios"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .collect();
+    for (i, _) in cfg.scenarios.iter().enumerate() {
+        let sc = got.get(i).copied().unwrap_or(&Value::Null);
+        let why = if r.error.is_empty() {
+            "the driver gave no result for it".to_string()
+        } else {
+            format!("the driver stopped: {}", r.error)
+        };
+        let leg = |name: &str| {
+            let v = &sc["sides"][name];
+            if v.is_null() {
+                Leg {
+                    why: why.clone(),
+                    ..Default::default()
+                }
+            } else {
+                leg_of(v)
+            }
+        };
+        r.legs.push((leg("head"), leg("base")));
+    }
+    r
+}
+
+/// The criteria's proofs from the scenarios and what the driver gave back;
+/// `none` holds the criteria with no scenario and why.
+pub fn proofs(
+    scenarios: &[Scenario],
+    r: &Results,
+    none: &[(String, String, String)],
+) -> Vec<CriterionProof> {
+    let mut out: Vec<CriterionProof> = scenarios
+        .iter()
+        .zip(r.legs.iter())
+        .map(|(s, (head, base))| CriterionProof {
+            criterion: s.criterion.clone(),
+            page: s.page.clone(),
+            steps: s.words(),
+            head: head.clone(),
+            base: base.clone(),
+            why: String::new(),
+        })
+        .collect();
+    for (criterion, page, why) in none {
+        out.push(CriterionProof {
+            criterion: criterion.clone(),
+            page: page.clone(),
+            why: why.clone(),
+            ..Default::default()
+        });
+    }
+    out
+}
+
+/// Every media path the legs name, in order, once.
+pub fn media_paths(criteria: &[CriterionProof]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |p: &str| {
+        if !p.is_empty() && !out.iter().any(|x| x == p) {
+            out.push(p.to_string());
+        }
+    };
+    for c in criteria {
+        for leg in [&c.head, &c.base] {
+            for a in &leg.assertions {
+                add(&a.desktop);
+                add(&a.desktop_full);
+                add(&a.phone);
+                add(&a.phone_full);
+            }
+            add(&leg.video);
+            add(&leg.gif);
+            add(&leg.trace);
+        }
+    }
+    out
+}
+
+/// Replaces each media path with its address (`url_of`); a path with no
+/// address (not kept) is cleared.
+pub fn link(criteria: &mut [CriterionProof], url_of: &dyn Fn(&str) -> Option<String>) {
+    let swap = |p: &mut String| {
+        if !p.is_empty() {
+            *p = url_of(p).unwrap_or_default();
+        }
+    };
+    for c in criteria {
+        for leg in [&mut c.head, &mut c.base] {
+            for a in &mut leg.assertions {
+                swap(&mut a.desktop);
+                swap(&mut a.desktop_full);
+                swap(&mut a.phone);
+                swap(&mut a.phone_full);
+            }
+            swap(&mut leg.video);
+            swap(&mut leg.gif);
+            swap(&mut leg.trace);
+        }
+    }
+}

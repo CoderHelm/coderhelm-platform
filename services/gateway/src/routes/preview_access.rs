@@ -77,6 +77,7 @@ pub fn read_body(
         repo: repo.to_string(),
         kind,
         address: s("address"),
+        ui_proof_required: body["ui_proof_required"].as_bool().unwrap_or(false),
     };
     a.validate()?;
     let secret = body["secret"].as_str().unwrap_or("").trim().to_string();
@@ -136,7 +137,7 @@ pub async fn get(
 }
 
 /// PUT /api/repos/:owner/:name/preview-access
-/// Body: `{kind, address?, secret?}`. The secret is required the first
+/// Body: `{kind, address?, secret?, ui_proof_required?}`. The secret is required the first
 /// time for a protected kind and kept when left out later.
 pub async fn put(
     State(state): State<Arc<AppState>>,
@@ -241,6 +242,20 @@ mod tests {
         let bad = json!({"kind": "header", "secret": "nocolon"});
         assert!(read_body("acme/web", &bad, None).is_err());
         assert!(read_body("acme/web", &json!({"kind": "magic"}), None).is_err());
+    }
+
+    #[test]
+    fn ui_proof_required_is_kept_and_is_enough_on_its_own() {
+        let body = json!({"kind": "none", "ui_proof_required": true});
+        let (a, _) = read_body("acme/web", &body, None).unwrap();
+        assert!(a.ui_proof_required);
+        let off = json!({"kind": "header", "secret": "X-Bypass: abc123"});
+        assert!(
+            !read_body("acme/web", &off, None)
+                .unwrap()
+                .0
+                .ui_proof_required
+        );
     }
 
     #[test]
