@@ -176,6 +176,7 @@ pub fn check(req: &UploadRequest, cx: &Context<'_>) -> Outcome {
             flags,
             regenerate,
             commits,
+            lockfiles: Default::default(),
         };
     }
 

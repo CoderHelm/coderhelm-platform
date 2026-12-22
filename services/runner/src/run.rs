@@ -1967,7 +1967,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         let mut fix_parser = stream::Parser::new(&worktree, &home::user_home());
         let minutes = (started.elapsed().as_secs() / 60) as u32;
         let copies = part_copies.borrow();
-        let mut asked: Vec<(Brief, &Path)> = vec![(b.clone(), worktree.as_path())];
+        let mut asked: Vec<(runner_api::run::Brief, &Path)> = vec![(b.clone(), worktree.as_path())];
         for p in &b.parts {
             if let Some(copy) = copies.iter().find(|k| k.repo == p.repo) {
                 asked.push((crate::parts::brief_of(b, p), copy.worktree.as_path()));
