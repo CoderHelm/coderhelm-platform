@@ -15,6 +15,11 @@
 //!   repository with the project, where its updates are published and
 //!   [`When`] the proof runs: `off`, `label` (the default once connected) or
 //!   `always`.
+//! - **A person's pull request too**, only while it carries the label
+//!   ([`ExpoProof::wants_from_person`]), whatever [`When`] says. It has no
+//!   run: what to show comes from its description, its ticket or its title
+//!   ([`person_criteria`]), the frames go on the check, and a one line
+//!   comment says how it went ([`note`]). Nothing is sent to a coder.
 //! - **Bounded**: at most [`MAX_MINUTES`] simulator minutes per proof, one
 //!   proof per head, and the session is given the same limit, so a driver
 //!   that is cut off can't leave one running.
@@ -42,7 +47,12 @@ pub fn sk(repo: &str) -> String {
 
 /// Where the sealed [`Secrets`] are kept on the record.
 pub const SECRET_ATTR: &str = "secret_sealed";
-/// The run attribute naming the head a proof was started for.
+/// The record that keeps which head of a person's pull request was proved.
+pub fn person_sk(repo: &str, pr: u64) -> String {
+    format!("EXPO_PROOF#PR#{repo}#{pr}")
+}
+
+/// The attribute naming the head a proof was started for.
 pub const CLAIM_FIELD: &str = "ui_proof_expo_head";
 /// The label that asks for a proof, unless the team names another.
 pub const DEFAULT_LABEL: &str = "ui-proof";
@@ -267,6 +277,12 @@ impl ExpoProof {
         }
     }
 
+    /// Whether a pull request a person opened gets a proof: only while it
+    /// carries the label, so `always` never spends minutes on every one.
+    pub fn wants_from_person(&self, labels: &[String]) -> bool {
+        labels.iter().any(|l| self.asked_by(l))
+    }
+
     /// Whether adding `label` asks for a proof now.
     pub fn asked_by(&self, label: &str) -> bool {
         self.when != When::Off && label.trim().eq_ignore_ascii_case(self.label.trim())
@@ -430,6 +446,62 @@ pub fn prompt(web: &str, e: &ExpoProof) -> String {
         "{web}\nNotes on the app, from the team:\n{}\n",
         e.notes.trim()
     )
+}
+
+/// What a person's pull request is to show: the criteria its description
+/// lists, else its ticket's (`ticket`: summary and description), else its
+/// title. The person asked for the proof, so there is always one.
+pub fn person_criteria(
+    title: &str,
+    body: &str,
+    ticket: Option<(&str, &str)>,
+) -> Vec<crate::e2e_proof::Criterion> {
+    use crate::e2e_proof::{criteria, Criterion};
+    let listed = |text: &str| -> Vec<Criterion> {
+        criteria("", text, &crate::related_tickets::criteria(text))
+            .into_iter()
+            .filter(Criterion::needs_e2e)
+            .collect()
+    };
+    let own = listed(body);
+    if !own.is_empty() {
+        return own;
+    }
+    let theirs = ticket.map(|(_, d)| listed(d)).unwrap_or_default();
+    if !theirs.is_empty() {
+        return theirs;
+    }
+    let one = [title, ticket.map(|(s, _)| s).unwrap_or("")]
+        .into_iter()
+        .map(str::trim)
+        .find(|t| !t.is_empty());
+    one.map(|t| Criterion {
+        text: t.to_string(),
+        page: None,
+        visible: true,
+    })
+    .into_iter()
+    .collect()
+}
+
+/// The comment on a person's pull request: how it went in one line, and
+/// where the frames are (`check_url`).
+pub fn note(st: &super::State, check_url: &str) -> String {
+    let head = st.head.get(..7).unwrap_or(&st.head);
+    let why = [&st.why, &st.head_side.why]
+        .into_iter()
+        .find(|w| !w.is_empty());
+    if let Some(w) = why {
+        return format!(
+            "UI proof didn't run on `{head}`: {}.",
+            w.trim_end_matches('.')
+        );
+    }
+    let mut out = format!("UI proof of `{head}`: {}", super::present::tally(st));
+    if !check_url.is_empty() {
+        out.push_str(&format!(" [Before and after]({check_url})."));
+    }
+    out
 }
 
 /// A step an app can take.
@@ -728,6 +800,66 @@ mod tests {
             "{block}"
         );
         assert!(block.contains("`main` on an iOS simulator"), "{block}");
+    }
+
+    #[test]
+    fn a_persons_pull_request_is_proved_only_while_it_carries_the_label() {
+        let mut e = shop();
+        for when in [When::Label, When::Always] {
+            e.when = when;
+            assert!(!e.wants_from_person(&labels(&["bug"])));
+            assert!(e.wants_from_person(&labels(&["bug", "ui-proof"])));
+        }
+        e.when = When::Off;
+        assert!(!e.wants_from_person(&labels(&["ui-proof"])));
+        assert_ne!(sk("acme/shop-app"), person_sk("acme/shop-app", 7));
+    }
+
+    #[test]
+    fn a_persons_criteria_come_from_the_description_then_the_ticket_then_the_title() {
+        let texts = |c: Vec<crate::e2e_proof::Criterion>| -> Vec<String> {
+            c.into_iter().map(|c| c.text).collect()
+        };
+        let body = "## Acceptance criteria\n- The cart page shows one total line\n\n## Checklist\n- [ ] I ran the tests";
+        let ticket = (
+            "Cart totals",
+            "Acceptance criteria:\n- The cart screen shows the discount",
+        );
+        assert_eq!(
+            texts(person_criteria("Fix totals", body, Some(ticket))),
+            ["The cart page shows one total line"]
+        );
+        assert_eq!(
+            texts(person_criteria(
+                "Fix totals",
+                "- [ ] I ran the tests",
+                Some(ticket)
+            )),
+            ["The cart screen shows the discount"]
+        );
+        let title = person_criteria("Fix totals", "", None);
+        assert!(title[0].needs_e2e());
+        assert_eq!(texts(title), ["Fix totals"]);
+    }
+
+    #[test]
+    fn the_note_says_why_nothing_ran_or_links_the_frames() {
+        let mut st = State {
+            head: "abcdef1234".into(),
+            why: "no screen changed".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            note(&st, "https://example.com/c"),
+            "UI proof didn't run on `abcdef1`: no screen changed."
+        );
+        st.why = String::new();
+        let said = note(&st, "https://example.com/c");
+        assert!(
+            said.ends_with("[Before and after](https://example.com/c)."),
+            "{said}"
+        );
+        assert!(crate::comment_style::lint(&said).is_empty(), "{said}");
     }
 
     #[test]

@@ -3,8 +3,9 @@
 //! test account it uses. See `common::ui_proof::expo` for the rules (the
 //! secrets sealed together, never returned).
 //!
-//! [`on_label`] is the webhook's side: the label being added to a pull
-//! request CoderHelm opened queues its proof at once.
+//! [`on_pull_request`] is the webhook's side: the label being added to a pull
+//! request, or a push to one a person opened that carries it, queues its
+//! proof at once.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use axum::{
     http::StatusCode,
     Extension, Json,
 };
-use common::messages::{ExpoProofMessage, WorkerMessage};
+use common::messages::{ExpoProofMessage, PersonPr, WorkerMessage};
 use common::ui_proof::expo::{self, ExpoProof, Secrets};
 use serde_json::{json, Value};
 use tracing::{error, warn};
@@ -192,42 +193,75 @@ pub async fn delete(
     Ok(Json(json!({ "configured": false, "repo": repo })))
 }
 
-/// The repository, pull request and label of a `labeled` event.
-fn labeled(payload: &Value) -> Option<(&str, &str, u64, &str)> {
-    let r = &payload["repository"];
-    Some((
-        r["owner"]["login"].as_str()?,
-        r["name"].as_str()?,
-        payload["pull_request"]["number"].as_u64()?,
-        payload["label"]["name"].as_str()?,
-    ))
+/// The pull request an event is about, and the label that asks on it: the
+/// one just added, or on a push any of those it carries.
+fn asks(payload: &Value) -> Option<(PersonPr, Vec<String>)> {
+    let (r, pr) = (&payload["repository"], &payload["pull_request"]);
+    let labels = match payload["action"].as_str()? {
+        "labeled" => vec![payload["label"]["name"].as_str()?.to_string()],
+        "synchronize" => pr["labels"]
+            .as_array()?
+            .iter()
+            .filter_map(|l| l["name"].as_str().map(str::to_string))
+            .collect(),
+        _ => return None,
+    };
+    let p = PersonPr {
+        installation_id: 0,
+        repo: format!("{}/{}", r["owner"]["login"].as_str()?, r["name"].as_str()?),
+        pr: pr["number"].as_u64()?,
+        head: pr["head"]["sha"].as_str()?.to_string(),
+    };
+    (!labels.is_empty()).then_some((p, labels))
 }
 
-/// A label was added to a pull request: when it is the repository's proof
-/// label and CoderHelm opened the pull request, its proof is queued. Best
-/// effort: the watch finds the head without a proof otherwise.
-pub(super) async fn on_label(state: &AppState, payload: &Value, team_id: &str) {
-    let Some((owner, name, pr, label)) = labeled(payload) else {
-        return;
-    };
-    let repo = format!("{owner}/{name}");
-    let asked = match read_item(state, team_id, &repo).await {
-        Ok(Some(item)) => ExpoProof::from_item(&item).is_some_and(|e| e.asked_by(label)),
-        _ => false,
-    };
-    if !asked {
-        return;
-    }
-    let run_id = super::github_webhook::lookup_run_by_pr(state, team_id, owner, name, pr).await;
-    if run_id.is_empty() {
-        return;
-    }
-    let msg = WorkerMessage::ExpoProof(ExpoProofMessage {
+/// The proof an event asks for. A run's pull request: only its label being
+/// added (the watch sees its pushes). A person's: the label, or a push while
+/// it carries it.
+fn message(
+    team_id: &str,
+    run_id: String,
+    person: PersonPr,
+    labeled: bool,
+) -> Option<ExpoProofMessage> {
+    let own = run_id.is_empty();
+    (labeled || own).then(|| ExpoProofMessage {
         team_id: team_id.to_string(),
         run_id,
-        asked: true,
+        asked: labeled,
         waited: 0,
-    });
+        person: own.then_some(person),
+    })
+}
+
+/// The proof label was added to a pull request, or one that carries it was
+/// pushed to: its proof is queued. Best effort: adding the label again asks
+/// again.
+pub(super) async fn on_pull_request(
+    state: &AppState,
+    payload: &Value,
+    installation_id: u64,
+    team_id: &str,
+) {
+    let Some((mut person, labels)) = asks(payload) else {
+        return;
+    };
+    person.installation_id = installation_id;
+    let wanted = match read_item(state, team_id, &person.repo).await {
+        Ok(Some(item)) => ExpoProof::from_item(&item).is_some_and(|e| e.wants_from_person(&labels)),
+        _ => false,
+    };
+    if !wanted {
+        return;
+    }
+    let pr = person.pr;
+    let (owner, name) = person.repo.split_once('/').unwrap_or_default();
+    let run_id = super::github_webhook::lookup_run_by_pr(state, team_id, owner, name, pr).await;
+    let labeled = payload["action"] == "labeled";
+    let Some(msg) = message(team_id, run_id, person, labeled) else {
+        return;
+    };
+    let msg = WorkerMessage::ExpoProof(msg);
     if super::github_webhook::send_to_queue(state, &state.config.ticket_queue_url, &msg)
         .await
         .is_err()
@@ -293,10 +327,33 @@ mod tests {
     }
 
     #[test]
-    fn a_label_event_is_read_whole_or_not_at_all() {
-        let p = json!({"repository": {"name": "shop-app", "owner": {"login": "acme"}},
-            "pull_request": {"number": 7}, "label": {"name": "ui-proof"}});
-        assert_eq!(labeled(&p), Some(("acme", "shop-app", 7, "ui-proof")));
-        assert_eq!(labeled(&json!({"label": {"name": "ui-proof"}})), None);
+    fn a_label_or_a_push_under_it_asks_and_nothing_else_does() {
+        let mut p = json!({"action": "labeled", "label": {"name": "ui-proof"},
+            "repository": {"name": "shop-app", "owner": {"login": "acme"}},
+            "pull_request": {"number": 7, "head": {"sha": "abc"},
+                "labels": [{"name": "bug"}, {"name": "ui-proof"}]}});
+        let (pr, labels) = asks(&p).unwrap();
+        assert_eq!((pr.repo.as_str(), pr.pr), ("acme/shop-app", 7));
+        assert_eq!(labels, ["ui-proof"]);
+        p["action"] = json!("synchronize");
+        assert_eq!(asks(&p).unwrap().1, ["bug", "ui-proof"]);
+        p["pull_request"]["labels"] = json!([]);
+        assert_eq!(asks(&p), None);
+        p["action"] = json!("edited");
+        assert_eq!(asks(&p), None);
+    }
+
+    #[test]
+    fn a_push_asks_only_on_a_persons_pull_request() {
+        let pr = || PersonPr {
+            pr: 7,
+            ..Default::default()
+        };
+        let label = message("t", "run-1".into(), pr(), true).unwrap();
+        assert!(label.asked && label.person.is_none());
+        assert_eq!(message("t", "run-1".into(), pr(), false), None);
+        let push = message("t", String::new(), pr(), false).unwrap();
+        assert!(!push.asked && push.person.is_some());
+        assert!(message("t", String::new(), pr(), true).unwrap().asked);
     }
 }

@@ -171,7 +171,10 @@ The causes were in the loop, not only in prompt wording:
    Expo. It waits for the head's other checks, since one of them publishes
    the update, and refuses an update that doesn't name the head commit. A
    check on a blank screen proves nothing. One session a proof, stopped at
-   the end and limited to the minutes the team set (3 to 10).
+   the end and limited to the minutes the team set (3 to 10). A pull request
+   a person opened gets one too, only while it carries the label: what to
+   show comes from its description, its Jira ticket or its title, the frames
+   go on the "CoderHelm UI proof" check, and one comment says how it went.
 
    **Two ways, end to end.** Before the pull request is called done, once
    its preview is up and its own end-to-end checks passed, the pull request

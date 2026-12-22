@@ -692,17 +692,17 @@ pub(crate) async fn prove(
 pub const DRIVER: &str = include_str!("../../ui_proof/driver.mjs");
 
 /// Puts the "CoderHelm UI proof" check on the head, or updates the one
-/// there. A refused check (the app has no checks:write) changes nothing
-/// else.
+/// there; its id. A refused check (the app has no checks:write) changes
+/// nothing else.
 pub(crate) async fn check(
     github: &GitHubClient,
     owner: &str,
     repo: &str,
     st: &State,
     run_url: &str,
-) {
+) -> Option<u64> {
     if st.head.is_empty() || (!st.screen && !st.required) {
-        return;
+        return None;
     }
     let body = ui::present::check_body(st, run_url);
     let existing = github
@@ -717,15 +717,16 @@ pub(crate) async fn check(
             })
         });
     let r = match existing {
-        Some(id) => github.update_check_run(owner, repo, id, &body).await,
-        None => github
-            .create_check_run(owner, repo, &body)
+        Some(id) => github
+            .update_check_run(owner, repo, id, &body)
             .await
-            .map(|_| ()),
+            .map(|_| id),
+        None => github.create_check_run(owner, repo, &body).await,
     };
-    if let Err(e) = r {
+    r.map_err(|e| {
         warn!(owner, repo, error = %e, "UI proof: the check couldn't be put on the head");
-    }
+    })
+    .ok()
 }
 
 #[cfg(test)]

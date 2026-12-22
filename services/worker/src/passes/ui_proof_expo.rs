@@ -9,10 +9,14 @@
 //!   publishes the update the proof opens), claims the head, has the model
 //!   write the steps and runs CoderHelm's driver in the sandbox. A head is
 //!   proved once; adding the label again proves it again.
+//! - A pull request a person opened has no run: its label or a push to it
+//!   queues the proof, the check carries the frames and one comment says how
+//!   it went ([`tell_person`]).
 
 use std::collections::HashMap;
 
 use aws_sdk_dynamodb::types::AttributeValue;
+use common::e2e_proof::Criterion;
 use common::messages::{ExpoProofMessage, WorkerMessage};
 use common::ui_proof::driver as drv;
 use common::ui_proof::expo::{self, ExpoProof, Secrets};
@@ -32,6 +36,10 @@ const MAX_DIFF: usize = 24_000;
 /// How long an ask waits for the head's checks, and how many times.
 const WAIT_SECS: i32 = 5 * 60;
 const MAX_WAITS: u32 = 12;
+/// How long a person's pull request keeps which head was proved.
+const CLAIM_DAYS: i64 = 90;
+/// The comment kept on a person's pull request.
+const SLOT: &str = "ui-proof";
 /// The proof's share of the worker's 15 minutes.
 const DEADLINE_SECS: u64 = 14 * 60;
 
@@ -95,6 +103,7 @@ pub(crate) async fn queue_due(state: &WorkerState, c: &Candidate, head: &str) {
         run_id: c.run_id.clone(),
         asked: false,
         waited: 0,
+        person: None,
     };
     send(state, msg, 0).await;
 }
@@ -117,11 +126,11 @@ async fn send(state: &WorkerState, msg: ExpoProofMessage, delay: i32) {
     }
 }
 
-/// The ask to send again when the head's checks are still running: only a
-/// person's (the watch looks again by itself, and not at every run), and an
-/// hour at most.
+/// The ask to send again when the head's checks are still running: a
+/// person's, or one of a pull request the watch doesn't follow; an hour at
+/// most.
 fn wait_again(msg: &ExpoProofMessage) -> Option<ExpoProofMessage> {
-    (msg.asked && msg.waited < MAX_WAITS).then(|| ExpoProofMessage {
+    ((msg.asked || msg.person.is_some()) && msg.waited < MAX_WAITS).then(|| ExpoProofMessage {
         waited: msg.waited + 1,
         ..msg.clone()
     })
@@ -142,13 +151,27 @@ async fn claim(state: &WorkerState, c: &Candidate, head: &str, asked: bool) -> b
     } else {
         "attribute_not_exists(#f) OR NOT begins_with(#f, :v)"
     };
-    state
-        .dynamo
-        .update_item()
-        .table_name(&state.config.runs_table_name)
-        .key("team_id", attr_s(&c.team_id))
-        .key("run_id", attr_s(&c.run_id))
-        .update_expression("SET #f = :v")
+    let update = state.dynamo.update_item();
+    let update = if c.run_id.is_empty() {
+        let until = chrono::Utc::now().timestamp() + CLAIM_DAYS * 86_400;
+        update
+            .table_name(&state.config.settings_table_name)
+            .key("pk", attr_s(&c.team_id))
+            .key(
+                "sk",
+                attr_s(&expo::person_sk(&format!("{}/{}", c.owner, c.repo), c.pr)),
+            )
+            .update_expression("SET #f = :v, #t = :t")
+            .expression_attribute_names("#t", "ttl")
+            .expression_attribute_values(":t", AttributeValue::N(until.to_string()))
+    } else {
+        update
+            .table_name(&state.config.runs_table_name)
+            .key("team_id", attr_s(&c.team_id))
+            .key("run_id", attr_s(&c.run_id))
+            .update_expression("SET #f = :v")
+    };
+    update
         .condition_expression(cond)
         .expression_attribute_names("#f", expo::CLAIM_FIELD)
         .expression_attribute_values(":v", attr_s(&stamp))
@@ -157,7 +180,24 @@ async fn claim(state: &WorkerState, c: &Candidate, head: &str, asked: bool) -> b
         .is_ok()
 }
 
+/// A person's pull request as the passes read a run's: the same record with
+/// no run in it.
+fn person_candidate(team_id: &str, p: &common::messages::PersonPr) -> Option<Candidate> {
+    pr_watch::candidate_of(&HashMap::from([
+        ("team_id".to_string(), attr_s(team_id)),
+        ("repo".to_string(), attr_s(&p.repo)),
+        ("pr_number".to_string(), AttributeValue::N(p.pr.to_string())),
+        (
+            "installation_id".to_string(),
+            AttributeValue::N(p.installation_id.to_string()),
+        ),
+    ]))
+}
+
 async fn candidate(state: &WorkerState, msg: &ExpoProofMessage) -> Option<Candidate> {
+    if let Some(p) = &msg.person {
+        return person_candidate(&msg.team_id, p);
+    }
     let item = state
         .dynamo
         .get_item()
@@ -196,6 +236,10 @@ pub async fn run(state: &WorkerState, msg: &ExpoProofMessage) {
     if proved && !msg.asked {
         return;
     }
+    // A push since has a message of its own.
+    if msg.person.as_ref().is_some_and(|p| p.head != head) {
+        return;
+    }
     let labels: Vec<String> = pr["labels"]
         .as_array()
         .into_iter()
@@ -209,7 +253,18 @@ pub async fn run(state: &WorkerState, msg: &ExpoProofMessage) {
         reader: ui::READER,
         ..Default::default()
     };
-    if let Err(why) = e.wants(&labels) {
+    if msg.person.is_some() {
+        if !e.wants_from_person(&labels) {
+            return;
+        }
+        if pr["head"]["repo"]["full_name"] != pr["base"]["repo"]["full_name"] {
+            st.why = "it comes from a fork, and the test account is only used on the \
+                      repository's own branches"
+                .into();
+            tell_person(&github, &c, &st, None).await;
+            return;
+        }
+    } else if let Err(why) = e.wants(&labels) {
         // Said on the run page and settled: a label added later asks again.
         st.why = why;
         super::ui_proof::save(state, &c.team_id, &c.run_id, &st).await;
@@ -224,18 +279,69 @@ pub async fn run(state: &WorkerState, msg: &ExpoProofMessage) {
         info!(run_id = %c.run_id, pr = c.pr, "Simulator proof: the head's checks are still running");
         if let Some(again) = wait_again(msg) {
             send(state, again, WAIT_SECS).await;
+        } else if msg.person.is_some() {
+            st.why = "the other checks were still running after an hour; add the label again \
+                      once they finish"
+                .into();
+            tell_person(&github, &c, &st, None).await;
         }
         return;
     }
     if !claim(state, &c, &head, msg.asked).await {
         return;
     }
+    if msg.person.is_some() {
+        let criteria = person_criteria(state, &c.team_id, &pr).await;
+        prove(state, &github, &c, &e, &item, criteria, &mut st, deadline).await;
+        let check = super::ui_proof::check(&github, &c.owner, &c.repo, &st, "").await;
+        tell_person(&github, &c, &st, check).await;
+        return;
+    }
     st.required = super::preview::load_access(state, &c.team_id, &repo)
         .await
         .is_some_and(|(a, _)| a.ui_proof_required);
-    prove(state, &github, &c, &e, &item, &mut st, deadline).await;
+    let criteria = super::e2e_proof::criteria_of(state, &c.team_id, &c.run_id).await;
+    prove(state, &github, &c, &e, &item, criteria, &mut st, deadline).await;
     super::ui_proof::save(state, &c.team_id, &c.run_id, &st).await;
     report(state, &github, &c, &st).await;
+}
+
+/// What a person's pull request is to show, its ticket read only when the
+/// description lists nothing.
+async fn person_criteria(
+    state: &WorkerState,
+    team_id: &str,
+    pr: &serde_json::Value,
+) -> Vec<Criterion> {
+    let s = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    let (title, body, branch) = (s(&pr["title"]), s(&pr["body"]), s(&pr["head"]["ref"]));
+    if !expo::person_criteria("", &body, None).is_empty() {
+        return expo::person_criteria(&title, &body, None);
+    }
+    let keys = super::release_notes::jira_keys(&[&title, &branch, &body]);
+    let ticket = match keys.first() {
+        Some(k) => super::release_notes::jira_ticket(state, team_id, k).await,
+        None => None,
+    };
+    expo::person_criteria(
+        &title,
+        &body,
+        ticket.as_ref().map(|(s, d)| (s.as_str(), d.as_str())),
+    )
+}
+
+/// Says on a person's pull request how the proof went, in the one comment
+/// kept there.
+async fn tell_person(github: &GitHubClient, c: &Candidate, st: &State, check: Option<u64>) {
+    let url = check
+        .map(|id| format!("https://github.com/{}/{}/runs/{id}", c.owner, c.repo))
+        .unwrap_or_default();
+    let said =
+        super::conversation::edit_own(github, &c.owner, &c.repo, c.pr, SLOT, &expo::note(st, &url))
+            .await;
+    if let Err(e) = said {
+        warn!(pr = c.pr, error = %e, "Simulator proof: could not say how it went");
+    }
 }
 
 /// Puts the proof on the pull request, and hands what fails on it back to
@@ -262,12 +368,14 @@ async fn report(state: &WorkerState, github: &GitHubClient, c: &Candidate, st: &
 }
 
 /// Fills `st` with the proof; whatever stops it is said in `st.why`.
+#[allow(clippy::too_many_arguments)]
 async fn prove(
     state: &WorkerState,
     github: &GitHubClient,
     c: &Candidate,
     e: &ExpoProof,
     item: &HashMap<String, AttributeValue>,
+    criteria: Vec<Criterion>,
     st: &mut State,
     deadline: std::time::Instant,
 ) {
@@ -299,7 +407,6 @@ async fn prove(
         return;
     }
     st.screen = true;
-    let criteria = super::e2e_proof::criteria_of(state, &c.team_id, &c.run_id).await;
     if criteria.is_empty() {
         st.why = "the ticket and the plan name no criterion a person sees to show".into();
         return;
@@ -316,9 +423,12 @@ async fn prove(
         return;
     }
     // The steps, written by the model.
-    let map = common::e2e_proof::parse_map(
-        &super::e2e_proof::design_of(state, &c.team_id, &c.run_id, &c.owner, &c.repo).await,
-    );
+    let design = if c.run_id.is_empty() {
+        String::new()
+    } else {
+        super::e2e_proof::design_of(state, &c.team_id, &c.run_id, &c.owner, &c.repo).await
+    };
+    let map = common::e2e_proof::parse_map(&design);
     let diff: String = changed
         .iter()
         .filter(|(p, _, _)| reach.visible.contains(p) || reach.screens.iter().any(|t| &t.by == p))
@@ -381,7 +491,11 @@ async fn prove(
     .with_egress(crate::agent::policy::sandbox_egress(state, &c.team_id).await);
     let key = format!(
         "{}-expo-proof-{}",
-        c.run_id,
+        if c.run_id.is_empty() {
+            format!("{}-{}-pr-{}", c.owner, c.repo, c.pr)
+        } else {
+            c.run_id.clone()
+        },
         head.get(..12).unwrap_or(&head)
     );
     let bundle = secrets.bundle();
@@ -513,7 +627,27 @@ mod tests {
         assert_eq!((m.asked, m.waited), (true, MAX_WAITS));
         assert_eq!(wait_again(&m), None);
         assert_eq!(wait_again(&ExpoProofMessage::default()), None);
+        // A push to a person's pull request waits too: nothing else looks.
+        let push = ExpoProofMessage {
+            person: Some(Default::default()),
+            ..Default::default()
+        };
+        assert!(wait_again(&push).is_some());
         assert_eq!(MAX_WAITS as i32 * WAIT_SECS, 3600);
+    }
+
+    #[test]
+    fn a_persons_pull_request_reads_as_one_with_no_run() {
+        let p = common::messages::PersonPr {
+            installation_id: 5,
+            repo: "acme/shop-app".into(),
+            pr: 7,
+            head: "abc".into(),
+        };
+        let c = person_candidate("team-1", &p).unwrap();
+        assert_eq!((c.owner.as_str(), c.repo.as_str()), ("acme", "shop-app"));
+        assert_eq!((c.pr, c.installation_id), (7, 5));
+        assert!(c.run_id.is_empty() && c.ui_proof.is_empty());
     }
 
     #[test]
