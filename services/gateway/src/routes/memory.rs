@@ -268,7 +268,7 @@ fn recall_as_a_run(
         .iter()
         .map(|(n, _)| (n.created_at, n.embedding.as_slice()))
         .collect();
-    common::memory_meta::newer_first(&ages)
+    common::memory_meta::newer_first(embedding, &ages)
         .into_iter()
         .map(|i| nodes[i].clone())
         .collect()

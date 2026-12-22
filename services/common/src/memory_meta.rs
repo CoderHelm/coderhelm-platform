@@ -12,6 +12,12 @@ pub const PINNED: &str = "pinned";
 /// replace what it corrects.
 pub const SAME_SUBJECT: f32 = 0.5;
 
+/// How close to the task a newer learning must be, as a share of the older
+/// one's closeness, to go ahead of it. Likeness alone can't tell an update
+/// from another fact in the same area, so without this a newer learning about
+/// refund amounts went ahead of the one on refund emails the task asked for.
+pub const NEARLY_AS_CLOSE: f32 = 0.85;
+
 /// Cosine similarity of two embeddings; 0 when they can't be compared.
 pub fn similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() {
@@ -28,20 +34,23 @@ pub fn similarity(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// The order recalled learnings are given in, as positions in `chosen`
-/// (created at, embedding; most relevant first).
+/// (created at, embedding; most relevant first), for a task's embedding.
 ///
 /// Which learnings are given is decided by relevance alone: with the
 /// engine's freshness bonus, any learning stored lately went ahead of an old
 /// one that answers the task, and could take its place. Age decides one
-/// thing only: of two about the same subject ([`SAME_SUBJECT`]) the newer
-/// goes first, because it may say what the older one no longer does.
+/// thing only: of two about the same subject ([`SAME_SUBJECT`]) that answer
+/// the task about as well ([`NEARLY_AS_CLOSE`]) the newer goes first, because
+/// it may say what the older one no longer does.
 /// (Where the engine knows a learning was replaced, it isn't recalled.)
-pub fn newer_first(chosen: &[(u64, &[f32])]) -> Vec<usize> {
+pub fn newer_first(task: &[f32], chosen: &[(u64, &[f32])]) -> Vec<usize> {
     let mut out: Vec<usize> = Vec::with_capacity(chosen.len());
     for (i, (at, v)) in chosen.iter().enumerate() {
         let before = out.iter().position(|&o| {
             let (older, ov) = chosen[o];
-            older < *at && similarity(ov, v) >= SAME_SUBJECT
+            older < *at
+                && similarity(ov, v) >= SAME_SUBJECT
+                && similarity(v, task) >= NEARLY_AS_CLOSE * similarity(ov, task)
         });
         match before {
             Some(p) => out.insert(p, i),
@@ -383,17 +392,20 @@ mod tests {
     #[test]
     fn a_newer_learning_goes_first_only_on_the_same_subject() {
         let (a, near_a, b) = ([1.0, 0.0], [0.8, 0.6], [0.0, 1.0]);
+        let task = [0.9, 0.3];
         // Unrelated and stored today: it stays behind the relevant old one.
-        assert_eq!(newer_first(&[(1, &a), (9, &b)]), [0, 1]);
+        assert_eq!(newer_first(&task, &[(1, &a), (9, &b)]), [0, 1]);
         // About the same thing: the newer one first, the older still given.
-        assert_eq!(newer_first(&[(1, &a), (9, &near_a)]), [1, 0]);
+        assert_eq!(newer_first(&task, &[(1, &a), (9, &near_a)]), [1, 0]);
+        // The same area, but another fact: the task is about the older one.
+        assert_eq!(newer_first(&a, &[(1, &a), (9, &near_a)]), [0, 1]);
         // Already newest first: nothing moves.
-        assert_eq!(newer_first(&[(9, &a), (1, &near_a)]), [0, 1]);
-        // It takes the older one's place and passes nobody else.
+        assert_eq!(newer_first(&task, &[(9, &a), (1, &near_a)]), [0, 1]);
+        // It takes the older one's place, not one further up.
         let c = [0.0, 0.0, 1.0];
         let (a3, n3, b3) = ([1.0, 0.0, 0.0], [0.9, 0.1, 0.0], [0.0, 1.0, 0.0]);
         assert_eq!(
-            newer_first(&[(5, &c), (1, &a3), (2, &b3), (9, &n3)]),
+            newer_first(&a3, &[(5, &c), (1, &a3), (2, &b3), (9, &n3)]),
             [0, 3, 1, 2]
         );
         assert_eq!(similarity(&a, &[1.0]), 0.0);

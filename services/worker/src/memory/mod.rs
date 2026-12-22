@@ -60,7 +60,8 @@ pub struct AgentMemory {
 /// adds up to 0.3 for a learning stored lately, where the best and the next
 /// match differ by less than 0.001, so new learnings on anything went ahead
 /// of the old one that answers the task. Age only orders learnings about the
-/// same subject (`memory_meta::newer_first`).
+/// same subject that answer the task about as well
+/// (`memory_meta::newer_first`).
 fn open_db(
     dir: &std::path::Path,
     embedder: Box<dyn mentedb_embedding::EmbeddingProvider>,
@@ -182,7 +183,7 @@ pub fn select(
             .iter()
             .map(|(n, _)| (n.created_at, n.embedding.as_slice()))
             .collect();
-        common::memory_meta::newer_first(&ages)
+        common::memory_meta::newer_first(embedding, &ages)
             .into_iter()
             .map(|i| nodes[i].clone())
             .collect()
