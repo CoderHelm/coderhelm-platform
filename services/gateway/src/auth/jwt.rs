@@ -256,6 +256,10 @@ pub const BRAIN_AUDIENCE: &str = "coderhelm-brain";
 /// `/api/plans/chat/stream`, never as a session or a brain token.
 pub const PLAN_CHAT_AUDIENCE: &str = "coderhelm-plan-chat";
 
+/// Audience of the run terminal's short-lived stream token: accepted only
+/// by `/api/runs/terminal/stream`.
+pub const TERMINAL_AUDIENCE: &str = "coderhelm-run-terminal";
+
 /// A short-lived token for `audience` carrying the member's stored role,
 /// and how the session that minted it signed in (`proof`), so the rules a
 /// session meets are checked again when the token is used.
@@ -339,7 +343,7 @@ pub fn validate_token(token: &str, secret: &str) -> Result<Claims, jsonwebtoken:
 pub const STREAM_TOKEN_HEADER: &str = "x-coderhelm-stream-token";
 
 /// The short-lived token of a stream request (`/api/plans/chat/stream`,
-/// `/api/brain/stream`): [`STREAM_TOKEN_HEADER`], else `Authorization: Bearer`
+/// `/api/brain/stream`, `/api/runs/terminal/stream`): [`STREAM_TOKEN_HEADER`], else `Authorization: Bearer`
 /// (a stream answered straight from the function URL, as CoderHelm's own
 /// deployment does). The token itself is checked by the route.
 pub fn stream_token(headers: &axum::http::HeaderMap) -> Option<&str> {

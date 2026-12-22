@@ -1565,6 +1565,7 @@ pub mod plan_sync;
 /// Plugin runs, publishing, source sync and results.
 pub mod plugins;
 mod pr;
+pub mod pr_care;
 mod pr_holder;
 pub mod pr_notify;
 pub mod pr_outcomes;
@@ -10701,6 +10702,22 @@ pub(crate) enum GaveUp {
 }
 
 impl GaveUp {
+    /// Every way the CI fix loop ends: each is in `common::endings`.
+    #[cfg(test)]
+    pub(crate) const ALL: [GaveUp; 11] = [
+        GaveUp::Budget,
+        GaveUp::Stalled,
+        GaveUp::NoChange,
+        GaveUp::NoProgress,
+        GaveUp::Held,
+        GaveUp::FixError,
+        GaveUp::RedOnBase,
+        GaveUp::UnrelatedTest,
+        GaveUp::AwaitsContent,
+        GaveUp::NeedsOutside,
+        GaveUp::NeedsPermission,
+    ];
+
     /// The ending as CoderHelm's own problem, typed: its fix count, a dead
     /// end (the same failure, fixes that change nothing) or its own fault.
     /// `None` for an ending a reason outside CoderHelm owns (the base, an
@@ -13972,7 +13989,12 @@ pub async fn load_team_instructions(
 ) -> String {
     let global = load_content(state, team_id, "INSTRUCTIONS#GLOBAL").await;
     let repo = load_content(state, team_id, &format!("INSTRUCTIONS#REPO#{owner}/{name}")).await;
-    join_team_instructions(&global, &repo)
+    let team = join_team_instructions(&global, &repo);
+    // A round on a person's pull request is told what it may not do there.
+    match crate::clients::kept::current() {
+        Some(k) => join_team_instructions(&team, &k.rules),
+        None => team,
+    }
 }
 
 fn join_team_instructions(global: &str, repo: &str) -> String {

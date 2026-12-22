@@ -44,6 +44,9 @@ pub mod model_key_seal;
 /// Non-functional checklists a plan answers when its change reaches
 /// infrastructure, performance, data, security or observability.
 pub mod nfr_check;
+/// A run's terminal: every command it runs and what it prints, live and
+/// played back (the worker writes it, the gateway serves it).
+pub mod terminal;
 /// Each acceptance criterion traced to the code, the tests and the proof.
 pub mod trace;
 
@@ -92,6 +95,8 @@ pub mod description_handoff;
 pub mod dlq;
 /// One DNS TXT lookup through the system resolver (the email check's DMARC).
 pub mod dns_txt;
+/// Every way a run ends with work left: who acts next and what a person reads.
+pub mod endings;
 pub mod file_claims;
 /// GitHub Actions filter patterns (`tags`, `branches`, `paths`), read as
 /// GitHub's cheat sheet reads them.
@@ -322,6 +327,7 @@ pub mod plan_view;
 /// Every body CoderHelm sends GitHub fits GitHub's limit.
 pub mod pr_body;
 pub mod pr_body_fit;
+pub mod pr_care;
 pub mod pr_ci;
 /// A description checked against the recorded facts, sentence by sentence.
 pub mod pr_claims;

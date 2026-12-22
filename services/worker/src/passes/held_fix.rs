@@ -54,7 +54,17 @@ pub(crate) struct HeldFix {
     /// A round ran out of time before it had a fix: what the run says
     /// instead of "found no change to make" (`ci_unrelated::rounds_said`).
     pub out_of_time: bool,
+    /// What the run's fix rounds learned, one line per pushed fix: what it
+    /// changed and what CI said after it. Kept across rounds and steps, so a
+    /// round never reads everything again or repeats a fix
+    /// ([`HeldFix::tried_brief`]).
+    pub learned: Vec<String>,
 }
+
+/// The most lines of [`HeldFix::learned`] kept: the newest.
+const MAX_LEARNED: usize = 8;
+/// Marks a [`HeldFix::learned`] line whose CI result isn't in yet.
+const CI_PENDING: &str = " CI after it: not read yet.";
 
 /// The last step's result on a held fix.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -87,10 +97,12 @@ impl HeldFix {
         let kept = if going_on {
             kept
         } else {
-            // The words stay (a fix was made and held); the work is gone.
+            // The words stay (a fix was made and held), and what the
+            // rounds learned; the work is gone.
             Self {
                 why: kept.why,
                 out_of_time: kept.out_of_time,
+                learned: kept.learned,
                 ..Self::default()
             }
         };
@@ -146,6 +158,65 @@ impl HeldFix {
         self
     }
 
+    /// A fix was pushed: what it changed, in the round's own words (its
+    /// first lines), until CI says what came of it ([`HeldFix::ci_said`]).
+    pub fn pushed(mut self, account: &str) -> Self {
+        let what = account
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let what = if what.is_empty() {
+            "a fix (no account)".to_string()
+        } else {
+            common::truncate_str(&what, 240).to_string()
+        };
+        self.learned.push(format!(
+            "Push {}: {what}.{CI_PENDING}",
+            self.learned.len() + 1
+        ));
+        let over = self.learned.len().saturating_sub(MAX_LEARNED);
+        self.learned.drain(..over);
+        self
+    }
+
+    /// CI's result after the last pushed fix, read at the next cycle.
+    pub fn ci_said(mut self, excerpt: &str) -> Self {
+        if let Some(last) = self.learned.last_mut() {
+            if let Some(i) = last.find(CI_PENDING) {
+                let said = excerpt.trim();
+                let said = if said.is_empty() {
+                    "still failing, with no readable error".to_string()
+                } else {
+                    format!("`{}`", common::truncate_str(said, 240))
+                };
+                last.replace_range(i.., &format!(" CI after it: {said}."));
+            }
+        }
+        self
+    }
+
+    /// What a round is told of the fixes before it: never to repeat one,
+    /// and that refining the same value is one approach, worth going on
+    /// with only while CI's measured result moves toward the goal.
+    pub fn tried_brief(&self) -> String {
+        if self.learned.is_empty() {
+            return String::new();
+        }
+        format!(
+            "{TRIED_START}{}\nNever push one of these again. Another value for the same number or \
+             selector is the same approach refined: worth it only while CI's measured result \
+             moves toward what the check wants; when it doesn't, name a different cause.",
+            self.learned
+                .iter()
+                .map(|l| format!("- {l}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    }
+
     /// The same failures held it as often as they may.
     pub fn stuck(&self) -> bool {
         !self.failures.is_empty() && self.same >= MAX_SAME
@@ -166,6 +237,16 @@ impl HeldFix {
 
 /// Starts [`HeldFix::brief`] inside a round's feedback.
 const HELD_START: &str = "\n\n## What held this fix\n";
+/// Starts [`HeldFix::tried_brief`] inside a round's feedback.
+const TRIED_START: &str = "\n\n## Fixes already pushed on this pull request\n";
+
+/// `feedback` with the fixes already pushed, in place of an earlier list.
+pub(crate) fn tried_first(feedback: &str, held: &HeldFix) -> String {
+    let base = feedback
+        .find(TRIED_START)
+        .map_or(feedback, |i| &feedback[..i]);
+    format!("{base}{}", held.tried_brief())
+}
 
 /// `feedback` with what holds the fix now, in place of an earlier such part.
 pub(crate) fn held_first(feedback: &str, held: &HeldFix) -> String {
@@ -227,9 +308,17 @@ pub(crate) async fn save(state: &WorkerState, team_id: &str, run_id: &str, held:
     write(state, team_id, run_id, FIELD, text).await;
 }
 
-/// The fix landed: nothing is held any more.
-pub(crate) async fn landed(state: &WorkerState, team_id: &str, run_id: &str) {
-    save(state, team_id, run_id, &HeldFix::default()).await;
+/// The fix landed: nothing is held any more. What the rounds learned
+/// stays, with this push in it (`account`: the round's own words).
+pub(crate) async fn landed(state: &WorkerState, team_id: &str, run_id: &str, account: &str) {
+    let was = load(state, team_id, run_id).await;
+    let next = HeldFix {
+        repo: was.repo.clone(),
+        learned: was.learned.clone(),
+        ..HeldFix::default()
+    }
+    .pushed(account);
+    save(state, team_id, run_id, &next).await;
 }
 
 /// The run's check steps and the trees they ran on.
@@ -303,6 +392,37 @@ mod tests {
         .ran_out()
         .begin("acme/shop", &[], "", &[], false);
         assert!(short.out_of_time);
+    }
+
+    /// What each pushed fix changed and what CI said after it is kept
+    /// across rounds and told to the next, never more than the newest few.
+    #[test]
+    fn the_rounds_keep_what_each_push_did_and_what_ci_said() {
+        let h = HeldFix::default()
+            .pushed("Darkened the hero gradient to #1d2a3a.\nContrast 4.6 by its colors.")
+            .ci_said("heading contrast 4.1 is below 4.5");
+        assert_eq!(h.learned.len(), 1);
+        assert!(h.learned[0].contains("Darkened the hero gradient"));
+        assert!(h.learned[0].contains("contrast 4.1"));
+        assert!(!h.learned[0].contains("not read yet"));
+        // A new cycle with no work going on keeps them.
+        let kept = h.clone().begin("acme/shop", &[], "", &[], false);
+        assert_eq!(kept.learned.len(), 0, "another repository starts clean");
+        let kept = HeldFix {
+            repo: "acme/shop".into(),
+            ..h
+        }
+        .begin("acme/shop", &[], "", &[], false);
+        assert_eq!(kept.learned.len(), 1);
+        let brief = tried_first("Fix CI.", &kept);
+        assert!(brief.contains("Never push one of these again"), "{brief}");
+        assert_eq!(tried_first(&brief, &kept).matches(TRIED_START).count(), 1);
+        let mut many = HeldFix::default();
+        for i in 0..12 {
+            many = many.pushed(&format!("fix {i}"));
+        }
+        assert_eq!(many.learned.len(), MAX_LEARNED);
+        assert!(many.learned.last().unwrap().contains("fix 11"));
     }
 
     #[test]

@@ -27,6 +27,8 @@ pub fn cmd(dir: Option<&Path>) -> Command {
     for kv in SAFE_CONFIG {
         args.extend(["-c".into(), kv.to_string()]);
     }
+    #[cfg(test)]
+    args.extend(stand_in::args());
     // In a run's copy, git's folders come from the runner's own record.
     let mut c = match dir.filter(|d| copies::in_work(d)) {
         Some(d) => {
@@ -71,6 +73,33 @@ pub fn cmd(dir: Option<&Path>) -> Command {
         .env_remove("GIT_PROXY_COMMAND")
         .stdin(Stdio::null());
     c
+}
+
+/// Tests of a whole round keep GitHub's side of it on disk: for this
+/// thread, a repository's address there leads to a folder.
+#[cfg(test)]
+pub(crate) mod stand_in {
+    use std::cell::RefCell;
+
+    thread_local!(static AT: RefCell<Option<(String, String)>> = const { RefCell::new(None) });
+
+    pub fn set(url: &str, dir: &std::path::Path) {
+        let dir = format!("file://{}", dir.display());
+        AT.with(|a| *a.borrow_mut() = Some((url.to_string(), dir)));
+    }
+
+    pub fn args() -> Vec<String> {
+        let at = AT.with(|a| a.borrow().clone());
+        let Some((url, dir)) = at else {
+            return Vec::new();
+        };
+        vec![
+            "-c".into(),
+            format!("url.{dir}.insteadOf={url}"),
+            "-c".into(),
+            "protocol.file.allow=always".into(),
+        ]
+    }
 }
 
 /// The argument list of [`cmd`] (for tests and logs).
@@ -182,7 +211,7 @@ impl Askpass {
         })
     }
 
-    fn apply(&self, c: &mut Command) {
+    pub(crate) fn apply(&self, c: &mut Command) {
         c.env("GIT_ASKPASS", &self.script)
             .env("CODERHELM_GIT_USER", &self.username)
             .env("CODERHELM_GIT_TOKEN", &self.token);

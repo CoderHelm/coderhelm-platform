@@ -320,7 +320,8 @@ pub fn serve_local(
 
 /// Everything a review needs from the round.
 pub struct ReviewCtx<'a> {
-    pub claude: &'a Path,
+    /// The program and its first arguments (`claude::program`).
+    pub claude: &'a [PathBuf],
     pub runner_bin: &'a Path,
     pub run_id: &'a str,
     pub worktree: &'a Path,
@@ -346,8 +347,10 @@ fn session(
     minutes: u64,
     on_line: &mut dyn FnMut(&str),
 ) -> Option<(stream::Parser, bool)> {
-    let mut cmd = Command::new(rc.claude);
-    cmd.args(args)
+    let (program, first) = rc.claude.split_first()?;
+    let mut cmd = Command::new(program);
+    cmd.args(first)
+        .args(args)
         .current_dir(rc.worktree)
         .env_clear()
         .envs(rc.env.clone())

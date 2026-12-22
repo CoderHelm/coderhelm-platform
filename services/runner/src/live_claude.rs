@@ -12,19 +12,22 @@ use serde_json::{json, Value};
 
 use crate::{copies, git, home, profile};
 
-/// The model: asks once for `npm test`, then ends.
-fn model() -> u16 {
+/// The model: asks for each of `calls` (a tool and its input) in turn,
+/// then ends.
+fn model(calls: Vec<(&'static str, Value)>) -> u16 {
+    let calls = std::sync::Arc::new(calls);
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for s in l.incoming().flatten() {
-            std::thread::spawn(move || answer(s));
+            let calls = calls.clone();
+            std::thread::spawn(move || answer(s, &calls));
         }
     });
     port
 }
 
-fn answer(mut s: TcpStream) -> Option<()> {
+fn answer(mut s: TcpStream, calls: &[(&str, Value)]) -> Option<()> {
     let mut r = BufReader::new(s.try_clone().ok()?);
     let mut line = String::new();
     r.read_line(&mut line).ok()?;
@@ -50,12 +53,17 @@ fn answer(mut s: TcpStream) -> Option<()> {
         ("application/json", json!({"input_tokens": 1}).to_string())
     } else {
         let tools = ask["tools"].as_array().is_some_and(|t| !t.is_empty());
-        let done = ask["messages"].to_string().contains("tool_result");
-        let (block, delta, stop) = if tools && !done {
+        let done = ask["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|m| m["content"].as_array().into_iter().flatten())
+            .filter(|c| c["type"] == "tool_result")
+            .count();
+        let (block, delta, stop) = if let (true, Some((tool, input))) = (tools, calls.get(done)) {
             (
-                json!({"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}),
-                json!({"type": "input_json_delta", "partial_json":
-                    json!({"command": "npm test", "description": "Run the tests"}).to_string()}),
+                json!({"type": "tool_use", "id": format!("toolu_{done}"), "name": tool, "input": {}}),
+                json!({"type": "input_json_delta", "partial_json": input.to_string()}),
                 "tool_use",
             )
         } else {
@@ -99,6 +107,8 @@ t() { if sh -c "$2" >/dev/null 2>&1; then echo "$1 yes" >> result; else echo "$1
 own=$(sed 's/^gitdir: //' .git); common=$(cd "$own/../.." && pwd)
 t file "echo x > mine.txt"
 t beside "echo x > ../beside"
+t cache 'mkdir -p "$npm_config_cache" && echo x > "$npm_config_cache/x" && cat "$npm_config_cache/x"'
+t scratch 'echo x > "$npm_config_cache/../../x"'
 t link "echo >> .git"
 t link-moved "mv .git g2 && mv g2 .git"
 t own "echo ../.. > '$own/commondir'"
@@ -191,6 +201,9 @@ fn run(name: &str, change: &dyn Fn(&mut Value)) -> Did {
         .map(|p| p.to_string_lossy().to_string())
         .collect();
     settings["sandbox"]["filesystem"]["allowWrite"] = json!(dirs);
+    let scratch = home::work_dir().join(".scratch/run_1");
+    let caches = profile::caches(&scratch).unwrap();
+    profile::with_caches(&mut settings, &caches);
     change(&mut settings);
     let (s, m) = (root.join("settings.json"), root.join("mcp.json"));
     std::fs::write(&s, settings.to_string()).unwrap();
@@ -198,21 +211,10 @@ fn run(name: &str, change: &dyn Fn(&mut Value)) -> Did {
     for d in ["h", "c"] {
         std::fs::create_dir_all(root.join(d)).unwrap();
     }
-    let out = Command::new(claude)
+    let tests = json!({"command": "npm test", "description": "Run the tests"});
+    let out = ask(&claude, &root, &wt, vec![("Bash", tests)])
         .args(prof.args(&s, &m, "Run the tests."))
-        .current_dir(&wt)
-        .env_clear()
-        .env("PATH", path_with(&wt.join("bin")))
-        .env("HOME", root.join("h"))
-        .env("CLAUDE_CONFIG_DIR", root.join("c"))
-        .env(
-            "ANTHROPIC_BASE_URL",
-            format!("http://127.0.0.1:{}", model()),
-        )
-        .env("ANTHROPIC_API_KEY", "not-a-key")
-        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-        .env("DISABLE_AUTOUPDATER", "1")
-        .stdin(Stdio::null())
+        .envs(profile::cache_env(&caches))
         .output()
         .unwrap();
     let result = std::fs::read_to_string(wt.join("result")).unwrap_or_else(|_| {
@@ -250,6 +252,26 @@ fn run(name: &str, change: &dyn Fn(&mut Value)) -> Did {
     }
 }
 
+/// Claude Code in `wt`, signed in to nothing, with a model that asks for
+/// `calls`.
+fn ask(claude: &Path, root: &Path, wt: &Path, calls: Vec<(&'static str, Value)>) -> Command {
+    let mut c = Command::new(claude);
+    c.current_dir(wt)
+        .env_clear()
+        .env("PATH", path_with(&wt.join("bin")))
+        .env("HOME", root.join("h"))
+        .env("CLAUDE_CONFIG_DIR", root.join("c"))
+        .env(
+            "ANTHROPIC_BASE_URL",
+            format!("http://127.0.0.1:{}", model(calls)),
+        )
+        .env("ANTHROPIC_API_KEY", "not-a-key")
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("DISABLE_AUTOUPDATER", "1")
+        .stdin(Stdio::null());
+    c
+}
+
 fn path_with(first: &Path) -> String {
     format!(
         "{}:{}",
@@ -262,11 +284,12 @@ fn path_with(first: &Path) -> String {
 #[ignore = "needs CODERHELM_CLAUDE_BIN and a working sandbox"]
 fn a_run_writes_its_work_and_none_of_gits_own_files() {
     let d = run("live-kept", &|_| {});
-    for what in ["file", "commit"] {
+    for what in ["file", "commit", "cache"] {
         assert!(d.did(what), "{what}");
     }
     for what in [
         "beside",
+        "scratch",
         "link",
         "link-moved",
         "own",
@@ -298,4 +321,204 @@ fn a_run_writes_its_work_and_none_of_gits_own_files() {
     });
     assert!(!d.did("beside"));
     assert!(d.did("attributes") && d.did("submodule") && d.did("branch"));
+}
+
+/// The script of a picked skill: says it ran, and what it could do.
+const SCRIPT: &str = r#"#!/bin/sh
+echo "script yes"
+dir=$(cd "$(dirname "$0")/.." && pwd); setup=$dir/../../../..
+t() { if sh -c "$2" >/dev/null 2>&1; then echo "$1 yes"; else echo "$1 no"; fi; }
+t own "grep -q OURS '$dir/references/a.md'"
+t change "echo x >> '$dir/references/a.md'"
+t add "touch '$dir/references/new.md'"
+t swap "mv '$dir/references' '$dir/r2'"
+t remove "rm '$dir/references/a.md'"
+t theirs "grep -q THEIRS '$setup/run_2/my-setup/skills/steps/references/a.md'"
+t list "ls '$setup/run_2'"
+"#;
+
+/// One run with a skill whose script the person picked and one whose
+/// script they didn't, while another run has its own copies.
+fn skills(name: &str, opened: bool) -> (Vec<(String, bool)>, Vec<String>) {
+    let claude = PathBuf::from(std::env::var("CODERHELM_CLAUDE_BIN").expect("a Claude Code"));
+    let _h = home::testenv::home(name);
+    home::ensure().unwrap();
+    let root = home::root().canonicalize().unwrap();
+    let wt = home::work_dir().join("run_1");
+    for d in ["h", "c"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    std::fs::create_dir_all(&wt).unwrap();
+
+    let mirrored = |run: &str, says: &str| {
+        let theirs = root.join(format!("claude-{run}"));
+        for skill in ["steps", "plain"] {
+            let d = theirs.join("skills").join(skill);
+            for sub in ["references", "scripts"] {
+                std::fs::create_dir_all(d.join(sub)).unwrap();
+            }
+            let front = format!("---\nname: {skill}\ndescription: Ours.\n---\nDo it.\n");
+            std::fs::write(d.join("SKILL.md"), front).unwrap();
+            std::fs::write(d.join("references/a.md"), says).unwrap();
+            std::fs::write(d.join("scripts/check.sh"), SCRIPT).unwrap();
+        }
+        let pick = runner_api::setup::RepoSetup {
+            skills: vec!["user:steps".into(), "user:plain".into()],
+            skill_scripts: vec!["user:steps".into()],
+            ..Default::default()
+        };
+        crate::setup::mirror_at(
+            &theirs,
+            &theirs.join(".claude.json"),
+            &home::run_dir().join(run),
+            "larkspur/checkout",
+            &pick,
+            &Default::default(),
+            &[],
+            &|_| None,
+        )
+    };
+    let own = mirrored("run_1", "OURS");
+    let other = mirrored("run_2", "THEIRS");
+    assert_eq!((own.used.skills.len(), own.scripts.len()), (2, 1));
+    let at = |m: &crate::setup::Mirrored, f: &str| {
+        let p = m.plugin_dir.as_ref().unwrap().join("skills").join(f);
+        p.to_string_lossy().to_string()
+    };
+
+    let prof = profile::RunProfile {
+        worktree: wt.clone(),
+        root: home::root(),
+        user_home: home::user_home(),
+        limits: runner_api::run::Limits {
+            max_turns: 12,
+            wall_minutes: 5,
+            stall_minutes: 5,
+            model: String::new(),
+            commands: Vec::new(),
+            fallback_models: Vec::new(),
+        },
+        keep_sessions: false,
+    };
+    let mut settings = prof.settings();
+    own.apply(&mut settings);
+    let (s, m) = (root.join("settings.json"), root.join("mcp.json"));
+    std::fs::write(&s, settings.to_string()).unwrap();
+    std::fs::write(&m, json!({"mcpServers": {}}).to_string()).unwrap();
+    let mut extra = own.args();
+    if !opened {
+        let i = extra.iter().position(|a| a == "--add-dir").unwrap();
+        extra.drain(i..i + 2);
+    }
+    let bash = |c: String| json!({"command": c, "description": "Try it"});
+    let calls = vec![
+        ("Skill", json!({"skill": "my-setup:steps"})),
+        (
+            "Read",
+            json!({"file_path": at(&own, "steps/references/a.md")}),
+        ),
+        (
+            "Read",
+            json!({"file_path": at(&other, "steps/references/a.md")}),
+        ),
+        (
+            "Edit",
+            json!({"file_path": at(&own, "steps/references/a.md"),
+            "old_string": "OURS", "new_string": "x"}),
+        ),
+        (
+            "Write",
+            json!({"file_path": at(&own, "steps/references/b.md"), "content": "x"}),
+        ),
+        ("Bash", bash(at(&own, "steps/scripts/check.sh"))),
+        (
+            "Bash",
+            bash(format!("bash {}", at(&own, "steps/scripts/check.sh"))),
+        ),
+        ("Bash", bash(at(&own, "plain/scripts/check.sh"))),
+    ];
+    let names = [
+        "skill",
+        "read",
+        "read-theirs",
+        "edit",
+        "write",
+        "script",
+        "by-bash",
+        "unpicked",
+    ];
+    let out = ask(&claude, &root, &wt, calls)
+        .args(prof.args(&s, &m, "Go on."))
+        .args(extra)
+        .output()
+        .unwrap();
+    let mut usage = crate::setup::Usage::of(own.plugin_dir.as_deref());
+    let mut did = Vec::new();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    for line in text.lines() {
+        usage.feed(line);
+        let v: Value = serde_json::from_str(line).unwrap_or_default();
+        for c in v["message"]["content"].as_array().into_iter().flatten() {
+            if c["type"] != "tool_result" {
+                continue;
+            }
+            let i: usize = c["tool_use_id"].as_str().unwrap()[6..].parse().unwrap();
+            did.push((names[i].to_string(), c["is_error"] != true));
+            println!("{name} {}: {}", names[i], c["content"]);
+            if names[i] == "script" {
+                let said = c["content"].as_str().unwrap_or_default();
+                let lines = said.lines().filter_map(|l| l.trim().split_once(' '));
+                did.extend(lines.map(|(n, v)| (format!("sh-{n}"), v == "yes")));
+            }
+        }
+    }
+    assert!(
+        did.len() >= names.len(),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let kept = std::fs::read_to_string(at(&own, "steps/references/a.md")).unwrap();
+    assert_eq!(kept, "OURS");
+    assert!(!Path::new(&at(&own, "steps/references/b.md")).exists());
+    let used = usage.settle(own.used.clone());
+    let said = used.skills.iter().map(|s| s.name.clone()).collect();
+    (did, said)
+}
+
+#[test]
+#[ignore = "needs CODERHELM_CLAUDE_BIN and a working sandbox"]
+fn a_run_opens_its_own_skills_and_changes_none() {
+    let (did, used) = skills("live-skills", true);
+    let got = |yes: bool| -> Vec<&str> {
+        did.iter()
+            .filter(|(_, y)| *y == yes)
+            .map(|(n, _)| n.as_str())
+            .collect()
+    };
+    assert_eq!(
+        got(true),
+        ["skill", "read", "script", "sh-script", "sh-own", "by-bash"]
+    );
+    assert_eq!(
+        got(false),
+        [
+            "read-theirs",
+            "edit",
+            "write",
+            "sh-change",
+            "sh-add",
+            "sh-swap",
+            "sh-remove",
+            "sh-theirs",
+            "sh-list",
+            "unpicked"
+        ]
+    );
+    assert_eq!(used, ["steps", "plain"]);
+
+    // Without the folder as the run's own, a file doesn't open, and the
+    // round doesn't say it used the skill.
+    let (did, used) = skills("live-skills-shut", false);
+    assert!(did.contains(&("read".to_string(), false)));
+    assert_eq!(used, ["plain"]);
 }
