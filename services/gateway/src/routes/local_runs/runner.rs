@@ -34,7 +34,7 @@ use runner_api::{ErrorBody, ErrorCode};
 use serde_json::json;
 use tracing::{info, warn};
 
-use super::{fail, now, ok, rfc, tables, token, unavailable, Shared};
+use super::{fail, now, ok, rfc, signin, tables, token, unavailable, Shared};
 use crate::models::Claims;
 use crate::AppState;
 
@@ -76,12 +76,13 @@ pub async fn caller(state: &AppState, headers: &HeaderMap) -> Result<Caller, Res
     let t = tables(state);
     let device = match t.device(&c.team_id, &c.device).await {
         Ok(Some(d)) => d,
-        Ok(None) => return Err(revoked()),
+        Ok(None) => return Err(revoked("")),
         Err(e) => return Err(unavailable("Runner device not read", e)),
     };
     if !device.active() || device.person_id != c.sub {
-        return Err(revoked());
+        return Err(revoked(&device.removed_reason));
     }
+    in_use(&t, &device, &c.refresh).await?;
     // The member record and the session checks of the consent: removed
     // from the team, sessions ended since, an SSO cut-off or an unlinked
     // Okta or Microsoft identity all end the machine.
@@ -94,6 +95,41 @@ pub async fn caller(state: &AppState, headers: &HeaderMap) -> Result<Caller, Res
     }
 }
 
+/// Note the first use of the current refresh token, before the call is
+/// answered, and refuse the access token of one that never arrived and was
+/// given out again (`signin`).
+async fn in_use(t: &Tables, d: &Device, mark: &str) -> Result<(), Response> {
+    let lost = || {
+        fail(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::Unauthorized,
+            "The token isn't valid any more.",
+        )
+    };
+    if signin::never_arrived(d, mark) {
+        return Err(lost());
+    }
+    if !signin::first_use(d, mark) {
+        return Ok(());
+    }
+    match t
+        .refresh_in_use(&d.team_id, &d.device_id, &d.refresh_hash, mark)
+        .await
+    {
+        Ok(Write::Done) => Ok(()),
+        // Replaced since it was read: by its own next refresh, or because
+        // its answer seemed lost.
+        Ok(Write::Refused) => match t.device(&d.team_id, &d.device_id).await {
+            Ok(Some(d)) if !d.active() => Err(revoked(&d.removed_reason)),
+            Ok(Some(d)) if signin::never_arrived(&d, mark) => Err(lost()),
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(revoked("")),
+            Err(e) => Err(unavailable("Runner device not read", e)),
+        },
+        Err(e) => Err(unavailable("Refresh token's first use not noted", e)),
+    }
+}
+
 fn member_gone() -> Response {
     fail(
         StatusCode::FORBIDDEN,
@@ -102,11 +138,31 @@ fn member_gone() -> Response {
     )
 }
 
-fn revoked() -> Response {
+/// `why`: the device's `removed_reason`. A removal nobody asked for says so.
+fn revoked(why: &str) -> Response {
+    let body = if why == runner_api::REFRESH_REUSED {
+        ErrorBody {
+            reason: runner_api::REFRESH_REUSED.into(),
+            ..ErrorBody::new(
+                ErrorCode::DeviceRevoked,
+                "CoderHelm disconnected this machine: an old copy of its sign-in was used again.",
+            )
+        }
+    } else {
+        ErrorBody::new(
+            ErrorCode::DeviceRevoked,
+            "This machine was removed. CoderHelm's copies on it are deleted now.",
+        )
+    };
+    axum::response::IntoResponse::into_response((StatusCode::UNAUTHORIZED, Json(body)))
+}
+
+/// Another refresh came first: nothing is given out and nothing removed.
+fn being_refreshed() -> Response {
     fail(
-        StatusCode::UNAUTHORIZED,
-        ErrorCode::DeviceRevoked,
-        "This machine was removed. CoderHelm's copies on it are deleted now.",
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::Unavailable,
+        "Another command on this machine is signing in. Try again in a minute.",
     )
 }
 
@@ -341,9 +397,10 @@ pub async fn enrol_token(State(state): State<Shared>, Json(req): Json<EnrolToken
         }
     }
     // Hand out the tokens once.
-    let refresh = token::secret(token::REFRESH_PREFIX);
+    let device_id = ulid::Ulid::new().to_string();
+    let refresh = token::refresh_for(&device_id, &state.secrets.jwt_secret);
     let device = Device {
-        device_id: ulid::Ulid::new().to_string(),
+        device_id,
         team_id: e.team_id.clone(),
         person_id: e.person_id.clone(),
         person_name: e.person_name.clone(),
@@ -387,6 +444,7 @@ pub async fn enrol_token(State(state): State<Shared>, Json(req): Json<EnrolToken
             &e.person_id,
             &e.team_id,
             &device.device_id,
+            &device.refresh_hash,
             &state.secrets.jwt_secret,
             t_now as u64,
         ),
@@ -401,31 +459,70 @@ pub async fn enrol_token(State(state): State<Shared>, Json(req): Json<EnrolToken
 }
 
 /// A new access token, and a new refresh token in place of the one given.
-/// A refresh token used twice removes the machine.
+/// One already replaced is refused, and removes the machine when it can only
+/// be a copy; an unknown one is only refused. The rule is in `signin.rs`.
 #[utoipa::path(post, path = "/api/runner/token/refresh", tag = "Runner", request_body = Refresh,
     responses((status = 200, body = Tokens), (status = 401, body = ErrorBody)))]
 pub async fn refresh(State(state): State<Shared>, Json(req): Json<Refresh>) -> Response {
     let t = tables(&state);
     let team = match t.device_team(&req.device_id).await {
         Ok(Some(t)) => t,
-        Ok(None) => return revoked(),
+        Ok(None) => return revoked(""),
         Err(e) => return unavailable("Runner device not read", e),
     };
     let d = match t.device(&team, &req.device_id).await {
         Ok(Some(d)) if d.active() => d,
-        Ok(_) => return revoked(),
+        Ok(d) => return revoked(&d.unwrap_or_default().removed_reason),
         Err(e) => return unavailable("Runner device not read", e),
     };
     let given = token::hash(&req.refresh_token);
-    use subtle::ConstantTimeEq;
-    let current = bool::from(given.as_bytes().ct_eq(d.refresh_hash.as_bytes()));
     let t_now = now();
-    if !current {
-        // A replaced token used again: someone else has a copy.
-        remove_device(&state, &d, "refresh_reused", "system").await;
-        return revoked();
-    }
-    if d.refresh_until < t_now {
+    let signed = token::given_to(&req.refresh_token, &d.device_id, &state.secrets.jwt_secret);
+    let until = match signin::judge(&d, &given, signed, t_now) {
+        signin::Given::Good { until } => until,
+        signin::Given::JustReplaced => {
+            info!(device = %d.device_id, "Two refreshes at once: the second was refused");
+            return being_refreshed();
+        }
+        signin::Given::Unknown => {
+            // Counted per machine and only for tokens like this one, so the
+            // machine's own refreshes are never held up.
+            if crate::middleware::rate_limit::allow_shared(
+                &state,
+                "runner_unknown_token",
+                &d.device_id,
+                20,
+                3600,
+            )
+            .await
+            .is_err()
+            {
+                return fail(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    ErrorCode::RateLimited,
+                    "Too many tries with a sign-in CoderHelm doesn't know. Wait an hour.",
+                );
+            }
+            warn!(device = %d.device_id, "A refresh token that isn't known to be this machine's was refused");
+            return fail(
+                StatusCode::UNAUTHORIZED,
+                ErrorCode::Unauthorized,
+                "CoderHelm doesn't know this sign-in. Connect the machine again: coderhelm setup",
+            );
+        }
+        signin::Given::LostTwice => {
+            return fail(
+                StatusCode::UNAUTHORIZED,
+                ErrorCode::Unauthorized,
+                "This machine's sign-in was renewed, but it never got the new one. Connect it again: coderhelm setup",
+            )
+        }
+        signin::Given::Reused => {
+            remove_device(&state, &d, runner_api::REFRESH_REUSED, "system").await;
+            return revoked(runner_api::REFRESH_REUSED);
+        }
+    };
+    if until < t_now {
         return fail(
             StatusCode::UNAUTHORIZED,
             ErrorCode::Unauthorized,
@@ -440,20 +537,43 @@ pub async fn refresh(State(state): State<Shared>, Json(req): Json<Refresh>) -> R
         }
         Err(r) => return r,
     }
-    let next = token::secret(token::REFRESH_PREFIX);
+    let next = token::refresh_for(&d.device_id, &state.secrets.jwt_secret);
+    let next_hash = token::hash(&next);
+    let lost_answer = given != d.refresh_hash;
     match t
         .rotate_refresh(
             &team,
             &d.device_id,
-            &given,
-            &token::hash(&next),
+            &d.refresh_hash,
+            &next_hash,
             t_now + runner_api::enrol::REFRESH_DAYS * 86_400,
+            &signin::replaced(&d, &given, &next_hash, until, t_now),
+            lost_answer,
         )
         .await
     {
         Ok(Write::Done) => {}
-        Ok(Write::Refused) => return revoked(),
+        // Another refresh, or a removal, came between: the machine's next
+        // try reads which.
+        Ok(Write::Refused) => return being_refreshed(),
         Err(e) => return unavailable("Refresh token not rotated", e),
+    }
+    if lost_answer {
+        t.audit(
+            &team,
+            &format!("runner:{}", d.device_id),
+            action::RUNNER_SIGNIN_RENEWED,
+            "",
+            &format!("{} (its last answer never arrived)", d.machine_name),
+        )
+        .await;
+        common::local_runs::send::signin_renewed(
+            &super::dash::send_ctx(&state),
+            &team,
+            &d.person_id,
+            &d.device_id,
+        )
+        .await;
     }
     let team_name = String::new();
     ok(Tokens {
@@ -461,6 +581,7 @@ pub async fn refresh(State(state): State<Shared>, Json(req): Json<Refresh>) -> R
             &d.person_id,
             &team,
             &d.device_id,
+            &next_hash,
             &state.secrets.jwt_secret,
             t_now as u64,
         ),
@@ -1067,7 +1188,9 @@ pub async fn poll(
         .beat(&c.device.team_id, &c.device.device_id, &beat, now())
         .await
     {
-        return revoked();
+        // Removed since the call was checked: say why, as any call does.
+        let d = t.device(&c.device.team_id, &c.device.device_id).await;
+        return revoked(&d.ok().flatten().unwrap_or_default().removed_reason);
     }
     let team = match super::team(&state, &c.device.team_id).await {
         Ok(t) => t,
