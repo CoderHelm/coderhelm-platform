@@ -333,6 +333,28 @@ test("the sandbox build role has no S3 access: builds use the URLs the worker si
   assert.ok(!spec.includes("aws s3 cp"), spec);
 });
 
+test("no build project of the hosted deployment keeps a cache between builds", () => {
+  const caches = (t: Record<string, Template>) =>
+    Object.values(t).flatMap((tpl) =>
+      Object.values(tpl.findResources("AWS::CodeBuild::Project")).map((p: any) => ({
+        name: JSON.stringify(p.Properties.Name),
+        cache: p.Properties.Cache?.Type ?? "NO_CACHE",
+        kept: /\\?"cache\\?":/.test(JSON.stringify(p.Properties.Source.BuildSpec ?? "")),
+      })),
+    );
+  const hosted = loadConfigFile(path.join(INFRA, "config", "hosted.prod.json"), { CDK_DEFAULT_ACCOUNT: "654654210434" });
+  const all = caches(synth(hosted, zoneContext("654654210434", "us-east-1", "coderhelm.com")));
+  assert.ok(all.some((p) => p.name.includes("-sandbox")), "the sandbox project is checked");
+  for (const p of all) {
+    assert.equal(p.cache, "NO_CACHE", `${p.name} keeps a cache its next build reads`);
+    assert.equal(p.kept, false, `${p.name}'s buildspec names cache paths`);
+  }
+  // An install one company runs keeps its downloads; this also proves the
+  // check above sees a cache when there is one.
+  const own = caches(synth(selfHost())).find((p) => p.name.includes("-sandbox"));
+  assert.deepEqual([own?.cache, own?.kept], ["LOCAL", true]);
+});
+
 test("a dashboard build is uploaded with the runtime config", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "chdash-"));
   fs.writeFileSync(path.join(dir, "index.html"), "<html></html>");

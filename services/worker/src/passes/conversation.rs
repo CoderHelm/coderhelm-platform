@@ -71,6 +71,11 @@ fn remember(key: &str, id: &str, meta: &Meta) {
     }
 }
 
+/// The key a read thread is kept under: its installation and its place.
+fn installation_key(installation: u64, thread: &str) -> String {
+    format!("{installation}#{thread}")
+}
+
 /// An issue or pull request conversation, through the installation's
 /// client.
 pub struct GithubThread<'a> {
@@ -80,6 +85,12 @@ pub struct GithubThread<'a> {
     pub number: u64,
 }
 
+impl GithubThread<'_> {
+    fn cache_key(&self) -> String {
+        installation_key(self.gh.installation_id(), &self.place().key())
+    }
+}
+
 #[async_trait::async_trait]
 impl Channel for GithubThread<'_> {
     fn place(&self) -> Place {
@@ -87,7 +98,7 @@ impl Channel for GithubThread<'_> {
     }
 
     async fn read(&self) -> Result<View, String> {
-        let key = self.place().key();
+        let key = self.cache_key();
         if let Some(v) = cached(&key) {
             return Ok(v);
         }
@@ -113,7 +124,7 @@ impl Channel for GithubThread<'_> {
             .await
             .map_err(|e| e.to_string())?;
         let id = v["id"].as_u64().map(|n| n.to_string()).unwrap_or_default();
-        remember(&self.place().key(), &id, meta);
+        remember(&self.cache_key(), &id, meta);
         Ok(id)
     }
 
@@ -141,7 +152,7 @@ impl Channel for GithubThread<'_> {
                 .await
                 .map_err(|e| e.to_string())?;
             let id = v["id"].as_u64().map(|n| n.to_string()).unwrap_or_default();
-            remember(&self.place().key(), &id, meta);
+            remember(&self.cache_key(), &id, meta);
             return Ok(id);
         }
         self.create(body, meta).await
@@ -158,7 +169,7 @@ impl Channel for GithubThread<'_> {
             )
             .await
             .map_err(|e| e.to_string())?;
-        remember(&self.place().key(), id, meta);
+        remember(&self.cache_key(), id, meta);
         Ok(id.to_string())
     }
 
@@ -587,7 +598,10 @@ static REVIEW_COMMENTS: LazyLock<Mutex<HashMap<String, ReadAt>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 async fn review_comments(gh: &GitHubClient, owner: &str, repo: &str, pr: u64) -> Vec<Value> {
-    let key = format!("{owner}/{repo}#{pr}").to_ascii_lowercase();
+    let key = installation_key(
+        gh.installation_id(),
+        &format!("{owner}/{repo}#{pr}").to_ascii_lowercase(),
+    );
     if let Some(v) = REVIEW_COMMENTS.lock().ok().and_then(|c| {
         c.get(&key)
             .filter(|(at, _)| at.elapsed().as_secs() < CACHE_SECS)
@@ -1099,6 +1113,20 @@ mod scan {
 
 #[cfg(test)]
 mod tests {
+    /// A read thread is kept per installation.
+    #[test]
+    fn a_thread_read_is_kept_per_installation() {
+        let thread = super::Place::github("fernway", "shop", 987_654).key();
+        let (one, other) = (
+            super::installation_key(1, &thread),
+            super::installation_key(2, &thread),
+        );
+        super::cache(&one, super::View::default());
+        assert!(super::cached(&one).is_some());
+        assert!(super::cached(&other).is_none());
+        assert!(super::cached(&thread).is_none());
+    }
+
     /// GitHub's shapes, read for superseding: a person's review and a
     /// person's thread are never CoderHelm's, whatever they say.
     #[test]
