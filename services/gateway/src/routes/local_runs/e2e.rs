@@ -3911,6 +3911,110 @@ async fn label_cancel_retry_keeps_the_assignee_and_offers_the_plan_to_her_mac() 
     );
 }
 
+/// The run the old Start over left behind: its record kept no route at
+/// all. Start over on it by Priya, with Jira unreadable, takes the newest
+/// earlier run of the ticket that kept who it was assigned to, and the run
+/// is hers and offered to her ready Mac. When Jira answers, its assignee
+/// now decides; when Jira says nobody, nobody's Mac takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_over_on_a_run_that_kept_no_route_still_reaches_her_mac() {
+    use aws_sdk_dynamodb::types::AttributeValue as A;
+    require_runner();
+    let w = World::unrouted("start_over_no_route", "run_no_route_1").await;
+    w.setup().await;
+    w.link_jira(USER, "code", USER, "Priya Raman");
+    let t = w.jira_label_event(TICKET, "Priya Raman").await;
+    let base = |run: &str, status: &str| -> Vec<(&'static str, Value)> {
+        vec![
+            ("team_id", json!(TEAM)),
+            ("run_id", json!(run)),
+            ("status", json!(status)),
+            ("ticket_source", json!("jira")),
+            ("ticket_id", json!(TICKET)),
+            ("title", json!(t.title)),
+            ("ticket_body", json!(t.body)),
+            ("repo", json!(REPO)),
+            ("installation_id", json!(INSTALLATION)),
+        ]
+    };
+    // The label's run kept its route; the run after it (started by the old
+    // Start over) kept none, and was cancelled. Seeded as the stand-in's own
+    // items (fixtures, not run starts).
+    let mut first = base("run_no_route_1", "cancelled");
+    first.extend(
+        common::local_runs::route::carried_fields(&t)
+            .into_iter()
+            .map(|(k, v)| (k, json!(v))),
+    );
+    w.f.store.put("runs", &first);
+    w.f.store.put("runs", &base("run_no_route_2", "cancelled"));
+
+    let before = w.f.store.sent().len();
+    let r = crate::routes::api::reset_and_rerun(
+        State(w.state.clone()),
+        axum::Extension(w.priya()),
+        axum::extract::Path("run_no_route_2".to_string()),
+    )
+    .await;
+    assert!(r.is_ok(), "the retry was taken: {:?}", r.err());
+    let retried = w.queued_ticket(before);
+    assert_eq!(
+        (
+            retried.assignee_id.as_deref(),
+            retried.route_override.as_deref()
+        ),
+        (Some(USER), Some("local")),
+        "the earlier run's assignee, and her own start is her Mac"
+    );
+    let d = w.hand_off(&retried).await;
+    assert_eq!(
+        (d.executor, d.reason),
+        (Executor::Local, RouteReason::OverrideLocal),
+        "{d:?}"
+    );
+    let settings = w.tables().settings_of(TEAM, USER).await.unwrap_or_default();
+    assert!(settings.plan_here, "the plan is offered to her Mac");
+
+    // Jira answers: its assignee now decides, whatever the record kept.
+    let empty: std::collections::HashMap<String, A> = Default::default();
+    let mut m = common::messages::TicketMessage {
+        team_id: TEAM.into(),
+        source: common::messages::TicketSource::Jira,
+        ticket_id: TICKET.into(),
+        ..Default::default()
+    };
+    crate::routes::local_runs::route_with_jira(
+        &w.state,
+        USER,
+        &mut m,
+        &empty,
+        Some(PRIYA_JIRA.into()),
+    )
+    .await;
+    assert_eq!(
+        (m.assignee_id.as_deref(), m.route_override.as_deref()),
+        (Some(USER), Some("local"))
+    );
+    // Jira says nobody: nobody's Mac, and the plan step says why
+    // (`plan_here::no_assignee`).
+    let mut m = common::messages::TicketMessage {
+        team_id: TEAM.into(),
+        source: common::messages::TicketSource::Jira,
+        ticket_id: TICKET.into(),
+        ..Default::default()
+    };
+    crate::routes::local_runs::route_with_jira(&w.state, USER, &mut m, &empty, Some(String::new()))
+        .await;
+    assert_eq!(
+        (
+            m.assignee_id.as_deref(),
+            m.assignee_account.as_deref(),
+            m.route_override.as_deref()
+        ),
+        (None, None, None)
+    );
+}
+
 // ── Plans on Priya's machine (`runner_api::plan_here`) ─────────────────────
 
 impl World {
