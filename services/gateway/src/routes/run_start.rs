@@ -528,7 +528,7 @@ async fn start_ticket(
     // A Jira ticket's repository is known only now, from its last run: the
     // member must be able to read it, as for a GitHub issue. One the worker
     // still has to pick has none yet.
-    if message.source == TicketSource::Jira && !message.repo_owner.is_empty() {
+    if matches!(message.source, TicketSource::Jira) && !message.repo_owner.is_empty() {
         let repo = format!("{}/{}", message.repo_owner, message.repo_name);
         sw::may_start(w, team, me, &repo).await.map_err(refused)?;
     }
