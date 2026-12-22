@@ -15,7 +15,7 @@ import * as path from "node:path";
 import * as cdk from "aws-cdk-lib";
 import { Match, Template } from "aws-cdk-lib/assertions";
 import { buildApp } from "../lib/app";
-import { CoderhelmConfig, loadConfigFile, resolveConfig, ResolvedConfig } from "../lib/config";
+import { CoderhelmConfig, loadConfigFile, resolveConfig, ResolvedConfig, validateConfig } from "../lib/config";
 import { API_PATHS, APP_MAP_FRAME_CSP, APP_MAP_FRAME_PATH, BRAIN_STREAM_PATH, WELL_KNOWN_PATH, DASHBOARD_URL_PLACEHOLDER, STREAM_PATH, runtimeConfigScript } from "../lib/web-stack";
 import { releaseCheckBuildSpec, updateBuildSpec } from "../lib/updates-stack";
 import { CHECK_VERSION, checkTagCommands, COSIGN_LINUX_AMD64_SHA256, CURL, FETCH_TRIES, fetchTagCommands, VERIFY_SUMS, verifyTagCommands } from "../lib/release-verify";
@@ -344,6 +344,66 @@ test("the sandbox's own role reaches no bucket, and environments are private and
   const policies = (Object.values(worker.findResources("AWS::IAM::Policy")) as any[]).filter((p) => JSON.stringify(p.Properties.Roles).includes(role));
   assert.ok(policies.length > 0);
   for (const p of policies) assert.doesNotMatch(JSON.stringify(p.Properties.PolicyDocument), /"s3:|"dynamodb:|"secretsmanager:|"kms:/);
+});
+
+test("cloud machines are off everywhere: no image, role, permission or variable", () => {
+  const configs = [selfHost(), loadConfigFile(path.join(INFRA, "config", "hosted.prod.json"), { CDK_DEFAULT_ACCOUNT: "111122223333" })];
+  for (const cfg of configs) assert.equal(cfg.integrations.machines, false);
+  const all = Object.values(synth(selfHost())).map(json).join("");
+  assert.doesNotMatch(all, /[Mm]icrovm|MACHINE_IMAGES|-machine-/);
+  assert.match(validateConfig({ account: "111122223333", region: "us-west-2", access: { owner: "launch", id: "abcdef" }, integrations: { machines: true } } as unknown as CoderhelmConfig).join(), /integrations\.machines/);
+});
+
+test("cloud machines, when on: our own images, no role for a machine, and each service does only its part", () => {
+  const live = path.join(STUBS, "coderhelm-live");
+  const program = Buffer.alloc(64);
+  program.write("\x7fELF", "latin1");
+  program[18] = 0x3e;
+  fs.writeFileSync(live, program);
+  process.env.MACHINE_LIVE_BIN = live;
+  try {
+    const all = synth(selfHost({ integrations: { machines: true } }));
+    const worker = all["coderhelm-prod-worker"];
+    const images = Object.values(worker.findResources("AWS::Lambda::MicrovmImage")) as any[];
+    assert.deepEqual(images.map((i) => [i.Properties.Name, i.Properties.Resources[0].MinimumMemoryInMiB]), [["coderhelm-prod-machine-small", 2048], ["coderhelm-prod-machine-medium", 4096], ["coderhelm-prod-machine-large", 8192]]);
+    for (const i of images) {
+      // A value put in an image would be in every team's machine.
+      assert.deepEqual(i.Properties.EnvironmentVariables, []);
+      assert.deepEqual(i.Properties.AdditionalOsCapabilities, []);
+      assert.equal(i.Properties.Hooks.Port, 7680);
+    }
+    // The build's role reads its one file and writes its log, for this account's builds only.
+    const [id, role] = (Object.entries(worker.findResources("AWS::IAM::Role")) as [string, any][]).find(([, r]) => r.Properties.RoleName === "coderhelm-prod-machine-images")!;
+    assert.equal(role.Properties.AssumeRolePolicyDocument.Statement[0].Condition.StringEquals["aws:SourceAccount"], "111122223333");
+    const [policy] = (Object.values(worker.findResources("AWS::IAM::Policy")) as any[]).filter((p) => JSON.stringify(p.Properties.Roles).includes(id));
+    assert.deepEqual(policy.Properties.PolicyDocument.Statement.map((s: any) => s.Action), ["s3:GetObject", ["logs:CreateLogStream", "logs:PutLogEvents"]]);
+    assert.match(JSON.stringify(policy.Properties.PolicyDocument.Statement[0].Resource), /\.zip"$/);
+    // Who may do what with a machine, and that nobody may give one a role or open a shell in it.
+    const on = (t: Template) => {
+      const found = ["AWS::IAM::Policy", "AWS::IAM::ManagedPolicy"].flatMap((k) => Object.values(t.findResources(k)) as any[]).flatMap((p) => plainStatements(p.Properties.PolicyDocument.Statement) as any[]);
+      return found.filter((s) => /icrovm|NetworkConnector/.test(JSON.stringify(s.Action)));
+    };
+    const gateway = on(all["coderhelm-prod-api"]);
+    assert.deepEqual(gateway.map((s) => [s.Action].flat()), [["lambda:GetMicrovm", "lambda:CreateMicrovmAuthToken"]]);
+    const names = on(worker).flatMap((s) => [s.Action].flat());
+    assert.deepEqual([...names].sort(), ["lambda:CreateMicrovmAuthToken", "lambda:GetMicrovm", "lambda:PassNetworkConnector", "lambda:ResumeMicrovm", "lambda:RunMicrovm", "lambda:SuspendMicrovm", "lambda:TerminateMicrovm"]);
+    for (const s of [...gateway, ...on(worker)].filter((s) => s.Action !== "lambda:PassNetworkConnector")) {
+      for (const r of [s.Resource].flat()) assert.match(r, /^arn:aws:lambda:us-west-2:111122223333:microvm-image:coderhelm-prod-machine-(small|medium|large)$/);
+    }
+    for (const [name, t] of Object.entries(all)) assert.ok(!json(t).includes(`"iam:PassRole","Effect":"Allow","Resource":{"Fn::GetAtt":["${id}"`), name);
+    assert.equal(envOf(worker, "coderhelm-prod-worker").MACHINE_IMAGES, "arn:aws:lambda:us-west-2:111122223333:microvm-image:coderhelm-prod-machine-");
+  } finally {
+    delete process.env.MACHINE_LIVE_BIN;
+  }
+  // The live view's program is what makes a machine useful: none is built without it, or with one that can't run in it.
+  assert.throws(() => synth(selfHost({ integrations: { machines: true } })), /MACHINE_LIVE_BIN/);
+});
+
+test("the machine image is built from CoderHelm's files and never runs a team's", () => {
+  const file = fs.readFileSync(path.join(INFRA, "machine", "Dockerfile"), "utf8");
+  const copies = file.split("\n").filter((l) => /^(COPY|ADD) /.test(l));
+  assert.deepEqual(copies, ["COPY boot.py egress_proxy.py /opt/coderhelm/", "COPY coderhelm-live /usr/local/bin/coderhelm-live"]);
+  assert.doesNotMatch(file, /^ARG |SECRET|TOKEN/m);
 });
 
 test("a dashboard build is uploaded with the runtime config", () => {

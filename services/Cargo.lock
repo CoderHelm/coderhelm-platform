@@ -909,6 +909,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-lambdamicrovms"
+version = "1.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4697a236b6b286149a0f084417cfca234e7efb4d3790d3588a781573a55817a"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "bytes",
+ "fastrand",
+ "http",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-mwaa"
 version = "1.131.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2043,6 +2068,7 @@ dependencies = [
  "aws-sdk-iam",
  "aws-sdk-kms",
  "aws-sdk-lambda",
+ "aws-sdk-lambdamicrovms",
  "aws-sdk-mwaa",
  "aws-sdk-opensearch",
  "aws-sdk-rdsdata",

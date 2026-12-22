@@ -20,6 +20,7 @@ import { grantOwnAccountRead } from "./own-account-read";
 import * as path from "path";
 import { relaySendStatement } from "./mail-relay";
 import { logAccessTo } from "./storage-stack";
+import { machineImages, useMachines } from "./machines";
 import { serviceEnvironment, modelPolicyStatements, publicUrlReadStatement, reachStatements, REACH_PREFIX_ENV, weeklySummaryScheduled } from "./service-env";
 
 interface WorkerStackProps extends cdk.StackProps {
@@ -613,6 +614,10 @@ export class WorkerStack extends cdk.Stack {
         sandboxProject.projectName
       );
     }
+
+    // --- Cloud machines, off unless the config turns them on ---
+    machineImages(this, props.cfg);
+    useMachines(this.workerFunction, props.cfg, { runs: true });
 
     // --- Stuck Run Cleanup Lambda (Python) ---
     const cleanupLogGroup = new logs.LogGroup(this, "CleanupLogGroup", {

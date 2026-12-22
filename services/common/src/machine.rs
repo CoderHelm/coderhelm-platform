@@ -22,6 +22,8 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+pub mod aws;
+
 /// Where the repository is unpacked in a machine: a git repository whose
 /// one commit is the source as it was, so a change is `git diff HEAD`.
 pub const REPO_DIR: &str = "/workspace/repo";
@@ -108,6 +110,9 @@ pub struct Start {
     pub size: Size,
     /// Seconds until it is ended whatever it does, at most [`MAX_LIFE_SECS`].
     pub life_secs: u32,
+    /// The hosts the team's network limit allows its tools, or `None` when
+    /// the team has no limit.
+    pub network: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,6 +366,7 @@ mod tests {
             purpose,
             size: Size::Medium,
             life_secs: 600,
+            network: None,
         }
     }
 

@@ -59,6 +59,40 @@ pub struct Good {
     pub sha: String,
 }
 
+/// What a repository's commands start from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Used {
+    pub env: CloudEnv,
+    /// The archive's key; `None` starts from nothing.
+    pub archive: Option<String>,
+    pub locks: Vec<(String, String)>,
+    /// The archive's SHA-256.
+    pub sha: String,
+}
+
+/// What `repo` uses, from what is saved for it now and what was prepared
+/// last. The archive's name is made here from the team and the repository.
+fn used(team: &str, repo: &str, saved: Option<CloudEnv>, state: State) -> Option<Used> {
+    // Removed: commands run as they do with nothing saved, whatever was
+    // prepared before.
+    let env = saved?;
+    if !env.prepares() {
+        return (!env.is_empty()).then_some(Used {
+            env,
+            archive: None,
+            locks: Vec::new(),
+            sha: String::new(),
+        });
+    }
+    let good = state.good?;
+    Some(Used {
+        archive: Some(super::archive_key(team, repo, &good.build)),
+        env: good.env,
+        locks: good.locks,
+        sha: good.sha,
+    })
+}
+
 /// A repository's environment as runs use it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -337,6 +371,16 @@ impl Store<'_> {
             (None, None) => None,
             (own, team) => Some(own.unwrap_or_default().over(&team.unwrap_or_default())),
         })
+    }
+
+    /// What the repository's commands and machines start from.
+    pub async fn used(&self, repo: &str) -> Result<Option<Used>, String> {
+        let saved = self.effective(repo).await?;
+        let state = match &saved {
+            Some(e) if e.prepares() => self.state(repo).await?,
+            _ => State::default(),
+        };
+        Ok(used(self.team, repo, saved, state))
     }
 
     pub async fn state(&self, repo: &str) -> Result<State, String> {

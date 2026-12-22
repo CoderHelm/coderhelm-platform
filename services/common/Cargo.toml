@@ -67,6 +67,8 @@ aws-sdk-glue = { version = "1", default-features = false, features = ["default-h
 # log_repo: which repo a log group's code lives in (read-only lookups)
 aws-sdk-ecs = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-lambda = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+# machine::aws: cloud machines (off unless the install has images for them)
+aws-sdk-lambdamicrovms = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-opensearch = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-ec2 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 # private_network: the install's own credentials for its networks' functions and a domain's describe

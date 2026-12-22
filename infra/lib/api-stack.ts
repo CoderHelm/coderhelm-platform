@@ -27,6 +27,7 @@ import { Hybrid } from "./hybrid";
 import { ApiRoute, apiRoutesFor, GITHUB_OIDC_AUDIENCE, GITHUB_OIDC_ISSUER } from "./api-routes";
 import { serviceEnvironment, modelPolicyStatements, publicUrlReadStatement, recordNameIn, setupEnvironment, setupStatements, updaterInvokeStatement, weeklySummaryScheduled, reachStatements, REACH_PREFIX_ENV } from "./service-env";
 import { MailRelay, relaySendStatement } from "./mail-relay";
+import { useMachines } from "./machines";
 
 interface ApiStackProps extends cdk.StackProps {
   stage: string;
@@ -747,6 +748,7 @@ export class ApiStack extends cdk.Stack {
     props.waitlistTable.grantReadWriteData(this.gatewayFunction);
     props.bucket.grantReadWrite(this.gatewayFunction);
     this.ticketQueue.grantSendMessages(this.gatewayFunction);
+    useMachines(this.gatewayFunction, props.cfg, { runs: false });
     // Plugin schedules: create and delete in the plugins group only, and
     // hand them the scheduler role.
     this.gatewayFunction.addToRolePolicy(

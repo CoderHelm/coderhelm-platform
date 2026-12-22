@@ -362,29 +362,19 @@ async fn load(state: &crate::WorkerState, team: &str, repo: &str) -> Option<Clou
         table: &state.config.settings_table_name,
         team,
     };
-    let unread = |e: String| {
-        warn!(team, repo, error = %e, "The repository's cloud environment couldn't be read; its commands run without it");
-    };
-    // Removed: commands run as they do with nothing saved, whatever was
-    // prepared before.
-    let env = st.effective(repo).await.map_err(unread).ok()??;
-    if !env.prepares() {
-        return (!env.is_empty()).then_some(Cloud {
-            env,
-            archive: None,
-            locks: Vec::new(),
-            sha: String::new(),
-        });
-    }
-    let good = st.state(repo).await.map_err(unread).ok()?.good?;
+    let used = st
+        .used(repo)
+        .await
+        .map_err(|e| {
+            warn!(team, repo, error = %e, "The repository's cloud environment couldn't be read; its commands run without it");
+        })
+        .ok()??;
+    let bucket = state.config.environments_bucket_name.clone();
     Some(Cloud {
-        archive: Some((
-            state.config.environments_bucket_name.clone(),
-            cloud_env::archive_key(team, repo, &good.build),
-        )),
-        env: good.env,
-        locks: good.locks,
-        sha: good.sha,
+        env: used.env,
+        archive: used.archive.map(|key| (bucket, key)),
+        locks: used.locks,
+        sha: used.sha,
     })
 }
 

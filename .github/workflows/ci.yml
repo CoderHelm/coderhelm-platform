@@ -731,6 +731,8 @@ jobs:
       - run: >-
           docker run --rm -v "$PWD/services/common/src/cloud_env:/t:ro" -e CLOUD_ENV_SERVICES=1 public.ecr.aws/docker/library/ubuntu:22.04
           bash -c "apt-get update -qq && apt-get install -y -qq python3 curl ca-certificates xz-utils procps git >/dev/null && python3 /t/runner_test.py"
+      # The first program of a cloud machine.
+      - run: python3 infra/machine/boot_test.py
       # The Cognito pre-sign-up trigger, against the cases the gateway uses.
       - run: node --test lambda/pre-signup/handler.test.js
       - run: node --test lambda/custom-message/handler.test.js
