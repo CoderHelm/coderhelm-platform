@@ -132,6 +132,19 @@ impl Api {
         })
     }
 
+    /// Signed in at a test's own server.
+    #[cfg(test)]
+    pub(crate) fn signed_in(server: &str) -> Api {
+        Api {
+            server: server.to_string(),
+            http: Client::builder().no_proxy().build().unwrap(),
+            access: Mutex::new(Some(Access {
+                token: "tok".into(),
+                until: Instant::now() + Duration::from_secs(3600),
+            })),
+        }
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.server, path)
     }
@@ -621,36 +634,26 @@ mod tests {
         at
     }
 
-    fn api_at(server: &str) -> Api {
-        let api = Api {
-            server: server.to_string(),
-            http: Client::builder().build().unwrap(),
-            access: Mutex::new(None),
-        };
-        *api.access.lock().unwrap() = Some(Access {
-            token: "tok".into(),
-            until: Instant::now() + Duration::from_secs(60),
-        });
-        api
-    }
-
     #[test]
     fn a_signout_answered_204_with_no_body_is_done() {
         let at = server(vec!["HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"]);
-        assert_eq!(api_at(&at).signout("dev_maple"), Ok(()));
+        assert_eq!(Api::signed_in(&at).signout("dev_maple"), Ok(()));
         // A 200 with a body, as an older server might answer, too.
         let at = server(vec![
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
         ]);
-        assert_eq!(api_at(&at).signout("dev_maple"), Ok(()));
+        assert_eq!(Api::signed_in(&at).signout("dev_maple"), Ok(()));
         // A refusal is still one.
         let at = server(vec![
             "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         ]);
-        assert_eq!(api_at(&at).signout("dev_maple"), Err(ApiError::Bad(503)));
+        assert_eq!(
+            Api::signed_in(&at).signout("dev_maple"),
+            Err(ApiError::Bad(503))
+        );
         // A route that needs a body still says a bodiless 204 is wrong.
         let at = server(vec!["HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"]);
-        let r: Result<runner_api::run::Finished, _> = api_at(&at).call(
+        let r: Result<runner_api::run::Finished, _> = Api::signed_in(&at).call(
             "dev_maple",
             "/api/runner/runs/r1/finish",
             &serde_json::json!({}),
