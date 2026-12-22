@@ -51,6 +51,7 @@ pub mod runner;
 pub mod session;
 #[cfg(test)]
 mod session_tests;
+pub mod signin;
 pub mod steer;
 #[cfg(test)]
 mod steer_tests;
@@ -419,6 +420,11 @@ pub fn can_read(permission: &str) -> bool {
         permission,
         "admin" | "maintain" | "write" | "triage" | "read"
     )
+}
+
+/// At least write.
+pub fn can_write(permission: &str) -> bool {
+    matches!(permission, "admin" | "maintain" | "write")
 }
 
 /// The bearer token of a request.

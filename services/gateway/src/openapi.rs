@@ -391,6 +391,7 @@ pub struct ErrorBody {
     /// `not_available_to_api_keys`, `not_found`, `conflict`,
     /// `payload_too_large`, `rate_limited`, `token_limit_reached`,
     /// `choose_repo`, `repo_off`, `repo_unknown`, `no_repo_access`,
+    /// `repo_not_allowed`, `key_needs_repositories`,
     /// `over_limit`, `plan_limit`, `too_many_starts`,
     /// `internal_error`, `unavailable`. New codes may be added.
     #[schema(example = "missing_scope")]
@@ -426,7 +427,8 @@ start runs from a task or a ticket, list and inspect them, retry or cancel them,
 check token usage, manage the webhook endpoints CoderHelm sends your team's events to, and see how deliveries went.\n\n\
 Every request is authenticated with a team API key sent as a bearer token. Admins create keys in \
 the dashboard under Settings, API keys. A key holds scopes, never more than the admin who made it, \
-and has its own rate limit.\n\n\
+and has its own rate limit. A key made for chosen repositories starts and changes work in those \
+only (`repo_not_allowed`).\n\n\
 CI jobs upload test reports with a GitHub Actions OIDC token instead of a key, and the webhooks \
 are verified by their signatures.";
 
@@ -676,7 +678,7 @@ impl Modify for Common {
                 });
                 responses.entry("403".into()).or_insert_with(|| {
                     error_response(
-                        "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued.",
+                        "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued.",
                     )
                 });
                 let mut limited = ResponseBuilder::new()

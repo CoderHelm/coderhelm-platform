@@ -120,6 +120,7 @@ pub struct StartRunBody {
     pub title: String,
     /// For a task: write the plan and wait for the member's yes before any
     /// code.
+    #[schema(example = false)]
     pub plan_first: bool,
     /// Where it runs. Leave it out for the usual place: the member's own
     /// machine when it is ready for the repository, as the team set it up.
@@ -130,6 +131,7 @@ pub struct StartRunBody {
     pub run_where: String,
     /// For a ticket: start again although its earlier run's pull request is
     /// still open.
+    #[schema(example = false)]
     pub again: bool,
 }
 
@@ -157,6 +159,7 @@ pub struct StartRunResult {
     /// `owner/name`; empty while a ticket's repository isn't picked yet.
     #[schema(example = "fernway/storefront")]
     pub repo: String,
+    /// The run's title.
     #[schema(example = "Delivery date on the order page")]
     pub title: String,
     /// Why this repository, when CoderHelm chose it.
@@ -297,13 +300,13 @@ fn key_of(claims: &Claims, headers: &HeaderMap) -> Result<String, ApiError> {
     description = "Starts CoderHelm on a task in plain words, or on a ticket, and answers with the \
         run's id and link. No issue is opened for a task: your words are kept with the run.\n\n\
         The run is the work of the member who made the key, with that member's permissions as they \
-        are now: they must still be on the team, and able to read the repository on GitHub.\n\n\
+        are now: they must still be on the team, and able to write to the repository on GitHub.\n\n\
         Send an `Idempotency-Key` header (any text of up to 128 characters that names this start, \
         such as your job's id). The same key again answers with the same run and starts nothing, \
         so a call that timed out is safe to repeat.\n\n\
         A ticket that already has a run working on it, or a pull request still open, answers with \
         that run and `created: false`.\n\n\
-        A key made for chosen repositories starts runs in those only (`repo_not_allowed`). The key \
+        A key made for chosen repositories works in those only (`repo_not_allowed`). The key \
         of a member with no GitHub account linked needs its repositories chosen \
         (`key_needs_repositories`).\n\n\
         When no repository is given and the task doesn't make it plain, nothing starts: the answer \
@@ -314,7 +317,7 @@ fn key_of(claims: &Claims, headers: &HeaderMap) -> Result<String, ApiError> {
     responses(
         (status = 200, description = "The run: started now, or the one that was already there.", body = StartRunResult),
         (status = 400, description = "Neither a task nor a ticket, or one that can't be read.", body = crate::openapi::ErrorBody),
-        (status = 403, description = "The member can't start runs, or can't read the repository.", body = crate::openapi::ErrorBody),
+        (status = 403, description = "The member can't start runs, or can't write to the repository.", body = crate::openapi::ErrorBody),
         (status = 404, description = "No such repository or ticket for this team.", body = crate::openapi::ErrorBody),
         (status = 409, description = "A repository has to be picked (`choose_repo`), it is off for runs (`repo_off`), or GitHub isn't connected.", body = crate::openapi::ErrorBody),
         (status = 429, description = "The team's token or plan limit is reached, or the member started too many runs this hour.", body = crate::openapi::ErrorBody),
@@ -533,7 +536,7 @@ async fn start_ticket(
         Ticket::Has(r) => return Ok(r),
     };
     // A Jira ticket's repository is known only now, from its last run: the
-    // member must be able to read it, as for a GitHub issue. One the worker
+    // member must be able to write to it, as for a GitHub issue. One the worker
     // still has to pick has none yet.
     if matches!(message.source, TicketSource::Jira) && !message.repo_owner.is_empty() {
         let repo = format!("{}/{}", message.repo_owner, message.repo_name);

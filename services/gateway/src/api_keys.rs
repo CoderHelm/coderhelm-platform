@@ -146,6 +146,18 @@ pub fn key_scopes() -> Vec<&'static Capability> {
         .collect()
 }
 
+/// Whether a scope lets a key start or change work, so its repositories
+/// matter.
+pub fn works(scope: &str) -> bool {
+    CAPABILITIES.iter().any(|c| {
+        c.key == scope
+            && crate::openapi::PUBLIC_ROUTES.iter().any(|r| {
+                crate::key_reach::works(r.method, r.path)
+                    && r.key_handler().is_some_and(|h| c.handlers.contains(&h))
+            })
+    })
+}
+
 fn is_key_scope(key: &str) -> bool {
     key_scopes().iter().any(|c| c.key == key)
 }
@@ -246,8 +258,9 @@ pub struct StoredKey {
     pub rate_limit_per_minute: u32,
     /// The start and end of the token, to tell keys apart.
     pub hint: String,
-    /// The repositories it may start runs in; empty is all its maker can
-    /// read on GitHub (`start_work::Reach`).
+    /// The repositories it may work in (`key_reach`). Empty holds it to
+    /// none; it still starts runs only where its maker can write on GitHub
+    /// (`start_work::Reach`).
     #[serde(default)]
     pub repos: Vec<String>,
 }
@@ -782,6 +795,18 @@ pub(crate) mod tests {
         chrono::DateTime::parse_from_rfc3339("2026-10-24T12:00:30Z")
             .unwrap()
             .with_timezone(&chrono::Utc)
+    }
+
+    #[test]
+    fn the_scopes_that_work_are_those_a_repository_matters_for() {
+        for s in ["start_runs", "runs", "plans"] {
+            assert!(works(s), "{s}");
+        }
+        for c in key_scopes() {
+            if !["start_runs", "runs", "plans"].contains(&c.key) {
+                assert!(!works(c.key), "{}", c.key);
+            }
+        }
     }
 
     /// A key made by `maker` in `team`, kept in `mem`; returns the token.

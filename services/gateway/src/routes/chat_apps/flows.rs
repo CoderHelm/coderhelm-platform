@@ -927,9 +927,9 @@ async fn a_shared_channel_that_is_on_is_still_only_for_the_teams_own_people() {
 }
 
 /// The words, the thread and a pick can only name a repository the author
-/// can reach on GitHub, and one they can't isn't shown to them.
+/// can write to on GitHub, and one they can't isn't offered to them.
 #[tokio::test]
-async fn words_never_reach_a_repository_their_author_cannot() {
+async fn words_never_reach_a_repository_their_author_cannot_write_to() {
     let w = World::connected().await;
     w.f.store.put(
         "users",
@@ -942,10 +942,15 @@ async fn words_never_reach_a_repository_their_author_cannot() {
             ("github_login", json!("omar-fern")),
         ],
     );
-    let known = crate::bases::RepoAccess {
-        repos: [("fernway/web", false), ("fernway/api", false)]
+    // They can read both on GitHub, which isn't enough to have work done there.
+    let all = |ok: bool| {
+        [("fernway/web", ok), ("fernway/api", ok)]
             .map(|(r, ok)| (r.to_string(), ok))
-            .into(),
+            .into()
+    };
+    let known = crate::bases::RepoAccess {
+        repos: all(true),
+        writes: all(false),
         checked_at: chrono::Utc::now().timestamp(),
     };
     crate::bases::save_access(&w.state, TEAM, "omar-fern", &known).await;

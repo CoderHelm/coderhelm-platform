@@ -20,6 +20,7 @@ mod clients;
 #[cfg(test)]
 mod fake_aws;
 mod identity;
+mod key_reach;
 mod knowledge_keys;
 mod lookups;
 mod mcp_data;

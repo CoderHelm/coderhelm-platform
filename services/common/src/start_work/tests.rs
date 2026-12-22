@@ -11,9 +11,9 @@ pub(crate) struct Fake {
     pub(crate) kv: Memory,
     pub(crate) members: Mutex<Vec<Member>>,
     pub(crate) repos: Vec<Repo>,
-    /// `login repo` pairs GitHub says no to.
+    /// `login repo` pairs the login can only read.
     pub(crate) closed: Mutex<Vec<(String, String)>>,
-    /// Logins GitHub says can write.
+    /// Logins outside the team GitHub says can write.
     pub(crate) writers: Mutex<Vec<String>>,
     pub(crate) no_github: bool,
     pub(crate) over: Option<String>,
@@ -78,18 +78,19 @@ impl World for Fake {
     async fn installation(&self, _team: &str) -> Result<Option<u64>, String> {
         Ok((!self.no_github).then_some(7))
     }
-    async fn can_read(&self, _i: u64, login: &str, repo: &str) -> Result<bool, String> {
-        Ok(!self
+    async fn can_write(&self, _i: u64, login: &str, repo: &str) -> Result<bool, String> {
+        let only_reads = self
             .closed
             .lock()
             .unwrap()
             .iter()
-            .any(|(l, r)| l == login && r == repo))
+            .any(|(l, r)| l == login && r == repo);
+        let ours = self.members.lock().unwrap();
+        let writes = ours.iter().any(|m| m.github_login == login)
+            || self.writers.lock().unwrap().iter().any(|l| l == login);
+        Ok(writes && !only_reads)
     }
-    async fn can_write(&self, _i: u64, login: &str, _repo: &str) -> Result<bool, String> {
-        Ok(self.writers.lock().unwrap().iter().any(|l| l == login))
-    }
-    async fn readable(
+    async fn writable(
         &self,
         _team: &str,
         i: u64,
@@ -98,7 +99,7 @@ impl World for Fake {
     ) -> Result<Vec<String>, String> {
         let mut out = Vec::new();
         for r in repos {
-            if self.can_read(i, login, r).await? {
+            if self.can_write(i, login, r).await? {
                 out.push(r.clone());
             }
         }
@@ -276,6 +277,9 @@ async fn the_members_own_permissions_decide_every_time() {
         go(&w, at("Fernway/Storefront")).await.unwrap_err(),
         Refusal::NoRepoAccess("fernway/storefront".into())
     );
+    assert!(Refusal::NoRepoAccess("a/b".into())
+        .message()
+        .contains("can't write to a/b"));
     assert!(w.sent.lock().unwrap().is_empty());
 }
 
@@ -410,7 +414,7 @@ async fn a_repository_is_chosen_when_plain_and_asked_for_when_not() {
 }
 
 #[tokio::test]
-async fn a_repository_the_member_cant_read_is_never_offered() {
+async fn a_repository_the_member_can_only_read_is_never_offered() {
     let w = world();
     w.closed
         .lock()
@@ -472,7 +476,7 @@ async fn a_key_starts_runs_only_in_its_repositories() {
         key: key.into(),
         ..Default::default()
     };
-    // Dana can read the storefront; this key of hers may not start there.
+    // Dana can write to the storefront; this key of hers may not start there.
     let r = start(&w, with(Some("fernway/storefront"), "a"), Utc::now())
         .await
         .unwrap_err();
