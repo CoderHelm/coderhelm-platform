@@ -1328,6 +1328,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             local: local.clone(),
             asker: Some(asker.clone()),
             again: again.map(Arc::new),
+            plan: plan_round,
         },
     );
     if bridge.is_err() {
