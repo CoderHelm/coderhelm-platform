@@ -206,3 +206,66 @@ async fn a_run_cancelled_while_it_waits_leaves_the_queue() {
         .unwrap()
         .is_none());
 }
+
+/// `coderhelm retry` is the page's Retry: the same checks, and the old run
+/// becomes the one tried again, once.
+#[tokio::test]
+async fn an_ended_run_is_tried_again_from_the_terminal_once() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let set = |status: &str| {
+        put_run(
+            &f,
+            "RUNS9",
+            status,
+            &[
+                ("repo", json!("larkspur/checkout")),
+                ("ticket_source", json!("jira")),
+                ("installation_id", json!(7)),
+                ("assignee_id", json!(PRIYA)),
+            ],
+        )
+    };
+    set("running");
+    f.store.put(
+        "main",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!("META")),
+            ("github_install_id", json!(7)),
+        ],
+    );
+    let retry = |place: &'static str| {
+        let (state, tok) = (state.clone(), tok.clone());
+        async move {
+            read(
+                steer::retry(
+                    State(state),
+                    bearer(&tok),
+                    Path("RUNS9".into()),
+                    Json(runner_api::steer::RetryPost {
+                        place: place.into(),
+                    }),
+                )
+                .await,
+            )
+            .await
+        }
+    };
+    let (s, v) = retry("").await;
+    assert_eq!(s, StatusCode::CONFLICT, "still working: {v}");
+    let (s, _) = retry("the moon").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    set("failed");
+    let (s, v) = retry("").await;
+    assert_eq!(
+        (s, &v["status"]),
+        (StatusCode::OK, &json!("retrying")),
+        "{v}"
+    );
+    assert_eq!(
+        rows(&state, &tok, "RUNS9", false).await[0]["status"],
+        "retried"
+    );
+    assert_eq!(retry("").await.0, StatusCode::CONFLICT);
+}

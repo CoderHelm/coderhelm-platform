@@ -54,6 +54,7 @@ fn main() {
         "runs" => coderhelm_runner::steer_cli::cmd_runs(rest),
         "say" => coderhelm_runner::steer_cli::cmd_say(rest),
         "cancel" => coderhelm_runner::steer_cli::cmd_cancel(rest),
+        "retry" => coderhelm_runner::steer_cli::cmd_retry(rest),
         "stop" => coderhelm_runner::steer_cli::cmd_stop(rest),
         "attach" => coderhelm_runner::steer_cli::cmd_attach(rest),
         "asks" => asks::list_cmd(),

@@ -42,6 +42,7 @@ Runs
   coderhelm runs [--json] [--here]   what runs here, what waits for your yes, and your team's runs
   coderhelm say <run> \"...\"   tell a run what to do differently; it reads it at its next step
   coderhelm attach [run]        look inside a run: its plan, its live log, and a word to it (q leaves; the run goes on)
+  coderhelm retry <run> [--here|--cloud] [--json]   try a run again that failed or was cancelled
   coderhelm cancel <run> [--yes] [--json]   end a run; it says first what that does
   coderhelm start <ticket>      say yes to a ticket waiting to start here
   coderhelm asks                what runs are asking you to allow

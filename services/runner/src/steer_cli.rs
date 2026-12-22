@@ -109,6 +109,26 @@ impl Remote {
             .map_err(words)
     }
 
+    /// Tries a run again, as the button on its page does.
+    pub fn retry(&self, run: &str, place: &str) -> Result<(), String> {
+        let post = runner_api::steer::RetryPost {
+            place: place.to_string(),
+        };
+        match self.api.call::<_, runner_api::steer::CancelAnswer>(
+            &self.dev,
+            &format!("/api/runner/runs/{}/retry", clean(run)),
+            &post,
+        ) {
+            Ok(_) => Ok(()),
+            // A server from before this command has no such route.
+            Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => Err(
+                "This CoderHelm can't try a run again from here yet. Open the run's page and retry it there."
+                    .into(),
+            ),
+            Err(e) => Err(words(e)),
+        }
+    }
+
     pub fn cancel(&self, run: &str) -> Result<(), String> {
         match self.api.call::<_, runner_api::steer::CancelAnswer>(
             &self.dev,
@@ -427,6 +447,91 @@ pub fn cmd_cancel(args: &[String]) -> i32 {
         }
     }
     i32::from(done.is_err())
+}
+
+/// The newest run `key` names: a run id, its start, or a ticket.
+fn newest_of(rows: &[RunRow], key: &str) -> Option<RunRow> {
+    let k = key.trim().to_lowercase();
+    rows.iter()
+        .filter(|r| {
+            r.ticket.to_lowercase() == k
+                || (k.len() >= 6 && r.run_id.to_lowercase().starts_with(&k))
+        })
+        // Run ids sort by when they were made.
+        .max_by(|a, b| a.run_id.cmp(&b.run_id))
+        .cloned()
+}
+
+/// `coderhelm retry <run> [--here|--cloud] [--json]`.
+pub fn cmd_retry(args: &[String]) -> i32 {
+    let has = |f: &str| args.iter().any(|a| a == f);
+    let Some(key) = args.iter().find(|a| !a.starts_with('-')) else {
+        eprintln!("Which run? coderhelm retry FERN-12 (coderhelm runs lists them)");
+        return 2;
+    };
+    let place = match (has("--here"), has("--cloud")) {
+        (true, true) => {
+            eprintln!("--here or --cloud, not both.");
+            return 2;
+        }
+        (true, _) => "here",
+        (_, true) => "cloud",
+        _ => "",
+    };
+    let r = match remote() {
+        Ok(r) => r,
+        Err(c) => return c,
+    };
+    // The person's own runs, then the team's newest, then this machine's.
+    let ids: Vec<String> = crate::runs::list()
+        .iter()
+        .filter(|e| e.ticket.eq_ignore_ascii_case(key.trim()))
+        .map(|e| e.run_id.clone())
+        .collect();
+    let rows = r.runs_of(&ids).and_then(|mut rows| {
+        if newest_of(&rows, key).is_none() {
+            rows.extend(r.runs()?);
+        }
+        Ok(rows)
+    });
+    let (run, ticket) = match rows.as_ref().map(|rows| newest_of(rows, key)) {
+        Ok(Some(x)) => (x.run_id, x.ticket),
+        // An older run, by its whole id.
+        Ok(None) if key.len() == 26 => (key.clone(), key.clone()),
+        Ok(None) => {
+            eprintln!("No run of {key} found. An older one goes by the id at the end of its page's address.");
+            return 4;
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            return 3;
+        }
+    };
+    let done = r.retry(&run, place);
+    if has("--json") {
+        println!(
+            "{}",
+            serde_json::json!({
+                "version": 1,
+                "run_id": run,
+                "ticket": ticket,
+                "retried": done.is_ok(),
+                "error": done.as_ref().err(),
+            })
+        );
+    } else {
+        match &done {
+            Ok(()) => {
+                println!("Trying {ticket} again. The new run shows in a moment: coderhelm runs")
+            }
+            Err(e) => eprintln!("{ticket}: {e}"),
+        }
+    }
+    if done.is_ok() {
+        0
+    } else {
+        5
+    }
 }
 
 /// `coderhelm stop`: says the word for what it does, and does nothing.
@@ -826,6 +931,24 @@ mod tests {
                 ..Default::default()
             })
         }
+    }
+
+    #[test]
+    fn a_ticket_names_its_newest_run() {
+        let row = |id: &str, t: &str| RunRow {
+            run_id: id.into(),
+            ticket: t.into(),
+            ..Default::default()
+        };
+        let rows = [
+            row("01AAAAAA1", "FERN-12"),
+            row("01CCCCCC3", "FERN-12"),
+            row("01BBBBBB2", "FERN-9"),
+        ];
+        let id = |k: &str| newest_of(&rows, k).map(|r| r.run_id);
+        assert_eq!(id("fern-12").as_deref(), Some("01CCCCCC3"));
+        assert_eq!(id("01AAAA").as_deref(), Some("01AAAAAA1"));
+        assert_eq!(id("FERN-1"), None);
     }
 
     #[test]

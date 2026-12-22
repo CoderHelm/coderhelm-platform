@@ -5,6 +5,8 @@
 //!   or the ones named, for `coderhelm runs` and `coderhelm watch`.
 //! - `POST /api/runner/runs/{run_id}/cancel`: cancels a run (`x` in the
 //!   watch, `coderhelm cancel`).
+//! - `POST /api/runner/runs/{run_id}/retry`: tries a run again
+//!   (`coderhelm retry`).
 //! - `POST /api/runner/runs/{run_id}/say`: `coderhelm say` and the lines
 //!   typed in `coderhelm attach`, as the machine's person
 //!   (`run_messages::say`, the run page's own path and checks).
@@ -23,7 +25,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use common::steer::{self, Source};
-use runner_api::steer::{CancelAnswer, Conversation, RunRow, RunRows, SayAnswer, SayPost, Taken};
+use runner_api::steer::{
+    CancelAnswer, Conversation, RetryPost, RunRow, RunRows, SayAnswer, SayPost, Taken,
+};
 use runner_api::ErrorCode;
 
 use super::runner::caller;
@@ -343,6 +347,71 @@ pub async fn cancel(
             StatusCode::CONFLICT,
             ErrorCode::Invalid,
             "This run isn't working now, so there is nothing to cancel.",
+        ),
+    }
+}
+
+/// `POST /api/runner/runs/{run_id}/retry`: tries a run that ended again, as
+/// the button on its page does and checked the same way.
+#[utoipa::path(post, path = "/api/runner/runs/{run_id}/retry", tag = "Runner", request_body = RetryPost,
+    params(("run_id" = String, Path)),
+    responses((status = 200, body = CancelAnswer), (status = 403, body = runner_api::ErrorBody),
+        (status = 409, body = runner_api::ErrorBody), (status = 429, body = runner_api::ErrorBody)))]
+pub async fn retry(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+    Json(req): Json<RetryPost>,
+) -> Response {
+    let c = match caller(&state, &headers).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    // Where it was asked from, or as the run went before.
+    let run_where = match req.place.as_str() {
+        "" => None,
+        "cloud" => Some("cloud".to_string()),
+        "here" => Some(format!("machine:{}", c.device.device_id)),
+        _ => {
+            return fail(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::Invalid,
+                "A retry goes here, to the cloud, or where the run went before.",
+            )
+        }
+    };
+    let done = crate::routes::api::retry_run(
+        State(state),
+        Extension(c.member),
+        Path(run_id),
+        Query(crate::routes::api::RetryWhere { run_where }),
+    );
+    match done.await {
+        Ok(Json(r)) => ok(CancelAnswer { status: r.status }),
+        Err(StatusCode::FORBIDDEN) => fail(
+            StatusCode::FORBIDDEN,
+            ErrorCode::AccessDenied,
+            "Your role can't retry runs. A member of your team can.",
+        ),
+        Err(StatusCode::TOO_MANY_REQUESTS) => fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RateLimited,
+            "The monthly token limit is reached, so no new run can start.",
+        ),
+        Err(StatusCode::NOT_FOUND) => fail(
+            StatusCode::CONFLICT,
+            ErrorCode::Invalid,
+            "Your team has no run with this id.",
+        ),
+        Err(StatusCode::INTERNAL_SERVER_ERROR) => fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Unavailable,
+            "The retry couldn't be started. Try again.",
+        ),
+        Err(_) => fail(
+            StatusCode::CONFLICT,
+            ErrorCode::Invalid,
+            "This run can't be tried again: it still works, it was tried again already, or its work is done.",
         ),
     }
 }

@@ -937,6 +937,77 @@
         }
       }
     },
+    "/api/runner/runs/{run_id}/retry": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`POST /api/runner/runs/{run_id}/retry`: tries a run that ended again, as\nthe button on its page does and checked the same way.",
+        "operationId": "retry",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetryPost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelAnswer"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/runner/runs/{run_id}/conversation": {
       "get": {
         "tags": [
@@ -9652,6 +9723,16 @@
           "partly",
           "no"
         ]
+      },
+      "RetryPost": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/retry`.",
+        "properties": {
+          "place": {
+            "type": "string",
+            "description": "`here` (the machine that asks), `cloud`, or empty: where the run\nwent before."
+          }
+        }
       },
       "ReviewNoteBody": {
         "type": "object",
