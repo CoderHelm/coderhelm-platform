@@ -157,13 +157,15 @@ fn sbpl_str(p: &Path) -> String {
 
 /// The macOS sandbox profile for one run: writes in the worktree and the
 /// scratch folder (and the system's temporary and cache folders), no
-/// network but this machine's own ports, credentials unreadable.
+/// network but this machine's own ports, credentials unreadable. `keep`
+/// stays as it is, wherever it lies.
 pub fn macos_profile(
     worktree: &Path,
     scratch: &Path,
     home: &Path,
     root: &Path,
     extra_write: &[PathBuf],
+    keep: &[PathBuf],
 ) -> String {
     let mut p = String::from(
         "(version 1)\n(allow default)\n(deny network*)\n(allow network* (local ip \"localhost:*\"))\n(allow network* (remote ip \"localhost:*\"))\n(deny file-write*)\n(allow file-write*\n",
@@ -188,10 +190,19 @@ pub fn macos_profile(
         p.push_str(&format!("  (subpath \"{}\")\n", sbpl_str(&root.join(sub))));
     }
     p.push_str(")\n");
+    if !keep.is_empty() {
+        p.push_str("(deny file-write*\n");
+        for k in keep {
+            let k = k.canonicalize().unwrap_or_else(|_| k.clone());
+            p.push_str(&format!("  (subpath \"{}\")\n", sbpl_str(&k)));
+        }
+        p.push_str(")\n");
+    }
     p
 }
 
 /// The sandboxed argv for `inner`.
+#[allow(clippy::too_many_arguments)]
 pub fn wrap(
     sb: &Sandbox,
     inner: &[String],
@@ -200,6 +211,7 @@ pub fn wrap(
     home: &Path,
     root: &Path,
     extra_write: &[PathBuf],
+    keep: &[PathBuf],
 ) -> Option<Vec<String>> {
     match sb {
         Sandbox::None => None,
@@ -207,7 +219,7 @@ pub fn wrap(
             let mut a = vec![
                 "/usr/bin/sandbox-exec".to_string(),
                 "-p".into(),
-                macos_profile(worktree, scratch, home, root, extra_write),
+                macos_profile(worktree, scratch, home, root, extra_write, keep),
             ];
             a.extend(inner.iter().cloned());
             Some(a)
@@ -234,6 +246,10 @@ pub fn wrap(
             {
                 let s = w.to_string_lossy().to_string();
                 a.extend(["--bind".into(), s.clone(), s]);
+            }
+            for k in keep.iter().filter(|k| k.exists()) {
+                let s = k.to_string_lossy().to_string();
+                a.extend(["--ro-bind".into(), s.clone(), s]);
             }
             for h in HIDDEN {
                 let p = home.join(h);
@@ -510,7 +526,7 @@ fn this_tz() -> String {
 }
 
 /// The version of `tool` on this machine's PATH, asked the tool itself
-/// (never installed).
+/// (never installed), and never from a repository's folder.
 pub fn have_version(tool: &str, path: &str) -> String {
     let (bin, args): (&str, &[&str]) = match tool {
         "node" => ("node", &["--version"]),
@@ -524,8 +540,12 @@ pub fn have_version(tool: &str, path: &str) -> String {
         "bun" => ("bun", &["--version"]),
         _ => return String::new(),
     };
+    let Some(bin) = crate::project::which(bin, path) else {
+        return String::new();
+    };
     let out = Command::new(bin)
         .args(args)
+        .current_dir(crate::home::NO_REPO)
         .env_clear()
         .env("PATH", path)
         .stdin(Stdio::null())
@@ -773,6 +793,7 @@ impl Session {
             &self.home,
             &self.root,
             &self.extra_write,
+            &crate::copies::guarded(&self.worktree),
         )
         .ok_or_else(|| {
             Refuse::Couldnt(
@@ -1722,6 +1743,7 @@ mod tests {
             &home,
             Path::new("/r"),
             &[PathBuf::from("/code/checkout/.git/objects")],
+            &[],
         )
         .unwrap();
         assert!(a.contains(&"--unshare-net".to_string()));

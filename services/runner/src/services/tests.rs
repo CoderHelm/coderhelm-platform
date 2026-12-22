@@ -217,7 +217,7 @@ fn up_starts_the_servers_copy_checked_on_localhost_and_says_how_to_reach_it() {
     assert!(text.contains("redis runs under emulation; tests may be slow."));
     assert!(text.contains("needs the Docker socket"));
     // The file rendered is the mirror of the server's copy.
-    let cfgcall = cli.calls_with(&["config"]).pop().unwrap();
+    let cfgcall = cli.calls_with(&["config"]).remove(0);
     assert!(cfgcall
         .iter()
         .any(|a| a.ends_with("mirror/docker-compose.yml")));
@@ -225,11 +225,13 @@ fn up_starts_the_servers_copy_checked_on_localhost_and_says_how_to_reach_it() {
         std::fs::read_to_string(mirror.join("docker-compose.yml")).unwrap(),
         COMPOSE
     );
-    // `up` runs the checked file and the override, under the round's project.
+    // `up` runs the one file made of the checked file and the override, under
+    // the round's project.
     let upcall = cli.calls_with(&["up"]).pop().unwrap();
     let s = upcall.join(" ");
     assert!(s.contains("-p ch-run1-2"));
-    assert!(s.contains("compose.checked.json") && s.contains("compose.override.json"));
+    assert!(s.contains("-f ") && s.contains("compose.final.json"));
+    assert!(!s.contains("compose.checked.json") && !s.contains("compose.override.json"));
     assert!(s.contains("up -d --wait --wait-timeout 120 --pull missing --quiet-pull --no-build"));
     let checked: Value =
         serde_json::from_slice(&std::fs::read(sc.join("compose.checked.json")).unwrap()).unwrap();
@@ -312,6 +314,51 @@ fn a_refused_file_never_starts_and_says_which_attribute() {
     assert!(!text.contains(".ssh"));
     assert!(cli.calls_with(&["up"]).is_empty());
     assert_eq!(r.take_events().last().unwrap().state, "refused");
+}
+
+/// Compose's merge says something else than what was checked: nothing starts.
+#[test]
+fn the_merged_file_is_checked_before_anything_starts() {
+    let ctx = CheckCtx {
+        worktree: PathBuf::from("/nonexistent-ch/w"),
+        mirror: PathBuf::from("/nonexistent-ch/m"),
+        registries: vec!["docker.io/library/*".into()],
+        builds: false,
+    };
+    let good = json!({
+        "name": "ch-run1-2",
+        "services": {"db": {
+            "image": "postgres:16",
+            "command": null,
+            "environment": {"A": "x$$y"},
+            "cap_drop": compose::DROPPED,
+            "security_opt": [compose::NO_NEW_PRIVILEGES],
+            "ports": [{"target": 5432, "host_ip": "127.0.0.1", "protocol": "tcp", "mode": "ingress"}],
+            "volumes": [{"type": "volume", "source": "d", "target": "/d"}],
+        }},
+        "volumes": {"d": {"name": "ch-run1-2_d"}},
+        "networks": {"default": {"name": "ch-run1-2_default", "ipam": {}}},
+    });
+    let check = |v: &Value| compose::check_final(v, &ctx, "ch-run1-2");
+    assert_eq!(check(&good), Ok(()));
+    for (at, v) in [
+        ("/services/db/privileged", json!(true)),
+        ("/services/db/environment/A", json!("${HOME}")),
+        ("/services/db/cap_drop", json!(["MKNOD"])),
+        ("/services/db/security_opt", json!(["seccomp:unconfined"])),
+        ("/services/db/security_opt", json!(null)),
+        ("/services/db/ports/0/host_ip", json!("0.0.0.0")),
+        ("/services/db/ports/0/published", json!("5432")),
+        ("/services/db/container_name", json!("mine")),
+        ("/volumes/d/name", json!("another_project_d")),
+        ("/networks/default/name", json!("another_network")),
+        ("/services/db/env_file", json!([{"path": "/etc/passwd"}])),
+    ] {
+        let mut bad = good.clone();
+        let (parent, key) = at.rsplit_once('/').unwrap();
+        bad.pointer_mut(parent).unwrap()[key] = v;
+        assert!(check(&bad).is_err(), "{at}");
+    }
 }
 
 #[test]
@@ -650,6 +697,184 @@ fn real_docker_round() {
         .unwrap();
     assert!(String::from_utf8_lossy(&vols.stdout).trim().is_empty());
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A round over a compose file, on the Docker of this machine.
+fn real(compose: &str) -> (Round, PathBuf) {
+    crate::home::ensure().unwrap();
+    let base = std::env::temp_dir().join(format!("ch-real-{}", rand::random::<u32>()));
+    let wt = base.join("work");
+    std::fs::create_dir_all(&wt).unwrap();
+    let mut g = grant();
+    g.memory_gb = 4;
+    g.engines = vec![
+        Engine::DockerDesktop,
+        Engine::Colima,
+        Engine::Orbstack,
+        Engine::Podman,
+        Engine::DockerEngine,
+    ];
+    let cfg = RoundCfg {
+        run_id: format!("run_smoke{}", rand::random::<u16>()),
+        round: 1,
+        epoch: 1,
+        repo: "acme/web".into(),
+        base_sha: "x".into(),
+        worktree: wt,
+        scratch: base.join("scratch"),
+        root: crate::home::root(),
+        home: crate::home::user_home(),
+        grant: g,
+        job_services: vec![],
+        compose_dir: String::new(),
+    };
+    let mut r = Round::new(cfg, base.clone());
+    r.src = Box::new(MapSource(
+        [("compose.yaml".to_string(), compose.to_string())].into(),
+    ));
+    (r, base)
+}
+
+fn docker_says(args: &[&str]) -> String {
+    let o = std::process::Command::new("docker")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+/// Good files, each read twice by a real Compose and given to `up`. Starts
+/// nothing: Compose gets no engine. `CODERHELM_REAL_COMPOSE=<docker>`.
+#[test]
+#[ignore]
+fn real_compose_reads_the_checked_file_back() {
+    let Ok(bin) = std::env::var("CODERHELM_REAL_COMPOSE") else {
+        return;
+    };
+    let db = "services:\n  db:\n    image: postgres:16-alpine\n    environment: {POSTGRES_PASSWORD: \"a$$b\"}\n    ports: [\"5432:5432\"]\n";
+    let more = "    healthcheck: {test: [\"CMD-SHELL\", \"pg_isready\"], interval: 2s, retries: 30}\n    volumes: [\"data:/var/lib/postgresql/data\"]\n    networks: [back]\n    cpus: 1\n    mem_limit: 512m\n    ulimits: {nofile: 1024}\n    shm_size: 128m\n    tmpfs: [/tmp]\n    stop_grace_period: 5s\n  web:\n    image: node:22\n    command: [\"node\", \"x.js\"]\n    depends_on: {db: {condition: service_healthy}}\n    networks: [back]\n    deploy: {resources: {limits: {cpus: \"0.5\", memory: 256M}}}\nvolumes:\n  data: {name: theirs}\nnetworks:\n  back: {}\n";
+    for file in [db.to_string(), format!("{db}{more}")] {
+        let mut cli = ready_cli(Path::new("/unused"));
+        cli.compose = Some(PathBuf::from(&bin));
+        let (mut r, _) = round(Some(cli.clone()), &[("compose.yaml", &file)], vec![]);
+        let (text, _) = r.call("services_up", &json!({}));
+        println!("{text}");
+        assert!(
+            !cli.calls_with(&["compose", "up"]).is_empty(),
+            "{file}\n{text}"
+        );
+    }
+}
+
+/// The databases repositories use most, healthy with the reduced rights,
+/// each with a volume of the round's own whatever name the file gives it.
+/// CI only: `CODERHELM_REAL_DOCKER=1` (scripts/runner/test_services.sh).
+#[test]
+#[ignore]
+fn real_docker_databases_start_with_reduced_rights() {
+    if std::env::var("CODERHELM_REAL_DOCKER").is_err() {
+        return;
+    }
+    let _h = crate::home::testenv::home("svcdbs");
+    let kept = format!("ch-test-kept-{}", rand::random::<u32>());
+    docker_says(&["volume", "create", &kept]);
+    let (mut r, base) = real(&format!(
+        r#"services:
+  pg:
+    image: postgres:16-alpine
+    environment: {{POSTGRES_PASSWORD: "${{PW:-postgres}}"}}
+    volumes: ["data:/var/lib/postgresql/data"]
+    healthcheck: {{test: ["CMD-SHELL", "pg_isready -U postgres"], interval: 2s, retries: 40}}
+  my:
+    image: mysql:8.4
+    environment: {{MYSQL_ROOT_PASSWORD: root}}
+    healthcheck: {{test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -proot"], interval: 3s, retries: 40}}
+  cache:
+    image: redis:7-alpine
+    healthcheck: {{test: ["CMD", "redis-cli", "ping"], interval: 2s, retries: 30}}
+  docs:
+    image: mongo:7
+    healthcheck: {{test: ["CMD-SHELL", "mongosh --quiet --eval 'db.runCommand({{ping: 1}}).ok'"], interval: 3s, retries: 40}}
+volumes:
+  data: {{name: {kept}}}
+"#
+    ));
+    let (text, err) = r.call("services_up", &json!({}));
+    println!("{text}");
+    assert!(!err, "{text}");
+    let project = r.project().to_string();
+    let ids = docker_says(&[
+        "ps",
+        "-q",
+        "--filter",
+        &format!("label=com.docker.compose.project={project}"),
+    ]);
+    assert_eq!(ids.lines().count(), 4, "{ids}");
+    for id in ids.lines() {
+        let v: Value =
+            serde_json::from_str(&docker_says(&["inspect", "--format", "{{json .}}", id])).unwrap();
+        let h = &v["HostConfig"];
+        assert_eq!(h["Privileged"], false);
+        assert!(h["SecurityOpt"].to_string().contains("no-new-privileges"));
+        for c in compose::DROPPED {
+            assert!(
+                h["CapDrop"].to_string().contains(c),
+                "{c}: {}",
+                h["CapDrop"]
+            );
+        }
+        assert!(!v["Mounts"].to_string().contains(&kept), "{}", v["Mounts"]);
+    }
+    r.end();
+    // The volume that was here before is still here.
+    assert_eq!(
+        docker_says(&["volume", "ls", "-q", "--filter", &format!("name={kept}")]),
+        kept
+    );
+    docker_says(&["volume", "rm", &kept]);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Files the check refuses start nothing, with the real Compose.
+#[test]
+#[ignore]
+fn real_docker_a_refused_file_starts_nothing() {
+    if std::env::var("CODERHELM_REAL_DOCKER").is_err() {
+        return;
+    }
+    let _h = crate::home::testenv::home("svcrefused");
+    for line in [
+        "privileged: true",
+        "privileged: ${P:-true}",
+        "privileged: \"true\"",
+        "device_cgroup_rules: [\"b 8:* rwm\"]",
+        "runtime: runc",
+        "post_start: [{command: [\"true\"], privileged: true}]",
+        "volumes: [\"${D:-/etc}:/x\"]",
+        "network_mode: ${N:-host}",
+        "deploy: {resources: {reservations: {devices: [{capabilities: [gpu]}]}}}",
+    ] {
+        let (mut r, base) = real(&format!(
+            "services:\n  a:\n    image: redis:7-alpine\n    {line}\n"
+        ));
+        let (text, err) = r.call("services_up", &json!({}));
+        println!("{line}: {text}");
+        assert!(err && r.used().state == "refused", "{line}: {text}");
+        let left = docker_says(&[
+            "ps",
+            "-aq",
+            "--filter",
+            &format!("label=com.docker.compose.project={}", r.project()),
+        ]);
+        assert!(left.is_empty(), "{line}");
+        r.end();
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 /// A CI reproduction whose job needs Postgres, with "Run job steps in the

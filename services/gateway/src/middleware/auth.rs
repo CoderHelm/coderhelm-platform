@@ -442,7 +442,8 @@ async fn api_key_request(
                     "missing_scope",
                     &format!(
                         "This API key doesn't have the \"{}\" scope ({}).",
-                        capability.key, capability.label
+                        capability.key,
+                        api_keys::scope_words(capability)
                     ),
                     Some(capability.key),
                 ),

@@ -88,7 +88,7 @@ pub async fn list(
         .map(|c| {
             json!({
                 "key": c.key,
-                "label": c.label,
+                "label": keys::scope_words(c),
                 "always": c.key == keys::BASE_SCOPE,
                 "allowed": actor.holds(c.key),
                 // It starts or changes work, so the key's repositories matter.

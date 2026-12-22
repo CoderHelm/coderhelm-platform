@@ -512,7 +512,7 @@ async fn try_auto_continue(
     if state.config.ticket_queue_url.is_empty() {
         return Handoff::Stopped("no queue to continue on".into());
     }
-    if let Some(reason) = check_budget_exceeded(state, &msg.team_id).await {
+    if let Some(reason) = over_limit(state, &msg.team_id, run_id).await {
         return Handoff::Stopped(reason);
     }
     if !steps::under_ceiling(msg.continuation) {
@@ -1093,6 +1093,25 @@ mod continuation_tests {
         assert!(rp.contains(concat!("plan_coverage::", "settle_generated(")));
     }
 
+    /// Tokens on a person's machine count toward no limit, so no limit stops
+    /// the run they are for once the machine has it.
+    #[test]
+    fn a_run_on_a_machine_is_not_paused_by_the_clouds_limit() {
+        use common::local_runs::api::machines::Executor;
+        use common::local_runs::store::RunRecord;
+        let mut r = RunRecord::default();
+        // Offered, not started: like any run.
+        assert!(!super::on_a_machine(&r, "mac"));
+        r.lease.epoch = 1;
+        assert!(super::on_a_machine(&r, "mac"));
+        assert!(!super::on_a_machine(&r, "cloud"));
+        // Its code went to the cloud.
+        r.cloud_code_started_at = 1;
+        assert!(!super::on_a_machine(&r, "mac"));
+        r.executor = Executor::Local;
+        assert!(super::on_a_machine(&r, "cloud"));
+    }
+
     /// The team's usage limit stops a run between steps: the next step is
     /// never queued once the meter says so (and a queued one is refused by
     /// the budget gate every step starts with).
@@ -1102,7 +1121,7 @@ mod continuation_tests {
         let start = src.find("\nasync fn try_auto_continue(").unwrap();
         let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
         let budget = body
-            .find("check_budget_exceeded(state, &msg.team_id)")
+            .find("over_limit(state, &msg.team_id, run_id)")
             .unwrap();
         let send = body.find(".send_message()").unwrap();
         assert!(
@@ -1112,7 +1131,7 @@ mod continuation_tests {
         assert!(body.contains("return Handoff::Stopped(reason);"));
         let rp = src.find("\nasync fn run_passes(").unwrap();
         let gate = src[rp..]
-            .find("check_budget_exceeded(state, &msg.team_id)")
+            .find("over_limit(state, &msg.team_id, run_id)")
             .unwrap();
         let first_pass = src[rp..].find("update_pass(").unwrap();
         assert!(gate < first_pass, "every step starts with the usage check");
@@ -1547,6 +1566,7 @@ pub mod plan_sync;
 /// Plugin runs, publishing, source sync and results.
 pub mod plugins;
 mod pr;
+pub mod pr_care;
 mod pr_holder;
 pub mod pr_notify;
 pub mod pr_outcomes;
@@ -2665,7 +2685,7 @@ async fn run_passes(
     // (its continuation kept), and it goes on by itself when the month
     // turns or the limit is raised (`token_room`). The ending is written
     // here, once: nothing is returned for the error path to end again.
-    if let Some(reason) = check_budget_exceeded(state, &msg.team_id).await {
+    if let Some(reason) = over_limit(state, &msg.team_id, run_id).await {
         info!(run_id, team_id = %msg.team_id, %reason, "Run paused: the token limit is reached");
         let duration = start.elapsed().as_secs();
         let _ = end_at_usage_limit(state, msg, run_id, &reason, usage, duration).await;
@@ -3374,7 +3394,7 @@ async fn run_passes(
         let taken = load_run_plan(state, msg, prev).await;
         if let Some(p) = &taken {
             plan::mark_plan_run(state, msg, run_id).await;
-            save_run_triage(state, msg, run_id, &p.triage, &p.used_mcp_ids).await;
+            save_run_triage(state, msg, run_id, &p.triage, &p.used_mcp_ids, false).await;
             info!(run_id, retried = %prev, "Retry: taking up the earlier run's plan");
         }
         taken
@@ -3388,6 +3408,13 @@ async fn run_passes(
     if retry_keeps_branch {
         msg.retry_of_run = true;
     }
+    // Where the plan is written, before anything is read for it: a run a
+    // person's machine plans calls no model here to triage it, to read the
+    // code for context or to compare it with other work. The machine's
+    // planner does all of it in the clone (`plan_here::BEFORE_PLANNING`).
+    let provider = provider.planned_on_machine(
+        local_run::plan_here::goes_to_machine(state, msg, run_id, &github).await,
+    );
     // Planning that ran out of time before its first plan keeps this run's
     // own triage (and what it resolved and recalled).
     let own_triage = if own_plan.is_none() && plan_resume.is_some() {
@@ -3395,6 +3422,9 @@ async fn run_passes(
     } else {
         None
     };
+    // The machine didn't plan it after all: what was left to it is read now.
+    let reads_now = !provider.on_machine() && own_triage.as_ref().is_some_and(|t| t.for_machine);
+    let own_triage = own_triage.filter(|_| !reads_now);
 
     let mut used_mcp_ids: Vec<String> = Vec::new();
     let (mut triage_result, own_plan) = match (own_plan, own_triage) {
@@ -3434,7 +3464,11 @@ async fn run_passes(
             update_pass(state, &msg.team_id, run_id, "triage").await?;
             let pass_start = std::time::Instant::now();
             let usage_before = usage.clone();
-            let mut triage_result = triage::run(state, msg, &github, &provider, usage).await?;
+            let mut triage_result = if provider.on_machine() {
+                triage::by_rule(msg)
+            } else {
+                triage::run(state, msg, &github, &provider, usage).await?
+            };
             write_pass_trace(
                 state,
                 &msg.team_id,
@@ -3451,13 +3485,20 @@ async fn run_passes(
                 state,
                 &msg.team_id,
                 run_id,
-                &format!("Triaged as {} complexity", triage_result.complexity),
+                &if provider.on_machine() {
+                    "Read the ticket. The person's machine reads the code and plans".to_string()
+                } else {
+                    format!("Triaged as {} complexity", triage_result.complexity)
+                },
             )
             .await;
             info!(run_id, "Triage complete");
 
             // --- Resolve external references via MCP tools ---
-            if !mcp_plugins.is_empty() && !state.config.mcp_proxy_function_name.is_empty() {
+            if !provider.on_machine()
+                && !mcp_plugins.is_empty()
+                && !state.config.mcp_proxy_function_name.is_empty()
+            {
                 let external_context =
                     resolve::run(state, msg, &mcp_plugins, &provider, usage).await;
                 if !external_context.is_empty() {
@@ -3473,7 +3514,15 @@ async fn run_passes(
                 triage_result.summary.push_str(&memory_context);
                 info!(run_id, "Injected agent memory context");
             }
-            save_run_triage(state, msg, run_id, &triage_result, &used_mcp_ids).await;
+            save_run_triage(
+                state,
+                msg,
+                run_id,
+                &triage_result,
+                &used_mcp_ids,
+                provider.on_machine(),
+            )
+            .await;
             (triage_result, None)
         }
     };
@@ -3581,7 +3630,7 @@ async fn run_passes(
     // own one that lacks part of the ticket doesn't: the run builds what it
     // lacks on its branch and carries it there (see `covering`) ---
     let mut continue_in: Option<(covering::Remembered, stack::Dependency)> = None;
-    if !resumed_plan && plan_resume.is_none() {
+    if !resumed_plan && (plan_resume.is_none() || reads_now) {
         // A retry on a ticket an earlier run ended as covered keeps that
         // decision while its pull request is open and nobody wrote since:
         // decided here, before anything is built, never by building a
@@ -4005,6 +4054,11 @@ async fn run_passes(
             no_decision_reason(dep_run.is_some()),
         );
     }
+    // A machine's planner settled what kind of work this is
+    // (`triage::as_planned`): the later passes hold the change to that.
+    if let Some(d) = plan_result.fix.as_ref().filter(|_| provider.on_machine()) {
+        triage_result.intent = d.intent;
+    }
 
     // --- Repo check, before anything is decided on this plan ---
     // A plan written against the wrong repo (its files live in another
@@ -4033,7 +4087,9 @@ async fn run_passes(
             usage,
         )
         .await;
-        let switch_to = v.switch_repo.take();
+        // A person's machine planned with the repository open, and codes in
+        // it: neither a switch nor a file tag is planned again here.
+        let switch_to = v.switch_repo.take().filter(|_| !provider.on_machine());
         // The repo the ticket names as its own is never left for one the
         // plan merely mentions more: work the plan puts in another repo
         // goes there as a linked pull request (`infra_repo::link_named_change`).
@@ -4153,7 +4209,8 @@ async fn run_passes(
                 }
             }
         }
-        let codes = !plan_result.tasks.starts_with("NO_CHANGES_NEEDED:")
+        let codes = !provider.on_machine()
+            && !plan_result.tasks.starts_with("NO_CHANGES_NEEDED:")
             && !plan_result.tasks.starts_with("CLARIFICATION_NEEDED:")
             && matches!(
                 fix_location::route_for_plan(plan_result.fix.as_ref(), &plan_result.tasks),
@@ -5377,6 +5434,7 @@ false,
         implement::ImplementResult {
             files_modified,
             timed_out: false,
+            ended_by_itself: true,
             conversation_log: vec![],
             writes: Default::default(),
             outside_plan: Vec::new(),
@@ -5812,8 +5870,18 @@ false,
                     .await
                     .and_then(|r| {
                         // Partial work never reaches the PR: it stays on the WIP
-                        // branch, and the run starts over below.
-                        if r.timed_out {
+                        // branch, and the run starts over below. A step that
+                        // finished in its wrap-up window, checked green on its
+                        // last edit, isn't partial (`round::time_up`).
+                        let finished = !r.files_modified.is_empty()
+                            && round::time_up(&round::Ended {
+                                files: r.files_modified.clone(),
+                                owed: r.owed.clone(),
+                                unchecked: r.evidence.sandbox.refused_for_time,
+                                by_itself: r.ended_by_itself,
+                                ..Default::default()
+                            }) == round::TimeUp::Gate;
+                        if r.timed_out && !finished {
                             Err(format!("ran out of time; its work is kept on `{fix_wip}`").into())
                         } else {
                             Ok(Some(r))
@@ -8850,9 +8918,11 @@ async fn plan_again_or_stop(
     ps.checked = false;
     steps::save_plan(state, &msg.team_id, run_id, ps).await;
     plan::unmark_plan_run(state, msg).await;
+    // A plan a person's machine wrote is asked of that machine again.
+    let again = local_run::plan_here::start_over(state, msg, run_id).await;
     match try_auto_continue(
         state,
-        msg,
+        again.as_ref().unwrap_or(msg),
         run_id,
         &None,
         &[],
@@ -8981,7 +9051,7 @@ pub(crate) async fn recheck_at_checks(
     if state.config.ticket_queue_url.is_empty() {
         return Handoff::Stopped("no queue to continue on".into());
     }
-    if let Some(reason) = check_budget_exceeded(state, &msg.team_id).await {
+    if let Some(reason) = over_limit(state, &msg.team_id, run_id).await {
         return Handoff::Stopped(reason);
     }
     if !steps::under_ceiling(msg.continuation) {
@@ -9577,6 +9647,7 @@ async fn run_repo_pipeline(
         implement::ImplementResult {
             files_modified,
             timed_out: false,
+            ended_by_itself: true,
             conversation_log: vec![],
             writes: Default::default(),
             outside_plan: Vec::new(),
@@ -10634,6 +10705,22 @@ pub(crate) enum GaveUp {
 }
 
 impl GaveUp {
+    /// Every way the CI fix loop ends: each is in `common::endings`.
+    #[cfg(test)]
+    pub(crate) const ALL: [GaveUp; 11] = [
+        GaveUp::Budget,
+        GaveUp::Stalled,
+        GaveUp::NoChange,
+        GaveUp::NoProgress,
+        GaveUp::Held,
+        GaveUp::FixError,
+        GaveUp::RedOnBase,
+        GaveUp::UnrelatedTest,
+        GaveUp::AwaitsContent,
+        GaveUp::NeedsOutside,
+        GaveUp::NeedsPermission,
+    ];
+
     /// The ending as CoderHelm's own problem, typed: its fix count, a dead
     /// end (the same failure, fixes that change nothing) or its own fault.
     /// `None` for an ending a reason outside CoderHelm owns (the base, an
@@ -11956,6 +12043,11 @@ async fn merged_work(
         info!(run_id, pr = %pr.subject(), "The ticket asks for a separate change: the merged PR isn't checked");
         return MergedWork::GoOn;
     }
+    // The planner on the person's machine reads what merged in the branch
+    // itself: the ticket's history names it in the request.
+    if provider.on_machine() {
+        return MergedWork::GoOn;
+    }
     let mut tries = 0;
     let verdict = loop {
         tries += 1;
@@ -12328,6 +12420,38 @@ pub(crate) async fn check_budget_exceeded(state: &WorkerState, team_id: &str) ->
     .await
     .unwrap_or_default();
     limits.reached(&totals).map(|hit| budget_reason(&hit))
+}
+
+/// [`check_budget_exceeded`] for one run. A run a person's machine is doing
+/// is never paused by it: the machine uses that person's Claude plan, and the
+/// limit is on the cloud's tokens. A run whose code moved to the cloud is
+/// held to it again.
+async fn over_limit(state: &WorkerState, team_id: &str, run_id: &str) -> Option<String> {
+    let reason = check_budget_exceeded(state, team_id).await?;
+    let rec = local_run::tables(state).run_local(team_id, run_id).await;
+    let plan_on = local_run::land::rec_text(state, team_id, run_id, "plan_on").await;
+    if rec
+        .ok()
+        .flatten()
+        .is_some_and(|r| on_a_machine(&r, &plan_on))
+    {
+        info!(
+            run_id,
+            team_id, "The token limit is reached; the run goes on, on a person's machine"
+        );
+        return None;
+    }
+    Some(reason)
+}
+
+/// Whether a person's machine is doing the run: it codes there, or it planned
+/// it and the cloud hasn't started its code.
+fn on_a_machine(r: &common::local_runs::store::RunRecord, plan_on: &str) -> bool {
+    use common::local_runs::api::machines::Executor;
+    r.executor == Executor::Local
+        || (plan_on == common::local_runs::api::plan_here::PlanOn::Mac.as_str()
+            && r.cloud_code_started_at == 0
+            && r.lease.epoch > 0)
 }
 
 /// The run failure reason for a reached limit, naming which one.
@@ -13881,7 +14005,12 @@ pub async fn load_team_instructions(
 ) -> String {
     let global = load_content(state, team_id, "INSTRUCTIONS#GLOBAL").await;
     let repo = load_content(state, team_id, &format!("INSTRUCTIONS#REPO#{owner}/{name}")).await;
-    join_team_instructions(&global, &repo)
+    let team = join_team_instructions(&global, &repo);
+    // A round on a person's pull request is told what it may not do there.
+    match crate::clients::kept::current() {
+        Some(k) => join_team_instructions(&team, &k.rules),
+        None => team,
+    }
 }
 
 fn join_team_instructions(global: &str, repo: &str) -> String {
@@ -14700,7 +14829,8 @@ async fn validate_plan(
     // 4. LLM repo-fit check — ask the LLM if this plan actually belongs in this repo.
     //    Uses AGENTS#GLOBAL context, repo description, directory listing, and plan summary
     //    to detect mismatches that deterministic checks miss (e.g. new files, same language).
-    if switch_repo.is_none() && !files_here && team_repos.len() > 1 {
+    //    A machine's plan was written in this repository's clone: its files say it.
+    if switch_repo.is_none() && !files_here && team_repos.len() > 1 && !provider.on_machine() {
         let current_repo = format!("{repo_owner}/{repo_name}");
 
         // Gather context: AGENTS#GLOBAL + repo info + directory listing
@@ -15849,6 +15979,10 @@ async fn load_existing_plan(
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RunTriage {
     triage: triage::TriageResult,
+    /// Read by rule because a person's machine was to plan the run: the
+    /// cloud reads the ticket properly before it plans in its place.
+    #[serde(default)]
+    for_machine: bool,
     #[serde(default)]
     used_mcp_ids: Vec<String>,
 }
@@ -15875,9 +16009,11 @@ async fn save_run_triage(
     run_id: &str,
     triage: &triage::TriageResult,
     used_mcp_ids: &[String],
+    for_machine: bool,
 ) {
     let Ok(json) = serde_json::to_string(&serde_json::json!({
         "triage": triage,
+        "for_machine": for_machine,
         "used_mcp_ids": used_mcp_ids,
     })) else {
         return;

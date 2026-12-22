@@ -212,7 +212,9 @@ fn every_push_is_followed_by_the_rebuild_and_no_run_completes_stale() {
     assert!(tracked.contains("branch_moved_by(") && tracked.contains("note_branch_moved("));
     let main = include_str!("../../main.rs");
     let handle = fn_src(main, "async fn handle_message(");
-    let inner = handle.find("handle_message_inner(").unwrap();
+    // Every message goes through `handle_kept`, whatever pull request it is on.
+    assert!(fn_src(main, "async fn handle_kept(").contains("handle_message_inner("));
+    let inner = handle.find("handle_kept(").unwrap();
     assert!(handle[inner..].contains("description::reconcile_moved("));
     // The paths that pushed in this run and called nothing: all end in a
     // reconcile now, without knowing about it.

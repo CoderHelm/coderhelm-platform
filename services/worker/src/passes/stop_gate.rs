@@ -50,6 +50,12 @@ pub async fn diagnosis(
     if let Some(d) = cached_diagnosis(run_id) {
         return d;
     }
+    // The planner on the person's machine reads the ticket's diagnosis
+    // itself (`plan_here::BEFORE_PLANNING`). Never kept: the cloud reads it
+    // when that machine goes away.
+    if provider.on_machine() {
+        return TicketDiagnosis::default();
+    }
     let text = format!("{}\n{}\n{}", msg.title, msg.body, thread);
     let d = match crate::agent::anthropic::converse_json(
         &provider.client(),
@@ -484,6 +490,11 @@ pub async fn existing_work(
     if found.is_empty() {
         return None;
     }
+    // The person's machine decides whether one of these does the work: they
+    // are named in its request (`open_work_note`).
+    if provider.on_machine() {
+        return None;
+    }
     let mut read = Vec::new();
     for (pr, signals) in found {
         let v = match crate::agent::anthropic::converse_json(
@@ -516,6 +527,54 @@ pub async fn existing_work(
         read.push((pr, signals, v));
     }
     existing_work::decide(&read, false, &|p| decided.contains(&p.subject()))
+}
+
+/// The open pull requests that may already do the ticket's work, named for
+/// the planner on a person's machine: it reads them and decides, where a run
+/// planned here compares them with a model ([`existing_work`]).
+pub async fn open_work_note(msg: &TicketMessage, github: &GitHubClient) -> String {
+    let (owner, repo) = (&msg.repo_owner, &msg.repo_name);
+    let full = format!("{owner}/{repo}");
+    let Ok(list) = github.list_open_pulls(owner, repo).await else {
+        return String::new();
+    };
+    let prs: Vec<OpenPr> = list
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| OpenPr::from_github(&full, p))
+                .take(60)
+                .collect()
+        })
+        .unwrap_or_default();
+    let found = existing_work::candidates(&prs, &|_| false, &msg.ticket_id, &[], &[], &[], 3);
+    open_work_lines(&found.into_iter().map(|(p, _)| p).collect::<Vec<_>>())
+}
+
+/// Pure: the planner's lines for open pull requests near the ticket.
+fn open_work_lines(prs: &[OpenPr]) -> String {
+    if prs.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<String> = prs
+        .iter()
+        .map(|p| {
+            format!(
+                "- {}#{} \"{}\" by {}, branch `{}`",
+                p.repo,
+                p.number,
+                common::truncate_str(p.title.trim(), 200),
+                p.author,
+                p.head
+            )
+        })
+        .collect();
+    format!(
+        "\n\n## Open pull requests near this ticket\nRead each one's branch before you plan. When one \
+         already does all of this ticket's work, set tasks.md to EXACTLY `NO_CHANGES_NEEDED: \
+         <reason>` and name it. When it does part, plan only what it lacks.\n{}\n",
+        lines.join("\n")
+    )
 }
 
 /// The coverage verdict on the pull requests for the ticket that already

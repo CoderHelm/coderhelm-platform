@@ -623,6 +623,9 @@ pub enum MachineNoteKind {
     CommitsUnsigned,
     /// The Mac stays awake while a run goes (on power).
     KeptAwake,
+    /// Local services wait for a newer runner
+    /// (`crate::services::MIN_RUNNER`); the server adds it.
+    ServicesNeedUpdate,
     /// A check the runner couldn't make (`crate::unchecked`): the server
     /// writes its words from the runner's `unchecked` list.
     Unchecked,
@@ -713,6 +716,11 @@ impl MachineNote {
                 "This Mac stays awake while a run goes, when it's plugged in.".into(),
                 "A closed lid still sleeps most Macs; the run picks up when it wakes.",
                 false,
+            ),
+            K::ServicesNeedUpdate => (
+                "Update coderhelm to use services.".into(),
+                "Until then, runs here go on without your repositories' services. Run: coderhelm update",
+                true,
             ),
             K::Unchecked => (
                 format!("CoderHelm couldn't check {}.", if d.is_empty() { "something on this machine" } else { d.as_str() }),
@@ -1367,6 +1375,9 @@ pub struct RunLocal {
     /// Where the run codes and why, for the top of the run page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<Placement>,
+    /// The run's tokens on the person's Claude plan and in the cloud, apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::usage::RunUsage>,
     /// Team work an admin routed ("Where work runs"): its kind, and the
     /// line "Team work: Security fix for ..., routed by Alex Kim".
     #[serde(default, skip_serializing_if = "Option::is_none")]

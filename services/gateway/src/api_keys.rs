@@ -158,6 +158,17 @@ pub fn works(scope: &str) -> bool {
     })
 }
 
+/// What a scope lets a key do, in words. A capability's own label says what a
+/// person's role covers, which is more than the public routes a key reaches.
+pub fn scope_words(c: &Capability) -> &'static str {
+    match c.key {
+        BASE_SCOPE => "Read runs, plans, voyages, reviews, repositories and usage",
+        "runs" => "Retry or cancel runs, answer their questions, send them messages, and keep pull requests ready to merge",
+        "plans" => "Create plans and voyages, change them and run them",
+        _ => c.label,
+    }
+}
+
 fn is_key_scope(key: &str) -> bool {
     key_scopes().iter().any(|c| c.key == key)
 }
@@ -807,6 +818,31 @@ pub(crate) mod tests {
                 assert!(!works(c.key), "{}", c.key);
             }
         }
+    }
+
+    /// A route made public under this scope needs its words changed too.
+    #[test]
+    fn the_runs_scope_says_what_a_key_can_do() {
+        let runs = CAPABILITIES.iter().find(|c| c.key == "runs").unwrap();
+        let reached: BTreeSet<&str> = crate::openapi::PUBLIC_ROUTES
+            .iter()
+            .filter(|r| r.key_handler().is_some_and(|h| runs.handlers.contains(&h)))
+            .map(|r| r.path)
+            .collect();
+        assert_eq!(
+            reached,
+            BTreeSet::from([
+                "/api/prs/care",
+                "/api/runs/:run_id/answer",
+                "/api/runs/:run_id/cancel",
+                "/api/runs/:run_id/messages",
+                "/api/runs/:run_id/retry",
+            ])
+        );
+        assert_eq!(
+            scope_words(runs),
+            "Retry or cancel runs, answer their questions, send them messages, and keep pull requests ready to merge"
+        );
     }
 
     /// A key made by `maker` in `team`, kept in `mem`; returns the token.
