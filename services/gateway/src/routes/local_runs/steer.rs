@@ -143,6 +143,7 @@ pub async fn retry(
         Ok(c) => c,
         Err(r) => return r,
     };
+    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
     // Where it was asked from, or as the run went before.
     let run_where = match req.place.as_str() {
         "" => None,
