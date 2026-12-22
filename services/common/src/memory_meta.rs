@@ -7,6 +7,50 @@
 /// A pinned memory reaches the agents on every ticket, not only when relevant.
 pub const PINNED: &str = "pinned";
 
+/// How alike two learnings are (cosine of their embeddings) when they are
+/// about the same thing: the memory engine's own bar for a correction to
+/// replace what it corrects.
+pub const SAME_SUBJECT: f32 = 0.5;
+
+/// Cosine similarity of two embeddings; 0 when they can't be compared.
+pub fn similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() {
+        return 0.0;
+    }
+    let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let d = norm(a) * norm(b);
+    if d > 0.0 {
+        dot / d
+    } else {
+        0.0
+    }
+}
+
+/// The order recalled learnings are given in, as positions in `chosen`
+/// (created at, embedding; most relevant first).
+///
+/// Which learnings are given is decided by relevance alone: with the
+/// engine's freshness bonus, any learning stored lately went ahead of an old
+/// one that answers the task, and could take its place. Age decides one
+/// thing only: of two about the same subject ([`SAME_SUBJECT`]) the newer
+/// goes first, because it may say what the older one no longer does.
+/// (Where the engine knows a learning was replaced, it isn't recalled.)
+pub fn newer_first(chosen: &[(u64, &[f32])]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::with_capacity(chosen.len());
+    for (i, (at, v)) in chosen.iter().enumerate() {
+        let before = out.iter().position(|&o| {
+            let (older, ov) = chosen[o];
+            older < *at && similarity(ov, v) >= SAME_SUBJECT
+        });
+        match before {
+            Some(p) => out.insert(p, i),
+            None => out.push(i),
+        }
+    }
+    out
+}
+
 const RUN: &str = "run:";
 const TICKET: &str = "ticket:";
 const TITLE: &str = "title:";
@@ -335,6 +379,26 @@ pub fn agent_uses_since(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_newer_learning_goes_first_only_on_the_same_subject() {
+        let (a, near_a, b) = ([1.0, 0.0], [0.8, 0.6], [0.0, 1.0]);
+        // Unrelated and stored today: it stays behind the relevant old one.
+        assert_eq!(newer_first(&[(1, &a), (9, &b)]), [0, 1]);
+        // About the same thing: the newer one first, the older still given.
+        assert_eq!(newer_first(&[(1, &a), (9, &near_a)]), [1, 0]);
+        // Already newest first: nothing moves.
+        assert_eq!(newer_first(&[(9, &a), (1, &near_a)]), [0, 1]);
+        // It takes the older one's place and passes nobody else.
+        let c = [0.0, 0.0, 1.0];
+        let (a3, n3, b3) = ([1.0, 0.0, 0.0], [0.9, 0.1, 0.0], [0.0, 1.0, 0.0]);
+        assert_eq!(
+            newer_first(&[(5, &c), (1, &a3), (2, &b3), (9, &n3)]),
+            [0, 3, 1, 2]
+        );
+        assert_eq!(similarity(&a, &[1.0]), 0.0);
+        assert_eq!(similarity(&[0.0, 0.0], &a), 0.0);
+    }
 
     #[test]
     fn the_agent_read_count_names_no_reserved_word_bare() {
