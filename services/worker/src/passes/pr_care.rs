@@ -130,6 +130,12 @@ pub async fn let_go(state: &WorkerState, run_id: &str, end: End<'_>) -> bool {
     let Some(k) = kept::current().filter(|k| k.run_id == run_id) else {
         return false;
     };
+    // A fix the round kept is on the run, which rests now: it goes on the
+    // pull request's record, so it is said as written and not pushed.
+    let kept_fix = match run_item(state, &k.team, run_id).await {
+        Ok(Some(i)) => common::run_round::Incomplete::from_item(&i),
+        _ => None,
+    };
     rest(state, &k.team, run_id, &k.repo, k.number).await;
     let (tried, question, gave_up) = match end {
         End::Done => return true,
@@ -151,6 +157,9 @@ pub async fn let_go(state: &WorkerState, run_id: &str, end: End<'_>) -> bool {
             for t in tried.iter().filter(|t| !care::is_stop(t)) {
                 c.note_tried(t);
             }
+            if let Some(inc) = kept_fix.as_ref().filter(|_| gave_up) {
+                note_round(c, inc);
+            }
             c.gave_up |= gave_up;
             if !question.is_empty() {
                 c.question = question.clone();
@@ -160,6 +169,13 @@ pub async fn let_go(state: &WorkerState, run_id: &str, end: End<'_>) -> bool {
     )
     .await;
     true
+}
+
+/// Puts a round that ended before it was finished on the pull request's
+/// record: a fix it wrote is said as that.
+fn note_round(c: &mut Care, inc: &common::run_round::Incomplete) {
+    let written = !inc.wip_branch.is_empty() && (inc.held || !inc.files.is_empty());
+    c.note_unfinished(&inc.reason, written);
 }
 
 /// A round on the failing checks used its time and may not go on: its fix is
@@ -536,8 +552,7 @@ async fn look_at(state: &WorkerState, team: &str, mut c: Care) -> Result<(), Err
     // to do, and a fix it wrote is said as that.
     if status == common::run_status::COMPLETED {
         if let Some(inc) = common::run_round::Incomplete::from_item(&run) {
-            let written = !inc.wip_branch.is_empty() && (inc.held || !inc.files.is_empty());
-            c.note_unfinished(&inc.reason, written);
+            note_round(&mut c, &inc);
         }
     }
 
@@ -1328,6 +1343,28 @@ mod tests {
             say(4, "@coderhelm an older ask", "2020-01-01T00:00:00Z"),
         ];
         assert_eq!(ids(&asked_in(&[], &json!([]), &talk, &care_of())), vec![1]);
+    }
+
+    #[test]
+    fn a_held_fix_is_on_the_pull_requests_record_as_written() {
+        let mut c = care_of();
+        let held = common::run_round::Incomplete {
+            reason: "the unit tests fail".into(),
+            wip_branch: "coderhelm-wip/dates".into(),
+            held: true,
+            ..Default::default()
+        };
+        note_round(&mut c, &held);
+        assert_eq!(c.unpushed, "the unit tests fail");
+        note_round(
+            &mut c,
+            &common::run_round::Incomplete {
+                held: false,
+                reason: "ran out of time".into(),
+                ..held
+            },
+        );
+        assert!(c.unpushed.is_empty(), "nothing was written");
     }
 
     #[test]
