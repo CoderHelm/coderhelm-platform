@@ -1318,6 +1318,9 @@ pub struct RunLocal {
     /// Where the run codes and why, for the top of the run page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<Placement>,
+    /// The run's tokens on the person's Claude plan and in the cloud, apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::usage::RunUsage>,
     /// Team work an admin routed ("Where work runs"): its kind, and the
     /// line "Team work: Security fix for ..., routed by Alex Kim".
     #[serde(default, skip_serializing_if = "Option::is_none")]
