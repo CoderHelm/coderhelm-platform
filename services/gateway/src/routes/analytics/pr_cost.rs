@@ -26,7 +26,6 @@ use common::scorecard::PrRecord;
 use common::token_limits::tokens_text;
 use common::usage::work_kind;
 use serde::Serialize;
-use serde_json::json;
 
 use super::{median, RunRow, Window};
 
