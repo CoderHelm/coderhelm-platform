@@ -202,7 +202,7 @@ impl Side {
 // ── what the driver records ──────────────────────────────────────────────
 
 /// One assertion of a scenario on one side.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Assertion {
     /// What a person sees, as the scenario says it: written before anything
