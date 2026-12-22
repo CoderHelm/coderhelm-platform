@@ -67,6 +67,9 @@ pub mod review_description;
 /// A workflow run's jobs across attempts: what fails now, where, and what
 /// passed when re-run.
 pub mod actions_jobs;
+/// A team's cloud environment: what the machine a run's commands use has on
+/// it, proposed from the repository and prepared ahead.
+pub mod cloud_env;
 /// The code graph's per-repo switch and build status (gateway and worker).
 pub mod code_graph;
 /// GitHub Code Quality findings on a pull request's files, as reviewer
@@ -100,6 +103,8 @@ pub mod format_check;
 /// Hybrid self-hosting: CoderHelm addresses, the event relay, the token
 /// broker and the signatures between an install and the hosted side.
 pub mod hybrid;
+/// An isolated cloud machine for one command, or held by one person.
+pub mod machine;
 /// Which emails an install sends, and how: its own SES or CoderHelm's mail
 /// relay (templates only, listed recipients, never CoderHelm's addresses).
 pub mod mail;

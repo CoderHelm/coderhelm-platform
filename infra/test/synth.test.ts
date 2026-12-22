@@ -333,6 +333,19 @@ test("the sandbox build role has no S3 access: builds use the URLs the worker si
   assert.ok(!spec.includes("aws s3 cp"), spec);
 });
 
+test("the sandbox's own role reaches no bucket, and environments are private and expire", () => {
+  const worker = synth(selfHost())["coderhelm-prod-worker"];
+  const [env] = (Object.values(worker.findResources("AWS::S3::Bucket")) as any[]).filter((b) => JSON.stringify(b.Properties.BucketName).includes("coderhelm-prod-envs"));
+  assert.ok(env);
+  assert.equal(env.Properties.PublicAccessBlockConfiguration.RestrictPublicBuckets, true);
+  assert.equal(env.Properties.LifecycleConfiguration.Rules[0].ExpirationInDays, 30);
+  const [project] = Object.values(worker.findResources("AWS::CodeBuild::Project")) as any[];
+  const role = project.Properties.ServiceRole["Fn::GetAtt"][0];
+  const policies = (Object.values(worker.findResources("AWS::IAM::Policy")) as any[]).filter((p) => JSON.stringify(p.Properties.Roles).includes(role));
+  assert.ok(policies.length > 0);
+  for (const p of policies) assert.doesNotMatch(JSON.stringify(p.Properties.PolicyDocument), /"s3:|"dynamodb:|"secretsmanager:|"kms:/);
+});
+
 test("a dashboard build is uploaded with the runtime config", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "chdash-"));
   fs.writeFileSync(path.join(dir, "index.html"), "<html></html>");

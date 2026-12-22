@@ -776,6 +776,17 @@ pub const CAPABILITIES: &[Capability] = &[
             "preview_access::get",
             "preview_access::put",
             "preview_access::delete",
+            // Cloud environments (see routes::cloud_env).
+            "cloud_env::get",
+            "cloud_env::put",
+            "cloud_env::delete",
+            "cloud_env::history",
+            "cloud_env::restore",
+            "cloud_env::try_it",
+            "cloud_env::build",
+            "cloud_env::proposal",
+            "cloud_env::put_secret",
+            "cloud_env::delete_secret",
             // The staging-only CMS write connection (see routes::staging_cms).
             "staging_cms::get",
             "staging_cms::put",

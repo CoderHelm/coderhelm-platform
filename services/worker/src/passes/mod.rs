@@ -1425,6 +1425,8 @@ pub mod change_wait;
 mod check_plan;
 mod checks;
 pub(crate) mod ci_repro;
+/// The team's cloud environments, prepared ahead of the runs that use them.
+pub(crate) mod cloud_env;
 pub mod code_graph;
 /// The repository's code map: brought to the base before planning, given
 /// to the planner and the coder (`common::code_map`).

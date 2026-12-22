@@ -2,7 +2,7 @@
 //!
 //! The first round that has a sandbox reads the repository's CI workflows
 //! and records how its tests install and run on the run, in the sandbox
-//! bucket (`env-cache/runs/<run>.2.json`), with one line in the run's notes.
+//! bucket (`env-cache/runs/<run>.3.json`), with one line in the run's notes.
 //! Every later round, continuation and proof step reads that record instead
 //! of working it out again. Each one names the install by its fingerprint, so
 //! every sandbox build restores the cached install, or saves it when it is
@@ -22,7 +22,7 @@ pub fn record_key(run_id: &str) -> String {
         .collect();
     // The number is the reading's: a record an earlier reading made (a
     // device farm's job taken for the tests) is never read again.
-    format!("env-cache/runs/{safe}.2.json")
+    format!("env-cache/runs/{safe}.3.json")
 }
 
 async fn read_record(state: &WorkerState, run_id: &str) -> Option<TestEnv> {
@@ -75,6 +75,7 @@ pub async fn for_run(
     if state.config.sandbox_bucket_name.is_empty() || state.config.sandbox_project_name.is_empty() {
         return None;
     }
+    super::cloud_env::freshen(state, github, team_id, owner, repo).await;
     let tree: Vec<(String, String)> = github
         .get_tree(owner, repo, git_ref)
         .await
@@ -127,7 +128,7 @@ mod tests {
 
     #[test]
     fn one_record_per_run() {
-        assert_eq!(record_key("01ABC"), "env-cache/runs/01ABC.2.json");
-        assert_eq!(record_key("../x"), "env-cache/runs/x.2.json");
+        assert_eq!(record_key("01ABC"), "env-cache/runs/01ABC.3.json");
+        assert_eq!(record_key("../x"), "env-cache/runs/x.3.json");
     }
 }

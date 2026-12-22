@@ -339,6 +339,8 @@ export interface ResolvedConfig {
   /** Data bucket name. */
   dataBucketName: string;
   sandboxBucketName: string;
+  /** Prepared cloud environments, each under its own team's folder. */
+  environmentsBucketName: string;
   /** The access log bucket: S3 server access logs and CloudFront's logs (storage-stack.ts). */
   logBucketName: string;
   cognitoDomainPrefix: string;
@@ -612,7 +614,7 @@ export function validateConfig(c: unknown): string[] {
   // Names that must fit AWS limits once built.
   if (p.length === 0) {
     const r = resolveConfig(cfg, { skipValidation: true });
-    if (r.dataBucketName.length > 63 || r.sandboxBucketName.length > 63 || (r.access && r.access.assetsBucket.length > 63) || `${r.prefix}-dashboard${r.suffix}`.length > 63) {
+    if (r.dataBucketName.length > 63 || r.sandboxBucketName.length > 63 || r.environmentsBucketName.length > 63 || (r.access && r.access.assetsBucket.length > 63) || `${r.prefix}-dashboard${r.suffix}`.length > 63) {
       p.push("resourcePrefix + globalNameSuffix: bucket names would be over 63 characters; shorten them");
     }
     if (r.cognitoDomainPrefix.length > 63 || /aws|amazon|cognito/.test(r.cognitoDomainPrefix)) {
@@ -744,6 +746,7 @@ export function resolveConfig(cfg: CoderhelmConfig, opts: { skipValidation?: boo
       : null,
     dataBucketName: `${prefix}-data${suffix}`,
     sandboxBucketName: `${prefix}-sandbox${suffix}`,
+    environmentsBucketName: `${prefix}-envs${suffix}`,
     logBucketName: `${prefix}-logs${suffix}`,
     cognitoDomainPrefix: `${prefix}${suffix}`,
   };

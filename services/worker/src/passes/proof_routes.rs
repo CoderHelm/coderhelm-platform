@@ -235,14 +235,12 @@ async fn sandbox_route(
         }
     }
     crate::agent::policy::learn_repo_hosts(state, github, t.team_id, owner, repo).await;
-    let sandbox = crate::clients::sandbox::SandboxClient::new(
-        &state.codebuild,
-        &state.s3,
-        &state.logs,
-        &state.config.sandbox_bucket_name,
-        &state.config.sandbox_project_name,
+    let sandbox = crate::clients::sandbox::SandboxClient::for_repo(
+        state,
+        t.team_id,
+        &format!("{owner}/{repo}"),
     )
-    .with_egress(crate::agent::policy::sandbox_egress(state, t.team_id).await)
+    .await
     .with_run_page(state, t.team_id, t.run_id);
     let source = match sandbox
         .ensure_source(t.run_id, head, || {

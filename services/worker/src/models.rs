@@ -47,6 +47,8 @@ pub struct Config {
     /// CodeBuild project that runs the repo's real build/lint/tests. Both empty
     /// => sandbox disabled (the agent falls back to blind CI, never worse).
     pub sandbox_bucket_name: String,
+    /// Where prepared cloud environments are kept; empty turns them off.
+    pub environments_bucket_name: String,
     pub sandbox_project_name: String,
     /// E2E results. Empty disables the feature.
     pub tests_table_name: String,
@@ -100,6 +102,7 @@ impl Config {
             webhook_queue_url: std::env::var("WEBHOOK_QUEUE_URL").unwrap_or_default(),
             dlq_url: std::env::var("DLQ_URL").unwrap_or_default(),
             sandbox_bucket_name: std::env::var("SANDBOX_BUCKET_NAME").unwrap_or_default(),
+            environments_bucket_name: std::env::var("ENVIRONMENTS_BUCKET_NAME").unwrap_or_default(),
             sandbox_project_name: std::env::var("SANDBOX_PROJECT_NAME").unwrap_or_default(),
             tests_table_name: std::env::var("TESTS_TABLE_NAME").unwrap_or_default(),
             weekly_summary_enabled: std::env::var("WEEKLY_SUMMARY_ENABLED")

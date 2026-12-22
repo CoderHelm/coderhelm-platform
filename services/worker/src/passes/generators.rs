@@ -1353,14 +1353,12 @@ async fn run_in_sandbox(
         common::agent_policy::Outcome::Run { .. } => {}
         _ => return Ran::NotRun("the team's agent permissions hold this command".into()),
     }
-    let sandbox = crate::clients::sandbox::SandboxClient::new(
-        &state.codebuild,
-        &state.s3,
-        &state.logs,
-        &state.config.sandbox_bucket_name,
-        &state.config.sandbox_project_name,
+    let sandbox = crate::clients::sandbox::SandboxClient::for_repo(
+        state,
+        &w.msg.team_id,
+        &format!("{}/{}", w.msg.repo_owner, w.msg.repo_name),
     )
-    .with_egress(crate::agent::policy::sandbox_egress(state, &w.msg.team_id).await)
+    .await
     .with_generator_hosts(net.hosts.to_vec(), net.cmds.to_vec());
     if !sandbox.has_time(w.deadline) {
         return Ran::OutOfTime;
@@ -2351,14 +2349,12 @@ async fn write_lockfiles(
         .iter()
         .map(|h| h.to_string())
         .collect();
-    let sandbox = crate::clients::sandbox::SandboxClient::new(
-        &state.codebuild,
-        &state.s3,
-        &state.logs,
-        &state.config.sandbox_bucket_name,
-        &state.config.sandbox_project_name,
+    let sandbox = crate::clients::sandbox::SandboxClient::for_repo(
+        state,
+        &w.msg.team_id,
+        &format!("{}/{}", w.msg.repo_owner, w.msg.repo_name),
     )
-    .with_egress(crate::agent::policy::sandbox_egress(state, &w.msg.team_id).await)
+    .await
     .with_generator_hosts(hosts, vec![cmd.to_string()]);
     let node = super::detect_node_version(w.github, owner, name, w.branch).await;
     let conventions = super::load_git_conventions(state, &w.msg.team_id, &w.msg.ticket_id).await;
