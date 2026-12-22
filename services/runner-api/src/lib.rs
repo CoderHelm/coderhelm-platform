@@ -110,7 +110,14 @@ pub struct ErrorBody {
     pub code: ErrorCode,
     /// One plain sentence for a person.
     pub message: String,
+    /// Why, where the code alone doesn't say ([`REFRESH_REUSED`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
 }
+
+/// The reason of a `device_revoked` nobody asked for: a sign-in of the
+/// machine that was replaced long before was used again.
+pub const REFRESH_REUSED: &str = "refresh_reused";
 
 /// Why the server refused a runner call. The runner acts on the code, never
 /// on the message.
@@ -162,6 +169,7 @@ impl ErrorBody {
         Self {
             code,
             message: message.into(),
+            reason: String::new(),
         }
     }
 }
@@ -212,7 +220,7 @@ impl Readiness {
             Readiness::ClaudePlanNotAllowed => {
                 "Your team doesn't allow CoderHelm runs on this kind of Claude account."
             }
-            Readiness::ClaudeTooOld => "Claude Code is older than your team needs.",
+            Readiness::ClaudeTooOld => "Claude Code is too old for runs on this machine.",
             Readiness::ClaudeTooNew => {
                 "This Claude Code version has a known issue with CoderHelm runs."
             }

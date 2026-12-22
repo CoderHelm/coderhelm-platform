@@ -196,7 +196,7 @@ mod tests {
         home::ensure().unwrap();
         let root = home::work_dir().join("run_7");
         let mk = |name: &str| {
-            let d = root.join(name);
+            let d = home::clone_dir(&format!("larkspur/{name}"));
             std::fs::create_dir_all(&d).unwrap();
             git::out(&d, &["init", "-q", "-b", "main"]).unwrap();
             git::out(&d, &["config", "user.email", "priya@larkspur.example"]).unwrap();
@@ -207,10 +207,12 @@ mod tests {
                 .unwrap()
                 .trim()
                 .to_string();
+            let wt = root.join(name);
+            git::add_worktree(&d, &wt, "coderhelm/run_7", &sha).unwrap();
             Copy {
                 repo: format!("larkspur/{name}"),
                 base_sha: sha,
-                worktree: d,
+                worktree: wt,
             }
         };
         let changed = mk("payments");

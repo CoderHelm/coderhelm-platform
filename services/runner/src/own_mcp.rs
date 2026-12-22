@@ -854,10 +854,10 @@ fn plain_path(p: &Path) -> PathBuf {
 }
 
 /// What a server would start: its whole config, and the contents of each
-/// repository file its command or arguments name (`x.js`, `./x.js`,
-/// `--config=x.js`), as found from `tree`, the folder it starts in. A link
-/// counts as the file it leads to, wherever that is. Files those files load
-/// in turn are not covered.
+/// repository file its command, arguments or environment name (`x.js`,
+/// `./x.js`, `--config=x.js`, `sh -c "node x.js"`), as found from `tree`,
+/// the folder it starts in. A link counts as the file it leads to, wherever
+/// that is. Files those files load in turn are not covered.
 fn fingerprint(config: &Value, tree: &Path, roots: &[PathBuf]) -> String {
     let mut h = Sha256::new();
     let mut add = |b: &[u8]| {
@@ -872,12 +872,21 @@ fn fingerprint(config: &Value, tree: &Path, roots: &[PathBuf]) -> String {
         .filter_map(|r| std::fs::canonicalize(r).ok())
         .collect();
     let args = config["args"].as_array().into_iter().flatten();
+    let env = config["env"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.values());
     for word in std::iter::once(&config["command"])
         .chain(args)
+        .chain(env)
         .filter_map(Value::as_str)
     {
+        // The whole word, what follows its first `=`, and each piece of a
+        // command line or a list.
         let after = word.split_once('=').map(|(_, v)| v);
-        for name in std::iter::once(word).chain(after) {
+        let pieces = word.split(|c: char| c.is_whitespace() || "=:,;|&<>()'\"`".contains(c));
+        let names: BTreeSet<&str> = std::iter::once(word).chain(after).chain(pieces).collect();
+        for name in names.into_iter().filter(|n| !n.is_empty()) {
             let path = tree.join(name);
             let leads_to = std::fs::canonicalize(&path).ok();
             let ours = roots.iter().any(|r| plain_path(&path).starts_with(r))
@@ -2161,6 +2170,21 @@ mod tests {
             std::fs::write(&file, "two").unwrap();
             assert_ne!(one, fingerprint(&config, &tree, &[]), "{word}");
         }
+        // Inside a command line, and in the environment.
+        for config in [
+            json!({"command": "sh", "args": ["-c", "cd a; node '../x.js'&"]}),
+            json!({"command": "sh", "args": ["-c", "FOO=1 node ./x.js --port 1"]}),
+            json!({"command": "node", "env": {"NODE_OPTIONS": "--require ./x.js"}}),
+            json!({"command": "node", "env": {"NODE_PATH": "/opt/lib:x.js"}}),
+        ] {
+            std::fs::write(tree.join("a/x.js"), "").unwrap();
+            std::fs::write(tree.join("x.js"), "one").unwrap();
+            let one = fingerprint(&config, &tree, &[]);
+            std::fs::write(tree.join("x.js"), "two").unwrap();
+            let same = one == fingerprint(&config, &tree, &[]);
+            // `cd` in a command line isn't followed.
+            assert_eq!(same, config.to_string().contains("cd a"), "{config}");
+        }
         // A program that isn't the repository's may update freely.
         let tool = outside.join("tool");
         let config = json!({"command": tool.to_string_lossy()});
@@ -2900,26 +2924,36 @@ tracker: tracker-mcp --stdio - ✔ Connected
         let run_dir = t.0.join("run");
         std::fs::create_dir_all(&run_dir).unwrap();
         let env = |k: &str| (k == "PATH").then(|| "/usr/bin".to_string());
-        let r = for_run_at(
-            &pc,
-            &RunInput {
-                run_dir: &run_dir,
-                repo: "larkspur/checkout",
-                clones,
-                tree: &run_dir,
-                choices: &[McpChoice {
-                    server: "unapproved".into(),
-                    on: true,
-                }],
-                always: &[],
-                policy: &OwnMcpPolicy::default(),
-                safe: &[],
-                env: &env,
-                connectors: Some(&[]),
-                runs_claude: None,
-            },
-            &|_| None,
-        );
+        let run = || {
+            for_run_at(
+                &pc,
+                &RunInput {
+                    run_dir: &run_dir,
+                    repo: "larkspur/checkout",
+                    clones: clones.clone(),
+                    tree: &run_dir,
+                    choices: &[McpChoice {
+                        server: "unapproved".into(),
+                        on: true,
+                    }],
+                    always: &[],
+                    policy: &OwnMcpPolicy::default(),
+                    safe: &[],
+                    env: &env,
+                    connectors: Some(&[]),
+                    runs_claude: None,
+                },
+                &|_| None,
+            )
+        };
+        // Never seen here before the yes: it waits for a new one.
+        let r = run();
+        assert!(!r.servers.iter().any(|s| s.name == "unapproved"));
+        let d = r.dropped.iter().find(|d| d.item == "unapproved").unwrap();
+        assert!(d.why.contains("approve it again"), "{}", d.why);
+        // Seen while it was off, as it is now: the yes counts.
+        record_unapproved(&pc, &clones, &[]).unwrap();
+        let r = run();
         assert!(
             r.servers.iter().any(|s| s.name == "unapproved"),
             "{:?}",
