@@ -821,7 +821,17 @@ pub struct CareAnswer {
     /// The care in full: the run that works on it, the checks red because of
     /// the pull request (`red`) and on the base branch too (`red_on_base`),
     /// what it needs from a person (`needs`) and what it tried.
-    #[schema(value_type = Option<Object>)]
+    #[schema(value_type = Option<Object>, example = json!({
+        "state": "on",
+        "status": "Fixing the failing checks",
+        "run_id": "01JF8Z3K",
+        "red": ["unit tests"],
+        "red_on_base": ["link check"],
+        "open_comments": 1,
+        "needs": null,
+        "tried": [],
+        "unpushed": null
+    }))]
     pub care: Option<Value>,
 }
 

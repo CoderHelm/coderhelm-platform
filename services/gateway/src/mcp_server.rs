@@ -4282,7 +4282,8 @@ mod tests {
         // And "Run on": its menu and starting a fix with it.
         // And moving a run before its coding starts.
         // And talking to a run (run_progress, message_run, answer_run).
-        assert_eq!(tools.len(), 33 + 4 + 6 + 5 + 14 + 2 + 2 + 4 + 2 + 3 + 1);
+        // And getting a pull request ready: starting, stopping, reading it.
+        assert_eq!(tools.len(), 33 + 4 + 6 + 5 + 14 + 2 + 2 + 4 + 2 + 3 + 1 + 3);
         // A knowledge key sees the knowledge tools only.
         let keys = tools_for(true, &BTreeSet::new(), false);
         let names: Vec<&str> = keys["tools"]
@@ -4334,6 +4335,7 @@ mod tests {
                     | "data_sources"
                     | "data_query"
                     | "run_on"
+                    | "get_pr_care"
             );
             assert_eq!(read_only, want, "{name}");
             assert_eq!(t["annotations"]["destructiveHint"], false, "{name}");
@@ -4903,7 +4905,7 @@ mod tests {
         let all = tools_for(false, &scopes, false);
         assert_eq!(
             all["tools"].as_array().unwrap().len(),
-            26 + 3 + 4 + 7 + 4 + 4 + 4 + 6 + 5 + 14 + 2 + 2 + 4 + 2 + 3 + 1
+            26 + 3 + 4 + 7 + 4 + 4 + 4 + 6 + 5 + 14 + 2 + 2 + 4 + 2 + 3 + 1 + 3
         );
         assert!(all["tools"]
             .as_array()

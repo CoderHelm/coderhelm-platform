@@ -14,6 +14,7 @@ use std::sync::Arc;
 use aws_sdk_dynamodb::types::AttributeValue;
 use common::pr_care::{self as care, Care, Next, OpenComment, Phase, Seen, State};
 use common::run_ending::EndWrite;
+use common::run_status::EndedValues;
 use serde_json::Value;
 use tracing::{info, warn};
 
@@ -167,7 +168,7 @@ pub async fn let_go(state: &WorkerState, run_id: &str, end: End<'_>) -> bool {
 /// pushed, and the next round goes on from it. False when this isn't a
 /// round on a kept pull request.
 #[allow(clippy::too_many_arguments)]
-pub async fn at_time_up(
+pub(crate) async fn at_time_up(
     state: &WorkerState,
     ticket: &TicketMessage,
     run_id: &str,
@@ -274,7 +275,10 @@ async fn rest(state: &WorkerState, team: &str, run: &str, repo: &str, number: u6
         .key("team_id", attr_s(team))
         .key("run_id", attr_s(run))
         .update_expression("SET #s = :s, status_run_id = :sri, updated_at = :t REMOVE #round, #inc")
-        .condition_expression("attribute_exists(kept_pr) AND #s <> :cancelled")
+        .condition_expression(format!(
+            "attribute_exists(kept_pr) AND {}",
+            common::run_status::not_ended("#s")
+        ))
         .expression_attribute_names("#s", "status")
         .expression_attribute_names("#round", common::run_round::FIELD)
         .expression_attribute_names("#inc", common::run_round::INCOMPLETE_FIELD)
@@ -285,7 +289,7 @@ async fn rest(state: &WorkerState, team: &str, run: &str, repo: &str, number: u6
                 &common::run_ending::delivered(common::run_status::COMPLETED, number, &url),
             ),
         )
-        .expression_attribute_values(":cancelled", attr_s(common::run_status::CANCELLED))
+        .ended_values()
         .expression_attribute_values(":t", attr_s(&chrono::Utc::now().to_rfc3339()))
         .send()
         .await;
@@ -1334,6 +1338,7 @@ mod tests {
                 path: "src/price.ts".into(),
                 line: Some(4),
                 body: "Round".into(),
+                ..Default::default()
             },
             OpenComment {
                 id: 2,

@@ -1150,7 +1150,8 @@ mod tests {
         assert!(
             committed == generated,
             "docs/api/openapi.json is out of date with the code. Run \
-             `UPDATE_OPENAPI=1 cargo test -p gateway openapi` in services/ and commit the result."
+             `UPDATE_OPENAPI=1 cargo test -p gateway openapi` in services/ and commit the result.\n{}",
+            crate::doc_diff::diff(&committed, &generated)
         );
     }
 

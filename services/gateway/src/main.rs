@@ -18,6 +18,8 @@ mod bedrock_setup;
 mod behind;
 mod clients;
 #[cfg(test)]
+mod doc_diff;
+#[cfg(test)]
 mod fake_aws;
 mod identity;
 mod knowledge_keys;
