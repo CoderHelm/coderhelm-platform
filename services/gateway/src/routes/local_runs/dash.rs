@@ -179,7 +179,13 @@ fn linked(m: &Claims) -> bool {
 /// A machine is offline when it hasn't polled for this long.
 pub const OFFLINE_SECS: i64 = 120;
 
-pub fn machine_view(d: &Device, member_live: bool, works: &[Work], t_now: i64) -> Machine {
+pub fn machine_view(
+    d: &Device,
+    member_live: bool,
+    works: &[Work],
+    t_now: i64,
+    stall_minutes: u32,
+) -> Machine {
     let beat = d.beat.clone().unwrap_or_default();
     let state = if !d.active() {
         "removed"
@@ -233,7 +239,7 @@ pub fn machine_view(d: &Device, member_live: bool, works: &[Work], t_now: i64) -
             .notes
             .iter()
             .cloned()
-            .map(|n| n.said())
+            .map(|n| n.said_for(stall_minutes))
             .chain(beat.unchecked.iter().map(|u| u.note()))
             .collect(),
         plan_folder: beat.plan_folder.clone(),
@@ -300,7 +306,15 @@ async fn machines_of(
     let mut out: Vec<Machine> = devices
         .iter()
         .filter(|d| only.is_none_or(|p| d.person_id == p))
-        .map(|d| machine_view(d, members.contains(&d.person_id), &works, t_now))
+        .map(|d| {
+            machine_view(
+                d,
+                members.contains(&d.person_id),
+                &works,
+                t_now,
+                policy.policy.local_runs.stall_minutes,
+            )
+        })
         // What a machine has of its person's own setup is shown to that
         // person only, never on the admin's list.
         .map(|mut m| {
@@ -3402,7 +3416,7 @@ mod unit {
             }),
             ..Default::default()
         };
-        let m = machine_view(&d, true, &[], 1_010);
+        let m = machine_view(&d, true, &[], 1_010, 15);
         assert_eq!(m.state, "ready");
         let n = m.notes.last().unwrap();
         assert_eq!(n.kind, runner_api::machines::MachineNoteKind::Unchecked);
