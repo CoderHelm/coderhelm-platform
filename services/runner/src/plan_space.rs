@@ -602,6 +602,7 @@ mod tests {
                             &pass,
                             &base,
                             &[],
+                            true,
                         )
                         .unwrap();
                         l.map(|l| make_siblings(&l)).unwrap_or_default()
