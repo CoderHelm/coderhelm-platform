@@ -217,7 +217,10 @@ pub fn remote_of(cfg: &home::Config) -> Option<Remote> {
 fn remote() -> Result<Remote, i32> {
     let cfg = home::Config::load();
     if !cfg.enrolled() {
-        eprintln!("This machine isn't set up for CoderHelm. Run: coderhelm setup");
+        eprintln!(
+            "{}",
+            cfg.not_connected("This machine isn't set up for CoderHelm. Run: coderhelm setup")
+        );
         return Err(1);
     }
     match Api::new(&cfg) {

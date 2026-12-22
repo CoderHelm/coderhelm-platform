@@ -384,7 +384,10 @@ pub fn tool_def() -> Value {
 pub fn list_cmd() -> i32 {
     let cfg = crate::home::Config::load();
     if !cfg.enrolled() {
-        eprintln!("This machine isn't set up: coderhelm setup");
+        eprintln!(
+            "{}",
+            cfg.not_connected("This machine isn't set up: coderhelm setup")
+        );
         return 1;
     }
     let api = match Api::new(&cfg) {

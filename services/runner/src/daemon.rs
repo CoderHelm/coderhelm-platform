@@ -1075,7 +1075,14 @@ fn do_wipe(held: &mut HashMap<String, Held>, reason: &str) {
     // The rounds' services were stopped with their rounds; anything else
     // the runner labelled goes too.
     crate::services::sweep_now(&[]);
-    let (t, b) = runner_api::notify::words("removed", "");
+    let (t, b) = if reason == wipe::SIGNIN_REUSED {
+        (
+            "This machine was disconnected".into(),
+            "An old copy of its sign-in was used again. Connect it again: coderhelm setup".into(),
+        )
+    } else {
+        runner_api::notify::words("removed", "")
+    };
     let _ = notify::show(&t, &b, "");
 }
 

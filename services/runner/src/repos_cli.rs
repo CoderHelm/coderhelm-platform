@@ -606,6 +606,9 @@ pub fn said(e: &ApiError, again: &str) -> String {
         ApiError::Net(_) => format!(
             "Can't reach CoderHelm. Check your connection and run {again} again. Behind a proxy? Run: coderhelm setup --proxy URL --ca PATH"
         ),
+        ApiError::Wipe(runner_api::poll::WipeReason::SignInReused) => {
+            format!("{} Connect it again: coderhelm setup", home::SIGNIN_ENDED)
+        }
         ApiError::Wipe(_) => {
             "This machine was removed from CoderHelm. Connect it again: coderhelm setup".into()
         }
@@ -625,7 +628,10 @@ pub fn said(e: &ApiError, again: &str) -> String {
 pub(crate) fn connected() -> Result<(home::Config, Api), i32> {
     let cfg = home::Config::load();
     if !cfg.enrolled() {
-        eprintln!("This machine isn't connected yet. Run: coderhelm setup");
+        eprintln!(
+            "{}",
+            cfg.not_connected("This machine isn't connected yet. Run: coderhelm setup")
+        );
         return Err(1);
     }
     match Api::new(&cfg) {

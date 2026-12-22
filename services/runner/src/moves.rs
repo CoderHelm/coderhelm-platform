@@ -66,7 +66,10 @@ pub fn cmd_move(args: &[String]) -> i32 {
     };
     let cfg = home::Config::load();
     if !cfg.enrolled() {
-        eprintln!("This machine isn't set up for CoderHelm. Run: coderhelm setup");
+        eprintln!(
+            "{}",
+            cfg.not_connected("This machine isn't set up for CoderHelm. Run: coderhelm setup")
+        );
         return 1;
     }
     let api = match Api::new(&cfg) {

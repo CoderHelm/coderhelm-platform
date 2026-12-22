@@ -13,6 +13,7 @@
 //!   epoch is still the token's, so finishing, losing the lease, a removal
 //!   or a revoke ends it at once.
 
+use hmac::{Hmac, Mac};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -31,6 +32,10 @@ pub struct RunnerClaims {
     pub team_id: String,
     pub device: String,
     pub scope: String,
+    /// The refresh token it was given out with (`signin::mark`); empty from
+    /// a server that didn't say.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub refresh: String,
     pub aud: String,
     pub iat: u64,
     pub exp: u64,
@@ -116,13 +121,21 @@ impl Expiring for RunClaims {
     }
 }
 
-pub fn issue_runner(person: &str, team: &str, device: &str, secret: &str, now: u64) -> String {
+pub fn issue_runner(
+    person: &str,
+    team: &str,
+    device: &str,
+    refresh_hash: &str,
+    secret: &str,
+    now: u64,
+) -> String {
     sign(
         &RunnerClaims {
             sub: person.to_string(),
             team_id: team.to_string(),
             device: device.to_string(),
             scope: runner_api::SCOPE.to_string(),
+            refresh: super::signin::mark(refresh_hash),
             aud: RUNNER_AUDIENCE.to_string(),
             iat: now,
             exp: now + runner_api::enrol::ACCESS_SECS,
@@ -280,6 +293,40 @@ pub fn secret(prefix: &str) -> String {
     )
 }
 
+fn refresh_signature(device: &str, body: &str, key: &str) -> Option<Hmac<Sha256>> {
+    let mut m = Hmac::<Sha256>::new_from_slice(key.as_bytes()).ok()?;
+    m.update(format!("coderhelm-runner-refresh\n{device}\n{body}").as_bytes());
+    Some(m)
+}
+
+/// A new refresh token for one machine: random, with a signature that says
+/// CoderHelm gave it to this machine. What makes it good is still only its
+/// hash on the machine's record.
+pub fn refresh_for(device: &str, key: &str) -> String {
+    use base64::Engine;
+    let body = secret(REFRESH_PREFIX);
+    let sig = refresh_signature(device, &body, key)
+        .map(|m| m.finalize().into_bytes())
+        .unwrap_or_default();
+    format!(
+        "{body}.{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig)
+    )
+}
+
+/// Whether CoderHelm gave this refresh token to this machine, ever. False
+/// for one from before tokens were signed.
+pub fn given_to(token: &str, device: &str, key: &str) -> bool {
+    use base64::Engine;
+    let Some((body, sig)) = token.split_once('.') else {
+        return false;
+    };
+    let Ok(sig) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(sig) else {
+        return false;
+    };
+    refresh_signature(device, body, key).is_some_and(|m| m.verify_slice(&sig).is_ok())
+}
+
 /// Four digits for the consent page and the terminal to show.
 pub fn match_code() -> String {
     use rand::Rng;
@@ -295,7 +342,7 @@ mod tests {
 
     #[test]
     fn each_token_is_only_itself() {
-        let r = issue_runner("USER#p", "TEAM#l", "dev1", S, NOW);
+        let r = issue_runner("USER#p", "TEAM#l", "dev1", "", S, NOW);
         assert_eq!(read_runner(&r, S, NOW + 10).unwrap().device, "dev1");
         assert!(read_run(&r, S, NOW).is_none());
         assert!(read_runner(&r, S, NOW + runner_api::enrol::ACCESS_SECS).is_none());
@@ -337,6 +384,31 @@ mod tests {
         .unwrap();
         assert!(read_run(&mcp, S, NOW).is_none());
         assert!(read_runner(&mcp, S, NOW).is_none());
+    }
+
+    #[test]
+    fn a_refresh_token_is_provably_one_machines() {
+        let t = refresh_for("dev1", S);
+        assert!(t.starts_with(REFRESH_PREFIX));
+        assert!(given_to(&t, "dev1", S));
+        assert!(!given_to(&t, "dev2", S), "another machine's");
+        assert!(!given_to(&t, "dev1", "another-secret-at-least-thirty-two!"));
+        let (body, sig) = t.split_once('.').unwrap();
+        // Numbered, so a failure names the case and never prints a token.
+        for (case, bad) in [
+            body.to_string(),
+            format!("{body}."),
+            format!("{body}x.{sig}"),
+            format!("{body}.{}", &sig[1..]),
+            secret(REFRESH_PREFIX),
+            String::new(),
+            ".".into(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(!given_to(&bad, "dev1", S), "case {case}");
+        }
     }
 
     #[test]

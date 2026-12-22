@@ -171,29 +171,6 @@ pub fn write_private(p: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::rename(&tmp, p)
 }
 
-/// A lock every CoderHelm process of this person shares, held until the
-/// answer is dropped. `None` when it couldn't be taken (no folder yet): the
-/// caller goes on, as before there was one.
-pub fn lock(name: &str) -> Option<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
-    let f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(state_dir().join(format!("{name}.lock")))
-        .ok()?;
-    // SAFETY: flock on a descriptor this function owns; it is released when
-    // the file closes, also when the process dies.
-    while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            return None;
-        }
-    }
-    Some(f)
-}
-
 /// Makes the root and its fixed folders, all 0700.
 pub fn ensure() -> io::Result<()> {
     for d in [
@@ -269,7 +246,14 @@ pub struct Config {
     /// Code's default (`~/.claude` and `~/.claude.json`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub claude_config_dir: String,
+    /// CoderHelm ended this machine's sign-in on its own (an old copy of it
+    /// was used again). Said until the machine is connected again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signin_ended: bool,
 }
+
+/// What a person reads when the server ended the sign-in on its own.
+pub const SIGNIN_ENDED: &str = "CoderHelm disconnected this machine because an old copy of its sign-in was used again, which can mean somebody else has it. CoderHelm's copies here were deleted, with any work not handed in yet.";
 
 impl Config {
     /// The settings, or empty ones when they can't be read. A gate (the
@@ -316,6 +300,16 @@ impl Config {
             DEFAULT_SERVER.to_string()
         } else {
             self.server.trim_end_matches('/').to_string()
+        }
+    }
+
+    /// Why nothing works before `coderhelm setup`: `first`, or what ended the
+    /// sign-in of a machine that was connected.
+    pub fn not_connected(&self, first: &str) -> String {
+        if self.signin_ended {
+            format!("{SIGNIN_ENDED} Connect it again: coderhelm setup")
+        } else {
+            first.to_string()
         }
     }
 
