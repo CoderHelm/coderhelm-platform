@@ -2181,6 +2181,10 @@ async fn handle_pull_request(
         }
     }
 
+    // Anyone's pull request into the default branch, watched once it is in
+    // production where the repository asks for it.
+    super::after_deploy::on_pull_request(state, action, payload, installation_id, team_id).await;
+
     // The scorecard: one of CoderHelm's pull requests opened or reopened.
     if action == "opened" || action == "reopened" {
         super::scorecard::on_pull_request(state, team_id, payload, action, None).await;

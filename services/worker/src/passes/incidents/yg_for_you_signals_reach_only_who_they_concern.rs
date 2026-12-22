@@ -105,6 +105,7 @@ fn signals_for(login: &str, claims: &[ActClaim]) -> sig::Signals {
         mains: &mains,
         repos: &repos,
         deploys: &[],
+        worse: &[],
         alerts: &[],
         sla: Sla::default(),
         risk: &[],

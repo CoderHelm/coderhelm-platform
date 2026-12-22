@@ -258,6 +258,7 @@ pub const PUBLIC_ROUTES: &[PublicRoute] = &[
     key("GET", "/api/reviewer/review", "reviewer::get_review"),
     key("GET", "/api/reviewer/session", "reviewer::get_session"),
     key("GET", "/api/usage", "api::get_usage"),
+    key("GET", "/api/after-deploy", "after_deploy::get"),
     key("GET", "/api/webhooks/event-types", "webhooks::event_types"),
     key("GET", "/api/webhooks/endpoints", "webhooks::list_endpoints"),
     key(
@@ -496,6 +497,7 @@ are verified by their signatures.";
         crate::routes::reviewer::get_review,
         crate::routes::reviewer::get_session,
         crate::routes::api::get_usage,
+        crate::routes::after_deploy::get,
         crate::routes::webhooks::event_types,
         crate::routes::webhooks::list_endpoints,
         crate::routes::webhooks::create_endpoint,

@@ -45,7 +45,7 @@ pub fn group_title(id: &str) -> &'static str {
 /// Kinds only a team admin is sent; shown only when the item says so.
 const ADMIN_KINDS: [&str; 2] = ["update_held", "merge_blocked"];
 /// A broken main or deploy holds up everyone, not just you.
-const BROKEN_KINDS: [&str; 2] = ["main_red", "deploy_failed"];
+const BROKEN_KINDS: [&str; 3] = ["main_red", "deploy_failed", "change_worse"];
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or("")
