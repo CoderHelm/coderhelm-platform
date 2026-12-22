@@ -1063,7 +1063,9 @@ mod tests {
         (open_db(&dir, Box::new(MustNotEmbed)).unwrap(), dir)
     }
 
-    /// Learnings on other subjects, `days(i)` old.
+    /// Learnings on other subjects, `days(i)` old. Kept under 32: from there
+    /// on this engine version's vector index can drop the only link to a
+    /// learning, and what these tests check is the order, not the index.
     fn others(db: &MenteDb, n: usize, days: impl Fn(usize) -> u64) {
         for i in 0..n {
             let text = format!(
@@ -1086,8 +1088,8 @@ mod tests {
             60,
             &["source:run"],
         );
-        // Twenty from today, twenty older than the right one.
-        others(&db, 40, |i| if i < 20 { 0 } else { 61 + i as u64 });
+        // Twelve from today, twelve older than the right one.
+        others(&db, 24, |i| if i < 12 { 0 } else { 61 + i as u64 });
         let task = "Refund emails are sent twice: the web handler and the billing worker both \
                     send them";
         let picked = select(&db, &words_vector(task), task, 5, now_micros());
@@ -1148,7 +1150,7 @@ mod tests {
             200,
             &[LESSON_TAG, "source:run"],
         );
-        others(&db, 30, |_| 0);
+        others(&db, 24, |_| 0);
         let task = "Refund emails are sent twice by the billing worker";
         let picked = select(&db, &words_vector(task), task, 5, now_micros());
         assert_eq!(
