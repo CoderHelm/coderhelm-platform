@@ -4035,6 +4035,11 @@ async fn run_passes(
             no_decision_reason(dep_run.is_some()),
         );
     }
+    // A machine's planner settled what kind of work this is
+    // (`triage::as_planned`): the later passes hold the change to that.
+    if let Some(d) = plan_result.fix.as_ref().filter(|_| provider.on_machine()) {
+        triage_result.intent = d.intent;
+    }
 
     // --- Repo check, before anything is decided on this plan ---
     // A plan written against the wrong repo (its files live in another

@@ -645,6 +645,21 @@ Change `summary` in `src/cart/summary.ts` to add the note's line after the name.
 
 ## Consumers
 `summary` has no other caller.
+
+## Must not change
+Items without a note render as they do today.
+
+## Measure first
+None
+
+## Proof
+`src/cart/summary.test.ts` covers an item with a note and one without.
+
+## Out of scope
+None
+
+## Criteria map
+- The cart summary shows the gift note under the item's name | page: /cart | e2e: none: the shop has no end-to-end suite | asserts: the note under the name
 ```
 
 ```tasks.md
@@ -703,6 +718,25 @@ fn a_ready_machine_plans_and_the_cloud_calls_no_model() {
         assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
         assert_eq!(r.sandbox_jobs(), 0);
         assert_eq!(r.row()["cost_usd"].as_f64().unwrap_or(0.0), 0.0);
+    });
+}
+
+/// A first plan with nothing missing stands: the machine isn't asked again.
+#[test]
+fn a_whole_first_plan_stands() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.ready_machine().await;
+        r.step(r.ticket(Some(ANA))).await;
+        let next = r
+            .machine_ends_plan(&good_plan(), RouteReason::AssigneeRunner)
+            .await;
+        r.step(next).await;
+        let asked = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap().ask;
+        let gaps = asked.split_once("## Your plan, sent back");
+        assert!(gaps.is_none(), "{}", gaps.unwrap().1);
+        assert!(r.brief(1).await.is_some(), "{}", r.story());
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
     });
 }
 
