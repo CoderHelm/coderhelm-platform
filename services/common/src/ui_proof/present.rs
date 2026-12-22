@@ -7,7 +7,7 @@
 //!   head's decisive frames, cut to what the assertion is about so they read
 //!   on a phone too (images on CoderHelm's private screenshots ref, shown
 //!   only to people who can read the repository, the whole page one click
-//!   away), and one GIF of the decisive moment, cut the same way; the video,
+//!   away), and one GIF of the deciding moment, cut the same way; the video,
 //!   the trace and every frame are on the run page.
 //! - The check is neutral unless the repository requires the proof, then
 //!   green only when every criterion passes on the head. Its text always
@@ -223,7 +223,7 @@ fn criterion_block(i: usize, c: &CriterionProof, st: &State) -> String {
     }
     let gif = img(
         &c.head.gif,
-        &format!("The decisive moment: {}", c.criterion),
+        &format!("The deciding moment: {}", c.criterion),
         super::GIF_WIDTH,
     );
     if !gif.is_empty() {
@@ -345,7 +345,7 @@ pub fn summary(st: &State, run_url: &str) -> String {
         }
     }
     if !st.required {
-        out.push_str("\n\nThis check is neutral: it turns red only for a repository that turns on **UI proof required** (Settings, Repositories, Preview access).");
+        out.push_str("\n\nThis check doesn't block merging. It fails only for a repository that turns on **UI proof required** (Settings, Repositories, Preview access).");
     }
     if let Some(u) = https(run_url) {
         out.push_str(&format!(

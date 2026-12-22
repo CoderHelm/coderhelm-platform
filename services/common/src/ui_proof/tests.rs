@@ -397,7 +397,7 @@ fn the_pr_block_has_a_before_and_after_table_and_one_gif_per_criterion() {
         "{b}"
     );
     assert!(b.contains("Works now: broken on `main`, works on this pull request."));
-    assert_eq!(b.matches("alt=\"The decisive moment:").count(), 2, "{b}");
+    assert_eq!(b.matches("alt=\"The deciding moment:").count(), 2, "{b}");
     assert!(b.contains("[run page](https://app.coderhelm.example/runs/detail?id=r1)"));
     assert!(b.contains("**Couldn't check:**"));
     assert!(

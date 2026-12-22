@@ -87,7 +87,7 @@ pub const BUDGET: Budget = Budget {
     ocr_ms: 240_000,
 };
 
-/// The GIF of the decisive moment: at most this size, this wide.
+/// The GIF of the deciding moment: at most this size, this wide.
 pub const GIF_MAX_BYTES: u64 = 5 * 1024 * 1024;
 pub const GIF_WIDTH: u32 = 640;
 /// A trace larger than this is not kept (it is named instead).
@@ -216,7 +216,7 @@ pub struct Leg {
     pub assertions: Vec<Assertion>,
     /// The video of the run (MP4).
     pub video: String,
-    /// The decisive moment as a GIF.
+    /// The deciding moment as a GIF.
     pub gif: String,
     /// The Playwright trace (zip).
     pub trace: String,

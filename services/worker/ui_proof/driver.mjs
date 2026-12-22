@@ -485,10 +485,19 @@ function encode(env, leg, webm, dir, at, clip) {
   const start = Math.max(0, at / 1000 - 4);
   const gif = join(dir, 'moment.gif');
   // Cut to what the assertion is about, as its frame is, never the whole
-  // mostly empty page.
+  // mostly empty page. GitHub shows a GIF's first frame while it loads, so
+  // the GIF opens on the result (a second held at the deciding moment), then
+  // plays the steps that led there.
   const crop = clip ? `crop=${clip.width}:${clip.height}:${clip.x}:${clip.y},` : '';
+  const at_s = (at / 1000).toFixed(2);
   for (const [fps, width] of [[8, env.cfg.gif.width], [6, 520], [4, 400]]) {
-    const g = ff(bin, ['-ss', start.toFixed(2), '-t', '5', '-i', webm, '-vf', `${crop}fps=${fps},scale='min(${width},iw)':-2:flags=lanczos,split[a][b];[a]palettegen=max_colors=128[p];[b][p]paletteuse`, '-loop', '0', gif]);
+    const look = `${crop}fps=${fps},scale='min(${width},iw)':-2:flags=lanczos,setsar=1`;
+    const g = ff(bin, [
+      '-ss', at_s, '-t', '1', '-i', webm,
+      '-ss', start.toFixed(2), '-t', '5', '-i', webm,
+      '-filter_complex', `[0:v]${look}[r];[1:v]${look}[c];[r][c]concat=n=2:v=1[v];[v]split[a][b];[a]palettegen=max_colors=128[p];[b][p]paletteuse`,
+      '-loop', '0', gif,
+    ]);
     if (!g && existsSync(gif) && statSync(gif).size <= env.cfg.gif.max_bytes) { out.gif = 'moment.gif'; break; }
   }
   if (!out.gif) out.gifWhy = `the GIF of the decisive moment stayed over ${Math.round(env.cfg.gif.max_bytes / 1048576)} MB`;
