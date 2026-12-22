@@ -5,6 +5,7 @@ members = [
     "worker",
     "runner-api",
     "runner",
+    "machine-live",
 ]
 resolver = "2"
 

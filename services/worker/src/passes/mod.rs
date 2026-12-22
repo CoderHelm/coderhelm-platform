@@ -164,7 +164,8 @@ pub(crate) fn github_pause_of(
         || e.downcast_ref::<stack::Refused>().is_some()
         || is_budget_exhausted(&e.to_string())
         || e.to_string().contains("cancelled by user")
-        || common::local_runs::move_run::is_moved(&e.to_string());
+        || common::local_runs::move_run::is_moved(&e.to_string())
+        || common::hold::is_taken(&e.to_string());
     if stopped {
         return None;
     }
@@ -1425,6 +1426,7 @@ pub mod change_wait;
 mod check_plan;
 mod checks;
 pub(crate) mod ci_repro;
+pub(crate) mod cloud_hold;
 pub mod code_graph;
 /// The repository's code map: brought to the base before planning, given
 /// to the planner and the coder (`common::code_map`).
@@ -1925,7 +1927,8 @@ pub async fn orchestrate_ticket(
             let duration = start.elapsed().as_secs();
             let err_msg = e.to_string();
             let moved = common::local_runs::move_run::is_moved(&err_msg);
-            if err_msg.contains("cancelled by user") || moved {
+            let taken = common::hold::is_taken(&err_msg);
+            if err_msg.contains("cancelled by user") || moved || taken {
                 info!(
                     run_id,
                     duration, moved, "Run cancelled or moved to a machine — preserving tokens"
@@ -1953,6 +1956,9 @@ pub async fn orchestrate_ticket(
                 // call is counted as it happens (common::usage).
                 if moved {
                     local_run::move_run::cloud_stopped(state, &msg, &run_id).await;
+                }
+                if taken {
+                    cloud_hold::cloud_stopped(state, &msg, &run_id).await;
                 }
             } else {
                 let checkpoint = load_checkpoint(state, &msg.team_id, &run_id).await;

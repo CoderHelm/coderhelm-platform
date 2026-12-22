@@ -1026,6 +1026,13 @@ pub async fn converse_tool_loop(
             ));
         }
 
+        // A person took the run over: what it wrote is on its branch, and it
+        // stops here, before the turn that would act (`common::hold`).
+        if !tools.is_empty() && common::hold::taken().await {
+            info!(turns, "A person took the run over; the agent loop ends");
+            return Err(common::hold::TAKEN.into());
+        }
+
         // A person's message to the run (the run page, the CLI, their
         // editor), read before the turn that acts: the agent changes
         // course at this step, without starting again (`common::steer`).

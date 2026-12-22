@@ -3627,6 +3627,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "machine-live"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower 0.5.3",
+]
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

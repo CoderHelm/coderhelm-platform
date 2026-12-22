@@ -165,7 +165,7 @@ fn attr(v: &str) -> AttributeValue {
     AttributeValue::S(v.to_string())
 }
 
-async fn read_run(state: &AppState, team: &str, run_id: &str) -> Result<Item, Refusal> {
+pub(crate) async fn read_run(state: &AppState, team: &str, run_id: &str) -> Result<Item, Refusal> {
     if run_id.is_empty() || run_id.len() > 64 {
         return Err(refuse(
             StatusCode::NOT_FOUND,

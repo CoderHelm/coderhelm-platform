@@ -586,6 +586,22 @@ pub async fn worked<F: std::future::Future>(
                 },
             )))
         });
+    // The same work stops when a person takes the run over (`common::hold`).
+    let hold = watch.is_some().then(|| {
+        Arc::new(common::hold::Watch::new(
+            common::hold::Store {
+                dynamo: state.dynamo.clone(),
+                runs_table: state.config.runs_table_name.clone(),
+            },
+            team.as_deref().unwrap_or_default(),
+        ))
+    });
+    let fut = async move {
+        match hold {
+            Some(h) => common::hold::with_watch(h, fut).await,
+            None => fut.await,
+        }
+    };
     let fut = async move {
         match watch {
             Some(w) => common::steer::with_watch(w, fut).await,

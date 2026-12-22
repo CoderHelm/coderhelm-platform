@@ -76,6 +76,9 @@ pub enum Tick {
     /// coding starts (the run's `move_ask`): route it again and offer the
     /// round, or say why it stays in the cloud (`move_run`).
     Move,
+    /// A person holds the cloud run, or asked to (`crate::hold`): its next
+    /// step. Self-scheduled while they do.
+    Hold,
 }
 
 /// `WorkerMessage::LocalTick`.

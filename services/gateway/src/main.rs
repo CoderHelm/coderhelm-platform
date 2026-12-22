@@ -566,6 +566,23 @@ fn build_app(state: Arc<AppState>) -> Router {
             get(routes::run_activity::activity),
         )
         .route("/runs/:run_id/agent-log", get(routes::api::get_agent_log))
+        // A person holding a cloud run.
+        .route(
+            "/runs/:run_id/takeover",
+            get(routes::run_takeover::get).post(routes::run_takeover::take),
+        )
+        .route(
+            "/runs/:run_id/giveback",
+            post(routes::run_takeover::give_back),
+        )
+        .route(
+            "/runs/:run_id/takeover/input",
+            post(routes::run_takeover::input),
+        )
+        .route(
+            "/settings/cloud-takeover",
+            get(routes::run_takeover::get_policy).put(routes::run_takeover::put_policy),
+        )
         .route("/runs/:run_id/openspec", get(routes::api::get_run_openspec))
         .route(
             "/runs/:run_id/outputs",

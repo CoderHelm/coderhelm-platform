@@ -110,6 +110,9 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
                 to_cloud(state, &m.team_id, &m.run_id, reason_of(reason), None).await;
             }
         }
+        Tick::Hold => {
+            crate::passes::cloud_hold::tick(state, &m.team_id, &m.run_id).await?;
+        }
         Tick::Move => {
             super::move_run::run(state, &m.team_id, &m.run_id).await?;
         }

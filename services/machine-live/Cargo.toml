@@ -1,0 +1,26 @@
+[package]
+name = "machine-live"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Runs inside a cloud machine a person holds: its terminal, which ports answer, and what changed in the repository. CoderHelm's gateway is the only thing that talks to it."
+
+[[bin]]
+name = "coderhelm-live"
+path = "src/main.rs"
+
+[lib]
+name = "machine_live"
+path = "src/lib.rs"
+
+[dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "process", "io-util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+libc = "0.2"
+futures = "0.3"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

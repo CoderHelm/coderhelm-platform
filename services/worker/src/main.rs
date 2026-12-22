@@ -582,6 +582,11 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             // read now, never left for the next event.
             passes::ticket_comments::after_round(&state, &team_id, &run_id).await;
             if let Err(e) = round {
+                // A person took the run over: the round stops where it is.
+                if common::hold::is_taken(&e.to_string()) {
+                    passes::cloud_hold::round_stopped(&state, &team_id, &run_id).await;
+                    return;
+                }
                 // The run guard fired: it waits on a person, one way.
                 if passes::run_guard::settle_open_pr(&state, &team_id, &run_id).await {
                     return;
