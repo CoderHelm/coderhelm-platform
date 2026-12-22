@@ -128,7 +128,9 @@ fn every_synthetic_event_reads_the_failing_checks_from_github() {
             let i = **i;
             let call = &src[i..(i + 600).min(src.len())];
             let end = call.find(".await").unwrap_or(call.len());
-            call[..end].contains("Some((&github") || call[..end].contains("github\n")
+            call[..end].contains("Some((&github")
+                || call[..end].contains("Some((github, owner, repo, head))")
+                || call[..end].contains("github\n")
         })
         .count();
     assert_eq!(
