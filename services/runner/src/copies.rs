@@ -32,6 +32,9 @@ pub struct Copy {
     /// (the person's clone).
     #[serde(default)]
     pub on_branch: bool,
+    /// Its submodules' `.git` files and what they say, from before the run.
+    #[serde(default)]
+    pub links: Vec<(PathBuf, String)>,
 }
 
 fn file(worktree: &Path) -> PathBuf {
@@ -59,6 +62,7 @@ fn read(worktree: &Path) -> Option<Copy> {
         common: common.to_path_buf(),
         base: String::new(),
         on_branch: head.starts_with("ref: refs/heads/coderhelm/"),
+        links: Vec::new(),
     })
 }
 
@@ -79,10 +83,47 @@ pub fn remember(worktree: &Path, base: &str) -> Result<(), GitError> {
     if split.is_ok_and(|v| v.trim() == "true") && !mine.exists() {
         std::fs::write(mine, "").map_err(|_| failed())?;
     }
-    let f = file(worktree);
-    home::private_dir(f.parent().unwrap_or(&f)).map_err(|_| failed())?;
-    let json = serde_json::to_vec(&c).map_err(|_| failed())?;
-    home::write_private(&f, &json).map_err(|_| failed())
+    save(&c).ok_or_else(failed)
+}
+
+fn save(c: &Copy) -> Option<()> {
+    let f = file(&c.worktree);
+    home::private_dir(f.parent()?).ok()?;
+    home::write_private(&f, &serde_json::to_vec(c).ok()?).ok()
+}
+
+/// Writes down the submodules just fetched into a new copy.
+pub fn note_submodules(worktree: &Path) {
+    if let Some(mut c) = of(worktree) {
+        c.links = gits(worktree)
+            .into_iter()
+            .filter_map(|p| Some((p.clone(), link(&p)?)))
+            .collect();
+        let _ = save(&c);
+    }
+}
+
+/// What a `.git` file says; nothing for a folder or a symlink.
+fn link(p: &Path) -> Option<String> {
+    std::fs::symlink_metadata(p).ok().filter(|m| m.is_file())?;
+    std::fs::read_to_string(p).ok()
+}
+
+/// Every `.git` in the copy but its own, in any case it is written.
+fn gits(worktree: &Path) -> Vec<PathBuf> {
+    let (mut out, mut dirs) = (Vec::new(), vec![worktree.to_path_buf()]);
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            if e.file_name().eq_ignore_ascii_case(".git") {
+                if d != worktree {
+                    out.push(e.path());
+                }
+            } else if e.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(e.path());
+            }
+        }
+    }
+    out
 }
 
 pub fn forget(worktree: &Path) {
@@ -143,7 +184,8 @@ pub fn guarded(root: &Path) -> Vec<PathBuf> {
     copies.retain(|c| c.worktree.starts_with(root));
     for c in &copies {
         out.push(c.worktree.join(".git"));
-        for f in ["commondir", "gitdir", "config.worktree"] {
+        out.extend(c.links.iter().map(|(p, _)| p.clone()));
+        for f in ["commondir", "gitdir", "config.worktree", "modules"] {
             out.push(c.own.join(f));
         }
         for f in ["config", "config.worktree", "hooks", "info", "modules"] {
@@ -278,24 +320,18 @@ fn link_to(c: &Copy) -> std::io::Result<()> {
 }
 
 /// Takes the `.git` out of every repository a run put in its copy, wherever
-/// it is; the files stay.
+/// it is; the files stay. The submodules' own stay when they say what they
+/// said before the run.
 pub fn drop_nested(worktree: &Path) {
-    let had = submodules(worktree).unwrap_or_default();
-    let mut dirs = vec![worktree.to_path_buf()];
-    while let Some(d) = dirs.pop() {
-        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-            let p = e.path();
-            if e.file_name().eq_ignore_ascii_case(".git") {
-                let at = d.strip_prefix(worktree).unwrap_or(&d).to_string_lossy();
-                let link = e.file_type().is_ok_and(|t| t.is_file());
-                if d != worktree && !(link && had.iter().any(|h| *h == at)) {
-                    say_left_out(worktree, &[at.to_string()]);
-                    home::remove(&p);
-                }
-            } else if e.file_type().is_ok_and(|t| t.is_dir()) {
-                dirs.push(p);
-            }
+    let had = of(worktree).map(|c| c.links).unwrap_or_default();
+    for p in gits(worktree) {
+        if link(&p).is_some_and(|l| had.contains(&(p.clone(), l))) {
+            continue;
         }
+        let at = p.parent().unwrap_or(&p);
+        let at = at.strip_prefix(worktree).unwrap_or(at).to_string_lossy();
+        say_left_out(worktree, &[at.to_string()]);
+        home::remove(&p);
     }
 }
 
@@ -496,6 +532,25 @@ mod tests {
         let now = std::fs::read_to_string(wt.join(".git")).unwrap();
         let real = |l: &str| Path::new(l.trim().strip_prefix("gitdir: ").unwrap()).canonicalize();
         assert_eq!(real(&now).unwrap(), real(&link).unwrap());
+    }
+
+    #[test]
+    fn a_submodule_from_before_the_run_stays_until_it_is_changed() {
+        let (_h, _clone, wt, _) = copy("copies-submodule");
+        for name in ["lib", "ui"] {
+            std::fs::create_dir_all(wt.join(name)).unwrap();
+            let own = of(&wt).unwrap().own.join("modules").join(name);
+            std::fs::create_dir_all(&own).unwrap();
+            let says = format!("gitdir: {}\n", own.display());
+            std::fs::write(wt.join(name).join(".git"), says).unwrap();
+        }
+        note_submodules(&wt);
+        let kept = guarded(&wt);
+        assert!(kept.contains(&wt.join("lib/.git")));
+        assert!(kept.contains(&of(&wt).unwrap().own.join("modules")));
+        std::fs::write(wt.join("ui/.git"), "gitdir: ../g\n").unwrap();
+        drop_nested(&wt);
+        assert!(wt.join("lib/.git").is_file() && !wt.join("ui/.git").exists());
     }
 
     #[test]

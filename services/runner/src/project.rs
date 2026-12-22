@@ -1799,6 +1799,7 @@ pub fn fetch_extras(
             Some(o) if o.status.success() => done.push("submodules".to_string()),
             _ => notes.push("Submodules couldn't be fetched with your git access.".to_string()),
         }
+        crate::copies::note_submodules(worktree);
     }
     let attrs = read(&worktree.join(".gitattributes"));
     if attrs.contains("filter=lfs") {
