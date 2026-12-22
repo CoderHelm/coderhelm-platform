@@ -2811,6 +2811,20 @@ async fn run_passes(
     if matches!(msg.source, TicketSource::Jira) {
         let team_repos = plan::fetch_team_repo_list(state, &msg.team_id).await;
         named_repo = repo_pick::ticket_named_repo(&msg.title, &msg.body, &team_repos);
+        // A ticket that names several of the team's repositories will
+        // likely change them all: the run page says it chooses
+        // repositories, and which ones once its plan says so.
+        let several =
+            repo_pick::ticket_names_several(&format!("{}\n{}", msg.title, msg.body), &team_repos);
+        if several.len() > 1 {
+            let _ = local_run::tables(state)
+                .set_run(
+                    &msg.team_id,
+                    run_id,
+                    &[("run_repos", local_run::s(&several.join(",")))],
+                )
+                .await;
+        }
         let repos: Vec<String> = team_repos
             .iter()
             .filter(|r| r.enabled)
@@ -5114,7 +5128,42 @@ async fn run_passes(
         mechanical: dep_run.is_some(),
         moving: false,
     };
-    if !routable {
+    // A plan across several repositories goes to the assignee's machine
+    // only when it is ready for every one of them (`local_run::multi`).
+    let across = if !can_skip_implement && dep_run.is_none() {
+        repos_with_planned_files(plan_result.repo_tasks.clone()).0
+    } else {
+        Vec::new()
+    };
+    if across.len() > 1 {
+        let mut parts = Vec::new();
+        for rt in &across {
+            let (branch, _) = resolve_run_branch(
+                &github,
+                &rt.owner,
+                &rt.name,
+                &msg.ticket_id,
+                &conventions,
+                &tokens,
+                &rt.name.to_lowercase(),
+                "",
+                msg.attempt.as_ref(),
+            )
+            .await;
+            parts.push(local_run::multi::Planned {
+                owner: rt.owner.clone(),
+                name: rt.name.clone(),
+                tasks: rt.tasks.clone(),
+                branch,
+            });
+        }
+        if local_run::multi::at_plan(state, msg, run_id, &github, &plan_result, &parts, only).await
+            == local_run::hand_off::HandOff::Local
+        {
+            close_memory(state, agent_memory.take()).await;
+            return Ok(());
+        }
+    } else if !routable {
         // The run page says this coding step never goes to a machine.
         local_run::hand_off::record_cloud_only(state, &msg.team_id, run_id).await;
     } else if local_run::hand_off::at_plan(

@@ -421,6 +421,7 @@ pub(crate) async fn offer(
         // choice for the machine that claims it.
         my_db: None,
         plan_prompt: None,
+        parts: Vec::new(),
     };
     // What the round knows of the brain: the plan's reasons from the
     // planner's own words, lessons, skills, the map and memories.

@@ -453,6 +453,7 @@ mod tests {
             base_sha: BASE.into(),
             diff_hash: upload::diff_hash(&commits),
             commits,
+            repo: String::new(),
         }
     }
 

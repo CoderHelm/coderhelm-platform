@@ -82,7 +82,7 @@ pub fn public_methods(path: &str) -> Option<&'static str> {
 /// The request headers any origin may send on a public path.
 fn public_headers(path: &str) -> &'static str {
     if path == "/mcp" {
-        "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID"
+        "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name, Last-Event-ID"
     } else {
         "Content-Type"
     }

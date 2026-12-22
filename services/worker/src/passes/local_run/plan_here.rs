@@ -19,7 +19,15 @@
 //! When the machine is offline or busy past `PLAN_WAIT_SECS`, or stops,
 //! the cloud plans it and the run says why.
 //!
-//! The coding hand-off after the plan decides on its own, as it always has.
+//! A ticket that names several of the team's repositories (`run_repos`,
+//! noted when its repository is chosen) plans on the machine only when the
+//! machine is ready for every one of them (`route::decide_parts`), as its
+//! code will need; otherwise the cloud plans it and the run says which
+//! repository the machine isn't ready for. The plan round reads each of the
+//! person's clones beside the ticket's own (`runner::plan_space`).
+//!
+//! The coding hand-off after the plan decides on its own, as it always has
+//! (`super::multi` for a plan across several repositories).
 
 use common::local_runs::api::machines::{Executor, LocalState, RouteReason};
 use common::local_runs::api::plan_here::{
@@ -130,6 +138,18 @@ pub(crate) fn decide(
     }
 }
 
+/// The repositories a run names (`run_repos`, comma separated) with its
+/// own first, each once.
+pub(crate) fn run_repos(own: &str, named: &str) -> Vec<String> {
+    let mut out = vec![own.to_string()];
+    for r in named.split(',').map(str::trim).filter(|r| r.contains('/')) {
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(r)) {
+            out.push(r.to_string());
+        }
+    }
+    out
+}
+
 /// Why the cloud took a plan round that ended without a plan: the
 /// machine started it (`claimed`) and stopped, reported a problem, or never
 /// took it within the wait (busy when a ready machine was offered it,
@@ -156,6 +176,19 @@ pub(crate) fn was_claimed(st: Option<LocalState>) -> bool {
             | Some(LocalState::Offered)
             | Some(LocalState::AwaitingStart)
     )
+}
+
+/// A tracker's ticket that came with nobody it is assigned to: no member,
+/// no Jira account, no link that names one.
+pub(crate) fn no_assignee(msg: &TicketMessage) -> bool {
+    let none = |v: &Option<String>| v.as_deref().is_none_or(|s| s.trim().is_empty());
+    matches!(
+        msg.source,
+        crate::models::TicketSource::Jira | crate::models::TicketSource::Github
+    ) && msg.voyage_item.is_none()
+        && none(&msg.assignee_id)
+        && none(&msg.assignee_account)
+        && none(&msg.assignee_link)
 }
 
 /// The plan's place and reason on the run, for the run page.
@@ -236,7 +269,7 @@ pub(crate) async fn before_plan(
         Mode::Decide(c) => c,
     };
     // Work someone else gave for the assignee never runs on their machine
-    // unasked; the dependency, security and multi-repo runs never do.
+    // unasked; the dependency and security runs never do.
     if msg
         .route_override
         .as_deref()
@@ -290,6 +323,9 @@ pub(crate) async fn before_plan(
     let (Some(policy), Some(person)) = (a.policy.as_ref(), a.member.as_ref()) else {
         let why = if choice == Some(PlanOn::Cloud) {
             PlanReason::ChoseCloud
+        } else if no_assignee(msg) {
+            // Said on the run page, never a silent cloud.
+            PlanReason::NoAssignee
         } else {
             PlanReason::NotLocal
         };
@@ -307,6 +343,54 @@ pub(crate) async fn before_plan(
             return Before::Cloud;
         }
     };
+    // A ticket naming several repositories: the machine plans it only when
+    // it is ready for every one of them now.
+    let named = super::land::rec_text(state, &msg.team_id, run_id, "run_repos").await;
+    let several = run_repos(&format!("{}/{}", msg.repo_owner, msg.repo_name), &named);
+    if several.len() > 1 {
+        let (p, blocked) = super::assign_parts(
+            state,
+            github,
+            &msg.team_id,
+            &several,
+            &assignee_id,
+            msg.assignee_link.as_deref(),
+            over,
+            over == Some(Override::Local),
+        )
+        .await;
+        if p.decision.executor != Executor::Local || p.decision.device.is_none() {
+            record(
+                &t,
+                &msg.team_id,
+                run_id,
+                PlanOn::Cloud,
+                PlanReason::MacNotReady,
+                "",
+            )
+            .await;
+            if !blocked.is_empty() {
+                let _ = t
+                    .set_run(&msg.team_id, run_id, &[("route_repo", s(&blocked))])
+                    .await;
+                crate::passes::add_progress_note(
+                    state,
+                    &msg.team_id,
+                    run_id,
+                    &format!(
+                        "{}; CoderHelm plans it in the cloud",
+                        super::multi::blocked_words(
+                            &super::person_label(person),
+                            &blocked,
+                            p.decision.why
+                        )
+                    ),
+                )
+                .await;
+            }
+            return Before::Cloud;
+        }
+    }
     let base_sha = match github
         .get_ref(&msg.repo_owner, &msg.repo_name, &msg.base_branch)
         .await
@@ -364,6 +448,7 @@ pub(crate) async fn before_plan(
             ask: ask.to_string(),
             repos,
         }),
+        parts: Vec::new(),
     };
     // A short wait: a plan never holds a run for the coding round's wait.
     let d = Decision {
@@ -523,6 +608,34 @@ async fn clear_route(state: &WorkerState, team: &str, run_id: &str) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tracker_ticket_with_nobody_assigned_says_no_assignee() {
+        use crate::models::{TicketMessage, TicketSource};
+        let t = |source, id: Option<&str>, account: Option<&str>| TicketMessage {
+            source,
+            assignee_id: id.map(str::to_string),
+            assignee_account: account.map(str::to_string),
+            ..Default::default()
+        };
+        assert!(super::no_assignee(&t(TicketSource::Jira, None, None)));
+        assert!(super::no_assignee(&t(
+            TicketSource::Github,
+            None,
+            Some(" ")
+        )));
+        assert!(!super::no_assignee(&t(
+            TicketSource::Jira,
+            Some("USER#dana"),
+            None
+        )));
+        assert!(!super::no_assignee(&t(
+            TicketSource::Jira,
+            None,
+            Some("712020:x")
+        )));
+        assert!(!super::no_assignee(&t(TicketSource::Alert, None, None)));
+    }
+
     use super::*;
 
     fn local(device: Option<&str>) -> Decision {
@@ -594,6 +707,24 @@ mod tests {
         assert_eq!(
             decide(&cloud(RouteReason::RunnerNotReady), true, Some(PlanOn::Mac)),
             Err(PlanReason::MacNotReady)
+        );
+    }
+
+    #[test]
+    fn the_runs_own_repository_comes_first_and_each_once() {
+        assert_eq!(
+            run_repos(
+                "fernway/storefront",
+                "fernway/orders-api, Fernway/Storefront"
+            ),
+            vec![
+                "fernway/storefront".to_string(),
+                "fernway/orders-api".to_string()
+            ]
+        );
+        assert_eq!(
+            run_repos("fernway/storefront", ""),
+            vec!["fernway/storefront".to_string()]
         );
     }
 
