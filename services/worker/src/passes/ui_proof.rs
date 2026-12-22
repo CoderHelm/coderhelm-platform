@@ -1003,6 +1003,12 @@ pub(crate) async fn check(
     }
 }
 
+// Shared with any other test that needs the stand-in state.
+#[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "../fake_aws_state.rs"]
+mod fake_aws_state;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1156,7 +1162,7 @@ mod tests {
     /// settings row.
     async fn one_look(settings: serde_json::Value) -> (Option<State>, bool, Vec<String>) {
         let (url, calls) = recorder(settings).await;
-        let state = crate::fake_aws_state::state(&url);
+        let state = super::fake_aws_state::state(&url);
         let gh = GitHubClient::new("1", "test-key", 0, &reqwest::Client::new()).unwrap();
         let p = super::super::preview::Pr {
             team_id: "TEAM#1",

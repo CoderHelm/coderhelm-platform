@@ -93,6 +93,22 @@
       "film": true
     }
   ],
+  "words": [
+    [
+      "Open `/cart`",
+      "Expect: The cart opens",
+      "Expect: The total shows",
+      "Expect: The cart shows one total line"
+    ],
+    [
+      "Open `/checkout`",
+      "Type \"buyer@example.com\" in the field labelled \"Email\"",
+      "Type a made-up value in the field labelled \"Password\"",
+      "Click the button \"Place order\"",
+      "Expect: The order page opens",
+      "Expect: The order is placed"
+    ]
+  ],
   "sides": [
     {
       "name": "head",
@@ -251,24 +267,8 @@
     844
   ],
   "access_kind": "header",
+  "sign_in": null,
   "ready_ms": 180000,
   "part_chars": 4800000,
-  "base_ref": "",
-  "sign_in": null,
-  "words": [
-    [
-      "Open `/cart`",
-      "Expect: The cart opens",
-      "Expect: The total shows",
-      "Expect: The cart shows one total line"
-    ],
-    [
-      "Open `/checkout`",
-      "Type \"buyer@example.com\" in the field labelled \"Email\"",
-      "Type a made-up value in the field labelled \"Password\"",
-      "Click the button \"Place order\"",
-      "Expect: The order page opens",
-      "Expect: The order is placed"
-    ]
-  ]
+  "base_ref": ""
 }

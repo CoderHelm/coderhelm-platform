@@ -402,9 +402,12 @@ pub async fn ask_video(
     Path(run_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, Refusal> {
     use aws_sdk_dynamodb::types::AttributeValue;
-    claims
-        .require_role(1)
-        .map_err(|_| refuse(StatusCode::FORBIDDEN, "Only members can ask for a video."))?;
+    if claims.require_role(1).is_err() {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "Only members can ask for a video.",
+        ));
+    }
     let wrong = |e: String| {
         tracing::error!(error = %e, "Failed to ask for a UI proof video");
         refuse(
