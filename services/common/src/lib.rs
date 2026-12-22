@@ -96,6 +96,7 @@ pub mod file_claims;
 /// GitHub Actions filter patterns (`tags`, `branches`, `paths`), read as
 /// GitHub's cheat sheet reads them.
 pub mod filter_pattern;
+pub mod format_check;
 /// Hybrid self-hosting: CoderHelm addresses, the event relay, the token
 /// broker and the signatures between an install and the hosted side.
 pub mod hybrid;
