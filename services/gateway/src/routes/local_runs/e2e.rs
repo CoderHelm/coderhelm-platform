@@ -4993,3 +4993,49 @@ async fn the_teams_database_and_logs_reach_the_run_only_through_coderhelm() {
         assert!(!text.contains(KEY), "{} holds the team's key", f.display());
     }
 }
+
+/// Real `coderhelm` commands started at the same moment, against the real
+/// server: the machine stays connected and keeps its folders.
+/// `CODERHELM_E2E_OLD_RUNNER` adds a runner that doesn't take turns yet,
+/// alone and beside the new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_at_the_same_moment_keep_the_machine_connected() {
+    require_runner();
+    let w = World::new("sameminute", "", Edit::Plan).await;
+    w.setup().await;
+    let new = runner_bin();
+    let mut sets = vec![(vec![new.clone(); 3], true)];
+    if let Some(old) = std::env::var_os("CODERHELM_E2E_OLD_RUNNER").map(PathBuf::from) {
+        sets.push((vec![old.clone(); 3], false));
+        sets.push((vec![new, old.clone(), old], false));
+    }
+    let (mut refused, mut answered) = (0, 0);
+    for (bins, all_answer) in sets {
+        for round in 0..6 {
+            let all: Vec<Child> = bins
+                .iter()
+                .map(|b| w.runner_at(b, &["runs", "--json"]).spawn().unwrap())
+                .collect();
+            for c in all {
+                let e = wait(c, Duration::from_secs(60)).await;
+                let v: serde_json::Value = serde_json::from_str(&e.stdout).unwrap_or_default();
+                if v["team"].is_null() {
+                    refused += 1;
+                    assert!(
+                        !all_answer,
+                        "round {round}: no answer: {}\n{}\n{}",
+                        e.stdout,
+                        e.stderr,
+                        w.dump()
+                    );
+                } else {
+                    answered += 1;
+                }
+            }
+        }
+        let d = w.tables().devices(TEAM).await.unwrap();
+        assert!(d.len() == 1 && d[0].active(), "{}", w.dump());
+    }
+    println!("{answered} answered, {refused} told to try again");
+    assert!(w.home().join(".coderhelm/claude").is_dir());
+}

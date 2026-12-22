@@ -95,6 +95,24 @@ pub enum Write {
 
 // ── Machines ────────────────────────────────────────────────────────────
 
+/// A refresh token that was replaced, by hash. The gateway's
+/// `local_runs/signin.rs` decides what one of them coming back means.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Replaced {
+    pub hash: String,
+    /// The hash of the token given out in its place; empty when this one
+    /// never reached the machine.
+    pub by: String,
+    /// Epoch seconds it was replaced.
+    pub at: i64,
+    /// Epoch seconds it would have lasted to.
+    pub until: i64,
+    /// It was already good for a second token, because the first never
+    /// arrived.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
+}
+
 /// A machine.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Device {
@@ -115,6 +133,13 @@ pub struct Device {
     pub refresh_hash: String,
     /// Epoch seconds the refresh token lasts to (7 days from last use).
     pub refresh_until: i64,
+    /// Which refresh token has been used (the start of its hash); empty
+    /// while the current one hasn't.
+    #[serde(default)]
+    pub refresh_used: String,
+    /// The tokens replaced lately, oldest first.
+    #[serde(default)]
+    pub refresh_replaced: Vec<Replaced>,
     /// Epoch seconds of the last heartbeat.
     pub last_seen: i64,
     /// The last heartbeat as sent.
@@ -154,6 +179,9 @@ impl Device {
             .unwrap_or(false);
         d.refresh_hash = gs(i, "refresh_hash");
         d.refresh_until = gn(i, "refresh_until");
+        d.refresh_used = gs(i, "refresh_used");
+        d.refresh_replaced = serde_json::from_str(&gs(i, "refresh_replaced")).unwrap_or_default();
+        d.removed_reason = gs(i, "removed_reason");
         d.last_seen = gn(i, "last_seen");
         d.beat = serde_json::from_str(&gs(i, "beat")).ok();
         Some(d)
@@ -288,7 +316,9 @@ impl Tables {
         cond(r)
     }
 
-    /// Swap the refresh token: only from the current one, while active.
+    /// Swap the refresh token: only from the one that was read, while
+    /// active. `unused`: only while nobody has used that one either.
+    #[allow(clippy::too_many_arguments)]
     pub async fn rotate_refresh(
         &self,
         team: &str,
@@ -296,6 +326,42 @@ impl Tables {
         old_hash: &str,
         new_hash: &str,
         until: i64,
+        replaced: &[Replaced],
+        unused: bool,
+    ) -> Result<Write, String> {
+        let list = serde_json::to_string(replaced).map_err(err)?;
+        let q = self
+            .dynamo
+            .update_item()
+            .table_name(&self.settings)
+            .key("pk", s(team))
+            .key("sk", s(&format!("{RUNNER_PREFIX}{device}")))
+            .update_expression(
+                "SET refresh_hash = :new, refresh_until = :u, refresh_used = :none, refresh_replaced = :l",
+            )
+            .condition_expression(if unused {
+                "#st = :active AND refresh_hash = :old AND refresh_used = :none"
+            } else {
+                "#st = :active AND refresh_hash = :old"
+            })
+            .expression_attribute_names("#st", "state")
+            .expression_attribute_values(":new", s(new_hash))
+            .expression_attribute_values(":old", s(old_hash))
+            .expression_attribute_values(":u", n(until))
+            .expression_attribute_values(":l", s(&list))
+            .expression_attribute_values(":none", s(""))
+            .expression_attribute_values(":active", s("active"));
+        cond(q.send().await)
+    }
+
+    /// Note that the current refresh token is in use: `Refused` when it
+    /// isn't the current one any more.
+    pub async fn refresh_in_use(
+        &self,
+        team: &str,
+        device: &str,
+        hash: &str,
+        mark: &str,
     ) -> Result<Write, String> {
         let r = self
             .dynamo
@@ -303,12 +369,11 @@ impl Tables {
             .table_name(&self.settings)
             .key("pk", s(team))
             .key("sk", s(&format!("{RUNNER_PREFIX}{device}")))
-            .update_expression("SET refresh_hash = :new, refresh_until = :u")
-            .condition_expression("#st = :active AND refresh_hash = :old")
+            .update_expression("SET refresh_used = :m")
+            .condition_expression("#st = :active AND refresh_hash = :h")
             .expression_attribute_names("#st", "state")
-            .expression_attribute_values(":new", s(new_hash))
-            .expression_attribute_values(":old", s(old_hash))
-            .expression_attribute_values(":u", n(until))
+            .expression_attribute_values(":m", s(mark))
+            .expression_attribute_values(":h", s(hash))
             .expression_attribute_values(":active", s("active"))
             .send()
             .await;
@@ -1095,6 +1160,7 @@ pub mod action {
     pub const MOVE_ASKED: &str = "local_run_move_asked";
     pub const RUNNER_REGISTERED: &str = "runner_registered";
     pub const RUNNER_REVOKED: &str = "runner_revoked";
+    pub const RUNNER_SIGNIN_RENEWED: &str = "runner_signin_renewed";
     pub const LOCAL_RUN_OFFERED: &str = "local_run_offered";
     pub const LOCAL_RUN_CLAIMED: &str = "local_run_claimed";
     pub const LOCAL_RUN_ROUND: &str = "local_run_round";
