@@ -18,6 +18,8 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     ("claude.rs", "auth_status", 1, "the person's home folder"),
     ("claude.rs", "login", 1, "the person's home folder"),
+    ("again.rs", "take_over", 1, "NO_REPO, in the sandbox"),
+    ("claude.rs", "behind", 1, "the person's home folder"),
     (
         "own_mcp.rs",
         "list_connectors",
@@ -77,7 +79,7 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "project.rs",
         "fetch_extras",
         2,
-        "person_git: submodules and LFS",
+        "person_git: submodules and LFS, from where the default branch says (mainline.rs)",
     ),
     (
         "plan_space.rs",
@@ -95,7 +97,7 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "project.rs",
         "run_setup",
         1,
-        "the setup command the person confirmed and allowed",
+        "the setup command the person confirmed and allowed, with the default branch's files (mainline.rs)",
     ),
 ];
 
@@ -136,11 +138,16 @@ fn every_folder_a_program_starts_in_is_listed() {
     let mut found: BTreeMap<(String, String), usize> = BTreeMap::new();
     for p in files {
         let file = p.strip_prefix(&src).unwrap().to_string_lossy().to_string();
-        if matches!(file.as_str(), "started_in.rs" | "live_claude.rs") || file.ends_with("tests.rs")
+        if matches!(
+            file.as_str(),
+            "started_in.rs" | "live_claude.rs" | "run_rounds.rs"
+        ) || file.ends_with("tests.rs")
         {
             continue;
         }
-        let text = std::fs::read_to_string(&p).unwrap();
+        let text = std::fs::read_to_string(&p)
+            .unwrap()
+            .replace("\npub(crate) mod tests {", "\nmod tests {");
         let mut function = String::new();
         for line in text
             .split("\n#[cfg(test)]\nmod tests {")
