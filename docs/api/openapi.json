@@ -483,6 +483,7 @@
         "description": "What CoderHelm does on a pull request it keeps ready to merge.",
         "properties": {
           "care": {
+            "additionalProperties": {},
             "description": "The care in full: the run that works on it, the checks red because of\nthe pull request (`red`) and on the base branch too (`red_on_base`),\nwhat it needs from a person (`needs`), what it tried, and why a fix\nthat is written isn't pushed yet (`unpushed`).",
             "examples": [
               {
@@ -501,6 +502,9 @@
                 "unpushed": null
               }
             ],
+            "propertyNames": {
+              "type": "string"
+            },
             "type": [
               "object",
               "null"
