@@ -323,6 +323,17 @@ fn labels_of(issue: &Value) -> Vec<String> {
 }
 
 /// The Jira account a Jira issue is assigned to.
+/// How an event's issue settles its run's assignee: the tracker said who,
+/// or that nobody is.
+fn tracker_said(account: &str) -> common::local_runs::assignee::Settled {
+    use common::local_runs::assignee::Settled;
+    if account.trim().is_empty() {
+        Settled::Nobody
+    } else {
+        Settled::Tracker
+    }
+}
+
 fn assignee_account_of(issue: &Value) -> &str {
     issue
         .get("fields")
@@ -1011,6 +1022,9 @@ async fn process_jira_payload(
         assignee_id: assignee.member().map(str::to_string),
         assignee_link: assignee.problem().map(str::to_string),
         assignee_account: Some(assignee_account_of(issue).to_string()).filter(|a| !a.is_empty()),
+        // The event carries the issue as Jira has it now: settled by the
+        // tracker (`common::local_runs::assignee`).
+        route_from: Some(tracker_said(assignee_account_of(issue))),
         route_override,
         plan_on,
         repo_owner: repo_owner.clone(),
@@ -1568,6 +1582,7 @@ async fn handle_jira_comment(
                 .filter(|r| !r.is_empty()),
             assignee_account: Some(assignee_account_of(issue).to_string())
                 .filter(|a| !a.is_empty()),
+            route_from: Some(tracker_said(assignee_account_of(issue))),
             resume_from: if resumes {
                 super::run_wake::resumed_from(run_item)
             } else {

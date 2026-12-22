@@ -673,6 +673,12 @@ pub fn restart_message(
         voyage_item: common::voyage_run::voyage_item_of(item),
         ..Default::default()
     })
+    .map(|mut m| {
+        // The waiting run's route, for when the tracker can't be read
+        // (`local_runs::assignee::settle` asks it first).
+        common::local_runs::route::carry_route(&mut m, s);
+        m
+    })
 }
 
 /// A judged question's deadline passed with no answer (the stuck-run sweep

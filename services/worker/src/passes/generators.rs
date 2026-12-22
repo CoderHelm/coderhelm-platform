@@ -1822,7 +1822,7 @@ async fn run_generator(
 }
 
 /// What a sandbox build needs of a plan round's work.
-fn sandbox_work<'a>(w: &Work<'a>) -> LockWork<'a> {
+pub(crate) fn sandbox_work<'a>(w: &Work<'a>) -> LockWork<'a> {
     LockWork {
         state: w.state,
         msg: w.msg,

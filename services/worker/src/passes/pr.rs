@@ -919,18 +919,21 @@ Return ONLY the markdown body text."#,
     }
 
     // What GitHub has is what people read: holes a template or Markdown
-    // left in it are filled once.
-    fill_placeholders_once(
-        state,
-        github,
-        &msg.repo_owner,
-        &msg.repo_name,
-        pr_number,
-        &diff_patches,
-        provider,
-        usage,
-    )
-    .await;
+    // left in it are filled once. No model does for a change its machine
+    // checked: that machine wrote the description.
+    if checked_there.is_none() {
+        fill_placeholders_once(
+            state,
+            github,
+            &msg.repo_owner,
+            &msg.repo_name,
+            pr_number,
+            &diff_patches,
+            provider,
+            usage,
+        )
+        .await;
+    }
     // The description names the head it was built for from the start, in
     // its final shape: the lead from the facts, read once as its reviewer
     // will, and everything else collapsed.
@@ -942,7 +945,9 @@ Return ONLY the markdown body text."#,
         &msg.repo_name,
         pr_number,
         &msg.ticket_id,
-        crate::passes::description::Reader { provider, usage },
+        checked_there
+            .is_none()
+            .then_some(crate::passes::description::Reader { provider, usage }),
     )
     .await;
 
