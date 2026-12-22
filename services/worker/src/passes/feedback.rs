@@ -425,6 +425,34 @@ pub async fn run(
             }
         }
     }
+    // Formatting is the formatter's to write, the same way (`format_fix`).
+    else if let Some(cause) = super::format_fix::cause(&ci_logs) {
+        let pr_branch = get_pr_branch(state, &msg).await.unwrap_or_default();
+        if !pr_branch.is_empty() {
+            let base = resolve_pr_base(&github, &msg).await;
+            let ticket_msg = run_ticket_message(&msg, &ticket, base);
+            let done = super::format_fix::repair(
+                &super::generators::LockWork {
+                    state,
+                    msg: &ticket_msg,
+                    github: &github,
+                    branch: &pr_branch,
+                    run_id: &msg.run_id,
+                    deadline: None,
+                    provider: &provider,
+                },
+                msg.round_attempt as usize,
+            )
+            .await;
+            super::add_progress_note(
+                state,
+                &msg.team_id,
+                &msg.run_id,
+                &super::format_fix::repair_note(&cause, &done),
+            )
+            .await;
+        }
+    }
 
     // CI fixing riding along with a human comment is still an automated fix:
     // it draws from the same per-run rounds as CI-only cycles (claimed below),

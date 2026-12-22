@@ -1,0 +1,5 @@
+# zp. `zp_ci_formats_the_changed_files`
+
+**What happened:** CI ran Prettier over the files a pull request changed, fed through `xargs`. The checks read from the workflow didn't look past `xargs`, so CoderHelm believed CI checked no formatting. The sandbox said lint passed and the pull request opened red. In the fix rounds the write guard refused the formatting as churn, and the run ended saying the round "changed no code". The failure the run page named was a deprecation warning Node had printed.
+
+**The guarantee:** A command fed by a pipe or a variable is a check like any other: the sandbox runs it on the branch's changed files. Formatting is written by the repository's own formatter, never by a model: before the pull request opens, when the sandbox's format step fails, and when CI is red on formatting, before any fix round and without using an attempt. The write guard never refuses the change that turns a failing check green, and a write it did refuse is never read as "no change". The failure named is the command and its files; warnings are skipped.

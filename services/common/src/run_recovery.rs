@@ -785,6 +785,24 @@ impl Ledger {
         self.healed_at.iter().any(|v| v == version)
     }
 
+    /// One more try at an error nobody classified, for a new release: the
+    /// tries of earlier releases used the count up, and with nothing left
+    /// the sweep would only say the same line again.
+    pub fn one_more_try(&mut self) {
+        let unknown = Kind::Unknown.code();
+        let mut spare = MAX_UNKNOWN_TRIES.saturating_sub(1);
+        self.attempts.reverse();
+        self.attempts.retain(|a| {
+            if a.kind != unknown {
+                return true;
+            }
+            let keep = spare > 0;
+            spare = spare.saturating_sub(1);
+            keep
+        });
+        self.attempts.reverse();
+    }
+
     pub fn mark_healed(&mut self, version: &str) {
         if !self.healed_at_version(version) {
             self.healed_at.push(version.to_string());
@@ -898,16 +916,19 @@ pub fn next(c: &Classified, ledger: &Ledger, mark: &str) -> Next {
 }
 
 /// The one plain line for an error nobody classified: CoderHelm's own
-/// problem (`person_only::OwnProblem`), with what happens next. Never a
-/// person's step: its maintainers get an internal alert and the run goes on
-/// by itself.
+/// problem (`person_only::OwnProblem`), with what happens next: the run has
+/// stopped, and the self-heal sweep gives it one more try after a release.
+/// Never a person's step.
 pub fn own_problem_line(c: &Classified) -> String {
-    format!(
-        "{} This is a problem of CoderHelm's own: its maintainers were alerted, and the run \
-         goes on by itself from its checkpoint.",
-        c.plain
-    )
+    let plain = c
+        .plain
+        .replace("This is CoderHelm's own failure, not the ticket's.", "");
+    format!("{} {OWN_PROBLEM_NEXT}", plain.trim())
 }
+
+/// What happens after CoderHelm stopped on a problem of its own.
+pub const OWN_PROBLEM_NEXT: &str = "The run stopped on this problem of CoderHelm's own. Its \
+     maintainers were alerted, and CoderHelm tries the run again after its next update.";
 
 /// The wait for the team's token limit: a typed pause ([`crate::token_room::Pause`])
 /// read from the refusal's own words, at `now`. The run resumes by itself

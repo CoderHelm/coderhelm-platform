@@ -257,6 +257,18 @@ pub fn is_own_failure(text: &str) -> bool {
     MARKS.iter().any(|m| t.contains(m))
 }
 
+/// The first sentence of `text` on one line, cut to `max` characters at a
+/// word: a reason said in a message that has more to say after it.
+pub fn first_sentence(text: &str, max: usize) -> String {
+    let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let end = one
+        .match_indices(". ")
+        .map(|(i, _)| i)
+        .find(|i| one[i + 2..].starts_with(|c: char| c.is_uppercase()))
+        .unwrap_or(one.len());
+    clip(one[..end].trim_end_matches('.'), max)
+}
+
 /// `text` cut to at most `max` characters at a word boundary, ending in
 /// "…" when anything was cut: never "chec..." for a word cut in half.
 /// A single word longer than `max` is cut at `max - 1` characters.
