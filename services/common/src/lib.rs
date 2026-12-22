@@ -92,6 +92,8 @@ pub mod description_handoff;
 pub mod dlq;
 /// One DNS TXT lookup through the system resolver (the email check's DMARC).
 pub mod dns_txt;
+/// Every way a run ends with work left: who acts next and what a person reads.
+pub mod endings;
 pub mod file_claims;
 /// GitHub Actions filter patterns (`tags`, `branches`, `paths`), read as
 /// GitHub's cheat sheet reads them.

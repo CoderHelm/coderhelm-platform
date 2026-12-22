@@ -10701,6 +10701,22 @@ pub(crate) enum GaveUp {
 }
 
 impl GaveUp {
+    /// Every way the CI fix loop ends: each is in `common::endings`.
+    #[cfg(test)]
+    pub(crate) const ALL: [GaveUp; 11] = [
+        GaveUp::Budget,
+        GaveUp::Stalled,
+        GaveUp::NoChange,
+        GaveUp::NoProgress,
+        GaveUp::Held,
+        GaveUp::FixError,
+        GaveUp::RedOnBase,
+        GaveUp::UnrelatedTest,
+        GaveUp::AwaitsContent,
+        GaveUp::NeedsOutside,
+        GaveUp::NeedsPermission,
+    ];
+
     /// The ending as CoderHelm's own problem, typed: its fix count, a dead
     /// end (the same failure, fixes that change nothing) or its own fault.
     /// `None` for an ending a reason outside CoderHelm owns (the base, an

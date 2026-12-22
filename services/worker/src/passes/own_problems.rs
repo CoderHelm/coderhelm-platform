@@ -51,6 +51,15 @@ pub async fn record(state: &WorkerState, team_id: &str, run_id: &str, p: &OwnPro
     add(state, team_id, &[(own_attr(p.subject), 1)]).await;
 }
 
+/// One own problem met where the run stops (`resume::hand_off_red_ci`): the
+/// internal alert and the counts, with no run page line. Its stop has its
+/// own one note, and a line saying it "is taking another route" there would
+/// contradict it.
+pub async fn alert_quietly(state: &WorkerState, team_id: &str, run_id: &str, p: &OwnProblem) {
+    alert(state, team_id, run_id, p.subject.code(), &p.text).await;
+    add(state, team_id, &[(own_attr(p.subject), 1)]).await;
+}
+
 /// CoderHelm's own review findings its rounds couldn't finish: an internal
 /// alert per finding, never a deferral and never a person's to-do.
 pub async fn alert_own_limit(state: &WorkerState, team_id: &str, run_id: &str, lines: &[String]) {

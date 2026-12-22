@@ -108,6 +108,30 @@ pub fn failing_script(log: &str) -> Vec<String> {
     Vec::new()
 }
 
+/// What the step that failed printed: the lines after its `##[group]Run …`
+/// block and before the first `##[error]`, as they are in `log`. Empty when
+/// the log names no failed step. A job's earlier steps (installs, caches,
+/// a tool's deprecation warning) say nothing about why it failed.
+pub fn failing_step_output(log: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    let mut in_script = false;
+    for raw in log.lines() {
+        let line = bare(raw);
+        if line.starts_with("##[error]") {
+            return out;
+        }
+        if line.starts_with("##[group]Run ") {
+            out.clear();
+            in_script = true;
+        } else if line.starts_with("##[endgroup]") {
+            in_script = false;
+        } else if !in_script {
+            out.push(raw);
+        }
+    }
+    Vec::new()
+}
+
 /// What a formatter's check reports in `log`, by the words each prints.
 /// `None` when no formatter reports a file.
 pub fn unformatted(log: &str) -> Option<Unformatted> {
@@ -187,6 +211,15 @@ mod tests {
 2030-03-11T19:52:03.1234567Z [\u{1b}[33mwarn\u{1b}[39m] src/basket/total.ts\n\
 2030-03-11T19:52:03.1234567Z [\u{1b}[33mwarn\u{1b}[39m] Code style issues found in 2 files. Run Prettier with --write to fix.\n\
 2030-03-11T19:52:03.1234567Z ##[error]Process completed with exit code 1.\n";
+
+    #[test]
+    fn the_failed_steps_output_is_after_its_script_and_before_its_error() {
+        let out = failing_step_output(LOG);
+        assert!(out.iter().any(|l| l.contains("Code style issues")));
+        assert!(!out.iter().any(|l| l.contains("DeprecationWarning")));
+        assert!(!out.iter().any(|l| l.contains("prettier --check")));
+        assert!(failing_step_output("no steps here\nall good").is_empty());
+    }
 
     #[test]
     fn a_formatters_report_names_its_files_and_its_command() {
