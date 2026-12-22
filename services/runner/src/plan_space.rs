@@ -47,7 +47,7 @@ pub fn clones_of(
 }
 
 /// A folder as the person typed it: `~` and `~/...` under their home.
-fn expand(typed: &str) -> PathBuf {
+pub(crate) fn expand(typed: &str) -> PathBuf {
     let t = typed.trim();
     if t == "~" {
         project::person_home()

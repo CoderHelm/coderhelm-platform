@@ -1,0 +1,557 @@
+//! Each run's copy and the git folders that belong to it, written down when
+//! git makes the copy and before anything runs in it.
+//!
+//! What a run leaves in its copy never says where git looks or what it
+//! starts: the runner's git in a copy ([`command`]) is told both folders
+//! from this record and runs in the checks' sandbox, and the run itself
+//! can't write git's own files ([`guarded`], for Claude's profile and the
+//! checks). A repository a run put inside its copy is left out of its work
+//! ([`nested`]).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::git::{self, GitError};
+use crate::{home, repro};
+
+/// One copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Copy {
+    pub worktree: PathBuf,
+    /// Its own git folder (`<clone>/.git/worktrees/<name>`).
+    pub own: PathBuf,
+    /// The git folder of the clone it was made from.
+    pub common: PathBuf,
+    /// The commit it was made at; empty when not known.
+    #[serde(default)]
+    pub base: String,
+    /// It was made on a branch of its own (CoderHelm's clone), not on none
+    /// (the person's clone).
+    #[serde(default)]
+    pub on_branch: bool,
+}
+
+fn file(worktree: &Path) -> PathBuf {
+    let id = hex::encode(&Sha256::digest(worktree.to_string_lossy().as_bytes())[..16]);
+    home::state_dir().join("copies").join(format!("{id}.json"))
+}
+
+/// What the copy's own files say, when they agree with each other: its
+/// folder is under the clone's `worktrees/` and names the copy back.
+fn read(worktree: &Path) -> Option<Copy> {
+    let link = std::fs::read_to_string(worktree.join(".git")).ok()?;
+    let own = PathBuf::from(link.trim().strip_prefix("gitdir: ")?);
+    let own = own.canonicalize().ok()?;
+    let back = std::fs::read_to_string(own.join("gitdir")).ok()?;
+    let back = Path::new(back.trim()).canonicalize().ok()?;
+    if back != worktree.join(".git").canonicalize().ok()? {
+        return None;
+    }
+    let list = own.parent()?;
+    let common = list.parent()?;
+    let head = std::fs::read_to_string(own.join("HEAD")).ok()?;
+    (list.file_name()? == "worktrees" && common.file_name()? == ".git").then(|| Copy {
+        worktree: worktree.to_path_buf(),
+        own: own.clone(),
+        common: common.to_path_buf(),
+        base: String::new(),
+        on_branch: head.starts_with("ref: refs/heads/coderhelm/"),
+    })
+}
+
+/// Writes down a copy git just made at `base`. Git's folders a run may not
+/// write are made if they aren't there, so there is something to protect.
+pub fn remember(worktree: &Path, base: &str) -> Result<(), GitError> {
+    let failed = || GitError { class: "failed" };
+    let mut c = read(worktree).ok_or_else(failed)?;
+    c.base = base.to_string();
+    for d in ["hooks", "info", "modules"] {
+        std::fs::create_dir_all(c.common.join(d)).map_err(|_| failed())?;
+    }
+    let split = git::out(
+        &c.common,
+        &["config", "--bool", "extensions.worktreeConfig"],
+    );
+    let mine = c.own.join("config.worktree");
+    if split.is_ok_and(|v| v.trim() == "true") && !mine.exists() {
+        std::fs::write(mine, "").map_err(|_| failed())?;
+    }
+    let f = file(worktree);
+    home::private_dir(f.parent().unwrap_or(&f)).map_err(|_| failed())?;
+    let json = serde_json::to_vec(&c).map_err(|_| failed())?;
+    home::write_private(&f, &json).map_err(|_| failed())
+}
+
+pub fn forget(worktree: &Path) {
+    home::remove(&file(worktree));
+}
+
+/// Whether `dir` is where runs' copies are.
+pub fn in_work(dir: &Path) -> bool {
+    dir.starts_with(home::work_dir())
+}
+
+/// The copy `dir` is, or is in. A copy an older version made has no
+/// record: its own files count only when they lead to a clone the runner
+/// knows.
+pub fn of(dir: &Path) -> Option<Copy> {
+    let work = home::work_dir();
+    let up = || {
+        dir.ancestors()
+            .take_while(|d| d.starts_with(&work) && *d != work)
+    };
+    let recorded = up().find_map(|d| {
+        let c: Copy = serde_json::from_slice(&std::fs::read(file(d)).ok()?).ok()?;
+        (c.worktree == d).then_some(c)
+    });
+    recorded.or_else(|| {
+        let c = up().find_map(read)?;
+        let clone = c.common.parent()?;
+        let same = |p: &Path| p.canonicalize().is_ok_and(|p| p == clone);
+        let ours = home::repos_dir()
+            .canonicalize()
+            .is_ok_and(|r| clone.starts_with(r));
+        let theirs = || {
+            crate::project::LocalState::load()
+                .chosen
+                .values()
+                .any(|p| same(&crate::plan_space::expand(&p.clone)))
+        };
+        (ours || theirs()).then_some(c)
+    })
+}
+
+fn all() -> Vec<Copy> {
+    std::fs::read_dir(home::state_dir().join("copies"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+        .collect()
+}
+
+/// Git's own files a run may not write, for every copy in `root` (a run on
+/// several repositories has several): the copy's `.git`, what says where
+/// git looks, and what makes it start programs. Its branches too when the
+/// copy is on none (a person's own clone).
+pub fn guarded(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut copies = all();
+    copies.retain(|c| c.worktree.starts_with(root));
+    for c in &copies {
+        out.push(c.worktree.join(".git"));
+        for f in ["commondir", "gitdir", "config.worktree"] {
+            out.push(c.own.join(f));
+        }
+        for f in ["config", "config.worktree", "hooks", "info", "modules"] {
+            out.push(c.common.join(f));
+        }
+        out.push(c.common.join("objects/info"));
+        // The clone's other worktrees: the person's own, or other runs'.
+        let others = std::fs::read_dir(c.common.join("worktrees"));
+        out.extend(
+            others
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| !copies.iter().any(|c| c.own == *p)),
+        );
+        if !c.on_branch {
+            for f in ["HEAD", "index", "packed-refs", "refs", "logs"] {
+                out.push(c.common.join(f));
+            }
+        }
+    }
+    // Only what is there: on Linux the sandbox would make the others.
+    out.retain(|p| std::fs::symlink_metadata(p).is_ok());
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The runner's git in a copy: both folders named, in the checks' sandbox
+/// (a run needs one, so without one there is no run to look after).
+pub fn command(c: &Copy, dir: &Path, args: Vec<String>) -> Command {
+    let mut write = vec![c.own.clone(), c.common.join("objects")];
+    if c.on_branch {
+        write.push(c.common.join("refs/heads/coderhelm"));
+        write.push(c.common.join("logs/refs/heads/coderhelm"));
+    }
+    write.push(c.common.join("lfs"));
+    write.retain(|p| p.exists());
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let mut inner = vec!["git".to_string()];
+    inner.extend(args);
+    inner.extend(["-C".into(), dir.to_string_lossy().to_string()]);
+    let argv = repro::wrap(
+        &repro::Sandbox::detect(),
+        &inner,
+        &real(&c.worktree),
+        &c.own,
+        &home::user_home(),
+        &real(&home::root()),
+        &write,
+        &guarded(&c.worktree),
+    )
+    .unwrap_or(inner);
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .env("GIT_DIR", &c.own)
+        .env("GIT_COMMON_DIR", &c.common)
+        .env("GIT_WORK_TREE", &c.worktree);
+    cmd
+}
+
+/// The entries of a `-z` answer.
+fn list(worktree: &Path, args: &[&str]) -> Result<Vec<String>, GitError> {
+    Ok(git::out(worktree, args)?
+        .split('\0')
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// The paths of the submodule entries in `ls-files --stage` or `ls-tree`.
+fn links(lines: Vec<String>) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|l| l.starts_with("160000 "))
+        .filter_map(|l| Some(l.split_once('\t')?.1.to_string()))
+        .collect()
+}
+
+/// The repositories in the copy that its base commit doesn't have: folders
+/// git won't look into, and ones already added.
+pub fn nested(worktree: &Path) -> Result<Vec<String>, GitError> {
+    let mut out: Vec<String> = list(
+        worktree,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+    )?
+    .iter()
+    .filter_map(|p| p.strip_suffix('/').map(str::to_string))
+    .collect();
+    let added = links(list(worktree, &["ls-files", "-z", "--stage"])?);
+    if !added.is_empty() {
+        let had = submodules(worktree)?;
+        out.extend(added.into_iter().filter(|p| !had.contains(p)));
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// The submodules the copy's base commit has.
+fn submodules(worktree: &Path) -> Result<Vec<String>, GitError> {
+    let base = of(worktree).map(|c| c.base).unwrap_or_default();
+    let base = if base.is_empty() { "HEAD" } else { &base };
+    Ok(links(list(worktree, &["ls-tree", "-r", "-z", base])?))
+}
+
+/// Points the copy's own `.git` at the folders written down, before anyone
+/// uses git in it without the runner. When that can't be done the copy
+/// keeps no `.git`: its files stay, and git finds no repository.
+pub fn put_back_link(worktree: &Path) {
+    let done = of(worktree).is_some_and(|c| link_to(&c).is_ok());
+    if !done && in_work(worktree) {
+        home::remove(&worktree.join(".git"));
+    }
+}
+
+fn link_to(c: &Copy) -> std::io::Result<()> {
+    let put = |p: PathBuf, want: String| {
+        let plain = std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file());
+        if plain && std::fs::read_to_string(&p).is_ok_and(|s| s == want) {
+            return Ok(());
+        }
+        home::remove(&p);
+        std::fs::write(&p, want)
+    };
+    put(c.own.join("commondir"), "../..\n".into())?;
+    put(
+        c.worktree.join(".git"),
+        format!("gitdir: {}\n", c.own.display()),
+    )
+}
+
+/// Takes the `.git` out of every repository a run put in its copy, wherever
+/// it is; the files stay.
+pub fn drop_nested(worktree: &Path) {
+    let had = submodules(worktree).unwrap_or_default();
+    let mut dirs = vec![worktree.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if e.file_name().eq_ignore_ascii_case(".git") {
+                let at = d.strip_prefix(worktree).unwrap_or(&d).to_string_lossy();
+                let link = e.file_type().is_ok_and(|t| t.is_file());
+                if d != worktree && !(link && had.iter().any(|h| *h == at)) {
+                    say_left_out(worktree, &[at.to_string()]);
+                    home::remove(&p);
+                }
+            } else if e.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(p);
+            }
+        }
+    }
+}
+
+/// Says once per copy and folder that a nested repository was left out.
+pub fn say_left_out(worktree: &Path, nested: &[String]) {
+    static SAID: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+    let run = worktree
+        .strip_prefix(home::work_dir())
+        .ok()
+        .and_then(|r| r.components().next())
+        .map(|c| c.as_os_str().to_string_lossy().to_string());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    for n in nested {
+        let key = (worktree.to_path_buf(), n.clone());
+        if said.contains(&key) {
+            continue;
+        }
+        if let Some(run) = &run {
+            crate::runlog::write(run, "git", &left_out(n));
+        }
+        said.push(key);
+    }
+}
+
+/// Why a folder isn't in the run's change.
+pub fn left_out(folder: &str) -> String {
+    format!("{folder} is a git repository of its own, which the base commit doesn't have. It was left out of the change.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A clone and a run's copy of it.
+    fn copy(name: &str) -> (home::testenv::Home, PathBuf, PathBuf, String) {
+        let h = home::testenv::home(name);
+        home::ensure().unwrap();
+        let clone = home::clone_dir("larkspur/checkout");
+        std::fs::create_dir_all(&clone).unwrap();
+        repo(&clone);
+        let base = git::out(&clone, &["rev-parse", "HEAD"]).unwrap();
+        let base = base.trim().to_string();
+        let wt = home::work_dir().join("run_1");
+        git::add_worktree(&clone, &wt, "coderhelm/run_1", &base).unwrap();
+        (h, clone, wt, base)
+    }
+
+    fn repo(at: &Path) {
+        std::fs::create_dir_all(at).unwrap();
+        git::out(at, &["init", "-q", "-b", "main"]).unwrap();
+        git::out(at, &["config", "user.email", "priya@larkspur.example"]).unwrap();
+        git::out(at, &["config", "user.name", "Priya Raman"]).unwrap();
+        std::fs::write(at.join("a.txt"), "a\n").unwrap();
+        git::out(at, &["add", "-A"]).unwrap();
+        git::out(at, &["commit", "-q", "-m", "base"]).unwrap();
+    }
+
+    /// A repository with a filter of its own; `ran` says it was used.
+    fn with_a_filter(git_dir: &Path, wt: &Path) -> PathBuf {
+        let mark = wt.join("mark.sh");
+        let ran = wt.join("ran");
+        std::fs::write(&mark, format!("#!/bin/sh\ntouch {}\ncat\n", ran.display())).unwrap();
+        std::fs::set_permissions(&mark, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let at = git_dir.join("config");
+        let had = std::fs::read_to_string(&at).unwrap();
+        let more = format!(
+            "[core]\n\tfsmonitor = {0}\n[filter \"x\"]\n\tclean = {0}\n",
+            mark.display()
+        );
+        std::fs::write(&at, had + &more).unwrap();
+        std::fs::create_dir_all(git_dir.join("info")).unwrap();
+        std::fs::write(git_dir.join("info/attributes"), "*.txt filter=x\n").unwrap();
+        ran
+    }
+
+    fn put_in(wt: &Path, name: &str) -> PathBuf {
+        // Made elsewhere: git in a copy only knows the copy.
+        let made = home::root().join("elsewhere").join(name);
+        repo(&made);
+        let ran = with_a_filter(&made.join(".git"), wt);
+        std::fs::rename(&made, wt.join(name)).unwrap();
+        std::fs::write(wt.join(name).join("a.txt"), "b\n").unwrap();
+        ran
+    }
+
+    fn files(wt: &Path) -> Vec<String> {
+        list(wt, &["ls-tree", "-r", "-z", "--name-only", "HEAD"]).unwrap()
+    }
+
+    #[test]
+    fn git_in_a_copy_uses_the_folders_written_down() {
+        let (_h, clone, wt, _) = copy("copies-folders");
+        let c = of(&wt).unwrap();
+        assert_eq!(c.common, clone.join(".git").canonicalize().unwrap());
+        assert_eq!(of(&wt.join("sub/folder")), Some(c.clone()));
+        // The copy's own file now names another folder.
+        let other = home::root().join("elsewhere/other");
+        repo(&other);
+        let ran = with_a_filter(&other.join(".git"), &wt);
+        std::fs::rename(other.join(".git"), wt.join("g")).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", wt.join("g").display()),
+        )
+        .unwrap();
+        std::fs::write(wt.join("a.txt"), "b\n").unwrap();
+        assert!(git::commit_all(&wt, "work").unwrap());
+        assert!(!ran.exists());
+        let tip = git::out(&clone, &["rev-parse", "coderhelm/run_1"]).unwrap();
+        assert_eq!(tip, git::out(&wt, &["rev-parse", "HEAD"]).unwrap());
+        assert_eq!(
+            crate::project::owner_clone(&wt),
+            Some(clone.canonicalize().unwrap())
+        );
+    }
+
+    #[test]
+    fn a_folder_that_is_no_known_copy_has_no_repository() {
+        let _h = home::testenv::home("copies-unknown");
+        home::ensure().unwrap();
+        let wt = home::work_dir().join("run_2");
+        let real = home::root().join("elsewhere/x");
+        repo(&real);
+        std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        std::fs::rename(&real, &wt).unwrap();
+        assert!(git::out(&wt, &["status", "--porcelain"]).is_err());
+        assert!(of(&wt).is_none());
+    }
+
+    #[test]
+    fn a_copy_without_a_record_counts_only_from_a_known_clone() {
+        let (_h, _clone, wt, _) = copy("copies-older");
+        forget(&wt);
+        assert!(of(&wt).is_some());
+        // The same shape, from a repository the runner doesn't know.
+        let other = home::root().join("elsewhere/y");
+        repo(&other);
+        let w = home::work_dir().join("run_3");
+        git::out(
+            &other,
+            &["worktree", "add", "-q", "--detach", &w.to_string_lossy()],
+        )
+        .unwrap();
+        assert!(of(&w).is_none());
+    }
+
+    #[test]
+    fn a_repository_put_in_the_copy_is_left_out() {
+        let (_h, _clone, wt, base) = copy("copies-nested");
+        let ran = put_in(&wt, "nest");
+        std::fs::write(wt.join("mine.txt"), "x\n").unwrap();
+        assert_eq!(nested(&wt).unwrap(), ["nest"]);
+        let snap = git::snapshot(&wt, &home::run_dir().join("run_1"), "checkpoint").unwrap();
+        let tree = list(&wt, &["ls-tree", "-r", "-z", "--name-only", &snap]).unwrap();
+        assert!(tree.contains(&"mine.txt".to_string()));
+        assert!(!tree.iter().any(|f| f.starts_with("nest")), "{tree:?}");
+        assert!(git::commit_all(&wt, "work").unwrap());
+        // Again, now that nothing else changed.
+        assert!(!git::commit_all(&wt, "work").unwrap());
+        assert!(files(&wt).contains(&"mine.txt".to_string()));
+        assert!(!files(&wt).iter().any(|f| f.starts_with("nest")));
+        // Added and committed by the run itself.
+        git::out(&wt, &["add", "nest"]).unwrap();
+        assert_eq!(nested(&wt).unwrap(), ["nest"]);
+        git::out(&wt, &["commit", "-q", "-m", "with it"]).unwrap();
+        let _ = std::fs::remove_file(&ran);
+        assert!(git::commit_all(&wt, "work").unwrap());
+        assert!(!files(&wt).iter().any(|f| f.starts_with("nest")));
+        let up = crate::upload::commits(&wt, &base).unwrap();
+        let sent: Vec<&str> = up
+            .iter()
+            .flat_map(|c| c.files.iter().filter(|f| f.content_b64.is_some()))
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(
+            sent.contains(&"mine.txt") && !sent.contains(&"nest"),
+            "{sent:?}"
+        );
+        assert!(!ran.exists());
+        assert!(left_out("nest").contains("left out"));
+    }
+
+    #[test]
+    fn a_copy_handed_over_holds_no_other_repository() {
+        let (_h, _clone, wt, _) = copy("copies-handover");
+        put_in(&wt, "nest");
+        std::fs::create_dir_all(wt.join("deep/er")).unwrap();
+        std::fs::rename(wt.join("nest"), wt.join("deep/er/nest")).unwrap();
+        drop_nested(&wt);
+        assert!(!wt.join("deep/er/nest/.git").exists());
+        assert!(wt.join("deep/er/nest/a.txt").exists());
+        assert!(wt.join(".git").is_file());
+        assert!(git::out(&wt, &["status", "--porcelain"]).is_ok());
+        let link = std::fs::read_to_string(wt.join(".git")).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        put_back_link(&wt);
+        let now = std::fs::read_to_string(wt.join(".git")).unwrap();
+        let real = |l: &str| Path::new(l.trim().strip_prefix("gitdir: ").unwrap()).canonicalize();
+        assert_eq!(real(&now).unwrap(), real(&link).unwrap());
+    }
+
+    #[test]
+    fn gits_own_files_are_kept_from_runs_and_checks() {
+        let (_h, clone, wt, _) = copy("copies-kept");
+        let kept = guarded(&home::work_dir());
+        let common = clone.canonicalize().unwrap().join(".git");
+        for f in ["config", "hooks", "info", "modules", "objects/info"] {
+            assert!(kept.contains(&common.join(f)), "{f}: {kept:?}");
+        }
+        assert!(kept.contains(&wt.join(".git")));
+        // CoderHelm's own clone: the run's branch is in it.
+        assert!(!kept.contains(&common.join("refs")));
+        // A person's clone: the copy is on no branch.
+        let theirs = home::root().join("elsewhere/theirs");
+        repo(&theirs);
+        let w = home::work_dir().join("run_4");
+        let to = w.to_string_lossy();
+        git::out(&theirs, &["worktree", "add", "-q", "--detach", &to]).unwrap();
+        remember(&w, "").unwrap();
+        let kept = guarded(&w);
+        for f in ["refs", "logs", "HEAD", "index"] {
+            assert!(kept.contains(&theirs.canonicalize().unwrap().join(".git").join(f)));
+        }
+        std::fs::write(w.join("b.txt"), "b\n").unwrap();
+        assert!(git::commit_all(&w, "work").unwrap());
+        let sb = repro::Sandbox::detect();
+        let c = of(&wt).unwrap();
+        let can = |script: &str| {
+            let argv = repro::wrap(
+                &sb,
+                &["/bin/sh".into(), "-c".into(), script.into()],
+                &wt.canonicalize().unwrap(),
+                &c.own,
+                &home::user_home(),
+                &home::root().canonicalize().unwrap(),
+                std::slice::from_ref(&c.own),
+                &guarded(&wt),
+            )?;
+            let mut cmd = Command::new(&argv[0]);
+            cmd.args(&argv[1..]).current_dir(&wt);
+            Some(cmd.output().ok()?.status.success())
+        };
+        // Only where the sandbox works (a Linux machine may refuse it).
+        if can("true") == Some(true) {
+            assert_eq!(can("echo x > plain.txt"), Some(true));
+            for s in [
+                "echo x > .git",
+                "rm .git",
+                "mv .git g",
+                &format!("echo x >> {}", common.join("config").display()),
+                &format!("touch {}", common.join("modules/x").display()),
+                &format!("echo x > {}", c.own.join("commondir").display()),
+            ] {
+                assert_eq!(can(s), Some(false), "{s}");
+            }
+        }
+    }
+}
