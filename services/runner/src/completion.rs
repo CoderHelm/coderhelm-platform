@@ -32,6 +32,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("allow", "answer a run's ask: once, always or deny"),
     ("say", "tell a run what to do differently"),
     ("attach", "follow a run live and talk to it"),
+    ("retry", "try a run again"),
     ("takeover", "take your run over on this machine"),
     ("giveback", "give a run you took over back to CoderHelm"),
     (

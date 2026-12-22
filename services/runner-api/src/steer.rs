@@ -64,6 +64,24 @@ pub struct SayPost {
     pub text: String,
 }
 
+/// `POST /api/runner/runs/{run_id}/retry`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RetryPost {
+    /// `here` (the machine that asks), `cloud`, or empty: where the run
+    /// went before.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub place: String,
+}
+
+/// The answer to [`RetryPost`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RetryAnswer {
+    /// `retrying`.
+    pub status: String,
+}
+
 /// The answer to [`SayPost`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
