@@ -565,6 +565,38 @@ pub fn plan_args(args: Vec<String>) -> Vec<String> {
 /// answered by asking the person (`crate::asks`).
 pub const PROMPT_TOOL: &str = "mcp__coderhelm__permission_prompt";
 
+/// Where package managers keep what they download, for a round that installs
+/// in Claude's sandbox: the person's own caches can't be written there.
+pub fn cache_env(dir: &Path) -> Vec<(String, String)> {
+    [
+        ("npm_config_cache", "npm"),
+        ("npm_config_store_dir", "pnpm"),
+        ("YARN_CACHE_FOLDER", "yarn"),
+        ("YARN_GLOBAL_FOLDER", "yarn-global"),
+        ("PIP_CACHE_DIR", "pip"),
+        ("UV_CACHE_DIR", "uv"),
+        ("POETRY_CACHE_DIR", "poetry"),
+        ("COMPOSER_CACHE_DIR", "composer"),
+        ("BUNDLE_USER_CACHE", "bundle"),
+    ]
+    .iter()
+    .map(|(k, d)| {
+        (
+            k.to_string(),
+            dir.join("cache").join(d).display().to_string(),
+        )
+    })
+    .collect()
+}
+
+/// The sandbox may write [`cache_env`]'s folders.
+pub fn with_caches(s: &mut Value, dir: &Path) {
+    let fs = &mut s["sandbox"]["filesystem"];
+    let mut w = fs["allowWrite"].as_array().cloned().unwrap_or_default();
+    w.push(json!(dir.join("cache").to_string_lossy()));
+    fs["allowWrite"] = json!(w);
+}
+
 /// The run's settings with permission asks on: what the rules don't settle
 /// goes to [`PROMPT_TOOL`] instead of being denied without a word. The
 /// deny rules, the hard denials and the sandbox stay exactly as they are

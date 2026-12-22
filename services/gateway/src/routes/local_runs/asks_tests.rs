@@ -74,6 +74,46 @@ async fn a_round_asks_its_person_and_always_writes_their_lists() {
     assert_eq!(cmd["can_always"], true);
     let cmd_id = cmd["ask_id"].as_str().unwrap().to_string();
 
+    // A setup command's ask is for one commit: never for good.
+    let (s, setup_ask) = read(
+        asks::ask(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN7".into()),
+            Json(post(
+                AskKind::Setup,
+                "pnpm install at commit 0123456789ab",
+                false,
+            )),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{setup_ask}");
+    assert_eq!(setup_ask["can_always"], false);
+    let setup_id = setup_ask["ask_id"].as_str().unwrap().to_string();
+    for (who, login, code) in [
+        (SAM, None, StatusCode::FORBIDDEN),
+        (PRIYA, Some("priya-raman"), StatusCode::OK),
+    ] {
+        let (s, a) = read(
+            asks::run_answer(
+                State(state.clone()),
+                Extension(claims(who, "member", login)),
+                Path(("RUN7".into(), setup_id.clone())),
+                Json(AskAnswerBody {
+                    answer: AskAnswer::Always,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(s, code, "{a}");
+        if code == StatusCode::OK {
+            assert_eq!(a["answer"], "once", "{a}");
+        }
+    }
+
     // A secret is never kept.
     let (s, _) = read(
         asks::ask(

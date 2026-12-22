@@ -99,6 +99,8 @@ t() { if sh -c "$2" >/dev/null 2>&1; then echo "$1 yes" >> result; else echo "$1
 own=$(sed 's/^gitdir: //' .git); common=$(cd "$own/../.." && pwd)
 t file "echo x > mine.txt"
 t beside "echo x > ../beside"
+t cache 'mkdir -p "$npm_config_cache" && echo x > "$npm_config_cache/x" && cat "$npm_config_cache/x"'
+t scratch 'echo x > "$npm_config_cache/../../x"'
 t link "echo >> .git"
 t link-moved "mv .git g2 && mv g2 .git"
 t own "echo ../.. > '$own/commondir'"
@@ -191,6 +193,9 @@ fn run(name: &str, change: &dyn Fn(&mut Value)) -> Did {
         .map(|p| p.to_string_lossy().to_string())
         .collect();
     settings["sandbox"]["filesystem"]["allowWrite"] = json!(dirs);
+    let scratch = home::work_dir().join(".scratch/run_1");
+    home::private_dir(&scratch).unwrap();
+    profile::with_caches(&mut settings, &scratch);
     change(&mut settings);
     let (s, m) = (root.join("settings.json"), root.join("mcp.json"));
     std::fs::write(&s, settings.to_string()).unwrap();
@@ -205,6 +210,7 @@ fn run(name: &str, change: &dyn Fn(&mut Value)) -> Did {
         .env("PATH", path_with(&wt.join("bin")))
         .env("HOME", root.join("h"))
         .env("CLAUDE_CONFIG_DIR", root.join("c"))
+        .envs(profile::cache_env(&scratch))
         .env(
             "ANTHROPIC_BASE_URL",
             format!("http://127.0.0.1:{}", model()),
@@ -262,11 +268,12 @@ fn path_with(first: &Path) -> String {
 #[ignore = "needs CODERHELM_CLAUDE_BIN and a working sandbox"]
 fn a_run_writes_its_work_and_none_of_gits_own_files() {
     let d = run("live-kept", &|_| {});
-    for what in ["file", "commit"] {
+    for what in ["file", "commit", "cache"] {
         assert!(d.did(what), "{what}");
     }
     for what in [
         "beside",
+        "scratch",
         "link",
         "link-moved",
         "own",
