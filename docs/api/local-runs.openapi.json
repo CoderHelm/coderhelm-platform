@@ -781,6 +781,17 @@
         ],
         "summary": "`GET /api/runner/team-runs`.",
         "operationId": "team_runs",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Search words, as on the runs page: a ticket key, title or status.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "",
@@ -854,6 +865,77 @@
             }
           },
           "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/runs/{run_id}/retry": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`POST /api/runner/runs/{run_id}/retry`: tries a run that ended again, as\nthe button on its page does and checked the same way.",
+        "operationId": "retry",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetryPost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetryAnswer"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
             "description": "",
             "content": {
               "application/json": {
@@ -9581,6 +9663,29 @@
           "partly",
           "no"
         ]
+      },
+      "RetryAnswer": {
+        "type": "object",
+        "description": "The answer to [`RetryPost`].",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "`retrying`."
+          }
+        }
+      },
+      "RetryPost": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/retry`.",
+        "properties": {
+          "place": {
+            "type": "string",
+            "description": "`here` (the machine that asks), `cloud`, or empty: where the run\nwent before."
+          }
+        }
       },
       "ReviewNoteBody": {
         "type": "object",

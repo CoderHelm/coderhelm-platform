@@ -913,10 +913,18 @@ pub fn resend_for(item: &HashMap<String, AttributeValue>) -> Option<Resend> {
     if pr_number > 0 {
         return Some(Resend::Resume { pr_number });
     }
+    ticket_message_for(item).map(Resend::Ticket)
+}
+
+/// The run's ticket as its message: the kept continuation, else built from
+/// the record (the same run, one step on).
+pub fn ticket_message_for(item: &HashMap<String, AttributeValue>) -> Option<Box<TicketMessage>> {
+    let run_id = item_s(item, "run_id");
+    let team_id = item_s(item, "team_id");
     let kept = item_s(item, FIELD_RESUME_MESSAGE);
     if !kept.is_empty() {
         if let Ok(crate::models::WorkerMessage::Ticket(t)) = serde_json::from_str(kept) {
-            return Some(Resend::Ticket(Box::new(t)));
+            return Some(Box::new(t));
         }
     }
     let (owner, name) = item_s(item, "repo").split_once('/')?;
@@ -926,7 +934,7 @@ pub fn resend_for(item: &HashMap<String, AttributeValue>) -> Option<Resend> {
         _ => crate::models::TicketSource::Github,
     };
     let step = item_n(item, "run_step") as u32;
-    Some(Resend::Ticket(Box::new(TicketMessage {
+    Some(Box::new(TicketMessage {
         team_id: team_id.to_string(),
         installation_id: item_n(item, "installation_id"),
         source,
@@ -942,7 +950,7 @@ pub fn resend_for(item: &HashMap<String, AttributeValue>) -> Option<Resend> {
         continuation_run_id: Some(run_id.to_string()),
         voyage_item: common::voyage_run::voyage_item_of(item),
         ..Default::default()
-    })))
+    }))
 }
 
 /// Runs the sweep resumes: failed, on an error that is now transient or
