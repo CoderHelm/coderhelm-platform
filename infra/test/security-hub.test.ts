@@ -92,7 +92,7 @@ test("Lambda.1: the chat stream's function URL takes only signed calls; CloudFro
     const dist = one(resources(t, "AWS::CloudFront::Distribution"), `${name} distribution`).r.Properties.DistributionConfig;
     const lambdaOrigin = dist.Origins.find((o: any) => JSON.stringify(o.DomainName).includes("Fn::Split"));
     assert.ok(lambdaOrigin?.OriginAccessControlId, `${name}: the stream origin uses OAC`);
-    for (const p of ["/api/plans/chat/stream", "/api/brain/stream"]) {
+    for (const p of ["/api/plans/chat/stream", "/api/brain/stream", "/api/runs/terminal/stream"]) {
       const b = dist.CacheBehaviors.find((x: any) => x.PathPattern === p);
       assert.deepEqual(b.TargetOriginId, lambdaOrigin.Id, p);
       assert.ok(b.AllowedMethods.includes("POST"), p);
@@ -409,7 +409,7 @@ test("APIGateway.8: every /api route the gateway serves without a session has it
   const noSession = [...top.matchAll(/\.route\(\s*"(\/api\/[^"]+)",\s*(get|post|put|delete)\(/g)].map((m) => [m[2].toUpperCase(), m[1].replace(/:([a-z_]+)/g, "{$1}")]);
   assert.ok(noSession.length >= 10, "found the gateway's top-level /api routes");
   // These carry a credential the authorizer checks: a stream token.
-  const carryToken = ["/api/plans/chat/stream", "/api/brain/stream"];
+  const carryToken = ["/api/plans/chat/stream", "/api/brain/stream", "/api/runs/terminal/stream"];
   const publicKeys = new Set(ROUTES.filter((r) => r.auth === "public").flatMap((r) => r.methods.map((m) => `${m} ${r.path}`)));
   const proxyCovered = (m: string, p: string) =>
     ROUTES.some((r) => r.auth === "public" && r.methods.includes(m as any) && r.path.endsWith("/{proxy+}") && p.startsWith(r.path.slice(0, -"{proxy+}".length)));

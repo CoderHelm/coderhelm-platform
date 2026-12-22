@@ -149,6 +149,7 @@ pub mod run_outputs;
 pub mod run_places;
 pub mod run_search;
 pub mod run_start;
+pub mod run_terminal;
 pub mod run_trigger;
 pub mod run_ui_proof;
 pub mod run_waits;

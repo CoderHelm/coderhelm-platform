@@ -1,7 +1,8 @@
 //! What the streaming function's own routes ask of DynamoDB, checked
 //! against the list its role is granted from.
 //!
-//! The chat streams (`/api/brain/stream`, `/api/plans/chat/stream`) run in
+//! The streams (`/api/brain/stream`, `/api/plans/chat/stream` and a run's
+//! terminal, `/api/runs/terminal/stream`) run in
 //! their own Lambda (infra/lib/streaming-stack.ts), whose role grants table
 //! by table. A check added to a shared path (the member-session check the
 //! Require single sign-on change added) works in the main gateway, which can
@@ -37,6 +38,7 @@ const TEAM: &str = "TEAM#stream";
 const ISSUER: &str = "https://idp.example.com";
 const BRAIN: &str = "/api/brain/stream";
 const PLAN_CHAT: &str = "/api/plans/chat/stream";
+const TERMINAL: &str = "/api/runs/terminal/stream";
 
 /// The file the streaming role's DynamoDB grants are checked against.
 fn granted_file() -> std::path::PathBuf {
@@ -150,10 +152,10 @@ impl World {
         )
         .unwrap();
         let claims = jwt::validate_token(&session, &self.state.secrets.jwt_secret).unwrap();
-        let audience = if route == BRAIN {
-            jwt::BRAIN_AUDIENCE
-        } else {
-            jwt::PLAN_CHAT_AUDIENCE
+        let audience = match route {
+            BRAIN => jwt::BRAIN_AUDIENCE,
+            TERMINAL => jwt::TERMINAL_AUDIENCE,
+            _ => jwt::PLAN_CHAT_AUDIENCE,
         };
         jwt::create_scoped_token(
             &claims,
@@ -170,6 +172,16 @@ impl World {
     async fn post(&self, route: &str, proof: &SignInProof) -> (StatusCode, Value) {
         let body = if route == BRAIN {
             json!({ "question": "What does the billing service call?" })
+        } else if route == TERMINAL {
+            self.f.store.put(
+                "runs",
+                &[
+                    ("team_id", json!(TEAM)),
+                    ("run_id", json!("RUN1")),
+                    ("status", json!("completed")),
+                ],
+            );
+            json!({ "run_id": "RUN1" })
         } else {
             json!({ "messages": [{ "role": "user", "content": "Plan the billing change." }] })
         };
@@ -255,7 +267,7 @@ async fn every_table_a_stream_route_reads_is_granted_to_the_streaming_function()
     let granted = granted();
     let mut missing = Vec::new();
     let mut seen = BTreeSet::new();
-    for route in [BRAIN, PLAN_CHAT] {
+    for route in [BRAIN, PLAN_CHAT, TERMINAL] {
         for (action, resource) in every_session(route).await {
             if !listed(&granted, &action, &resource) {
                 missing.push(format!("{route}: {action} on {resource}"));
@@ -274,6 +286,7 @@ async fn every_table_a_stream_route_reads_is_granted_to_the_streaming_function()
     // recording is real, not empty.
     assert!(seen.contains("users"), "{seen:?}");
     assert!(seen.contains("settings"), "{seen:?}");
+    assert!(seen.contains("traces"), "{seen:?}");
 }
 
 /// The file is the role's DynamoDB contract; a typo in it would grant the

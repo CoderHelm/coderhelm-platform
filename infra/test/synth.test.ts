@@ -16,7 +16,7 @@ import * as cdk from "aws-cdk-lib";
 import { Match, Template } from "aws-cdk-lib/assertions";
 import { buildApp } from "../lib/app";
 import { CoderhelmConfig, loadConfigFile, resolveConfig, ResolvedConfig } from "../lib/config";
-import { API_PATHS, APP_MAP_FRAME_CSP, APP_MAP_FRAME_PATH, BRAIN_STREAM_PATH, WELL_KNOWN_PATH, DASHBOARD_URL_PLACEHOLDER, STREAM_PATH, runtimeConfigScript } from "../lib/web-stack";
+import { API_PATHS, APP_MAP_FRAME_CSP, APP_MAP_FRAME_PATH, BRAIN_STREAM_PATH, WELL_KNOWN_PATH, DASHBOARD_URL_PLACEHOLDER, STREAM_PATH, TERMINAL_STREAM_PATH, runtimeConfigScript } from "../lib/web-stack";
 import { releaseCheckBuildSpec, updateBuildSpec } from "../lib/updates-stack";
 import { CHECK_VERSION, checkTagCommands, COSIGN_LINUX_AMD64_SHA256, CURL, FETCH_TRIES, fetchTagCommands, VERIFY_SUMS, verifyTagCommands } from "../lib/release-verify";
 import { accessNames, deployPolicy } from "../lib/access";
@@ -154,7 +154,7 @@ test("fresh self-host config without a domain: nothing hosted-specific, one Clou
   // 30 seconds), then the API paths, the App map's frame, then the dashboard.
   const dist = Object.values(t["coderhelm-prod-web"].findResources("AWS::CloudFront::Distribution"))[0] as any;
   const paths = dist.Properties.DistributionConfig.CacheBehaviors.map((b: any) => b.PathPattern);
-  assert.deepEqual(paths, [STREAM_PATH, BRAIN_STREAM_PATH, ...API_PATHS, WELL_KNOWN_PATH, APP_MAP_FRAME_PATH]);
+  assert.deepEqual(paths, [STREAM_PATH, BRAIN_STREAM_PATH, TERMINAL_STREAM_PATH, ...API_PATHS, WELL_KNOWN_PATH, APP_MAP_FRAME_PATH]);
   // The Apple Pay domain file is served as uploaded: the dashboard's bucket,
   // no pages function (which would add /index.html), the usual headers. The
   // API's /.well-known/oauth-* paths match first.
@@ -869,7 +869,7 @@ test("CORS: the gateway answers browsers, not API Gateway; the docs origin never
   assert.equal(envOf(t["coderhelm-prod-api"], "coderhelm-prod-gateway").CORS_ORIGINS, undefined);
   const dist = Object.values(t["coderhelm-prod-web"].findResources("AWS::CloudFront::Distribution"))[0] as any;
   for (const b of dist.Properties.DistributionConfig.CacheBehaviors) {
-    if (b.PathPattern === STREAM_PATH || b.PathPattern === BRAIN_STREAM_PATH || b.PathPattern === APP_MAP_FRAME_PATH || b.PathPattern === WELL_KNOWN_PATH) continue;
+    if (b.PathPattern === STREAM_PATH || b.PathPattern === BRAIN_STREAM_PATH || b.PathPattern === TERMINAL_STREAM_PATH || b.PathPattern === APP_MAP_FRAME_PATH || b.PathPattern === WELL_KNOWN_PATH) continue;
     assert.equal(b.ResponseHeadersPolicyId, undefined, `${b.PathPattern} rewrites the API's headers`);
   }
   assert.ok(API_PATHS.includes("/api/*"), "the setup routes go through the API behavior");
