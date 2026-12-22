@@ -245,6 +245,30 @@ pub fn remove_worktree(clone: &Path, worktree: &Path) -> Result<(), GitError> {
     r.map(|_| ())
 }
 
+/// [`cmd`] for a command that writes a commit. Git needs a name and an email
+/// for one, and a copy of the person's own clone has neither here: theirs
+/// are in the global configuration [`cmd`] leaves out. Whichever of the two
+/// the clone doesn't set itself is the runner's.
+fn committing(dir: &Path) -> Command {
+    let mut c = cmd(Some(dir));
+    for (key, ours) in [
+        ("user.name", "CoderHelm run"),
+        ("user.email", "run@coderhelm.invalid"),
+    ] {
+        let set = out(dir, &["config", "--get", key]).is_ok_and(|v| !v.trim().is_empty());
+        if !set {
+            c.arg("-c").arg(format!("{key}={ours}"));
+        }
+    }
+    c
+}
+
+/// Whether the worktree has anything not committed; so says one git can't
+/// read.
+pub fn uncommitted(worktree: &Path) -> bool {
+    !out(worktree, &["status", "--porcelain"]).is_ok_and(|s| s.trim().is_empty())
+}
+
 /// Commits whatever Claude left uncommitted (a checkpoint, or the end of a
 /// round). Returns whether a commit was made.
 pub fn commit_all(worktree: &Path, message: &str) -> Result<bool, GitError> {
@@ -253,7 +277,16 @@ pub fn commit_all(worktree: &Path, message: &str) -> Result<bool, GitError> {
     if status.trim().is_empty() {
         return Ok(false);
     }
-    out(worktree, &["commit", "-q", "--no-verify", "-m", message])?;
+    let mut c = committing(worktree);
+    c.args([
+        "commit",
+        "-q",
+        "--no-verify",
+        "--no-gpg-sign",
+        "-m",
+        message,
+    ]);
+    run(c)?;
     Ok(true)
 }
 
@@ -312,11 +345,9 @@ pub fn snapshot(worktree: &Path, index_dir: &Path, message: &str) -> Result<Stri
         if tree == head_tree {
             return Ok(head);
         }
-        out(
-            worktree,
-            &["commit-tree", &tree, "-p", &head, "-m", message],
-        )
-        .map(|s| s.trim().to_string())
+        let mut c = committing(worktree);
+        c.args(["commit-tree", &tree, "-p", &head, "-m", message]);
+        run(c).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
     })();
     home::remove(&index);
     made
