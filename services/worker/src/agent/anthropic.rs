@@ -188,7 +188,12 @@ impl ModelFamily {
 fn supports_default_fallback(model_id: &str) -> bool {
     matches!(
         model_id,
-        "claude-opus-5-5" | "claude-opus-5" | "claude-fable-5-1" | "claude-sonnet-5-5"
+        "claude-opus-5-6"
+            | "claude-sonnet-5-6"
+            | "claude-opus-5-5"
+            | "claude-opus-5"
+            | "claude-fable-5-1"
+            | "claude-sonnet-5-5"
     )
 }
 

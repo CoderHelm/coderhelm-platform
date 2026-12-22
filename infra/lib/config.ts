@@ -481,7 +481,7 @@ export function validateConfig(c: unknown): string[] {
   }
   for (const k of ["primary", "light"] as const) {
     if (m[k] !== undefined && (typeof m[k] !== "string" || !/^[a-z0-9][a-z0-9.:_-]{2,120}$/.test(m[k] as string))) {
-      p.push(`models.${k}: a model id such as claude-sonnet-5-5`);
+      p.push(`models.${k}: a model id such as claude-sonnet-5-6`);
     }
   }
   if (m.bedrockInferencePrefix !== undefined && !/^([a-z]{2,4}\.)?$/.test(String(m.bedrockInferencePrefix))) {
@@ -672,8 +672,8 @@ export function resolveConfig(cfg: CoderhelmConfig, opts: { skipValidation?: boo
     hybridUrl: layout === "split" ? null : cfg.hybridUrl === undefined ? "https://api.coderhelm.com" : cfg.hybridUrl,
     models: {
       provider: m.provider ?? "anthropic",
-      primary: m.primary ?? "claude-opus-5-5",
-      light: m.light ?? "claude-sonnet-5-5",
+      primary: m.primary ?? "claude-opus-5-6",
+      light: m.light ?? "claude-sonnet-5-6",
       bedrockInferencePrefix: m.bedrockInferencePrefix ?? "us.",
       bedrockModelIds: m.bedrockModelIds ?? {},
     },

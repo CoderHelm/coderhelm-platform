@@ -638,13 +638,13 @@ test("domain apply: bad values fail before deploying, and the result file says w
 
 const MANIFEST = {
   schema: 1, version: "v1.1.0",
-  calls: ["claude-opus-5-5", "claude-sonnet-5-5"],
-  bedrock: { "claude-opus-5-5": { "us.": "us.anthropic.claude-opus-5-5" }, "claude-sonnet-5-5": { "us.": "us.anthropic.claude-sonnet-5-5" } },
+  calls: ["claude-opus-5-6", "claude-sonnet-5-6"],
+  bedrock: { "claude-opus-5-6": { "us.": "us.anthropic.claude-opus-5-6" }, "claude-sonnet-5-6": { "us.": "us.anthropic.claude-sonnet-5-6" } },
 };
 const TERMS = {
   status: "fail", code: "marketplace_failed",
-  detail: "Bedrock refused us.anthropic.claude-sonnet-5-5: Anthropic's terms for this model haven't been accepted in AWS Marketplace.",
-  fix: "Have someone allowed to subscribe in AWS Marketplace accept the terms for claude-sonnet-5-5 on the Bedrock console's Model access page, then check again.",
+  detail: "Bedrock refused us.anthropic.claude-sonnet-5-6: Anthropic's terms for this model haven't been accepted in AWS Marketplace.",
+  fix: "Have someone allowed to subscribe in AWS Marketplace accept the terms for claude-sonnet-5-6 on the Bedrock console's Model access page, then check again.",
   url: "https://console.aws.amazon.com/bedrock/home?region=us-west-2#/modelaccess",
 };
 
@@ -688,19 +688,19 @@ const pass = (t) => ({ model: t.model, id: t.bedrock_ids["us."] ?? t.model, stat
 test("update: a refused model the release calls stops it before anything deploys, with the fix and the link", async () => {
   const { dir, file } = stateDir("v1.0.0");
   const payloads = [];
-  const runner = modelRunner((ts) => ts.map((t) => (t.model === "claude-sonnet-5-5" ? { ...TERMS, model: t.model } : pass(t))), { payloads });
+  const runner = modelRunner((ts) => ts.map((t) => (t.model === "claude-sonnet-5-6" ? { ...TERMS, model: t.model } : pass(t))), { payloads });
   const result = path.join(dir, "r.json");
   const r = await attempt(["update", "--config", file, "--to", "v1.1.0", "--yes", "--skip-model-check", "--result-file", result], { runner, resolveSource: signedSource() });
   assert.equal(r.code, 1);
-  assert.match(r.out, /FAIL {2}claude-sonnet-5-5: Bedrock refused/);
+  assert.match(r.out, /FAIL {2}claude-sonnet-5-6: Bedrock refused/);
   assert.match(r.out, /How to fix: Have someone allowed to subscribe/);
   assert.match(r.out, /#\/modelaccess/);
-  assert.match(r.out, /Update to v1\.1\.0 needs your action: claude-sonnet-5-5 was refused.*can't be skipped/s);
+  assert.match(r.out, /Update to v1\.1\.0 needs your action: claude-sonnet-5-6 was refused.*can't be skipped/s);
   assert.ok(!runner.commands.some((c) => c.args.includes("deploy")), "nothing deployed, --skip-model-check or not");
   assert.equal(JSON.parse(fs.readFileSync(result, "utf8")).status, "failed");
   // The worker was asked about every model the release calls, with the release's Bedrock ids and the probe team.
-  assert.deepEqual(payloads[0].model_check.targets.map((t) => t.model), ["claude-opus-5-5", "claude-sonnet-5-5"]);
-  assert.equal(payloads[0].model_check.targets[0].bedrock_ids["us."], "us.anthropic.claude-opus-5-5");
+  assert.deepEqual(payloads[0].model_check.targets.map((t) => t.model), ["claude-opus-5-6", "claude-sonnet-5-6"]);
+  assert.equal(payloads[0].model_check.targets[0].bedrock_ids["us."], "us.anthropic.claude-opus-5-6");
   assert.equal(payloads[0].model_check.probe_team, "TEAM#1");
   // Nothing accepts terms or subscribes.
   assert.ok(!runner.lines().some((l) => /marketplace|agreement|use-case|subscribe/i.test(l)));
@@ -712,7 +712,7 @@ test("update: every model answers, so the update deploys", async () => {
   const result = path.join(dir, "r.json");
   const r = await attempt(["update", "--config", file, "--to", "v1.1.0", "--yes", "--result-file", result], { runner, resolveSource: signedSource() });
   assert.equal(r.code, 0, r.out);
-  assert.match(r.out, /PASS {2}claude-opus-5-5/);
+  assert.match(r.out, /PASS {2}claude-opus-5-6/);
   assert.ok(runner.commands.some((c) => c.args.includes("deploy")));
   assert.equal(JSON.parse(fs.readFileSync(result, "utf8")).status, "succeeded");
 });

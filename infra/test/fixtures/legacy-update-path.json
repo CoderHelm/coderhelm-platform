@@ -730,7 +730,7 @@
           "RESOURCE_PREFIX": "coderhelm-prod",
           "WORKER_FUNCTION_NAME": "coderhelm-prod-worker",
           "RELEASE_CHECK_PROJECT_NAME": "coderhelm-prod-release-check",
-          "CONFIGURED_MODELS": "claude-opus-5-5,claude-sonnet-5-5",
+          "CONFIGURED_MODELS": "claude-opus-5-6,claude-sonnet-5-6",
           "EMAIL_TRANSPORT_DEFAULT": "ses",
           "SECRETS_NAME": "coderhelm/prod/secrets",
           "CODERHELM_CONFIG_FINGERPRINT": "36bad1a628cf"

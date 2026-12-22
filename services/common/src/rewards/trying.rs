@@ -41,7 +41,7 @@ pub struct Arm {
     /// Results in the last [`PACE_WEEKS`] weeks.
     pub recent: f64,
     /// Where it differs from the standard way, when only on some work
-    /// ("on large tickets, where the standard way runs on Opus 5.5").
+    /// ("on large tickets, where the standard way runs on Opus 5.6").
     pub note: String,
     /// Paired second readings (see `second_reading`): better, worse, same.
     pub second: Option<(u64, u64, u64)>,
@@ -84,8 +84,8 @@ fn work_words(work: &str) -> &'static str {
     }
 }
 
-/// What the standard way runs on, in a phrase: "Sonnet 5.5", or "Sonnet 5.5
-/// for small and medium tickets and Opus 5.5 for large ones".
+/// What the standard way runs on, in a phrase: "Sonnet 5.6", or "Sonnet 5.6
+/// for small and medium tickets and Opus 5.6 for large ones".
 pub fn route_words(route: &[(String, String)]) -> String {
     let mut groups: Vec<(String, Vec<&str>)> = vec![];
     for (work, model) in route {

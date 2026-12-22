@@ -470,7 +470,9 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    # A run takes about 8 minutes, one with no cache well under the
+    # limit; a machine that stops answering holds the queue until it.
+    timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     defaults:
@@ -511,7 +513,7 @@ jobs:
           sh ../scripts/runner/test_install.sh
       - name: The install command in a new terminal, against a local gateway
         if: steps.changes.outputs.run == 'true'
-        timeout-minutes: 50
+        timeout-minutes: 40
         env:
           # The gateway's test build is large; two at a time fits the
           # runner's memory.
@@ -727,8 +729,9 @@ jobs:
       - run: node --test lambda/custom-message/handler.test.js
       # The app map's Floorplan driver on the vendored release: a bump that
       # changes what CoderHelm's adapter relies on fails here. CoderHelm's
-      # own detectors (screens, services, calls, infra) are tested beside it.
-      - run: node --test services/worker/floorplan/driver.test.mjs services/worker/floorplan/coderhelm.test.mjs services/worker/floorplan/coderhelm/flows.test.mjs
+      # own detectors (screens, services, calls, infra) are tested beside it,
+      # and so are the UI proof driver's own rules (no browser here).
+      - run: node --test services/worker/floorplan/driver.test.mjs services/worker/floorplan/coderhelm.test.mjs services/worker/floorplan/coderhelm/flows.test.mjs services/worker/ui_proof/driver.test.mjs
 
   mcp-proxy:
     name: MCP Proxy (Node)

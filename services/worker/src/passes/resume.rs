@@ -5323,6 +5323,9 @@ async fn fix_context(
         merged_note: common::merged_ticket::note_of(run_record),
         attempt: common::two_attempts::link_of_item(run_record),
         voyage_item: None,
+        // A new run: the one step settles who it is for.
+        route_from: None,
+        started_by: None,
     };
 
     let provider = ModelProvider::load_for_team(

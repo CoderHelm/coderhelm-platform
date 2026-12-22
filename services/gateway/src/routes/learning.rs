@@ -1809,7 +1809,7 @@ mod tests {
         let board = json!({"strategies": [
             board_row("standard", "prompt", json!({})),
             board_row("read_first", "prompt", json!({"tries": 3, "settled": 3.0})),
-            board_row("model_stronger", "model", json!({"model": "claude-opus-5-5", "settled": 2.0})),
+            board_row("model_stronger", "model", json!({"model": "claude-opus-5-6", "settled": 2.0})),
             // Never tried: not an experiment yet.
             board_row("smallest_change", "prompt", json!({"tries": 0, "settled": 0.0})),
         ]});
@@ -1825,7 +1825,7 @@ mod tests {
             &Default::default(),
         );
         assert_eq!(i.experiments.len(), 2);
-        assert_eq!(i.allowed, vec!["Sonnet 5.5", "Opus 5.5"]);
+        assert_eq!(i.allowed, vec!["Sonnet 5.6", "Opus 5.6"]);
         // The standard way runs on two models by size of ticket.
         assert_eq!(i.route.len(), 3);
         let stronger = i
@@ -1835,12 +1835,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             stronger.note,
-            "Tried on small and medium tickets only: the standard way already runs on Opus 5.5 for the rest."
+            "Tried on small and medium tickets only: the standard way already runs on Opus 5.6 for the rest."
         );
         let v = trying::view(&[i], true);
         let text = v.to_string();
         assert!(!text.contains("dollar") && !text.contains('$'), "{text}");
-        assert_eq!(v["agents"][0]["models"][0]["model_name"], "Opus 5.5");
+        assert_eq!(v["agents"][0]["models"][0]["model_name"], "Opus 5.6");
         assert_eq!(v["agents"][0]["ways"][0]["progress"]["have"], 3);
         // The MCP tool answers with the same view, one agent when asked.
         let page = json!({"trying": v, "agents": []});

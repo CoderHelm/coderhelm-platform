@@ -1621,6 +1621,7 @@ pub mod review_standards;
 pub mod review_visible;
 pub mod second_reading;
 pub mod ticket_approach;
+pub(crate) mod ui_proof;
 pub mod voyage_digest;
 pub mod voyage_epic_sync;
 pub(crate) mod voyage_run;
@@ -1846,6 +1847,14 @@ pub async fn orchestrate_ticket(
             );
             return Ok(());
         }
+    }
+
+    // Who the run is for, settled once by the one step every new run of a
+    // ticket passes (`common::local_runs::assignee`): the tracker now, then
+    // what the message carried, then the ticket's earlier runs, then nobody.
+    // A continuation keeps the placement its run started with.
+    if !is_continuation {
+        local_run::assignee::settle(state, &mut msg).await;
     }
 
     if is_continuation {
@@ -10500,6 +10509,12 @@ async fn create_run_record(
     }
     if let Some(l) = msg.assignee_link.as_deref().filter(|l| !l.is_empty()) {
         put = put.item(common::local_runs::route::FIELD_ASSIGNEE_LINK, attr_s(l));
+    }
+    if let Some(r) = msg.route_from {
+        put = put.item(
+            common::local_runs::assignee::FIELD_ROUTE_FROM,
+            attr_s(r.as_str()),
+        );
     }
     if let Some(ticket) = plan_ticket {
         if let Some((plan_id, title, by, task_id)) =

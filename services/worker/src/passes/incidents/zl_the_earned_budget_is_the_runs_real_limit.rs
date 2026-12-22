@@ -271,11 +271,11 @@ fn the_brief_states_dollars_from_what_the_work_really_cost_or_list_prices() {
 fn the_judge_is_a_separate_claude_model_blind_and_outranked_by_ci_and_people() {
     assert_eq!(
         audit::judge_model_for("claude-opus-5-5"),
-        "claude-sonnet-5-5"
+        "claude-sonnet-5-6"
     );
     assert_eq!(
         audit::judge_model_for("claude-sonnet-5-5"),
-        "claude-opus-5-5"
+        "claude-opus-5-6"
     );
     let (sys, user) = audit::judge_prompt(
         "merged change",

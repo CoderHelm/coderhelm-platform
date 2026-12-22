@@ -90,13 +90,21 @@ test("region: missing services and Bedrock are named; unknown regions too", asyn
 
 test("Bedrock: each model not enabled is named, with the console link for the region", async () => {
   const ok = ctx({ "get-foundation-model-availability": { authorizationStatus: "AUTHORIZED", agreementAvailability: { status: "AVAILABLE" } } });
-  assert.equal((await C.checkBedrock(ok, "eu-west-1")).status, C.PASS);
+  assert.equal((await C.checkBedrock(ok, "eu-west-1", "eu.")).status, C.PASS);
+  // On eu. the install calls Opus 5.5 and Sonnet 5.5 (Bedrock offers 5.6 under us. and global. only).
   const off = ctx({ "model-id anthropic.claude-opus-5-5": { authorizationStatus: "NOT_AUTHORIZED" }, "model-id anthropic.claude-sonnet-5-5": { authorizationStatus: "AUTHORIZED" } });
-  const r = await C.checkBedrock(off, "eu-west-1");
+  const r = await C.checkBedrock(off, "eu-west-1", "eu.");
   assertExplained(r);
   assert.match(r.what, /Claude Opus 5\.5 \(anthropic\.claude-opus-5-5\)/);
   assert.doesNotMatch(r.what, /Sonnet/);
   assert.equal(r.fix.url, "https://console.aws.amazon.com/bedrock/home?region=eu-west-1#/modelaccess");
+  // On us. (and global.) it calls Opus 5.6 and Sonnet 5.6.
+  const terms = ctx({ "model-id anthropic.claude-opus-5-6": { authorizationStatus: "AUTHORIZED", agreementAvailability: { status: "NOT_AVAILABLE" } }, "model-id anthropic.claude-sonnet-5-6": { authorizationStatus: "AUTHORIZED", agreementAvailability: { status: "AVAILABLE" } } });
+  const us = await C.checkBedrock(terms, "us-east-1", "us.");
+  assert.match(us.what, /Claude Opus 5\.6 \(anthropic\.claude-opus-5-6\)/);
+  assert.doesNotMatch(us.what, /Sonnet/);
+  assert.deepEqual(C.bedrockModels("global.").map((m) => m[0]), ["anthropic.claude-opus-5-6", "anthropic.claude-sonnet-5-6"]);
+  assert.deepEqual(C.bedrockModels("").map((m) => m[0]), ["anthropic.claude-opus-5-5", "anthropic.claude-sonnet-5-5"]);
 });
 
 test("CDK bootstrap: present passes, missing offers to run it, a failed stack says to delete it first", async () => {
@@ -153,7 +161,7 @@ test("Anthropic key: a real one-token call; refused, wrong model, no credit, bus
   assert.equal(sent.url, "https://api.anthropic.com/v1/messages");
   assert.equal(sent.body.max_tokens, 1);
   assertExplained(await C.checkAnthropicKey({ fetchImpl: async () => json(401, {}) }, "k"));
-  assert.match((await C.checkAnthropicKey({ fetchImpl: async () => json(404, {}) }, "k")).what, /can't use claude-sonnet-5-5/);
+  assert.match((await C.checkAnthropicKey({ fetchImpl: async () => json(404, {}) }, "k")).what, /can't use claude-sonnet-5-6/);
   assert.match((await C.checkAnthropicKey({ fetchImpl: async () => json(400, { error: { message: "Your credit balance is too low" } }) }, "k")).what, /no credit/);
   assert.equal((await C.checkAnthropicKey({ fetchImpl: async () => json(529, {}) }, "k")).status, C.WARN);
   assert.equal((await C.checkAnthropicKey({ fetchImpl: async () => { throw new Error("offline"); } }, "k")).status, C.WARN);
@@ -163,7 +171,7 @@ test("Anthropic key: a real one-token call; refused, wrong model, no credit, bus
 test("Bedrock call: a one-token converse; access denied links to model access", async () => {
   const ok = ctx({ "bedrock-runtime converse": { output: { message: { content: [{ text: "O" }] } } } });
   assert.equal((await C.checkBedrockCall(ok, "us-east-1", "us.")).status, C.PASS);
-  assert.ok(ok.runner.lines()[0].includes("--model-id us.anthropic.claude-sonnet-5-5"));
+  assert.ok(ok.runner.lines()[0].includes("--model-id us.anthropic.claude-sonnet-5-6"));
   assert.ok(ok.runner.lines()[0].includes('"maxTokens":1'));
   const denied = await C.checkBedrockCall(ctx({ converse: { code: 254, stderr: "An error occurred (AccessDeniedException): You don't have access to the model" } }), "us-east-1", "us.");
   assertExplained(denied);
