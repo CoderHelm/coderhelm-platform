@@ -479,6 +479,12 @@ impl Replay {
             .machine_ends_plan(&good_plan(), RouteReason::AssigneeRunner)
             .await;
         self.step(next).await;
+        // A first plan with nothing missing stands: the machine isn't asked
+        // again.
+        let asked = self.brief(PLAN_ROUND).await.and_then(|b| b.plan_prompt);
+        let asked = asked.map(|p| p.ask).unwrap_or_default();
+        let gaps = asked.split_once("## Your plan, sent back").map(|x| x.1);
+        assert!(gaps.is_none(), "{}", gaps.unwrap_or_default());
         assert!(self.brief(1).await.is_some(), "{}", self.story());
     }
 
