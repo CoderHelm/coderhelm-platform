@@ -5,7 +5,6 @@
 //! local server, so the code under test is the worker's own from the queue
 //! message on. Invented data only: the shop is Fernway.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine;
@@ -27,14 +26,17 @@ const BASE: &str = "1111111111111111111111111111111111111111";
 
 // ── The model ──────────────────────────────────────────────────────────
 
-fn endpoints() -> &'static Mutex<HashMap<String, String>> {
-    static E: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    E.get_or_init(Default::default)
-}
+/// The Messages endpoint of each replay's own model key.
+static ENDPOINTS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 /// The Messages endpoint of a replay's own model key; `None` for any other.
 pub(crate) fn model_url(api_key: &str) -> Option<String> {
-    endpoints().lock().unwrap().get(api_key).cloned()
+    let known = ENDPOINTS.lock().unwrap();
+    known
+        .iter()
+        .rev()
+        .find(|(k, _)| k == api_key)
+        .map(|(_, u)| u.clone())
 }
 
 /// One call the worker made to the model.
@@ -124,7 +126,7 @@ async fn model(key: &str) -> Arc<Mutex<Vec<Call>>> {
     let calls: Arc<Mutex<Vec<Call>>> = Default::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
-    endpoints().lock().unwrap().insert(key.into(), url);
+    ENDPOINTS.lock().unwrap().push((key.into(), url));
     let kept = calls.clone();
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
@@ -212,7 +214,7 @@ fn github_answer(method: &str, path: &str) -> (u16, Value) {
     if rest.starts_with("/git/trees/") {
         let tree: Vec<Value> = FILES
             .iter()
-            .map(|(p, t)| json!({"path": p, "type": "blob", "mode": "100644", "sha": "b", "size": t.len()}))
+            .map(|(p, t)| json!({"path": p, "type": "blob", "mode": crate::clients::git_mode::FILE, "sha": "b", "size": t.len()}))
             .collect();
         return (
             200,
