@@ -195,6 +195,19 @@ impl ModelProvider {
         self
     }
 
+    /// The same provider, for a run a person's machine plans (or doesn't).
+    pub fn planned_on_machine(mut self, yes: bool) -> Self {
+        self.scope.on_machine = yes;
+        self
+    }
+
+    /// Whether the person's own machine thinks for this run. A step that
+    /// would ask a model only to prepare or check the plan asks this first,
+    /// and uses its rule instead: the machine reads the code itself.
+    pub fn on_machine(&self) -> bool {
+        self.scope.on_machine
+    }
+
     /// Work that isn't a run (a pull request review), by a stable name.
     pub fn in_thread(mut self, thread: &str) -> Self {
         self.scope.thread = thread.to_string();
