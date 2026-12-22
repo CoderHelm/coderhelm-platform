@@ -3,9 +3,9 @@
 //! On the periodic tick, for each team's running voyage:
 //!
 //! - **The daily digest** (`voyage_digest` template) goes to `digest_to`,
-//!   else the owner, once a local day once `digest_hour` has passed in the
-//!   team's time zone: the forecast and what moved it, what needs them,
-//!   stuck items, since yesterday and tokens.
+//!   else the owner, just after `digest_hour` in the team's time zone, on
+//!   the days something waits on a person or is stuck: the forecast and what
+//!   moved it, what needs them, stuck items, since yesterday and tokens.
 //! - **Moments** (a question, a plan to approve, a stuck item on the longest
 //!   chain, a milestone end check failing, the budget reached, a tracker
 //!   conflict) post once each to the team's Slack or Teams webhooks, with
@@ -167,7 +167,9 @@ async fn one_voyage(
     // The daily digest.
     let last =
         super::local_run::land::settings_text(state, team, &format!("{SENT_PREFIX}{}", v.id)).await;
-    if !pm::digest_due(v.settings.digest_hour, &f.tz, &last, now.timestamp()) {
+    if !pm::digest_due(v.settings.digest_hour, &f.tz, &last, now.timestamp())
+        || !pm::worth_a_digest(&needs, &top)
+    {
         return sent;
     }
     let today = super::local_run::digest::local_date(&f.tz, now);

@@ -107,7 +107,7 @@
         "tags": [
           "Runner"
         ],
-        "summary": "A new access token, and a new refresh token in place of the one given.\nA refresh token used twice removes the machine.",
+        "summary": "A new access token, and a new refresh token in place of the one given.\nOne already replaced is refused, and removes the machine when it can only\nbe a copy; an unknown one is only refused. The rule is in `signin.rs`.",
         "operationId": "refresh",
         "requestBody": {
           "content": {
@@ -808,6 +808,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "active",
+            "in": "query",
+            "description": "`1`: the person typed something since the last time.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -1097,6 +1106,15 @@
           {
             "name": "after",
             "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "active",
+            "in": "query",
+            "description": "`1`: the person typed something since the last time.",
             "required": false,
             "schema": {
               "type": "string"
@@ -2891,6 +2909,17 @@
         ],
         "summary": "`GET /api/local-runs/inbox`: every moment CoderHelm told the signed-in\nperson about, newest first, and how many are unread.",
         "operationId": "inbox",
+        "parameters": [
+          {
+            "name": "active",
+            "in": "query",
+            "description": "The person is using the dashboard, not only leaving it open.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "",
@@ -5088,6 +5117,10 @@
           "message": {
             "type": "string",
             "description": "One plain sentence for a person."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why, where the code alone doesn't say ([`REFRESH_REUSED`])."
           }
         }
       },
@@ -6618,6 +6651,12 @@
             "type": "integer",
             "format": "int64",
             "description": "Bumped on every save; send it back in `If-Match`.",
+            "minimum": 0
+          },
+          "defaults": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The defaults these choices were made from ([`DEFAULTS_NOW`]); send\nit back as it came. Without it they are read as made from the first\nones.",
             "minimum": 0
           }
         }
@@ -12441,7 +12480,8 @@
         "enum": [
           "device_revoked",
           "member_removed",
-          "local_runs_off"
+          "local_runs_off",
+          "sign_in_reused"
         ]
       },
       "WorkKind": {

@@ -21,6 +21,7 @@ async fn rows(state: &AppState, tok: &str, ids: &str, mine: bool) -> Vec<Value> 
         ids: (!ids.is_empty()).then(|| ids.to_string()),
         mine: mine.then(|| "1".to_string()),
         q: None,
+        active: None,
     };
     let (s, v) =
         read(steer::team_runs(State(state.clone()), bearer(tok), Query(which)).await).await;
@@ -254,8 +255,13 @@ async fn an_ended_run_is_tried_again_from_the_terminal_once() {
             .await
         }
     };
+    let table = &state.config.settings_table_name;
+    let active = || common::local_runs::seen::active_at(&state.dynamo, table, TEAM, PRIYA);
+    assert_eq!(active().await, 0);
     let (s, v) = retry("").await;
     assert_eq!(s, StatusCode::CONFLICT, "still working: {v}");
+    // A person at the terminal needs no email about what waits.
+    assert!(active().await > 0);
     let (s, _) = retry("the moon").await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     set("failed");
@@ -349,6 +355,57 @@ async fn an_interrupted_run_waits_on_its_machine_and_never_goes_on_by_itself() {
         rec.state,
         Some(runner_api::machines::LocalState::AwaitingStart)
     );
+}
+
+/// A command typed, or a key pressed on the screen, is the person using
+/// CoderHelm: an email that waits isn't needed. The screen reading on by
+/// itself, with nobody there, isn't.
+#[tokio::test]
+async fn only_someone_typing_counts_as_there() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    put_run(&f, "RUN1", "running", &[("assignee_id", json!(PRIYA))]);
+    let table = &state.config.settings_table_name;
+    let there = || async {
+        let at = common::local_runs::seen::active_at(&state.dynamo, table, TEAM, PRIYA).await;
+        let sk = format!("PERSON_ACTIVE#{PRIYA}");
+        let never = [
+            ("pk", json!(TEAM)),
+            ("sk", json!(sk)),
+            ("seen_at", json!(0)),
+        ];
+        f.store.put(table, &never);
+        at > 0
+    };
+    let list = |mine: bool, active: &str| Which {
+        ids: mine.then(|| "RUN1".to_string()),
+        mine: mine.then(|| "1".to_string()),
+        q: None,
+        active: Some(active.to_string()),
+    };
+    for (which, counts) in [
+        (list(true, ""), false),
+        (list(true, "1"), true),
+        // The team's list: only ever a command.
+        (list(false, ""), true),
+    ] {
+        let r = steer::team_runs(State(state.clone()), bearer(&tok), Query(which)).await;
+        assert_eq!((r.status(), there().await), (StatusCode::OK, counts));
+    }
+    for (active, counts) in [("", false), ("1", true)] {
+        let q = steer::After {
+            after: Some(String::new()),
+            active: Some(active.to_string()),
+        };
+        let r = steer::conversation(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN1".into()),
+            Query(q),
+        )
+        .await;
+        assert_eq!((r.status(), there().await), (StatusCode::OK, counts));
+    }
 }
 
 async fn found(state: &AppState, tok: &str, q: &str) -> Vec<Value> {

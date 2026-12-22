@@ -385,9 +385,8 @@ async fn ask_model(state: &AppState, team: &str, system: &str, user: &str) -> Op
         };
         let api_key =
             get("api_key").or_else(|| common::model_provider::is_bedrock().then(String::new))?;
-        let model_id = get("heavy_model")
-            .or_else(|| get("primary_model"))
-            .unwrap_or_else(|| "claude-sonnet-5-6".to_string());
+        let model_id =
+            common::team_models::resolve(item.as_ref(), common::team_models::HEAVY).model;
         let mut body = json!({
             "model": model_id,
             "max_tokens": 4096,

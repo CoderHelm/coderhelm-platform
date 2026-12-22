@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,6 +37,9 @@ pub trait Talk: Send + Sync {
 pub struct Remote {
     pub api: Arc<Api>,
     pub dev: String,
+    /// The person typed since the server was last told. A screen left open
+    /// goes on reading; that isn't the person being there.
+    pub typed: Arc<AtomicBool>,
 }
 
 fn words(e: ApiError) -> String {
@@ -64,6 +68,15 @@ fn q(s: &str) -> String {
         .collect()
 }
 
+/// What a read says of the person: that they typed, once for each time.
+fn told(typed: &AtomicBool) -> &'static str {
+    if typed.swap(false, Ordering::Relaxed) {
+        "&active=1"
+    } else {
+        ""
+    }
+}
+
 impl Talk for Remote {
     fn runs(&self) -> Result<Vec<RunRow>, String> {
         self.api
@@ -84,9 +97,7 @@ impl Talk for Remote {
     }
     fn conversation(&self, run: &str, after: &str) -> Result<Conversation, String> {
         let mut path = format!("/api/runner/runs/{}/conversation", clean(run));
-        if !after.is_empty() {
-            path.push_str(&format!("?after={}", q(after)));
-        }
+        path.push_str(&format!("?after={}{}", q(after), told(&self.typed)));
         self.api.get(&self.dev, &path).map_err(words)
     }
 }
@@ -103,7 +114,11 @@ impl Remote {
         self.api
             .get::<RunRows>(
                 &self.dev,
-                &format!("/api/runner/team-runs?mine=1&ids={}", ids.join(",")),
+                &format!(
+                    "/api/runner/team-runs?mine=1&ids={}{}",
+                    ids.join(","),
+                    told(&self.typed)
+                ),
             )
             .map(|r| r.runs)
             .map_err(words)
@@ -211,19 +226,24 @@ pub fn remote_of(cfg: &home::Config) -> Option<Remote> {
     Some(Remote {
         api: Arc::new(Api::new(cfg).ok()?),
         dev: cfg.device_id.clone(),
+        typed: Arc::new(AtomicBool::new(true)),
     })
 }
 
 fn remote() -> Result<Remote, i32> {
     let cfg = home::Config::load();
     if !cfg.enrolled() {
-        eprintln!("This machine isn't set up for CoderHelm. Run: coderhelm setup");
+        eprintln!(
+            "{}",
+            cfg.not_connected("This machine isn't set up for CoderHelm. Run: coderhelm setup")
+        );
         return Err(1);
     }
     match Api::new(&cfg) {
         Ok(a) => Ok(Remote {
             api: Arc::new(a),
             dev: cfg.device_id.clone(),
+            typed: Arc::new(AtomicBool::new(true)),
         }),
         Err(e) => {
             eprintln!("{e}");
@@ -366,6 +386,22 @@ impl Follow {
     }
 }
 
+/// What `coderhelm runs --json` prints. Without the team's runs, `team` is
+/// null and `team_error` says why, so a script never takes that for "none".
+/// The command then ends with 1. A machine that isn't set up says so on stderr.
+fn runs_json<L: serde::Serialize>(
+    local: &L,
+    team: Option<Result<Vec<RunRow>, String>>,
+) -> serde_json::Value {
+    let mut v = serde_json::json!({ "runs": local, "team": null });
+    match team {
+        Some(Ok(rows)) => v["team"] = serde_json::to_value(rows).unwrap_or_default(),
+        Some(Err(why)) => v["team_error"] = why.into(),
+        None => {}
+    }
+    v
+}
+
 /// `coderhelm runs`: this machine's runs as before, then the team's.
 pub fn cmd_runs(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--here") {
@@ -375,12 +411,9 @@ pub fn cmd_runs(args: &[String]) -> i32 {
     let local = crate::runs::current_rows();
     let team = remote().ok().map(|r| r.runs());
     if json {
-        let team = match &team {
-            Some(Ok(rows)) => serde_json::to_value(rows).unwrap_or_default(),
-            _ => serde_json::Value::Null,
-        };
-        println!("{}", serde_json::json!({ "runs": local, "team": team }));
-        return 0;
+        let answered = matches!(team, Some(Ok(_)));
+        println!("{}", runs_json(&local, team));
+        return i32::from(!answered);
     }
     let trouble = match &team {
         Some(Err(e)) => Some(e.clone()),
@@ -1215,6 +1248,14 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_left_open_isnt_someone_there() {
+        let typed = AtomicBool::new(true);
+        assert_eq!((told(&typed), told(&typed)), ("&active=1", ""));
+        typed.store(true, Ordering::Relaxed);
+        assert_eq!(told(&typed), "&active=1");
+    }
+
+    #[test]
     fn a_ticket_names_its_newest_run() {
         let row = |id: &str, t: &str| RunRow {
             run_id: id.into(),
@@ -1460,5 +1501,15 @@ mod tests {
             ),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_script_sees_why_the_teams_runs_are_missing() {
+        let none: Vec<String> = vec![];
+        let v = runs_json(&none, Some(Err("Try again in a minute.".into())));
+        assert!(v["team"].is_null());
+        assert_eq!(v["team_error"], "Try again in a minute.");
+        let v = runs_json(&none, Some(Ok(vec![])));
+        assert!(v["team"].is_array() && v.get("team_error").is_none());
     }
 }

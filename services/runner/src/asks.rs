@@ -384,7 +384,10 @@ pub fn tool_def() -> Value {
 pub fn list_cmd() -> i32 {
     let cfg = crate::home::Config::load();
     if !cfg.enrolled() {
-        eprintln!("This machine isn't set up: coderhelm setup");
+        eprintln!(
+            "{}",
+            cfg.not_connected("This machine isn't set up: coderhelm setup")
+        );
         return 1;
     }
     let api = match Api::new(&cfg) {
@@ -408,7 +411,7 @@ pub fn list_cmd() -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("CoderHelm couldn't be reached ({}).", e.code());
+            eprintln!("{}", crate::repos_cli::said(&e, "coderhelm asks"));
             1
         }
     }
@@ -449,7 +452,7 @@ pub fn allow_cmd(args: &[String]) -> i32 {
     let pending = match api.call::<_, AskList>(&cfg.device_id, "/api/runner/asks", &json!({})) {
         Ok(l) => l.asks,
         Err(e) => {
-            eprintln!("CoderHelm couldn't be reached ({}).", e.code());
+            eprintln!("{}", crate::repos_cli::said(&e, "coderhelm allow"));
             return 1;
         }
     };
@@ -475,7 +478,7 @@ pub fn allow_cmd(args: &[String]) -> i32 {
             1
         }
         Err(e) => {
-            eprintln!("CoderHelm couldn't be reached ({}).", e.code());
+            eprintln!("{}", crate::repos_cli::said(&e, "coderhelm allow"));
             1
         }
     }

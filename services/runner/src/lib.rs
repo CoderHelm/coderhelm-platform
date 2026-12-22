@@ -57,6 +57,7 @@ pub mod services;
 pub mod setup;
 pub mod setup_show;
 pub mod setup_steps;
+pub mod signin;
 pub mod sqlcheck;
 pub mod steer_cli;
 pub mod steer_io;

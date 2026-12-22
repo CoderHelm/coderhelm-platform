@@ -2998,23 +2998,14 @@ pub(crate) async fn load_provider(
         .await
         .ok()
         .and_then(|r| r.item().cloned());
-    let field = |k: &str| {
-        item.as_ref()
-            .and_then(|i| i.get(k))
-            .and_then(|v| v.as_s().ok())
-            .filter(|s| !s.is_empty())
-            .map(|s| common::model_ids::current(s).to_string())
-    };
+    use common::team_models as tm;
     let key = item
         .as_ref()
         .and_then(|i| i.get("api_key"))
         .and_then(|v| v.as_s().ok())
         .cloned();
-    let primary = field("primary_model");
-    let model = field("heavy_model")
-        .or_else(|| primary.clone())
-        .unwrap_or_else(|| "claude-sonnet-5-6".to_string());
-    let check = primary.unwrap_or_else(|| model.clone());
+    let model = tm::resolve(item.as_ref(), tm::HEAVY).model;
+    let check = tm::resolve(item.as_ref(), tm::PRIMARY).model;
     (key, model, check)
 }
 

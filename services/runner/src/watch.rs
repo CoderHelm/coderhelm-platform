@@ -16,6 +16,7 @@
 //! change instead (`crate::runs::cmd_watch_plain`).
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -1063,7 +1064,11 @@ pub fn run(run: Option<String>) -> i32 {
                 .iter()
                 .any(|r| r.group == Group::Working && r.since > 0);
         let step = Duration::from_millis(if moving { 200 } else { 1000 });
-        match s.wait(step) {
+        let event = s.wait(step);
+        if let (Event::Key(_) | Event::Paste(_), Some(r)) = (&event, &remote) {
+            r.typed.store(true, Ordering::Relaxed);
+        }
+        match event {
             Event::Gone => break,
             Event::Tick => {}
             Event::Paste(t) => app.on_paste(&t),

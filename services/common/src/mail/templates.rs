@@ -27,6 +27,9 @@ pub enum Kind {
     Number,
     /// A release name such as `v1.4.0` or `1.4.0-rc.1`.
     Version,
+    /// A ticket's key (`SHOP-412`, `#18`) and nothing else ([`ticket_key`]),
+    /// so a subject may name it.
+    Key,
     /// One of these words.
     OneOf(&'static [&'static str]),
     /// An `https://` link to the install's own verified address.
@@ -111,6 +114,23 @@ const fn filled(name: &'static str, kind: Kind) -> Param {
         required: false,
         newer: false,
         filled: true,
+    }
+}
+
+/// Whether `v` can only be a ticket's key: a project's short code and a
+/// number, or `#` and a number. Never words.
+pub fn ticket_key(v: &str) -> bool {
+    let number = |n: &str| (1..=7).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit());
+    match v.split_once('-') {
+        Some((code, n)) => {
+            (1..=10).contains(&code.len())
+                && code.starts_with(|c: char| c.is_ascii_uppercase())
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                && number(n)
+        }
+        None => v.strip_prefix('#').is_some_and(number),
     }
 }
 
@@ -542,6 +562,7 @@ macro_rules! local_digest_params {
             p("link", Kind::Link),
             secret("unsubscribe", Kind::Link),
             optional("settings", Kind::Link),
+            newer("what", Kind::OneOf(LOCAL_LIST_WHAT)),
             $(
                 optional(concat!("item", $n, "_title"), Kind::Line(200)),
                 optional(concat!("item", $n, "_repo"), Kind::Line(100)),
@@ -551,10 +572,17 @@ macro_rules! local_digest_params {
     };
 }
 
-/// What happened to a person's local runs since their last digest: each a
-/// ticket key and a fixed line, never a title or code.
+/// What a list of a person's runs is: the ones that wait for them, or the
+/// daily digest they turned on.
+pub const LOCAL_LIST_WHAT: &[&str] = &["waiting", "daily"];
+
+/// What the email about one run asks for.
+pub const LOCAL_MOMENT_WHAT: &[&str] = &["answer", "approval", "you", "stopped", "test"];
+
+/// The person's runs, each a ticket key and a fixed line, never a title or
+/// code.
 const LOCAL_DIGEST_ITEMS: Items = Items {
-    heading: "Since your last digest",
+    heading: "Your runs",
     prefix: "item",
     max: LIST_MAX,
     by_repo: false,
@@ -1231,18 +1259,34 @@ pub const TEMPLATES: &[Template] = &[
     },
     Template {
         id: "local_digest",
-        subject: "your runs on your machine today",
-        subject_by: "",
-        subjects: &[],
+        subject: "your runs this morning",
+        subject_by: "what",
+        subjects: &[("waiting", "{total} runs need you")],
         own_subjects: &[],
         params: local_digest_params!("1", "2", "3", "4", "5"),
         body: &[
-            Part::Preview("{total|update|updates} on the runs your machine took"),
-            Part::Title("Your runs on your machine", "{team}"),
-            Part::Para("{total|thing|things} happened to the runs your machine took since your last digest."),
-            Part::Items(&LOCAL_DIGEST_ITEMS),
-            Part::Button("Open CoderHelm", "link"),
-            Part::Why("You get this because the daily digest is on in your choices for runs on your machine."),
+            Part::Case(
+                "what",
+                &[
+                    ("waiting", &[
+                        Part::Preview("They wait for you before they go on"),
+                        Part::Status("wait", "Waiting for you"),
+                        Part::Title("{total} runs need you", ""),
+                        Part::Para("They wait for you before they go on."),
+                        Part::Items(&LOCAL_DIGEST_ITEMS),
+                        Part::Button("See what they need", "link"),
+                        Part::Why("CoderHelm emails you only when a run needs you and you haven't seen it, and never more than twice a day."),
+                    ]),
+                    // `team` is the day here ("Monday 14 December").
+                    ("*", &[
+                        Part::Preview("{total|run|runs} to look at"),
+                        Part::Title("{total|run|runs} to look at", "{team}"),
+                        Part::Items(&LOCAL_DIGEST_ITEMS),
+                        Part::Button("Open CoderHelm", "link"),
+                        Part::Why("You get this because you turned the daily digest on in your notification settings."),
+                    ]),
+                ],
+            ),
             Part::FooterLink("Notification choices", "settings"),
             Part::FooterLink("Unsubscribe", "unsubscribe"),
         ],
@@ -1329,9 +1373,15 @@ pub const TEMPLATES: &[Template] = &[
     },
     Template {
         id: "local_moment",
-        subject: "news on a run from your machine",
-        subject_by: "",
-        subjects: &[],
+        subject: "a run needs you",
+        subject_by: "what",
+        subjects: &[
+            ("answer", "{key} needs your answer"),
+            ("approval", "{key} needs your approval"),
+            ("you", "{key} needs you"),
+            ("stopped", "{key} stopped and needs you"),
+            ("test", "a test email"),
+        ],
         own_subjects: &[],
         params: &[
             p("ticket", Kind::Line(60)),
@@ -1339,13 +1389,32 @@ pub const TEMPLATES: &[Template] = &[
             p("link", Kind::Link),
             secret("unsubscribe", Kind::Link),
             optional("settings", Kind::Link),
+            newer("key", Kind::Key),
+            newer("what", Kind::OneOf(LOCAL_MOMENT_WHAT)),
+            newer("headline", Kind::Line(80)),
         ],
         body: &[
             Part::Preview("{line}"),
-            Part::Title("A run from your machine", "{ticket}"),
+            Part::Case(
+                "what",
+                &[
+                    ("stopped", &[Part::Status("bad", "Stopped")]),
+                    ("test", &[]),
+                    ("*", &[Part::Status("wait", "Waiting for you")]),
+                ],
+            ),
+            Part::Title("{headline}", ""),
             Part::Para("{line}."),
-            Part::Button("Open the run", "link"),
-            Part::Why("You get this because you chose email for this moment of runs on your machine."),
+            Part::Case(
+                "what",
+                &[
+                    ("answer", &[Part::Button("Answer it", "link")]),
+                    ("approval", &[Part::Button("Answer it", "link")]),
+                    ("test", &[Part::Button("Open notification settings", "link")]),
+                    ("*", &[Part::Button("Open the run", "link")]),
+                ],
+            ),
+            Part::Why("CoderHelm emails you only when a run needs you and you haven't seen it, and never more than twice a day."),
             Part::FooterLink("Notification choices", "settings"),
             Part::FooterLink("Unsubscribe", "unsubscribe"),
         ],
@@ -2398,6 +2467,13 @@ pub fn check(
                     && s.chars().any(|c| c.is_ascii_digit())
                     && !looks_like_link(s);
                 if !ok {
+                    return Err(bad());
+                }
+                s.to_string()
+            }
+            Kind::Key => {
+                let s = raw.as_str().ok_or_else(bad)?;
+                if !ticket_key(s) {
                     return Err(bad());
                 }
                 s.to_string()
@@ -3775,8 +3851,10 @@ mod tests {
                     let spec = t.params.iter().find(|p| p.name == n);
                     let kind = spec.map(|p| p.kind);
                     assert!(
-                        matches!(kind, Some(Kind::Version | Kind::Number | Kind::OneOf(_)))
-                            || spec.is_some_and(|p| p.filled),
+                        matches!(
+                            kind,
+                            Some(Kind::Version | Kind::Number | Kind::Key | Kind::OneOf(_))
+                        ) || spec.is_some_and(|p| p.filled),
                         "{}: subject \"{subject}\" names {n}",
                         t.id
                     );
@@ -3808,6 +3886,26 @@ mod tests {
 
     /// An own subject is the install's own email and may name a title, but
     /// only parameters the template has, for a value `subject_by` can take.
+    #[test]
+    fn a_key_is_a_ticket_and_never_words() {
+        for ok in ["SHOP-412", "A-1", "OPS2-7", "#18"] {
+            assert!(ticket_key(ok), "{ok}");
+        }
+        for no in [
+            "",
+            "#",
+            "SHOP",
+            "shop-412",
+            "Your run",
+            "PAY-NOW-1",
+            "SHOP-412 today",
+            "VERYLONGWORD-1",
+            "#18a",
+        ] {
+            assert!(!ticket_key(no), "{no}");
+        }
+    }
+
     #[test]
     fn own_subjects_name_only_known_parameters() {
         for t in TEMPLATES {
@@ -4111,6 +4209,7 @@ mod tests {
                     Kind::Line(_) | Kind::Text(_) => Value::from("Acme platform"),
                     Kind::Number => Value::from(3),
                     Kind::Version => Value::from("v1.2.3"),
+                    Kind::Key => Value::from("SHOP-412"),
                     Kind::OneOf(words) => Value::from(words[0]),
                     Kind::Link => Value::from(format!("{app}/settings/")),
                     Kind::PullLink => Value::from("https://github.com/acme/web/pull/12"),

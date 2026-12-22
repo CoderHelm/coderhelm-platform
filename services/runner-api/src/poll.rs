@@ -283,6 +283,11 @@ pub enum WipeReason {
     DeviceRevoked,
     MemberRemoved,
     LocalRunsOff,
+    /// The server ended the machine's sign-in because an old copy of it was
+    /// used again. Only the runner's own reading of a refusal
+    /// (`REFRESH_REUSED`), never sent as a command: older runners don't
+    /// know it.
+    SignInReused,
 }
 
 /// The team's switches, as this machine must follow them.
