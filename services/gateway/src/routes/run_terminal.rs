@@ -28,6 +28,7 @@ use axum::{
 };
 use common::steer::{self, Route};
 use common::terminal::{self, Page, Store};
+use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::time::Instant;
@@ -245,12 +246,17 @@ pub async fn stream(
     let works = working(&state, &claims.team_id, &run_id).await?;
 
     let (tx, rx) = tokio::sync::mpsc::channel(8);
-    tokio::spawn(async move {
+    let work = async move {
         let last = follow(&state, &claims, &minted_by, &run_id, at, works, &tx).await;
         // Nobody left to tell is fine.
         let _ = tx.send(sse_event(last, json!({}))).await;
-    });
-    let events: Events = Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx));
+    };
+    // Part of the answer: it runs only while somebody reads, and is gone
+    // with them.
+    let events: Events = Box::pin(futures::stream::select(
+        tokio_stream::wrappers::ReceiverStream::new(rx),
+        futures::stream::once(work).filter_map(|()| std::future::ready(None)),
+    ));
     Ok(Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("")))
 }
 

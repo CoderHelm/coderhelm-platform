@@ -355,6 +355,20 @@ async fn stop_ends_the_stream_with_everything_sent() {
 }
 
 #[tokio::test]
+async fn nothing_goes_on_reading_once_the_page_is_closed() {
+    let w = world("running").await;
+    w.print(Kind::Start, "npm test", None).await;
+    let token = w.token(TEAM, "USER#ann", jwt::TERMINAL_AUDIENCE);
+    let res = w.watch(&token, json!({ "run_id": RUN })).await;
+    let mut body = res.into_body().into_data_stream();
+    assert!(body.next().await.is_some_and(|b| b.is_ok()));
+    drop(body);
+    let read = w.f.store.rows_read();
+    tokio::time::sleep(super::LOOK * 2).await;
+    assert_eq!(w.f.store.rows_read(), read);
+}
+
+#[tokio::test]
 async fn connecting_again_goes_on_from_the_last_piece() {
     let w = world("completed").await;
     // The page's last piece and the one before it, from longer ago than the
