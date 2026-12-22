@@ -31,6 +31,10 @@ pub struct RunnerClaims {
     pub team_id: String,
     pub device: String,
     pub scope: String,
+    /// The refresh token it was given out with (`signin::mark`); empty from
+    /// a server that didn't say.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub refresh: String,
     pub aud: String,
     pub iat: u64,
     pub exp: u64,
@@ -116,13 +120,21 @@ impl Expiring for RunClaims {
     }
 }
 
-pub fn issue_runner(person: &str, team: &str, device: &str, secret: &str, now: u64) -> String {
+pub fn issue_runner(
+    person: &str,
+    team: &str,
+    device: &str,
+    refresh_hash: &str,
+    secret: &str,
+    now: u64,
+) -> String {
     sign(
         &RunnerClaims {
             sub: person.to_string(),
             team_id: team.to_string(),
             device: device.to_string(),
             scope: runner_api::SCOPE.to_string(),
+            refresh: super::signin::mark(refresh_hash),
             aud: RUNNER_AUDIENCE.to_string(),
             iat: now,
             exp: now + runner_api::enrol::ACCESS_SECS,
@@ -295,7 +307,7 @@ mod tests {
 
     #[test]
     fn each_token_is_only_itself() {
-        let r = issue_runner("USER#p", "TEAM#l", "dev1", S, NOW);
+        let r = issue_runner("USER#p", "TEAM#l", "dev1", "", S, NOW);
         assert_eq!(read_runner(&r, S, NOW + 10).unwrap().device, "dev1");
         assert!(read_run(&r, S, NOW).is_none());
         assert!(read_runner(&r, S, NOW + runner_api::enrol::ACCESS_SECS).is_none());

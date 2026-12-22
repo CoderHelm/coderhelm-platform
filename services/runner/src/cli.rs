@@ -217,6 +217,7 @@ fn connect(api: &Api, cfg: &mut home::Config) -> Result<(), String> {
             Ok(t) => {
                 api.keep(&t)?;
                 cfg.device_id = t.device_id;
+                cfg.signin_ended = false;
                 cfg.team_id = t.team_id;
                 cfg.team_name = t.team_name;
                 cfg.person_name = t.person_name;
@@ -695,7 +696,7 @@ pub fn status() -> i32 {
         }
     };
     if !cfg.enrolled() {
-        println!("Not set up. Run: coderhelm setup");
+        println!("{}", cfg.not_connected("Not set up. Run: coderhelm setup"));
         for l in &fixed {
             println!("{l}");
         }
@@ -774,8 +775,9 @@ pub fn status() -> i32 {
 pub fn pause(on: bool) -> i32 {
     // Not connected: nothing takes tickets here, so there is nothing to
     // pause, and no ticket goes anywhere because of it.
-    if !home::Config::load().enrolled() {
-        eprintln!("Not set up. Run: coderhelm setup");
+    let cfg = home::Config::load();
+    if !cfg.enrolled() {
+        eprintln!("{}", cfg.not_connected("Not set up. Run: coderhelm setup"));
         return 1;
     }
     home::ensure().ok();
@@ -1008,7 +1010,7 @@ pub fn fix_lines(reported: &[Readiness], here: &preflight::Picture) -> (Vec<Stri
 pub fn fix() -> i32 {
     let cfg = home::Config::load();
     if !cfg.enrolled() {
-        println!("Not set up. Run: coderhelm setup");
+        println!("{}", cfg.not_connected("Not set up. Run: coderhelm setup"));
         return 1;
     }
     // The answer Your machine and `coderhelm status` give: fix that first.

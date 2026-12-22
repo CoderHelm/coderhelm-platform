@@ -886,38 +886,132 @@ async fn policy_saves_are_checked_and_versioned() {
     ));
 }
 
+async fn refreshed(state: &Arc<AppState>, device: &str, token: &str) -> (StatusCode, Value) {
+    read(
+        runner::refresh(
+            State(state.clone()),
+            Json(Refresh {
+                device_id: device.into(),
+                refresh_token: token.into(),
+            }),
+        )
+        .await,
+    )
+    .await
+}
+
+/// Moves what the server noted about replaced tokens into the past.
+async fn minutes_pass(state: &Arc<AppState>, device: &str, minutes: i64) {
+    let d = tables(state).device(TEAM, device).await.unwrap().unwrap();
+    let mut l = d.refresh_replaced;
+    l.iter_mut().for_each(|r| r.at -= minutes * 60);
+    let v = |t: String| aws_sdk_dynamodb::types::AttributeValue::S(t);
+    state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", v(TEAM.into()))
+        .key(
+            "sk",
+            v(format!(
+                "{}{device}",
+                common::local_runs::store::RUNNER_PREFIX
+            )),
+        )
+        .update_expression("SET refresh_replaced = :l")
+        .expression_attribute_values(":l", v(serde_json::to_string(&l).unwrap()))
+        .send()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn two_refreshes_at_once_keep_the_machine() {
+    let (_f, state) = setup().await;
+    let (_, mut token, device) = enrol(&state, "Priya's MacBook").await;
+    for round in 0..20 {
+        // As two commands send them: the same token, at the same moment.
+        let (a, b) = tokio::join!(
+            refreshed(&state, &device, &token),
+            refreshed(&state, &device, &token)
+        );
+        let (won, lost) = if a.0 == StatusCode::OK {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        assert_eq!(won.0, StatusCode::OK, "round {round}: {} {}", won.1, lost.1);
+        // Told to try again, with no token; an older runner tries again on
+        // this code and never deletes anything on it.
+        assert_eq!(
+            (lost.0, lost.1["code"].as_str()),
+            (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")),
+            "round {round}"
+        );
+        assert!(lost.1.get("refresh_token").is_none() && lost.1.get("access_token").is_none());
+        let access = won.1["access_token"].as_str().unwrap().to_string();
+        let (s, v) = poll(&state, &access, beat()).await;
+        assert_eq!(s, StatusCode::OK, "round {round}: {v}");
+        // The same, a moment after the new one was used.
+        let (s, _) = refreshed(&state, &device, &token).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "round {round}");
+        token = won.1["refresh_token"].as_str().unwrap().to_string();
+    }
+    let d = tables(&state).device(TEAM, &device).await.unwrap().unwrap();
+    assert!(d.active());
+}
+
+#[tokio::test]
+async fn an_answer_that_never_arrived_leaves_the_machine_connected() {
+    let (_f, state) = setup().await;
+    let (_, old, device) = enrol(&state, "Priya's MacBook").await;
+    let (s, lost) = refreshed(&state, &device, &old).await;
+    assert_eq!(s, StatusCode::OK);
+    // The machine only has the old one: refused for a minute, then taken.
+    let (s, _) = refreshed(&state, &device, &old).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    minutes_pass(&state, &device, 1).await;
+    let (s, next) = refreshed(&state, &device, &old).await;
+    assert_eq!(s, StatusCode::OK, "{next}");
+    // The lost tokens are dead, and the new ones work.
+    let (s, v) = poll(&state, lost["access_token"].as_str().unwrap(), beat()).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("unauthorized"))
+    );
+    let (s, _) = poll(&state, next["access_token"].as_str().unwrap(), beat()).await;
+    assert_eq!(s, StatusCode::OK);
+    // Somebody who did have the lost one is found out.
+    minutes_pass(&state, &device, 2).await;
+    let (s, v) = refreshed(&state, &device, lost["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("device_revoked"))
+    );
+    // Every token of the machine ends with it.
+    let (s, _) = poll(&state, next["access_token"].as_str().unwrap(), beat()).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
 #[tokio::test]
 async fn removed_machines_and_members_are_wiped() {
     let (f, state) = setup().await;
     let (tok, refresh, device) = enrol(&state, "Priya's MacBook").await;
-    // A refresh swaps both tokens; the replaced refresh used again removes
-    // the machine.
-    let (s, next) = read(
-        runner::refresh(
-            State(state.clone()),
-            Json(Refresh {
-                device_id: device.clone(),
-                refresh_token: refresh.clone(),
-            }),
-        )
-        .await,
-    )
-    .await;
+    // A refresh swaps both tokens; the replaced one, used again after the
+    // new one was in use, removes the machine.
+    let (s, next) = refreshed(&state, &device, &refresh).await;
     assert_eq!(s, StatusCode::OK, "{next}");
-    let (s, v) = read(
-        runner::refresh(
-            State(state.clone()),
-            Json(Refresh {
-                device_id: device.clone(),
-                refresh_token: refresh,
-            }),
-        )
-        .await,
-    )
-    .await;
+    let (s, _) = poll(&state, next["access_token"].as_str().unwrap(), beat()).await;
+    assert_eq!(s, StatusCode::OK);
+    minutes_pass(&state, &device, 2).await;
+    let (s, v) = refreshed(&state, &device, &refresh).await;
     assert_eq!(
-        (s, v["code"].as_str()),
-        (StatusCode::UNAUTHORIZED, Some("device_revoked"))
+        (s, v["code"].as_str(), v["reason"].as_str()),
+        (
+            StatusCode::UNAUTHORIZED,
+            Some("device_revoked"),
+            Some("refresh_reused")
+        )
     );
     let (s, v) = poll(&state, &tok, beat()).await;
     assert_eq!(
