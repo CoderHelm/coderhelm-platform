@@ -1013,22 +1013,10 @@ pub fn mise_tools(worktree: &Path) -> Vec<String> {
     out
 }
 
-/// Installs [`mise_tools`] before Claude starts (the person allowed it; the
-/// runner runs it, outside Claude's sandbox, with a clean environment). mise
-/// runs away from the repository, never reads its files and uses no plugin.
-/// True when it finished well.
-pub fn mise_install(worktree: &Path, cfg: &home::Config) -> bool {
-    let Some(mise) = crate::keystore::which("mise") else {
-        return false;
-    };
-    let tools = mise_tools(worktree);
-    if tools.is_empty() {
-        return false;
-    }
-    let mut c = Command::new(mise);
-    c.args(["install", "--yes"])
-        .args(&tools)
-        .current_dir(home::NO_REPO)
+/// mise, away from any repository, with a clean environment and no plugins.
+fn mise(cfg: &home::Config) -> Option<Command> {
+    let mut c = Command::new(crate::keystore::which("mise")?);
+    c.current_dir(home::NO_REPO)
         .env_clear()
         .env("MISE_DISABLE_BACKENDS", "asdf,vfox")
         .stdin(Stdio::null())
@@ -1042,6 +1030,22 @@ pub fn mise_install(worktree: &Path, cfg: &home::Config) -> bool {
     if !cfg.proxy.is_empty() {
         c.env("HTTPS_PROXY", &cfg.proxy);
     }
+    Some(c)
+}
+
+/// Installs [`mise_tools`] before Claude starts (the person allowed it; the
+/// runner runs it, outside Claude's sandbox, with a clean environment). mise
+/// runs away from the repository, never reads its files and uses no plugin.
+/// True when it finished well.
+pub fn mise_install(worktree: &Path, cfg: &home::Config) -> bool {
+    let tools = mise_tools(worktree);
+    if tools.is_empty() {
+        return false;
+    }
+    let Some(mut c) = mise(cfg) else {
+        return false;
+    };
+    c.args(["install", "--yes"]).args(&tools);
     let Ok(mut child) = c.spawn() else {
         return false;
     };
@@ -1445,6 +1449,33 @@ mod tests {
                 "bun@1.1"
             ]
         );
+    }
+
+    /// With a real mise and the network: CI's install job runs it.
+    #[test]
+    #[ignore = "needs mise on PATH and the network"]
+    fn mise_installs_a_plain_version_and_nothing_else() {
+        let _h = home::testenv::home("setup-mise-real");
+        let w = home::root().join("wt");
+        let ran = home::root().join("ran");
+        write(&w.join(".tool-versions"), "node 22.11.0\n");
+        let hook = format!("touch {}", ran.display());
+        write(
+            &w.join("mise.toml"),
+            &format!("[hooks]\npreinstall = \"{hook}\"\npostinstall = \"{hook}\"\n"),
+        );
+        let cfg = home::Config::default();
+        assert!(mise_install(&w, &cfg));
+        let node = Path::new(&std::env::var("HOME").unwrap())
+            .join(".local/share/mise/installs/node/22.11.0/bin/node");
+        assert!(node.is_file());
+        assert!(!ran.exists());
+        // This mise knows the setting that turns plugins off.
+        let mut c = mise(&cfg).unwrap();
+        c.args(["settings", "get", "disable_backends"])
+            .stdout(Stdio::piped());
+        let said = String::from_utf8_lossy(&c.output().unwrap().stdout).to_string();
+        assert!(said.contains("asdf") && said.contains("vfox"), "{said}");
     }
 
     #[test]

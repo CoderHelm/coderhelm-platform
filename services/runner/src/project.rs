@@ -991,10 +991,7 @@ pub fn login_shell() -> String {
 /// allowed. `clone` is the repository `dir` is in, if any: its own programs
 /// are left out of PATH ([`without_repo_programs`]). Within
 /// [`pj::SHELL_SECS`]; an error says why in plain words.
-pub fn capture(
-    dir: &Path,
-    clone: Option<&Path>,
-) -> Result<(Vec<(String, String)>, bool), String> {
+pub fn capture(dir: &Path, clone: Option<&Path>) -> Result<(Vec<(String, String)>, bool), String> {
     let shell = login_shell();
     let name = Path::new(&shell)
         .file_name()

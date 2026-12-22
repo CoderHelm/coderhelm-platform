@@ -26,7 +26,7 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     ("project.rs", "versions_on", 1, "NO_REPO"),
     ("repro.rs", "have_version", 1, "NO_REPO"),
-    ("setup.rs", "mise_install", 1, "NO_REPO"),
+    ("setup.rs", "mise", 1, "NO_REPO"),
     ("unknown.rs", "probe", 1, "NO_REPO"),
     ("update.rs", "git_plain", 1, "the update's own folder"),
     (
