@@ -167,6 +167,21 @@ fn running_marker() -> std::path::PathBuf {
     home::state_dir().join("running")
 }
 
+/// The service, or a `coderhelm start` in a terminal, that runs here now.
+/// A pid left by one that was killed may be another program's since.
+pub(crate) fn running_pid() -> Option<u32> {
+    let pid: u32 = std::fs::read_to_string(running_marker())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let ours = || {
+        preflight::run_text("/bin/ps", &["-p", &pid.to_string(), "-o", "comm="])
+            .is_none_or(|c| c.contains("coderhelm"))
+    };
+    (pid != std::process::id() && pid_alive(pid as i32) && ours()).then_some(pid)
+}
+
 /// The marker's path, for the signal handler (no allocation there).
 static MARKER: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
 

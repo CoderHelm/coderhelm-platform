@@ -84,6 +84,9 @@ pub struct Refresh {
 /// A runner's tokens, from [`EnrolToken`] once allowed, or from [`Refresh`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+// Another `Tokens` counts what a run used: in the API's document each needs
+// a name of its own.
+#[cfg_attr(feature = "openapi", schema(as = SignInTokens))]
 pub struct Tokens {
     /// A bearer token for the runner routes.
     pub access_token: String,
@@ -95,6 +98,9 @@ pub struct Tokens {
     pub team_name: String,
     /// The person's name, as the terminal greets them.
     pub person_name: String,
+    /// Who that is, so the machine knows the same person later.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub person_id: String,
     /// Always [`crate::SCOPE`].
     pub scope: String,
 }

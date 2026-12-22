@@ -186,7 +186,15 @@ pub fn macos_profile(
     for h in HIDDEN {
         p.push_str(&format!("  (subpath \"{}\")\n", sbpl_str(&home.join(h))));
     }
-    for sub in ["state", "run", "logs", "reports", "bin", "config.json"] {
+    for sub in [
+        "state",
+        "run",
+        "kept",
+        "logs",
+        "reports",
+        "bin",
+        "config.json",
+    ] {
         p.push_str(&format!("  (subpath \"{}\")\n", sbpl_str(&root.join(sub))));
     }
     p.push_str(")\n");
@@ -263,7 +271,7 @@ pub fn wrap(
                     ]);
                 }
             }
-            for sub in ["state", "run", "logs", "reports", "bin"] {
+            for sub in ["state", "run", "kept", "logs", "reports", "bin"] {
                 let p = root.join(sub);
                 if p.is_dir() {
                     a.extend(["--tmpfs".into(), p.to_string_lossy().into()]);
@@ -1755,5 +1763,19 @@ mod tests {
         assert!(a.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == ssh));
         assert_eq!(&a[a.len() - 3..], &["--", "pnpm", "test"]);
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn a_check_sees_no_kept_work() {
+        let root = std::env::temp_dir().join(format!("ch-root-{}", rand::random::<u32>()));
+        std::fs::create_dir_all(root.join("kept")).unwrap();
+        let kept = root.join("kept").to_string_lossy().to_string();
+        let w = Path::new("/w");
+        let bwrap = Sandbox::Bwrap("/usr/bin/bwrap".into());
+        let a = wrap(&bwrap, &["ls".into()], w, w, w, &root, &[], &[]).unwrap();
+        assert!(a.windows(2).any(|x| x[0] == "--tmpfs" && x[1] == kept));
+        let a = wrap(&Sandbox::Macos, &["ls".into()], w, w, w, &root, &[], &[]).unwrap();
+        assert!(a.iter().any(|x| x.contains(&format!("\"{kept}\""))));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

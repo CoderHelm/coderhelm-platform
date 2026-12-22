@@ -3,6 +3,7 @@
 //! It never listens on a TCP port, never pushes, and keeps the run token out
 //! of Claude's reach.
 
+pub mod again;
 pub mod api;
 pub mod asks;
 pub mod awake;
@@ -23,10 +24,12 @@ pub mod form;
 pub mod git;
 pub mod handover;
 pub mod home;
+pub mod kept;
 pub mod keystore;
 #[cfg(test)]
 mod live_claude;
 pub mod log;
+pub mod mainline;
 pub mod mcp;
 pub mod models;
 pub mod moves;
@@ -36,6 +39,7 @@ pub mod onpath;
 pub mod outbox;
 pub mod own_evidence;
 pub mod own_mcp;
+pub mod owner;
 pub mod parts;
 pub mod permission;
 pub mod plan_space;

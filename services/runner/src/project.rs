@@ -1413,7 +1413,8 @@ impl Drop for CloneLock {
 
 /// A worktree of the person's clone at `base_sha`: the commit fetched
 /// into the clone's objects with the run's token (no branch, tag or
-/// FETCH_HEAD written), then a detached worktree outside the clone.
+/// FETCH_HEAD written), then a detached worktree outside the clone. LFS
+/// files wait for [`fetch_extras`] unless `lfs`.
 pub fn worktree_from_clone(
     clone: &Path,
     worktree: &Path,
@@ -1421,6 +1422,7 @@ pub fn worktree_from_clone(
     pass: &git::Askpass,
     base_sha: &str,
     env: &[(String, String)],
+    lfs: bool,
 ) -> Result<(), String> {
     let _lock = CloneLock::take(clone, Duration::from_secs(300))
         .ok_or("Another run was using your clone for 5 minutes.")?;
@@ -1452,6 +1454,9 @@ pub fn worktree_from_clone(
     }
     home::remove(worktree);
     let mut c = person_git(clone, env);
+    if !lfs {
+        c.env("GIT_LFS_SKIP_SMUDGE", "1");
+    }
     c.args(["worktree", "add", "--detach", "--force"])
         .arg(worktree)
         .arg(base_sha);
@@ -1548,8 +1553,8 @@ pub fn bring(clone: &Path, worktree: &Path, files: &[String]) -> (Vec<String>, V
         }
         let src = clone.join(rel);
         let dst = worktree.join(rel);
-        if dst.exists() {
-            // Never over a file of the copy.
+        if dst.exists() || through_link(worktree, rel) {
+            // Never over a file of the copy, or to where a link leads.
             missing.push(rel.to_string());
             continue;
         }
@@ -1572,6 +1577,15 @@ pub fn bring(clone: &Path, worktree: &Path, files: &[String]) -> (Vec<String>, V
         }
     }
     (brought, missing)
+}
+
+/// `rel` is, or goes through, a link in `root`.
+fn through_link(root: &Path, rel: &str) -> bool {
+    let mut at = root.to_path_buf();
+    Path::new(rel).components().any(|c| {
+        at.push(c);
+        std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink())
+    })
 }
 
 fn copy_into(src: &Path, dst: &Path, from: &str, to: &str) -> std::io::Result<()> {
@@ -1641,6 +1655,11 @@ pub struct Ready {
     pub git_dirs: Vec<PathBuf>,
     /// The working folder, absolute.
     pub workdir: Option<PathBuf>,
+    /// Setup ran with the default branch's files (`crate::mainline`): what
+    /// this round's work changed that may need installing.
+    pub to_install: String,
+    /// `run_setup` is there for the round (`crate::again`).
+    pub again: bool,
 }
 
 impl Ready {
@@ -1666,6 +1685,9 @@ impl Ready {
                     "- Setup ran before you started: `{}` passed.\n",
                     r.command
                 ));
+                if !self.to_install.is_empty() {
+                    s.push_str(&format!("- It ran with the default branch's files, and this branch changes {}. If a package is missing, install it yourself, in your sandbox.\n", self.to_install));
+                }
             } else {
                 s.push_str(&format!(
                     "- Setup `{}` didn't pass ({}). Dependencies may be missing.\n",
@@ -1677,6 +1699,9 @@ impl Ready {
                     }
                 ));
             }
+        }
+        if self.again {
+            s.push_str("- If packages can't be installed in your sandbox (a private registry, for example), call the `run_setup` tool: it asks the person. Don't work around a refusal.\n");
         }
         if u.port > 0 {
             s.push_str(&format!(
@@ -1989,8 +2014,9 @@ pub fn sweep_copies(held: &[String]) -> u32 {
         remove_worktree_of(&clone.unwrap_or_default(), &e.path());
         n += 1;
     }
-    let scratch = work.join(".scratch");
-    for e in std::fs::read_dir(&scratch).into_iter().flatten().flatten() {
+    let more = [work.join(".scratch"), home::root().join("fresh")];
+    let more = more.iter().filter_map(|d| std::fs::read_dir(d).ok());
+    for e in more.flatten().flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if !held.contains(&name) {
             home::remove(&e.path());
@@ -2215,6 +2241,7 @@ mod tests {
             &pass,
             &base,
             &[],
+            false,
         )
         .unwrap();
         // The copy is at the base, not the person's changed tree.
@@ -2314,6 +2341,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(list.lines().count(), 1);
+    }
+
+    #[test]
+    fn a_file_is_not_brought_through_a_link() {
+        let h = home::testenv::home("proj-links");
+        home::ensure().unwrap();
+        let (clone, _) = persons_clone(&user_home(&h));
+        let (wt, out) = (h.dir.join("copy"), h.dir.join("out"));
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink(&out, wt.join("config")).unwrap();
+        std::os::unix::fs::symlink(out.join("new"), wt.join(".env.local")).unwrap();
+        let files = vec![".env.local".to_string(), "config/app.local.json".into()];
+        assert_eq!(bring(&clone, &wt, &files), (vec![], files));
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
     }
 
     #[test]

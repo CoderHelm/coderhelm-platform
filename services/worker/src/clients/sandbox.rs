@@ -28,6 +28,11 @@ pub const CODEGEN_TIMED_OUT: &str = "the sandbox build timed out (CodeBuild TIME
 const MARKER_START: &str = "===CODERHELM_CHECKS_START===";
 /// Poll cadence while a build runs.
 const POLL_INTERVAL: Duration = Duration::from_secs(6);
+/// How often a running build's new output is read for the run's terminal,
+/// and the longest it waits after a read that failed (CloudWatch allows an
+/// account a few of these reads a second, shared by every build).
+const SHOW_EVERY: Duration = Duration::from_secs(3);
+const SHOW_WAIT_MAX: Duration = Duration::from_secs(48);
 /// Absolute ceiling on how long we'll wait for one build, whatever the
 /// step's deadline.
 const MAX_WAIT: Duration = Duration::from_secs(12 * 60);
@@ -65,6 +70,21 @@ fn quiet_secs_from(v: Option<&str>) -> u64 {
 
 /// The watch a check build runs its command under (`quiet_watch.py`).
 const QUIET_WATCH: &str = include_str!("../../../common/src/agent_policy/quiet_watch.py");
+
+/// The watch as a one-line Python program that unpacks and runs it: a build
+/// takes it in an environment variable, whose room is small.
+fn quiet_watch_packed() -> String {
+    use base64::Engine;
+    use std::io::Write;
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    match z.write_all(QUIET_WATCH.as_bytes()).and_then(|_| z.finish()) {
+        Ok(b) => format!(
+            "import base64,zlib\nexec(zlib.decompress(base64.b64decode(\"{}\")).decode())\n",
+            base64::engine::general_purpose::STANDARD.encode(b)
+        ),
+        Err(_) => QUIET_WATCH.to_string(),
+    }
+}
 /// Leave this much runway before the pass deadline so poll + cleanup + the
 /// agent's final turn still fit. If less than this remains, don't even start.
 const DEADLINE_BUFFER: Duration = Duration::from_secs(75);
@@ -1803,7 +1823,7 @@ impl<'a> SandboxClient<'a> {
         let build_id = self
             .start_check_build(key, checks_cmd, node_version, terraform_version)
             .await?;
-        self.poll_build(&build_id, deadline).await
+        self.poll_build(&build_id, checks_cmd, deadline).await
     }
 
     /// Starts a check build of the source at `key` and returns its id,
@@ -1828,7 +1848,7 @@ impl<'a> SandboxClient<'a> {
             use base64::Engine;
             env.push(env_var(
                 "QUIET_WATCH_B64",
-                &base64::engine::general_purpose::STANDARD.encode(QUIET_WATCH),
+                &base64::engine::general_purpose::STANDARD.encode(quiet_watch_packed()),
             )?);
             env.push(env_var("CHECK_QUIET_SECS", &quiet_secs().to_string())?);
         }
@@ -1868,9 +1888,14 @@ impl<'a> SandboxClient<'a> {
     async fn poll_build(
         &self,
         build_id: &str,
+        checks_cmd: &str,
         deadline: Instant,
     ) -> Result<CheckOutcome, Box<dyn std::error::Error + Send + Sync>> {
-        let r = self.poll_build_until(build_id, deadline).await;
+        let mut screen = self.screen(checks_cmd).await;
+        let r = self.poll_build_until(build_id, deadline, &mut screen).await;
+        if let Some(s) = screen {
+            s.close(r.as_ref().ok()).await;
+        }
         untrack(build_id);
         r
     }
@@ -1879,6 +1904,7 @@ impl<'a> SandboxClient<'a> {
         &self,
         build_id: &str,
         deadline: Instant,
+        screen: &mut Option<Screen>,
     ) -> Result<CheckOutcome, Box<dyn std::error::Error + Send + Sync>> {
         let build_id = build_id.to_string();
         let build_started = Instant::now();
@@ -1899,6 +1925,9 @@ impl<'a> SandboxClient<'a> {
                 .builds()
                 .first()
                 .ok_or("codebuild returned no build record")?;
+            if let Some(s) = screen {
+                s.knows(build);
+            }
 
             let status = build.build_status();
             let done = !matches!(status, Some(StatusType::InProgress));
@@ -1911,6 +1940,9 @@ impl<'a> SandboxClient<'a> {
                     .unzip_or_default();
                 let status_str = status.map(|s| s.as_str().to_string()).unwrap_or_default();
                 let phases = phase_notes(build);
+                if let Some(s) = screen {
+                    s.read(self.logs, &group, &stream).await;
+                }
                 let mut outcome = self
                     .read_outcome(&group, &stream, &status_str, &phases)
                     .await;
@@ -1954,8 +1986,46 @@ impl<'a> SandboxClient<'a> {
                 o.output = o.reason.clone();
                 return Ok(o);
             }
-            tokio::time::sleep(POLL_INTERVAL).await;
+            let Some(s) = screen else {
+                tokio::time::sleep(POLL_INTERVAL).await;
+                continue;
+            };
+            let (group, stream) = build
+                .logs()
+                .and_then(|l| Some((l.group_name()?.to_string(), l.stream_name()?.to_string())))
+                .unzip_or_default();
+            let again = Instant::now() + POLL_INTERVAL;
+            loop {
+                s.read(self.logs, &group, &stream).await;
+                let left = again.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(left.min(SHOW_EVERY)).await;
+            }
         }
+    }
+
+    /// The run's terminal for the build of `checks_cmd`, its command said
+    /// there; none for a build no run page follows.
+    async fn screen(&self, checks_cmd: &str) -> Option<Screen> {
+        let page = self.page.as_ref()?;
+        let table = &page.state.config.traces_table_name;
+        if table.is_empty() {
+            return None;
+        }
+        Some(
+            Screen::open(
+                common::terminal::Store {
+                    dynamo: page.state.dynamo.clone(),
+                    table: table.clone(),
+                    team: page.team_id.clone(),
+                    run: page.run_id.clone(),
+                },
+                checks_cmd,
+            )
+            .await,
+        )
     }
 
     /// A build's log so far (empty when there is none yet).
@@ -2040,7 +2110,7 @@ impl<'a> SandboxClient<'a> {
                     return Ok(o);
                 }
                 info!(build_id = %w.build_id, "sandbox: waiting for the build started before the step");
-                let o = self.poll_build(&w.build_id, deadline).await?;
+                let o = self.poll_build(&w.build_id, checks_cmd, deadline).await?;
                 self.after_build(source_key, checks_cmd, o).await
             }
             None => {
@@ -2219,7 +2289,9 @@ impl<'a> SandboxClient<'a> {
                 .await
                 .map_err(|e| format!("get_log_events failed: {e}"))?;
             for e in resp.events() {
-                if let Some(m) = e.message() {
+                // What a step printed as it ran is for the terminal: the
+                // result is read from what the check script reports.
+                if let Some(m) = e.message().filter(|m| !common::terminal::is_live_line(m)) {
                     all.push_str(m.trim_end());
                     all.push('\n');
                 }
@@ -2237,6 +2309,139 @@ impl<'a> SandboxClient<'a> {
         }
         Ok(all)
     }
+}
+
+/// A run's terminal while one of its builds runs: what the build prints is
+/// read from its log every few seconds, cleaned and kept
+/// ([`common::terminal`]). A view, never a part of the result: a read or a
+/// write that fails is logged and the build goes on.
+struct Screen {
+    store: common::terminal::Store,
+    log: common::terminal::BuildLog,
+    command: String,
+    token: Option<String>,
+    /// The secrets the build was given are known to `log`.
+    knows: bool,
+    /// Not read again before this (after a failed read).
+    wait: Duration,
+    next: Instant,
+}
+
+impl Screen {
+    async fn open(store: common::terminal::Store, checks_cmd: &str) -> Self {
+        use common::terminal as t;
+        let screen = Self {
+            log: t::BuildLog::of(checks_cmd),
+            command: t::new_id(chrono::Utc::now().timestamp_millis()),
+            token: None,
+            knows: false,
+            wait: Duration::ZERO,
+            next: Instant::now(),
+            store,
+        };
+        screen
+            .keep(t::Kind::Start, &t::shown(checks_cmd), None)
+            .await;
+        screen
+    }
+
+    async fn keep(&self, kind: common::terminal::Kind, text: &str, exit: Option<i32>) {
+        if let Err(e) = self.store.add(&self.command, kind, text, exit).await {
+            warn!(run_id = %self.store.run, error = %e, "sandbox: a piece of the run's terminal wasn't kept");
+        }
+    }
+
+    /// Takes what to hide from the build's own record, so a build an earlier
+    /// step started is covered too.
+    fn knows(&mut self, build: &aws_sdk_codebuild::types::Build) {
+        if !self.knows {
+            let vars = build.environment().map(|e| e.environment_variables());
+            self.log.hiding(given(vars.unwrap_or_default()));
+            self.knows = true;
+        }
+    }
+
+    /// Keeps what the build printed since the last read.
+    async fn read(&mut self, logs: &aws_sdk_cloudwatchlogs::Client, group: &str, stream: &str) {
+        if group.is_empty() || stream.is_empty() || self.log.ended() || Instant::now() < self.next {
+            return;
+        }
+        let mut text = String::new();
+        // A few pages at most: the rest is read next time.
+        for _ in 0..5 {
+            let got = logs
+                .get_log_events()
+                .log_group_name(group)
+                .log_stream_name(stream)
+                .start_from_head(true)
+                .set_next_token(self.token.clone())
+                .limit(10_000)
+                .send()
+                .await;
+            let got = match got {
+                Ok(g) => g,
+                Err(e) => {
+                    self.wait = (self.wait * 2).clamp(SHOW_EVERY * 2, SHOW_WAIT_MAX);
+                    self.next = Instant::now() + self.wait;
+                    warn!(error = %aws_sdk_cloudwatchlogs::error::DisplayErrorContext(&e), "sandbox: a running build's output wasn't read");
+                    break;
+                }
+            };
+            self.wait = Duration::ZERO;
+            text.push_str(
+                &self
+                    .log
+                    .read(got.events().iter().filter_map(|e| e.message())),
+            );
+            let next = got.next_forward_token().map(str::to_string);
+            let last = next == self.token || got.events().is_empty();
+            self.token = next.or(self.token.take());
+            if last {
+                break;
+            }
+        }
+        if !text.is_empty() {
+            self.keep(common::terminal::Kind::Out, &text, None).await;
+        }
+    }
+
+    /// Says how the command ended.
+    async fn close(self, outcome: Option<&CheckOutcome>) {
+        use common::terminal::Kind;
+        let why = match outcome {
+            Some(o) if o.ran => String::new(),
+            Some(o) => self.log.said(&o.reason),
+            None => "The build's result could not be read.".to_string(),
+        };
+        let exit = self
+            .log
+            .exit()
+            .or_else(|| outcome.filter(|o| o.ran).and_then(|o| o.exit_code));
+        self.keep(Kind::End, &why, exit).await;
+    }
+}
+
+/// The variables of a check build that hold no secret. Any other is hidden
+/// in what the run's terminal keeps: one added later is a secret until it is
+/// named here.
+const PLAIN_VARS: &[&str] = &[
+    "CHECKS_CMD",
+    "CHECK_QUIET_SECS",
+    "QUIET_WATCH_B64",
+    "EGRESS_ALLOW",
+    "EGRESS_PROXY_B64",
+    "NODE_VERSION",
+    "TERRAFORM_VERSION",
+    "NODE_OPTIONS",
+];
+
+/// What a build was given that nobody should read in its output.
+fn given(vars: &[EnvironmentVariable]) -> common::terminal::Given {
+    common::terminal::Given::of(
+        vars.iter()
+            .filter(|v| !PLAIN_VARS.contains(&v.name()))
+            .map(|v| v.value()),
+    )
 }
 
 fn is_reserved_env(name: &str) -> bool {
@@ -2619,6 +2824,20 @@ impl<A: Default, B: Default> UnzipOrDefault<A, B> for Option<(A, B)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_terminal_hides_every_variable_that_is_not_known_to_be_plain() {
+        let link = "https://files.fernway.example/src.tgz?X-Amz-Signature=fern0123456789abcdef01";
+        let vars = [
+            env_var("SANDBOX_GET_URL", link).unwrap(),
+            env_var("ADDED_LATER", "basket of ferns").unwrap(),
+            env_var("CHECKS_CMD", "npm run lint").unwrap(),
+        ];
+        let got = given(&vars).hide(&format!("{link} basket of ferns npm run lint"));
+        assert_eq!(got, "[redacted] [redacted] npm run lint");
+        let alone = given(&vars).hide("sign fern0123456789abcdef01");
+        assert_eq!(alone, "sign [redacted]");
+    }
 
     /// A check build's log as CodeBuild writes it: the whole buildspec
     /// command echoed first (marker text inside `echo`), then the checks.

@@ -27,6 +27,8 @@ pub fn cmd(dir: Option<&Path>) -> Command {
     for kv in SAFE_CONFIG {
         args.extend(["-c".into(), kv.to_string()]);
     }
+    #[cfg(test)]
+    args.extend(stand_in::args());
     // In a run's copy, git's folders come from the runner's own record.
     let mut c = match dir.filter(|d| copies::in_work(d)) {
         Some(d) => {
@@ -71,6 +73,33 @@ pub fn cmd(dir: Option<&Path>) -> Command {
         .env_remove("GIT_PROXY_COMMAND")
         .stdin(Stdio::null());
     c
+}
+
+/// Tests of a whole round keep GitHub's side of it on disk: for this
+/// thread, a repository's address there leads to a folder.
+#[cfg(test)]
+pub(crate) mod stand_in {
+    use std::cell::RefCell;
+
+    thread_local!(static AT: RefCell<Option<(String, String)>> = const { RefCell::new(None) });
+
+    pub fn set(url: &str, dir: &std::path::Path) {
+        let dir = format!("file://{}", dir.display());
+        AT.with(|a| *a.borrow_mut() = Some((url.to_string(), dir)));
+    }
+
+    pub fn args() -> Vec<String> {
+        let at = AT.with(|a| a.borrow().clone());
+        let Some((url, dir)) = at else {
+            return Vec::new();
+        };
+        vec![
+            "-c".into(),
+            format!("url.{dir}.insteadOf={url}"),
+            "-c".into(),
+            "protocol.file.allow=always".into(),
+        ]
+    }
 }
 
 /// The argument list of [`cmd`] (for tests and logs).
@@ -182,7 +211,7 @@ impl Askpass {
         })
     }
 
-    fn apply(&self, c: &mut Command) {
+    pub(crate) fn apply(&self, c: &mut Command) {
         c.env("GIT_ASKPASS", &self.script)
             .env("CODERHELM_GIT_USER", &self.username)
             .env("CODERHELM_GIT_TOKEN", &self.token);
@@ -270,6 +299,30 @@ pub fn remove_worktree(clone: &Path, worktree: &Path) -> Result<(), GitError> {
     r.map(|_| ())
 }
 
+/// [`cmd`] for a command that writes a commit. Git needs a name and an email
+/// for one, and a copy of the person's own clone has neither here: theirs
+/// are in the global configuration [`cmd`] leaves out. Whichever of the two
+/// the clone doesn't set itself is the runner's.
+fn committing(dir: &Path) -> Command {
+    let mut c = cmd(Some(dir));
+    for (key, ours) in [
+        ("user.name", "CoderHelm run"),
+        ("user.email", "run@coderhelm.invalid"),
+    ] {
+        let set = out(dir, &["config", "--get", key]).is_ok_and(|v| !v.trim().is_empty());
+        if !set {
+            c.arg("-c").arg(format!("{key}={ours}"));
+        }
+    }
+    c
+}
+
+/// Whether the worktree has anything not committed; so says one git can't
+/// read.
+pub fn uncommitted(worktree: &Path) -> bool {
+    !out(worktree, &["status", "--porcelain"]).is_ok_and(|s| s.trim().is_empty())
+}
+
 /// `git add -A` through `git`, without the repositories the run put in its
 /// copy ([`copies::nested`]).
 fn add_all(
@@ -307,7 +360,16 @@ pub fn commit_all(worktree: &Path, message: &str) -> Result<bool, GitError> {
     if staged.trim().is_empty() {
         return Ok(false);
     }
-    out(worktree, &["commit", "-q", "--no-verify", "-m", message])?;
+    let mut c = committing(worktree);
+    c.args([
+        "commit",
+        "-q",
+        "--no-verify",
+        "--no-gpg-sign",
+        "-m",
+        message,
+    ]);
+    run(c)?;
     Ok(true)
 }
 
@@ -370,11 +432,9 @@ pub fn snapshot(worktree: &Path, index_dir: &Path, message: &str) -> Result<Stri
         if tree == head_tree {
             return Ok(head);
         }
-        out(
-            worktree,
-            &["commit-tree", &tree, "-p", &head, "-m", message],
-        )
-        .map(|s| s.trim().to_string())
+        let mut c = committing(worktree);
+        c.args(["commit-tree", &tree, "-p", &head, "-m", message]);
+        run(c).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
     })();
     home::remove(&index);
     made

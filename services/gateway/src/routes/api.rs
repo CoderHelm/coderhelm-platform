@@ -2973,6 +2973,34 @@ pub async fn retry_run(
             }));
         }
     }
+    // The run stopped on its pull request's red check: Retry goes straight
+    // back to that check on the same run, with what its fixes learned.
+    let pr_number = item
+        .get("pr_number")
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(0);
+    let ending_reason = item
+        .get(common::run_ending::FIELD_ENDING)
+        .and_then(|v| v.as_m().ok())
+        .and_then(|m| m.get("reason"))
+        .and_then(|v| v.as_s().ok())
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    if common::run_round::may_retry_red_ci(status, pr_number, ending_reason) {
+        retry_red_ci(&state, &claims, &run_id, item).await?;
+        common::decision_log::on_run_acted(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            &claims.team_id,
+            &run_id,
+            common::decision_log::Outcome::Retried,
+        )
+        .await;
+        return Ok(Json(RunActionResult {
+            status: "resuming".into(),
+        }));
+    }
     if !matches!(
         status,
         "failed"
@@ -3088,6 +3116,85 @@ pub async fn retry_run(
     Ok(Json(RunActionResult {
         status: "retrying".into(),
     }))
+}
+
+/// Sends a run that stopped on red CI back to its pull request's red
+/// check: the run waits on CI again under the same id, the worker reads the
+/// checks on the head (never running them again for an unchanged head) and
+/// goes straight to the fix loop with a fresh count of cycles and pushes.
+/// Nothing is planned, built or reviewed again.
+async fn retry_red_ci(
+    state: &AppState,
+    claims: &Claims,
+    run_id: &str,
+    item: &run_search::Item,
+) -> Result<(), StatusCode> {
+    let now = chrono::Utc::now().to_rfc3339();
+    state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(&claims.team_id))
+        .key("run_id", attr_s(run_id))
+        .condition_expression("#s = :from")
+        .update_expression(
+            "SET #s = :s, status_run_id = :sri, current_pass = :p, updated_at = :t, \
+             #fresh = :t, auto_fix_pushes = :zero, stall_count = :zero, last_fix_noop = :no \
+             REMOVE ci_end",
+        )
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_names("#fresh", common::run_round::RETRY_RED_CI_FIELD)
+        .expression_attribute_values(":from", attr_s("failed"))
+        .expression_attribute_values(":s", attr_s("awaiting_ci"))
+        .expression_attribute_values(
+            ":sri",
+            common::run_ending::working(common::run_ending::Working::AwaitingCi, run_id).sri_attr(),
+        )
+        .expression_attribute_values(":p", attr_s("awaiting_ci"))
+        .expression_attribute_values(":t", attr_s(&now))
+        .expression_attribute_values(":zero", AttributeValue::N("0".into()))
+        .expression_attribute_values(":no", AttributeValue::Bool(false))
+        .send()
+        .await
+        .map_err(|e| {
+            if common::run_fail::is_condition_failed(&e) {
+                StatusCode::CONFLICT
+            } else {
+                error!("Failed to send the run back to its red check: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })?;
+    let mut installation_id = item
+        .get("installation_id")
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(0);
+    if installation_id == 0 {
+        installation_id = get_team_installation_id(state, &claims.team_id).await?;
+    }
+    let message = WorkerMessage::Resume(common::messages::ResumeMessage {
+        team_id: claims.team_id.clone(),
+        run_id: run_id.to_string(),
+        installation_id,
+        ..Default::default()
+    });
+    let body = serde_json::to_string(&message).map_err(|e| {
+        error!("Failed to serialize the red check retry: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    state
+        .sqs
+        .send_message()
+        .queue_url(&state.config.ticket_queue_url)
+        .message_body(&body)
+        .send()
+        .await
+        .map_err(|e| {
+            error!("Failed to enqueue the red check retry: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    info!(run_id, "Retry: back to the pull request's red check");
+    Ok(())
 }
 
 /// `POST /api/runs/{id}/retry?where=`: where this retry runs (`cloud`,

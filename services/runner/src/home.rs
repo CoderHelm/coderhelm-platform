@@ -186,6 +186,7 @@ pub fn ensure() -> io::Result<()> {
         state_dir(),
         runs_state_dir(),
         logs_dir(),
+        crate::kept::dir(),
     ] {
         private_dir(&d)?;
     }
@@ -224,6 +225,13 @@ pub struct Config {
     pub team_name: String,
     #[serde(default)]
     pub person_name: String,
+    /// Who the machine is connected as. Empty until a server that says it
+    /// has answered.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub person_id: String,
+    /// The server it was connected to (`server` is what setup was told).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub connected_to: String,
     #[serde(default)]
     pub machine_name: String,
     /// Repositories picked on this machine (`owner/name`); empty follows the
@@ -314,6 +322,19 @@ impl Config {
             format!("{SIGNIN_ENDED} Connect it again: coderhelm setup")
         } else {
             first.to_string()
+        }
+    }
+
+    /// Remembers who this machine is connected as, once the server says it.
+    pub fn remember_person(device_id: &str, person_id: &str) {
+        if person_id.is_empty() {
+            return;
+        }
+        if let Ok(mut c) = Config::try_load() {
+            if c.device_id == device_id && c.person_id != person_id {
+                c.person_id = person_id.to_string();
+                let _ = c.save();
+            }
         }
     }
 

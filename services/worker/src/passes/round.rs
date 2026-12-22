@@ -1085,6 +1085,13 @@ pub(crate) async fn land(pr: &Pr<'_>, wip: &str, base_sha: &str, message: &str) 
         return Landed::Nothing;
     }
     match github.get_ref(owner, repo, pr.branch).await {
+        // A person's own branch: their push is read before anything lands.
+        Ok(head) if head != base_sha && github.keeps(owner, repo, pr.branch) => {
+            return Landed::Refused(
+                "Not pushed: someone pushed to the branch, so CoderHelm reads it again first."
+                    .into(),
+            );
+        }
         Ok(head) if head != base_sha => {
             let theirs: Vec<String> = github
                 .get_diff(owner, repo, base_sha, &head)
@@ -1186,8 +1193,15 @@ pub(crate) async fn round_message(
         Kind::Conflict => "Merge the base branch and resolve the conflicts",
         Kind::PlannedWork => "Finish the planned work still not done",
     };
+    // On a person's pull request the commit names the checks it fixes.
+    let named = crate::clients::kept::current()
+        .filter(|k| round.kind == Kind::CiFix && !k.red.is_empty())
+        .map(|k| format!("Fix {}", common::pr_care::names(&k.red).replace('`', "")));
     let conventions = super::load_git_conventions(state, team_id, &ticket.ticket_id).await;
-    conventions.commit_message(&super::ticket_tokens(ticket), summary)
+    conventions.commit_message(
+        &super::ticket_tokens(ticket),
+        named.as_deref().unwrap_or(summary),
+    )
 }
 
 #[cfg(test)]

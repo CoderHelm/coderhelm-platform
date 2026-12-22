@@ -436,6 +436,7 @@ mod tests {
             ticket_key: "SHOP-412".into(),
             written: 0,
             pending: None,
+            parts: Vec::new(),
         };
         let commits = upload::commits(&repo, &base).unwrap();
         assert!(
@@ -514,6 +515,7 @@ mod tests {
             ticket_key: "SHOP-12".into(),
             written: 1_000_000,
             pending: None,
+            parts: Vec::new(),
         };
         assert!(!too_old(&j, 1_000_000 + 6 * 86_400));
         assert!(too_old(&j, 1_000_000 + 8 * 86_400));
