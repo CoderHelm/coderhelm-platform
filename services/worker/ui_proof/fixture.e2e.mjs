@@ -51,7 +51,7 @@ function serve(variant, cwd = join(here, 'fixture', 'shop')) {
   });
 }
 
-function drive(cfg, bundle, name) {
+function drive(cfg, bundle, name, extra = {}) {
   const out = join(DEPS, 'out', name);
   const media = join(DEPS, 'media', name);
   rmSync(out, { recursive: true, force: true });
@@ -59,7 +59,7 @@ function drive(cfg, bundle, name) {
   writeFileSync(join(out, 'config.json'), JSON.stringify({ ...cfg, base_ref: 'main' }));
   const r = spawnSync('node', ['driver.mjs'], {
     cwd: DEPS,
-    env: { ...process.env, CODERHELM_OUT: out, UI_PROOF_CONFIG: join(out, 'config.json'), UI_PROOF_MEDIA: media, GH_TOKEN: JSON.stringify(bundle) },
+    env: { ...process.env, CODERHELM_OUT: out, UI_PROOF_CONFIG: join(out, 'config.json'), UI_PROOF_MEDIA: media, GH_TOKEN: JSON.stringify(bundle), ...extra },
     encoding: 'utf8',
     timeout: 15 * 60 * 1000,
   });
@@ -255,7 +255,7 @@ test('a page that keeps moving while it loads is played faster, not shown in ful
   assert.ok(h.secs > 11 && probe(join(media, h.video)).secs < 19, `${h.secs} s of run, ${h.film_secs} s of video`);
 });
 
-test('the app started from its dev script: the port is read from its ready line', () => {
+test('the app started from its dev script: the port is read from its ready line, and a limited network never stands in its way', () => {
   const src = join(DEPS, 'src');
   rmSync(src, { recursive: true, force: true });
   for (const v of ['head', 'base']) {
@@ -265,13 +265,16 @@ test('the app started from its dev script: the port is read from its ready line'
     writeFileSync(join(d, 'variant.txt'), v);
     spawnSync('tar', ['czf', join(src, `${v}.tgz`), '-C', join(src, v), 'shop']);
   }
+  // A proxy that answers nothing: what the sandbox starts itself must be
+  // reached without it.
+  const NOWHERE = 'http://127.0.0.1:9';
   const local = (source) => ({ dir: '', script: 'dev', manager: 'npm', source });
   const cfg = {
     ...golden,
     access_kind: 'none',
     sides: golden.sides.map((s) => ({ ...s, url: '', how: 'none', access: false, why: 'no preview for this head', local: local(s.name) })),
   };
-  const { results } = drive(cfg, { held: [], sources: { head: `file://${join(src, 'head.tgz')}`, base: `file://${join(src, 'base.tgz')}` } }, 'local');
+  const { results } = drive(cfg, { held: [], sources: { head: `file://${join(src, 'head.tgz')}`, base: `file://${join(src, 'base.tgz')}` } }, 'local', { HTTP_PROXY: NOWHERE, HTTPS_PROXY: NOWHERE });
   assert.equal(results.sides.head.how, 'local_app', JSON.stringify(results.sides));
   assert.match(results.sides.head.local, /^npm run dev, port \d+$/);
   assert.ok(leg(results, 0, 'head').assertions.every((a) => a.passed === true));

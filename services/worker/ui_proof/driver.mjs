@@ -1214,6 +1214,9 @@ export async function main() {
   // A limited sandbox network is a proxy: the browser goes through it like
   // every other tool, and an app started here is reached directly.
   const proxy = process.env.HTTPS_PROXY || process.env.https_proxy || '';
+  // Without this, Playwright sends the sandbox's own addresses to the proxy
+  // too, which refuses them, whatever `bypass` says.
+  process.env.PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK = '1';
   env.browser = await chromium.launch(proxy ? { proxy: { server: proxy, bypass: 'localhost,127.0.0.1' } } : {});
   env.studio = async (w, h) => {
     if (!env.drawing) {
