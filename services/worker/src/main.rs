@@ -11,6 +11,9 @@ mod models;
 mod passes;
 mod team_installation;
 
+#[cfg(test)]
+mod fake_aws_state;
+
 pub struct WorkerState {
     pub dynamo: aws_sdk_dynamodb::Client,
     pub s3: aws_sdk_s3::Client,
