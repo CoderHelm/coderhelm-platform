@@ -367,6 +367,22 @@ impl Follow {
     }
 }
 
+/// What `coderhelm runs --json` prints. Without the team's runs, `team` is
+/// null and `team_error` says why, so a script never takes that for "none".
+/// The command then ends with 1. A machine that isn't set up says so on stderr.
+fn runs_json<L: serde::Serialize>(
+    local: &L,
+    team: Option<Result<Vec<RunRow>, String>>,
+) -> serde_json::Value {
+    let mut v = serde_json::json!({ "runs": local, "team": null });
+    match team {
+        Some(Ok(rows)) => v["team"] = serde_json::to_value(rows).unwrap_or_default(),
+        Some(Err(why)) => v["team_error"] = why.into(),
+        None => {}
+    }
+    v
+}
+
 /// `coderhelm runs`: this machine's runs as before, then the team's.
 pub fn cmd_runs(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--here") {
@@ -376,12 +392,9 @@ pub fn cmd_runs(args: &[String]) -> i32 {
     let local = crate::runs::current_rows();
     let team = remote().ok().map(|r| r.runs());
     if json {
-        let team = match &team {
-            Some(Ok(rows)) => serde_json::to_value(rows).unwrap_or_default(),
-            _ => serde_json::Value::Null,
-        };
-        println!("{}", serde_json::json!({ "runs": local, "team": team }));
-        return 0;
+        let answered = matches!(team, Some(Ok(_)));
+        println!("{}", runs_json(&local, team));
+        return i32::from(!answered);
     }
     let trouble = match &team {
         Some(Err(e)) => Some(e.clone()),
@@ -1213,5 +1226,15 @@ mod tests {
             ),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_script_sees_why_the_teams_runs_are_missing() {
+        let none: Vec<String> = vec![];
+        let v = runs_json(&none, Some(Err("Try again in a minute.".into())));
+        assert!(v["team"].is_null());
+        assert_eq!(v["team_error"], "Try again in a minute.");
+        let v = runs_json(&none, Some(Ok(vec![])));
+        assert!(v["team"].is_array() && v.get("team_error").is_none());
     }
 }
