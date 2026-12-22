@@ -72,6 +72,7 @@ test("self-host defaults: single origin, no domain, Anthropic, retained data, ac
   assert.equal(r.models.provider, "anthropic");
   assert.equal(r.dataBucketName, "coderhelm-prod-data-123456789012");
   assert.equal(r.sandboxBucketName, "coderhelm-prod-sandbox-123456789012");
+  assert.equal(r.environmentsBucketName, "coderhelm-prod-envs-123456789012");
   assert.equal(r.cognitoDomainPrefix, "coderhelm-prod-123456789012");
   assert.equal(r.secretName, "coderhelm/prod/secrets");
   assert.equal(r.email.identity, "example.com");

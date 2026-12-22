@@ -125,14 +125,7 @@ pub async fn run_probe(
         common::e2e::probe::probe_script(url, clicks),
     )])
     .map_err(|e| format!("the probe couldn't be packed: {e}"))?;
-    let sandbox = crate::clients::sandbox::SandboxClient::new(
-        &state.codebuild,
-        &state.s3,
-        &state.logs,
-        &state.config.sandbox_bucket_name,
-        &state.config.sandbox_project_name,
-    )
-    .with_egress(crate::agent::policy::sandbox_egress(state, team_id).await);
+    let sandbox = crate::clients::sandbox::SandboxClient::bare(state, team_id).await;
     let mut hosts: Vec<String> = common::preview::CAPTURE_HOSTS
         .iter()
         .map(|h| h.to_string())

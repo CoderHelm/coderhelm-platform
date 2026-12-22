@@ -161,8 +161,8 @@ async fn run_of(state: &WorkerState, team: &str, run_id: &str) -> Result<Run, Bo
 
 /// `Tick::Hold`.
 pub(crate) async fn tick(state: &WorkerState, team: &str, run_id: &str) -> Result<(), BoxError> {
-    match crate::clients::machines::of(state) {
-        Some(m) => run(state, m.as_ref(), team, run_id).await,
+    match common::hold::machines() {
+        Some(m) => run(state, m, team, run_id).await,
         None => over(state, None, &store(state), team, run_id, Ending::NoMachine).await,
     }
 }
@@ -279,6 +279,7 @@ async fn start(
             purpose: Purpose::Held,
             size: Size::default(),
             life_secs: limits.life_secs(),
+            network: crate::agent::policy::sandbox_egress(state, team).await,
         };
         let m = match machines.start(team, &ask).await {
             Ok(m) => m,

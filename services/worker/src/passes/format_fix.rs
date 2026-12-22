@@ -408,14 +408,12 @@ pub(crate) async fn repair(w: &LockWork<'_>, nonce: usize) -> Formatted {
         common::agent_policy::Outcome::Run { .. } => {}
         _ => return Formatted::not_run("the team's agent permissions hold this command"),
     }
-    let sandbox = crate::clients::sandbox::SandboxClient::new(
-        &state.codebuild,
-        &state.s3,
-        &state.logs,
-        &state.config.sandbox_bucket_name,
-        &state.config.sandbox_project_name,
+    let sandbox = crate::clients::sandbox::SandboxClient::for_repo(
+        state,
+        &w.msg.team_id,
+        &format!("{owner}/{repo}"),
     )
-    .with_egress(crate::agent::policy::sandbox_egress(state, &w.msg.team_id).await)
+    .await
     .with_generator_hosts(super::generators::lockfile_hosts(), vec![plan.cmd.clone()]);
     let node = super::detect_node_version(w.github, owner, repo, w.branch).await;
     let conventions = super::load_git_conventions(state, &w.msg.team_id, &w.msg.ticket_id).await;

@@ -128,14 +128,12 @@ impl Runner<'_> {
                 common::agent_policy::Outcome::Stop(_) => return Err("agents are paused".into()),
             }
         }
-        let sandbox = crate::clients::sandbox::SandboxClient::new(
-            &self.state.codebuild,
-            &self.state.s3,
-            &self.state.logs,
-            &self.state.config.sandbox_bucket_name,
-            &self.state.config.sandbox_project_name,
+        let sandbox = crate::clients::sandbox::SandboxClient::for_repo(
+            self.state,
+            self.team_id,
+            &format!("{}/{}", self.owner, self.repo),
         )
-        .with_egress(crate::agent::policy::sandbox_egress(self.state, self.team_id).await)
+        .await
         // The proof step runs in the run's test environment too.
         .with_test_env(env)
         .with_run_page(self.state, self.team_id, self.run_id);

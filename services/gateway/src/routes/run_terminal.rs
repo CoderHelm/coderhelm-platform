@@ -302,13 +302,11 @@ impl Screen {
         let (state, team, h) = (state.clone(), team.to_string(), h.clone());
         let (place, tx) = (self.place.clone(), tx.clone());
         self.task.spawn(async move {
-            let Some(m) = super::run_takeover::machines(&state) else {
+            let Some(m) = hold::machines() else {
                 return;
             };
             // Tried again at the next look while it is held.
-            if let Err(e) =
-                super::run_screen::relay(&state, m.as_ref(), &team, &h, &place, &tx).await
-            {
+            if let Err(e) = super::run_screen::relay(&state, m, &team, &h, &place, &tx).await {
                 warn!(hold = %h.id, error = %e, "takeover: the screen wasn't read");
             }
         });

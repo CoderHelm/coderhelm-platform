@@ -46,11 +46,6 @@ fn store(state: &AppState) -> Store {
     }
 }
 
-/// The cloud machines this install can start; none turns takeover off.
-pub(super) fn machines(_state: &AppState) -> Option<Box<dyn Machines>> {
-    None
-}
-
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -144,7 +139,7 @@ pub async fn get(
 ) -> Result<Json<Value>, Refusal> {
     let h = read(&state, &claims.team_id, &run_id).await?;
     let p = policy(&state, &claims.team_id).await;
-    Ok(Json(shown(&h, &claims, p, machines(&state).is_some())))
+    Ok(Json(shown(&h, &claims, p, hold::machines().is_some())))
 }
 
 /// POST /api/runs/:run_id/takeover: the agent stops before its next step
@@ -154,7 +149,7 @@ pub async fn take(
     Extension(claims): Extension<Claims>,
     Path(run_id): Path<String>,
 ) -> Result<Json<Value>, Refusal> {
-    let possible = machines(&state).is_some();
+    let possible = hold::machines().is_some();
     take_with(&state, &claims, &run_id, possible).await
 }
 
@@ -300,7 +295,7 @@ pub async fn give_back(
     audit(&state, &claims, hold::AUDIT_BACK, &run_id, &h.id).await;
     tell_worker(&state, team, &run_id).await?;
     let p = policy(&state, team).await;
-    Ok(Json(shown(&h, &claims, p, machines(&state).is_some())))
+    Ok(Json(shown(&h, &claims, p, hold::machines().is_some())))
 }
 
 /// GET /api/runs/:run_id/takeover/patch: the changes of the last hold that
@@ -374,10 +369,10 @@ pub async fn input(
     Path(run_id): Path<String>,
     Json(body): Json<Typed>,
 ) -> Result<StatusCode, Refusal> {
-    let Some(m) = machines(&state) else {
+    let Some(m) = hold::machines() else {
         return Err(refuse(StatusCode::CONFLICT, "Nobody holds this run now."));
     };
-    input_with(&state, &claims, &run_id, body, m.as_ref()).await
+    input_with(&state, &claims, &run_id, body, m).await
 }
 
 async fn input_with(
@@ -504,7 +499,7 @@ pub async fn get_policy(
         "on": p.on,
         "limits": p.limits.within(),
         "longest": Limits::default(),
-        "possible": machines(&state).is_some(),
+        "possible": hold::machines().is_some(),
     }))
 }
 

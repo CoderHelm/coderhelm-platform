@@ -1320,7 +1320,10 @@ async fn build(
     let egress = crate::agent::policy::sandbox_egress(w.state, &w.msg.team_id).await;
     let node = super::detect_node_version(w.github, owner, name, w.branch).await;
     if plan.checks && !rec.checked && rec.no_result.is_empty() {
-        let sb = sandbox(w).with_egress(egress.clone());
+        let sb = sandbox(w)
+            .with_egress(egress.clone())
+            .with_environment(w.state, &w.msg.team_id, &format!("{owner}/{name}"))
+            .await;
         // The change's own packages, each in its folder (`check_plan`).
         let changed = w
             .github
@@ -1420,6 +1423,8 @@ async fn build(
         }
         let sb = sandbox(w)
             .with_egress(egress)
+            .with_environment(w.state, &w.msg.team_id, &format!("{owner}/{name}"))
+            .await
             .with_generator_hosts(hosts, vec![cmd.clone()]);
         if !sb.has_time(w.deadline) {
             return;

@@ -925,14 +925,12 @@ async fn discover_suite(round: &Round<'_>, staged: &Staged) -> Result<suite::Sui
 /// Runs the full suite in the sandbox against the staged files.
 async fn run_suite(round: &Round<'_>, staged: &Staged) -> suite::Outcome {
     let state = round.state;
-    let sandbox = crate::clients::sandbox::SandboxClient::new(
-        &state.codebuild,
-        &state.s3,
-        &state.logs,
-        &state.config.sandbox_bucket_name,
-        &state.config.sandbox_project_name,
+    let sandbox = crate::clients::sandbox::SandboxClient::for_repo(
+        state,
+        round.team_id,
+        &format!("{}/{}", round.owner, round.repo),
     )
-    .with_egress(crate::agent::policy::sandbox_egress(state, round.team_id).await)
+    .await
     .with_run_page(state, round.team_id, round.run_id);
     if !sandbox.is_enabled() {
         return suite::Outcome::NotRun("the sandbox is not set up for this install".into());

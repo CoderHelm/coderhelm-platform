@@ -1311,27 +1311,12 @@ pub async fn run(state: &WorkerState, msg: SkillRunMessage) -> Res {
         sts: state.sts.clone(),
         insights_table: state.config.aws_insights_table_name.clone(),
     };
-    let egress = crate::agent::policy::sandbox_egress(state, &msg.team_id).await;
     let sandbox = CodeSandbox {
-        client: SandboxClient::new(
-            &state.codebuild,
-            &state.s3,
-            &state.logs,
-            &state.config.sandbox_bucket_name,
-            &state.config.sandbox_project_name,
-        )
-        .with_egress(egress.clone()),
+        client: SandboxClient::bare(state, &msg.team_id).await,
     };
     let stdio_host = SandboxStdio {
         state,
-        client: SandboxClient::new(
-            &state.codebuild,
-            &state.s3,
-            &state.logs,
-            &state.config.sandbox_bucket_name,
-            &state.config.sandbox_project_name,
-        )
-        .with_egress(egress),
+        client: SandboxClient::bare(state, &msg.team_id).await,
     };
     let deps = Deps {
         kv: &kv,

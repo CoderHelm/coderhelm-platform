@@ -2817,14 +2817,12 @@ pub async fn verify_in_sandbox(
     } else {
         None
     };
-    let sandbox = crate::clients::sandbox::SandboxClient::new(
-        &state.codebuild,
-        &state.s3,
-        &state.logs,
-        &state.config.sandbox_bucket_name,
-        &state.config.sandbox_project_name,
+    let sandbox = crate::clients::sandbox::SandboxClient::for_repo(
+        state,
+        team_id,
+        &format!("{owner}/{repo}"),
     )
-    .with_egress(crate::agent::policy::sandbox_egress(state, team_id).await);
+    .await;
     let run_id = format!(
         "review-{owner}-{repo}-{}",
         &head_sha[..head_sha.len().min(8)]

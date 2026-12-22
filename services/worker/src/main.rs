@@ -61,6 +61,12 @@ async fn main() -> Result<(), Error> {
     // Where this deployment's dashboard and API are (config, or SSM).
     common::public_urls::init(common::public_urls::ssm::Client::new(&aws_config)).await;
 
+    // The machines people hold cloud runs in (none while they are off).
+    common::hold::set_machines(common::machine::aws::Aws::from_env(
+        &aws_config,
+        &dynamo,
+        &s3,
+    ));
     let config = models::Config::from_env();
     let secrets = models::Secrets::load(&sm, &config.secrets_name).await?;
     // A hybrid install's registration: GitHub tokens come from CoderHelm's broker.
@@ -538,7 +544,8 @@ fn github_caller(message: &models::WorkerMessage) -> &'static str {
         | M::SkillSync(_)
         | M::SkillAsk(_)
         | M::ToolProposals(_)
-        | M::HiddenSuggest(_) => who::SETUP,
+        | M::HiddenSuggest(_)
+        | M::CloudEnvBuild(_) => who::SETUP,
         M::ReviewSweep => who::SWEEP_REVIEW,
         M::ReviewReminder => who::SWEEP_REVIEW_REMINDER,
         M::PluginSweep => who::SWEEP_PLUGINS,
@@ -1302,6 +1309,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
         models::WorkerMessage::AppMap(msg) => {
             info!(team_id = %msg.team_id, "App map build");
             passes::app_map::run(&state, msg).await;
+        }
+        models::WorkerMessage::CloudEnvBuild(msg) => {
+            info!(team_id = %msg.team_id, repo = %msg.repo, build = %msg.build, "Cloud environment build");
+            passes::cloud_env::run(&state, msg).await;
         }
         models::WorkerMessage::KnowledgeSyncSweep => {
             let queued = passes::knowledge_sync::sweep(&state).await;

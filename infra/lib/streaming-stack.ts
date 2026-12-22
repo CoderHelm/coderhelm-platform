@@ -14,6 +14,7 @@ import * as logs from "aws-cdk-lib/aws-logs";
 import * as sqs from "aws-cdk-lib/aws-sqs";
 import { Construct } from "constructs";
 import { ResolvedConfig } from "./config";
+import { useMachines } from "./machines";
 import { repoPath } from "./paths";
 import { serviceEnvironment, modelPolicyStatements, publicUrlReadStatement, recordNameIn } from "./service-env";
 
@@ -235,6 +236,9 @@ export class StreamingStack extends cdk.Stack {
         resources: [props.mcpProxyFunction.functionArn],
       })
     );
+
+    // The terminal of a machine a person holds is sent on by this function.
+    useMachines(this.streamingFunction, props.cfg, { runs: false });
 
     // --- Function URL with Response Streaming ---
 

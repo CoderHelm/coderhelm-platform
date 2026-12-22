@@ -132,6 +132,7 @@ impl World {
             purpose: Purpose::Held,
             size: Size::Medium,
             life_secs: 600,
+            network: None,
         };
         let m = self.machines.start(TEAM, &ask).await.unwrap();
         s.change(TEAM, RUN, |h| {

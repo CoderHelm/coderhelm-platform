@@ -189,6 +189,11 @@ export interface CoderhelmConfig {
     googleSignIn?: boolean;
     /** The build sandbox that runs a repo's checks (CodeBuild). Default true. */
     sandbox?: boolean;
+    /**
+     * Cloud machines, which a person taking over a cloud run gets
+     * (lib/machines.ts). Default false, and off on every install today.
+     */
+    machines?: boolean;
     /** The scheduled log analyzer for connected AWS accounts. Default true. */
     logAnalyzer?: boolean;
     /**
@@ -339,6 +344,8 @@ export interface ResolvedConfig {
   /** Data bucket name. */
   dataBucketName: string;
   sandboxBucketName: string;
+  /** Prepared cloud environments, each under its own team's folder. */
+  environmentsBucketName: string;
   /** The access log bucket: S3 server access logs and CloudFront's logs (storage-stack.ts). */
   logBucketName: string;
   cognitoDomainPrefix: string;
@@ -583,6 +590,9 @@ export function validateConfig(c: unknown): string[] {
       if (layout === "split" && u.enabled) p.push('updates.enabled: only for layout "single-origin" (the hosted deployment deploys from CI)');
     }
   }
+  // Its deploy role and boundary allow functions, not machine images, until
+  // its access stack is updated to a version that does.
+  if (cfg.access !== undefined && i.machines) p.push("integrations.machines: not on an install with an access stack yet");
   if (cfg.access !== undefined) {
     const a = cfg.access as Record<string, unknown> | null;
     if (typeof a !== "object" || a === null) p.push('access: an object such as {"mode": "hardened", "owner": "launch", "id": "1a2b3c4d"}');
@@ -612,7 +622,7 @@ export function validateConfig(c: unknown): string[] {
   // Names that must fit AWS limits once built.
   if (p.length === 0) {
     const r = resolveConfig(cfg, { skipValidation: true });
-    if (r.dataBucketName.length > 63 || r.sandboxBucketName.length > 63 || (r.access && r.access.assetsBucket.length > 63) || `${r.prefix}-dashboard${r.suffix}`.length > 63) {
+    if (r.dataBucketName.length > 63 || r.sandboxBucketName.length > 63 || r.environmentsBucketName.length > 63 || (r.access && r.access.assetsBucket.length > 63) || `${r.prefix}-dashboard${r.suffix}`.length > 63) {
       p.push("resourcePrefix + globalNameSuffix: bucket names would be over 63 characters; shorten them");
     }
     if (r.cognitoDomainPrefix.length > 63 || /aws|amazon|cognito/.test(r.cognitoDomainPrefix)) {
@@ -705,6 +715,7 @@ export function resolveConfig(cfg: CoderhelmConfig, opts: { skipValidation?: boo
       // Hosted only: a self-hosted install never gets a Google provider.
       googleSignIn: layout === "split" ? (i.googleSignIn ?? false) : false,
       sandbox: i.sandbox ?? true,
+      machines: i.machines ?? false,
       logAnalyzer: i.logAnalyzer ?? true,
       // Optional email is opt-in on a self-hosted install, on as before for
       // the hosted deployment (split layout).
@@ -744,6 +755,7 @@ export function resolveConfig(cfg: CoderhelmConfig, opts: { skipValidation?: boo
       : null,
     dataBucketName: `${prefix}-data${suffix}`,
     sandboxBucketName: `${prefix}-sandbox${suffix}`,
+    environmentsBucketName: `${prefix}-envs${suffix}`,
     logBucketName: `${prefix}-logs${suffix}`,
     cognitoDomainPrefix: `${prefix}${suffix}`,
   };

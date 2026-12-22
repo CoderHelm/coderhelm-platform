@@ -380,6 +380,22 @@ pub async fn policy(
         .unwrap_or_default())
 }
 
+static MACHINES: std::sync::OnceLock<Box<dyn crate::machine::Machines>> =
+    std::sync::OnceLock::new();
+
+/// Said once at start: what starts machines on this install, if it can.
+pub fn set_machines(aws: Option<crate::machine::aws::Aws>) {
+    if let Some(aws) = aws {
+        let _ = MACHINES.set(Box::new(aws));
+    }
+}
+
+/// The cloud machines this install can start. None turns takeover off:
+/// nobody is offered one, and one already asked for is given back.
+pub fn machines() -> Option<&'static dyn crate::machine::Machines> {
+    MACHINES.get().map(|m| m.as_ref())
+}
+
 /// A request to `port` of a held machine. The token goes in a header and
 /// never into the address, which errors and logs carry.
 pub fn request(

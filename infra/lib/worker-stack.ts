@@ -20,6 +20,7 @@ import { grantOwnAccountRead } from "./own-account-read";
 import * as path from "path";
 import { relaySendStatement } from "./mail-relay";
 import { logAccessTo } from "./storage-stack";
+import { machineImages, useMachines } from "./machines";
 import { serviceEnvironment, modelPolicyStatements, publicUrlReadStatement, reachStatements, REACH_PREFIX_ENV, weeklySummaryScheduled } from "./service-env";
 
 interface WorkerStackProps extends cdk.StackProps {
@@ -408,6 +409,22 @@ export class WorkerStack extends cdk.Stack {
       // Into the storage stack's log bucket (this stack depends on it: app.ts).
       logAccessTo(sandboxBucket, cfg, "sandbox");
 
+      // What a team's cloud environments were prepared to: one archive per
+      // repository and list, under that team's own folder. A build only ever
+      // has a link to its own team's (the worker signs it); the sandbox's
+      // role has no grant here either. One a repository still uses after 30
+      // days is built again by its next run.
+      const environmentsBucket = new s3.Bucket(this, "EnvironmentsBucket", {
+        bucketName: cfg.environmentsBucketName,
+        encryption: s3.BucketEncryption.S3_MANAGED,
+        blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+        enforceSSL: true,
+        removalPolicy: cdk.RemovalPolicy.DESTROY,
+        autoDeleteObjects: true,
+        lifecycleRules: [{ expiration: cdk.Duration.days(30), abortIncompleteMultipartUploadAfter: cdk.Duration.days(1) }],
+      });
+      logAccessTo(environmentsBucket, cfg, "environments");
+
       const sandboxProject = new codebuild.Project(this, "SandboxProject", {
         projectName: `${prefix}-sandbox`,
         timeout: cdk.Duration.minutes(15),
@@ -569,6 +586,12 @@ export class WorkerStack extends cdk.Stack {
       sandboxBucket.grantReadWrite(this.workerFunction);
       this.workerFunction.addToRolePolicy(
         new iam.PolicyStatement({
+          actions: ["s3:GetObject", "s3:PutObject"],
+          resources: [environmentsBucket.arnForObjects("env/*")],
+        })
+      );
+      this.workerFunction.addToRolePolicy(
+        new iam.PolicyStatement({
           actions: [
             "codebuild:StartBuild",
             "codebuild:BatchGetBuilds",
@@ -583,10 +606,18 @@ export class WorkerStack extends cdk.Stack {
         sandboxBucket.bucketName
       );
       this.workerFunction.addEnvironment(
+        "ENVIRONMENTS_BUCKET_NAME",
+        environmentsBucket.bucketName
+      );
+      this.workerFunction.addEnvironment(
         "SANDBOX_PROJECT_NAME",
         sandboxProject.projectName
       );
     }
+
+    // --- Cloud machines, off unless the config turns them on ---
+    machineImages(this, props.cfg);
+    useMachines(this.workerFunction, props.cfg, { runs: true });
 
     // --- Stuck Run Cleanup Lambda (Python) ---
     const cleanupLogGroup = new logs.LogGroup(this, "CleanupLogGroup", {

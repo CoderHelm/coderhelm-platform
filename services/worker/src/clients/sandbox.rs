@@ -22,6 +22,8 @@ use tracing::{info, warn};
 use aws_sdk_codebuild::types::{EnvironmentVariable, EnvironmentVariableType, StatusType};
 use aws_sdk_s3::presigning::PresigningConfig;
 
+pub mod cloud;
+
 const MARKER_END: &str = "CODERHELM_CHECKS_END exit=";
 /// What a codegen build CodeBuild timed out reports: a tooling failure.
 pub const CODEGEN_TIMED_OUT: &str = "the sandbox build timed out (CodeBuild TIMED_OUT)";
@@ -799,6 +801,9 @@ pub struct SandboxClient<'a> {
     /// (`common::test_env`): every check build runs inside it, restoring
     /// the cached install or saving the first one.
     test_env: Option<(common::test_env::TestEnv, String)>,
+    /// The environment prepared for the repository (`cloud`): every command
+    /// runs in it, and it replaces `test_env`.
+    cloud: Option<cloud::Cloud>,
     /// The run whose page hears about a check build that was stopped while
     /// it waited, or not run again (`with_run_page`).
     page: Option<RunPage<'a>>,
@@ -1051,7 +1056,11 @@ impl<'a> SandboxClient<'a> {
         ])
     }
 
-    pub fn new(
+    /// The bare parts. Everything outside this module says which it means,
+    /// a repository's own commands ([`Self::for_repo`]) or CoderHelm's own
+    /// program ([`Self::bare`]), so none forgets the network limit or the
+    /// environment.
+    pub(crate) fn new(
         codebuild: &'a aws_sdk_codebuild::Client,
         s3: &'a aws_sdk_s3::Client,
         logs: &'a aws_sdk_cloudwatchlogs::Client,
@@ -1068,6 +1077,7 @@ impl<'a> SandboxClient<'a> {
             generator_hosts: Vec::new(),
             generator_cmds: Vec::new(),
             test_env: None,
+            cloud: None,
             page: None,
         }
     }
@@ -1705,8 +1715,14 @@ impl<'a> SandboxClient<'a> {
         let mut env = vec![
             env_var("SANDBOX_GET_URL", &self.presigned_get(key).await?)?,
             env_var("SANDBOX_PUT_URL", &self.presigned_put(out_key).await?)?,
-            env_var("CODEGEN_CMD", codegen_cmd)?,
         ];
+        match self.in_cloud(codegen_cmd).await? {
+            Some((cmd, vars)) => {
+                env.push(env_var("CODEGEN_CMD", &cmd)?);
+                env.extend(vars);
+            }
+            None => env.push(env_var("CODEGEN_CMD", codegen_cmd)?),
+        }
         env.extend(self.egress_env(None)?);
         if let Some(v) = node_version {
             env.push(env_var("NODE_VERSION", v)?);
@@ -1724,6 +1740,7 @@ impl<'a> SandboxClient<'a> {
             .codebuild
             .start_build()
             .project_name(self.project)
+            .set_compute_type_override(self.cloud_compute())
             .set_environment_variables_override(Some(env))
             .send()
             .await
@@ -1835,7 +1852,13 @@ impl<'a> SandboxClient<'a> {
         node_version: Option<&str>,
         terraform_version: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let (cmd, cache) = self.in_test_env(checks_cmd).await?;
+        let (cmd, cache) = match self.in_cloud(checks_cmd).await? {
+            Some(in_cloud) => in_cloud,
+            None => {
+                let (cmd, cache) = self.in_test_env(checks_cmd).await?;
+                (cmd, cache.into_iter().collect())
+            }
+        };
         let mut env = vec![
             env_var("SANDBOX_GET_URL", &self.presigned_get(key).await?)?,
             env_var("CHECKS_CMD", &cmd)?,
@@ -1869,6 +1892,7 @@ impl<'a> SandboxClient<'a> {
             .codebuild
             .start_build()
             .project_name(self.project)
+            .set_compute_type_override(self.cloud_compute())
             .set_environment_variables_override(Some(env))
             .send()
             .await
@@ -2047,7 +2071,10 @@ impl<'a> SandboxClient<'a> {
             ));
         }
         let full = self.fetch_log(group, stream).await?;
-        Ok(outcome_from_log(&full, status_str, phases))
+        Ok(cloud::said(
+            outcome_from_log(&full, status_str, phases),
+            &full,
+        ))
     }
 
     /// The checks on the tree `tree` with `checks_cmd`, reusing what an
@@ -2505,7 +2532,8 @@ impl CodegenSource for SandboxClient<'_> {
     }
 
     async fn build_log(&self, group: &str, stream: &str) -> String {
-        self.fetch_log(group, stream).await.unwrap_or_default()
+        // The environment's own report lines aren't the generator's output.
+        common::cloud_env::without_events(&self.fetch_log(group, stream).await.unwrap_or_default())
     }
 }
 
