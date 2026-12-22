@@ -822,7 +822,7 @@ pub struct CareAnswer {
     /// the pull request (`red`) and on the base branch too (`red_on_base`),
     /// what it needs from a person (`needs`), what it tried, and why a fix
     /// that is written isn't pushed yet (`unpushed`).
-    #[schema(value_type = Option<Object>, example = json!({
+    #[schema(value_type = Option<std::collections::HashMap<String, serde_json::Value>>, example = json!({
         "state": "on",
         "status": "Fixing the failing checks",
         "run_id": "01JF8Z3K",
