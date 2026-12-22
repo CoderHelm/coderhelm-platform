@@ -1910,8 +1910,23 @@ pub fn digest_params(
     m.as_object().cloned().unwrap_or_default()
 }
 
-/// The digest is due: on, its hour passed in the team's zone, not sent on
-/// that local date yet.
+/// How many hours after its hour a voyage's email may still go. A voyage
+/// started in the afternoon has its first one the next morning, never at
+/// once.
+const MAIL_WINDOW_HOURS: u32 = 2;
+
+fn in_mail_window(at: u8, hour: u32) -> bool {
+    (at as u32..at as u32 + MAIL_WINDOW_HOURS).contains(&hour)
+}
+
+/// Whether today's digest is worth an email: something waits on a person,
+/// or is stuck. Progress is on the voyage's page and in the weekly summary.
+pub fn worth_a_digest(needs: &[NeedsYou], top: &[ItemStuck]) -> bool {
+    !needs.is_empty() || !top.is_empty()
+}
+
+/// The digest is due: on, just after its hour in the team's zone, not sent
+/// on that local date yet.
 pub fn digest_due(hour: Option<u8>, tz: &str, last_sent: &str, now: i64) -> bool {
     let Some(h) = hour else { return false };
     let Some(d) = DateTime::<Utc>::from_timestamp(now, 0) else {
@@ -1924,7 +1939,7 @@ pub fn digest_due(hour: Option<u8>, tz: &str, last_sent: &str, now: i64) -> bool
         }
         Err(_) => (d.format("%Y-%m-%d").to_string(), chrono::Timelike::hour(&d)),
     };
-    hr >= h as u32 && last_sent != date
+    in_mail_window(h, hr) && last_sent != date
 }
 
 /// Who gets the daily digest: `digest_to`, else the owner.
@@ -2006,8 +2021,8 @@ pub fn weekly_lines(v: &Voyage, needs: &[NeedsYou]) -> Vec<String> {
     out
 }
 
-/// The weekly summary is due: on, a Monday in the team's zone, the digest
-/// hour passed (9 when the daily digest is off), and not sent this week.
+/// The weekly summary is due: on, a Monday in the team's zone, just after
+/// the digest hour (9 when the daily digest is off), and not sent this week.
 /// Returns the week's key ("2026-W51") to mark it sent.
 pub fn weekly_due(v: &Voyage, tz: &str, last_week: &str, now: i64) -> Option<String> {
     if !v.settings.weekly {
@@ -2022,8 +2037,8 @@ pub fn weekly_due(v: &Voyage, tz: &str, last_week: &str, now: i64) -> Option<Str
         Err(_) => (d.weekday(), chrono::Timelike::hour(&d), d.iso_week()),
     };
     let key = format!("{}-W{:02}", week.year(), week.week());
-    (wd == Weekday::Mon && hr >= v.settings.digest_hour.unwrap_or(9) as u32 && last_week != key)
-        .then_some(key)
+    let at = v.settings.digest_hour.unwrap_or(9);
+    (wd == Weekday::Mon && in_mail_window(at, hr) && last_week != key).then_some(key)
 }
 
 /// The weekly summary's parameters for the `voyage_weekly` template: the
