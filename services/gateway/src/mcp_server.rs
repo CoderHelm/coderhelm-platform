@@ -81,6 +81,7 @@ pub const READ_HANDLERS: &[&str] = &[
     "learning::get_outcome_lessons",
     "local_runs::dash::run_on",
     "pr_care::get_care",
+    "approval_risk::get_risk",
 ];
 
 /// The routes the acting tools call, reached with `runs:write`.
@@ -606,6 +607,19 @@ pub const TOOLS: &[Tool] = &[
         description: "What CoderHelm is doing on a pull request it keeps ready: the checks red because of it, the ones red on the base branch too, what it needs from a person and what it tried.",
         write: false,
         handlers: &["pr_care::get_care"],
+        schema: || {
+            obj(
+                json!({ "pr_url": { "type": "string", "description": "The pull request's URL, or owner/name#number." } }),
+                &["pr_url"],
+            )
+        },
+    },
+    Tool {
+        name: "get_pr_risk",
+        title: "Read a pull request's risk",
+        description: "How risky a pull request is at its exact commit (low, medium or high) with the reasons, whether the repository's policy would let it be approved without a person and what stands in the way, and what people decided. It can't approve anything.",
+        write: false,
+        handlers: &["approval_risk::get_risk"],
         schema: || {
             obj(
                 json!({ "pr_url": { "type": "string", "description": "The pull request's URL, or owner/name#number." } }),
@@ -2440,6 +2454,26 @@ async fn get_pr_care(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
     pr_care_answer(&repo, number, r)
 }
 
+async fn get_pr_risk(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
+    let (repo, number) = pr_arg(args)?;
+    let r = call(
+        api,
+        c,
+        Method::GET,
+        &format!("/api/prs/risk?repo={}&number={number}", q(&repo)),
+        None,
+    )
+    .await
+    .map_err(from_call)?;
+    Ok(json!({
+        "pull_request": format!("https://github.com/{repo}/pull/{number}"),
+        "state": r["state"],
+        "mode": r["mode"],
+        "rating": r["rating"],
+        "url": link(&format!("/reviewer/pr?repo={repo}&pr={number}")),
+    }))
+}
+
 // ── Navigator and For you ──────────────────────────────────────────────
 
 fn course_params(args: &Value) -> String {
@@ -3183,6 +3217,7 @@ pub(crate) async fn run_tool(api: &McpApi, c: &McpCaller, name: &str, args: &Val
         "keep_pr_ready" => set_pr_care(api, c, args, true).await,
         "stop_keeping_pr" => set_pr_care(api, c, args, false).await,
         "get_pr_care" => get_pr_care(api, c, args).await,
+        "get_pr_risk" => get_pr_risk(api, c, args).await,
         "navigator_overview" => navigator_overview(api, c, args).await,
         "navigator_item" => navigator_item(api, c, args).await,
         "navigator_stuck" => course_part(api, c, args, "stuck").await,
@@ -4336,6 +4371,7 @@ mod tests {
                     | "data_query"
                     | "run_on"
                     | "get_pr_care"
+                    | "get_pr_risk"
             );
             assert_eq!(read_only, want, "{name}");
             assert_eq!(t["annotations"]["destructiveHint"], false, "{name}");

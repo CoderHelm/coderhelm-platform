@@ -1429,6 +1429,7 @@ pub mod app_map;
 pub mod app_map_flows;
 /// The app map's journeys, traced through the code by the light model with read-only tools.
 pub mod app_map_trace;
+pub mod approval_risk;
 pub mod await_merge;
 pub mod aws_access;
 pub mod aws_permissions;

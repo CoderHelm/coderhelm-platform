@@ -94,6 +94,9 @@ pub enum WorkerMessage {
     /// Look at a pull request CoderHelm keeps ready and start what it needs
     /// next (`crate::pr_care`).
     PrCare(PrCareMessage),
+    /// Rate a pull request at its commit, and approve it where the team's
+    /// policy and setting say so (`crate::approval_risk`).
+    ApprovalRisk(PrCareMessage),
     /// A person asked, from For you, for CoderHelm's revert pull request of
     /// a merge that turned the default branch red or failed a deploy
     /// (`worker::passes::foryou_revert`). Never merged by CoderHelm.
@@ -606,7 +609,8 @@ impl WorkerMessage {
             | WorkerMessage::ReviewTidy(_)
             | WorkerMessage::CustomerGuard(_)
             | WorkerMessage::StalePrsPreview(_)
-            | WorkerMessage::PrCare(_) => f::REVIEW,
+            | WorkerMessage::PrCare(_)
+            | WorkerMessage::ApprovalRisk(_) => f::REVIEW,
             WorkerMessage::ForYouRevert(_) => f::RUN,
             WorkerMessage::SecurityEvent(_) => f::SECURITY,
             WorkerMessage::SkillSync(_) => f::SKILL_SYNC,
@@ -720,6 +724,7 @@ impl WorkerMessage {
             | WorkerMessage::CustomerGuard(_)
             | WorkerMessage::StalePrsPreview(_)
             | WorkerMessage::PrCare(_)
+            | WorkerMessage::ApprovalRisk(_)
             | WorkerMessage::ForYouRevert(_)
             | WorkerMessage::SetupAnalyze(_)
             | WorkerMessage::SecurityEvent(_)
@@ -929,7 +934,7 @@ pub struct StalePrsPreviewMessage {
     pub activity: String,
 }
 
-/// One look at a kept pull request (`crate::pr_care`).
+/// One look at a pull request (`crate::pr_care`, `crate::approval_risk`).
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct PrCareMessage {
     pub team_id: String,

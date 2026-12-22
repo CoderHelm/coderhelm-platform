@@ -38,9 +38,9 @@ type Item = HashMap<String, AttributeValue>;
 type ApiError = (StatusCode, Json<Value>);
 
 pub const ROLE_PREFIX: &str = "CUSTOM_ROLE#";
-pub const AUDIT_PREFIX: &str = "ROLE_AUDIT#";
+pub const AUDIT_PREFIX: &str = common::audit_row::PREFIX;
 /// How long an entry stays in the log of role changes.
-pub const AUDIT_DAYS: i64 = 365;
+pub const AUDIT_DAYS: i64 = common::audit_row::DAYS;
 pub const MAX_ROLES: usize = 30;
 pub const MAX_NAME: usize = 40;
 pub const MAX_DESCRIPTION: usize = 300;
@@ -436,28 +436,15 @@ pub fn audit_item(
     claims: &Claims,
     e: AuditEntry<'_>,
 ) -> std::collections::HashMap<String, AttributeValue> {
-    let now = chrono::Utc::now();
-    let at = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let ttl = (now + chrono::Duration::days(AUDIT_DAYS)).timestamp();
-    std::collections::HashMap::from([
-        ("pk".to_string(), attr_s(&claims.team_id)),
-        (
-            "sk".to_string(),
-            attr_s(&format!("{AUDIT_PREFIX}{at}#{}", ulid::Ulid::new())),
-        ),
-        ("record_type".to_string(), attr_s("role_audit")),
-        ("at".to_string(), attr_s(&at)),
-        ("actor".to_string(), attr_s(&claims.display_name())),
-        ("actor_id".to_string(), attr_s(&claims.sub)),
-        ("action".to_string(), attr_s(e.action)),
-        ("role_id".to_string(), attr_s(e.role_id)),
-        ("role_name".to_string(), attr_s(e.role_name)),
-        (
-            "detail".to_string(),
-            attr_s(common::truncate_str(&e.detail, 1000)),
-        ),
-        ("ttl".to_string(), AttributeValue::N(ttl.to_string())),
-    ])
+    common::audit_row::item(&common::audit_row::Row {
+        team_id: &claims.team_id,
+        actor: &claims.display_name(),
+        actor_id: &claims.sub,
+        action: e.action,
+        role_id: e.role_id,
+        role_name: e.role_name,
+        detail: &e.detail,
+    })
 }
 
 /// The labels of capability keys, for a log line.
