@@ -411,6 +411,16 @@ async fn saved(state: &AppState, team: &str, key: &str) -> Option<Saved> {
 
 // ── Routes ──────────────────────────────────────────────────────────────────
 
+/// Each listed run's `place` (`RunPlace`), null when it isn't known.
+pub(crate) fn say_places(
+    runs: &mut Value,
+    places: &std::collections::BTreeMap<String, runner_api::machines::RunPlace>,
+) {
+    for r in runs.as_array_mut().into_iter().flatten() {
+        r["place"] = json!(r["run_id"].as_str().and_then(|id| places.get(id)));
+    }
+}
+
 /// GET /api/tickets/:key: the ticket's details. Reads only.
 pub async fn details(
     State(state): State<Arc<AppState>>,
@@ -429,7 +439,10 @@ pub async fn details(
         ));
     }
     let approach = ta::view(kept.as_ref(), &read.basis(), now());
-    Ok(Json(details_json(&read, approach)))
+    let mut out = details_json(&read, approach);
+    let places = super::run_places::places(&state, &claims, read.runs.iter().take(MAX_RUNS)).await;
+    say_places(&mut out["runs"], &places);
+    Ok(Json(out))
 }
 
 /// GET /api/tickets/:key/approach: the saved approach, never made here.

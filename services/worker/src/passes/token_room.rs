@@ -56,11 +56,7 @@ fn n(item: &Item, k: &str) -> u64 {
 
 /// The kind a run's estimate is read by: its ticket source.
 pub fn kind_of(source: &TicketSource) -> &'static str {
-    match source {
-        TicketSource::Github => "github",
-        TicketSource::Jira => "jira",
-        TicketSource::Alert => "alert",
-    }
+    source.as_str()
 }
 
 /// What a run used so far, from its record.

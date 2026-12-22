@@ -419,21 +419,18 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "start_run",
         title: "Start a run",
-        description: "Starts CoderHelm on a piece of work. Give either a ticket (a GitHub issue URL such as https://github.com/acme/web/issues/42, or a Jira key such as WEB-42 that CoderHelm has seen before), or a task in plain words with the repository (owner/name) it is for. CoderHelm opens a pull request when it is done.",
+        description: "Starts CoderHelm on a piece of work. Give either a ticket (a GitHub issue URL such as https://github.com/acme/web/issues/42, or a Jira key such as WEB-42 that CoderHelm has seen before), or a task in plain words, with the repository (owner/name) when you know it. Answers with the run's id and link. A ticket that already has a run working, or a pull request open, answers with that run. When no repository is given and the task doesn't make it plain, nothing starts and the answer names the ones to pick from: ask the person. CoderHelm opens a pull request when it is done.",
         write: true,
-        handlers: &[
-            "run_start::start_run",
-            "plans::create_plan",
-            "plans::approve_all_and_execute",
-        ],
+        handlers: &["run_start::start_run"],
         schema: || {
             obj(
                 json!({
                     "ticket": { "type": "string", "description": "A GitHub issue URL, owner/name#number, or a Jira key." },
-                    "task": { "type": "string", "description": "What to do, in plain words. Needs repo." },
-                    "repo": { "type": "string", "description": "The repository for task, owner/name." },
+                    "task": { "type": "string", "description": "What to do, in plain words." },
+                    "repo": { "type": "string", "description": "The repository for task, owner/name. Leave out to let CoderHelm choose." },
                     "title": { "type": "string", "description": "A short title for task. Default: its first line." },
-                    "where": { "type": "string", "description": "For a ticket: cloud, or machine:<id> (a team machine from where_work_runs; admins, or the machine's owner, and only where its owner allows that kind of team work). Leave out for the team's Where work runs." }
+                    "plan_first": { "type": "boolean", "description": "For a task: write the plan and wait for the person's yes before any code." },
+                    "where": { "type": "string", "description": "cloud, or machine:<id> (a team machine from where_work_runs; admins, or the machine's owner, and only where its owner allows that kind of team work). Leave out for the team's Where work runs." }
                 }),
                 &[],
             )
@@ -1926,68 +1923,39 @@ async fn get_run(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
 }
 
 async fn start_run(api: &McpApi, c: &McpCaller, args: &Value) -> ToolResult {
-    if let Some(ticket) = arg(args, "ticket") {
-        let r = call(
-            api,
-            c,
-            Method::POST,
-            "/api/runs/start",
-            Some(match arg(args, "where") {
-                Some(w) => json!({ "ticket": ticket, "where": w }),
-                None => json!({ "ticket": ticket }),
-            }),
-        )
-        .await
-        .map_err(from_call)?;
-        return Ok(json!({
-            "status": r["status"],
-            "ticket": r["ticket_id"],
-            "message": r["message"],
-            "runs": link(&format!("/runs?q={}", q(r["ticket_id"].as_str().unwrap_or("")))),
-        }));
+    let (ticket, task) = (arg(args, "ticket"), arg(args, "task"));
+    if ticket.is_none() && task.is_none() {
+        return Err("Give a ticket, or a task in plain words.".into());
     }
-    let task = arg(args, "task").ok_or("Give a ticket, or a task with its repo.")?;
-    let repo = arg(args, "repo").ok_or("Give the repository for the task, owner/name.")?;
-    if !valid_repo(repo) {
+    let repo = arg(args, "repo").unwrap_or("");
+    if !repo.is_empty() && !valid_repo(repo) {
         return Err("repo must be owner/name.".into());
     }
-    let title: String = arg(args, "title")
-        .unwrap_or_else(|| task.lines().next().unwrap_or(task))
-        .chars()
-        .take(200)
-        .collect();
-    let plan = call(
+    // A ticket is the more exact of the two when both are given.
+    let task = if ticket.is_some() { None } else { task };
+    let r = call(
         api,
         c,
         Method::POST,
-        "/api/plans",
+        "/api/runs/start",
         Some(json!({
-            "title": title,
-            "description": task,
+            "ticket": ticket.unwrap_or(""),
+            "task": task.unwrap_or(""),
             "repo": repo,
-            "tasks": [{ "title": title, "description": task, "repo": repo }],
+            "title": arg(args, "title").unwrap_or(""),
+            "plan_first": args["plan_first"].as_bool().unwrap_or(false),
+            "where": arg(args, "where").unwrap_or(""),
         })),
     )
     .await
     .map_err(from_call)?;
-    let plan_id = plan["plan_id"].as_str().unwrap_or("").to_string();
-    if plan_id.is_empty() {
-        return Err("CoderHelm couldn't make the plan for this task.".into());
-    }
-    call(
-        api,
-        c,
-        Method::POST,
-        &format!("/api/plans/{}/approve-and-execute", q(&plan_id)),
-        None,
-    )
-    .await
-    .map_err(|e| format!("The plan was made but didn't start: {}", e.message))?;
     Ok(json!({
-        "status": "queued",
-        "plan_id": plan_id,
-        "message": "CoderHelm opened an issue for the task and queued a run on it. It shows in list_runs within a minute.",
-        "plan": link(&format!("/plans/detail?id={}", q(&plan_id))),
+        "status": r["status"],
+        "run_id": r["run_id"],
+        "ticket": r["ticket_id"],
+        "repo": r["repo"],
+        "message": r["message"],
+        "url": r["url"],
     }))
 }
 

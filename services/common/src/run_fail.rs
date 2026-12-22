@@ -106,6 +106,9 @@ pub struct RunFailure<'a> {
     /// says what to do first and then Retry on the run page
     /// (`run_wake::for_alert`).
     pub alert: bool,
+    /// The run is a task's (`start_work`): no ticket either, so a wait is
+    /// answered on the run page.
+    pub task: bool,
 }
 
 /// The status-index sort key of a failed run.
@@ -178,6 +181,8 @@ pub fn update(run_id: &str, f: &RunFailure<'_>, now: &str) -> Update {
     let action_of = |needs: &rr::NeedsYou| {
         if f.alert {
             crate::run_wake::for_alert(&needs.action)
+        } else if f.task {
+            crate::run_wake::without_ticket(&crate::messages::TicketSource::Task, &needs.action)
         } else {
             needs.action.clone()
         }

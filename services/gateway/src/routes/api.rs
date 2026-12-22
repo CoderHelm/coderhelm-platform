@@ -751,6 +751,11 @@ pub struct RunsQuery {
     /// `github`, `coderhelm`, `alert`, `plan`, `dashboard`, `chat`.
     #[param(example = "coderhelm,alert")]
     started_by: Option<String>,
+    /// Where the run runs: `local` (people's machines) or `cloud`, as each
+    /// run's `place` says it.
+    #[param(rename = "where", example = "local")]
+    #[serde(rename = "where")]
+    place: Option<String>,
 }
 
 /// One run in a list.
@@ -809,6 +814,9 @@ pub struct RunSummary {
     /// resumes by itself (`resumes_at`), so show it as paused, never as
     /// waiting for an answer. Null for every other run.
     pub pause: Option<RunPause>,
+    /// Where it runs: a person's machine or CoderHelm's cloud. Null while
+    /// that isn't decided, and for an old run it isn't known of.
+    pub place: Option<runner_api::machines::RunPlace>,
 }
 
 /// A page of runs.
@@ -823,6 +831,9 @@ pub struct RunsPage {
     /// How many runs were read to fill this page (searches and filters skip some).
     #[schema(example = 50)]
     pub scanned: usize,
+    /// What the team has at work now, by where it runs, whatever the search
+    /// and filters. On the first page only, and null when it couldn't be read.
+    pub running: Option<common::local_runs::place::RunningNow>,
 }
 
 /// GET /api/runs — list runs for the team (from runs table).
@@ -858,57 +869,26 @@ pub async fn list_runs(
         params.source.as_deref(),
     )
     .with_repo(params.repo.as_deref())
-    .with_started_by(params.started_by.as_deref());
-    let mut start = params.cursor.as_deref().filter(|c| c.len() <= 64).map(|c| {
-        std::collections::HashMap::from([
-            ("team_id".to_string(), attr_s(&claims.team_id)),
-            ("run_id".to_string(), attr_s(c)),
-        ])
-    });
-    let mut matched: Vec<run_search::Item> = Vec::new();
-    let mut read = 0;
-    let mut next: Option<String> = None;
-    let p = common::dynamo_projection::Projection::of(run_search::LIST_ATTRS.iter().copied());
-    loop {
-        let budget = run_search::SCAN_BUDGET - read;
-        let result = state
-            .dynamo
-            .query()
-            .table_name(&state.config.runs_table_name)
-            .key_condition_expression("team_id = :tid")
-            .expression_attribute_values(":tid", attr_s(&claims.team_id))
-            .projection_expression(&p.expression)
-            .set_expression_attribute_names(Some(p.names.clone()))
-            .scan_index_forward(false) // newest first (ULID sorts lexicographically)
-            .limit(budget.min(200) as i32)
-            .set_exclusive_start_key(start.take())
-            .send()
-            .await
-            .map_err(|e| {
-                error!("Failed to query runs: {e}");
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?;
-        let items = result.items();
-        let (found, n) = run_search::take_matches(items, &filter, want - matched.len(), budget);
-        read += n;
-        matched.extend(found.into_iter().cloned());
-        let last_read = n.checked_sub(1).and_then(|i| item_s(&items[i], "run_id"));
-        if n < items.len() {
-            // Stopped inside this page: carry on after the last run read.
-            next = last_read.map(str::to_string);
-            break;
-        }
-        match result.last_evaluated_key().filter(|k| !k.is_empty()) {
-            Some(key) if matched.len() < want && read < run_search::SCAN_BUDGET => {
-                start = Some(key.clone())
+    .with_started_by(params.started_by.as_deref())
+    .with_place(params.place.as_deref());
+    let who = super::run_places::Who::of(&claims);
+    // Read beside the list, not after it: the machines, and on the first
+    // page what is at work now.
+    let first = params.cursor.is_none();
+    let beside = async {
+        tokio::join!(who.devices(&state), async {
+            if first {
+                super::run_places::at_work(&state, &claims.team_id).await
+            } else {
+                None
             }
-            Some(_) => {
-                next = last_read.map(str::to_string);
-                break;
-            }
-            None => break,
-        }
-    }
+        })
+    };
+    let ((devices, at_work), page) = tokio::join!(
+        beside,
+        matching_runs(&state, &claims.team_id, &params, &filter, want)
+    );
+    let (matched, read, next) = page?;
 
     let str_of =
         |item: &run_search::Item, k: &str| item.get(k).and_then(|v| v.as_s().ok()).cloned();
@@ -940,6 +920,7 @@ pub async fn list_runs(
             current_pass: str_of(item, "current_pass"),
             created_at: str_of(item, "created_at"),
             pause: pause_of(item),
+            place: common::local_runs::place::Placed::of_item(item).map(|p| who.sees(&p, &devices)),
         })
         .collect();
 
@@ -947,7 +928,70 @@ pub async fn list_runs(
         runs,
         next,
         scanned: read,
+        running: at_work.map(|p| who.running(&p, &devices)),
     }))
+}
+
+/// The team's runs that pass `filter`, newest first, up to `want`: with how
+/// many were read, and where to read on.
+async fn matching_runs(
+    state: &AppState,
+    team_id: &str,
+    params: &RunsQuery,
+    filter: &run_search::RunFilter,
+    want: usize,
+) -> Result<(Vec<run_search::Item>, usize, Option<String>), StatusCode> {
+    let mut start = params.cursor.as_deref().filter(|c| c.len() <= 64).map(|c| {
+        std::collections::HashMap::from([
+            ("team_id".to_string(), attr_s(team_id)),
+            ("run_id".to_string(), attr_s(c)),
+        ])
+    });
+    let mut matched: Vec<run_search::Item> = Vec::new();
+    let mut read = 0;
+    let mut next: Option<String> = None;
+    let p = common::dynamo_projection::Projection::of(run_search::LIST_ATTRS.iter().copied());
+    loop {
+        let budget = run_search::SCAN_BUDGET - read;
+        let result = state
+            .dynamo
+            .query()
+            .table_name(&state.config.runs_table_name)
+            .key_condition_expression("team_id = :tid")
+            .expression_attribute_values(":tid", attr_s(team_id))
+            .projection_expression(&p.expression)
+            .set_expression_attribute_names(Some(p.names.clone()))
+            .scan_index_forward(false) // newest first (ULID sorts lexicographically)
+            .limit(budget.min(200) as i32)
+            .set_exclusive_start_key(start.take())
+            .send()
+            .await
+            .map_err(|e| {
+                error!("Failed to query runs: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+        let items = result.items();
+        let (found, n) = run_search::take_matches(items, filter, want - matched.len(), budget);
+        read += n;
+        matched.extend(found.into_iter().cloned());
+        let last_read = n.checked_sub(1).and_then(|i| item_s(&items[i], "run_id"));
+        if n < items.len() {
+            // Stopped inside this page: carry on after the last run read.
+            next = last_read.map(str::to_string);
+            break;
+        }
+        match result.last_evaluated_key().filter(|k| !k.is_empty()) {
+            Some(key) if matched.len() < want && read < run_search::SCAN_BUDGET => {
+                start = Some(key.clone())
+            }
+            Some(_) => {
+                next = last_read.map(str::to_string);
+                break;
+            }
+            None => break,
+        }
+    }
+    Ok((matched, read, next))
 }
 
 /// One step a run went through.
@@ -2086,6 +2130,15 @@ pub struct RunAnswer {
     pub answered_at: String,
 }
 
+/// `?watching=true`: the run's page is in front of the signed-in person, so
+/// no notification about the run is sent to them
+/// (`common::local_runs::seen`).
+#[derive(serde::Deserialize, Default)]
+pub struct Watching {
+    #[serde(default)]
+    pub watching: bool,
+}
+
 /// GET /api/runs/:run_id — get single run detail (from runs table).
 #[utoipa::path(
     get,
@@ -2107,6 +2160,7 @@ pub async fn get_run(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
     axum::extract::Path(run_id): axum::extract::Path<String>,
+    axum::extract::Query(page): axum::extract::Query<Watching>,
 ) -> Result<Json<Run>, StatusCode> {
     let result = state
         .dynamo
@@ -2122,6 +2176,19 @@ pub async fn get_run(
         })?;
 
     let item = result.item().ok_or(StatusCode::NOT_FOUND)?;
+    if page.watching && claims.api_key.is_none() {
+        if let Err(e) = common::local_runs::seen::mark(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            &claims.team_id,
+            &run_id,
+            &claims.sub,
+        )
+        .await
+        {
+            warn!(run_id, error = %e, "Who has the run's page open wasn't kept");
+        }
+    }
 
     // Fallback: if run-level tokens are 0/missing, sum from per-pass traces
     let tokens_in = item
@@ -3164,11 +3231,7 @@ pub(crate) async fn retry_message_as(
         .and_then(|v| v.as_s().ok())
         .map(|s| s.as_str())
         .unwrap_or("github");
-    let source = match ticket_source {
-        "jira" => TicketSource::Jira,
-        "alert" => TicketSource::Alert,
-        _ => TicketSource::Github,
-    };
+    let source = TicketSource::parse(ticket_source);
 
     let ticket_id = item
         .get("ticket_id")
@@ -3186,7 +3249,7 @@ pub(crate) async fn retry_message_as(
     };
 
     // For Jira, restore the ticket body from the run record (GitHub re-fetches from API)
-    let body = if matches!(source, TicketSource::Jira | TicketSource::Alert) {
+    let body = if source.keeps_body() {
         item.get("ticket_body")
             .and_then(|v| v.as_s().ok())
             .map(|s| s.to_string())
@@ -3227,6 +3290,7 @@ pub(crate) async fn retry_message_as(
         merged_note: super::trigger_gate::retry_note(item),
         attempt: None,
         voyage_item: common::voyage_run::voyage_item_of(item),
+        origin: common::start_work::origin_of(item),
         ..Default::default()
     };
     // The run routes as the one it follows did: its assignee, an unsettled
@@ -3555,11 +3619,7 @@ pub async fn reset_and_rerun(
         .and_then(|v| v.as_s().ok())
         .map(|s| s.as_str())
         .unwrap_or("github");
-    let source = match ticket_source {
-        "jira" => TicketSource::Jira,
-        "alert" => TicketSource::Alert,
-        _ => TicketSource::Github,
-    };
+    let source = TicketSource::parse(ticket_source);
     let ticket_id = item
         .get("ticket_id")
         .and_then(|v| v.as_s().ok())
@@ -3578,7 +3638,7 @@ pub async fn reset_and_rerun(
     } else {
         (parts[0].to_string(), parts[1].to_string())
     };
-    let body = if matches!(source, TicketSource::Jira | TicketSource::Alert) {
+    let body = if source.keeps_body() {
         item.get("ticket_body")
             .and_then(|v| v.as_s().ok())
             .map(|s| s.to_string())
@@ -3616,6 +3676,7 @@ pub async fn reset_and_rerun(
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default(),
         voyage_item: common::voyage_run::voyage_item_of(item),
+        origin: common::start_work::origin_of(item),
         ..Default::default()
     };
     // Start over routes as the run it replaces: without its assignee the

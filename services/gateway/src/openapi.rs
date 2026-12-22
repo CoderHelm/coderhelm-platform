@@ -78,6 +78,7 @@ const fn key(method: &'static str, path: &'static str, handler: &'static str) ->
 pub const PUBLIC_ROUTES: &[PublicRoute] = &[
     key("GET", "/api/me", "api::me"),
     key("GET", "/api/runs", "api::list_runs"),
+    key("POST", "/api/runs/start", "run_start::start_run"),
     key("GET", "/api/runs/:run_id", "api::get_run"),
     key("POST", "/api/runs/:run_id/retry", "api::retry_run"),
     key("POST", "/api/runs/:run_id/answer", "run_answer::answer_run"),
@@ -389,6 +390,8 @@ pub struct ErrorBody {
     /// `api_key_owner_left`, `unauthorized`, `forbidden`, `missing_scope`,
     /// `not_available_to_api_keys`, `not_found`, `conflict`,
     /// `payload_too_large`, `rate_limited`, `token_limit_reached`,
+    /// `choose_repo`, `repo_off`, `repo_unknown`, `no_repo_access`,
+    /// `over_limit`, `plan_limit`, `too_many_starts`,
     /// `internal_error`, `unavailable`. New codes may be added.
     #[schema(example = "missing_scope")]
     pub code: String,
@@ -407,8 +410,8 @@ pub fn default_code(status: axum::http::StatusCode) -> &'static str {
         404 => "not_found",
         409 => "conflict",
         413 => "payload_too_large",
-        // The only 429 a public handler answers is the team's monthly token
-        // limit; the per-key rate limit answers before the handler runs.
+        // A public handler's own 429 without a code is the team's monthly
+        // token limit; the per-key rate limit answers before it runs.
         429 => "token_limit_reached",
         502..=504 => "unavailable",
         _ => "internal_error",
@@ -419,7 +422,7 @@ pub fn default_code(status: axum::http::StatusCode) -> &'static str {
 
 const DESCRIPTION: &str =
     "The CoderHelm API lets your own programs start and follow CoderHelm's work: \
-list and inspect runs, retry or cancel them, create and run plans, read the reviewer's reviews, \
+start runs from a task or a ticket, list and inspect them, retry or cancel them, create and run plans, read the reviewer's reviews, \
 check token usage, manage the webhook endpoints CoderHelm sends your team's events to, and see how deliveries went.\n\n\
 Every request is authenticated with a team API key sent as a bearer token. Admins create keys in \
 the dashboard under Settings, API keys. A key holds scopes, never more than the admin who made it, \
@@ -440,6 +443,7 @@ are verified by their signatures.";
     paths(
         crate::routes::api::me,
         crate::routes::api::list_runs,
+        crate::routes::run_start::start_run,
         crate::routes::api::get_run,
         crate::routes::api::retry_run,
         crate::routes::run_answer::answer_run,

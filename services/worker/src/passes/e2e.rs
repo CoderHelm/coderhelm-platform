@@ -2170,6 +2170,7 @@ fn ticket_on(
         // A new run: the one step settles who it is for.
         route_from: None,
         started_by: None,
+        origin: None,
     }
 }
 
@@ -2537,6 +2538,7 @@ pub async fn act(state: &WorkerState, a: TestAction) -> Result<(), Err> {
                 // A new run: the one step settles who it is for.
                 route_from: None,
                 started_by: None,
+                origin: None,
             };
             enqueue(state, crate::models::WorkerMessage::Ticket(ticket)).await?;
             rec.status = "generating".into();

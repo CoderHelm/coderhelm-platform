@@ -10,6 +10,7 @@ pub mod atlassian_link;
 #[cfg(test)]
 mod atlassian_link_flows;
 pub mod auth;
+pub mod auto_tasks;
 pub mod aws_access;
 pub mod banners;
 pub mod billing;
@@ -147,6 +148,7 @@ pub mod run_messages;
 #[cfg(test)]
 mod run_messages_flows;
 pub mod run_outputs;
+pub mod run_places;
 pub mod run_search;
 pub mod run_start;
 pub mod run_trigger;
@@ -167,6 +169,7 @@ pub mod sprint_plan_live;
 pub mod sso_claim;
 pub mod staging_cms;
 pub mod stale_prs;
+pub mod start_work;
 #[cfg(test)]
 mod stream_access;
 pub mod stream_probe;

@@ -149,6 +149,18 @@ pub fn kind(item: &Item) -> TriggerKind {
     if !s(item, "plan_id").is_empty() {
         return TriggerKind::Plan;
     }
+    if source == "task" {
+        // The words came from a person or from a task that starts by itself
+        // (`common::start_work::Origin`), whichever door they used.
+        return match common::start_work::origin_of(item)
+            .map(|o| o.source)
+            .as_deref()
+        {
+            Some("slack" | "teams") => TriggerKind::Chat,
+            Some("schedule" | "event" | "webhook") => TriggerKind::Coderhelm,
+            _ => TriggerKind::Dashboard,
+        };
+    }
     if source == "plugin" {
         return if s(item, "sender").contains('@') {
             TriggerKind::Dashboard
@@ -535,6 +547,33 @@ pub fn trigger(item: &Item, lookups: &Lookups) -> RunTrigger {
             Some(format!("/plans/detail?id={}", q(s(item, "plan_id")))),
             some(s(item, "plan_by")).or(by),
         ),
+        _ if s(item, "ticket_source") == "task" => {
+            let o = common::start_work::origin_of(item).unwrap_or_default();
+            let link = some(&o.link);
+            match o.source.as_str() {
+                "slack" => t("Slack", some(&o.label), link, by),
+                "teams" => t("Teams", some(&o.label), link, by),
+                "api" => t(
+                    "API key",
+                    some(&o.label),
+                    Some("/settings/api-keys".into()),
+                    by,
+                ),
+                "mcp" => t("Connected app", None, None, by),
+                "schedule" | "event" | "webhook" => t(
+                    match o.source.as_str() {
+                        "schedule" => "Automatic task · schedule",
+                        "event" => "Automatic task · event",
+                        _ => "Automatic task · webhook",
+                    },
+                    some(&o.label),
+                    Some(format!("/skills/schedules?task={}", q(&o.auto_task))),
+                    by,
+                ),
+                // A test of a task says which.
+                _ => t("Dashboard", some(&o.label), link, by),
+            }
+        }
         TriggerKind::Coderhelm | TriggerKind::Dashboard if s(item, "ticket_source") == "plugin" => {
             let plugin = some(s(item, "plugin_id"))
                 .or_else(|| ticket.strip_prefix("plugin:").and_then(some));
@@ -661,6 +700,61 @@ mod tests {
 
     fn rec(fields: &[(&str, &str)]) -> Item {
         run(fields)
+    }
+
+    #[test]
+    fn a_task_says_which_door_it_came_through() {
+        let l = Lookups::default();
+        let of = |source: &str, label: &str| {
+            let origin = json_origin(source, label);
+            trigger(
+                &run(&[
+                    ("ticket_source", "task"),
+                    ("ticket_id", "ASK-12"),
+                    ("requester_key", "github:dana-r"),
+                    ("requester_name", "Dana Reyes"),
+                    ("start_origin", &origin),
+                ]),
+                &l,
+            )
+        };
+        let t = |kind, label: &str, r: Option<&str>, url: Option<&str>| RunTrigger {
+            kind,
+            label: label.into(),
+            r#ref: r.map(str::to_string),
+            ref_url: url.map(str::to_string),
+            by: Some("Dana Reyes".into()),
+        };
+        assert_eq!(
+            of("dashboard", ""),
+            t(TriggerKind::Dashboard, "Dashboard", None, None)
+        );
+        assert_eq!(
+            of("api", "Nightly"),
+            t(
+                TriggerKind::Dashboard,
+                "API key",
+                Some("Nightly"),
+                Some("/settings/api-keys")
+            )
+        );
+        assert_eq!(
+            of("slack", "#storefront"),
+            t(TriggerKind::Chat, "Slack", Some("#storefront"), None)
+        );
+        assert_eq!(
+            of("schedule", "Weekly check"),
+            t(
+                TriggerKind::Coderhelm,
+                "Automatic task · schedule",
+                Some("Weekly check"),
+                Some("/skills/schedules?task=t1")
+            )
+        );
+    }
+
+    fn json_origin(source: &str, label: &str) -> String {
+        serde_json::json!({ "source": source, "label": label, "auto_task": "t1" }).to_string()
     }
 
     #[test]

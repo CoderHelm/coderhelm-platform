@@ -744,6 +744,7 @@ pub async fn stop_for_person(
         extra: vec![("duration_s", attr_n(duration))],
         add: super::usage_adds(&delta),
         alert: matches!(msg.source, crate::models::TicketSource::Alert),
+        task: matches!(msg.source, crate::models::TicketSource::Task),
     };
     match common::run_fail::fail_run(
         &state.dynamo,
@@ -928,11 +929,7 @@ pub fn ticket_message_for(item: &HashMap<String, AttributeValue>) -> Option<Box<
         }
     }
     let (owner, name) = item_s(item, "repo").split_once('/')?;
-    let source = match item_s(item, "ticket_source") {
-        "jira" => crate::models::TicketSource::Jira,
-        "alert" => crate::models::TicketSource::Alert,
-        _ => crate::models::TicketSource::Github,
-    };
+    let source = crate::models::TicketSource::parse(&item_s(item, "ticket_source"));
     let step = item_n(item, "run_step") as u32;
     Some(Box::new(TicketMessage {
         team_id: team_id.to_string(),
@@ -949,6 +946,7 @@ pub fn ticket_message_for(item: &HashMap<String, AttributeValue>) -> Option<Box<
         continuation: step.max(1).saturating_add(1),
         continuation_run_id: Some(run_id.to_string()),
         voyage_item: common::voyage_run::voyage_item_of(item),
+        origin: common::start_work::origin_of(item),
         ..Default::default()
     }))
 }
@@ -1014,6 +1012,7 @@ pub async fn self_heal_sweep(state: &WorkerState) -> SweepReport {
         }
         if !sweep_wants(&item, version) {
             report.skipped += 1;
+            super::run_notice::on_left_failed(state, &item).await;
             continue;
         }
         match heal_one(state, &item, version).await {

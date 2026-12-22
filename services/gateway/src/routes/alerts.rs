@@ -901,11 +901,52 @@ async fn handle_notification(
     {
         link_incident(state, &route.team_id, repo, &alert).await;
     }
+    if fires_tasks(&alert, outcome) {
+        super::auto_tasks::on_event(
+            state,
+            &route.team_id,
+            task_event(&alert, &event_id(&msg.timestamp, &msg.message_id)),
+        )
+        .await;
+    }
     notify_channels(state, msg, route, repo, &alert, outcome, line_override).await;
     if let Some(t) = &tracked {
         schedule_episode_checks(state, route, t, outcome, mode).await;
     }
     result.map(|_| StatusCode::OK)
+}
+
+/// Whether the tasks that wait for alerts hear of this one: it fired, and
+/// it isn't the same firing again.
+fn fires_tasks(alert: &Alert, outcome: Outcome) -> bool {
+    alert.actionable
+        && alert.recovers.is_none()
+        && !matches!(
+            outcome,
+            Outcome::Suppressed
+                | Outcome::Duplicate
+                | Outcome::Reminded
+                | Outcome::RoutePaused
+                | Outcome::Error
+        )
+}
+
+fn task_event(alert: &Alert, id: &str) -> common::auto_tasks::Event {
+    common::auto_tasks::Event {
+        kind: common::auto_tasks::EventKind::Alert,
+        repo: String::new(),
+        labels: Vec::new(),
+        title: alert.title.clone(),
+        body: alert.body.clone(),
+        author: String::new(),
+        link: format!(
+            "{}/alerts/detail?id={}",
+            common::public_urls::app_url_from_env(),
+            urlencoding::encode(id)
+        ),
+        label: format!("Alert {}", common::truncate_str(&alert.title, 80)),
+        key: format!("alert:{id}"),
+    }
 }
 
 /// What a delivery leads to, before any run or post.
@@ -2906,6 +2947,10 @@ pub async fn get_event(
                     })
                     .collect();
                 runs.sort_by(|a, b| b["run_id"].as_str().cmp(&a["run_id"].as_str()));
+                let places = super::run_places::places(&state, &claims, r.items()).await;
+                let mut said = json!(runs);
+                super::ticket_details::say_places(&mut said, &places);
+                runs = said.as_array().cloned().unwrap_or_default();
             }
             Err(e) => warn!(error = %e, "Could not list runs for alert"),
         }

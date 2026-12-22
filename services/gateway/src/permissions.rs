@@ -124,6 +124,8 @@ pub const CAPABILITIES: &[Capability] = &[
         min_role: "viewer",
         handlers: &[
             "api::list_runs",
+            "auto_tasks::list",
+            "auto_tasks::history",
             "run_waits::list_open_waits",
             "search::search",
             "api::get_run",
@@ -433,13 +435,29 @@ pub const CAPABILITIES: &[Capability] = &[
         ],
     },
     Capability {
+        key: "start_runs",
+        label: "Start runs from a task in words or a ticket",
+        short_label: "Start runs",
+        min_role: "member",
+        handlers: &[
+            "run_start::start_run",
+            "start_work::options",
+            "start_work::run_where",
+            "auto_tasks::create",
+            "auto_tasks::update",
+            "auto_tasks::set_on",
+            "auto_tasks::remove",
+            "auto_tasks::test",
+            "auto_tasks::new_secret",
+        ],
+    },
+    Capability {
         key: "runs",
         label: "Start, retry, re-run, re-review, cancel, close or reopen runs",
 
         short_label: "Start, retry and cancel runs",
         min_role: "member",
         handlers: &[
-            "run_start::start_run",
             "foryou_give::give",
             "ticket_details::make_approach",
             "readiness::attach_plan",
@@ -1011,6 +1029,13 @@ pub const CAPABILITIES: &[Capability] = &[
         ],
     },
     Capability {
+        key: "auto_tasks",
+        label: "Let the team's automatic tasks start runs, or stop them all",
+        short_label: "Switch automatic tasks",
+        min_role: "admin",
+        handlers: &["auto_tasks::set_switch"],
+    },
+    Capability {
         key: "tests",
         label: "Change test settings; quarantine, pin, fix and remove tests; open setup pull requests",
 
@@ -1456,6 +1481,12 @@ pub fn custom_capabilities<'a>(
     for key in stored {
         if let Some(cap) = capability(key).filter(|c| customizable(c)) {
             out.insert(cap.key);
+            // Working with runs has always included starting them; the
+            // capability on its own is for a role, or an API key, that
+            // only starts.
+            if cap.key == "runs" {
+                out.insert("start_runs");
+            }
         }
     }
     out

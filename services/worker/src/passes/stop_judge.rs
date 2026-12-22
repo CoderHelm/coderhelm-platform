@@ -629,11 +629,7 @@ pub fn restart_message(
     let (owner, name) = s("repo")
         .split_once('/')
         .map(|(a, b)| (a.to_string(), b.to_string()))?;
-    let source = match s("ticket_source").as_str() {
-        "jira" => crate::models::TicketSource::Jira,
-        "alert" => crate::models::TicketSource::Alert,
-        _ => crate::models::TicketSource::Github,
-    };
+    let source = crate::models::TicketSource::parse(&s("ticket_source").as_str());
     let carries_body = !matches!(source, crate::models::TicketSource::Github);
     let (repo_owner, repo_name) = if matches!(source, crate::models::TicketSource::Jira) {
         (String::new(), String::new())

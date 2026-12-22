@@ -560,7 +560,13 @@ async fn route_event(
     delivery_id: &str,
 ) -> Result<StatusCode, StatusCode> {
     match event_type {
-        "issues" => handle_issue_event(state, payload, installation_id, team_id).await,
+        "issues" => {
+            // The tasks people set up to start on a label.
+            if let Some(e) = super::auto_tasks::issue_labeled(payload, delivery_id) {
+                super::auto_tasks::on_event(state, team_id, e).await;
+            }
+            handle_issue_event(state, payload, installation_id, team_id).await
+        }
         "issue_comment" => handle_issue_comment(state, payload, installation_id, team_id).await,
         "pull_request" => {
             handle_pull_request(state, payload, installation_id, team_id, delivery_id).await
@@ -2168,6 +2174,7 @@ async fn handle_pull_request(
     // tickets it finished, first, so the waiting runs read it below.
     if action == "closed" && payload["pull_request"]["merged"].as_bool() == Some(true) {
         super::course_hooks::on_merge(state, payload, team_id).await;
+        super::auto_tasks::on_merge(state, team_id, payload).await;
     }
 
     // Runs waiting on this change read it again at once

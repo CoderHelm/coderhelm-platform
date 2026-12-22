@@ -1465,6 +1465,7 @@ mod tests {
                 started_at: NOW - 600,
                 asked_at: 0,
                 runs_on: None,
+                placed: None,
             },
             repo: "acme/api".into(),
             pr_number: 0,
