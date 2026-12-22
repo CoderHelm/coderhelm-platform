@@ -42,6 +42,9 @@ pub enum AskKind {
     /// A tool of one of the person's own MCP servers not marked read only
     /// (`server/tool` and its arguments, `crate::own_mcp::tool_subject`).
     Tool,
+    /// The person's setup command on a commit that isn't on the default
+    /// branch: once, for that commit, and only the machine's owner answers.
+    Setup,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -145,6 +148,12 @@ impl Ask {
             (AskKind::Command, _) => format!("Claude wants to run `{}`", self.subject),
             (AskKind::Domain, false) => format!("Claude wants to reach {}", self.subject),
             (AskKind::Domain, true) => format!("Claude couldn't reach {}", self.subject),
+            (AskKind::Setup, _) => {
+                format!(
+                    "Your setup command would run outside the sandbox: {}",
+                    self.subject
+                )
+            }
             (AskKind::Tool, _) => match crate::own_mcp::split_subject(&self.subject) {
                 Some((server, tool, "")) => {
                     format!("Claude wants to use {tool} from your {server} MCP")

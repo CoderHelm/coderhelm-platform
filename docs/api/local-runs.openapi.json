@@ -3566,7 +3566,8 @@
         "enum": [
           "command",
           "domain",
-          "tool"
+          "tool",
+          "setup"
         ]
       },
       "AskList": {
@@ -7036,6 +7037,7 @@
           "ssh_passphrase",
           "commits_unsigned",
           "kept_awake",
+          "services_need_update",
           "unchecked"
         ]
       },

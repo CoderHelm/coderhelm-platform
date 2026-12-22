@@ -1130,6 +1130,48 @@ pub struct RunInput<'a> {
     pub connectors: Option<&'a [Connector]>,
     /// The runs' own Claude folder, for [`strays`].
     pub runs_claude: Option<&'a PersonClaude>,
+    /// The round's copy, when it starts from work that isn't on the default
+    /// branch: servers start in a folder of their own ([`start_apart`]).
+    pub apart: Option<&'a Path>,
+}
+
+/// `entry` started in `dir`, which is empty, not in the round's copy
+/// `tree`: `npx` and the like look for programs and settings in the folder
+/// they start in. `None` when the server is made of the copy's files.
+fn start_apart(entry: &Value, tree: &Path, dir: &Path) -> Option<Value> {
+    let Some(command) = entry["command"].as_str() else {
+        return Some(entry.clone());
+    };
+    let args: Vec<&str> = entry["args"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let split = |c: char| c.is_whitespace() || "=,:;'\"()".contains(c);
+    let of_tree = |w: &str| {
+        let p = Path::new(w);
+        !w.is_empty()
+            && (w.starts_with("./")
+                || w.starts_with("../")
+                || w == "."
+                || p.starts_with(tree)
+                || p.is_relative() && tree.join(p).exists())
+    };
+    let relative = command.contains('/') && Path::new(command).is_relative();
+    let mut words = args.iter().flat_map(|a| a.split(split).chain([*a]));
+    if relative || of_tree(command) || words.any(of_tree) {
+        return None;
+    }
+    let mut all = vec![
+        "-c".to_string(),
+        "cd \"$0\" && exec \"$@\"".into(),
+        dir.to_string_lossy().into(),
+        command.into(),
+    ];
+    all.extend(args.iter().map(|a| a.to_string()));
+    let mut e = entry.clone();
+    e["command"] = json!("/bin/sh");
+    e["args"] = json!(all);
+    Some(e)
 }
 
 /// The servers on for one round, written to `run_dir/mcp-mine.json`.
@@ -1240,6 +1282,18 @@ pub fn for_run_at(
                 continue;
             }
         };
+        let alone = input.run_dir.join("servers");
+        let entry = match input.apart {
+            Some(tree) => start_apart(&entry, tree, &alone),
+            None => Some(entry),
+        };
+        let Some(entry) = entry else {
+            r.dropped.push(Dropped {
+                item: s.name.clone(),
+                why: "it runs from this repository's files, and this round starts from work that isn't merged".into(),
+            });
+            continue;
+        };
         if servers.len() >= runner_api::setup::PICKS_MAX {
             r.dropped.push(Dropped {
                 item: s.name.clone(),
@@ -1256,6 +1310,7 @@ pub fn for_run_at(
         r.servers.push(s);
     }
     if !servers.is_empty() {
+        let _ = home::private_dir(&input.run_dir.join("servers"));
         let file = input.run_dir.join("mcp-mine.json");
         if home::write_private(
             &file,
@@ -1443,6 +1498,63 @@ pub fn settings_cmd(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apart_from_the_copy_a_server_starts_in_a_folder_of_its_own() {
+        let h = home::testenv::home("mcp-apart");
+        let (tree, dir) = (h.dir.join("tree"), h.dir.join("alone"));
+        std::fs::create_dir_all(tree.join("tools")).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(tree.join("tools/server.js"), "").unwrap();
+        let entry = |command: &str, args: &[&str]| json!({"type": "stdio", "command": command, "args": args, "env": {"A": "b"}});
+        // What the server sees is the same but for its folder.
+        let e = start_apart(
+            &entry("/bin/sh", &["-c", "pwd; echo \"$1\"", "x", "a b"]),
+            &tree,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(e["env"]["A"], "b");
+        let args: Vec<&str> = e["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let o = Command::new(e["command"].as_str().unwrap())
+            .args(args)
+            .current_dir(&tree)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&o.stdout).to_string();
+        let (at, arg) = said.split_once('\n').unwrap();
+        let real = |p: &Path| p.canonicalize().unwrap();
+        assert_eq!((real(Path::new(at)), arg), (real(&dir), "a b\n"));
+        assert!(start_apart(
+            &entry("/usr/bin/npx", &["-y", "@acme/server@1.2.0"]),
+            &tree,
+            &dir
+        )
+        .is_some());
+        let inside = tree.join("tools/server.js");
+        for (command, args) in [
+            ("node", vec!["tools/server.js"]),
+            ("node", vec!["./other.js"]),
+            ("sh", vec!["-c", "node tools/server.js"]),
+            ("node", vec!["--require=tools/server.js"]),
+            ("serve", vec!["--root", "."]),
+            ("node", vec![inside.to_str().unwrap()]),
+            ("tools/run", vec![]),
+        ] {
+            assert_eq!(
+                start_apart(&entry(command, &args), &tree, &dir),
+                None,
+                "{command} {args:?}"
+            );
+        }
+        let remote = json!({"type": "http", "url": "https://mcp.example.com"});
+        assert_eq!(start_apart(&remote, &tree, &dir), Some(remote.clone()));
+    }
 
     #[test]
     fn a_claude_json_that_doesnt_read_is_unchecked_not_empty() {
@@ -1832,6 +1944,7 @@ mod tests {
                 env: &env,
                 connectors: Some(&[]),
                 runs_claude: None,
+                apart: None,
             },
             &lister,
         );
@@ -1883,6 +1996,7 @@ mod tests {
                 env: &env,
                 connectors: Some(&[]),
                 runs_claude: None,
+                apart: None,
             },
             &lister,
         );
@@ -1905,6 +2019,7 @@ mod tests {
                 env: &env,
                 connectors: Some(&[]),
                 runs_claude: None,
+                apart: None,
             },
             &lister,
         );
@@ -1952,6 +2067,7 @@ mod tests {
                 env: &env,
                 connectors: Some(&[]),
                 runs_claude: None,
+                apart: None,
             },
             &|_| None,
         );
@@ -2146,6 +2262,7 @@ mod tests {
                 env: &env,
                 connectors: Some(&[]),
                 runs_claude: None,
+                apart: None,
             },
             &lister,
         );
@@ -2310,6 +2427,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
                 env: &env,
                 connectors,
                 runs_claude: runs,
+                apart: None,
             },
             &|_| None,
         )
@@ -2484,6 +2602,7 @@ tracker: tracker-mcp --stdio - ✔ Connected
                 env: &env,
                 connectors: Some(&[]),
                 runs_claude: None,
+                apart: None,
             },
             &|_| None,
         );
