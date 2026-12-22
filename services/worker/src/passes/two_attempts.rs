@@ -799,11 +799,9 @@ pub async fn maybe_pair(
         0,
         &chrono::Utc::now().to_rfc3339(),
     );
-    pair.source = match msg.source {
+    pair.source = match &msg.source {
         _ if common::voyage_run::is_voyage_run(msg) => "voyage",
-        TicketSource::Jira => "jira",
-        TicketSource::Github => "github",
-        TicketSource::Alert => "alert",
+        source => source.as_str(),
     }
     .to_string();
     pair.issue = msg.issue_number;

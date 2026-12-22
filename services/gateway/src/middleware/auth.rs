@@ -435,6 +435,7 @@ async fn api_key_request(
             rate_limit_per_minute: key.rate_limit_per_minute,
             expires_at: key.expires_at.clone(),
             created_by: key.created_by_name.clone(),
+            created_by_id: key.created_by.clone(),
         }),
         custom: Some(holder),
         held: false,
@@ -935,6 +936,7 @@ mod tests {
                 rate_limit_per_minute: 60,
                 expires_at: None,
                 created_by: "USER#rio".into(),
+                created_by_id: "USER#rio".into(),
             });
             for c in [viewing, keyed] {
                 let got = crate::routes::foryou_link::with_current_github(&s, &c).await;

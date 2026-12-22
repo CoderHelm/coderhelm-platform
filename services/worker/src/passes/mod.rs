@@ -1627,6 +1627,7 @@ pub mod voyage_epic_sync;
 pub(crate) mod voyage_run;
 pub(crate) mod voyage_run_live;
 // Compiled by `build.rs` for the stamp; here only for its tests.
+pub mod auto_task;
 pub mod map_use;
 pub mod plan_wake;
 #[cfg(test)]
@@ -1820,7 +1821,8 @@ pub async fn orchestrate_ticket(
     // duplicate, and a run that is not the pair's named second attempt never
     // passes as one.
     let second_attempt = !is_continuation && msg.attempt.as_ref().is_some_and(|l| l.is_second());
-    if !is_continuation && !second_attempt && is_ticket_already_running(state, &msg).await {
+    if !is_continuation && !second_attempt && is_ticket_already_running(state, &msg, &run_id).await
+    {
         warn!(
             run_id,
             ticket_id = %msg.ticket_id,
@@ -2986,6 +2988,11 @@ async fn run_passes(
                 load_repo_instructions(&github, &msg.repo_owner, &msg.repo_name).await;
             msg.team_instructions = run_team_instructions(state, msg).await;
         }
+    } else if matches!(msg.source, TicketSource::Task) {
+        // A task's repository was named by the member, or chosen among the
+        // ones they can read, and checked against their access before the
+        // run was queued (`common::start_work`): the run never leaves it.
+        named_repo = Some(format!("{}/{}", msg.repo_owner, msg.repo_name));
     } else if msg.repo_owner.is_empty() || msg.repo_name.is_empty() {
         return Err("repo_owner and repo_name are required for GitHub tickets".into());
     }
@@ -10411,14 +10418,7 @@ async fn create_run_record(
         )
         // Composite key for repo-index GSI
         .item("team_repo", attr_s(&format!("{}#{}", msg.team_id, repo)))
-        .item(
-            "ticket_source",
-            attr_s(match msg.source {
-                TicketSource::Github => "github",
-                TicketSource::Jira => "jira",
-                TicketSource::Alert => "alert",
-            }),
-        )
+        .item("ticket_source", attr_s(msg.source.as_str()))
         .item("ticket_id", attr_s(&msg.ticket_id))
         // Who asked for the work, for per-person analytics.
         .item("sender", attr_s(&msg.sender))
@@ -10427,17 +10427,15 @@ async fn create_run_record(
         .item("installation_id", attr_n(msg.installation_id))
         .item("issue_number", attr_n(msg.issue_number))
         .item("base_branch", attr_s(&msg.base_branch))
-        // Store the body for Jira and alert tickets so a retry can re-use it
-        // (GitHub re-fetches from the API)
+        // Store the body where nothing else keeps it, so a retry can re-use
+        // it (GitHub re-fetches from the API)
         .item(
             "ticket_body",
-            attr_s(
-                if full && matches!(msg.source, TicketSource::Jira | TicketSource::Alert) {
-                    &msg.body
-                } else {
-                    ""
-                },
-            ),
+            attr_s(if full && msg.source.keeps_body() {
+                &msg.body
+            } else {
+                ""
+            }),
         )
         .item(
             "image_attachments",
@@ -10458,6 +10456,9 @@ async fn create_run_record(
         )
         .item("created_at", attr_s(&now))
         .item("updated_at", attr_s(&now));
+    for (k, v) in common::start_work::run_fields(msg) {
+        put = put.item(k, attr_s(&v));
+    }
     // One of two attempts at the ticket: the link, the half of the budget
     // and the branch the run works on are its own.
     if let Some(link) = &msg.attempt {
@@ -11647,10 +11648,11 @@ async fn mark_run_needs_input(
     // someone else holds).
     // An alert run has no ticket thread: its wait says what to do first,
     // then Retry on the run page (`run_wake::for_alert`).
+    // Neither has a task's.
     let alerted;
-    let wait = if matches!(msg.source, TicketSource::Alert) {
+    let wait = if msg.source.no_thread() {
         alerted = WaitingOn {
-            action: common::run_wake::for_alert(&wait.action),
+            action: common::run_wake::without_ticket(&msg.source, &wait.action),
             ..wait.clone()
         };
         &alerted
@@ -12464,6 +12466,7 @@ async fn end_with(
         extra,
         add: usage_adds(&delta),
         alert: matches!(msg.source, TicketSource::Alert),
+        task: matches!(msg.source, TicketSource::Task),
     };
     // The ending is decided once (`common::run_fail::update`): only an
     // error the self-heal sweep resumes is parked as `failed` with its
@@ -13648,7 +13651,7 @@ fn clarification_questions(
 /// Uses the ticket-index GSI. The old status-index version applied Limit(1)
 /// before its ticket filter, so any OTHER ticket's running run made this
 /// ticket look idle — the guard silently never worked for busy teams.
-async fn is_ticket_already_running(state: &WorkerState, msg: &TicketMessage) -> bool {
+async fn is_ticket_already_running(state: &WorkerState, msg: &TicketMessage, me: &str) -> bool {
     let result = state
         .dynamo
         .query()
@@ -13667,6 +13670,17 @@ async fn is_ticket_already_running(state: &WorkerState, msg: &TicketMessage) -> 
                 .and_then(|v| v.as_s().ok())
                 .map(|s| s.as_str())
                 .unwrap_or("");
+            // The run's own record, written when the task was queued
+            // (`common::start_work`). Past "queued" it was already worked, or
+            // cancelled before it began: this message starts nothing.
+            if item
+                .get("run_id")
+                .and_then(|v| v.as_s().ok())
+                .map(String::as_str)
+                == Some(me)
+            {
+                return status != "queued";
+            }
             // Same staleness bounds as the gateway trigger gate — a zombie
             // run must not block the ticket forever.
             let age_hours = item

@@ -811,6 +811,25 @@ pub const TEMPLATES: &[Template] = &[
         install_may_send: true,
     },
     Template {
+        id: "auto_task_off",
+        subject: "an automatic task was turned off",
+        subject_by: "",
+        subjects: &[],
+        own_subjects: &[],
+        params: &[
+            p("task", Kind::Line(80)),
+            p("why", Kind::Text(300)),
+            p("link", Kind::Link),
+        ],
+        body: &[
+            Part::Para("CoderHelm turned off the automatic task {task}."),
+            Part::Quote("Why", "why"),
+            Part::Para("It starts nothing until someone turns it on again."),
+            Part::Button("Open the task", "link"),
+        ],
+        install_may_send: true,
+    },
+    Template {
         id: "local_run",
         subject: "news on a ticket running on your machine",
         subject_by: "",

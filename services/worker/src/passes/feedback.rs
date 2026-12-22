@@ -3745,11 +3745,7 @@ async fn handle_wrong_repo(
         &sender,
     );
 
-    let source = match ticket_source.as_str() {
-        "jira" => TicketSource::Jira,
-        "alert" => TicketSource::Alert,
-        _ => TicketSource::Github,
-    };
+    let source = TicketSource::parse(&ticket_source.as_str());
 
     // Load image attachments from the run record (stored as JSON string)
     let image_attachments: Vec<crate::models::ImageAttachment> = run_record
@@ -3804,6 +3800,7 @@ async fn handle_wrong_repo(
         // A new run: the one step settles who it is for.
         route_from: None,
         started_by: None,
+        origin: None,
     });
 
     if state.config.ticket_queue_url.is_empty() {
@@ -4432,6 +4429,7 @@ fn run_ticket_message(
         // A new run: the one step settles who it is for.
         route_from: None,
         started_by: None,
+        origin: None,
     }
 }
 

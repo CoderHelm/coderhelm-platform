@@ -343,6 +343,34 @@ pub async fn of_run(state: &AppState, claims: &Claims, item: &Item, rec: &RunRec
     }
 }
 
+/// Where a task `claims` starts in `repo` would code now: the hand-off's own
+/// decision for a run that is their work, before there is one.
+pub async fn for_start(
+    state: &AppState,
+    claims: &Claims,
+    installation: u64,
+    repo: &str,
+) -> Placement {
+    use aws_sdk_dynamodb::types::AttributeValue as A;
+    let s = |v: &str| A::S(v.to_string());
+    let item: Item = [
+        ("ticket_source", s("task")),
+        ("ticket_id", s("ASK-0")),
+        ("repo", s(repo)),
+        ("installation_id", A::N(installation.to_string())),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    let rec = RunRecord {
+        repo: repo.to_string(),
+        ticket_key: "ASK-0".into(),
+        route_assignee: Some(claims.sub.clone()),
+        ..Default::default()
+    };
+    after_plan(state, claims, &item, &rec, false).await
+}
+
 /// A run reading a ticket whose repo isn't picked yet: no machine can be
 /// named (none can be ready for a repo nobody chose), and no move offered.
 pub fn choosing_repo(rec: &RunRecord, viewer: &str) -> Placement {
@@ -701,11 +729,7 @@ async fn after_plan(
 
 /// The run's kind of work ("Where work runs"), from its record.
 pub fn kind_of(item: &Item, rec: &RunRecord, assignee: &str) -> runner_api::team_work::WorkKind {
-    let source = match gs(item, "ticket_source").as_str() {
-        "jira" => common::messages::TicketSource::Jira,
-        "alert" => common::messages::TicketSource::Alert,
-        _ => common::messages::TicketSource::Github,
-    };
+    let source = common::messages::TicketSource::parse(&gs(item, "ticket_source").as_str());
     if let Some(k) = rec.team_kind {
         return k;
     }

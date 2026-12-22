@@ -769,6 +769,7 @@ fn claims_for(who: Who) -> Option<Claims> {
                 rate_limit_per_minute: 60,
                 expires_at: None,
                 created_by: "Dana Lee".into(),
+                created_by_id: "USER#dana".into(),
             });
             c
         }
