@@ -1596,6 +1596,7 @@ pub mod remote_mcp;
 mod replay;
 #[cfg(test)]
 mod reply_eval;
+pub(crate) mod repo_part;
 pub(crate) mod repo_pick;
 /// The planner reproduces a bug on the base before it plans code.
 mod reproduce;
@@ -4714,6 +4715,42 @@ async fn run_passes(
         }
     }
 
+    // --- A repository of the plan without a file to change ---
+    // Asked once, for that repository only: its files, or why it needs no
+    // change (`repo_part`). Before the machine or the cloud takes the plan,
+    // so both build the same repositories.
+    if plan_result.repo_tasks.iter().any(repo_part::needs_files)
+        && Box::pin(repo_part::settle(
+            &github,
+            &provider,
+            run_id,
+            &mut plan_result,
+            usage,
+        ))
+        .await
+    {
+        // A plan with nothing left anywhere ends just below with its reasons.
+        if !plan_result.repo_tasks.is_empty() {
+            save_checked_tasks(state, msg, run_id, &plan_result.tasks).await;
+            let said = repo_part::ticket_note(&plan_result.repo_tasks);
+            if !said.is_empty() {
+                add_progress_note(state, &msg.team_id, run_id, &said).await;
+                post_ticket_notice(
+                    state,
+                    msg,
+                    run_id,
+                    &github,
+                    NOTICE_REPO_LEFT_OUT,
+                    &said,
+                    &said,
+                    "A repository of the plan",
+                    &[],
+                )
+                .await;
+            }
+        }
+    }
+
     // --- Check: already done? ---
     // The code already does what was asked: its own visible outcome, with
     // the plan's reason on the run page, the open pull request this run was
@@ -6389,13 +6426,24 @@ false,
         // left out of the run before any step is spent on it: its coder has
         // nothing to build, and the run would owe it forever. Its tasks are
         // named on the run page.
+        let unchanged_repos = repo_part::unchanged(&plan_result.repo_tasks);
+        let unnamed_repos = repo_part::unnamed(&plan_result.repo_tasks);
+        let told_repos: Vec<String> = plan_result
+            .repo_tasks
+            .iter()
+            .filter(|rt| repo_part::asked(&rt.tasks))
+            .map(|rt| format!("{}/{}", rt.owner, rt.name))
+            .collect();
         if !plan_result.repo_tasks.is_empty() {
             let (kept, dropped) =
                 repos_with_planned_files(std::mem::take(&mut plan_result.repo_tasks));
             plan_result.repo_tasks = kept;
             for d in &dropped {
                 info!(run_id, repo = %d.repo, "Multi-repo plan: a repository with no planned file is left out");
-                add_progress_note(state, &msg.team_id, run_id, &d.note()).await;
+                // What the planner answered about it was said then.
+                if !told_repos.contains(&d.repo) {
+                    add_progress_note(state, &msg.team_id, run_id, &d.note()).await;
+                }
             }
         }
         if !plan_result.repo_tasks.is_empty() {
@@ -6702,7 +6750,10 @@ false,
                     .unwrap_or(usize::MAX)
             };
             siblings.sort_by_key(|(o, n, _)| order(o, n));
-            pr::link_siblings(&github, &siblings).await;
+            pr::link_siblings(&github, &siblings, &unchanged_repos).await;
+            // A repository nobody could name a file for isn't done: the pull
+            // request says so at its top and stays a draft.
+            infra_repo::write_elsewhere(&github, &siblings, &unnamed_repos).await;
 
             // Save checkpoint + set awaiting_ci with all PRs. The run's own
             // checkpoint names a branch of the run's repository only: the
@@ -9219,29 +9270,29 @@ impl DroppedRepo {
 /// ended "No files modified, and its plan names no file to change", and the
 /// plan kept owing it.
 ///
-/// When no repository names a file, nothing is left out: the plan goes on
-/// as a whole, as before, and a plan with no file task is judged once
+/// A repository the planner said needs no change (`repo_part::reason`) is
+/// always left out. When no other repository names a file, those stay: the
+/// plan goes on as a whole, as before, and a plan with no file task is judged once
 /// there (`run_end`), never by dropping every part.
 pub(crate) fn repos_with_planned_files(
     repo_tasks: Vec<plan::RepoTasks>,
 ) -> (Vec<plan::RepoTasks>, Vec<DroppedRepo>) {
-    if repo_tasks
+    let open = |rt: &plan::RepoTasks| repo_part::reason(&rt.tasks).is_none();
+    let none_named = repo_tasks
         .iter()
-        .all(|rt| plan_coverage::plan_tasks(&rt.tasks).is_empty())
-    {
-        return (repo_tasks, Vec::new());
-    }
+        .filter(|rt| open(rt))
+        .all(|rt| plan_coverage::plan_tasks(&rt.tasks).is_empty());
     let mut kept = Vec::new();
     let mut dropped = Vec::new();
     for rt in repo_tasks {
-        if plan_coverage::plan_tasks(&rt.tasks).is_empty() {
+        if !open(&rt) || (!none_named && plan_coverage::plan_tasks(&rt.tasks).is_empty()) {
             dropped.push(DroppedRepo {
                 repo: format!("{}/{}", rt.owner, rt.name),
                 tasks: rt
                     .tasks
                     .lines()
                     .map(str::trim)
-                    .filter(|l| l.starts_with("- [") || l.starts_with("* ["))
+                    .filter(|l| l.starts_with("- ") || l.starts_with("* ["))
                     .map(str::to_string)
                     .collect(),
             });
@@ -11398,6 +11449,8 @@ async fn after_pr_outside_work(
 
 /// Notice key: the part of the fix outside the code, one comment per ticket.
 const NOTICE_ALSO_OUTSIDE: &str = "also_outside";
+/// A repository of the plan that isn't built, with why.
+const NOTICE_REPO_LEFT_OUT: &str = "repo_left_out";
 /// Notice key prefix: one question the plan asks, by its compared text.
 const NOTICE_QUESTION: &str = "question:";
 
