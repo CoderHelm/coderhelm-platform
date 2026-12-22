@@ -61,7 +61,9 @@ pub async fn of_team(state: &WorkerState, team: &str, f: &Filter<'_>) -> Result<
             .table_name(&state.config.runs_table_name)
             .key_condition_expression(format!("team_id = {TEAM}"))
             .expression_attribute_values(TEAM, AttributeValue::S(team.to_string()))
-            .filter_expression(f.expr)
+            // A person's pull request kept ready is looked after by its own
+            // pass (`pr_care`), never as CoderHelm's.
+            .filter_expression(format!("({}) AND {}", f.expr, common::pr_care::NOT_KEPT))
             .set_exclusive_start_key(start);
         for (k, v) in &f.names {
             q = q.expression_attribute_names(*k, *v);

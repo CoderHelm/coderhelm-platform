@@ -1069,8 +1069,8 @@ Then the ```fix_location.json block described above."#,
     };
     // Where the plan is written: the person's own machine first when it
     // takes plans (`local_run::plan_here`), else here. A machine's plan is
-    // the first answer, and everything after it (the checks, a send-back)
-    // is the same as for a plan written here.
+    // checked by rule and sent back to the machine, never planned again here
+    // (`from_machine`).
     let ask_text = prompt.clone();
     let from_mac = match super::local_run::plan_here::before_plan(
         state,
@@ -1090,18 +1090,17 @@ Then the ```fix_location.json block described above."#,
         super::local_run::plan_here::Before::Draft(d) => Some(d),
         super::local_run::plan_here::Before::Cloud => None,
     };
+    let from_machine = from_mac.clone();
+    // What this server's own lookups and reads show of the plan. A machine's
+    // plan was looked up and read there: it is held to writing them down,
+    // never to a count this server can't have.
+    let can_look_up = can_look_up && from_machine.is_none();
     // The planning model (Settings, AI models, Planning), whatever the run
     // was triaged as and whatever the earned budget chose for other steps.
     // A model the key refuses moves the plan to the next one, said on the
     // run (`common::plan_model`).
     let (response, plan_model) = match from_mac {
-        Some(d) => {
-            messages.push((
-                "assistant".to_string(),
-                vec![serde_json::json!({"type": "text", "text": d.text})],
-            ));
-            (d.text, provider.plan_model_id().to_string())
-        }
+        Some(d) => (d.text, provider.plan_model_id().to_string()),
         None => {
             let ladder = provider.plan_ladder();
             let mut last: Option<Box<dyn std::error::Error + Send + Sync>> = None;
@@ -1166,13 +1165,26 @@ Then the ```fix_location.json block described above."#,
             .unwrap_or_default()
     };
     let mut answer = super::plan_sections::read(&response);
-    let draft = plan_of(&answer, intent);
+    let mut draft = plan_of(&answer, intent);
+    // A machine's planner read the ticket; here its kind was read by rule.
+    let intent = match (&from_machine, draft.fix.as_mut()) {
+        (Some(_), Some(d)) => {
+            d.intent = super::triage::as_planned(intent, msg, d.evidence.basis.trim());
+            d.intent
+        }
+        _ => intent,
+    };
+    let is_bug = intent == super::triage::TicketIntent::Bug;
     info!(
         ticket_id = %msg.ticket_id,
         consulted = ?executor.read_only.consulted.repos(),
         "Planner's first pass done"
     );
-    let gaps = super::fix_location::gaps(draft.fix.as_ref(), can_look_up, lookups(), &read());
+    let opened = match &from_machine {
+        Some(_) => super::fix_location::opened_as_written(draft.fix.as_ref()),
+        None => read(),
+    };
+    let gaps = super::fix_location::gaps(draft.fix.as_ref(), can_look_up, lookups(), &opened);
     // The plan's own check (see plan_judge): its history, the environments
     // its lookups hit, and anything close to what the ticket names.
     let history_note = msg.ticket_history_note.as_deref().unwrap_or("");
@@ -1194,11 +1206,12 @@ Then the ```fix_location.json block described above."#,
             files,
         )
     };
-    let judged = if super::plan_judge::worth_judging(ticket_history, lookups()) {
-        super::plan_judge::judge(state, provider, usage, &judge_prompt(&draft)).await
-    } else {
-        Vec::new()
-    };
+    let judged =
+        if from_machine.is_none() && super::plan_judge::worth_judging(ticket_history, lookups()) {
+            super::plan_judge::judge(state, provider, usage, &judge_prompt(&draft)).await
+        } else {
+            Vec::new()
+        };
     let judge_found = !judged.is_empty();
     let plan_findings = super::plan_judge::merge(
         super::plan_judge::structural(&draft, ticket_history, can_look_up),
@@ -1248,12 +1261,16 @@ Then the ```fix_location.json block described above."#,
     ));
     // Reproduced on the base, fixed in the mechanism the reproduction lands
     // in, questions looked up first (`reproduce`, `common::repro_first`).
+    let attempts = match &from_machine {
+        Some(_) => common::repro_first::as_written(&draft.design),
+        None => reproducer.attempts(),
+    };
     shape_gaps.extend(super::reproduce::plan_gaps(
         &draft,
         is_bug,
         &ticket_words,
-        &reproducer.attempts(),
-        reproducer.can_run(),
+        &attempts,
+        reproducer.can_run() && from_machine.is_none(),
         can_look_up,
     ));
     back.extend(shape_gaps.iter().cloned());
@@ -1335,6 +1352,81 @@ Then the ```fix_location.json block described above."#,
         back.extend(
             super::plan_file_gaps(github, &msg.repo_owner, &msg.repo_name, &draft.tasks).await,
         );
+    }
+    // A machine's plan ends its checks here: what is missing goes back to
+    // that machine, once, and no model runs on this server for it.
+    if let Some(d) = &from_machine {
+        back.extend(machine_format_gaps(&draft, &answer, &msg.answers));
+        let mut again = back.clone();
+        let mut advised = false;
+        if !super::local_run::plan_here::may_ask_again(state, msg, run_id).await {
+            info!(ticket_id = %msg.ticket_id, left = back.len(), "The machine's second plan stands");
+        } else if let Some(s) = skills.as_ref().filter(|_| reviewable(&draft)) {
+            // The team's own plan reviewers read it once: their advice goes
+            // to the machine with the rest.
+            if !s.reviewers_for("plan").is_empty() {
+                let host = s.host(
+                    &executor,
+                    Some(super::agent_tools::RepoReads {
+                        github,
+                        owner: &msg.repo_owner,
+                        repo: &msg.repo_name,
+                        git_ref: &msg.base_branch,
+                        http: &state.http,
+                    }),
+                );
+                let reviews = s
+                    .review(state, "plan", "draft plan", &review_draft(&draft), &host)
+                    .await;
+                s.drain_usage_into(usage);
+                let advice = super::skills::advice_block(&reviews);
+                advised = !advice.is_empty();
+                if advised {
+                    again.push(advice);
+                }
+            }
+        }
+        info!(
+            ticket_id = %msg.ticket_id,
+            gaps = back.len(),
+            advised,
+            "The machine's plan was checked by rule"
+        );
+        if super::local_run::plan_here::ask_again(
+            state,
+            msg,
+            run_id,
+            github,
+            provider,
+            &full_system,
+            &ask_text,
+            &team_repos,
+            d,
+            &again,
+        )
+        .await
+        {
+            return Err(Box::new(super::local_run::plan_here::OfferedToMac));
+        }
+        let files = machine_plan_stands(draft, intent, back);
+        if let Some(left) = files
+            .fix
+            .as_ref()
+            .map(|d| d.open_gaps.len())
+            .filter(|n| *n > 0)
+        {
+            super::add_progress_note(
+                state,
+                &msg.team_id,
+                run_id,
+                &format!(
+                    "Plan check by rule: {left} left open, listed on the plan. The plan from the \
+                     person's machine stands"
+                ),
+            )
+            .await;
+        }
+        return keep(state, msg, run_id, &graphs, files).await;
     }
     // The plan as it stands: the draft, then each revision over it (see
     // `plan_sections::merge`). A revision that comes back empty, cut off or
@@ -2045,6 +2137,19 @@ Then the ```fix_location.json block described above."#,
         }
     }
 
+    keep(state, msg, run_id, &graphs, files).await
+}
+
+/// Keeps the final plan: its questions and dependents in the files people
+/// read, the files in storage, and what a continuation of the run needs to
+/// take it up again.
+async fn keep(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    graphs: &super::code_graph::RepoGraphs,
+    mut files: PlanResult,
+) -> Result<PlanResult, Box<dyn std::error::Error + Send + Sync>> {
     // The questions only a person can answer are part of the plan people read.
     if let Some(d) = files.fix.as_ref() {
         files.proposal = with_questions(&files.proposal, d);
@@ -2185,6 +2290,62 @@ Then the ```fix_location.json block described above."#,
         .await;
 
     Ok(files)
+}
+
+/// What a machine's plan lacks in its form: files missing or cut off, no
+/// decision that reads, and a question the ticket's answers settled already.
+fn machine_format_gaps(
+    draft: &PlanResult,
+    answer: &super::plan_sections::Answer,
+    settled: &[common::run_questions::Answer],
+) -> Vec<String> {
+    let mut out: Vec<String> = super::plan_sections::missing(draft)
+        .into_iter()
+        .map(|n| format!("`{n}` is missing, empty or cut off. Write it in full."))
+        .collect();
+    if draft.fix.is_none() && needs_decision(&draft.tasks) {
+        let problem = match super::fix_location::parse_detailed(&answer.decision_text()) {
+            Err(p) => p,
+            Ok(_) => super::fix_location::BlockProblem::Missing,
+        };
+        out.push(format!(
+            "The `fix_location.json` block can't be used: {}. Write it as asked.",
+            problem.describe()
+        ));
+    }
+    let asked = clarification_of(&draft.tasks);
+    let repeats: Vec<_> = asked
+        .iter()
+        .cloned()
+        .zip(super::resolved::by_words(&asked, settled))
+        .filter(|(_, v)| !v.may_ask())
+        .collect();
+    if !repeats.is_empty() {
+        out.push(super::resolved::send_back(&repeats, settled));
+    }
+    out
+}
+
+/// A machine's plan as the run takes it when it isn't asked again: a decision
+/// it left out is read from its own tasks, and what the rules still miss is
+/// kept on the plan, where the ticket and the pull request show it.
+fn machine_plan_stands(
+    mut files: PlanResult,
+    intent: super::triage::TicketIntent,
+    gaps: Vec<String>,
+) -> PlanResult {
+    if files.fix.is_none() && needs_decision(&files.tasks) {
+        files.fix = super::fix_location::fallback(
+            intent,
+            &files.tasks,
+            "the plan from the person's machine carried no decision that reads",
+        );
+    }
+    if let Some(d) = files.fix.as_mut() {
+        d.open_gaps.clear();
+        d.add_gaps(gaps);
+    }
+    files
 }
 
 /// Whether a plan needs a decision on where the fix belongs: everything

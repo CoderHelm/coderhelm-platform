@@ -301,7 +301,8 @@ mod tests {
         assert!(
             committed == generated,
             "docs/api/mcp-tools.json is out of date with the MCP tool registry. Run \
-             `UPDATE_MCP_TOOLS=1 cargo test -p gateway mcp_reference` in services/ and commit the result."
+             `UPDATE_MCP_TOOLS=1 cargo test -p gateway mcp_reference` in services/ and commit the result.\n{}",
+            crate::doc_diff::diff(&committed, &generated)
         );
     }
 

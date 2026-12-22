@@ -99,6 +99,7 @@ export class StreamingStack extends cdk.Stack {
         ANALYTICS_TABLE_NAME: `${prefix}-analytics`,
         RUNS_TABLE_NAME: `${prefix}-runs`,
         EVENTS_TABLE_NAME: `${prefix}-events`,
+        TRACES_TABLE_NAME: `${prefix}-traces`,
         USERS_TABLE_NAME: `${prefix}-users`,
         JIRA_TOKENS_TABLE_NAME: `${prefix}-jira-tokens`,
         JIRA_EVENTS_TABLE_NAME: `${prefix}-jira-events`,
@@ -181,6 +182,13 @@ export class StreamingStack extends cdk.Stack {
           `arn:aws:dynamodb:${this.region}:${this.account}:table/${prefix}-users`,
           `arn:aws:dynamodb:${this.region}:${this.account}:table/${prefix}-teams`,
         ],
+      })
+    );
+    // A run's terminal is streamed from its traces (routes/run_terminal.rs).
+    this.streamingFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["dynamodb:Query"],
+        resources: [`arn:aws:dynamodb:${this.region}:${this.account}:table/${prefix}-traces`],
       })
     );
     // Plan chat opens a team's sealed MCP credentials for a tool call; it

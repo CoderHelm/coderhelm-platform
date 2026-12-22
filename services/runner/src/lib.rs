@@ -11,6 +11,7 @@ pub mod checkpoint;
 pub mod claude;
 pub mod cli;
 pub mod completion;
+pub mod copies;
 pub mod crypto;
 pub mod daemon;
 pub mod diagnose;
@@ -24,6 +25,8 @@ pub mod handover;
 pub mod home;
 pub mod kept;
 pub mod keystore;
+#[cfg(test)]
+mod live_claude;
 pub mod log;
 pub mod mcp;
 pub mod models;
@@ -57,6 +60,8 @@ pub mod setup_show;
 pub mod setup_steps;
 pub mod signin;
 pub mod sqlcheck;
+#[cfg(test)]
+mod started_in;
 pub mod steer_cli;
 pub mod steer_io;
 pub mod stream;

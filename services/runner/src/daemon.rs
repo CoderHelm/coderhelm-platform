@@ -148,6 +148,26 @@ fn note_start() -> bool {
     v.len() >= 3
 }
 
+/// Asks for a newer version and installs it: whether one was installed (the
+/// daemon then ends and its unit starts the new one), `None` when it
+/// couldn't be asked for or checked.
+fn updated() -> Option<bool> {
+    match update::update_now() {
+        Ok(Some(tag)) => {
+            log::event("updated", &[("tag", &tag)]);
+            Some(true)
+        }
+        Ok(None) => {
+            log::event("update_checked", &[("version", home::VERSION)]);
+            Some(false)
+        }
+        Err(why) => {
+            log::event("update_refused", &[("why", &why)]);
+            None
+        }
+    }
+}
+
 /// Where a running daemon keeps its pid; removed when it ends cleanly.
 fn running_marker() -> std::path::PathBuf {
     home::state_dir().join("running")
@@ -314,6 +334,8 @@ fn daemon_run(once: bool) -> i32 {
         }
         log::event("service_heal_no_restart", &[]);
     }
+    // Nothing started without a folder of its own starts in a repository.
+    let _ = std::env::set_current_dir(home::NO_REPO);
     let crashing = note_start();
     let up_since = Instant::now();
     if crashing && home::state_dir().join("updated").exists() {
@@ -338,6 +360,17 @@ fn daemon_run(once: bool) -> i32 {
             std::thread::sleep(Duration::from_secs(30));
         }
         cfg = home::Config::load();
+    }
+    // A newer version first, before this one looks at any repository. Not
+    // while crashing: the version just rolled back from would come back.
+    let mut last_update_check: Option<Instant> = None;
+    if !once && !crashing {
+        match updated() {
+            Some(true) => return 0,
+            Some(false) => last_update_check = Some(Instant::now()),
+            // Offline, or refused: asked again after the first poll.
+            None => {}
+        }
     }
     let api = match Api::new(&cfg) {
         Ok(a) => Arc::new(a),
@@ -395,7 +428,6 @@ fn daemon_run(once: bool) -> i32 {
     let mut projects_at: Option<Instant> = None;
     let projects_busy = std::sync::Arc::new(AtomicBool::new(false));
     let mut last_ok = Instant::now();
-    let mut last_update_check: Option<Instant> = None;
     let mut claimed_once = false;
     let mut notified_ready: Option<Vec<Readiness>> = None;
     let mut backoff = 1u64;
@@ -953,14 +985,8 @@ fn daemon_run(once: bool) -> i32 {
             && last_update_check.is_none_or(|t| t.elapsed() > Duration::from_secs(6 * 3600))
         {
             last_update_check = Some(Instant::now());
-            match update::update_now() {
-                Ok(Some(tag)) => {
-                    log::event("updated", &[("tag", &tag)]);
-                    // The unit restarts us on the new binary.
-                    return 0;
-                }
-                Ok(None) => log::event("update_checked", &[("version", home::VERSION)]),
-                Err(why) => log::event("update_refused", &[("why", &why)]),
+            if updated() == Some(true) {
+                return 0;
             }
         }
 

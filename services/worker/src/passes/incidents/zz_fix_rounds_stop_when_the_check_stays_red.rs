@@ -79,7 +79,7 @@ fn a_ci_round_on_an_unchanged_assertion_stops_after_two_steps() {
 }
 
 #[test]
-fn a_visual_check_gets_one_attempt_and_the_shell_never_installs_browsers() {
+fn a_visual_check_is_judged_by_ci_and_the_shell_never_installs_browsers() {
     let why = rs::sandbox_reach(
         &["Visual (preview)".into()],
         "Error: expect(page).toHaveScreenshot('shelf.png') failed: 812 pixels are different",
@@ -88,10 +88,12 @@ fn a_visual_check_gets_one_attempt_and_the_shell_never_installs_browsers() {
     let mut r = Round::start(Kind::CiFix, 1, "base", "CI failed", true, now());
     r.ci_only = why;
     r.failing = "shelf.spec.ts > shelf matches its screenshot".into();
-    assert_eq!(r.max_steps(), 1);
+    // One attempt and a person was the old ending: a check only CI runs is
+    // judged by CI on a pushed fix, and the round goes on like any other.
+    assert_eq!(r.max_steps(), Kind::CiFix.max_steps());
     let r = r.stepped_on(&Seen::default());
-    assert!(!r.may_continue());
-    assert!(out_of_time(&r, "").contains("CoderHelm made one attempt and hands it to a person"));
+    assert!(r.may_continue());
+    assert!(!out_of_time(&r, "").contains("hands it to a person"));
     for cmd in [
         "pnpm exec playwright install",
         "cd apps/web && npx playwright install --with-deps chromium",

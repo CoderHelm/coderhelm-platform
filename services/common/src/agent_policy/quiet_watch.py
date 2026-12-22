@@ -11,7 +11,13 @@ runs $CHECKS_CMD, passing its output through line by line, and:
   $CHECK_QUIET_SECS seconds (it is waiting, not working), prints what it is
   waiting on: the refused hosts so far, its last output and its process
   tree, between ===CODERHELM_QUIET secs=N=== and ===CODERHELM_QUIET_END===,
-  then stops the command and exits 124.
+  then stops the command and exits 124;
+- copies what the command writes to CoderHelm's own step logs
+  (/tmp/coderhelm*.log, /tmp/ch-*.log) line by line as
+  CODERHELM_LIVE {"f": log, "t": line}, for the run's terminal. A check
+  script sends each step's output to such a file, so without this nothing
+  shows until every step has ended. The worker leaves these lines out of
+  the result it reads.
 
 A command that keeps printing, or keeps a CPU busy (a long type check that
 prints only at the end), is never stopped here.
@@ -20,6 +26,8 @@ Python 3 standard library only: the build image has nothing else.
 """
 
 import collections
+import glob
+import json
 import os
 import shutil
 import signal
@@ -38,6 +46,13 @@ BLOCKED = "CODERHELM_EGRESS_BLOCKED "
 LAST_LINES = 12
 MAX_LINE = 300
 MAX_PROCS = 25
+LIVE = "CODERHELM_LIVE "
+LIVE_LOGS = os.environ.get("CODERHELM_LIVE_LOGS", "/tmp/coderhelm*.log:/tmp/ch-*.log")
+# The most copied for the terminal in one build, and one line's length.
+LIVE_BYTES = 200 * 1024
+LIVE_LINE = 4000
+# The most kept of a line that hasn't ended.
+LIVE_HELD = 64 * 1024
 
 lock = threading.Lock()
 last_output = time.monotonic()
@@ -92,6 +107,86 @@ def watch_egress(done):
             if new:
                 emit(BLOCKED + host)
         done.wait(1)
+
+
+class StepLogs:
+    """Follows CoderHelm's step logs and copies their new lines."""
+
+    def __init__(self):
+        # Logs already there are another command's.
+        self.at = {p: self.size(p) for p in self.paths()}
+        self.part = {}
+        self.sent = 0
+        self.cut = False
+
+    @staticmethod
+    def size(path):
+        try:
+            return os.path.getsize(path)
+        except OSError:
+            return 0
+
+    @staticmethod
+    def paths():
+        out = []
+        for pat in LIVE_LOGS.split(":"):
+            out.extend(p for p in glob.glob(pat) if not os.path.islink(p))
+        return sorted(set(out), key=lambda p: (StepLogs.made(p), p))
+
+    @staticmethod
+    def made(path):
+        try:
+            return os.stat(path).st_mtime
+        except OSError:
+            return 0
+
+    def line(self, name, raw):
+        if self.cut:
+            return
+        text = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if len(text) > LIVE_LINE:
+            # Cut between words: half a secret would not be known as one.
+            words = text[:LIVE_LINE].rsplit(None, 1)
+            text = (words[0] if len(words) > 1 else "") + " [the rest of a long line]"
+        self.sent += len(text) + 1
+        if self.sent > LIVE_BYTES:
+            self.cut = True
+            emit(LIVE + json.dumps({"cut": True}))
+            return
+        emit(LIVE + json.dumps({"f": name, "t": text}))
+
+    def copy(self, last=False):
+        for p in self.paths():
+            if self.cut:
+                return
+            try:
+                with open(p, "rb") as f:
+                    f.seek(self.at.get(p, 0))
+                    chunk = f.read(LIVE_BYTES)
+                    self.at[p] = f.tell()
+            except OSError:
+                continue
+            name = os.path.basename(p)[:-4]
+            # Only whole lines: a secret printed in two writes is looked for
+            # in the line as it ends, never in its halves.
+            lines = (self.part.get(p, b"") + chunk).split(b"\n")
+            rest = lines.pop()
+            for raw in lines:
+                self.line(name, raw)
+            if len(rest) > LIVE_HELD:
+                # A progress bar draws over itself: its last state is enough.
+                over = rest.rfind(b"\r", 0, len(rest) - 1)
+                rest = rest[over + 1:] if over >= 0 else b""
+            if rest and last:
+                self.line(name, rest)
+                rest = b""
+            self.part[p] = rest
+
+
+def watch_steps(logs, done):
+    while not done.is_set():
+        logs.copy()
+        done.wait(0.5)
 
 
 def procs_of(sid):
@@ -171,6 +266,7 @@ def main():
     cmd = os.environ.get("CHECKS_CMD", "")
     shell = shutil.which("bash") or "/bin/sh"
     secs = quiet_secs()
+    logs = StepLogs()
     child = subprocess.Popen(
         [shell, "-c", cmd],
         stdout=subprocess.PIPE,
@@ -181,6 +277,16 @@ def main():
     reader.start()
     done = threading.Event()
     threading.Thread(target=watch_egress, args=(done,), daemon=True).start()
+    steps_done = threading.Event()
+    steps = threading.Thread(target=watch_steps, args=(logs, steps_done), daemon=True)
+    steps.start()
+
+    def last_steps():
+        steps_done.set()
+        steps.join(timeout=5)
+        if not steps.is_alive():
+            logs.copy(last=True)
+
     last_cpu = None
     last_sample = time.monotonic()
     while child.poll() is None:
@@ -199,9 +305,11 @@ def main():
         if quiet_for >= secs:
             report(secs, procs_of(child.pid), child.pid)
             stop(child)
+            last_steps()
             done.set()
             reader.join(timeout=5)
             sys.exit(124)
+    last_steps()
     reader.join(timeout=10)
     # The proxy's last refusals reach the log before the command's end.
     time.sleep(1.2)
