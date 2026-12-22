@@ -17,36 +17,15 @@ type Item = HashMap<String, A>;
 #[async_trait::async_trait]
 pub trait GitHub: Send + Sync {
     /// Asked now.
-    async fn can_read(&self, installation: u64, login: &str, repo: &str) -> Result<bool, String>;
-    /// Asked now. Only what sends an event to a task needs it (the worker);
-    /// without an answer nobody can write.
-    async fn can_write(
-        &self,
-        _installation: u64,
-        _login: &str,
-        _repo: &str,
-    ) -> Result<bool, String> {
-        Ok(false)
-    }
+    async fn can_write(&self, installation: u64, login: &str, repo: &str) -> Result<bool, String>;
     /// May answer from what was read some minutes ago.
-    async fn readable(
+    async fn writable(
         &self,
         team: &str,
         installation: u64,
         login: &str,
         repos: &[String],
     ) -> Result<Vec<String>, String>;
-}
-
-/// Whether `login` can read `repo`, in GitHub's own answer.
-pub async fn ask_can_read(
-    http: &reqwest::Client,
-    token: &str,
-    login: &str,
-    repo: &str,
-) -> Result<bool, String> {
-    let p = ask_permission(http, token, login, repo).await?;
-    Ok(matches!(p.as_str(), "admin" | "write" | "read"))
 }
 
 /// Whether `login` can write to `repo`, in GitHub's own answer.
@@ -272,22 +251,18 @@ impl World for Live<'_> {
             .filter(|id| *id > 0))
     }
 
-    async fn can_read(&self, installation: u64, login: &str, repo: &str) -> Result<bool, String> {
-        self.github.can_read(installation, login, repo).await
-    }
-
     async fn can_write(&self, installation: u64, login: &str, repo: &str) -> Result<bool, String> {
         self.github.can_write(installation, login, repo).await
     }
 
-    async fn readable(
+    async fn writable(
         &self,
         team: &str,
         installation: u64,
         login: &str,
         repos: &[String],
     ) -> Result<Vec<String>, String> {
-        self.github.readable(team, installation, login, repos).await
+        self.github.writable(team, installation, login, repos).await
     }
 
     async fn over_limit(&self, team: &str) -> Result<Option<String>, String> {

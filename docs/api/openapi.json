@@ -2576,7 +2576,7 @@
         ],
         "properties": {
           "code": {
-            "description": "What went wrong, for programs. One of: `bad_request`,\n`invalid_api_key`, `api_key_revoked`, `api_key_expired`,\n`api_key_owner_left`, `unauthorized`, `forbidden`, `missing_scope`,\n`not_available_to_api_keys`, `not_found`, `conflict`,\n`payload_too_large`, `rate_limited`, `token_limit_reached`,\n`internal_error`, `unavailable`. New codes may be added.",
+            "description": "What went wrong, for programs. One of: `bad_request`,\n`invalid_api_key`, `api_key_revoked`, `api_key_expired`,\n`api_key_owner_left`, `unauthorized`, `forbidden`, `missing_scope`,\n`not_available_to_api_keys`, `not_found`, `conflict`,\n`payload_too_large`, `rate_limited`, `token_limit_reached`,\n`choose_repo`, `repo_off`, `repo_unknown`, `no_repo_access`,\n`repo_not_allowed`, `key_needs_repositories`,\n`over_limit`, `plan_limit`, `too_many_starts`,\n`internal_error`, `unavailable`. New codes may be added.",
             "examples": [
               "missing_scope"
             ],
@@ -12718,6 +12718,148 @@
         ],
         "type": "object"
       },
+      "StartRunBody": {
+        "description": "What to start: a task in words, or a ticket.",
+        "properties": {
+          "again": {
+            "default": false,
+            "description": "For a ticket: start again although its earlier run's pull request is\nstill open.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
+          "plan_first": {
+            "default": false,
+            "description": "For a task: write the plan and wait for the member's yes before any\ncode.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
+          "repo": {
+            "default": "",
+            "description": "The repository for a task, `owner/name`. Leave it out to let\nCoderHelm choose: when the task doesn't make it plain, nothing starts\nand the answer is a `409` listing the ones to pick from.",
+            "examples": [
+              "fernway/storefront"
+            ],
+            "type": "string"
+          },
+          "task": {
+            "default": "",
+            "description": "What to do, in plain words. Give this or `ticket`. A task that is\nonly a ticket's address starts that ticket.",
+            "examples": [
+              "Show the delivery date on the order page. It is in the order's `eta` field."
+            ],
+            "type": "string"
+          },
+          "ticket": {
+            "default": "",
+            "description": "A GitHub issue (its address, or `owner/name#42`) or a Jira ticket\nCoderHelm has seen (its address, or `WEB-42`).",
+            "examples": [
+              "https://github.com/fernway/storefront/issues/42"
+            ],
+            "type": "string"
+          },
+          "title": {
+            "default": "",
+            "description": "A short title for a task. Default: its first line.",
+            "examples": [
+              "Delivery date on the order page"
+            ],
+            "type": "string"
+          },
+          "where": {
+            "default": "",
+            "description": "Where it runs. Leave it out for the usual place: the member's own\nmachine when it is ready for the repository, as the team set it up.\n`cloud` always runs in the cloud; `machine:<id>` on one machine the\nmember may use.",
+            "examples": [
+              "cloud"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "StartRunResult": {
+        "description": "What came of a start.",
+        "properties": {
+          "created": {
+            "description": "Whether this call started it.",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "message": {
+            "description": "A sentence to show a person.",
+            "examples": [
+              "CoderHelm started ASK-12 in fernway/storefront."
+            ],
+            "type": "string"
+          },
+          "repo": {
+            "description": "`owner/name`; empty while a ticket's repository isn't picked yet.",
+            "examples": [
+              "fernway/storefront"
+            ],
+            "type": "string"
+          },
+          "repo_why": {
+            "description": "Why this repository, when CoderHelm chose it.",
+            "examples": [
+              "The task names it."
+            ],
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The run's id, for `GET /api/runs/{run_id}`.",
+            "examples": [
+              "01JB8X6F4M2C9QZ3T7V5W1K0HA"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "description": "`queued`: a run was started (now, or by the first call with this\n`Idempotency-Key`). `already_running`: the ticket already has a run\nthat is working; it is the one given here. `pr_open`: the ticket's\nlast run has a pull request still open; it is the one given here.",
+            "examples": [
+              "queued"
+            ],
+            "type": "string"
+          },
+          "ticket_id": {
+            "description": "The ticket's key; a task gets one of its own (`ASK-12`).",
+            "examples": [
+              "ASK-12"
+            ],
+            "type": "string"
+          },
+          "title": {
+            "description": "The run's title.",
+            "examples": [
+              "Delivery date on the order page"
+            ],
+            "type": "string"
+          },
+          "url": {
+            "description": "The run's page in the dashboard.",
+            "examples": [
+              "https://app.coderhelm.com/runs/detail?id=01JB8X6F4M2C9QZ3T7V5W1K0HA"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "created",
+          "run_id",
+          "url",
+          "ticket_id",
+          "repo",
+          "title",
+          "repo_why",
+          "message"
+        ],
+        "type": "object"
+      },
       "StateCounts": {
         "properties": {
           "done_in_jira": {
@@ -15015,7 +15157,7 @@
       "name": "CoderHelm support",
       "url": "https://docs.coderhelm.com/api"
     },
-    "description": "The CoderHelm API lets your own programs start and follow CoderHelm's work: list and inspect runs, retry or cancel them, create and run plans, read the reviewer's reviews, check token usage, manage the webhook endpoints CoderHelm sends your team's events to, and see how deliveries went.\n\nEvery request is authenticated with a team API key sent as a bearer token. Admins create keys in the dashboard under Settings, API keys. A key holds scopes, never more than the admin who made it, and has its own rate limit.\n\nCI jobs upload test reports with a GitHub Actions OIDC token instead of a key, and the webhooks are verified by their signatures.",
+    "description": "The CoderHelm API lets your own programs start and follow CoderHelm's work: start runs from a task or a ticket, list and inspect them, retry or cancel them, create and run plans, read the reviewer's reviews, check token usage, manage the webhook endpoints CoderHelm sends your team's events to, and see how deliveries went.\n\nEvery request is authenticated with a team API key sent as a bearer token. Admins create keys in the dashboard under Settings, API keys. A key holds scopes, never more than the admin who made it, and has its own rate limit. A key made for chosen repositories starts and changes work in those only (`repo_not_allowed`).\n\nCI jobs upload test reports with a GitHub Actions OIDC token instead of a key, and the webhooks are verified by their signatures.",
     "license": {
       "identifier": "MIT",
       "name": "MIT"
@@ -15130,7 +15272,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -15245,7 +15387,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -15382,7 +15524,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -15516,7 +15658,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -15653,7 +15795,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -15800,7 +15942,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -15937,7 +16079,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -16072,7 +16214,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -16209,7 +16351,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -16378,7 +16520,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -16515,7 +16657,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -16724,7 +16866,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -16781,6 +16923,180 @@
           }
         ],
         "summary": "List runs",
+        "tags": [
+          "Runs"
+        ]
+      }
+    },
+    "/api/runs/start": {
+      "post": {
+        "description": "Starts CoderHelm on a task in plain words, or on a ticket, and answers with the run's id and link. No issue is opened for a task: your words are kept with the run.\n\nThe run is the work of the member who made the key, with that member's permissions as they are now: they must still be on the team, and able to write to the repository on GitHub.\n\nSend an `Idempotency-Key` header (any text of up to 128 characters that names this start, such as your job's id). The same key again answers with the same run and starts nothing, so a call that timed out is safe to repeat.\n\nA ticket that already has a run working on it, or a pull request still open, answers with that run and `created: false`.\n\nA key made for chosen repositories works in those only (`repo_not_allowed`). The key of a member with no GitHub account linked needs its repositories chosen (`key_needs_repositories`).\n\nWhen no repository is given and the task doesn't make it plain, nothing starts: the answer is a `409` with code `choose_repo` and `candidates`, the repositories to pick from.",
+        "operationId": "startRun",
+        "parameters": [
+          {
+            "description": "Names this start: the same key is the same run.",
+            "example": "nightly-2026-12-22",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "repo": "fernway/storefront",
+                "task": "Show the delivery date on the order page. It is in the order's `eta` field."
+              },
+              "schema": {
+                "$ref": "#/components/schemas/StartRunBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartRunResult"
+                }
+              }
+            },
+            "description": "The run: started now, or the one that was already there.",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Neither a task nor a ticket, or one that can't be read."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The key is revoked or expired, or the person who made it left the team."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The member can't start runs, or can't write to the repository."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No such repository or ticket for this team."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "A repository has to be picked (`choose_repo`), it is off for runs (`repo_off`), or GitHub isn't connected."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Over the key's rate limit (`rate_limited`), or, for endpoints that start work, over the team's monthly token limit (`token_limit_reached`).",
+            "headers": {
+              "RateLimit-Limit": {
+                "description": "Requests this key may make in a minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Remaining": {
+                "description": "Requests left in the current minute.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "RateLimit-Reset": {
+                "description": "Seconds until the current minute ends and the count starts over.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Retry-After": {
+                "description": "With `rate_limited`: seconds to wait before trying again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Something failed on CoderHelm's side. Safe to retry reads."
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "start_runs"
+            ]
+          }
+        ],
+        "summary": "Start a run",
         "tags": [
           "Runs"
         ]
@@ -16851,7 +17167,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -17008,7 +17324,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -17168,7 +17484,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -17303,7 +17619,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -17618,7 +17934,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -17743,7 +18059,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -17910,7 +18226,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -18053,7 +18369,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -18168,7 +18484,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -18283,7 +18599,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -18523,7 +18839,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -18659,7 +18975,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -18805,7 +19121,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -18951,7 +19267,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -19087,7 +19403,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -19233,7 +19549,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -19379,7 +19695,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -19525,7 +19841,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -19671,7 +19987,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -19817,7 +20133,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -19963,7 +20279,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -20119,7 +20435,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -20285,7 +20601,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -20421,7 +20737,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -20578,7 +20894,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -20723,7 +21039,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -20878,7 +21194,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -21023,7 +21339,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -21176,7 +21492,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -21468,7 +21784,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -21614,7 +21930,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -21750,7 +22066,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -21896,7 +22212,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -22188,7 +22504,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -22460,7 +22776,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -22604,7 +22920,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -22750,7 +23066,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "413": {
             "content": {
@@ -22905,7 +23221,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -23050,7 +23366,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -23196,7 +23512,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -23352,7 +23668,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -23498,7 +23814,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -23642,7 +23958,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {
@@ -23775,7 +24091,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "409": {
             "content": {
@@ -23915,7 +24231,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -24050,7 +24366,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -24205,7 +24521,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -24385,7 +24701,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -24532,7 +24848,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -24699,7 +25015,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -24836,7 +25152,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -24993,7 +25309,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -25130,7 +25446,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "404": {
             "content": {
@@ -25267,7 +25583,7 @@
                 }
               }
             },
-            "description": "The key lacks the scope this endpoint needs (`missing_scope`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
+            "description": "The key lacks the scope this endpoint needs (`missing_scope`), or it is for chosen repositories and this work is in another (`repo_not_allowed`). Or API Gateway refused the request before it reached CoderHelm, with `{\"message\": \"Forbidden\"}`: it carries no key, or a key this install never issued."
           },
           "429": {
             "content": {

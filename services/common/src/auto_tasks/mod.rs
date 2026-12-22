@@ -880,7 +880,7 @@ fn lost_words(r: &Refusal) -> String {
     match r {
         Refusal::NotMember => "Its owner is no longer on the team.".into(),
         Refusal::RoleCantStart => "Its owner's role no longer allows starting runs.".into(),
-        Refusal::NoRepoAccess(r) => format!("Its owner can no longer read {r} on GitHub."),
+        Refusal::NoRepoAccess(r) => format!("Its owner can no longer write to {r} on GitHub."),
         r => r.message(),
     }
 }

@@ -364,10 +364,12 @@ async fn api_key_request(
     }
 
     let method = req.method().as_str().to_ascii_uppercase();
-    let handler = req
+    let route = req
         .extensions()
         .get::<MatchedPath>()
-        .and_then(|m| permissions::routed_handler(&method, m.as_str()));
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_default();
+    let handler = permissions::routed_handler(&method, &route);
     if !openapi::is_key_route(&method, handler) {
         return with_rate_headers(
             key_error(
@@ -417,6 +419,12 @@ async fn api_key_request(
         }
         Access::Allow { effective_role } => effective_role,
     };
+    if method != "GET" && !key.repos.is_empty() {
+        req = match held_to_repos(state, &key, &route, req).await {
+            Ok(r) => r,
+            Err(no) => return with_rate_headers(no, &rate),
+        };
+    }
     let at = now.timestamp().max(0) as u64;
     let claims = Claims {
         sub: format!("APIKEY#{}", key.id),
@@ -447,6 +455,39 @@ async fn api_key_request(
     req.extensions_mut().insert(claims);
     let response = next.run(req).await;
     with_rate_headers(json_error_body(response).await, &rate)
+}
+
+/// The most a held key's request may send; the routes' own limits are lower.
+const HELD_BODY_LIMIT: usize = 8 * 1024 * 1024;
+
+/// The request, when the repositories its key is held to allow it
+/// (`key_reach`).
+async fn held_to_repos(
+    state: &AppState,
+    key: &api_keys::StoredKey,
+    route: &str,
+    req: Request,
+) -> Result<Request, Response> {
+    let (parts, body) = req.into_parts();
+    let bytes = axum::body::to_bytes(body, HELD_BODY_LIMIT)
+        .await
+        .map_err(|_| {
+            key_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_large",
+                "That request is too large.",
+                None,
+            )
+        })?;
+    let sent = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    let path = parts.uri.path();
+    crate::key_reach::check(state, &key.team_id, &key.repos, route, path, &sent)
+        .await
+        .map_err(|no| {
+            let status = StatusCode::from_u16(no.status()).unwrap_or(StatusCode::FORBIDDEN);
+            key_error(status, no.code(), &no.message(), None)
+        })?;
+    Ok(Request::from_parts(parts, axum::body::Body::from(bytes)))
 }
 
 /// An error for an API key request.
@@ -706,6 +747,44 @@ fn extract_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn a_held_keys_request_reaches_its_route_whole_or_not_at_all() {
+        let f = crate::fake_aws::start().await;
+        let state = crate::fake_aws::state_all_tables(&f.url);
+        let key: crate::api_keys::StoredKey = serde_json::from_value(serde_json::json!({
+            "id": "k1", "team_id": "TEAM#t", "name": "ci", "hash": "h",
+            "scopes": ["plans"], "created_by": "USER#a", "created_by_name": "Ann",
+            "created_at": "2030-03-04T14:00:00Z", "rate_limit_per_minute": 60,
+            "hint": "", "repos": ["fernway/storefront"],
+        }))
+        .unwrap();
+        let req = |body: &str| {
+            axum::extract::Request::builder()
+                .method("POST")
+                .uri("/api/plans")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap()
+        };
+        let mine = r#"{"title":"Gift notes","repo":"fernway/storefront"}"#;
+        let r = held_to_repos(&state, &key, "/api/plans", req(mine))
+            .await
+            .unwrap();
+        let sent = axum::body::to_bytes(r.into_body(), 1024).await.unwrap();
+        assert_eq!(sent, mine.as_bytes());
+        let no = held_to_repos(
+            &state,
+            &key,
+            "/api/plans",
+            req(r#"{"title":"Refunds","repo":"fernway/orders-api"}"#),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(no.status(), StatusCode::FORBIDDEN);
+        let said = axum::body::to_bytes(no.into_body(), 4096).await.unwrap();
+        let said: serde_json::Value = serde_json::from_slice(&said).unwrap();
+        assert_eq!(said["code"], "repo_not_allowed");
+    }
 
     #[test]
     fn an_email_link_answers_only_for_its_recipient_signed_in() {

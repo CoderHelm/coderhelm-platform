@@ -109,8 +109,6 @@ pub const WRITE_HANDLERS: &[&str] = &[
     "local_runs::dash::run_where",
     "run_messages::post_message",
     "run_answer::answer_run",
-    "plans::create_plan",
-    "plans::approve_all_and_execute",
     "reviewer::re_review",
     "course::add_rule",
     "course::remove_rule",
@@ -4353,8 +4351,6 @@ mod tests {
         "reviewer::get_review",
         "run_start::start_run",
         "api::retry_run",
-        "plans::create_plan",
-        "plans::approve_all_and_execute",
         "reviewer::re_review",
     ];
 
@@ -4420,13 +4416,9 @@ mod tests {
             decide_any(&write(), &member, Some("run_start::start_run")),
             Ok("member")
         );
-        // A custom role with runs but not plans starts from a ticket, not from words.
+        // A custom role with runs but not plans starts runs.
         let runs_only = custom(&["runs"]);
         assert!(decide_any(&write(), &runs_only, Some("run_start::start_run")).is_ok());
-        assert!(matches!(
-            decide_any(&write(), &runs_only, Some("plans::create_plan")),
-            Err(Refusal::Role(c)) if c.key == "plans"
-        ));
         // Nothing outside the tools, whatever the role: not the dashboard's
         // own routes, not managing keys or connections, not an unknown route.
         let owner = Holder::builtin("owner");

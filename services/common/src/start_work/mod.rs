@@ -10,8 +10,8 @@
 //!
 //! What every caller gets, whatever door the words came through:
 //! - **The member's own permissions, checked every time**: they are still on
-//!   the team, their role may start runs, and they can read the repository
-//!   on GitHub. A message, a webhook body or a ticket can ask for work and
+//!   the team, their role may start runs, and they can write to the
+//!   repository on GitHub. A message, a webhook body or a ticket can ask for work and
 //!   never grants any of it.
 //! - **Once**: the caller's key makes the start idempotent. The record is one
 //!   conditional write, so the same key twice, even at the same moment, is
@@ -123,7 +123,7 @@ pub enum Reach {
     #[default]
     Member,
     /// An API key: the repositories chosen for it. Empty is all its maker
-    /// can read on GitHub, so a maker with no GitHub account linked, who
+    /// can write to on GitHub, so a maker with no GitHub account linked, who
     /// can't be asked about, has to choose.
     Key(Vec<String>),
 }
@@ -233,7 +233,7 @@ pub enum Refusal {
     NotMember,
     /// Their role doesn't include starting runs.
     RoleCantStart,
-    /// GitHub says they can't read it.
+    /// GitHub says they can't write to it.
     NoRepoAccess(String),
     /// The API key is held to other repositories.
     NotForKey(String),
@@ -244,7 +244,7 @@ pub enum Refusal {
     RepoOff(String),
     /// Not one of the team's repositories.
     RepoUnknown(String),
-    /// No repository of the team is on for runs and readable by them.
+    /// No repository of the team is on for runs and theirs to write to.
     NoRepos,
     GitHubNotConnected,
     /// A monthly token limit is reached; the words say which.
@@ -306,9 +306,9 @@ impl Refusal {
             Self::NotMember => "You're not on this team in CoderHelm, so nothing was started.".into(),
             Self::RoleCantStart => "Your role doesn't allow starting runs.".into(),
             Self::NoRepoAccess(r) => {
-                format!("Your GitHub account can't read {r}, so CoderHelm can't start work there for you.")
+                format!("Your GitHub account can't write to {r}, so CoderHelm can't start work there for you.")
             }
-            Self::NotForKey(r) => format!("This API key may not start runs in {r}."),
+            Self::NotForKey(r) => format!("This API key may not work in {r}."),
             Self::KeyNeedsRepos => "This API key can't start runs: the person who made it has no GitHub account linked, so a key of theirs needs its repositories chosen. Link the account, or make a key for chosen repositories.".into(),
             Self::RepoOff(r) => format!(
                 "{r} isn't turned on for CoderHelm runs. An admin turns it on in Repositories."
@@ -362,14 +362,12 @@ pub trait World: Send + Sync {
     async fn repos(&self, team: &str) -> Result<Vec<Repo>, String>;
     /// The team's GitHub installation; `None` when GitHub isn't connected.
     async fn installation(&self, team: &str) -> Result<Option<u64>, String>;
-    /// Whether the login can read `repo` on GitHub, asked now.
-    async fn can_read(&self, installation: u64, login: &str, repo: &str) -> Result<bool, String>;
     /// Whether the login can write to `repo` on GitHub, asked now.
     async fn can_write(&self, installation: u64, login: &str, repo: &str) -> Result<bool, String>;
-    /// Which of `repos` the login can read on GitHub, for a list to choose
+    /// Which of `repos` the login can write to on GitHub, for a list to choose
     /// from: the answer may be some minutes old, so the one that is chosen
-    /// is asked again ([`World::can_read`]).
-    async fn readable(
+    /// is asked again ([`World::can_write`]).
+    async fn writable(
         &self,
         team: &str,
         installation: u64,
@@ -880,7 +878,7 @@ pub async fn count_start(
 
 // ── The repository ──────────────────────────────────────────────────────────
 
-/// `raw` as the team spells it, when it is on and the member can read it.
+/// `raw` as the team spells it, when it is on and the member can write to it.
 async fn allowed_repo(w: &dyn World, team: &str, m: &Member, raw: &str) -> Result<Repo, Refusal> {
     let raw = raw.trim();
     let repos = w
@@ -898,7 +896,7 @@ async fn allowed_repo(w: &dyn World, team: &str, m: &Member, raw: &str) -> Resul
         .ok_or(Refusal::GitHubNotConnected)?;
     let login = m.github_login.trim();
     let ok = login.is_empty()
-        || w.can_read(installation, login, &r.name)
+        || w.can_write(installation, login, &r.name)
             .await
             .map_err(down("GitHub access wasn't read"))?;
     // Whether it is on is only for someone who may see it.
@@ -911,10 +909,10 @@ async fn allowed_repo(w: &dyn World, team: &str, m: &Member, raw: &str) -> Resul
     Ok(r)
 }
 
-/// Those of `repos` the member can read. A member with no GitHub login
+/// Those of `repos` the member can write to. A member with no GitHub login
 /// linked has nothing to check against and sees the team's repositories, as
 /// everywhere else in CoderHelm.
-async fn readable(
+async fn writable(
     w: &dyn World,
     team: &str,
     m: &Member,
@@ -930,7 +928,7 @@ async fn readable(
     }
     let names: Vec<String> = repos.iter().map(|r| r.name.clone()).collect();
     let ok = w
-        .readable(team, installation, &m.github_login, &names)
+        .writable(team, installation, &m.github_login, &names)
         .await
         .map_err(down("GitHub access wasn't read"))?;
     Ok(repos
@@ -963,7 +961,7 @@ pub async fn repos_for(w: &dyn World, team: &str, m: &Member) -> Result<Vec<Repo
         .into_iter()
         .filter(|r| r.enabled)
         .collect();
-    readable(w, team, m, &on).await
+    writable(w, team, m, &on).await
 }
 
 fn candidates(repos: &[Repo]) -> Vec<Candidate> {

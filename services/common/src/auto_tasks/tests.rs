@@ -207,7 +207,7 @@ async fn it_stops_when_its_owner_leaves_or_loses_access() {
         .push(("dana".into(), "fernway/storefront".into()));
     let e = noted(go(&w, &r, "a").await);
     assert_eq!((e.did, e.failure), (Did::Refused, true));
-    assert!(task(&w).await.off_why.contains("can no longer read"));
+    assert!(task(&w).await.off_why.contains("can no longer write to"));
     w.closed.lock().unwrap().clear();
 
     set(&w, &weekly()).await;

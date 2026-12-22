@@ -91,6 +91,8 @@ pub async fn list(
                 "label": c.label,
                 "always": c.key == keys::BASE_SCOPE,
                 "allowed": actor.holds(c.key),
+                // It starts or changes work, so the key's repositories matter.
+                "works": keys::works(c.key),
             })
         })
         .collect();
@@ -124,8 +126,7 @@ pub async fn list(
             "max_keys": MAX_KEYS_PER_TEAM,
             "max_repos": MAX_REPOS,
         },
-        // With none linked, a key that starts runs needs its repositories
-        // chosen.
+        // With none linked, a key that works needs its repositories chosen.
         "github_linked": claims.github_login.as_deref().is_some_and(|l| !l.trim().is_empty()),
     })))
 }
@@ -141,16 +142,14 @@ pub struct CreateBody {
     pub expires_in_days: Option<i64>,
     #[serde(default)]
     pub rate_limit_per_minute: Option<u32>,
-    /// The repositories a key with `start_runs` may start runs in. Empty is
-    /// all its maker can read on GitHub.
+    /// The repositories a key that starts or changes work may do it in.
+    /// Empty holds it to none.
     #[serde(default)]
     pub repos: Vec<String>,
 }
 
 /// Repositories one key is held to at most.
 const MAX_REPOS: usize = 50;
-/// The scope the choice of repositories is about.
-const START_SCOPE: &str = "start_runs";
 
 /// The repositories of a new key, as the team spells them. Only those its
 /// maker may start runs in themselves, so a key never reaches past them.
@@ -160,7 +159,7 @@ async fn key_repos(
     asked: &[String],
 ) -> Result<Vec<String>, ApiError> {
     use super::start_work::refused;
-    use common::start_work as sw;
+    use common::start_work::{self as sw, World as _};
     if asked.len() > MAX_REPOS {
         return Err(fail(
             StatusCode::BAD_REQUEST,
@@ -169,14 +168,17 @@ async fn key_repos(
     }
     let kit = super::start_work::kit(state, &claims.team_id).await;
     let w = kit.world();
-    let me = sw::member_who_may(&w, &claims.team_id, &claims.sub)
+    // Their role covers the scopes already; what is left is whose they are.
+    let me = w
+        .member(&claims.team_id, &claims.sub)
         .await
-        .map_err(refused)?;
+        .map_err(|e| internal("The key's maker wasn't read", e))?
+        .ok_or_else(|| refused(sw::Refusal::NotMember))?;
     if asked.is_empty() {
         sw::Reach::Key(Vec::new()).only(&me).map_err(|_| {
             fail(
                 StatusCode::BAD_REQUEST,
-                "Choose the repositories this key may start runs in. You have no GitHub account linked, so CoderHelm can't tell which ones are yours.",
+                "Choose the repositories this key may work in. You have no GitHub account linked, so CoderHelm can't tell which ones are yours.",
             )
         })?;
         return Ok(Vec::new());
@@ -193,7 +195,7 @@ async fn key_repos(
                 fail(
                     StatusCode::BAD_REQUEST,
                     &format!(
-                        "You can't start runs in {}.",
+                        "You can't start work in {}.",
                         common::truncate_str(a.trim(), 140)
                     ),
                 )
@@ -264,7 +266,7 @@ pub async fn create(
     let now = chrono::Utc::now();
     let (name, scopes, expires_at, rate) = check_create(&claims.holder(), &body, now)
         .map_err(|m| fail(StatusCode::BAD_REQUEST, &m))?;
-    let repos = if scopes.iter().any(|s| s == START_SCOPE) {
+    let repos = if scopes.iter().any(|s| keys::works(s)) {
         key_repos(&state, &claims, &body.repos).await?
     } else {
         Vec::new()
@@ -317,7 +319,7 @@ pub async fn create(
                 scopes.join(", "),
                 match repos.as_slice() {
                     [] => String::new(),
-                    r => format!("Starts runs in {}. ", r.join(", ")),
+                    r => format!("Works in {}. ", r.join(", ")),
                 },
                 match &expires_at {
                     Some(at) => format!("Expires {}.", &at[..10]),

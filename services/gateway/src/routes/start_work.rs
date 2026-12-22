@@ -24,13 +24,13 @@ pub struct Hub<'a>(pub &'a AppState);
 
 #[async_trait::async_trait]
 impl live::GitHub for Hub<'_> {
-    async fn can_read(&self, installation: u64, login: &str, repo: &str) -> Result<bool, String> {
+    async fn can_write(&self, installation: u64, login: &str, repo: &str) -> Result<bool, String> {
         super::local_runs::github_permission(self.0, installation, repo, login)
             .await
-            .map(|p| super::local_runs::can_read(&p))
+            .map(|p| super::local_runs::can_write(&p))
     }
 
-    async fn readable(
+    async fn writable(
         &self,
         team: &str,
         _installation: u64,
@@ -38,14 +38,7 @@ impl live::GitHub for Hub<'_> {
         repos: &[String],
     ) -> Result<Vec<String>, String> {
         let token = super::brain::github_token(self.0, team).await;
-        let all = repos
-            .iter()
-            .map(|r| common::repo_read::RepoInfo::new(r, ""))
-            .collect();
-        let (keep, _) =
-            crate::bases::visible_repos(self.0, team, "member", Some(login), token.as_deref(), all)
-                .await;
-        Ok(keep.into_iter().map(|r| r.name).collect())
+        Ok(crate::bases::writable_repos(self.0, team, login, token.as_deref(), repos).await)
     }
 }
 
@@ -118,6 +111,9 @@ pub async fn options(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
 ) -> Result<Json<Value>, Refused> {
+    if claims.require_role(1).is_err() {
+        return Err(refused(Refusal::RoleCantStart));
+    }
     let team = claims.team_id.as_str();
     let kit = kit(&state, team).await;
     let w = kit.world();
@@ -157,6 +153,9 @@ pub async fn run_where(
     Extension(claims): Extension<Claims>,
     Query(q): Query<WhereQuery>,
 ) -> Result<Json<Value>, Refused> {
+    if claims.require_role(1).is_err() {
+        return Err(refused(Refusal::RoleCantStart));
+    }
     let team = claims.team_id.as_str();
     let kit = kit(&state, team).await;
     let w = kit.world();

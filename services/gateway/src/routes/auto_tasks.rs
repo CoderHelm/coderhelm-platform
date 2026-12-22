@@ -194,9 +194,9 @@ pub async fn set_switch(
     Extension(claims): Extension<Claims>,
     Json(body): Json<OnBody>,
 ) -> Reply {
-    claims
-        .require_role(3)
-        .map_err(|c| fail(c, "Only admins can turn automatic tasks on or off."))?;
+    if let Err(c) = claims.require_role(3) {
+        return Err(fail(c, "Only admins can turn automatic tasks on or off."));
+    }
     roles::record(
         &state,
         &claims,
@@ -260,7 +260,7 @@ async fn from_body(
     sw::may_start(&w, team, &t.owner, &t.repo)
         .await
         .map_err(refused)?;
-    // What happens in a repository is only for someone who may read it.
+    // What happens in a repository is only for someone who may start work there.
     if let Trigger::Event { repo, .. } = &t.trigger {
         if !repo.is_empty() && !repo.eq_ignore_ascii_case(&t.repo) {
             sw::may_start(&w, team, &t.owner, repo)
@@ -316,6 +316,9 @@ pub async fn create(
     Extension(claims): Extension<Claims>,
     Json(body): Json<TaskBody>,
 ) -> Reply {
+    if claims.require_role(1).is_err() {
+        return Err(refused(sw::Refusal::RoleCantStart));
+    }
     let team = claims.team_id.as_str();
     let have = at::list(&kv(&state), team)
         .await
@@ -374,6 +377,9 @@ pub async fn update(
     Path(id): Path<String>,
     Json(body): Json<TaskBody>,
 ) -> Reply {
+    if claims.require_role(1).is_err() {
+        return Err(refused(sw::Refusal::RoleCantStart));
+    }
     let team = claims.team_id.as_str();
     let (old, rev) = load(&state, &claims, &id).await?;
     owner_only(&old, &claims)?;
@@ -393,6 +399,9 @@ pub async fn set_on(
     Path(id): Path<String>,
     Json(body): Json<OnBody>,
 ) -> Reply {
+    if claims.require_role(1).is_err() {
+        return Err(refused(sw::Refusal::RoleCantStart));
+    }
     let team = claims.team_id.as_str();
     let (mut t, rev) = load(&state, &claims, &id).await?;
     if body.on {
@@ -430,6 +439,9 @@ pub async fn remove(
     Extension(claims): Extension<Claims>,
     Path(id): Path<String>,
 ) -> Reply {
+    if claims.require_role(1).is_err() {
+        return Err(refused(sw::Refusal::RoleCantStart));
+    }
     let team = claims.team_id.as_str();
     let (mut t, _) = load(&state, &claims, &id).await?;
     owner_or_admin(&t, &claims)?;
@@ -449,6 +461,9 @@ pub async fn new_secret(
     Extension(claims): Extension<Claims>,
     Path(id): Path<String>,
 ) -> Reply {
+    if claims.require_role(1).is_err() {
+        return Err(refused(sw::Refusal::RoleCantStart));
+    }
     let team = claims.team_id.as_str();
     let (mut t, rev) = load(&state, &claims, &id).await?;
     owner_only(&t, &claims)?;
@@ -486,6 +501,9 @@ pub async fn test(
     Path(id): Path<String>,
     Json(body): Json<TestBody>,
 ) -> Reply {
+    if claims.require_role(1).is_err() {
+        return Err(refused(sw::Refusal::RoleCantStart));
+    }
     let team = claims.team_id.as_str();
     let (t, _) = load(&state, &claims, &id).await?;
     owner_only(&t, &claims)?;
