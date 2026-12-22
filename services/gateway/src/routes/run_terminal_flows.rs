@@ -243,7 +243,9 @@ async fn an_open_stream_is_checked_again() {
     let w = world("running").await;
     let claims =
         jwt::validate_token(&w.session(TEAM, "USER#ann"), &w.state.secrets.jwt_secret).unwrap();
-    let proof = SignInProof::new(false, "password").stamped(chrono::Utc::now().timestamp() as u64);
+    let token = w.token(TEAM, "USER#ann", jwt::TERMINAL_AUDIENCE);
+    let secret = &w.state.secrets.jwt_secret;
+    let proof = jwt::read_scoped_proof(&token, jwt::TERMINAL_AUDIENCE, secret);
     assert!(super::allowed(&w.state, &claims, &proof).await.is_ok());
     w.state
         .dynamo

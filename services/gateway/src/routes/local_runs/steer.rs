@@ -90,6 +90,7 @@ pub async fn team_runs(
         Ok(c) => c,
         Err(r) => return r,
     };
+    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
     let q: crate::routes::api::RunsQuery =
         serde_json::from_value(serde_json::json!({ "limit": 20, "q": which.q }))
             .unwrap_or_default();
@@ -142,6 +143,7 @@ pub async fn retry(
         Ok(c) => c,
         Err(r) => return r,
     };
+    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
     // Where it was asked from, or as the run went before.
     let run_where = match req.place.as_str() {
         "" => None,
@@ -206,6 +208,7 @@ pub async fn say(
         Ok(c) => c,
         Err(r) => return r,
     };
+    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
     match run_messages::say(&state, &c.member, &run_id, &req.text, Source::Cli).await {
         Ok(s) => ok(SayAnswer {
             run_id: s.run_id,
@@ -238,6 +241,7 @@ pub async fn conversation(
         Ok(c) => c,
         Err(r) => return r,
     };
+    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
     match run_messages::conversation(&state, &c.member.team_id, &run_id, q.after.as_deref()).await {
         Ok(conv) => {
             let v = serde_json::to_value(&conv).unwrap_or_default();

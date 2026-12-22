@@ -2425,6 +2425,7 @@ async fn compute_page(
     let signals_as_of = gathered.as_ref().and_then(|g| g.as_of);
     let login = claims.github_login.clone().unwrap_or_default();
     let read_whole = whole_read(&sources, &reads, gathered.is_some(), signals_pending);
+    let places = super::run_places::places(&state, &claims, &reads.runs).await;
     for _ in 0..3 {
         let (mut prefs, v) = read_prefs(&state, &claims.team_id, &user).await;
         let before = prefs.clone();
@@ -2445,6 +2446,7 @@ async fn compute_page(
             },
             &mut prefs,
         );
+        super::ticket_details::say_places(&mut out["working"], &places);
         let mut sources = sources.clone();
         // The person's open pull requests that the records hold and the page
         // shows none of: the read is not whole, and says so.
