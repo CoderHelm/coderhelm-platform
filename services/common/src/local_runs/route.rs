@@ -343,6 +343,11 @@ pub fn carried_fields(m: &crate::messages::TicketMessage) -> Vec<(&'static str, 
             out.push((k, v.to_string()));
         }
     }
+    // How it was settled: for the run page and the record, never carried
+    // to the next run (that one is settled again).
+    if let Some(s) = m.route_from {
+        out.push((super::assignee::FIELD_ROUTE_FROM, s.as_str().to_string()));
+    }
     out
 }
 

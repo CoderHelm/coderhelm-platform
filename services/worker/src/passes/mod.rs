@@ -1468,6 +1468,7 @@ pub mod fix_location;
 pub(crate) mod flaky;
 pub mod followup_dedupe;
 pub mod followups;
+pub(crate) mod format_fix;
 pub mod formatter;
 pub(crate) mod foryou_revert;
 pub(crate) mod generators;
@@ -1846,6 +1847,14 @@ pub async fn orchestrate_ticket(
             );
             return Ok(());
         }
+    }
+
+    // Who the run is for, settled once by the one step every new run of a
+    // ticket passes (`common::local_runs::assignee`): the tracker now, then
+    // what the message carried, then the ticket's earlier runs, then nobody.
+    // A continuation keeps the placement its run started with.
+    if !is_continuation {
+        local_run::assignee::settle(state, &mut msg).await;
     }
 
     if is_continuation {
@@ -5363,6 +5372,7 @@ false,
             writes: Default::default(),
             outside_plan: Vec::new(),
             refused: Vec::new(),
+            guarded: Vec::new(),
             owed: Vec::new(),
             description_rebuild: false,
             // The first attempt's lookups weren't kept; the proof check's
@@ -5738,6 +5748,28 @@ false,
                     )
                     .await;
                     fixed_by_code = !repair.written.is_empty() && !has_review_feedback;
+                } else if let Some(cause) = format_fix::cause(&feedback) {
+                    let done = format_fix::repair(
+                        &generators::LockWork {
+                            state,
+                            msg,
+                            github: &github,
+                            branch: &branch_name,
+                            run_id,
+                            deadline: implement_deadline,
+                            provider: &provider,
+                        },
+                        0,
+                    )
+                    .await;
+                    add_progress_note(
+                        state,
+                        &msg.team_id,
+                        run_id,
+                        &format_fix::repair_note(&cause, &done),
+                    )
+                    .await;
+                    fixed_by_code = !done.written.is_empty() && !has_review_feedback;
                 }
                 let fix_base =
                     round::branch_head(&github, &msg.repo_owner, &msg.repo_name, &branch_name)
@@ -8018,6 +8050,25 @@ false,
                 return Err(stopped_keeping(&why, &kept).into());
             }
         }
+        // CI checks formatting: the changed files are formatted by its own
+        // formatter before the pull request opens, never by a fix round
+        // after CI is red.
+        let format_work = plan_coverage::Work {
+            state,
+            msg,
+            github: &github,
+            plan: &plan_result,
+            branch: &branch_name,
+            rules: &rules,
+            repo_instructions: &repo_instructions,
+            provider: &provider,
+            file_cache: &file_cache,
+            run_id,
+            deadline: implement_deadline,
+        };
+        if let Some(n) = format_fix::before_pr(&format_work).await {
+            add_progress_note(state, &msg.team_id, run_id, &n).await;
+        }
     }
     // What is open whatever the checks find: tasks the plan marks optional and
     // the change left out, what the ticket needs that this run didn't do (a
@@ -8567,8 +8618,15 @@ false,
     // own on the pull request (`finish_planned`): the first is parked for
     // the resume that follows. A parked security round goes first; the
     // planned-work round starts after it.
+    let mut planned_now = 0;
     let planned_round = if security_round.is_none() {
-        finish_planned::first_round(&unfinished, chrono::Utc::now())
+        // Work that needs another open change waits for it instead
+        // (`change_wait::hold_at_end`).
+        let (build, _) =
+            change_wait::split_planned(state, msg, run_id, &finish_planned::listed(&unfinished))
+                .await;
+        planned_now = build.len();
+        finish_planned::first_round_of(&build, chrono::Utc::now())
     } else {
         None
     };
@@ -8580,7 +8638,7 @@ false,
             run_id,
             &format!(
                 "{} planned task(s) are still not done: CoderHelm keeps working them on the pull request in rounds of its own",
-                finish_planned::listed(&unfinished).len()
+                planned_now
             ),
         )
         .await;
@@ -8797,17 +8855,12 @@ async fn plan_again_or_stop(
 /// The run's error when it has no usable plan: what the plan lacked and
 /// what CoderHelm already did about it, as CoderHelm's own failure.
 pub(crate) fn plan_failure(why: &str, no_step: Option<&str>) -> String {
-    let tried = match no_step {
-        Some(reason) => format!(
-            "after asking the planner again for what was missing; it couldn't plan again in a \
-             fresh step ({reason})"
-        ),
-        None => "after asking the planner again for what was missing and planning again in a \
-                 fresh step"
-            .to_string(),
-    };
+    let no_step = no_step
+        .map(|reason| format!(" It couldn't plan again ({reason})."))
+        .unwrap_or_default();
+    let why = why.trim().trim_end_matches('.');
     format!(
-        "CoderHelm couldn't write a usable plan for this ticket: {why}, {tried}. This is \
+        "CoderHelm couldn't write a usable plan for this ticket: {why}.{no_step} This is \
          CoderHelm's own failure, not the ticket's."
     )
 }
@@ -9513,6 +9566,7 @@ async fn run_repo_pipeline(
             writes: Default::default(),
             outside_plan: Vec::new(),
             refused: Vec::new(),
+            guarded: Vec::new(),
             owed: Vec::new(),
             description_rebuild: false,
             evidence: proof::RunEvidence {
@@ -9914,6 +9968,23 @@ async fn run_repo_pipeline(
             .into());
         }
     };
+    // Formatting, by the formatter CI checks with (see the path above).
+    let format_work = plan_coverage::Work {
+        state,
+        msg,
+        github,
+        plan: &repo_plan,
+        branch: branch_name,
+        rules,
+        repo_instructions,
+        provider,
+        file_cache,
+        run_id,
+        deadline: implement_deadline,
+    };
+    if let Some(n) = format_fix::before_pr(&format_work).await {
+        add_progress_note(state, &msg.team_id, run_id, &n).await;
+    }
     // What is open whatever the checks find. What the ticket needs outside the
     // code is counted once: in the pull request of the repository its steps act
     // on (the same plan check the single-repository path makes).
@@ -10439,6 +10510,12 @@ async fn create_run_record(
     if let Some(l) = msg.assignee_link.as_deref().filter(|l| !l.is_empty()) {
         put = put.item(common::local_runs::route::FIELD_ASSIGNEE_LINK, attr_s(l));
     }
+    if let Some(r) = msg.route_from {
+        put = put.item(
+            common::local_runs::assignee::FIELD_ROUTE_FROM,
+            attr_s(r.as_str()),
+        );
+    }
     if let Some(ticket) = plan_ticket {
         if let Some((plan_id, title, by, task_id)) =
             plan_execute::plan_of_ticket(state, &msg.team_id, &ticket).await
@@ -10755,8 +10832,14 @@ async fn finish_without_code(
     // nothing". The run waits for that change (one note on the ticket) and
     // goes on by itself once it merges (`change_wait`).
     if outside {
-        if let Some(dep) =
-            change_wait::dependency_for(state, msg, run_id, decision.cause.trim()).await
+        if let Some(dep) = change_wait::dependency_for(
+            state,
+            msg,
+            run_id,
+            decision.cause.trim(),
+            &decision.waits_for,
+        )
+        .await
         {
             change_wait::begin(state, msg, run_id, dep, usage).await;
             return NoCodeEnd::Ended;
@@ -10813,7 +10896,7 @@ async fn finish_without_code(
                 return NoCodeEnd::PlanAgain(format!(
                     "the plan stopped on a change outside the code that leaves nothing for a \
                      person and waits for nothing ({})",
-                    decision.cause.trim()
+                    common::rendered::first_sentence(&decision.cause, 200)
                 ));
             }
         }
@@ -12131,6 +12214,34 @@ pub(crate) async fn add_progress_note(
         message,
     )
     .await;
+}
+
+/// [`add_progress_note`] for a fact that holds from one step to the next:
+/// said the first time, and again only when its words change. `field` is the
+/// run's attribute that keeps what was said.
+pub(crate) async fn add_progress_note_once(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    field: &str,
+    message: &str,
+) {
+    let new = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", AttributeValue::S(team_id.to_string()))
+        .key("run_id", AttributeValue::S(run_id.to_string()))
+        .update_expression("SET #f = :m")
+        .condition_expression("attribute_not_exists(#f) OR #f <> :m")
+        .expression_attribute_names("#f", field)
+        .expression_attribute_values(":m", AttributeValue::S(message.to_string()))
+        .send()
+        .await
+        .is_ok();
+    if new {
+        add_progress_note(state, team_id, run_id, message).await;
+    }
 }
 
 /// Write a conversation log to S3 for the agent log viewer: a new file per

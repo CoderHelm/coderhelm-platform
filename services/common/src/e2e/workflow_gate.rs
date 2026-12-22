@@ -1335,6 +1335,54 @@ impl Skipped {
         }
     }
 
+    /// Which of the pull request's checks didn't run, why, and what starts
+    /// each: for the run page. It only says so. CoderHelm starts none of
+    /// them here: tests on real devices cost money and share accounts, and
+    /// starting them is the team's choice. `None` when nothing was skipped
+    /// for a reason that can be read.
+    pub fn not_run_line(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if !self.draft_gated.is_empty() {
+            parts.push(format!(
+                "{} (skips drafts, and starts once this pull request is ready)",
+                list(&self.draft_gated)
+            ));
+        }
+        if !self.draft_no_start.is_empty() {
+            parts.push(format!(
+                "{} (skips drafts, and starts on the first push after this pull request is ready)",
+                list(&self.draft_no_start)
+            ));
+        }
+        for g in &self.label_gated {
+            let (labels, join) = if g.any.is_empty() {
+                (&g.all, " and ")
+            } else {
+                (&g.any, " or ")
+            };
+            let names: Vec<String> = labels
+                .iter()
+                .filter(|l| *l != ANY_LABEL)
+                .map(|l| shown(l))
+                .collect();
+            parts.push(if names.is_empty() {
+                format!("`{}` (starts when a label is added)", g.check)
+            } else {
+                format!(
+                    "`{}` (starts when the label {} is added)",
+                    g.check,
+                    names.join(join)
+                )
+            });
+        }
+        (!parts.is_empty()).then(|| {
+            format!(
+                "Not run on this pull request: {}. CoderHelm didn't start them.",
+                parts.join("; ")
+            )
+        })
+    }
+
     /// What a person can do, in one sentence, when CoderHelm can't start
     /// the skipped checks itself: exactly what is missing (a label the
     /// team's rules don't let it add, a permission an admin grants, a

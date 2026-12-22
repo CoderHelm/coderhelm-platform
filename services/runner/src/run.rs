@@ -503,7 +503,12 @@ fn upload_work(
         UploadKind::Final => format!("{}: finish the round", c.brief.ticket_key),
         UploadKind::Checkpoint => format!("{}: checkpoint", c.brief.ticket_key),
     };
-    let _ = git::commit_all(worktree, &msg);
+    if let Err(e) = git::commit_all(worktree, &msg) {
+        log::event(
+            "work_not_committed",
+            &[("run", &c.run_id), ("error", e.class)],
+        );
+    }
     let commits = upload::commits_without(
         worktree,
         &c.brief.base_sha,
@@ -2086,6 +2091,10 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 end = End::new(Outcome::Failed, "R-UPLOAD-REFUSED", None);
             }
             Ok(None) if kind == UploadKind::Final => {
+                // Changes that couldn't be committed are still changes.
+                if git::uncommitted(&worktree) {
+                    keep_unsent(&worktree);
+                }
                 end = End::new(Outcome::Failed, "R-NO-CHANGES", None);
             }
             Ok(_) => {}

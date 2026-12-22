@@ -295,6 +295,9 @@ fn words_of(cmd: &str) -> Vec<String> {
                 break;
             }
         }
+        if words.first().is_some_and(|w| w == "xargs") {
+            words.drain(..xargs_len(&words));
+        }
         if words.len() == before {
             break;
         }
@@ -305,6 +308,26 @@ fn words_of(cmd: &str) -> Vec<String> {
         }
     }
     words
+}
+
+/// How many of `words` are `xargs` and its own flags with their values: the
+/// command it runs starts after them (`xargs -0 -r -n 50 npx prettier`).
+fn xargs_len(words: &[String]) -> usize {
+    let number = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit());
+    let mut at = 1;
+    while let Some(flag) = words.get(at).filter(|w| w.starts_with('-')) {
+        at += 1;
+        // The next word is the flag's value when it can't be a program.
+        let value = words.get(at).is_some_and(|v| match flag.as_str() {
+            "-n" | "-p" | "-l" | "-s" | "--max-args" | "--max-procs" | "--max-lines" => number(v),
+            "-i" | "--replace" => v.contains("{}") || v.contains('%'),
+            "-d" | "--delimiter" => v.starts_with('\\') || v.len() == 1,
+            "-a" | "--arg-file" => true,
+            _ => false,
+        });
+        at += usize::from(value);
+    }
+    at.min(words.len())
 }
 
 /// Whether `words` (from [`words_of`]) run `t`.
@@ -842,13 +865,20 @@ fn runs_on_pull_request(on: &Value, base: &str) -> bool {
 /// commands), each matched against the tool table. Empty when a pull request
 /// doesn't trigger it. A workflow YAML can't read is scanned line by line,
 /// as long as it names `pull_request`.
-fn workflow_commands(wf: &Workflow, base: &str) -> Vec<CiCommand> {
-    commands_of(wf, Some(base))
+fn workflow_commands(wf: &Workflow, base: &str, all: &[Workflow]) -> Vec<CiCommand> {
+    commands_of(wf, Some(base), all, 0)
 }
 
 /// [`workflow_commands`] for a pull request into `base`; with `None`, the
-/// check commands of the workflow whatever triggers it.
-fn commands_of(wf: &Workflow, base: Option<&str>) -> Vec<CiCommand> {
+/// check commands of the workflow whatever triggers it. `all`: the
+/// repository's workflow files, for a job that calls one of them.
+fn commands_of(
+    wf: &Workflow,
+    base: Option<&str>,
+    all: &[Workflow],
+    depth: usize,
+) -> Vec<CiCommand> {
+    let mut nested: Vec<CiCommand> = Vec::new();
     let file = wf.path.rsplit('/').next().unwrap_or(&wf.path).to_string();
     let mut found: Vec<(String, Option<String>, String)> = Vec::new();
     match serde_yaml::from_str::<Value>(&wf.text) {
@@ -869,6 +899,17 @@ fn commands_of(wf: &Workflow, base: Option<&str>) -> Vec<CiCommand> {
                     .and_then(|r| get(r, "working-directory"))
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                // A job that is another workflow file of this repository runs
+                // that file's jobs.
+                if let Some(called) = get(job, "uses")
+                    .and_then(Value::as_str)
+                    .and_then(|u| u.strip_prefix("./"))
+                    .filter(|_| depth < 3)
+                    .and_then(|u| all.iter().find(|w| w.path == u))
+                {
+                    nested.extend(commands_of(called, None, all, depth + 1));
+                    continue;
+                }
                 let Some(steps) = get(job, "steps").and_then(Value::as_sequence) else {
                     continue;
                 };
@@ -902,22 +943,22 @@ fn commands_of(wf: &Workflow, base: Option<&str>) -> Vec<CiCommand> {
         }
         Err(_) => {}
     }
-    found
-        .into_iter()
-        .filter_map(|(job, dir, cmd)| {
-            let m = classify_command(&cmd)?;
-            Some(CiCommand {
-                id: String::new(),
-                kind: m.kind,
-                tool: m.tool,
-                cmd,
-                workflow: file.clone(),
-                job,
-                dir: dir.filter(|d| !d.trim().is_empty() && d.trim() != "."),
-                sandbox: m.sandbox,
-            })
+    let own = found.into_iter().filter_map(|(job, dir, cmd)| {
+        let m = classify_command(&cmd)?;
+        Some(CiCommand {
+            id: String::new(),
+            kind: m.kind,
+            tool: m.tool,
+            cmd,
+            workflow: file.clone(),
+            job,
+            dir: dir.filter(|d| !d.trim().is_empty() && d.trim() != "."),
+            sandbox: m.sandbox,
         })
-        .collect()
+    });
+    let mut out: Vec<CiCommand> = own.collect();
+    out.append(&mut nested);
+    out
 }
 
 /// Every check command the repository's CI runs on a pull request into
@@ -928,7 +969,7 @@ fn commands_of(wf: &Workflow, base: Option<&str>) -> Vec<CiCommand> {
 pub fn pr_commands(workflows: &[Workflow], base: &str) -> Vec<CiCommand> {
     let mut out: Vec<CiCommand> = Vec::new();
     for wf in workflows {
-        for c in workflow_commands(wf, base) {
+        for c in workflow_commands(wf, base, workflows) {
             if out.len() >= MAX_CI_COMMANDS {
                 break;
             }
@@ -952,7 +993,7 @@ pub fn build_commands(workflows: &[Workflow], base: &str) -> Vec<common::runtime
     let mut out: Vec<common::runtime_proof::CiBuild> = Vec::new();
     for on_pull_request in [true, false] {
         for wf in workflows {
-            let cmds = commands_of(wf, on_pull_request.then_some(base));
+            let cmds = commands_of(wf, on_pull_request.then_some(base), workflows, 0);
             for c in cmds.into_iter().filter(|c| c.kind == CheckKind::Build) {
                 if out.iter().any(|o| o.cmd == c.cmd && o.dir == c.dir) {
                     continue;
@@ -989,30 +1030,231 @@ pub fn gates_from_workflows(workflows: &[Workflow], base: &str) -> Vec<CheckKind
     kinds_from(&pr_commands(workflows, base))
 }
 
+/// Stands in a step's command for the branch's changed files, where CI's
+/// own command takes its files from a pipe or a variable
+/// ([`with_changed_files`]).
+pub const CHANGED_FILES: &str = "\"$CODERHELM_CHANGED_FILES\"";
+/// [`CHANGED_FILES`], JavaScript and TypeScript only: a formatter that runs
+/// inside the linter reads no other file.
+pub const CHANGED_CODE: &str = "\"$CODERHELM_CHANGED_CODE\"";
+
+/// Flags whose value is a setting, never a list of files.
+const SETTING_FLAGS: &[&str] = &[
+    "--config",
+    "--ignore-path",
+    "--ignore-pattern",
+    "--parser",
+    "--format",
+    "--max-warnings",
+    "--ext",
+    "--cache-location",
+    "--exclude",
+    "--select",
+];
+
+/// CI's command as the sandbox can run it. One that takes its files from
+/// elsewhere (`git diff … | xargs prettier --check`, `prettier --check
+/// $FILES`, `… ${{ steps.changed.outputs.files }}`) gets [`CHANGED_FILES`]
+/// in their place: run as written it has no file to check, so the sandbox
+/// passed formatting that CI then failed. Any other command as it is.
+/// `None` when a setting of it comes from a variable only CI knows.
+pub fn runnable(cmd: &str) -> Option<String> {
+    let mut words: Vec<String> = Vec::new();
+    // `${{ a.b }}` and `$(a b)` are one word each.
+    let mut open: Option<&str> = None;
+    for w in cmd.split_whitespace() {
+        if let Some(end) = open {
+            if let Some(last) = words.last_mut() {
+                last.push(' ');
+                last.push_str(w);
+            }
+            if w.contains(end) {
+                open = None;
+            }
+            continue;
+        }
+        if w.contains("${{") && !w.contains("}}") {
+            open = Some("}}");
+        } else if w.contains("$(") && !w.contains(')') {
+            open = Some(")");
+        }
+        words.push(w.to_string());
+    }
+    let mut fed = false;
+    let bare = |w: &String| w.trim_matches(['"', '\'']).to_string();
+    if let Some(at) = words.iter().position(|w| bare(w) == "xargs") {
+        let lower: Vec<String> = words[at..].iter().map(|w| bare(w).to_lowercase()).collect();
+        words.drain(..at + xargs_len(&lower));
+        fed = true;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for w in words {
+        let b = bare(&w);
+        if !(b.starts_with('$') || b.starts_with("{}")) {
+            out.push(w);
+            continue;
+        }
+        if out
+            .last()
+            .is_some_and(|p| SETTING_FLAGS.contains(&p.to_lowercase().as_str()))
+        {
+            return None;
+        }
+        fed = true;
+    }
+    while out
+        .first()
+        .is_some_and(|w| matches!(w.as_str(), "do" | "then" | "else" | "!"))
+    {
+        out.remove(0);
+    }
+    if out.is_empty() {
+        return None;
+    }
+    let cmd = out.join(" ");
+    Some(if fed {
+        format!("{cmd} {CHANGED_FILES}")
+    } else {
+        cmd
+    })
+}
+
+/// Files of a branch a command line carries at most.
+const MAX_FED_FILES: usize = 400;
+
+/// `cmd` for a branch that changes `changed`: a command that takes the
+/// changed files ([`CHANGED_FILES`]) gets the ones under `dir` its tool
+/// reads, relative to `dir`, the deleted ones left out where it runs.
+/// `None` when it takes files and none is left: there is nothing to check.
+pub fn for_files(cmd: &str, dir: Option<&str>, changed: &[String]) -> Option<String> {
+    let (mark, code_only) = if cmd.contains(CHANGED_FILES) {
+        (CHANGED_FILES, false)
+    } else if cmd.contains(CHANGED_CODE) {
+        (CHANGED_CODE, true)
+    } else {
+        return Some(cmd.to_string());
+    };
+    let under = dir
+        .map(|d| d.trim_start_matches("./").trim_end_matches('/'))
+        .filter(|d| !d.is_empty() && *d != ".")
+        .map(|d| format!("{d}/"))
+        .unwrap_or_default();
+    let tool = classify_command(&cmd.replace(mark, ""));
+    let code = |p: &str| {
+        [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"]
+            .iter()
+            .any(|e| p.ends_with(e))
+    };
+    let files: Vec<String> = changed
+        .iter()
+        .filter_map(|p| p.strip_prefix(under.as_str()))
+        .filter(|p| is_plain_path_or_route(p))
+        .filter(|p| match &tool {
+            _ if code_only => code(p),
+            Some(t) if t.kind == Format => {
+                common::diff_shape::ci_formats(&[cmd.replace(mark, "")], p)
+            }
+            Some(t) if t.tool == "eslint" => code(p) || p.ends_with(".vue"),
+            Some(t) if matches!(t.tool.as_str(), "ruff" | "flake8" | "pylint") => {
+                p.ends_with(".py")
+            }
+            _ => true,
+        })
+        .take(MAX_FED_FILES)
+        .map(|p| format!("'{p}'"))
+        .collect();
+    if files.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "(set --; for f in {}; do if [ -f \"$f\" ]; then set -- \"$@\" \"$f\"; fi; done; \
+         [ $# -eq 0 ] || {})",
+        files.join(" "),
+        cmd.replace(mark, "\"$@\"")
+    ))
+}
+
+/// The steps with every command that takes the branch's changed files given
+/// them ([`for_files`]); a command with no file to check is left out, and a
+/// step with none left with it.
+pub fn with_changed_files(steps: &[Step], changed: &[String]) -> Vec<Step> {
+    steps
+        .iter()
+        .filter_map(|s| {
+            if !s.cmd.contains("CODERHELM_CHANGED_") {
+                return Some(s.clone());
+            }
+            let cmds: Vec<String> = s
+                .cmd
+                .split(CMD_JOIN)
+                .filter_map(|c| {
+                    let (dir, inner) = in_dir(c);
+                    let cmd = for_files(inner, dir, changed)?;
+                    Some(dir.map_or(cmd.clone(), |d| format!("(cd '{d}' && {cmd})")))
+                })
+                .collect();
+            (!cmds.is_empty()).then(|| Step {
+                cmd: cmds.join(CMD_JOIN),
+                ..s.clone()
+            })
+        })
+        .collect()
+}
+
+/// Between two of CI's commands in one step.
+const CMD_JOIN: &str = " &&\n";
+
+/// A command [`mirrored_steps`] runs in a folder, taken apart.
+fn in_dir(cmd: &str) -> (Option<&str>, &str) {
+    cmd.strip_prefix("(cd '")
+        .and_then(|r| r.split_once("' && "))
+        .and_then(|(d, c)| Some((Some(d), c.strip_suffix(')')?)))
+        .unwrap_or((None, cmd))
+}
+
+/// CI's command where CI runs it, fit for the sandbox ([`runnable`]).
+pub fn placed(c: &CiCommand) -> Option<String> {
+    let cmd = runnable(&c.cmd)?;
+    match &c.dir {
+        Some(d) if is_plain_path(d) => Some(format!("(cd '{d}' && {cmd})")),
+        _ => Some(cmd),
+    }
+}
+
 /// The sandbox steps that run CI's own format and lint commands, as CI
 /// writes them: one step per kind (format, then lint), its commands joined
 /// with `&&`, each in the directory CI runs it in. Only commands of tools the
-/// sandbox has and that need no credentials ([`Tool::sandbox`]).
+/// sandbox has and that need no credentials ([`Tool::sandbox`]). A command
+/// CI feeds the changed files holds [`CHANGED_FILES`] until
+/// [`with_changed_files`] names them.
 pub fn mirrored_steps(commands: &[CiCommand]) -> Vec<Step> {
     let mut steps = Vec::new();
     for kind in [CheckKind::Format, CheckKind::Lint] {
-        let cmds: Vec<String> = commands
+        let mut cmds: Vec<String> = Vec::new();
+        for cmd in commands
             .iter()
             .filter(|c| c.kind == kind && c.sandbox)
-            .map(|c| match &c.dir {
-                Some(d) if is_plain_path(d) => format!("(cd '{d}' && {})", c.cmd),
-                _ => c.cmd.clone(),
-            })
-            .collect();
+            .filter_map(placed)
+        {
+            if !cmds.contains(&cmd) {
+                cmds.push(cmd);
+            }
+        }
         if !cmds.is_empty() {
             steps.push(Step {
                 kinds: vec![kind],
-                cmd: cmds.join(" && "),
+                cmd: cmds.join(CMD_JOIN),
                 scope: Some(format!("the repo's CI {} command", kind.name())),
             });
         }
     }
     steps
+}
+
+/// [`is_plain_path`], or one with the characters route folders use
+/// (`app/[id]/(shop)/page.tsx`): safe inside single quotes.
+fn is_plain_path_or_route(p: &str) -> bool {
+    is_plain_path(&p.replace(['[', ']', '(', ')', '@', '+', ' ', ','], "_"))
 }
 
 /// A relative path made only of safe characters, fit to quote in a shell
@@ -1053,15 +1295,172 @@ pub async fn read_workflows(
     out
 }
 
+/// The package script a command runs (`npm run lint`, `pnpm --filter web
+/// lint`) and the folders its manifest may be in, most likely first.
+/// `None` for a command that runs no package script.
+pub fn script_call(cmd: &str, dir: Option<&str>) -> Option<(Vec<String>, String)> {
+    let words: Vec<&str> = cmd
+        .split_whitespace()
+        .map(|w| w.trim_matches(['"', '\'']))
+        .collect();
+    if !["npm", "pnpm", "yarn", "bun"].contains(words.first()?) {
+        return None;
+    }
+    let here = dir.unwrap_or("").trim_matches(['.', '/']).to_string();
+    let mut dirs: Vec<String> = Vec::new();
+    let mut name = None;
+    let mut it = words.iter().skip(1);
+    while let Some(w) = it.next() {
+        let (flag, joined) = match w.split_once('=') {
+            Some((f, v)) if w.starts_with('-') => (f, Some(v)),
+            _ => (*w, None),
+        };
+        match flag {
+            "--filter" | "-F" | "--workspace" | "-w" | "workspace"
+                if flag != "-w" || words[0] == "npm" =>
+            {
+                let to = joined.or_else(|| it.next().copied())?;
+                let to = to.trim_start_matches("./").trim_end_matches('/');
+                let short = to.rsplit('/').next().unwrap_or(to);
+                dirs.extend([
+                    to.to_string(),
+                    format!("apps/{short}"),
+                    format!("packages/{short}"),
+                ]);
+            }
+            "--prefix" | "-C" | "--dir" | "--cwd" => {
+                let to = joined.or_else(|| it.next().copied())?;
+                dirs.push(
+                    to.trim_start_matches("./")
+                        .trim_end_matches('/')
+                        .to_string(),
+                );
+            }
+            f if f.starts_with('-') => {}
+            "run" | "run-script" => {}
+            other => {
+                name = Some(other.to_string());
+                break;
+            }
+        }
+    }
+    if dirs.is_empty() {
+        dirs.push(here);
+    }
+    Some((dirs, name?))
+}
+
+/// The formatter checks that run inside CI's package scripts (`npm run
+/// lint` is `eslint . && prettier --check .`), and the formatter a lint
+/// plugin runs (`eslint-plugin-prettier`): CI fails on formatting there
+/// too, and the script's name doesn't say so. `manifests`: the
+/// `package.json` texts by folder.
+pub fn scripted_formats(commands: &[CiCommand], manifests: &[(String, String)]) -> Vec<CiCommand> {
+    let mut out: Vec<CiCommand> = Vec::new();
+    for c in commands {
+        // A command that names the linter itself runs it in its own folder.
+        let (dirs, name) = match script_call(&c.cmd, c.dir.as_deref()) {
+            Some(x) => x,
+            None if c.tool == "eslint" => (vec![c.dir.clone().unwrap_or_default()], String::new()),
+            None => continue,
+        };
+        let Some((dir, text)) = dirs
+            .iter()
+            .find_map(|d| manifests.iter().find(|(m, _)| m == d))
+        else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<serde_json::Value>(text) else {
+            continue;
+        };
+        // Its own commands, through one script calling another.
+        let mut cmds: Vec<String> = Vec::new();
+        let mut todo = vec![(name.clone(), 0)];
+        while let Some((name, depth)) = todo.pop() {
+            for part in script_commands(manifest["scripts"][&name].as_str().unwrap_or("")) {
+                match script_call(&part, None) {
+                    Some((d, inner)) if d == [""] && depth < 3 => todo.push((inner, depth + 1)),
+                    _ => cmds.push(part),
+                }
+            }
+        }
+        if name.is_empty() {
+            cmds.push(c.cmd.clone());
+        }
+        let mut add = |tool: String, cmd: String| {
+            let new = CiCommand {
+                id: String::new(),
+                kind: Format,
+                tool,
+                cmd,
+                dir: (!dir.is_empty()).then(|| dir.clone()),
+                sandbox: true,
+                ..c.clone()
+            };
+            if !commands
+                .iter()
+                .chain(out.iter())
+                .any(|o| o.cmd == new.cmd && o.dir == new.dir)
+            {
+                out.push(new);
+            }
+        };
+        for cmd in &cmds {
+            if let Some(m) = classify_command(cmd).filter(|m| m.kind == Format && m.sandbox) {
+                add(m.tool, cmd.clone());
+            }
+        }
+        let lints = cmds
+            .iter()
+            .any(|c| classify_command(c).is_some_and(|m| m.tool == "eslint"));
+        let plugin = ["devDependencies", "dependencies"]
+            .iter()
+            .any(|k| manifest[*k]["eslint-plugin-prettier"].is_string());
+        if lints && plugin {
+            add(
+                "prettier".into(),
+                format!("npx prettier --check {CHANGED_CODE}"),
+            );
+        }
+    }
+    out
+}
+
 /// Every check command the repository's CI runs on a pull request into
-/// `base` (read from the workflows at `base`).
+/// `base` (read from the workflows at `base`), with the formatter checks
+/// its package scripts run ([`scripted_formats`]).
 pub async fn detect_ci(
     github: &crate::clients::github::GitHubClient,
     owner: &str,
     repo: &str,
     base: &str,
 ) -> Vec<CiCommand> {
-    pr_commands(&read_workflows(github, owner, repo, base).await, base)
+    let mut commands = pr_commands(&read_workflows(github, owner, repo, base).await, base);
+    let mut dirs: Vec<String> = Vec::new();
+    for c in commands.iter().filter(|c| matches!(c.kind, Lint | Format)) {
+        let from = match script_call(&c.cmd, c.dir.as_deref()) {
+            Some((d, _)) => d,
+            None if c.tool == "eslint" => vec![c.dir.clone().unwrap_or_default()],
+            None => continue,
+        };
+        for d in from {
+            if !dirs.contains(&d) && dirs.len() < 12 && (d.is_empty() || is_plain_path(&d)) {
+                dirs.push(d);
+            }
+        }
+    }
+    let mut manifests = Vec::new();
+    for d in dirs {
+        let path = super::review_verify::join(&d, "package.json");
+        if let Ok(text) = github.read_file(owner, repo, &path, base).await {
+            manifests.push((d, text));
+        }
+    }
+    for mut c in scripted_formats(&commands, &manifests) {
+        c.id = format!("C{}", commands.len() + 1);
+        commands.push(c);
+    }
+    commands
 }
 
 #[cfg(test)]

@@ -1034,6 +1034,10 @@ pub(crate) fn ci_fix_attempts() -> usize {
 /// the error), for the pull request and the run page. Empty when the logs
 /// say nothing that reads as a failure.
 pub(crate) fn failure_excerpt(logs: &str) -> String {
+    // A formatter's report names files and no error.
+    if let Some(cause) = super::format_fix::cause(logs) {
+        return common::truncate_str(&cause, 400).to_string();
+    }
     const MARKS: &[&str] = &[
         "error",
         "failed",
@@ -1066,6 +1070,9 @@ pub(crate) fn failure_excerpt(logs: &str) -> String {
     };
     let lines: Vec<String> = logs
         .lines()
+        // A warning that says "prone to errors" and a download's progress
+        // say nothing failed.
+        .filter(|l| !common::format_check::is_noise(l))
         .map(clean)
         .filter(|l| !l.is_empty() && !l.starts_with("##[group]") && !l.starts_with("##[endgroup]"))
         .collect();
@@ -1079,6 +1086,13 @@ pub(crate) fn failure_excerpt(logs: &str) -> String {
     }) else {
         return String::new();
     };
+    // Only the runner's own line says it failed: the command says what.
+    if lines[i].starts_with("##[error]Process completed") {
+        if let Some(cmd) = common::format_check::failing_script(logs).last() {
+            return common::truncate_str(&format!("`{cmd}` failed: {}", &lines[i][9..]), 400)
+                .to_string();
+        }
+    }
     let joined = lines[i..lines.len().min(i + 4)].join(" / ");
     common::truncate_str(&joined, 400).to_string()
 }
@@ -1174,6 +1188,19 @@ pub(crate) fn lock_repair_note(cause: &str, repair: &super::generators::LockRepa
     format!(
         "CI is failing because {cause}. CoderHelm {}. {then}.",
         repair.note()
+    )
+}
+
+/// What CoderHelm's own guard refused in a fix round, by file.
+pub(crate) fn guard_refused(guarded: &[super::write_guard::Refusal]) -> String {
+    let files: Vec<String> = guarded
+        .iter()
+        .take(6)
+        .map(|r| format!("`{}`", r.path))
+        .collect();
+    format!(
+        "CoderHelm's own write guard refused the fix to {}",
+        files.join(", ")
     )
 }
 
@@ -1444,6 +1471,20 @@ pub(crate) fn focus_failing_log(log: &str, budget: usize) -> String {
     let mut shown_to = 0usize;
     for &m in &marks {
         let from = m.saturating_sub(ERROR_WINDOW_LINES).max(shown_to);
+        // The failing step's own commands, when its output is longer than
+        // the window: without them nothing says which command failed.
+        let step = lines[shown_to..from]
+            .iter()
+            .rposition(|l| l.contains("##[group]Run "))
+            .map(|i| i + shown_to);
+        if let Some(at) = step {
+            let end = lines[at..from]
+                .iter()
+                .position(|l| l.contains("##[endgroup]"))
+                .map_or(at, |n| at + n)
+                .min(at + 14);
+            out.extend(lines[at..=end].iter().map(|l| l.to_string()));
+        }
         if from > shown_to {
             out.push(format!("… ({} lines not shown)", from - shown_to));
         }
@@ -2957,11 +2998,18 @@ pub async fn run(
 
         // What fails, on the run record: every later message names it.
         let lock_cause = common::lockfile_sync::cause(&common::lockfile_sync::mismatches(&logs));
+        let format_cause = lock_cause
+            .is_none()
+            .then(|| super::format_fix::cause(&logs))
+            .flatten();
         record_ci_cause(
             state,
             &msg.team_id,
             &msg.run_id,
-            &lock_cause.clone().unwrap_or_else(|| excerpt_line.clone()),
+            lock_cause
+                .as_deref()
+                .or(format_cause.as_deref())
+                .unwrap_or(&excerpt_line),
         )
         .await;
         // A lockfile out of sync with its manifest is repaired by code:
@@ -2971,6 +3019,7 @@ pub async fn run(
         // can repeat (a second repair of the same files writes nothing).
         let mut lock_tried = false;
         let mut lock_context = String::new();
+        let mut written_by_code = false;
         if let Some(cause) = &lock_cause {
             lock_tried = true;
             let repair = lock_repair_on_pr(
@@ -2991,47 +3040,83 @@ pub async fn run(
                 &lock_repair_note(cause, &repair),
             )
             .await;
-            if !repair.written.is_empty() {
-                super::record_ci_outcome(
-                    state,
-                    &msg.team_id,
-                    &msg.run_id,
-                    super::CiOutcome::FixCommitted,
-                )
-                .await;
-                save_checkpoint(
-                    state,
-                    &msg.team_id,
-                    &msg.run_id,
-                    "pr",
-                    &branch,
-                    (cycle + 1) as u8,
-                    &usage,
-                )
-                .await;
-                mark_events_processed(state, &msg.run_id, &events).await;
-                if set_run_awaiting_ci(
-                    state,
-                    &ticket_msg,
-                    &msg.run_id,
-                    &pr_url,
-                    pr_number,
-                    &branch,
-                    &usage,
-                    wall_clock_secs(created_at, &start),
-                )
-                .await?
-                {
-                    send_delayed_resume(state, &msg, 120).await;
-                }
-                return Ok(());
-            }
+            written_by_code = !repair.written.is_empty();
             lock_context = format!(
                 "\n\nLockfiles: CI says {cause}. CoderHelm ran each package manager's own \
                  lockfile command in the sandbox: {}. Never write a lockfile by hand; change \
                  the manifest so its package manager can resolve it, then call run_codegen.",
                 repair.note()
             );
+        }
+        // Formatting is the same: the formatter CI checks with writes the
+        // changed files (`format_fix`), before any model round and without an
+        // attempt. A model once spent every attempt on it, one edit at a
+        // time.
+        let mut format_tried = false;
+        if let Some(cause) = &format_cause {
+            format_tried = true;
+            let done = super::format_fix::repair(
+                &super::generators::LockWork {
+                    state,
+                    msg: &ticket_msg,
+                    github: &github,
+                    branch: &branch,
+                    run_id: &msg.run_id,
+                    deadline: Some(super::round::deadline(start)),
+                    provider: &provider,
+                },
+                cycle,
+            )
+            .await;
+            super::add_progress_note(
+                state,
+                &msg.team_id,
+                &msg.run_id,
+                &super::format_fix::repair_note(cause, &done),
+            )
+            .await;
+            written_by_code = !done.written.is_empty();
+            lock_context = format!(
+                "\n\nFormatting: {cause}. CoderHelm {}. If it is still wrong, run the \
+                 repository's formatter in its writing form on those files and commit all of its \
+                 output.",
+                done.note()
+            );
+        }
+        if written_by_code {
+            super::record_ci_outcome(
+                state,
+                &msg.team_id,
+                &msg.run_id,
+                super::CiOutcome::FixCommitted,
+            )
+            .await;
+            save_checkpoint(
+                state,
+                &msg.team_id,
+                &msg.run_id,
+                "pr",
+                &branch,
+                (cycle + 1) as u8,
+                &usage,
+            )
+            .await;
+            mark_events_processed(state, &msg.run_id, &events).await;
+            if set_run_awaiting_ci(
+                state,
+                &ticket_msg,
+                &msg.run_id,
+                &pr_url,
+                pr_number,
+                &branch,
+                &usage,
+                wall_clock_secs(created_at, &start),
+            )
+            .await?
+            {
+                send_delayed_resume(state, &msg, 120).await;
+            }
+            return Ok(());
         }
         // Red on a check that is green on the base: before any model round,
         // the files the pull request changes are compared with the base, and
@@ -3483,6 +3568,7 @@ pub async fn run(
         // reading of where the fix lives (`common::red_reach`).
         let max_attempts = ci_fix_attempts();
         let mut attempt = 1usize;
+        let mut guard_lifted = false;
         let mut tried: Vec<String> = Vec::new();
         let base_feedback = feedback
             .split("\n\nFull logs:\n")
@@ -3830,6 +3916,89 @@ pub async fn run(
                             None,
                         )
                         .await;
+
+                        // CoderHelm's own guard refused the round's fix:
+                        // the round did find what to change. The formatter
+                        // gets it, else one more try with those files open
+                        // to it (`LiveGuard::for_round` reads them from its
+                        // instructions). Never "changed no code", and never
+                        // an attempt spent.
+                        if result.files_modified.is_empty()
+                            && !result.guarded.is_empty()
+                            && !guard_lifted
+                        {
+                            guard_lifted = true;
+                            let refused = guard_refused(&result.guarded);
+                            warn!(
+                                run_id = msg.run_id,
+                                files = result.guarded.len(),
+                                "CI fix refused by CoderHelm's own write guard"
+                            );
+                            super::add_progress_note(
+                                state,
+                                &msg.team_id,
+                                &msg.run_id,
+                                &format!("{refused}. The fix goes on with those files open to it."),
+                            )
+                            .await;
+                            if !format_tried {
+                                format_tried = true;
+                                let done = super::format_fix::repair(
+                                    &super::generators::LockWork {
+                                        state,
+                                        msg: &ticket_msg,
+                                        github: &github,
+                                        branch: &branch,
+                                        run_id: &msg.run_id,
+                                        deadline: Some(super::round::deadline(start)),
+                                        provider: &provider,
+                                    },
+                                    cycle + attempt,
+                                )
+                                .await;
+                                if !done.written.is_empty() {
+                                    super::add_progress_note(
+                                        state,
+                                        &msg.team_id,
+                                        &msg.run_id,
+                                        &format!("CoderHelm {}. CI decides again.", done.note()),
+                                    )
+                                    .await;
+                                    super::round::clear(state, &msg.team_id, &msg.run_id).await;
+                                    super::webhooks::emit_ci_fix_completed(
+                                        state,
+                                        &ci_fix,
+                                        "pushed",
+                                        done.written.len(),
+                                    )
+                                    .await;
+                                    break 'fix;
+                                }
+                            }
+                            feedback = format!(
+                                "{base_feedback}\n\n{refused}. That was CoderHelm's mistake. \
+                                 Make the same change again now: these files are open to it, \
+                                 formatting included."
+                            ) + common::content_gap::CAUSE_ASK
+                                + common::red_reach::ASK;
+                            if super::round::may_start(start, std::time::Instant::now()) {
+                                continue 'fix;
+                            }
+                            ci_round.feedback = run_round::cut_feedback(&feedback);
+                            mark_events_processed(state, &msg.run_id, &events).await;
+                            park_round(
+                                state,
+                                &msg,
+                                (&ticket_msg, &usage),
+                                &pr_ref,
+                                &ci_round,
+                                true,
+                                created_at,
+                                &start,
+                            )
+                            .await?;
+                            return Ok(());
+                        }
 
                         if result.files_modified.is_empty() {
                             // The round changed no code and showed the
@@ -5154,6 +5323,9 @@ async fn fix_context(
         merged_note: common::merged_ticket::note_of(run_record),
         attempt: common::two_attempts::link_of_item(run_record),
         voyage_item: None,
+        // A new run: the one step settles who it is for.
+        route_from: None,
+        started_by: None,
     };
 
     let provider = ModelProvider::load_for_team(
@@ -6073,7 +6245,36 @@ async fn run_pending_round(
         attempt = pending.attempt,
         "Running a parked fix round with its own budget"
     );
-    let round = pending.resumed(chrono::Utc::now());
+    let mut round = pending.resumed(chrono::Utc::now());
+    // Planned work that needs another change still open is not built now. A
+    // round with nothing else goes back to the checks, and the run waits for
+    // that change once they are green (`change_wait::hold_at_end`).
+    if round.kind == run_round::Kind::PlannedWork {
+        let told = super::finish_planned::told(&round.feedback);
+        let (now, held) =
+            super::change_wait::split_planned(state, &ctx.ticket_msg, &msg.run_id, &told).await;
+        if held.is_some() && now.is_empty() {
+            super::round::clear(state, &msg.team_id, &msg.run_id).await;
+            if set_run_awaiting_ci(
+                state,
+                &ctx.ticket_msg,
+                &msg.run_id,
+                &pr_url,
+                pr_number,
+                &branch,
+                &ctx.usage,
+                wall_clock_secs(created_at, start),
+            )
+            .await?
+            {
+                send_delayed_resume(state, msg, 5).await;
+            }
+            return Ok(());
+        }
+        if held.is_some() {
+            round.feedback = super::finish_planned::round_feedback(&now);
+        }
+    }
     let kind = round.kind;
     let number = round.number;
     let planned = (kind == run_round::Kind::PlannedWork).then(|| round.clone());
@@ -6869,8 +7070,9 @@ async fn start_planned_work(
             }
         }
     }
-    let Some(round) = super::finish_planned::first_round_of(&sorted.build, chrono::Utc::now())
-    else {
+    let (build, _) =
+        super::change_wait::split_planned(state, &ctx.ticket_msg, &msg.run_id, &sorted.build).await;
+    let Some(round) = super::finish_planned::first_round_of(&build, chrono::Utc::now()) else {
         return Ok(false);
     };
     super::round::record(state, &msg.team_id, &msg.run_id, &round).await;
@@ -7084,6 +7286,19 @@ async fn after_planned_round(
     let (settled, refused) = finish_planned::split_undone(refused);
     let after = after.map(|a| finish_planned::drop_settled(a, &settled));
     let refused = refused.as_slice();
+    // Work that needs a change still open is not this round's to finish:
+    // what is left to build now decides what follows, and the rest waits
+    // (`change_wait::hold_at_end`).
+    let (now, held) = super::change_wait::split_planned(
+        state,
+        &ctx.ticket_msg,
+        &msg.run_id,
+        after.as_deref().unwrap_or(&before),
+    )
+    .await;
+    let waits: Vec<String> = held.map(|d| d.planned).unwrap_or_default();
+    let before: Vec<String> = before.into_iter().filter(|i| !waits.contains(i)).collect();
+    let after = after.map(|_| now);
     if !settled.is_empty() {
         super::add_progress_note(
             state,
@@ -11050,6 +11265,31 @@ async fn complete_run_with_status(
                 .await;
             }
         }
+    }
+    if status == common::run_status::COMPLETED && pr_number > 0 {
+        if let Ok(gh) = GitHubClient::new(
+            &state.secrets.github_app_id,
+            &state.secrets.github_private_key,
+            msg.installation_id,
+            &state.http,
+        ) {
+            super::skipped_checks::say_not_run(
+                state,
+                &gh,
+                (&msg.team_id, run_id),
+                (&msg.repo_owner, &msg.repo_name),
+                pr_number,
+            )
+            .await;
+        }
+    }
+    // Everything is built except planned work that needs a change still
+    // open: the run waits for it, never complete and never failed.
+    if status == common::run_status::COMPLETED
+        && pr_number > 0
+        && super::change_wait::hold_at_end(state, msg, run_id, pr_number, usage).await
+    {
+        return Ok(());
     }
     end_run(
         state,

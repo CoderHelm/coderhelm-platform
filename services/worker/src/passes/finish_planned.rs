@@ -15,9 +15,11 @@
 //! - The check judges the branch again. The "Not finished" section is
 //!   rewritten to what is still not done, or removed when nothing is.
 //! - Nothing left: the pull request is marked ready ([`Next::Ready`]).
-//! - Progress (a task finished, or the round pushed changes with no edit
-//!   left refused, `supervisor::progressed`): another round
-//!   ([`Next::Again`]). The runaway ceiling is the same as a run's steps.
+//! - A task finished: another round ([`Next::Again`]). The runaway ceiling
+//!   is the same as a run's steps. A round that pushed changes and finished
+//!   no task gets one more round; a second in a row stops the work.
+//! - A task that needs another change still open is not worked at all: the
+//!   run waits for that change (`change_wait::split_planned`).
 //! - A round that ends with an edit refused and no task finished made no
 //!   progress, whatever else it pushed: the next round is told which edits
 //!   were refused and how to make them ([`next_round`]).
@@ -71,8 +73,18 @@ pub fn round_feedback(items: &[String]) -> String {
     )
 }
 
+/// The tasks a kept round was told to build ([`round_feedback`]).
+pub fn told(feedback: &str) -> Vec<String> {
+    feedback
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("- [ ] "))
+        .map(str::to_string)
+        .collect()
+}
+
 /// The first planned-work round, parked for a fresh invocation after the
 /// pull request opens. `None` when nothing is listed.
+#[cfg(test)]
 pub fn first_round(section: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Round> {
     first_round_of(&listed(section), now)
 }
@@ -203,8 +215,24 @@ pub fn next(
             }
         }
     };
-    let progress =
-        super::supervisor::progressed(after.len() < before.len(), pushed_files, refused.len());
+    let finished = after.len() < before.len();
+    let progress = super::supervisor::progressed(finished, pushed_files, refused.len());
+    // A large task may take a round that pushes and finishes nothing. A
+    // second round in a row that finishes nothing is money spent on no
+    // result, whatever it pushed.
+    if progress && !finished {
+        if round.stalled > 0 {
+            return Next::Stop(stop_reason(
+                after,
+                &format!(
+                    "planned-work rounds {} and {} finished no task",
+                    round.number.saturating_sub(1),
+                    round.number
+                ),
+            ));
+        }
+        return Next::Again { stalled: 1 };
+    }
     if progress {
         // The same runaway ceiling as a ticket run's steps: never reached by
         // real work, but no loop runs forever.
@@ -330,11 +358,16 @@ mod tests {
             next(&three, Some(&two), &Ran::Finished { files: 0 }, &[], &r),
             Next::Again { stalled: 0 }
         );
-        // Pushed changes, nothing finished yet: progress (the head moved).
+        // Pushed changes, nothing finished yet: one more round, no third.
         assert_eq!(
             next(&two, Some(&two), &Ran::Finished { files: 3 }, &[], &r),
-            Next::Again { stalled: 0 }
+            Next::Again { stalled: 1 }
         );
+        let again = next_round(&r, &two, 1, &[], now());
+        match next(&two, Some(&two), &Ran::Finished { files: 3 }, &[], &again) {
+            Next::Stop(why) => assert!(why.contains("rounds 1 and 2 finished no task"), "{why}"),
+            other => panic!("{other:?}"),
+        }
         // No change at all: one stalled round, then the second stops.
         assert_eq!(
             next(&two, Some(&two), &Ran::Finished { files: 0 }, &[], &r),
@@ -382,11 +415,6 @@ mod tests {
                 &r
             ),
             Next::Again { stalled: 1 }
-        );
-        // The same push with nothing refused is progress.
-        assert_eq!(
-            next(&items, Some(&items), &Ran::Finished { files: 4 }, &[], &r),
-            Next::Again { stalled: 0 }
         );
         // A task finished is progress whatever was refused.
         assert_eq!(
@@ -507,17 +535,19 @@ mod tests {
 
     #[test]
     fn a_progressing_round_continues_up_to_the_runaway_ceiling_only() {
+        // Each round finishes one task.
         let items = vec!["a".to_string(), "b".to_string()];
+        let before = vec!["a".to_string(), "b".to_string(), "c".to_string()];
         let mut r = first_round(&unfinished_section(&[planned("a"), planned("b")]), now()).unwrap();
         for _ in 1..steps::MAX_RUN_STEPS {
             assert_eq!(
-                next(&items, Some(&items), &Ran::Finished { files: 1 }, &[], &r),
+                next(&before, Some(&items), &Ran::Finished { files: 1 }, &[], &r),
                 Next::Again { stalled: 0 }
             );
             r = next_round(&r, &items, 0, &[], now());
         }
         assert!(matches!(
-            next(&items, Some(&items), &Ran::Finished { files: 1 }, &[], &r),
+            next(&before, Some(&items), &Ran::Finished { files: 1 }, &[], &r),
             Next::Stop(_)
         ));
     }

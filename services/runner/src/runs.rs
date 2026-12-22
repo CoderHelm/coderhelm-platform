@@ -762,7 +762,9 @@ pub fn rows(
             let state_waits = state == "awaiting_start";
             let (group, said) = if held.is_some() {
                 match state.as_str() {
-                    _ if cloud == "cancelled" => (Group::Working, say(Tone::Dim, "Cancelling", "")),
+                    _ if matches!(cloud.as_str(), "cancelled" | "closed") => {
+                        (Group::Working, say(Tone::Dim, "Cancelling", ""))
+                    }
                     "asking" => (
                         Group::NeedsYou,
                         say(
@@ -1334,6 +1336,24 @@ pub(crate) mod tests {
             let r = one(entry("r1", "FERN-12", s), None);
             assert_eq!(r.state, "stopped", "{s}");
             assert_eq!(r.group, Group::Recent, "{s}");
+        }
+    }
+
+    #[test]
+    fn a_run_a_person_ended_elsewhere_says_it_is_stopping() {
+        let s = status(vec![held("r1", "FERN-12")]);
+        for word in ["cancelled", "closed"] {
+            let mut known = Known::new();
+            known.insert("r1".into(), answer("r1", word));
+            let r = rows(
+                &[entry("r1", "FERN-12", "running")],
+                Some(&s),
+                &known,
+                SERVER,
+                NOW,
+            )
+            .remove(0);
+            assert_eq!(r.outcome, "Cancelling", "{word}");
         }
     }
 
