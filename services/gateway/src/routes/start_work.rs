@@ -95,6 +95,14 @@ pub fn member_of(claims: &Claims) -> &str {
     }
 }
 
+/// The repositories a request may start work in: an API key's own.
+pub fn reach_of(claims: &Claims) -> sw::Reach {
+    match &claims.api_key {
+        Some(k) => sw::Reach::Key(k.repos.clone()),
+        None => sw::Reach::Member,
+    }
+}
+
 /// A refusal as a route answers it.
 pub fn refused(r: Refusal) -> Refused {
     let status = StatusCode::from_u16(r.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);

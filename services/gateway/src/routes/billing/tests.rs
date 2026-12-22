@@ -770,6 +770,7 @@ fn claims_for(who: Who) -> Option<Claims> {
                 expires_at: None,
                 created_by: "Dana Lee".into(),
                 created_by_id: "USER#dana".into(),
+                repos: Vec::new(),
             });
             c
         }

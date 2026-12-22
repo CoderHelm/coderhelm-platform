@@ -115,6 +115,45 @@ pub enum Place {
     Checked(String),
 }
 
+/// Which repositories the door a request came through may start work in,
+/// within what the member may.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Reach {
+    /// A member who is signed in: all of theirs.
+    #[default]
+    Member,
+    /// An API key: the repositories chosen for it. Empty is all its maker
+    /// can read on GitHub, so a maker with no GitHub account linked, who
+    /// can't be asked about, has to choose.
+    Key(Vec<String>),
+}
+
+impl Reach {
+    /// The repositories it is held to; `None` when it isn't.
+    pub fn only(&self, m: &Member) -> Result<Option<&[String]>, Refusal> {
+        match self {
+            Reach::Member => Ok(None),
+            Reach::Key(r) if !r.is_empty() => Ok(Some(r)),
+            Reach::Key(_) if m.github_login.trim().is_empty() => Err(Refusal::KeyNeedsRepos),
+            Reach::Key(_) => Ok(None),
+        }
+    }
+
+    /// Whether work may start in `repo` through it.
+    pub fn allows(&self, m: &Member, repo: &str) -> Result<(), Refusal> {
+        match self.only(m)? {
+            Some(only) if !holds(only, repo) => Err(Refusal::NotForKey(
+                crate::truncate_str(repo.trim(), 140).to_string(),
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn holds(only: &[String], repo: &str) -> bool {
+    only.iter().any(|r| r.eq_ignore_ascii_case(repo.trim()))
+}
+
 /// One request to start work.
 #[derive(Debug, Clone, Default)]
 pub struct Ask {
@@ -135,6 +174,7 @@ pub struct Ask {
     pub plan_first: bool,
     pub place: Place,
     pub origin: Origin,
+    pub reach: Reach,
     /// The caller's key: the same key is the same run, always. Scoped to the
     /// team here, so two teams never meet.
     pub key: String,
@@ -195,6 +235,11 @@ pub enum Refusal {
     RoleCantStart,
     /// GitHub says they can't read it.
     NoRepoAccess(String),
+    /// The API key is held to other repositories.
+    NotForKey(String),
+    /// The API key's maker has no GitHub account linked, and nobody chose
+    /// the key's repositories.
+    KeyNeedsRepos,
     /// Connected, not turned on for runs.
     RepoOff(String),
     /// Not one of the team's repositories.
@@ -220,6 +265,8 @@ impl Refusal {
             Self::NotMember => "not_a_member",
             Self::RoleCantStart => "role_cannot_start",
             Self::NoRepoAccess(_) => "no_repo_access",
+            Self::NotForKey(_) => "repo_not_allowed",
+            Self::KeyNeedsRepos => "key_needs_repositories",
             Self::RepoOff(_) => "repo_off",
             Self::RepoUnknown(_) => "repo_unknown",
             Self::NoRepos => "no_repos",
@@ -235,7 +282,11 @@ impl Refusal {
     /// The HTTP status a route answers with.
     pub fn status(&self) -> u16 {
         match self {
-            Self::NotMember | Self::RoleCantStart | Self::NoRepoAccess(_) => 403,
+            Self::NotMember
+            | Self::RoleCantStart
+            | Self::NoRepoAccess(_)
+            | Self::NotForKey(_)
+            | Self::KeyNeedsRepos => 403,
             Self::RepoUnknown(_) => 404,
             Self::RepoOff(_) | Self::NoRepos | Self::GitHubNotConnected => 409,
             Self::OverLimit(_) | Self::Billing(_) | Self::TooMany => 429,
@@ -257,6 +308,8 @@ impl Refusal {
             Self::NoRepoAccess(r) => {
                 format!("Your GitHub account can't read {r}, so CoderHelm can't start work there for you.")
             }
+            Self::NotForKey(r) => format!("This API key may not start runs in {r}."),
+            Self::KeyNeedsRepos => "This API key can't start runs: the person who made it has no GitHub account linked, so a key of theirs needs its repositories chosen. Link the account, or make a key for chosen repositories.".into(),
             Self::RepoOff(r) => format!(
                 "{r} isn't turned on for CoderHelm runs. An admin turns it on in Repositories."
             ),
@@ -311,6 +364,8 @@ pub trait World: Send + Sync {
     async fn installation(&self, team: &str) -> Result<Option<u64>, String>;
     /// Whether the login can read `repo` on GitHub, asked now.
     async fn can_read(&self, installation: u64, login: &str, repo: &str) -> Result<bool, String>;
+    /// Whether the login can write to `repo` on GitHub, asked now.
+    async fn can_write(&self, installation: u64, login: &str, repo: &str) -> Result<bool, String>;
     /// Which of `repos` the login can read on GitHub, for a list to choose
     /// from: the answer may be some minutes old, so the one that is chosen
     /// is asked again ([`World::can_read`]).
@@ -599,9 +654,13 @@ pub async fn start(w: &dyn World, ask: Ask, now: DateTime<Utc>) -> Result<Outcom
     {
         return again(w, team, &sk, t, rev, &member).await;
     }
+    let only = ask.reach.only(&member)?;
     limits(w, team).await?;
     let (repo, repo_why) = match &ask.repo {
-        Some(r) => (allowed_repo(w, team, &member, r).await?, String::new()),
+        Some(r) => {
+            ask.reach.allows(&member, r)?;
+            (allowed_repo(w, team, &member, r).await?, String::new())
+        }
         None => {
             let c = choose(
                 w,
@@ -610,6 +669,7 @@ pub async fn start(w: &dyn World, ask: Ask, now: DateTime<Utc>) -> Result<Outcom
                 text,
                 &ask.context,
                 ask.repo_hint.as_deref(),
+                only,
             )
             .await?;
             match c.repo.clone().filter(|_| c.sure) {
@@ -891,7 +951,7 @@ pub async fn choose_repo(
     hint: Option<&str>,
 ) -> Result<RepoChoice, Refusal> {
     let m = member_who_may(w, team, member).await?;
-    choose(w, team, &m, text, context, hint).await
+    choose(w, team, &m, text, context, hint, None).await
 }
 
 /// The repositories the member may start work in, on for runs.
@@ -924,8 +984,12 @@ async fn choose(
     text: &str,
     context: &[Context],
     hint: Option<&str>,
+    only: Option<&[String]>,
 ) -> Result<RepoChoice, Refusal> {
-    let mine = repos_for(w, team, m).await?;
+    let mut mine = repos_for(w, team, m).await?;
+    if let Some(only) = only {
+        mine.retain(|r| holds(only, &r.name));
+    }
     if mine.is_empty() {
         return Err(Refusal::NoRepos);
     }

@@ -58,6 +58,7 @@ pub fn key_view(k: &StoredKey, now: chrono::DateTime<chrono::Utc>) -> Value {
         "name": k.name,
         "hint": k.hint,
         "scopes": k.scopes,
+        "repos": k.repos,
         "rate_limit_per_minute": k.rate_limit_per_minute,
         "created_at": k.created_at,
         "created_by": k.created_by_name,
@@ -121,7 +122,11 @@ pub async fn list(
             "max_rate_per_minute": MAX_RATE_PER_MINUTE,
             "max_expiry_days": MAX_EXPIRY_DAYS,
             "max_keys": MAX_KEYS_PER_TEAM,
+            "max_repos": MAX_REPOS,
         },
+        // With none linked, a key that starts runs needs its repositories
+        // chosen.
+        "github_linked": claims.github_login.as_deref().is_some_and(|l| !l.trim().is_empty()),
     })))
 }
 
@@ -136,6 +141,68 @@ pub struct CreateBody {
     pub expires_in_days: Option<i64>,
     #[serde(default)]
     pub rate_limit_per_minute: Option<u32>,
+    /// The repositories a key with `start_runs` may start runs in. Empty is
+    /// all its maker can read on GitHub.
+    #[serde(default)]
+    pub repos: Vec<String>,
+}
+
+/// Repositories one key is held to at most.
+const MAX_REPOS: usize = 50;
+/// The scope the choice of repositories is about.
+const START_SCOPE: &str = "start_runs";
+
+/// The repositories of a new key, as the team spells them. Only those its
+/// maker may start runs in themselves, so a key never reaches past them.
+async fn key_repos(
+    state: &AppState,
+    claims: &Claims,
+    asked: &[String],
+) -> Result<Vec<String>, ApiError> {
+    use super::start_work::refused;
+    use common::start_work as sw;
+    if asked.len() > MAX_REPOS {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            &format!("Choose at most {MAX_REPOS} repositories."),
+        ));
+    }
+    let kit = super::start_work::kit(state, &claims.team_id).await;
+    let w = kit.world();
+    let me = sw::member_who_may(&w, &claims.team_id, &claims.sub)
+        .await
+        .map_err(refused)?;
+    if asked.is_empty() {
+        sw::Reach::Key(Vec::new()).only(&me).map_err(|_| {
+            fail(
+                StatusCode::BAD_REQUEST,
+                "Choose the repositories this key may start runs in. You have no GitHub account linked, so CoderHelm can't tell which ones are yours.",
+            )
+        })?;
+        return Ok(Vec::new());
+    }
+    let mine = sw::repos_for(&w, &claims.team_id, &me)
+        .await
+        .map_err(refused)?;
+    let mut out: Vec<String> = Vec::new();
+    for a in asked {
+        let r = mine
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case(a.trim()))
+            .ok_or_else(|| {
+                fail(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "You can't start runs in {}.",
+                        common::truncate_str(a.trim(), 140)
+                    ),
+                )
+            })?;
+        if !out.contains(&r.name) {
+            out.push(r.name.clone());
+        }
+    }
+    Ok(out)
 }
 
 /// A new key's settings, checked. Returns the cleaned name, the scopes, the
@@ -197,6 +264,11 @@ pub async fn create(
     let now = chrono::Utc::now();
     let (name, scopes, expires_at, rate) = check_create(&claims.holder(), &body, now)
         .map_err(|m| fail(StatusCode::BAD_REQUEST, &m))?;
+    let repos = if scopes.iter().any(|s| s == START_SCOPE) {
+        key_repos(&state, &claims, &body.repos).await?
+    } else {
+        Vec::new()
+    };
     let store = keys::store(&state);
     let live = store
         .list(&claims.team_id)
@@ -230,6 +302,7 @@ pub async fn create(
         last_used_at: None,
         rate_limit_per_minute: rate,
         hint: keys::token_hint(&token.token),
+        repos: repos.clone(),
     };
     // Nothing changes without a record of it: the log entry is written first.
     roles::record(
@@ -240,8 +313,12 @@ pub async fn create(
             role_id: &key.id,
             role_name: &name,
             detail: format!(
-                "Scopes: {}. {rate} requests a minute. {}",
+                "Scopes: {}. {}{rate} requests a minute. {}",
                 scopes.join(", "),
+                match repos.as_slice() {
+                    [] => String::new(),
+                    r => format!("Starts runs in {}. ", r.join(", ")),
+                },
                 match &expires_at {
                     Some(at) => format!("Expires {}.", &at[..10]),
                     None => "Doesn't expire.".into(),
@@ -384,6 +461,7 @@ mod tests {
             last_used_at: None,
             rate_limit_per_minute: 600,
             hint: keys::token_hint(&t.token),
+            repos: Vec::new(),
         };
         let v = key_view(&k, now());
         let text = v.to_string();

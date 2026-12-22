@@ -14,6 +14,9 @@
 //! - a scheduled task whose last run is still going is skipped;
 //! - a task turns itself off when its owner left or lost access, or after
 //!   [`MAX_FAILURES`] failures in a row, and its owner is told once;
+//! - an event on GitHub starts one only when the person who caused it can
+//!   write to that repository ([`By`]): anyone can open an issue in a public
+//!   one, and nobody else decides what CoderHelm works on;
 //! - work a task's own run made (a pull request, an issue) fires no task.
 //!
 //! Records live in the settings table under the team: `AUTOTASKS` (the
@@ -188,6 +191,15 @@ pub struct Entry {
     pub key: String,
 }
 
+/// Who caused an event, and in which repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct By {
+    pub login: String,
+    /// `owner/name`.
+    pub repo: String,
+}
+
 /// One trigger for one task, as the worker gets it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -199,6 +211,8 @@ pub struct Fire {
     pub label: String,
     pub link: String,
     pub context: Vec<Context>,
+    /// Who caused it, for an event on GitHub.
+    pub by: Option<By>,
 }
 
 /// Something that happened, for the tasks that wait for it.
@@ -210,7 +224,11 @@ pub struct Event {
     pub labels: Vec<String>,
     pub title: String,
     pub body: String,
+    /// Who wrote the title and the body.
     pub author: String,
+    /// Who caused the event: put the label on, or merged. Never the author
+    /// for being the author. Empty for an alert.
+    pub by: String,
     pub link: String,
     /// The event in words.
     pub label: String,
@@ -374,27 +392,82 @@ pub async fn hook_task(kv: &dyn Kv, hook: &str) -> Result<Option<(String, AutoTa
         .map(|t| (h.team, t)))
 }
 
-/// Counts one verified call; false past [`MAX_CALLS_PER_MINUTE`].
-pub async fn take_call(kv: &dyn Kv, hook: &str, now: DateTime<Utc>) -> Result<bool, String> {
+/// The verified calls of the last minutes, on the webhook's own row.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Calls {
+    minute: i64,
+    n: u32,
+    /// `(when, hash of the call's id)`, for as long as a timestamp stays
+    /// good, both sides of now.
+    seen: Vec<(i64, String)>,
+}
+
+/// What a verified call is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Call {
+    New,
+    /// Its id came before: the same call again, or a copy of it.
+    Repeat,
+    /// Past [`MAX_CALLS_PER_MINUTE`].
+    TooMany,
+}
+
+/// Counts one verified call and remembers its id until its timestamp is too
+/// old to be accepted, so a copied call starts nothing.
+pub async fn take_call(
+    kv: &dyn Kv,
+    hook: &str,
+    id: &str,
+    now: DateTime<Utc>,
+) -> Result<Call, String> {
     let pk = format!("{HOOK_PREFIX}{hook}");
-    let minute = now.timestamp().div_euclid(60);
+    let at = now.timestamp();
+    let id = key_hash(id);
     for _ in 0..10 {
-        let cur = kv::get_as::<(i64, u32)>(kv, &pk, HOOK_RATE_SK).await?;
-        let (n, expect) = match cur {
-            Some(((m, n), rev)) if m == minute => (n, Expect::Rev(rev)),
-            Some((_, rev)) => (0, Expect::Rev(rev)),
-            None => (0, Expect::Absent),
+        let (mut c, expect) = match kv::get_as::<Calls>(kv, &pk, HOOK_RATE_SK).await? {
+            Some((c, rev)) => (c, Expect::Rev(rev)),
+            None => (Calls::default(), Expect::Absent),
         };
-        if n >= MAX_CALLS_PER_MINUTE {
-            return Ok(false);
+        c.seen
+            .retain(|(t, _)| at - t <= 2 * crate::webhooks::sign::TOLERANCE_SECS);
+        if c.seen.iter().any(|(_, s)| *s == id) {
+            return Ok(Call::Repeat);
         }
-        match kv::put_as(kv, &pk, HOOK_RATE_SK, &(minute, n + 1), expect).await {
-            Ok(_) => return Ok(true),
+        if c.minute != at.div_euclid(60) {
+            (c.minute, c.n) = (at.div_euclid(60), 0);
+        }
+        if c.n >= MAX_CALLS_PER_MINUTE {
+            return Ok(Call::TooMany);
+        }
+        c.n += 1;
+        c.seen.push((at, id.clone()));
+        match kv::put_as(kv, &pk, HOOK_RATE_SK, &c, expect).await {
+            Ok(_) => return Ok(Call::New),
             Err(KvError::Conflict) => continue,
             Err(e) => return Err(e.to_string()),
         }
     }
-    Ok(false)
+    Ok(Call::TooMany)
+}
+
+/// Forgets a call that never reached the queue, so its sender's next try
+/// isn't taken for a copy.
+pub async fn forget_call(kv: &dyn Kv, hook: &str, id: &str) -> Result<(), String> {
+    let pk = format!("{HOOK_PREFIX}{hook}");
+    let id = key_hash(id);
+    for _ in 0..10 {
+        let Some((mut c, rev)) = kv::get_as::<Calls>(kv, &pk, HOOK_RATE_SK).await? else {
+            return Ok(());
+        };
+        c.seen.retain(|(_, s)| *s != id);
+        match kv::put_as(kv, &pk, HOOK_RATE_SK, &c, Expect::Rev(rev)).await {
+            Ok(_) => return Ok(()),
+            Err(KvError::Conflict) => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("the calls kept changing".into())
 }
 
 /// The fire of one verified call. `id` is the caller's own id for it.
@@ -409,6 +482,7 @@ pub fn webhook_fire(team: &str, t: &AutoTask, id: &str, body: &str) -> Fire {
             author: "The webhook's body".into(),
             text: crate::truncate_str(body.trim(), start_work::MAX_CONTEXT).to_string(),
         }],
+        by: None,
     }
 }
 
@@ -603,6 +677,10 @@ pub async fn on_event(kv: &dyn Kv, team: &str, e: &Event) -> Result<Vec<Fire>, S
                 },
                 text: crate::truncate_str(text.trim(), start_work::MAX_CONTEXT).to_string(),
             }],
+            by: (e.kind != EventKind::Alert).then(|| By {
+                login: e.by.clone(),
+                repo: e.repo.clone(),
+            }),
         })
         .collect())
 }
@@ -717,6 +795,46 @@ pub async fn end_for_member(
     Ok(out)
 }
 
+/// Why the person behind an event may not start the task with it; `None`
+/// when they may. The task runs with its owner's permissions, so the one who
+/// sets it off must be trusted with the repository too.
+async fn outsider(
+    w: &dyn World,
+    team: &str,
+    t: &AutoTask,
+    f: &Fire,
+) -> Result<Option<String>, String> {
+    let Trigger::Event { event, .. } = &t.trigger else {
+        return Ok(None);
+    };
+    if *event == EventKind::Alert {
+        return Ok(None);
+    }
+    let by = f.by.clone().unwrap_or_default();
+    // GitHub lets only an app with write access merge. A label needs less,
+    // so an app's label (often put on by what an issue says) starts nothing.
+    if *event == EventKind::PrMerged && by.login.ends_with("[bot]") {
+        return Ok(None);
+    }
+    let ok = match w.installation(team).await? {
+        Some(i) if !by.login.is_empty() && !by.repo.is_empty() => {
+            w.can_write(i, &by.login, &by.repo).await?
+        }
+        _ => false,
+    };
+    let who = if by.login.is_empty() {
+        "Whoever did this"
+    } else {
+        by.login.as_str()
+    };
+    Ok((!ok).then(|| {
+        format!(
+            "{who} can't write to {} on GitHub, so it started nothing.",
+            by.repo
+        )
+    }))
+}
+
 /// The request a fire makes.
 pub fn ask_of(team: &str, t: &AutoTask, f: &Fire) -> Ask {
     Ask {
@@ -736,6 +854,8 @@ pub fn ask_of(team: &str, t: &AutoTask, f: &Fire) -> Ask {
             auto_task: t.id.clone(),
         },
         key: format!("auto:{}:{}", t.id, key_hash(&f.key)),
+        // The task names its one repository.
+        ..Default::default()
     }
 }
 
@@ -800,6 +920,12 @@ pub async fn fire(
         key,
         ..Default::default()
     };
+    if let Some(why) = outsider(w, team, &t, f).await? {
+        e.did = Did::Skipped;
+        e.why = why;
+        note(kv, team, &t.id, &e).await?;
+        return Ok(Fired::Noted(e));
+    }
     // A schedule comes round again: two runs of the same task at once would
     // do the same work twice. An event is about its own thing.
     if let (Trigger::Schedule { .. }, Some(last)) =

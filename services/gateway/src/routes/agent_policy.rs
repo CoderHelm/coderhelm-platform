@@ -1516,6 +1516,7 @@ mod tests {
             expires_at: None,
             created_by: "a@x.dev".into(),
             created_by_id: "USER#1".into(),
+            repos: Vec::new(),
         });
         assert_eq!(person_only(&c).unwrap_err().0, StatusCode::FORBIDDEN);
     }

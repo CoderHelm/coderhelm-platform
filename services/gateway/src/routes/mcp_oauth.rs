@@ -1020,6 +1020,7 @@ mod tests {
             expires_at: None,
             created_by: String::new(),
             created_by_id: String::new(),
+            repos: Vec::new(),
         });
         assert!(own_session(&c).is_err(), "an API key never connects apps");
         assert!(is_public_oauth_path("/oauth/token"));

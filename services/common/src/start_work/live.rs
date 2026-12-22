@@ -18,6 +18,16 @@ type Item = HashMap<String, A>;
 pub trait GitHub: Send + Sync {
     /// Asked now.
     async fn can_read(&self, installation: u64, login: &str, repo: &str) -> Result<bool, String>;
+    /// Asked now. Only what sends an event to a task needs it (the worker);
+    /// without an answer nobody can write.
+    async fn can_write(
+        &self,
+        _installation: u64,
+        _login: &str,
+        _repo: &str,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
     /// May answer from what was read some minutes ago.
     async fn readable(
         &self,
@@ -28,21 +38,44 @@ pub trait GitHub: Send + Sync {
     ) -> Result<Vec<String>, String>;
 }
 
-/// GitHub's own answer to whether `login` can read `repo`, through the
-/// team's app. `Err` when GitHub didn't say: nothing is assumed then.
+/// Whether `login` can read `repo`, in GitHub's own answer.
 pub async fn ask_can_read(
     http: &reqwest::Client,
     token: &str,
     login: &str,
     repo: &str,
 ) -> Result<bool, String> {
+    let p = ask_permission(http, token, login, repo).await?;
+    Ok(matches!(p.as_str(), "admin" | "write" | "read"))
+}
+
+/// Whether `login` can write to `repo`, in GitHub's own answer.
+pub async fn ask_can_write(
+    http: &reqwest::Client,
+    token: &str,
+    login: &str,
+    repo: &str,
+) -> Result<bool, String> {
+    let p = ask_permission(http, token, login, repo).await?;
+    Ok(matches!(p.as_str(), "admin" | "write"))
+}
+
+/// `admin`, `write`, `read` or `none`, through the team's app (GitHub counts
+/// maintain as write, and triage as read). `Err` when GitHub didn't say:
+/// nothing is assumed then. An app's login (`name[bot]`) has none.
+async fn ask_permission(
+    http: &reqwest::Client,
+    token: &str,
+    login: &str,
+    repo: &str,
+) -> Result<String, String> {
     let plain = !login.is_empty()
         && login.len() <= 39
         && login
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     if !plain {
-        return Ok(false);
+        return Ok("none".into());
     }
     let r = http
         .get(format!(
@@ -56,13 +89,10 @@ pub async fn ask_can_read(
         .map_err(|e| e.without_url().to_string())?;
     match r.status().as_u16() {
         // Not a collaborator, or the repository isn't the app's any more.
-        404 => Ok(false),
+        404 => Ok("none".into()),
         s if (200..300).contains(&s) => {
             let v: serde_json::Value = r.json().await.map_err(|e| e.without_url().to_string())?;
-            Ok(matches!(
-                v["permission"].as_str(),
-                Some("admin" | "write" | "read")
-            ))
+            Ok(v["permission"].as_str().unwrap_or("none").to_string())
         }
         s => Err(format!("GitHub answered {s}")),
     }
@@ -244,6 +274,10 @@ impl World for Live<'_> {
 
     async fn can_read(&self, installation: u64, login: &str, repo: &str) -> Result<bool, String> {
         self.github.can_read(installation, login, repo).await
+    }
+
+    async fn can_write(&self, installation: u64, login: &str, repo: &str) -> Result<bool, String> {
+        self.github.can_write(installation, login, repo).await
     }
 
     async fn readable(
