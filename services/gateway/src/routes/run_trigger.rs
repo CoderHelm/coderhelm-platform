@@ -567,7 +567,7 @@ pub fn trigger(item: &Item, lookups: &Lookups) -> RunTrigger {
                         _ => "Automatic task · webhook",
                     },
                     some(&o.label),
-                    Some(format!("/skills/schedules?task={}", q(&o.auto_task))),
+                    Some(format!("/automatic-tasks?task={}", q(&o.auto_task))),
                     by,
                 ),
                 // A test of a task says which.
@@ -748,7 +748,7 @@ mod tests {
                 TriggerKind::Coderhelm,
                 "Automatic task · schedule",
                 Some("Weekly check"),
-                Some("/skills/schedules?task=t1")
+                Some("/automatic-tasks?task=t1")
             )
         );
     }

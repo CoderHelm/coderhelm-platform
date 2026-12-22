@@ -246,6 +246,10 @@ pub struct StoredKey {
     pub rate_limit_per_minute: u32,
     /// The start and end of the token, to tell keys apart.
     pub hint: String,
+    /// The repositories it may start runs in; empty is all its maker can
+    /// read on GitHub (`start_work::Reach`).
+    #[serde(default)]
+    pub repos: Vec<String>,
 }
 
 impl StoredKey {
@@ -798,6 +802,7 @@ pub(crate) mod tests {
             last_used_at: None,
             rate_limit_per_minute: limit,
             hint: token_hint(&t.token),
+            repos: Vec::new(),
         };
         mem.keys.lock().unwrap().insert(t.id.clone(), key);
         mem.members.lock().unwrap().insert(
@@ -1036,6 +1041,7 @@ pub(crate) mod tests {
             last_used_at: None,
             rate_limit_per_minute: 600,
             hint: String::new(),
+            repos: Vec::new(),
         };
         // A stored scope that is not a key scope is never held.
         let h = key_holder(&key, &Holder::builtin("owner"));

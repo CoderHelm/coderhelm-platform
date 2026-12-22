@@ -25,6 +25,11 @@ fn a_persons_label_is_an_event_and_coderhelms_own_is_not() {
     // Only the label put on now.
     assert_eq!(e.labels, ["needs-docs"]);
     assert_eq!(e.key, "label:d-1");
+    // Who put the label on decides, whoever wrote the issue.
+    let mut strangers = issue(json!({ "login": "sam-w", "type": "User" }));
+    strangers["issue"]["user"]["login"] = json!("passer-by");
+    let e = issue_labeled(&strangers, "d-9").unwrap();
+    assert_eq!((e.author.as_str(), e.by.as_str()), ("passer-by", "sam-w"));
     assert_eq!(e.link, "https://github.com/fernway/storefront/issues/12");
     assert!(issue_labeled(
         &issue(json!({ "login": "coderhelm[bot]", "type": "Bot" })),
@@ -50,6 +55,9 @@ fn only_a_merge_is_a_merge() {
     };
     let e = pr_merged(&pr("closed", true)).unwrap();
     assert_eq!(e.labels, ["docs"]);
+    let mut by_sam = pr("closed", true);
+    by_sam["pull_request"]["merged_by"] = json!({ "login": "sam-w" });
+    assert_eq!(pr_merged(&by_sam).unwrap().by, "sam-w");
     // The same merge delivered twice is one event.
     assert_eq!(e.key, "merged:fernway/storefront#7");
     assert!(pr_merged(&pr("closed", false)).is_none());
@@ -129,4 +137,53 @@ async fn an_unsigned_call_or_a_wrong_address_starts_nothing() {
     let (code, _) = call(State(s), Path(hook), h, Bytes::from_static(b"{}")).await;
     assert_eq!(code, StatusCode::UNAUTHORIZED);
     assert!(f.store.sent().is_empty());
+}
+
+#[tokio::test]
+async fn a_signed_call_starts_once_and_a_copy_or_a_changed_one_never() {
+    let f = fake_aws::start().await;
+    let s = fake_aws::state(&f.url);
+    let kv = kv(&s);
+    let mut t = task(Trigger::Webhook);
+    let (secret, sealed) = endpoint::fresh_secret(&kms(&s), TEAM, &t.id).await.unwrap();
+    t.secret_sealed = sealed;
+    at::put(&kv, TEAM, &t, Expect::Any).await.unwrap();
+    at::put_hook(&kv, &t.hook, TEAM, &t.id).await.unwrap();
+    let on = at::Switch {
+        on: true,
+        ..Default::default()
+    };
+    at::set_switch(&kv, TEAM, &on).await.unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let body = br#"{"order":7}"#;
+    let send = |id: &str, stamp: i64, signed_at: i64, body: &'static [u8]| {
+        let sig = sign::signature(&secret, id, signed_at, br#"{"order":7}"#).unwrap();
+        let mut h = HeaderMap::new();
+        h.insert(sign::ID_HEADER, id.parse().unwrap());
+        h.insert(sign::TIMESTAMP_HEADER, stamp.to_string().parse().unwrap());
+        h.insert(sign::SIGNATURE_HEADER, format!("v1,{sig}").parse().unwrap());
+        call(
+            State(s.clone()),
+            Path(t.hook.clone()),
+            h,
+            Bytes::from_static(body),
+        )
+    };
+    // A timestamp or a body that isn't the signed one, and one too old.
+    for r in [
+        send("m1", now, now - 1, body).await,
+        send("m1", now, now, br#"{"order":8}"#).await,
+        send("m1", now - 301, now - 301, body).await,
+    ] {
+        assert_eq!(r.0, StatusCode::UNAUTHORIZED);
+    }
+    assert!(f.store.sent().is_empty());
+    assert_eq!(send("m1", now, now, body).await.0, StatusCode::ACCEPTED);
+    // The same call again, as it was or signed anew.
+    assert_eq!(send("m1", now, now, body).await.0, StatusCode::CONFLICT);
+    assert_eq!(
+        send("m1", now + 5, now + 5, body).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(f.store.sent().len(), 1);
 }

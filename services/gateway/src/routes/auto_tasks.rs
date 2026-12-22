@@ -578,16 +578,6 @@ pub async fn call(
         warn!(team = %team, task = %t.id, why = ?e, "A webhook call didn't verify");
         return no();
     }
-    match at::take_call(&kv, &hook, now).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return fail(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Too many calls this minute. Try again in a minute.",
-            )
-        }
-        Err(e) => return internal("A webhook call wasn't counted", e),
-    }
     let on = match at::switch(&kv, &team).await {
         Ok(s) => s.on && t.on,
         Err(e) => return internal("The switch wasn't read", e),
@@ -595,8 +585,27 @@ pub async fn call(
     if !on {
         return fail(StatusCode::CONFLICT, "The task is off, so nothing started.");
     }
+    match at::take_call(&kv, &hook, &id, now).await {
+        Ok(at::Call::New) => {}
+        Ok(at::Call::Repeat) => {
+            return fail(
+                StatusCode::CONFLICT,
+                "This call was already received. Nothing more started.",
+            )
+        }
+        Ok(at::Call::TooMany) => {
+            return fail(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many calls this minute. Try again in a minute.",
+            )
+        }
+        Err(e) => return internal("A webhook call wasn't counted", e),
+    }
     let f = at::webhook_fire(&team, &t, &id, &String::from_utf8_lossy(&body));
     if let Err(e) = super::local_runs::to_worker(&state, &WorkerMessage::AutoTask(f)).await {
+        if let Err(e) = at::forget_call(&kv, &hook, &id).await {
+            warn!(team = %team, task = %t.id, error = %e, "A webhook call that wasn't queued stays taken");
+        }
         return internal("A webhook call wasn't queued", e);
     }
     (StatusCode::ACCEPTED, Json(json!({ "accepted": true })))
@@ -655,6 +664,7 @@ pub fn issue_labeled(payload: &Value, delivery: &str) -> Option<Event> {
         title: text(&issue["title"]),
         body: text(&issue["body"]),
         author: text(&issue["user"]["login"]),
+        by: text(&payload["sender"]["login"]),
         link: format!("https://github.com/{repo}/issues/{n}"),
         label: format!("Label {label} on {repo}#{n}"),
         key: format!("label:{delivery}"),
@@ -676,6 +686,10 @@ pub fn pr_merged(payload: &Value) -> Option<Event> {
         title: text(&pr["title"]),
         body: text(&pr["body"]),
         author: text(&pr["user"]["login"]),
+        by: match text(&pr["merged_by"]["login"]) {
+            who if who.is_empty() => text(&payload["sender"]["login"]),
+            who => who,
+        },
         link: format!("https://github.com/{repo}/pull/{n}"),
         label: format!("{repo}#{n} merged"),
         key: format!("merged:{repo}#{n}"),

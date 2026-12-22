@@ -13,6 +13,8 @@ pub(crate) struct Fake {
     pub(crate) repos: Vec<Repo>,
     /// `login repo` pairs GitHub says no to.
     pub(crate) closed: Mutex<Vec<(String, String)>>,
+    /// Logins GitHub says can write.
+    pub(crate) writers: Mutex<Vec<String>>,
     pub(crate) no_github: bool,
     pub(crate) over: Option<String>,
     pub(crate) plan: Option<String>,
@@ -83,6 +85,9 @@ impl World for Fake {
             .unwrap()
             .iter()
             .any(|(l, r)| l == login && r == repo))
+    }
+    async fn can_write(&self, _i: u64, login: &str, _repo: &str) -> Result<bool, String> {
+        Ok(self.writers.lock().unwrap().iter().any(|l| l == login))
     }
     async fn readable(
         &self,
@@ -451,5 +456,65 @@ fn task_keys_read_as_tasks() {
     assert!(is_task_key("ASK-12"));
     for no in ["ASK-", "ASK-1a", "WEB-12", "ask 1"] {
         assert!(!is_task_key(no));
+    }
+}
+
+#[tokio::test]
+async fn a_key_starts_runs_only_in_its_repositories() {
+    let w = world();
+    let held = Reach::Key(vec!["Fernway/Orders-API".into()]);
+    let with = |repo: Option<&str>, key: &str| Ask {
+        team: TEAM.into(),
+        member: DANA.into(),
+        text: "Show the refund date.".into(),
+        repo: repo.map(str::to_string),
+        reach: held.clone(),
+        key: key.into(),
+        ..Default::default()
+    };
+    // Dana can read the storefront; this key of hers may not start there.
+    let r = start(&w, with(Some("fernway/storefront"), "a"), Utc::now())
+        .await
+        .unwrap_err();
+    assert_eq!((r.code(), r.status()), ("repo_not_allowed", 403));
+    assert!(w.sent.lock().unwrap().is_empty());
+    match start(&w, with(Some("fernway/orders-api"), "b"), Utc::now()).await {
+        Ok(Outcome::Started(s)) => assert_eq!(s.repo, "fernway/orders-api"),
+        x => panic!("{x:?}"),
+    }
+    // Choosing for it is among its own too: the one that is left.
+    match start(&w, with(None, "c"), Utc::now()).await {
+        Ok(Outcome::Started(s)) => assert_eq!(s.repo, "fernway/orders-api"),
+        x => panic!("{x:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_key_of_someone_with_no_github_account_needs_its_repositories_chosen() {
+    let w = world();
+    w.members.lock().unwrap()[0].github_login.clear();
+    let ask = |reach: Reach, key: &str| Ask {
+        team: TEAM.into(),
+        member: DANA.into(),
+        text: "Show the refund date.".into(),
+        repo: Some("fernway/storefront".into()),
+        reach,
+        key: key.into(),
+        ..Default::default()
+    };
+    let r = start(&w, ask(Reach::Key(Vec::new()), "a"), Utc::now())
+        .await
+        .unwrap_err();
+    assert_eq!(r, Refusal::KeyNeedsRepos);
+    assert!(w.sent.lock().unwrap().is_empty());
+    for (reach, key) in [
+        (Reach::Key(vec!["fernway/storefront".into()]), "b"),
+        // Signed in themselves, nothing changes for them.
+        (Reach::Member, "c"),
+    ] {
+        assert!(matches!(
+            start(&w, ask(reach, key), Utc::now()).await,
+            Ok(Outcome::Started(_))
+        ));
     }
 }

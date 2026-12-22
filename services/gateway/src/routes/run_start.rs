@@ -303,6 +303,9 @@ fn key_of(claims: &Claims, headers: &HeaderMap) -> Result<String, ApiError> {
         so a call that timed out is safe to repeat.\n\n\
         A ticket that already has a run working on it, or a pull request still open, answers with \
         that run and `created: false`.\n\n\
+        A key made for chosen repositories starts runs in those only (`repo_not_allowed`). The key \
+        of a member with no GitHub account linked needs its repositories chosen \
+        (`key_needs_repositories`).\n\n\
         When no repository is given and the task doesn't make it plain, nothing starts: the answer \
         is a `409` with code `choose_repo` and `candidates`, the repositories to pick from.",
     params(("Idempotency-Key" = Option<String>, Header, description = "Names this start: the same key is the same run.", example = "nightly-2026-12-22")),
@@ -403,6 +406,7 @@ async fn start_task(
         plan_first: body.plan_first,
         place,
         origin: origin_of(claims),
+        reach: super::start_work::reach_of(claims),
         key: key.to_string(),
         ..Default::default()
     };
@@ -513,9 +517,12 @@ async fn start_ticket(
             return Ok(r.result(false));
         }
     }
+    let reach = super::start_work::reach_of(claims);
+    let held = reach.only(&member).map_err(refused)?.is_some();
     sw::limits(w, team).await.map_err(refused)?;
     let found = match ticket {
         TicketRef::Github { repo, number } => {
+            reach.allows(&member, &repo).map_err(refused)?;
             sw::may_start(w, team, me, &repo).await.map_err(refused)?;
             github_ticket(state, claims, &repo, number, body.again).await?
         }
@@ -530,7 +537,13 @@ async fn start_ticket(
     // still has to pick has none yet.
     if matches!(message.source, TicketSource::Jira) && !message.repo_owner.is_empty() {
         let repo = format!("{}/{}", message.repo_owner, message.repo_name);
+        reach.allows(&member, &repo).map_err(refused)?;
         sw::may_start(w, team, me, &repo).await.map_err(refused)?;
+    } else if held && message.repo_owner.is_empty() {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            "This API key is for chosen repositories, and this ticket's repository isn't known yet. Start it once from the dashboard.",
+        ));
     }
     match body.run_where.trim() {
         "" => {}

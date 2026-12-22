@@ -939,6 +939,7 @@ fn task_event(alert: &Alert, id: &str) -> common::auto_tasks::Event {
         title: alert.title.clone(),
         body: alert.body.clone(),
         author: String::new(),
+        by: String::new(),
         link: format!(
             "{}/alerts/detail?id={}",
             common::public_urls::app_url_from_env(),

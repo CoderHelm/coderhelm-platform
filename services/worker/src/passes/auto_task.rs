@@ -8,7 +8,7 @@ use common::agent_policy::store::{DynamoStore, PolicyStore};
 use common::auto_tasks::{self as at, Around, AutoTask, Fire, Fired, RunState};
 use common::plugins::schedule::{EventBridge, Scheduler};
 use common::run_status as st;
-use common::start_work::live::{ask_can_read, GitHub, Live, Places};
+use common::start_work::live::{ask_can_read, ask_can_write, GitHub, Live, Places};
 use tracing::{info, warn};
 
 use crate::clients::github::GitHubClient;
@@ -36,6 +36,10 @@ impl Hub<'_> {
 impl GitHub for Hub<'_> {
     async fn can_read(&self, installation: u64, login: &str, repo: &str) -> Result<bool, String> {
         ask_can_read(&self.0.http, &self.token(installation).await?, login, repo).await
+    }
+
+    async fn can_write(&self, installation: u64, login: &str, repo: &str) -> Result<bool, String> {
+        ask_can_write(&self.0.http, &self.token(installation).await?, login, repo).await
     }
 
     async fn readable(
@@ -167,7 +171,7 @@ impl Rest<'_> {
             return;
         };
         let link = format!(
-            "{}/skills/schedules?task={}",
+            "{}/automatic-tasks?task={}",
             common::public_urls::app_url_from_env(),
             t.id
         );
