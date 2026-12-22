@@ -1710,6 +1710,7 @@ pub struct Voyage {
     /// Where the items' runs run, by run id, as the caller may see it. Made
     /// for each answer, never kept.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[schema(example = json!({"run_01": {"place": "local", "step": "coding", "mine": true, "person_name": "Dana Ortiz", "machine_os": "macos", "waits": false}}))]
     pub run_places: std::collections::BTreeMap<String, runner_api::machines::RunPlace>,
     /// Created at.
     #[schema(example = json!("2026-12-07T14:02:11Z"))]

@@ -416,18 +416,22 @@ pub struct RunPlace {
     pub step: PlaceStep,
     /// The machine this run was on is the viewer's own.
     #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(example = true))]
     pub mine: bool,
     /// The machine's person, when a machine had a part in it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[cfg_attr(feature = "openapi", schema(example = "Dana Ortiz"))]
     pub person_name: String,
     /// The machine's own name, to its person and admins only.
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[cfg_attr(feature = "openapi", schema(example = "Dana's MacBook Pro"))]
     pub machine_name: String,
     /// The machine's system: a Mac is called a Mac.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_os: Option<Os>,
     /// It waits for that machine, which is off or stopped answering.
     #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(example = false))]
     pub waits: bool,
     /// Where it was before it moved.
     #[serde(default, skip_serializing_if = "Option::is_none")]

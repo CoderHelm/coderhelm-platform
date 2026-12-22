@@ -698,6 +698,7 @@ pub struct PlanWithTasks {
     /// Where the tasks' runs run, by run id (`tasks[].runs[].run_id`). A run
     /// whose place isn't decided or known is left out.
     #[serde(default)]
+    #[schema(example = json!({"run_01": {"place": "local", "step": "coding", "mine": true, "person_name": "Dana Ortiz", "machine_os": "macos", "waits": false}}))]
     pub run_places: std::collections::BTreeMap<String, runner_api::machines::RunPlace>,
 }
 
