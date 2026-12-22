@@ -94,6 +94,7 @@ pub(crate) fn holds(f: &Facts) -> Option<String> {
 
 /// The rule for the run behind pull request `number`, read now. `None`
 /// for a pull request no local run wrote.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn check(
     state: &WorkerState,
     github: &GitHubClient,

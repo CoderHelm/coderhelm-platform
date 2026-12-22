@@ -482,6 +482,7 @@ fn finish(ctx: &Ctx, c: &Claimed, shared: &Shared, e: &End) -> bool {
 }
 
 /// Commits, posts the diff summary, uploads. Returns the gate's verdict.
+#[allow(clippy::too_many_arguments)]
 fn upload_work(
     ctx: &Ctx,
     c: &Claimed,
