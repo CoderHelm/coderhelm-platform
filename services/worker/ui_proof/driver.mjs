@@ -450,6 +450,9 @@ async function runOnce(env, sc, side, width, legEnd, rec, dir) {
       why = stopped;
     }
   }
+  // Hold on the result for a moment, so the video ends on what was
+  // checked rather than cutting off the instant it passed.
+  if (rec) await sleep(Math.min(1500, left(legEnd, 1500)));
   let trace = '';
   if (rec) {
     try { await context.tracing.stop({ path: join(dir, 'trace.zip') }); trace = 'trace.zip'; } catch {}

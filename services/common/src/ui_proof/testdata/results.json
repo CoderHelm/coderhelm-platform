@@ -58,7 +58,7 @@
           "trace": "s0/head/trace.zip",
           "console_errors": [],
           "failed_requests": [],
-          "secs": 0.867
+          "secs": 2.577
         },
         "base": {
           "ran": true,
@@ -103,7 +103,7 @@
           "trace": "s0/base/trace.zip",
           "console_errors": [],
           "failed_requests": [],
-          "secs": 11.921
+          "secs": 12.665
         }
       }
     },
@@ -142,7 +142,7 @@
           "trace": "",
           "console_errors": [],
           "failed_requests": [],
-          "secs": 0.867
+          "secs": 2.525
         },
         "base": {
           "ran": true,
@@ -151,7 +151,7 @@
             {
               "says": "The order page opens",
               "passed": false,
-              "error": "the address is http://localhost:57534/checkout",
+              "error": "the address is http://localhost:59579/checkout",
               "desktop": "s1/base/a0-desktop.png",
               "desktop_full": "s1/base/a0-desktop-full.png",
               "phone": "s1/base/a0-phone.png",
@@ -176,7 +176,7 @@
           "trace": "",
           "console_errors": [],
           "failed_requests": [],
-          "secs": 11.648
+          "secs": 12.443
         }
       }
     }
@@ -186,5 +186,5 @@
     "the trace of \"Place order opens the order page\" on this pull request: it holds a secret value or a value typed into a masked field",
     "the trace of \"Place order opens the order page\" on main: it holds a secret value or a value typed into a masked field"
   ],
-  "secs": 57.979
+  "secs": 62.57
 }
