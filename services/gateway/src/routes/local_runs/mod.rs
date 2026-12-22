@@ -51,6 +51,7 @@ pub mod runner;
 pub mod session;
 #[cfg(test)]
 mod session_tests;
+pub mod signin;
 pub mod steer;
 #[cfg(test)]
 mod steer_tests;
