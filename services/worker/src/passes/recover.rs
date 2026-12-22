@@ -994,6 +994,7 @@ pub async fn self_heal_sweep(state: &WorkerState) -> SweepReport {
         }
         if !sweep_wants(&item, version) {
             report.skipped += 1;
+            super::run_notice::on_left_failed(state, &item).await;
             continue;
         }
         match heal_one(state, &item, version).await {

@@ -2081,6 +2081,15 @@ pub struct RunAnswer {
     pub answered_at: String,
 }
 
+/// `?watching=true`: the run's page is in front of the signed-in person, so
+/// no notification about the run is sent to them
+/// (`common::local_runs::seen`).
+#[derive(serde::Deserialize, Default)]
+pub struct Watching {
+    #[serde(default)]
+    pub watching: bool,
+}
+
 /// GET /api/runs/:run_id — get single run detail (from runs table).
 #[utoipa::path(
     get,
@@ -2102,6 +2111,7 @@ pub async fn get_run(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
     axum::extract::Path(run_id): axum::extract::Path<String>,
+    axum::extract::Query(page): axum::extract::Query<Watching>,
 ) -> Result<Json<Run>, StatusCode> {
     let result = state
         .dynamo
@@ -2117,6 +2127,19 @@ pub async fn get_run(
         })?;
 
     let item = result.item().ok_or(StatusCode::NOT_FOUND)?;
+    if page.watching && claims.api_key.is_none() {
+        if let Err(e) = common::local_runs::seen::mark(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            &claims.team_id,
+            &run_id,
+            &claims.sub,
+        )
+        .await
+        {
+            warn!(run_id, error = %e, "Who has the run's page open wasn't kept");
+        }
+    }
 
     // Fallback: if run-level tokens are 0/missing, sum from per-pass traces
     let tokens_in = item

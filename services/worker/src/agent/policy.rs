@@ -277,6 +277,8 @@ pub fn gate(state: &WorkerState, ctx: GateCtx, deadline: Option<Instant>) -> Gat
         http: state.http.clone(),
         table: state.config.settings_table_name.clone(),
         secret: state.secrets.jwt_secret.clone(),
+        sqs: state.sqs.clone(),
+        queue_url: state.config.ticket_queue_url.clone(),
     };
     Gate::new(store(state), ctx)
         .with_notifier(Arc::new(notifier))
@@ -301,6 +303,10 @@ pub struct ChannelNotifier {
     pub http: reqwest::Client,
     pub table: String,
     pub secret: String,
+    pub sqs: aws_sdk_sqs::Client,
+    /// The worker's own queue, where a run's approval goes to reach whose
+    /// run it is (`run_notice`).
+    pub queue_url: String,
 }
 
 impl ChannelNotifier {
@@ -358,6 +364,9 @@ impl ChannelNotifier {
 #[async_trait::async_trait]
 impl Notifier for ChannelNotifier {
     async fn approval_needed(&self, team: &str, a: &Approval) {
+        if !a.run_id.is_empty() {
+            common::local_runs::send::queue_approval(&self.sqs, &self.queue_url, team, &a.id).await;
+        }
         let Some(channels) = self.channels(team).await else {
             return;
         };
@@ -546,6 +555,8 @@ pub async fn sign_in_prompts_for_run(
         http: state.http.clone(),
         table: state.config.settings_table_name.clone(),
         secret: state.secrets.jwt_secret.clone(),
+        sqs: state.sqs.clone(),
+        queue_url: state.config.ticket_queue_url.clone(),
     };
     for p in &prompts {
         notifier

@@ -2381,6 +2381,7 @@ pub async fn settings(
         Ok(c) => c,
         Err(r) => return r,
     };
+    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
     let bad = |why: &str| fail(StatusCode::BAD_REQUEST, ErrorCode::Invalid, why);
     if let Some(why) = patch.invalid() {
         return bad(why);

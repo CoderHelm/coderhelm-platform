@@ -464,6 +464,7 @@ pub(crate) fn send_ctx(state: &WorkerState) -> common::local_runs::send::Ctx<'_>
         dynamo: &state.dynamo,
         table: &state.config.settings_table_name,
         users_table: &state.config.users_table_name,
+        runs_table: &state.config.runs_table_name,
         mail: crate::clients::email::sender(state),
         sqs: &state.sqs,
         queue_url: &state.config.ticket_queue_url,

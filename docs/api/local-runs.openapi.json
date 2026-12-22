@@ -2679,6 +2679,17 @@
         ],
         "summary": "`GET /api/local-runs/inbox`: every moment CoderHelm told the signed-in\nperson about, newest first, and how many are unread.",
         "operationId": "inbox",
+        "parameters": [
+          {
+            "name": "active",
+            "in": "query",
+            "description": "The person is using the dashboard, not only leaving it open.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "",
@@ -6385,6 +6396,12 @@
             "type": "integer",
             "format": "int64",
             "description": "Bumped on every save; send it back in `If-Match`.",
+            "minimum": 0
+          },
+          "defaults": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The defaults these choices were made from ([`DEFAULTS_NOW`]); send\nit back as it came. Without it they are read as made from the first\nones.",
             "minimum": 0
           }
         }

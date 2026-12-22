@@ -74,6 +74,7 @@ pub async fn team_runs(State(state): State<Shared>, headers: HeaderMap) -> Respo
         Ok(c) => c,
         Err(r) => return r,
     };
+    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
     let q: crate::routes::api::RunsQuery =
         serde_json::from_value(serde_json::json!({ "limit": 20 })).unwrap_or_default();
     match crate::routes::api::list_runs(State(state.clone()), Extension(c.member.clone()), Query(q))
@@ -124,6 +125,7 @@ pub async fn say(
         Ok(c) => c,
         Err(r) => return r,
     };
+    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
     match run_messages::say(&state, &c.member, &run_id, &req.text, Source::Cli).await {
         Ok(s) => ok(SayAnswer {
             run_id: s.run_id,
@@ -156,6 +158,7 @@ pub async fn conversation(
         Ok(c) => c,
         Err(r) => return r,
     };
+    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
     match run_messages::conversation(&state, &c.member.team_id, &run_id, q.after.as_deref()).await {
         Ok(conv) => {
             let v = serde_json::to_value(&conv).unwrap_or_default();
