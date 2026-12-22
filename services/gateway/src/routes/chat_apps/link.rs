@@ -333,10 +333,10 @@ async fn finish_install(
     };
     store::save_conn(&kv, team, S, &c, rev).await.map_err(|e| {
         warn!(code = %e.code, "Slack: the workspace wasn't connected");
-        if e.code == common::plugins::code::STORE || e.code == common::plugins::code::CONFLICT {
-            Outcome::Server
-        } else {
+        if e.code == common::plugins::code::CONFLICT {
             Outcome::WorkspaceTaken
+        } else {
+            Outcome::Server
         }
     })?;
     audit(

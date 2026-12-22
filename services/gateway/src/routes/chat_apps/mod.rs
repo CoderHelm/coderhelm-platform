@@ -278,7 +278,7 @@ pub async fn set_group(state: &AppState, team: &str, what: &What) -> Result<(), 
             return Ok(());
         }
         match store::save_conn(&kv, team, Platform::Teams, &c, Some(rev)).await {
-            Err(e) if e.code == common::plugins::code::CONFLICT => continue,
+            Err(e) if e.code == common::plugins::code::STALE_VERSION => continue,
             r => return r.map_err(|e| e.error),
         }
     }

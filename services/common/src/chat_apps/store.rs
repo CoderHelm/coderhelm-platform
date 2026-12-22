@@ -336,7 +336,8 @@ pub async fn conn_for(
 }
 
 /// Saves the team's connection. The workspace is claimed first, so a team can
-/// never take one another team holds, and one it no longer names is let go.
+/// never take one another team holds (`CONFLICT`), and one it no longer names
+/// is let go. `STALE_VERSION` when the connection changed since `rev`.
 pub async fn save_conn(
     kv: &dyn Kv,
     team: &str,
@@ -354,7 +355,7 @@ pub async fn save_conn(
         .await
         .map_err(|e| match e {
             KvError::Conflict => Refusal::new(
-                crate::plugins::code::CONFLICT,
+                crate::plugins::code::STALE_VERSION,
                 "Someone changed this connection meanwhile. Refresh and try again.",
             ),
             e => crate::plugins::store_err(e),
