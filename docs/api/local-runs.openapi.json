@@ -3566,7 +3566,8 @@
         "enum": [
           "command",
           "domain",
-          "tool"
+          "tool",
+          "setup"
         ]
       },
       "AskList": {
