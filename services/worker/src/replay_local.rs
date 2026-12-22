@@ -164,18 +164,31 @@ async fn model(key: &str) -> Arc<Mutex<Vec<Call>>> {
 
 // ── GitHub ─────────────────────────────────────────────────────────────
 
-/// A key and certificate made for this test run alone.
+/// A key and certificate made for this test run alone: a server's own
+/// certificate for the addresses the replays answer, not an authority's.
 fn self_signed() -> (String, String) {
     static KEYS: OnceLock<(String, String)> = OnceLock::new();
     KEYS.get_or_init(|| {
         let dir = std::env::temp_dir().join(format!("replay-{}", ulid::Ulid::new()));
         std::fs::create_dir_all(&dir).unwrap();
         let (key, cert) = (dir.join("key.pem"), dir.join("cert.pem"));
+        let config = dir.join("cert.cnf");
+        std::fs::write(
+            &config,
+            "[req]\nprompt = no\ndistinguished_name = name\nx509_extensions = server\n\
+             [name]\nCN = api.github.com\n\
+             [server]\nbasicConstraints = critical, CA:FALSE\n\
+             extendedKeyUsage = serverAuth\n\
+             subjectAltName = DNS:api.github.com, DNS:registry.npmjs.org\n",
+        )
+        .unwrap();
         let made = std::process::Command::new("openssl")
             .args([
                 "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
             ])
-            .args(["-subj", "/CN=api.github.com", "-keyout"])
+            .arg("-config")
+            .arg(&config)
+            .arg("-keyout")
             .arg(&key)
             .arg("-out")
             .arg(&cert)
@@ -227,7 +240,7 @@ async fn github(git: Arc<Mutex<Git>>) -> reqwest::Client {
         }
     });
     reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
+        .add_root_certificate(reqwest::Certificate::from_pem(cert.as_bytes()).unwrap())
         .resolve("api.github.com", addr)
         .user_agent("coderhelm-worker/test")
         .build()
@@ -478,7 +491,7 @@ fn all_passed() -> Recheck {
 
 impl Replay {
     /// The machine plans, and the run offers it the code round.
-    async fn to_the_code(&mut self) {
+    async fn reach_the_code(&mut self) {
         self.ready_machine().await;
         self.step(self.ticket(Some(ANA))).await;
         let next = self
@@ -852,7 +865,7 @@ fn planning_in_the_cloud_and_coding_on_the_machine_is_as_before() {
 fn a_whole_run_on_a_machine_uses_no_model_and_no_sandbox_in_the_cloud() {
     deep(|| async {
         let mut r = Replay::new().await;
-        r.to_the_code().await;
+        r.reach_the_code().await;
         assert!(r.brief(1).await.unwrap().recheck.is_some());
         r.machine_sends(1, NOTED, Some(all_passed())).await;
         r.go_on().await;
@@ -901,7 +914,7 @@ fn a_whole_run_on_a_machine_uses_no_model_and_no_sandbox_in_the_cloud() {
 fn an_older_runners_work_is_checked_in_the_cloud() {
     deep(|| async {
         let mut r = Replay::new().await;
-        r.to_the_code().await;
+        r.reach_the_code().await;
         r.machine_sends(1, NOTED, None).await;
         assert!(r.sandbox_jobs() > 0, "{}", r.whole_story());
         assert!(r.row()["progress_notes"]
@@ -915,7 +928,7 @@ fn an_older_runners_work_is_checked_in_the_cloud() {
 fn the_teams_switch_checks_again_in_the_cloud() {
     deep(|| async {
         let mut r = Replay::new().await;
-        r.to_the_code().await;
+        r.reach_the_code().await;
         let store = common::agent_policy::store::DynamoStore::new(
             r.state.dynamo.clone(),
             r.state.config.settings_table_name.clone(),

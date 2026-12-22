@@ -272,9 +272,7 @@ fn a_new_run_waits_for_token_room_instead_of_starting_into_the_wall() {
     // own check, and ends the run once (never returned as an error to end
     // again).
     let rp = fn_body(MOD, "\nasync fn run_passes(");
-    let budget = rp
-        .find("over_limit(state, &msg.team_id, run_id)")
-        .unwrap();
+    let budget = rp.find("over_limit(state, &msg.team_id, run_id)").unwrap();
     let room = rp
         .find("token_room::start_room(state, msg, run_id)")
         .unwrap();
