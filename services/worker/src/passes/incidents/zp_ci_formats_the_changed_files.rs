@@ -16,7 +16,6 @@
 //! did refuse is never "no change". The failure named is the command and
 //! its files, never a warning.
 
-
 use crate::clients::sandbox::CodegenOutcome;
 use crate::passes::checks::{self, CheckKind, Workflow};
 use crate::passes::format_fix;
@@ -194,5 +193,4 @@ fn the_failure_named_is_the_command_and_its_files() {
     );
     assert!(said.contains("expected 2 to equal 3"), "{said}");
     assert!(!said.contains("DEP0169"), "{said}");
-
 }

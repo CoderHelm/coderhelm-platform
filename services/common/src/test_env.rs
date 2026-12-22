@@ -413,7 +413,9 @@ pub fn from_workflows_for(
         .map(|f| f.trim_start_matches("./").to_string())
         .filter(|f| !f.is_empty())
         .collect();
-    let mut best: Option<((u8, (u8, u8)), TestEnv)> = None;
+    // Lower is better: how the job fits the change, then its standing.
+    type Rank = (u8, (u8, u8));
+    let mut best: Option<(Rank, TestEnv)> = None;
     for (path, text) in workflows {
         let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(text) else {
             continue;
