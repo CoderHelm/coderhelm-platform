@@ -6,13 +6,17 @@
 //!    worktree: Claude may have edited that. Files it pulls in (`include`,
 //!    `extends`, `env_file`) come the same way, into a mirror folder.
 //! 2. `docker compose config --format json --no-interpolate` renders it.
-//! 3. Every string is resolved against the CLI's own small environment, so
-//!    what is checked is what runs; then the policy refuses the whole file
-//!    on any dangerous attribute, naming the attribute and the service,
-//!    never more.
-//! 4. The checked file is written with its ports and `restart` removed,
-//!    and an override adds ports on `127.0.0.1` with ephemeral host ports,
-//!    `deploy.resources.limits` from the grant, and the round's labels.
+//! 3. Every string is resolved against the CLI's own small environment;
+//!    then the policy ([`check`]) takes only the settings it knows
+//!    ([`SERVICE_KEYS`] and the lists beside it) and refuses the whole file
+//!    on any other, naming the setting and the service, never more.
+//! 4. The checked file is written with its ports, `restart` and fixed names
+//!    removed, and an override adds ports on `127.0.0.1` with ephemeral
+//!    host ports, `deploy.resources.limits` from the grant, the round's
+//!    labels, and the container's reduced rights.
+//! 5. Compose merges the two into one file. That file is checked again
+//!    ([`check_final`]) and is the only one `up` and every later command
+//!    reads, so nothing resolves to something else after the check.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -326,6 +330,19 @@ pub fn config_args(project: &str, file: &Path, project_dir: &Path, env_file: &Pa
     ]
 }
 
+/// `docker compose config` for the checked file and the override, merged:
+/// Compose's own reading of what it would start.
+pub fn final_args(
+    project: &str,
+    project_dir: &Path,
+    files: &[PathBuf],
+    env_file: &Path,
+) -> Vec<String> {
+    let mut a = project_args(project, project_dir, files, env_file);
+    a.extend(["config", "--format", "json"].iter().map(|s| s.to_string()));
+    a
+}
+
 /// Resolves `$VAR`, `${VAR}`, `${VAR:-d}`, `${VAR-d}`, `${VAR:+x}`,
 /// `${VAR:?e}` and `$$` against `env`, as Compose would with that
 /// environment and an empty `.env`. `Err` when a required variable is
@@ -498,14 +515,32 @@ pub fn canonical(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
+/// `p` without `.` and `..`, by its words alone; `None` when it leaves `/`.
+fn plain_path(p: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::from("/");
+    for c in p.components() {
+        match c {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::Normal(n) => out.push(n),
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
 impl CheckCtx {
     /// A host path from the rendered file, moved from the mirror to the
     /// worktree, or `None` when it is outside both.
     pub fn host_path(&self, p: &str) -> Option<PathBuf> {
-        let path = Path::new(p);
-        if !path.is_absolute() {
+        if !Path::new(p).is_absolute() {
             return None;
         }
+        let path = &plain_path(Path::new(p))?;
         let mirror = canonical(&self.mirror);
         let wt = canonical(&self.worktree);
         let c = canonical(path);
@@ -540,16 +575,186 @@ fn nonempty(v: &Value) -> bool {
     }
 }
 
-fn hostish(v: &Value) -> bool {
-    v.as_str().is_some_and(|s| {
-        let s = s.trim().to_ascii_lowercase();
-        s == "host" || s.starts_with("container:") || s.starts_with("service:")
-    })
+/// The settings of a service the runner takes. Anything else in the file is
+/// refused by name, so a setting Compose gains later is refused too until
+/// it is added here.
+pub const SERVICE_KEYS: &[&str] = &[
+    "annotations",
+    "attach",
+    "build",
+    "cap_drop",
+    "command",
+    "configs",
+    "container_name",
+    "cpu_count",
+    "cpu_percent",
+    "cpu_period",
+    "cpu_quota",
+    "cpu_shares",
+    "cpus",
+    "cpuset",
+    "depends_on",
+    "deploy",
+    "develop",
+    "dns",
+    "dns_opt",
+    "dns_search",
+    "domainname",
+    "entrypoint",
+    "env_file",
+    "environment",
+    "expose",
+    "extra_hosts",
+    "group_add",
+    "healthcheck",
+    "hostname",
+    "image",
+    "init",
+    "ipc",
+    "labels",
+    "links",
+    "logging",
+    "mac_address",
+    "mem_limit",
+    "mem_reservation",
+    "mem_swappiness",
+    "memswap_limit",
+    "network_mode",
+    "networks",
+    "oom_kill_disable",
+    "pids_limit",
+    "platform",
+    "ports",
+    "privileged",
+    "profiles",
+    "pull_policy",
+    "read_only",
+    "restart",
+    "scale",
+    "secrets",
+    "shm_size",
+    "stdin_open",
+    "stop_grace_period",
+    "stop_signal",
+    "sysctls",
+    "tmpfs",
+    "tty",
+    "ulimits",
+    "use_api_socket",
+    "user",
+    "volumes",
+    "volumes_from",
+    "working_dir",
+];
+const BUILD_KEYS: &[&str] = &[
+    "additional_contexts",
+    "args",
+    "cache_from",
+    "cache_to",
+    "context",
+    "dockerfile",
+    "dockerfile_inline",
+    "extra_hosts",
+    "labels",
+    "network",
+    "no_cache",
+    "platforms",
+    "privileged",
+    "pull",
+    "shm_size",
+    "tags",
+    "target",
+];
+const TOP_KEYS: &[&str] = &[
+    "configs", "name", "networks", "secrets", "services", "version", "volumes",
+];
+const VOLUME_KEYS: &[&str] = &["driver", "driver_opts", "external", "labels", "name"];
+const NETWORK_KEYS: &[&str] = &[
+    "attachable",
+    "driver",
+    "enable_ipv4",
+    "enable_ipv6",
+    "external",
+    "internal",
+    "ipam",
+    "labels",
+    "name",
+];
+const FILE_KEYS: &[&str] = &["content", "external", "file", "labels", "name"];
+const DEPLOY_KEYS: &[&str] = &[
+    "endpoint_mode",
+    "labels",
+    "mode",
+    "placement",
+    "replicas",
+    "resources",
+    "restart_policy",
+    "rollback_config",
+    "update_config",
+];
+const RESOURCE_KEYS: &[&str] = &["cpus", "memory", "pids"];
+
+/// Rights every container goes without: none of them is needed to run a
+/// database, a cache or a queue.
+pub const DROPPED: &[&str] = &[
+    "AUDIT_WRITE",
+    "MKNOD",
+    "NET_RAW",
+    "SETFCAP",
+    "SETPCAP",
+    "SYS_CHROOT",
+];
+/// Nothing in a container gains rights its first process didn't have.
+pub const NO_NEW_PRIVILEGES: &str = "no-new-privileges:true";
+
+/// A setting's name as a refusal repeats it: short and plain.
+fn shown(k: &str) -> String {
+    k.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .take(40)
+        .collect()
+}
+
+/// The first setting of `v` that isn't in `known`. Empty ones and `x-` ones
+/// (Compose ignores those) don't count.
+fn unknown(v: &Value, known: &[&str]) -> Option<String> {
+    v.as_object()?
+        .iter()
+        .find(|(k, x)| nonempty(x) && !k.starts_with("x-") && !known.contains(&k.as_str()))
+        .map(|(k, _)| shown(k))
+}
+
+/// An on or off setting: only a real `true` or `false`. Text (a variable's
+/// value) is `Err`: Compose reads some text as true.
+fn flag(v: &Value) -> Result<bool, ()> {
+    match v {
+        Value::Null => Ok(false),
+        Value::Bool(b) => Ok(*b),
+        _ => Err(()),
+    }
+}
+
+/// Refuses `what` when it is on, and when it isn't a plain true or false.
+fn must_be_off(service: &str, v: &Value, key: &str, what: &str) -> Result<(), Refusal> {
+    match flag(v) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(Refusal::new(service, what)),
+        Err(()) => Err(Refusal::new(
+            service,
+            &format!("{key} to something other than a plain true or false"),
+        )),
+    }
 }
 
 /// The policy (section 4.3, step 3), on the rendered and resolved file.
 /// The first refusal ends the check.
 pub fn check(cfg: &Value, ctx: &CheckCtx) -> Result<(), Refusal> {
+    if let Some(k) = unknown(cfg, TOP_KEYS) {
+        return Err(Refusal::new(
+            "",
+            &format!("{k}, which the runner doesn't take"),
+        ));
+    }
     let services = cfg["services"]
         .as_object()
         .ok_or_else(|| Refusal::new("", "no services"))?;
@@ -557,165 +762,313 @@ pub fn check(cfg: &Value, ctx: &CheckCtx) -> Result<(), Refusal> {
         return Err(Refusal::new("", "no services"));
     }
     for (name, s) in services {
-        let n = name.as_str();
-        let r = |a: &str| Err(Refusal::new(n, a));
-        if s["privileged"].as_bool() == Some(true) {
-            return r("privileged");
-        }
-        if let Some(m) = s["network_mode"].as_str() {
-            let m = m.trim().to_ascii_lowercase();
-            if m == "host" {
-                return r("network_mode: host");
-            }
-            if m.starts_with("service:") || m.starts_with("container:") {
-                return r("network_mode: another container's network");
-            }
-        }
-        for k in ["pid", "ipc", "uts", "cgroup"] {
-            if hostish(&s[k]) {
-                return r(&format!("{k}: host"));
-            }
-        }
-        for k in [
-            "cap_add",
-            "devices",
-            "security_opt",
-            "userns_mode",
-            "cgroup_parent",
-            "provider",
-            "gpus",
-            "external_links",
-        ] {
-            if nonempty(&s[k]) {
-                return r(k);
-            }
-        }
-        if s["use_api_socket"].as_bool() == Some(true) {
-            return r("the Docker socket (use_api_socket)");
-        }
-        if let Some(vf) = s["volumes_from"].as_array() {
-            if vf
-                .iter()
-                .any(|v| v.as_str().is_some_and(|x| x.starts_with("container:")))
-            {
-                return r("volumes_from another container");
-            }
-        }
-        for v in s["volumes"].as_array().cloned().unwrap_or_default() {
-            let kind = v["type"].as_str().unwrap_or("volume");
-            let source = v["source"].as_str().unwrap_or("");
-            match kind {
-                "bind" => {
-                    if socketish(source) {
-                        return r("a bind mount of the Docker socket");
-                    }
-                    if ctx.host_path(source).is_none() {
-                        return r("a bind mount of a host folder outside the repository");
-                    }
-                }
-                "npipe" => return r("a bind mount of the Docker socket"),
-                "volume" | "tmpfs" | "image" => {}
-                _ => return r("a mount type the runner doesn't take"),
-            }
-        }
-        for e in s["env_file"].as_array().cloned().unwrap_or_default() {
-            let p = e.as_str().or_else(|| e["path"].as_str()).unwrap_or("");
-            if ctx.host_path(p).is_none() {
-                return r("an env_file outside the repository");
-            }
-        }
-        let has_build = nonempty(&s["build"]);
-        if has_build {
-            if !ctx.builds {
-                return r("build (builds aren't allowed by your team)");
-            }
-            let b = &s["build"];
-            if ctx.host_path(b["context"].as_str().unwrap_or("")).is_none() {
-                return r("a build context outside the repository");
-            }
-            for k in ["ssh", "secrets", "entitlements"] {
-                if nonempty(&b[k]) {
-                    return r(&format!("build.{k}"));
-                }
-            }
-            if b["privileged"].as_bool() == Some(true) || hostish(&b["network"]) {
-                return r("a privileged or host-network build");
-            }
-            if let Some(extra) = b["additional_contexts"].as_object() {
-                for v in extra.values() {
-                    let p = v.as_str().unwrap_or("");
-                    let named = p.contains("://")
-                        || p.starts_with("docker-image:")
-                        || p.starts_with("service:");
-                    if !named && ctx.host_path(p).is_none() {
-                        return r("a build context outside the repository");
-                    }
-                }
-            }
-        }
-        let image = s["image"].as_str().unwrap_or("");
-        if image.is_empty() && !has_build {
-            return r("no image");
-        }
-        if !image.is_empty() && !has_build && !image_allowed(image, &ctx.registries) {
-            return r(&format!(
-                "an image outside your team's registries ({})",
-                runner_api::services::image_repository(image)
-            ));
-        }
+        check_service(name, s, ctx)?;
     }
     if let Some(vols) = cfg["volumes"].as_object() {
         for (name, v) in vols {
-            if v["external"].as_bool() == Some(true) || nonempty(&v["external"]) {
-                return Err(Refusal::new("", &format!("an external volume ({name})")));
-            }
-            if let Some(o) = v["driver_opts"].as_object() {
-                let opts = o
-                    .values()
-                    .filter_map(|x| x.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .to_ascii_lowercase();
-                if o.contains_key("device") || opts.contains("bind") {
-                    return Err(Refusal::new(
-                        "",
-                        &format!("a volume with a device bind ({name})"),
-                    ));
-                }
-            }
+            check_volume(&shown(name), v)?;
         }
     }
     if let Some(nets) = cfg["networks"].as_object() {
         for (name, n) in nets {
-            if n["external"].as_bool() == Some(true) {
-                return Err(Refusal::new("", &format!("an external network ({name})")));
-            }
+            let name = shown(name);
+            let r = |a: String| Err(Refusal::new("", &a));
+            must_be_off(
+                "",
+                &n["external"],
+                "external",
+                &format!("an external network ({name})"),
+            )?;
             if n["driver"].as_str() == Some("host") {
-                return Err(Refusal::new("", &format!("a host network ({name})")));
+                return r(format!("a host network ({name})"));
+            }
+            if nonempty(&n["driver"]) && n["driver"].as_str() != Some("bridge") {
+                return r(format!("a network driver other than bridge ({name})"));
+            }
+            if let Some(k) = unknown(n, NETWORK_KEYS) {
+                return r(format!("{k} on a network ({name})"));
             }
         }
     }
     for top in ["secrets", "configs"] {
         if let Some(m) = cfg[top].as_object() {
             for (name, x) in m {
-                if let Some(f) = x["file"].as_str() {
-                    if ctx.host_path(f).is_none() {
-                        return Err(Refusal::new(
-                            "",
-                            &format!("a {top} file outside the repository ({name})"),
-                        ));
-                    }
+                let name = shown(name);
+                let r = |a: String| Err(Refusal::new("", &a));
+                must_be_off(
+                    "",
+                    &x["external"],
+                    "external",
+                    &format!("an external {top} entry ({name})"),
+                )?;
+                if let Some(k) = unknown(x, FILE_KEYS) {
+                    return r(format!("{k} on a {top} entry ({name})"));
                 }
-                if x["external"].as_bool() == Some(true) {
-                    return Err(Refusal::new(
-                        "",
-                        &format!("an external {top} entry ({name})"),
-                    ));
+                if nonempty(&x["file"])
+                    && x["file"].as_str().and_then(|f| ctx.host_path(f)).is_none()
+                {
+                    return r(format!("a {top} file outside the repository ({name})"));
                 }
             }
         }
     }
     Ok(())
+}
+
+fn check_volume(name: &str, v: &Value) -> Result<(), Refusal> {
+    let r = |a: String| Err(Refusal::new("", &a));
+    must_be_off(
+        "",
+        &v["external"],
+        "external",
+        &format!("an external volume ({name})"),
+    )?;
+    if nonempty(&v["driver_opts"]["device"]) {
+        return r(format!("a volume with a device bind ({name})"));
+    }
+    if nonempty(&v["driver_opts"]) {
+        return r(format!("a volume with driver options ({name})"));
+    }
+    if nonempty(&v["driver"]) && v["driver"].as_str() != Some("local") {
+        return r(format!("a volume driver other than local ({name})"));
+    }
+    if let Some(k) = unknown(v, VOLUME_KEYS) {
+        return r(format!("{k} on a volume ({name})"));
+    }
+    Ok(())
+}
+
+fn check_service(n: &str, s: &Value, ctx: &CheckCtx) -> Result<(), Refusal> {
+    let r = |a: &str| Err(Refusal::new(n, a));
+    must_be_off(n, &s["privileged"], "privileged", "privileged")?;
+    must_be_off(
+        n,
+        &s["use_api_socket"],
+        "use_api_socket",
+        "the Docker socket (use_api_socket)",
+    )?;
+    if nonempty(&s["network_mode"]) {
+        let m = s["network_mode"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if m == "host" {
+            return r("network_mode: host");
+        }
+        if !matches!(m.as_str(), "none" | "bridge") {
+            return r("network_mode: another container's network");
+        }
+    }
+    for (k, fine) in [
+        ("pid", &[][..]),
+        ("ipc", &["private", "none", "shareable"][..]),
+        ("uts", &[][..]),
+        ("cgroup", &["private"][..]),
+    ] {
+        if nonempty(&s[k]) && !s[k].as_str().is_some_and(|v| fine.contains(&v)) {
+            return r(&format!("{k}: host"));
+        }
+    }
+    if let Some(k) = unknown(s, SERVICE_KEYS) {
+        // `cgroup: private` is the default and passed the check above.
+        if k != "cgroup" {
+            return r(&k);
+        }
+    }
+    if let Some(k) = unknown(&s["deploy"], DEPLOY_KEYS) {
+        return r(&format!("deploy.{k}"));
+    }
+    for part in ["limits", "reservations"] {
+        if let Some(k) = unknown(&s["deploy"]["resources"][part], RESOURCE_KEYS) {
+            return r(&format!("deploy.resources.{part}.{k}"));
+        }
+    }
+    if let Some(m) = s["sysctls"].as_object() {
+        if m.keys().any(|k| !k.starts_with("net.")) {
+            return r("sysctls outside net.");
+        }
+    } else if nonempty(&s["sysctls"]) {
+        return r("sysctls outside net.");
+    }
+    match &s["volumes_from"] {
+        Value::Null => {}
+        Value::Array(a)
+            if a.iter()
+                .all(|v| v.as_str().is_some_and(|x| !x.starts_with("container:"))) => {}
+        _ => return r("volumes_from another container"),
+    }
+    let list = |k: &str| match &s[k] {
+        Value::Null => Ok(vec![]),
+        Value::Array(a) => Ok(a.clone()),
+        _ => Err(Refusal::new(n, &format!("{k} in a form it can't read"))),
+    };
+    for v in list("volumes")? {
+        check_mount(n, &v, ctx)?;
+    }
+    for e in list("env_file")? {
+        let p = e.as_str().or_else(|| e["path"].as_str()).unwrap_or("");
+        if ctx.host_path(p).is_none() {
+            return r("an env_file outside the repository");
+        }
+    }
+    let has_build = nonempty(&s["build"]);
+    if has_build {
+        check_build(n, &s["build"], ctx)?;
+    }
+    let image = match &s["image"] {
+        Value::Null => "",
+        Value::String(i) => i.as_str(),
+        _ => return r("an image it can't read"),
+    };
+    if image.is_empty() && !has_build {
+        return r("no image");
+    }
+    if !image.is_empty() && !has_build && !image_allowed(image, &ctx.registries) {
+        return r(&format!(
+            "an image outside your team's registries ({})",
+            runner_api::services::image_repository(image)
+        ));
+    }
+    Ok(())
+}
+
+fn check_mount(n: &str, v: &Value, ctx: &CheckCtx) -> Result<(), Refusal> {
+    let r = |a: &str| Err(Refusal::new(n, a));
+    let source = v["source"].as_str().unwrap_or("");
+    match v["type"].as_str().unwrap_or("") {
+        "bind" => {
+            if socketish(source) {
+                return r("a bind mount of the Docker socket");
+            }
+            if ctx.host_path(source).is_none() {
+                return r("a bind mount of a host folder outside the repository");
+            }
+            let p = &v["bind"]["propagation"];
+            if nonempty(p) && !matches!(p.as_str(), Some("private" | "rprivate")) {
+                return r("a bind mount with its own propagation");
+            }
+        }
+        "npipe" => return r("a bind mount of the Docker socket"),
+        "volume" => {
+            if source.contains('/') || source.contains('$') {
+                return r("a volume with a path for a name");
+            }
+        }
+        "tmpfs" => {}
+        "image" => {
+            if !image_allowed(source, &ctx.registries) {
+                return r("a mounted image outside your team's registries");
+            }
+        }
+        _ => return r("a mount type the runner doesn't take"),
+    }
+    Ok(())
+}
+
+fn check_build(n: &str, b: &Value, ctx: &CheckCtx) -> Result<(), Refusal> {
+    let r = |a: &str| Err(Refusal::new(n, a));
+    if !ctx.builds {
+        return r("build (builds aren't allowed by your team)");
+    }
+    match flag(&b["privileged"]) {
+        Ok(false) => {}
+        _ => return r("a privileged or host-network build"),
+    }
+    if nonempty(&b["network"]) && !matches!(b["network"].as_str(), Some("default" | "none")) {
+        return r("a privileged or host-network build");
+    }
+    if let Some(k) = unknown(b, BUILD_KEYS) {
+        return r(&format!("build.{k}"));
+    }
+    let context = b["context"].as_str().unwrap_or("");
+    let Some(dir) = ctx.host_path(context) else {
+        return r("a build context outside the repository");
+    };
+    if nonempty(&b["dockerfile"]) {
+        let f = b["dockerfile"].as_str().unwrap_or("");
+        if ctx.host_path(&dir.join(f).to_string_lossy()).is_none() {
+            return r("a Dockerfile outside the repository");
+        }
+    }
+    match &b["additional_contexts"] {
+        Value::Null => {}
+        Value::Object(extra) => {
+            for v in extra.values() {
+                let p = v.as_str().unwrap_or("");
+                let fine = if let Some(image) = p.strip_prefix("docker-image://") {
+                    image_allowed(image, &ctx.registries)
+                } else {
+                    p.starts_with("service:")
+                        || p.starts_with("https://")
+                        || ctx.host_path(p).is_some()
+                };
+                if !fine {
+                    return r("a build context outside the repository");
+                }
+            }
+        }
+        _ => return r("build.additional_contexts"),
+    }
+    Ok(())
+}
+
+/// The second check, on the one file Compose made of the checked file and
+/// the override: the same policy, and that what the runner added is there
+/// and nothing is left for Compose to resolve.
+pub fn check_final(cfg: &Value, ctx: &CheckCtx, project: &str) -> Result<(), Refusal> {
+    if !settled(cfg) {
+        return Err(Refusal::new("", "a value that isn't settled"));
+    }
+    let mut rest = cfg.clone();
+    let services = rest["services"]
+        .as_object_mut()
+        .ok_or_else(|| Refusal::new("", "no services"))?;
+    for (n, s) in services.iter_mut() {
+        let Some(o) = s.as_object_mut() else {
+            return Err(Refusal::new(n, "nothing"));
+        };
+        if o.remove("security_opt") != Some(json!([NO_NEW_PRIVILEGES])) {
+            return Err(Refusal::new(n, "security_opt"));
+        }
+        let dropped = o.get("cap_drop").and_then(|c| c.as_array());
+        if !DROPPED
+            .iter()
+            .all(|c| dropped.is_some_and(|d| d.iter().any(|x| x == c)))
+        {
+            return Err(Refusal::new(n, "cap_drop"));
+        }
+        let local = |p: &Value| p["host_ip"] == "127.0.0.1" && !nonempty(&p["published"]);
+        match o.get("ports") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(a)) if a.iter().all(local) => {}
+            _ => return Err(Refusal::new(n, "a port open to other machines")),
+        }
+        if nonempty(o.get("container_name").unwrap_or(&Value::Null)) {
+            return Err(Refusal::new(n, "container_name"));
+        }
+    }
+    for top in ["volumes", "networks"] {
+        for (k, v) in cfg[top].as_object().into_iter().flatten() {
+            if v["name"].as_str() != Some(format!("{project}_{k}").as_str()) {
+                return Err(Refusal::new(
+                    "",
+                    &format!("a name of its own in {top} ({})", shown(k)),
+                ));
+            }
+        }
+    }
+    check(&rest, ctx)
+}
+
+/// Every `$` is doubled, so Compose has nothing left to resolve.
+fn settled(v: &Value) -> bool {
+    match v {
+        Value::String(s) => !s.replace("$$", "").contains('$'),
+        Value::Array(a) => a.iter().all(settled),
+        Value::Object(m) => m.values().all(settled),
+        _ => true,
+    }
 }
 
 /// The container ports a service serves on: its `ports` targets and its
@@ -748,21 +1101,51 @@ pub fn container_ports(s: &Value) -> Vec<u16> {
 }
 
 /// The checked file as it runs: host paths moved from the mirror to the
-/// worktree, `ports`, `restart` and `container_name` removed (the override
-/// sets ports; fixed names would collide across rounds), and `$` escaped.
+/// worktree, what the runner decides itself removed (ports, restarts, logs,
+/// labels, copies), fixed names removed (Compose names volumes, networks,
+/// containers and built images after the round's project, so a round only
+/// ever touches its own), and `$` escaped.
 pub fn sanitize(cfg: &Value, ctx: &CheckCtx) -> Value {
     let mut c = cfg.clone();
     if let Some(m) = c.as_object_mut() {
         m.remove("name");
     }
+    for top in ["volumes", "networks", "secrets", "configs"] {
+        for v in c[top]
+            .as_object_mut()
+            .into_iter()
+            .flat_map(|m| m.values_mut())
+        {
+            if let Some(o) = v.as_object_mut() {
+                o.remove("name");
+                o.remove("labels");
+            }
+        }
+    }
     if let Some(svcs) = c["services"].as_object_mut() {
         for s in svcs.values_mut() {
             let Some(o) = s.as_object_mut() else { continue };
-            o.remove("ports");
-            o.remove("restart");
-            o.remove("container_name");
+            for k in [
+                "annotations",
+                "container_name",
+                "develop",
+                "labels",
+                "logging",
+                "ports",
+                "restart",
+                "scale",
+            ] {
+                o.remove(k);
+            }
             if let Some(d) = o.get_mut("deploy").and_then(|d| d.as_object_mut()) {
-                d.remove("restart_policy");
+                for k in ["labels", "mode", "replicas", "restart_policy"] {
+                    d.remove(k);
+                }
+            }
+            // A built image is the round's own, and no build cache is read
+            // or written anywhere else.
+            if o.get("build").is_some_and(nonempty) {
+                o.remove("image");
             }
             if let Some(vols) = o.get_mut("volumes").and_then(|v| v.as_array_mut()) {
                 for v in vols {
@@ -781,6 +1164,9 @@ pub fn sanitize(cfg: &Value, ctx: &CheckCtx) -> Value {
                     .and_then(|p| ctx.host_path(p))
                 {
                     b.insert("context".into(), json!(p.to_string_lossy()));
+                }
+                for k in ["cache_from", "cache_to", "labels", "tags"] {
+                    b.remove(k);
                 }
             }
         }
@@ -817,7 +1203,8 @@ pub struct Labels {
 }
 
 /// The generated override: ports on 127.0.0.1 with ephemeral host ports,
-/// CPU and memory limits from the grant, the round's labels. Refuses when
+/// CPU and memory limits from the grant, the round's labels, and reduced
+/// rights ([`DROPPED`], [`NO_NEW_PRIVILEGES`]). Refuses when
 /// the services' own memory limits add up past the grant.
 pub fn override_file(cfg: &Value, g: &Grant, l: &Labels) -> Result<Value, Refusal> {
     let svcs = cfg["services"].as_object().cloned().unwrap_or_default();
@@ -880,6 +1267,8 @@ pub fn override_file(cfg: &Value, g: &Grant, l: &Labels) -> Result<Value, Refusa
         );
         svc.insert("labels".into(), labels.clone());
         svc.insert("restart".into(), json!("no"));
+        svc.insert("security_opt".into(), json!([NO_NEW_PRIVILEGES]));
+        svc.insert("cap_drop".into(), json!(DROPPED));
         out.insert(n.clone(), Value::Object(svc));
     }
     let mut file = json!({ "services": out });
@@ -1103,6 +1492,52 @@ mod tests {
                 "{got}"
             );
         }
+        // On or off is a real true or false, never text.
+        for k in ["privileged", "use_api_socket"] {
+            for v in [json!("true"), json!("false"), json!(1), json!([true])] {
+                let got = refused(json!({ k: v }));
+                assert!(got.contains("plain true or false"), "{k} {v}: {got}");
+            }
+            assert_eq!(check(&one(json!({ k: false })), &ctx()), Ok(()));
+        }
+        // A setting the runner doesn't know is refused by name.
+        for (k, v) in [
+            ("device_cgroup_rules", json!(["c 1:3 r"])),
+            ("runtime", json!("other")),
+            ("post_start", json!([{"command": ["true"]}])),
+            ("gpus", json!("all")),
+            ("credential_spec", json!({"file": "x"})),
+            ("a_setting_from_next_year", json!(true)),
+        ] {
+            assert!(
+                refused(json!({ k: v })).contains(&format!("sets {k}")),
+                "{k}"
+            );
+        }
+        for (extra, want) in [
+            (
+                json!({"deploy": {"resources": {"reservations": {"devices": [{"driver": "x"}]}}}}),
+                "deploy.resources.reservations.devices",
+            ),
+            (json!({"sysctls": {"kernel.shmmax": "1"}}), "sysctls"),
+            (json!({"network_mode": "other_project"}), "network_mode"),
+            (json!({"pid": "service:x"}), "pid"),
+            (
+                json!({"volumes": [{"type": "bind", "source": "/nonexistent-ch/work/run_1/../../../etc", "target": "/x"}]}),
+                "outside the repository",
+            ),
+            (
+                json!({"volumes": [{"type": "volume", "source": "/etc", "target": "/x"}]}),
+                "a path for a name",
+            ),
+            (json!({"volumes": "a:/b"}), "can't read"),
+        ] {
+            let got = refused(extra);
+            assert!(got.contains(want), "{got}");
+        }
+        // Compose's own empty values and x- notes are fine.
+        let quiet = json!({"command": null, "entrypoint": null, "x-note": "hello", "gpus": []});
+        assert_eq!(check(&one(quiet), &ctx()), Ok(()));
         // A volume's device bind and external volumes, file-wide.
         let mut c = one(json!({}));
         c["volumes"]["pgdata"] = json!({"driver": "local", "driver_opts": {"type": "none", "o": "bind", "device": "/Users/dana"}});
@@ -1115,6 +1550,47 @@ mod tests {
             .unwrap_err()
             .line()
             .contains("external volume"));
+        for v in [
+            json!({"external": "true"}),
+            json!({"driver": "other"}),
+            json!({"driver_opts": {"type": "tmpfs"}}),
+            json!({"a_new_setting": 1}),
+        ] {
+            c["volumes"]["pgdata"] = v.clone();
+            assert!(check(&c, &ctx()).is_err(), "{v}");
+        }
+        for (top, v) in [
+            ("networks", json!({"a": {"driver": "macvlan"}})),
+            ("networks", json!({"a": {"driver_opts": {"parent": "en0"}}})),
+            ("secrets", json!({"a": {"environment": "HOME"}})),
+            ("models", json!({"a": {"model": "x"}})),
+        ] {
+            let mut c = one(json!({}));
+            c[top] = v.clone();
+            assert!(check(&c, &ctx()).is_err(), "{top} {v}");
+        }
+    }
+
+    #[test]
+    fn a_round_touches_only_names_of_its_own() {
+        let mut c = one(json!({
+            "container_name": "db", "scale": 3, "labels": {"a": "b"},
+            "logging": {"driver": "syslog"},
+            "build": {"context": "/nonexistent-ch/run/run_1/services/mirror", "tags": ["postgres:16"], "cache_to": ["type=local,dest=/x"]},
+        }));
+        c["volumes"]["pgdata"] = json!({"name": "my_dev_data", "labels": {"a": "b"}});
+        c["networks"] = json!({"default": {"name": "shared"}});
+        let s = sanitize(&c, &ctx());
+        assert_eq!(s["volumes"]["pgdata"], json!({}));
+        assert_eq!(s["networks"]["default"], json!({}));
+        let pg = &s["services"]["postgres"];
+        for k in ["container_name", "scale", "labels", "logging", "image"] {
+            assert!(pg.get(k).is_none(), "{k}");
+        }
+        assert_eq!(
+            pg["build"],
+            json!({"context": "/nonexistent-ch/work/run_1"})
+        );
     }
 
     #[test]
@@ -1133,6 +1609,19 @@ mod tests {
             json!({"build": {"context": "/nonexistent-ch/run/run_1/services/mirror", "ssh": ["default"]}}),
         );
         assert!(check(&ssh, &cx).unwrap_err().line().contains("build.ssh"));
+        for (k, v) in [
+            ("network", json!("host")),
+            ("network", json!("container:x")),
+            ("privileged", json!("true")),
+            ("dockerfile", json!("../../../../etc/x")),
+            ("entitlements", json!(["security.insecure"])),
+            ("additional_contexts", json!({"a": "/Users/dana"})),
+            ("additional_contexts", json!({"a": "docker-image://evil/x"})),
+        ] {
+            let mut b = json!({"context": "/nonexistent-ch/run/run_1/services/mirror"});
+            b[k] = v.clone();
+            assert!(check(&one(json!({ "build": b })), &cx).is_err(), "{k} {v}");
+        }
     }
 
     #[test]

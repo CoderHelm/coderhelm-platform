@@ -239,6 +239,16 @@ pub fn machine_view(
             .notes
             .iter()
             .cloned()
+            .chain(
+                (!beat.runner_version.is_empty()
+                    && !super::runner::services_runner(&beat.runner_version))
+                .then(|| {
+                    runner_api::machines::MachineNote::new(
+                        runner_api::machines::MachineNoteKind::ServicesNeedUpdate,
+                        "",
+                    )
+                }),
+            )
             .map(|n| n.said_for(stall_minutes))
             .chain(beat.unchecked.iter().map(|u| u.note()))
             .collect(),

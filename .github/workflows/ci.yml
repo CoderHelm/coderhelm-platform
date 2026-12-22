@@ -539,6 +539,10 @@ jobs:
           if [ -f "$profile" ]; then sudo apparmor_parser -R "$profile"; fi
           bwrap --ro-bind / / true
           sh ../scripts/runner/test_live_claude.sh "$RUNNER_TEMP"
+      - name: Local services with a real Docker
+        if: steps.changes.outputs.run == 'true'
+        timeout-minutes: 15
+        run: sh ../scripts/runner/test_services.sh "$RUNNER_TEMP"
       - name: The install command in a new terminal, against a local gateway
         if: steps.changes.outputs.run == 'true'
         timeout-minutes: 40
