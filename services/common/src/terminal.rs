@@ -643,7 +643,8 @@ impl LiveScreen {
         self.half.extend_from_slice(bytes);
         let mut out = String::new();
         for part in self.decode().split_inclusive('\n') {
-            self.line.push_str(self.after_secret(part));
+            let part = self.after_secret(part);
+            self.line.push_str(part);
             if part.ends_with('\n') {
                 self.end(&mut out);
             } else if self.line.len() > MAX_LIVE_LINE {
