@@ -5090,7 +5090,7 @@ async fn run_passes(
     let own_open = history
         .own_open_pr(&format!("{}/{}", msg.repo_owner, msg.repo_name))
         .map(|p| (p.number, p.branch.clone()));
-    let branch_name = if can_skip_implement {
+    let mut branch_name = if can_skip_implement {
         checkpoint.as_ref().unwrap().1.clone()
     } else {
         let own_branch = match &own_open {
@@ -6328,21 +6328,59 @@ false,
                     .await
                     .unwrap_or_else(|_| "main".to_string());
 
-                // Create (or reset) the working branch in the new repo
-                github
-                    .create_branch(
+                // The branch there: the one this run already works on, never
+                // started again over its own commits; else one that holds
+                // nobody else's, as in the repository the run started in.
+                let earlier = checkpoint
+                    .as_ref()
+                    .map(|(_, b, _)| b.clone())
+                    .filter(|b| msg.same_run() && !b.is_empty());
+                let there = match &earlier {
+                    Some(b) => {
+                        !recover::branch_missing(&github, &msg.repo_owner, &msg.repo_name, b).await
+                    }
+                    None => false,
+                };
+                if let Some(b) = earlier.filter(|_| there) {
+                    add_progress_note(
+                        state,
+                        &msg.team_id,
+                        run_id,
+                        &format!(
+                            "Continuing on {b} in {}/{} from this run's earlier steps; nothing reset",
+                            msg.repo_owner, msg.repo_name
+                        ),
+                    )
+                    .await;
+                    branch_name = b;
+                } else {
+                    let (b, left) = resolve_run_branch(
+                        &github,
                         &msg.repo_owner,
                         &msg.repo_name,
-                        &branch_name,
+                        &msg.ticket_id,
+                        &conventions,
+                        &tokens,
+                        "",
                         &msg.base_branch,
+                        msg.attempt.as_ref(),
                     )
-                    .await
-                    .map_err(|e| {
-                        format!(
-                            "Failed to create branch {} in {}/{} after repo switch: {e}",
-                            branch_name, msg.repo_owner, msg.repo_name
+                    .await;
+                    if let Some(l) = left.filter(|l| l.first) {
+                        say_left_branch(state, msg, run_id, &github, &l).await;
+                    }
+                    branch_name = b;
+                    // The error keeps its type: GitHub not answering is a
+                    // wait, never a failed switch.
+                    github
+                        .create_branch(
+                            &msg.repo_owner,
+                            &msg.repo_name,
+                            &branch_name,
+                            &msg.base_branch,
                         )
-                    })?;
+                        .await?;
+                }
 
                 // Update run record
                 let resolved_repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
