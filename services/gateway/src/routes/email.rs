@@ -53,11 +53,11 @@ trait Prefs {
     async fn turn_off_local_digest(&self, _who: &Subscriber) -> Result<(), String> {
         Err("not kept here".into())
     }
-    /// Local runs: email off for one moment (`LOCAL_NOTIFY#<person>`).
-    async fn turn_off_local_moment(
+    /// Runs: email off for these moments (`LOCAL_NOTIFY#<person>`).
+    async fn turn_off_local_moments(
         &self,
         _who: &Subscriber,
-        _moment: runner_api::notify::Moment,
+        _moments: &[runner_api::notify::Moment],
     ) -> Result<(), String> {
         Err("not kept here".into())
     }
@@ -95,12 +95,13 @@ impl Prefs for DynamoPrefs<'_> {
         super::local_runs::dash::digest_off(self.0, &who.team_id, &who.user_id).await
     }
 
-    async fn turn_off_local_moment(
+    async fn turn_off_local_moments(
         &self,
         who: &Subscriber,
-        moment: runner_api::notify::Moment,
+        moments: &[runner_api::notify::Moment],
     ) -> Result<(), String> {
-        super::local_runs::dash::moment_email_off(self.0, &who.team_id, &who.user_id, moment).await
+        super::local_runs::dash::moments_email_off(self.0, &who.team_id, &who.user_id, moments)
+            .await
     }
 
     async fn team_name(&self, team_id: &str) -> String {
@@ -421,36 +422,46 @@ async fn voyage_digest(state: &AppState, who: &Subscriber, confirm: bool) -> Res
     }
 }
 
-/// A link from one moment's email of local runs, if it is one: who, and
-/// the moment (`None` for a test email).
+/// A link from an email about runs, if it is one: who, and the moments it
+/// was about (none for a test email).
 fn moment_link(
     secret: &str,
     token: &str,
     now: i64,
-) -> Option<(Subscriber, Option<runner_api::notify::Moment>)> {
-    use common::local_runs::send::MOMENT_PURPOSE;
-    let t = token.trim();
-    for m in runner_api::notify::Moment::ALL {
-        let purpose = format!("{MOMENT_PURPOSE}{}", m.code());
-        if let Ok(who) = unsubscribe::verify(secret, t, &purpose, now) {
-            return Some((who, Some(m)));
+) -> Option<(Subscriber, Vec<runner_api::notify::Moment>)> {
+    use common::local_runs::send::{ALL_MOMENTS, MOMENT_PURPOSE};
+    use runner_api::notify::Moment;
+    let of = |code: &str| {
+        unsubscribe::verify(
+            secret,
+            token.trim(),
+            &format!("{MOMENT_PURPOSE}{code}"),
+            now,
+        )
+        .ok()
+    };
+    for m in Moment::ALL {
+        if let Some(who) = of(m.code()) {
+            return Some((who, vec![m]));
         }
     }
-    unsubscribe::verify(secret, t, &format!("{MOMENT_PURPOSE}test"), now)
-        .ok()
-        .map(|who| (who, None))
+    if let Some(who) = of(ALL_MOMENTS) {
+        let all = Moment::ALL.into_iter().filter(|m| m.may_email());
+        return Some((who, all.collect()));
+    }
+    of("test").map(|who| (who, vec![]))
 }
 
-/// One moment's email of local runs: ask, or turn email off for that
-/// moment only (the digest and the other moments stay).
+/// An email about runs: ask, or turn email off for its moments only (the
+/// digest and the other moments stay).
 async fn moment_page(
     prefs: &impl Prefs,
     who: &Subscriber,
-    moment: Option<runner_api::notify::Moment>,
+    moments: &[runner_api::notify::Moment],
     confirm: bool,
 ) -> Response {
     let notifications = common::local_runs::links::Page::Notifications.url();
-    let Some(m) = moment else {
+    if moments.is_empty() {
         return render(
             StatusCode::OK,
             "That was a test email",
@@ -459,14 +470,18 @@ async fn moment_page(
                  <a class=\"button\" href=\"{notifications}\">Notification settings</a>"
             ),
         );
-    };
-    let name = m.label();
+    }
+    let name = moments
+        .iter()
+        .map(|m| format!("\u{201c}{}\u{201d}", m.label()))
+        .collect::<Vec<_>>()
+        .join(" and ");
     if !confirm {
         return render(
             StatusCode::OK,
             "Stop these emails?",
             &format!(
-                "<p>You'll stop getting an email for \u{201c}{name}\u{201d} on the runs your machine takes. \
+                "<p>You'll stop getting emails for {name} on your runs. \
                  Other emails, the digest and desktop notifications stay as they are.</p>\
                  <form method=\"post\"><button class=\"button\" type=\"submit\">Unsubscribe</button></form>\
                  <p class=\"more\">Changed your mind? Just close this page. \
@@ -474,14 +489,14 @@ async fn moment_page(
             ),
         );
     }
-    match prefs.turn_off_local_moment(who, m).await {
+    match prefs.turn_off_local_moments(who, moments).await {
         Ok(()) => {
-            info!(team_id = %who.team_id, moment = m.code(), "Local runs: a moment's email turned off from its link");
+            info!(team_id = %who.team_id, ?moments, "Emails about runs turned off from an email's link");
             render(
                 StatusCode::OK,
                 "You're unsubscribed",
                 &format!(
-                    "<p>No more emails for \u{201c}{name}\u{201d}.</p>\
+                    "<p>No more emails for {name}.</p>\
                      <a class=\"button\" href=\"{notifications}\">Turn it back on</a>"
                 ),
             )
@@ -513,7 +528,7 @@ pub async fn unsubscribe_link(
         return voyage_digest(&state, &who, false).await;
     }
     if let Some((who, m)) = moment_link(&state.secrets.jwt_secret, &q.t, now) {
-        return moment_page(&DynamoPrefs(&state), &who, m, false).await;
+        return moment_page(&DynamoPrefs(&state), &who, &m, false).await;
     }
     page(&ask(&DynamoPrefs(&state), &state.secrets.jwt_secret, &q.t, now).await)
 }
@@ -533,7 +548,7 @@ pub async fn unsubscribe_one_click(
         return voyage_digest(&state, &who, true).await;
     }
     if let Some((who, m)) = moment_link(&state.secrets.jwt_secret, &q.t, now) {
-        return moment_page(&DynamoPrefs(&state), &who, m, true).await;
+        return moment_page(&DynamoPrefs(&state), &who, &m, true).await;
     }
     page(&handle(&DynamoPrefs(&state), &state.secrets.jwt_secret, &q.t, now).await)
 }
@@ -778,12 +793,13 @@ mod tests {
         async fn turn_off_local_digest(&self, _who: &Subscriber) -> Result<(), String> {
             panic!("a moment's link never turns the digest off");
         }
-        async fn turn_off_local_moment(
+        async fn turn_off_local_moments(
             &self,
             who: &Subscriber,
-            moment: runner_api::notify::Moment,
+            moments: &[runner_api::notify::Moment],
         ) -> Result<(), String> {
-            self.off.lock().unwrap().push((who.clone(), moment));
+            let all = moments.iter().map(|m| (who.clone(), *m));
+            self.off.lock().unwrap().extend(all);
             Ok(())
         }
         async fn team_name(&self, _team_id: &str) -> String {
@@ -798,31 +814,35 @@ mod tests {
             SECRET,
             "team-1",
             "USER#a",
-            "local_moment:pr_ready",
+            "local_moment:needs_answer",
             NOW + 3600,
         );
         let (who, m) = moment_link(SECRET, &t, NOW).expect("a moment's link");
-        assert_eq!(m, Some(Moment::PrReady));
+        assert_eq!(m, [Moment::NeedsAnswer]);
         assert!(digest_link(SECRET, &t, NOW).is_none(), "not the digest's");
         let prefs = MomentPrefs::default();
         assert_eq!(
-            moment_page(&prefs, &who, m, false).await.status(),
+            moment_page(&prefs, &who, &m, false).await.status(),
             StatusCode::OK
         );
         assert!(
             prefs.off.lock().unwrap().is_empty(),
             "opening it changes nothing"
         );
-        moment_page(&prefs, &who, m, true).await;
+        moment_page(&prefs, &who, &m, true).await;
         assert_eq!(
             prefs.off.lock().unwrap().as_slice(),
-            &[(who, Moment::PrReady)]
+            &[(who, Moment::NeedsAnswer)]
         );
+        // The email about several runs: every email about runs.
+        let t = unsubscribe::sign(SECRET, "team-1", "USER#a", "local_moment:all", NOW + 3600);
+        let (_, m) = moment_link(SECRET, &t, NOW).unwrap();
+        assert_eq!(m, [Moment::NeedsAnswer, Moment::Failed]);
         // A test email's link turns nothing off.
         let t = unsubscribe::sign(SECRET, "team-1", "USER#a", "local_moment:test", NOW + 3600);
         let (who, m) = moment_link(SECRET, &t, NOW).unwrap();
-        assert_eq!(m, None);
-        moment_page(&prefs, &who, m, true).await;
+        assert!(m.is_empty());
+        moment_page(&prefs, &who, &m, true).await;
         assert_eq!(prefs.off.lock().unwrap().len(), 1);
     }
 

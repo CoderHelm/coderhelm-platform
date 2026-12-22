@@ -2947,6 +2947,10 @@ pub async fn get_event(
                     })
                     .collect();
                 runs.sort_by(|a, b| b["run_id"].as_str().cmp(&a["run_id"].as_str()));
+                let places = super::run_places::places(&state, &claims, r.items()).await;
+                let mut said = json!(runs);
+                super::ticket_details::say_places(&mut said, &places);
+                runs = said.as_array().cloned().unwrap_or_default();
             }
             Err(e) => warn!(error = %e, "Could not list runs for alert"),
         }
