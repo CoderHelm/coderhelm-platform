@@ -210,7 +210,7 @@ pub(crate) async fn to_cloud(
         RoundKind::Plan => {
             super::plan_here::after_round(state, &t, team, run_id, &rec, reason).await;
         }
-        RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix => {
+        RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix | RoundKind::Conflict => {
             super::fix_route::to_cloud(state, team, run_id, reason).await;
         }
         _ => {

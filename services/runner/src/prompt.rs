@@ -72,6 +72,7 @@ pub fn build(b: &Brief) -> String {
             RoundKind::CiFix => "CI failed on the pull request.",
             RoundKind::ReviewFix => "CoderHelm's reviewer asked for changes.",
             RoundKind::HumanReview => "A person reviewed the pull request.",
+            RoundKind::Conflict => "The pull request conflicts with its base branch.",
             _ => "This round fixes earlier work.",
         };
         p.push_str(&format!("This round: {what} The tasks are:\n\n"));
@@ -85,7 +86,16 @@ pub fn build(b: &Brief) -> String {
         for t in &tasks {
             p.push_str(&format!("- {}\n", one_line(t)));
         }
-        if tasks.is_empty() {
+        if let Some(m) = &fix.merge {
+            p.push_str(&format!(
+                "- The runner brought {} into this folder already, and committed it. Both sides changed these files, and they still hold git's conflict markers (this branch's lines, then the common ancestor's, then the base's): {}\n\
+- Settle each: keep what both sides meant to do, drop nothing either side added, and leave no marker. Read the code around it, and `history` for why the base changed it.\n\
+- A lockfile among them is already the base's: write it again with its package manager.\n\
+- Then run the repository's checks: the code here is the merged code. Change another file only when the merge breaks it. Commit, and never undo the commit that brought the base in.\n",
+                b.base_branch,
+                m.files.join(", ")
+            ));
+        } else if tasks.is_empty() {
             p.push_str("- Fix what the data below shows is wrong.\n");
         }
         p.push('\n');

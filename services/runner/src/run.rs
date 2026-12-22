@@ -496,6 +496,10 @@ fn upload_work(
         UploadKind::Final => format!("{}: finish the round", c.brief.ticket_key),
         UploadKind::Checkpoint => format!("{}: checkpoint", c.brief.ticket_key),
     };
+    // Half a merge is of no use to whoever goes on.
+    if kind == UploadKind::Checkpoint && crate::conflict::started(worktree).is_some() {
+        return Ok(None);
+    }
     let _ = git::commit_all(worktree, &msg);
     let commits = upload::commits_without(
         worktree,
@@ -824,6 +828,17 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             _ => break,
         }
     }
+    // A conflict round's base: the commit it brings in.
+    let merge = b
+        .fix
+        .as_ref()
+        .and_then(|f| f.merge.clone())
+        .filter(|_| b.kind == runner_api::run::RoundKind::Conflict);
+    if let (Some(m), Ok(dir)) = (&merge, &clone) {
+        if let Err(e) = git::fetch_commit(dir, &c.clone.url, &pass, &m.base_sha) {
+            clone = Err(e);
+        }
+    }
     home::remove(&pass.script);
     let clone = match clone {
         Ok(d) => d,
@@ -843,6 +858,23 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         let e = End::new(Outcome::Failed, "R-WORKTREE", None);
         finish(ctx, c, shared, &e);
         return e;
+    }
+    if let Some(m) = &merge {
+        if crate::conflict::start(&worktree, m).is_err() {
+            cleanup(&worktree);
+            let e = End::new(Outcome::Failed, "R-WORKTREE", None);
+            finish(ctx, c, shared, &e);
+            return e;
+        }
+        crate::runlog::write(
+            &c.run_id,
+            "start",
+            &format!(
+                "Brought {} in: {} to settle",
+                b.base_branch,
+                m.files.join(", ")
+            ),
+        );
     }
     // The other repositories' copies, beside it.
     if multi {
@@ -1846,6 +1878,8 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     let mut parts_reviewed: Vec<String> = Vec::new();
     let review_end = if review::should_review(end.upload, ctx.person.local_review)
         && end.outcome == Outcome::Done
+        // The change was reviewed; this round only brings the base in.
+        && merge.is_none()
     {
         shared.alive.store(true, Ordering::SeqCst);
         let token = shared

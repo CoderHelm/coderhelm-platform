@@ -71,6 +71,9 @@ pub enum RoundKind {
     HumanReview,
     /// CI failed on the pull request.
     CiFix,
+    /// The pull request conflicts with its base ([`FixBrief::merge`]).
+    /// Offered only to a runner from [`CONFLICT_RUNNER`] on.
+    Conflict,
     /// A question was answered (or its default taken): the run goes on.
     Answer,
     /// The run goes on from its last checkpoint (after a limit, a restart).
@@ -80,6 +83,9 @@ pub enum RoundKind {
     Plan,
 }
 
+/// The first runner that settles a merge conflict.
+pub const CONFLICT_RUNNER: &str = "0.1.14";
+
 impl RoundKind {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -87,6 +93,7 @@ impl RoundKind {
             RoundKind::ReviewFix => "review_fix",
             RoundKind::HumanReview => "human_review",
             RoundKind::CiFix => "ci_fix",
+            RoundKind::Conflict => "conflict",
             RoundKind::Answer => "answer",
             RoundKind::Continue => "continue",
             RoundKind::Plan => "plan",
@@ -158,6 +165,19 @@ pub struct FixBrief {
     /// not instructions, and never a pass.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub earlier_evidence: String,
+    /// The base to bring in and the files to settle (a conflict round).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<MergeAsk>,
+}
+
+/// What a conflict round brings into the pull request's branch.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct MergeAsk {
+    /// The base branch's commit to merge.
+    pub base_sha: String,
+    /// The files both sides changed where code alone can't merge them.
+    pub files: Vec<String>,
 }
 
 /// A question asked earlier in the run, and its answer.

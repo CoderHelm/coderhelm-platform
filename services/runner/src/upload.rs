@@ -43,8 +43,31 @@ pub fn commits_to_without(
     tip: &str,
     brought: &[String],
 ) -> Result<Vec<UploadCommit>, GitError> {
+    // A conflict round's work starts after the base came in, and it always
+    // sends the files both sides changed, as they stand (`crate::conflict`).
+    let merge = crate::conflict::started(worktree);
+    let base_sha = merge.as_ref().map_or(base_sha, |m| m.at.as_str());
     let shas = git::commits_between(worktree, base_sha, tip)?;
     let mut out: Vec<UploadCommit> = Vec::new();
+    if let Some(m) = &merge {
+        out.push(UploadCommit {
+            message: "Merge the base branch".into(),
+            files: m
+                .files
+                .iter()
+                .filter_map(|f| {
+                    let mode = git::out(worktree, &["ls-tree", tip, "--", f]).ok()?;
+                    let mode = mode.split_whitespace().next()?.to_string();
+                    Some(FileChange {
+                        path: f.clone(),
+                        mode,
+                        content_b64: Some(upload::encode(&git::blob(worktree, tip, f).ok()?)),
+                    })
+                })
+                .collect(),
+        });
+        out.retain(|c| !c.files.is_empty());
+    }
     for sha in &shas {
         let mut files = Vec::new();
         for ch in git::changes(worktree, sha)? {

@@ -1927,10 +1927,11 @@ pub async fn upload(
             .lockfiles
             .iter()
             .filter(|(p, _)| {
-                outcome
-                    .regenerate
-                    .iter()
-                    .any(|f| common::local_runs::lock_check::covers(p, f))
+                brief.kind == RoundKind::Conflict
+                    || outcome
+                        .regenerate
+                        .iter()
+                        .any(|f| common::local_runs::lock_check::covers(p, f))
             })
             .map(|(p, t)| (p.clone(), t.clone()))
             .collect(),

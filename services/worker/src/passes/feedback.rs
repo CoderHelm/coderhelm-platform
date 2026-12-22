@@ -286,6 +286,11 @@ pub async fn run(
                     conflicts_pushed = pushed;
                     update_reply = Some(line);
                 } else {
+                    // A machine's run settles its conflicts there.
+                    let on_a_machine =
+                        super::local_run::land::written_by(state, &msg.team_id, &msg.run_id)
+                            .await
+                            .is_some();
                     match super::pr::resolve_conflicts(
                         state,
                         &ticket_msg,
@@ -293,6 +298,11 @@ pub async fn run(
                         &branch,
                         &provider,
                         &mut usage,
+                        if on_a_machine {
+                            super::pr::Overlap::Leave
+                        } else {
+                            super::pr::Overlap::Model
+                        },
                     )
                     .await
                     {

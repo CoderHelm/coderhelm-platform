@@ -8225,7 +8225,17 @@ false,
         update_pass(state, &msg.team_id, run_id, "pr").await?;
 
         // Resolve conflicts with main before PR
-        match pr::resolve_conflicts(state, msg, &github, &branch_name, &provider, usage).await {
+        match pr::resolve_conflicts(
+            state,
+            msg,
+            &github,
+            &branch_name,
+            &provider,
+            usage,
+            overlap_of(checked_there.is_some()),
+        )
+        .await
+        {
             Ok(true) => info!(run_id, "Resolved merge conflicts with main"),
             Ok(false) => {}
             Err(e) => warn!(run_id, error = %e, "Conflict resolution failed, proceeding"),
@@ -10068,7 +10078,17 @@ async fn run_repo_pipeline(
         update_pass(state, &msg.team_id, run_id, "pr").await?;
     }
 
-    match pr::resolve_conflicts(state, msg, github, branch_name, provider, usage).await {
+    match pr::resolve_conflicts(
+        state,
+        msg,
+        github,
+        branch_name,
+        provider,
+        usage,
+        overlap_of(checked_there.is_some()),
+    )
+    .await
+    {
         Ok(true) => info!(run_id, "Resolved merge conflicts"),
         Ok(false) => {}
         Err(e) => warn!(run_id, error = %e, "Conflict resolution failed, proceeding"),
@@ -10348,6 +10368,17 @@ async fn run_repo_pipeline(
         pr_number: pr_result.pr_number,
         pr_url: pr_result.pr_url,
     })
+}
+
+/// Who settles a conflict with the base as the pull request opens: for a
+/// machine's work nobody yet. It opens as it is, and its conflict round
+/// goes to the machine (`resume::run_conflict_round`).
+fn overlap_of<'a>(on_a_machine: bool) -> pr::Overlap<'a> {
+    if on_a_machine {
+        pr::Overlap::Leave
+    } else {
+        pr::Overlap::Model
+    }
 }
 
 /// Flip a continuation's existing run back to "running" — but ONLY if it still

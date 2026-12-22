@@ -216,11 +216,109 @@ impl Git {
         out
     }
 
+    /// A commit and everything before it, nearest first.
+    fn history(&self, of: &str) -> Vec<String> {
+        let mut out = vec![of.to_string()];
+        let mut i = 0;
+        while i < out.len() {
+            for p in self
+                .commits
+                .get(&out[i])
+                .into_iter()
+                .flat_map(|c| &c.parents)
+            {
+                if !out.contains(p) {
+                    out.push(p.clone());
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Where two commits' histories meet.
+    fn meet(&self, a: &str, b: &str) -> String {
+        let of_a = self.history(a);
+        self.history(b)
+            .into_iter()
+            .find(|c| of_a.contains(c))
+            .unwrap_or_default()
+    }
+
+    /// The files of `from` brought into `into`, and those both changed.
+    fn merged_files(&self, into: &str, from: &str) -> (Files, Vec<String>) {
+        let none = Files::new();
+        let base = self.meet(into, from);
+        let old = self.files(&base).unwrap_or(&none);
+        let (ours, theirs) = (
+            self.files(into).unwrap_or(&none),
+            self.files(from).unwrap_or(&none),
+        );
+        let (mut out, mut both) = (ours.clone(), vec![]);
+        for p in old.keys().chain(theirs.keys()) {
+            let (o, a, b) = (old.get(p), ours.get(p), theirs.get(p));
+            if o == b || a == b {
+                continue;
+            }
+            if o != a {
+                both.push(p.clone());
+            }
+            match b {
+                Some(f) => out.insert(p.clone(), f.clone()),
+                None => out.remove(p),
+            };
+        }
+        both.sort();
+        both.dedup();
+        (out, both)
+    }
+
+    fn commit_files(
+        &mut self,
+        files: Files,
+        parents: Vec<String>,
+        message: &str,
+        author: &str,
+    ) -> String {
+        let tree = self.tree(files);
+        let sha = self.sha();
+        self.commits.insert(
+            sha.clone(),
+            Commit {
+                tree,
+                parents,
+                message: message.into(),
+                author: json!({"name": author, "date": "2030-01-01T00:00:00Z"}),
+            },
+        );
+        sha
+    }
+
+    /// Someone else merges a change of one file into the base branch.
+    pub fn main_moves(&mut self, path: &str, text: &str) -> String {
+        let at = self.refs["heads/main"].clone();
+        let mut files = self.files(&at).cloned().unwrap_or_default();
+        let blob = self.blob(text.as_bytes().to_vec());
+        files.insert(path.into(), ("100644".into(), blob));
+        let sha = self.commit_files(files, vec![at], "Move main on", "Devon Li");
+        self.refs.insert("heads/main".into(), sha.clone());
+        sha
+    }
+
+    /// The parents of a commit.
+    pub fn parents(&self, sha: &str) -> Vec<String> {
+        self.commits
+            .get(sha)
+            .map(|c| c.parents.clone())
+            .unwrap_or_default()
+    }
+
     /// The commits on `head` that aren't on `base`, oldest first.
     fn between(&self, base: &str, head: &str) -> Vec<String> {
+        let on_base = self.history(base);
         let mut out = vec![];
         let mut at = head.to_string();
-        while at != base {
+        while !on_base.contains(&at) {
             let Some(c) = self.commits.get(&at) else {
                 break;
             };
@@ -237,13 +335,12 @@ impl Git {
             return missing();
         };
         let ahead = self.between(&b, &h);
-        let behind = if ahead.is_empty() && b != h {
-            self.between(&h, &b).len()
-        } else {
-            0
-        };
+        let behind = self.between(&h, &b).len();
+        let met = self.meet(&b, &h);
         let status = if b == h {
             "identical"
+        } else if behind > 0 && !ahead.is_empty() {
+            "diverged"
         } else if behind > 0 {
             "behind"
         } else {
@@ -255,8 +352,8 @@ impl Git {
             json!({
                 "status": status, "ahead_by": ahead.len(), "behind_by": behind,
                 "total_commits": ahead.len(), "commits": commits,
-                "base_commit": self.commit_json(&b), "merge_base_commit": self.commit_json(&b),
-                "files": self.changed(&b, &h)
+                "base_commit": self.commit_json(&b), "merge_base_commit": self.commit_json(&met),
+                "files": self.changed(&met, &h)
             }),
         )
     }
@@ -264,11 +361,12 @@ impl Git {
     fn pull_json(&self) -> Value {
         let p = self.pull.as_ref().expect("a pull request");
         let repo = json!({"full_name": "fernway/shop", "name": "shop", "id": 5});
+        let clean = self.merged_files(&self.head(), "main").1.is_empty();
         json!({
             "number": 1, "id": 11, "node_id": "PR_1", "title": p.title, "body": p.body,
             "state": if p.merged { "closed" } else { "open" }, "draft": p.draft,
             "merged": p.merged, "merged_at": p.merged.then_some("2030-01-02T00:00:00Z"),
-            "mergeable": true, "mergeable_state": "clean", "rebaseable": true,
+            "mergeable": clean, "mergeable_state": if clean { "clean" } else { "dirty" }, "rebaseable": true,
             "html_url": "https://github.com/fernway/shop/pull/1",
             "user": {"login": "coderhelm[bot]", "type": "Bot", "id": 7},
             "head": {"ref": p.branch, "sha": self.head(), "repo": repo},
@@ -479,6 +577,21 @@ impl Git {
                     200,
                     json!({"path": file, "type": "file", "encoding": "base64", "size": b.len(), "sha": sha, "content": b64(b)}),
                 ))
+            }
+            ("POST", ["merges"]) => {
+                let (into, from) = (self.commit_of(&s("base"))?, self.commit_of(&s("head"))?);
+                if self.history(&into).contains(&from) {
+                    return Some((204, Value::Null));
+                }
+                let (files, both) = self.merged_files(&into, &from);
+                if !both.is_empty() {
+                    return Some((409, json!({"message": "Merge conflict"})));
+                }
+                let message = s("commit_message");
+                let sha = self.commit_files(files, vec![into, from], &message, "coderhelm[bot]");
+                self.refs
+                    .insert(format!("heads/{}", s("base")), sha.clone());
+                Some((201, self.commit_json(&sha)))
             }
             ("GET", ["compare", span @ ..]) => {
                 let span = span.join("/");

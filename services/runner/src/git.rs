@@ -218,6 +218,15 @@ pub fn ensure_clone(
     Ok(dir)
 }
 
+/// Fetches one more commit into a clone (the base a conflict round brings
+/// in).
+pub fn fetch_commit(clone: &Path, url: &str, pass: &Askpass, sha: &str) -> Result<(), GitError> {
+    let mut c = cmd(Some(clone));
+    c.args(["fetch", "--no-tags", "--no-recurse-submodules", url, sha]);
+    pass.apply(&mut c);
+    run(c).map(|_| ())
+}
+
 /// A new worktree for the run at `base_sha`, on a local branch named for it.
 pub fn add_worktree(
     clone: &Path,

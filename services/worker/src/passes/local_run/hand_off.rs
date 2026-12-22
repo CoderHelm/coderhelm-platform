@@ -523,7 +523,7 @@ pub(crate) async fn write_round(
     // (a fix round's is a smaller one, never kept over it).
     if !matches!(
         kind,
-        RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix
+        RoundKind::ReviewFix | RoundKind::HumanReview | RoundKind::CiFix | RoundKind::Conflict
     ) {
         t.put_blob(&Tables::blob_key(team, run_id, 0, "ticket"), msg)
             .await?;

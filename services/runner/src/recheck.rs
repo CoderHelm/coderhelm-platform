@@ -22,7 +22,7 @@ use std::process::Command;
 
 use runner_api::evidence::RunResult;
 use runner_api::recheck::{AskStep, Recheck, RecheckAsk, StepResult, Without, MAX_STEPS};
-use runner_api::run::Brief;
+use runner_api::run::{Brief, RoundKind};
 
 use crate::repro::{Exec, Session};
 use crate::{git, home, profile, prompt};
@@ -159,6 +159,8 @@ fn steps(ask: &RecheckAsk) -> Vec<(AskStep, Option<&'static str>)> {
 
 /// The files the change touches, and which of them are tests.
 fn changed(worktree: &Path, base: &str) -> (Vec<String>, Vec<String>) {
+    let merge = crate::conflict::started(worktree);
+    let base = merge.as_ref().map_or(base, |m| m.at.as_str());
     let files: Vec<String> = git::out(
         worktree,
         &["diff", "--name-only", "--no-renames", base, "HEAD"],
@@ -326,7 +328,14 @@ pub fn run(
         if stop() {
             return None;
         }
-        let mut r = once(worktree, &dir, &b.base_sha, ask, true, exec)?;
+        let mut r = once(
+            worktree,
+            &dir,
+            &b.base_sha,
+            ask,
+            b.kind != RoundKind::Conflict,
+            exec,
+        )?;
         r.fixes = fixes;
         if !needs_fix(&r) || fixes >= FIX_ROUNDS || stop() {
             return Some(r);

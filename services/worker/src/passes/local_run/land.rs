@@ -587,7 +587,7 @@ async fn check(
 /// The step of a machine's run the cloud still does, as the run's log says
 /// it.
 pub(crate) const CONFLICT_HERE: &str =
-    "In CoderHelm's cloud: merging the base branch, because it conflicts with this change.";
+    "In CoderHelm's cloud: settling the conflict with the base branch, because no machine can take it now.";
 
 pub(crate) async fn in_the_cloud(state: &WorkerState, team: &str, run_id: &str, line: &str) {
     crate::passes::add_progress_note(state, team, run_id, line).await;
@@ -741,6 +741,9 @@ async fn land(
             state, t, m, rec, &ticket, &brief, accepted, &github, &person, &author, &committer,
         )
         .await;
+    }
+    if brief.kind == RoundKind::Conflict {
+        return land_merge(state, t, m, &ticket, &brief, &accepted, &github, &person).await;
     }
     let base = if accepted.base_sha.is_empty() {
         brief.base_sha.clone()
@@ -959,6 +962,109 @@ async fn land(
             .map_err(|e| e.to_string())
         }
     }
+}
+
+/// The landing of a conflict round: CoderHelm makes the merge commit
+/// itself, from both sides and the files the machine settled, each held to
+/// the checks any merge passes (`pr::Overlap::Settled`). No sandbox and no
+/// model; the repository's CI runs on the new head.
+#[allow(clippy::too_many_arguments)]
+async fn land_merge(
+    state: &WorkerState,
+    t: &Tables,
+    m: &LandMessage,
+    ticket: &TicketMessage,
+    brief: &Brief,
+    accepted: &Accepted,
+    github: &GitHubClient,
+    person: &super::Member,
+) -> Result<(), String> {
+    use crate::passes::pr::{resolve_conflicts, Overlap, Settled};
+    let (team, run_id) = (m.team_id.as_str(), m.run_id.as_str());
+    let ask = brief
+        .fix
+        .as_ref()
+        .and_then(|f| f.merge.as_ref())
+        .ok_or("the round's merge isn't in its brief")?;
+    let branch = rec_text(state, team, run_id, "local_pr_branch").await;
+    let (owner, repo) = (&ticket.repo_owner, &ticket.repo_name);
+    let head = github
+        .get_ref(owner, repo, &branch)
+        .await
+        .map_err(|e| format!("the pull request's branch wasn't read ({e})"))?;
+    if head != brief.base_sha {
+        return Err("the pull request got a new commit while the machine worked".into());
+    }
+    let mut files: Vec<Change> = Vec::new();
+    for c in &accepted.commits {
+        files.extend(decode(&c.files)?);
+    }
+    let mut msg = ticket.clone();
+    msg.continuation_run_id = Some(run_id.to_string());
+    // Never asked here; the merge's own bookkeeping names the run by it.
+    let provider = crate::agent::provider::ModelProvider::load_for_team(
+        &state.dynamo,
+        &state.config.settings_table_name,
+        team,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut usage = crate::models::TokenUsage::default();
+    resolve_conflicts(
+        state,
+        &msg,
+        github,
+        &branch,
+        &provider,
+        &mut usage,
+        Overlap::Settled(&Settled {
+            base_sha: &ask.base_sha,
+            files: &files,
+            lockfiles: &accepted.lockfiles,
+        }),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let label = super::person_label(person);
+    t.set_run(
+        team,
+        run_id,
+        &[
+            ("local_state", s(state_str(LocalState::Pushed))),
+            ("local_landed_at", n(now())),
+            ("local_fix_pending", s("")),
+        ],
+    )
+    .await?;
+    crate::passes::round::clear(state, team, run_id).await;
+    let head = github
+        .get_ref(owner, repo, &branch)
+        .await
+        .unwrap_or_default();
+    super::fix_route::note_round(
+        state,
+        team,
+        run_id,
+        m.round,
+        &label,
+        &format!(
+            "merged `{}` and settled {}",
+            ticket.base_branch,
+            ask.files.join(", ")
+        ),
+    )
+    .await;
+    super::fix_route::landed(
+        state,
+        team,
+        run_id,
+        m.round,
+        &label,
+        &head,
+        "Merged the base branch",
+    )
+    .await;
+    Ok(())
 }
 
 /// The landing of a round across several repositories: each repository's

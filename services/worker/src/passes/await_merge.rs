@@ -2917,8 +2917,16 @@ async fn bring_base_in(
         let mut usage = crate::models::TokenUsage::default();
         // A merge that failed its checks pushed nothing: the head is
         // unchanged and the conflict stands (said below).
-        match super::pr::resolve_conflicts(state, &ticket, github, branch, &provider, &mut usage)
-            .await
+        match super::pr::resolve_conflicts(
+            state,
+            &ticket,
+            github,
+            branch,
+            &provider,
+            &mut usage,
+            super::pr::Overlap::Model,
+        )
+        .await
         {
             Err(e) if e.is::<super::merge3::Refused>() => {}
             other => {

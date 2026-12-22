@@ -1237,6 +1237,9 @@ pub async fn merge_base_clean(
 /// git makes on its own (`merge3::merge_clean`). A file whose same three
 /// versions were refused before is refused again as it was
 /// (`merge3::Refusals`, kept on the run), however often the base moves.
+///
+/// `how` says who settles what code can't: the model here, or the machine
+/// the run is on ([`Overlap`]).
 pub async fn resolve_conflicts(
     state: &WorkerState,
     msg: &TicketMessage,
@@ -1244,10 +1247,17 @@ pub async fn resolve_conflicts(
     branch: &str,
     provider: &ModelProvider,
     usage: &mut TokenUsage,
+    how: Overlap<'_>,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     let merge_message = merge_commit_message(state, msg, branch).await;
+    // The machine merged one commit of the base: that one, wherever the
+    // base is now.
+    let base = match how {
+        Overlap::Settled(s) => s.base_sha,
+        _ => &msg.base_branch,
+    };
     // Try to merge main into the feature branch
-    if merge_base_clean(state, msg, github, branch).await? {
+    if !matches!(how, Overlap::Settled(_)) && merge_base_clean(state, msg, github, branch).await? {
         info!(branch, "Branch is up-to-date with base (no conflicts)");
         return Ok(false);
     }
@@ -1261,13 +1271,18 @@ pub async fn resolve_conflicts(
     let branch_sha = github
         .get_ref(&msg.repo_owner, &msg.repo_name, branch)
         .await?;
-    let base_sha = github
-        .get_ref(&msg.repo_owner, &msg.repo_name, &msg.base_branch)
-        .await?;
+    let base_sha = match how {
+        Overlap::Settled(s) => s.base_sha.to_string(),
+        _ => {
+            github
+                .get_ref(&msg.repo_owner, &msg.repo_name, &msg.base_branch)
+                .await?
+        }
+    };
 
     // Use the compare API to find the merge base and files changed on each side
     let compare = github
-        .get_diff(&msg.repo_owner, &msg.repo_name, &msg.base_branch, branch)
+        .get_diff(&msg.repo_owner, &msg.repo_name, base, branch)
         .await?;
 
     let merge_base_sha = compare
@@ -1277,12 +1292,7 @@ pub async fn resolve_conflicts(
 
     // Get files changed on the BASE side (merge_base → base_branch)
     let base_diff = github
-        .get_diff(
-            &msg.repo_owner,
-            &msg.repo_name,
-            merge_base_sha,
-            &msg.base_branch,
-        )
+        .get_diff(&msg.repo_owner, &msg.repo_name, merge_base_sha, base)
         .await?;
     let base_changed: std::collections::HashSet<String> = base_diff
         .get("files")
@@ -1409,11 +1419,32 @@ pub async fn resolve_conflicts(
     // sandbox, once the rest is merged. A merge outside any run has no
     // sandbox: such a file takes only the merge git makes on its own.
     // Neither is ever put to a model.
-    let (regenerate, unrun) = match run {
+    let (mut regenerate, unrun) = match run {
         Some(_) => (planned.regenerate, Vec::new()),
         None => (Vec::new(), planned.regenerate),
     };
     let mut resolved = planned.take;
+    // What only a person's machine settles, when the run is on one.
+    let mut left: Vec<String> = match how {
+        Overlap::Leave => regenerate.iter().map(|r| r.file.path.clone()).collect(),
+        _ => Vec::new(),
+    };
+    if let Overlap::Settled(s) = how {
+        // A lockfile the machine wrote again is taken once every line that
+        // neither side had is what the public registry publishes.
+        let mut still = Vec::new();
+        for r in regenerate {
+            let path = r.file.path.clone();
+            match settled_tool_file(state, github, owner, repo, &r, s).await {
+                Some(text) => {
+                    let sha = github.put_blob(owner, repo, text.as_bytes()).await?;
+                    resolved.push((path, Some(GitEntry { sha, ..r.entry() })));
+                }
+                None => still.push(r),
+            }
+        }
+        regenerate = still;
+    }
     for r in &regenerate {
         info!(
             branch,
@@ -1450,8 +1481,23 @@ pub async fn resolve_conflicts(
             None => None,
         };
 
-        let merged = match &tool {
-            None => {
+        let merged = match (&tool, how) {
+            (None, Overlap::Leave) => {
+                match merge3::merge_clean(path, ancestor.as_deref(), &main_content, &branch_content)
+                {
+                    Ok(m) => Ok(m),
+                    Err(why) => {
+                        info!(branch, path, %why, "Left for the run's machine to settle");
+                        left.push(path.to_string());
+                        continue;
+                    }
+                }
+            }
+            (None, Overlap::Settled(s)) => {
+                settled_text(path, ancestor.as_deref(), &main_content, &branch_content, s)
+                    .map_err(merge3::Refused::own)
+            }
+            (None, Overlap::Model) => {
                 merge_file_or_why(
                     state,
                     provider,
@@ -1464,7 +1510,7 @@ pub async fn resolve_conflicts(
                 )
                 .await
             }
-            Some(by) => {
+            (Some(by), _) => {
                 merge3::merge_clean(path, ancestor.as_deref(), &main_content, &branch_content)
                     .map_err(|why| {
                         merge3::Refused::own(format!(
@@ -1490,6 +1536,35 @@ pub async fn resolve_conflicts(
                 sha,
             }),
         ));
+    }
+
+    if !left.is_empty() {
+        left.sort();
+        return Err(Box::new(ForTheMachine(
+            common::local_runs::api::run::MergeAsk {
+                base_sha,
+                files: left,
+            },
+        )));
+    }
+    if let Overlap::Settled(s) = how {
+        // What else the merge needed there (a caller of what the base
+        // renamed), laid over the merged tree.
+        for (path, change) in s.files {
+            if both.contains(&path.as_str()) {
+                continue;
+            }
+            let entry = match change {
+                Some((mode, bytes)) => Some(GitEntry {
+                    mode: mode.clone(),
+                    kind: "blob".into(),
+                    sha: github.put_blob(owner, repo, bytes).await?,
+                }),
+                None => None,
+            };
+            resolved.retain(|(p, _)| p != path);
+            resolved.push((path.clone(), entry));
+        }
     }
 
     if resolved.is_empty() && !conflicting.is_empty() {
@@ -1559,6 +1634,105 @@ pub async fn resolve_conflicts(
     }
 
     Ok(true)
+}
+
+/// Who settles the lines both sides changed.
+#[derive(Clone, Copy)]
+pub enum Overlap<'a> {
+    /// The team's model, here.
+    Model,
+    /// Nobody here: the merge stops with what to settle
+    /// ([`ForTheMachine`]), and nothing is pushed.
+    Leave,
+    /// The person's machine did (`local_run::land`).
+    Settled(&'a Settled<'a>),
+}
+
+/// What a person's machine settled: the base's commit it merged, the files
+/// it changed after, and the lockfiles it wrote.
+pub struct Settled<'a> {
+    pub base_sha: &'a str,
+    pub files: &'a [super::local_run::land::Change],
+    pub lockfiles: &'a std::collections::BTreeMap<String, String>,
+}
+
+/// A merge that needs lines settled where the run is: on its machine.
+#[derive(Debug, Clone)]
+pub struct ForTheMachine(pub common::local_runs::api::run::MergeAsk);
+
+impl std::fmt::Display for ForTheMachine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "both sides changed {}", self.0.files.join(", "))
+    }
+}
+
+impl std::error::Error for ForTheMachine {}
+
+/// The machine's text of a file both sides changed, held to the checks any
+/// merge passes (`merge3::check_merged`); `Err` with why it isn't taken.
+fn settled_text(
+    path: &str,
+    ancestor: Option<&str>,
+    theirs: &str,
+    ours: &str,
+    s: &Settled<'_>,
+) -> Result<merge3::Merged, String> {
+    // What code can merge alone is merged by code, whoever else did it.
+    if let Ok(m) = merge3::merge_clean(path, ancestor, theirs, ours) {
+        return Ok(m);
+    }
+    let text = s
+        .files
+        .iter()
+        .rev()
+        .find(|(p, _)| p == path)
+        .and_then(|(_, c)| c.as_ref())
+        .and_then(|(_, b)| String::from_utf8(b.clone()).ok())
+        .ok_or_else(|| format!("the machine didn't settle `{path}`"))?;
+    let base = match ancestor {
+        Some(a) => a.to_string(),
+        None => merge3::shared_lines(ours, theirs),
+    };
+    merge3::check_merged(path, &base, ours, theirs, &text)?;
+    Ok(merge3::Merged { text, by_model: 0 })
+}
+
+/// The machine's version of a file a tool writes: a lockfile whose new
+/// lines are all in the public registry (`lock_check`), any other
+/// generated file as the machine's tool wrote it. `None`: its tool writes
+/// it again here.
+async fn settled_tool_file(
+    state: &WorkerState,
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    r: &Regenerate,
+    s: &Settled<'_>,
+) -> Option<String> {
+    use common::local_runs::lock_check;
+    let path = r.file.path.as_str();
+    if common::lockfile_sync::lock_manager(path).is_none() {
+        let (_, bytes) = s.files.iter().rev().find(|(p, _)| p == path)?.1.as_ref()?;
+        return String::from_utf8(bytes.clone()).ok();
+    }
+    let new = s.lockfiles.get(path)?;
+    let mut needs = Vec::new();
+    for (i, side) in [&r.file.theirs, &r.file.ours].into_iter().enumerate() {
+        let text = github.blob_bytes(owner, repo, &side.sha).await.ok()?;
+        let of = lock_check::needs(path, &String::from_utf8(text).ok()?, new).ok()?;
+        match i {
+            0 => needs = of,
+            // What either side had already is no news.
+            _ => needs.retain(|n| of.contains(n)),
+        }
+    }
+    match lock_check::verify(&state.http, &lock_check::Registries::default(), &needs).await {
+        Ok(()) => Some(new.clone()),
+        Err(why) => {
+            info!(path, %why, "The machine's lockfile wasn't taken; its manager writes it again");
+            None
+        }
+    }
 }
 
 /// The run a merge belongs to: the one riding on the message, else the one

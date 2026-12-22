@@ -297,6 +297,10 @@ impl Replay {
 
     /// Ana's machine: on, idle and ready for the shop.
     async fn ready_machine(&self) {
+        self.ready_with("0.1.14").await;
+    }
+
+    async fn ready_with(&self, runner: &str) {
         let t = self.tables();
         let now = chrono::Utc::now().timestamp();
         t.put_device(&Device {
@@ -314,7 +318,7 @@ impl Replay {
         .unwrap();
         let beat = PollRequest {
             protocol: common::local_runs::api::PROTOCOL,
-            runner_version: "0.1.10".into(),
+            runner_version: runner.into(),
             claude: ClaudeInfo {
                 version: "2.1.345".into(),
                 auth: common::local_runs::api::AuthKind::OrgPlan,
@@ -936,4 +940,149 @@ async fn a_lockfile_the_registry_doesnt_publish_is_never_taken() {
     );
     let g = r.git.lock().unwrap();
     assert!(g.every_text("package-lock.json").iter().all(|t| *t != lock));
+}
+
+/// The base's change of the line the run's change is on.
+const TRIMMED: &str = "export function summary(cart: Cart): string[] {\n  return cart.lines.map((l) => l.name.trim());\n}\n";
+/// Both, as the machine settles it.
+const BOTH: &str = "export function summary(cart: Cart): string[] {\n  return cart.lines.flatMap((l) => (l.note ? [l.name.trim(), l.note] : [l.name.trim()]));\n}\n";
+
+impl Replay {
+    /// A run whose pull request is open and conflicts with the base: the
+    /// base's new commit.
+    async fn conflicting(&mut self) -> String {
+        self.to_the_code().await;
+        self.machine_sends(1, NOTED, Some(all_passed())).await;
+        self.go_on().await;
+        self.git.lock().unwrap().ci = Some("success");
+        self.go_on().await;
+        let base = self
+            .git
+            .lock()
+            .unwrap()
+            .main_moves("src/cart/summary.ts", TRIMMED);
+        assert!(
+            crate::passes::resume::start_conflict_round(&self.state, TEAM, 7, "fernway", "shop", 1)
+                .await,
+            "{}",
+            self.whole_story()
+        );
+        base
+    }
+
+    /// The machine settles the conflict round and sends its files.
+    async fn machine_settles(&self, round: u32, text: &str) -> Result<(), String> {
+        use base64::Engine;
+        let t = self.tables();
+        let brief = self.brief(round).await.unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let lease = t
+            .claim_lease(TEAM, &self.run, "device:mbp", round, brief.kind, now, &[])
+            .await
+            .unwrap()
+            .expect("the machine takes the conflict");
+        let key = Tables::blob_key(TEAM, &self.run, round, "upload-1");
+        let work = Accepted {
+            base_sha: brief.base_sha.clone(),
+            repo: "fernway/shop".into(),
+            installation_id: 7,
+            person_id: ANA.into(),
+            commits: vec![AcceptedCommit {
+                message: "Merge the base branch".into(),
+                files: vec![FileChange {
+                    path: "src/cart/summary.ts".into(),
+                    mode: "100644".into(),
+                    content_b64: Some(base64::engine::general_purpose::STANDARD.encode(text)),
+                }],
+            }],
+            recheck: Some(all_passed()),
+            lockfiles: Default::default(),
+        };
+        t.put_blob(&key, &work).await.unwrap();
+        crate::passes::local_run::land::run(
+            &self.state,
+            LandMessage {
+                team_id: TEAM.into(),
+                run_id: self.run.clone(),
+                round,
+                epoch: lease.epoch,
+                upload_key: key,
+                regenerate: vec![],
+                flags: vec![],
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// Both sides changed one line: the machine settles it, CoderHelm makes the
+/// merge commit from both sides, and no model or sandbox runs in the cloud.
+#[tokio::test]
+async fn a_conflict_with_the_base_is_settled_on_the_machine() {
+    let mut r = Replay::new().await;
+    let base = r.conflicting().await;
+    let before = r.git.lock().unwrap().head();
+    r.go_on().await;
+    let brief = r
+        .brief(2)
+        .await
+        .unwrap_or_else(|| panic!("no conflict round\n{}", r.whole_story()));
+    assert_eq!(
+        brief.kind,
+        common::local_runs::api::run::RoundKind::Conflict
+    );
+    let ask = brief.fix.unwrap().merge.unwrap();
+    assert_eq!(ask.base_sha, base);
+    assert_eq!(ask.files, vec!["src/cart/summary.ts"]);
+    assert_eq!(
+        r.git.lock().unwrap().head(),
+        before,
+        "nothing is pushed before the machine settles it"
+    );
+
+    r.machine_settles(2, BOTH)
+        .await
+        .unwrap_or_else(|e| panic!("{e}\n{}", r.whole_story()));
+    {
+        let g = r.git.lock().unwrap();
+        let branch = g.pull.as_ref().unwrap().branch.clone();
+        assert_eq!(
+            g.read(&branch, "src/cart/summary.ts").as_deref(),
+            Some(BOTH)
+        );
+        assert_eq!(g.parents(&g.head()), vec![before, base]);
+    }
+    assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.whole_story());
+    assert_eq!(r.sandbox_jobs(), 0, "{}", r.whole_story());
+}
+
+/// Text that still has a conflict marker is never merged.
+#[tokio::test]
+async fn a_merge_the_machine_left_open_is_never_pushed() {
+    let mut r = Replay::new().await;
+    r.conflicting().await;
+    r.go_on().await;
+    let before = r.git.lock().unwrap().head();
+    let open = format!("<<<<<<< HEAD\n{NOTED}=======\n{TRIMMED}>>>>>>> base\n");
+    let _ = r.machine_settles(2, &open).await;
+    assert_eq!(r.git.lock().unwrap().head(), before, "{}", r.whole_story());
+}
+
+/// A runner from before these rounds is never offered one: the cloud
+/// settles the conflict, and the log says so.
+#[tokio::test]
+async fn an_older_runners_conflict_is_settled_in_the_cloud() {
+    let mut r = Replay::new().await;
+    r.conflicting().await;
+    r.ready_with("0.1.13").await;
+    r.go_on().await;
+    assert!(r.brief(2).await.is_none(), "{}", r.whole_story());
+    assert!(
+        r.row()["progress_notes"]
+            .to_string()
+            .contains("settling the conflict with the base branch"),
+        "{}",
+        r.whole_story()
+    );
 }

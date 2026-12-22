@@ -6388,10 +6388,78 @@ async fn run_conflict_round(
     start: &std::time::Instant,
 ) -> RoundEnd {
     let _ = super::update_pass(state, &msg.team_id, &msg.run_id, "conflict_fix").await;
-    if super::local_run::land::written_by(state, &msg.team_id, &msg.run_id)
+    let base = ctx.ticket_msg.base_branch.clone();
+    // The run's id rides along, so a refused merge is recorded on this run.
+    let mut ticket = ctx.ticket_msg.clone();
+    ticket.continuation_run_id = Some(msg.run_id.clone());
+    // A machine's run: code merges what it can here, and the lines both
+    // sides changed go to the machine. The cloud settles them only when the
+    // machine doesn't.
+    let on_a_machine = super::local_run::land::written_by(state, &msg.team_id, &msg.run_id)
         .await
-        .is_some()
-    {
+        .is_some();
+    let mut merged = super::pr::resolve_conflicts(
+        state,
+        &ticket,
+        &ctx.github,
+        pr.branch,
+        &ctx.provider,
+        &mut ctx.usage,
+        if on_a_machine {
+            super::pr::Overlap::Leave
+        } else {
+            super::pr::Overlap::Model
+        },
+    )
+    .await;
+    let ask = merged
+        .as_ref()
+        .err()
+        .and_then(|e| e.downcast_ref::<super::pr::ForTheMachine>())
+        .map(|m| m.0.clone());
+    if let Some(ask) = ask {
+        use super::local_run::fix_route::Routed;
+        let files = ask.files.clone();
+        let routed = super::local_run::fix_route::route_round(
+            state,
+            &ctx.github,
+            &ctx.ticket_msg,
+            &msg.run_id,
+            pr.branch,
+            common::local_runs::api::run::RoundKind::Conflict,
+            super::local_run::fix_brief::FixSource {
+                merge: Some(ask),
+                ..Default::default()
+            },
+            files,
+            "",
+            &crate::models::WorkerMessage::Resume(msg.clone()),
+        )
+        .await;
+        if matches!(routed, Routed::Local | Routed::Busy) {
+            super::round::record(
+                state,
+                &msg.team_id,
+                &msg.run_id,
+                &round.clone().parked(false),
+            )
+            .await;
+            if let Err(e) = set_run_awaiting_ci(
+                state,
+                &ctx.ticket_msg,
+                &msg.run_id,
+                pr.url,
+                pr.number,
+                pr.branch,
+                &ctx.usage,
+                wall_clock_secs(created_at, start),
+            )
+            .await
+            {
+                warn!(run_id = msg.run_id, error = %e, "Could not park the conflict round");
+            }
+            return RoundEnd::Parked;
+        }
         super::local_run::land::in_the_cloud(
             state,
             &msg.team_id,
@@ -6399,20 +6467,17 @@ async fn run_conflict_round(
             super::local_run::land::CONFLICT_HERE,
         )
         .await;
+        merged = super::pr::resolve_conflicts(
+            state,
+            &ticket,
+            &ctx.github,
+            pr.branch,
+            &ctx.provider,
+            &mut ctx.usage,
+            super::pr::Overlap::Model,
+        )
+        .await;
     }
-    let base = ctx.ticket_msg.base_branch.clone();
-    // The run's id rides along, so a refused merge is recorded on this run.
-    let mut ticket = ctx.ticket_msg.clone();
-    ticket.continuation_run_id = Some(msg.run_id.clone());
-    let merged = super::pr::resolve_conflicts(
-        state,
-        &ticket,
-        &ctx.github,
-        pr.branch,
-        &ctx.provider,
-        &mut ctx.usage,
-    )
-    .await;
     let e = match merged {
         Ok(resolved) => {
             super::round::clear(state, &msg.team_id, &msg.run_id).await;
