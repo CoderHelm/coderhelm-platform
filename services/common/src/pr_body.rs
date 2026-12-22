@@ -321,6 +321,10 @@ pub struct Body {
     /// A Before and After pair from the end-to-end run on the head, shown
     /// under [`Body::screens`] (never instead of the preview's pages).
     pub e2e_screens: Option<Screens>,
+    /// The "UI proof" block (`crate::ui_proof::present::block`), rebuilt
+    /// on every push; shown under the screenshots. Empty when the change
+    /// touches no screen.
+    pub ui_proof: String,
     /// The first fold's name ([`NOTES`] when empty).
     pub notes_label: String,
     /// Generated text at the top of the first fold.
@@ -1089,10 +1093,13 @@ fn blocks(b: &Body) -> Blocks {
     }
     // The preview's pages first, then the end-to-end pair under them; a
     // "No screenshot" line goes when the pair is there.
-    let parts: Vec<String> = match (&b.screens, &b.e2e_screens) {
+    let mut parts: Vec<String> = match (&b.screens, &b.e2e_screens) {
         (Some(Screens::Missing(_)), Some(e)) | (None, Some(e)) => vec![screens_markdown(e)],
         (s, e) => s.iter().chain(e).map(screens_markdown).collect(),
     };
+    if !b.ui_proof.trim().is_empty() {
+        parts.push(b.ui_proof.trim().to_string());
+    }
     if !parts.is_empty() {
         out.screens = parts.join("\n\n");
         verification.push_str(&format!("\n\n{}", out.screens));

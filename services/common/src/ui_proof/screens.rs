@@ -1,0 +1,130 @@
+//! Whether a change touches a screen, and which.
+//!
+//! The team's app map (Floorplan, `crate::app_map`) knows each screen, the
+//! file it is in and what that file imports. A changed file that is a
+//! screen's, or one a screen's file links to directly (a component it
+//! renders, a hook it calls), touches that screen. Without a map, or when
+//! the map doesn't have the file, the path is read the way the preview
+//! reads it (`crate::preview::is_user_visible`).
+
+use serde_json::Value;
+
+/// One screen the change touches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Touched {
+    /// The screen's address on the site (`/cart`), "" when the map has none.
+    pub url: String,
+    /// Its name on the map.
+    pub name: String,
+    /// The changed file that reaches it.
+    pub by: String,
+}
+
+/// What the change touches.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reach {
+    /// Screens on the map the change reaches.
+    pub screens: Vec<Touched>,
+    /// Changed files that read as something a person sees, without a map.
+    pub visible: Vec<String>,
+}
+
+impl Reach {
+    pub fn any(&self) -> bool {
+        !self.screens.is_empty() || !self.visible.is_empty()
+    }
+
+    /// One line on what the change touches, for the run page.
+    pub fn line(&self) -> String {
+        if !self.screens.is_empty() {
+            let names: Vec<String> = self
+                .screens
+                .iter()
+                .take(4)
+                .map(|t| {
+                    if t.url.is_empty() {
+                        t.name.clone()
+                    } else {
+                        format!("`{}`", t.url)
+                    }
+                })
+                .collect();
+            format!("the change reaches {} on the app map", names.join(", "))
+        } else if !self.visible.is_empty() {
+            format!(
+                "the change edits {} a person sees",
+                self.visible
+                    .iter()
+                    .take(3)
+                    .map(|p| format!("`{p}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else {
+            "the change touches no screen".into()
+        }
+    }
+}
+
+fn arr<'a>(v: &'a Value, k: &str) -> impl Iterator<Item = &'a Value> {
+    v[k].as_array().into_iter().flatten()
+}
+
+/// What `changed` (repository paths of `repo`) touches, on `graph` when
+/// there is one.
+pub fn reach(graph: Option<&Value>, repo: &str, changed: &[String]) -> Reach {
+    let mut out = Reach::default();
+    if let Some(g) = graph {
+        let mapped: Vec<(String, &String)> = changed
+            .iter()
+            .filter_map(|p| crate::app_map::map_path(g, repo, p).map(|m| (m, p)))
+            .collect();
+        for s in arr(g, "screens") {
+            let Some(file) = s["file"].as_str() else {
+                continue;
+            };
+            let fid = format!("f:{file}");
+            let by = mapped.iter().find(|(m, _)| {
+                m == file
+                    || arr(g, "links").any(|l| {
+                        let (a, b) = (l["a"].as_str().unwrap_or(""), l["b"].as_str().unwrap_or(""));
+                        let mid = format!("f:{m}");
+                        (a == fid && b == mid) || (a == mid && b == fid)
+                    })
+            });
+            if let Some((_, orig)) = by {
+                let t = Touched {
+                    url: s["url"].as_str().unwrap_or("").to_string(),
+                    name: s["name"].as_str().unwrap_or("").to_string(),
+                    by: (*orig).clone(),
+                };
+                if !out.screens.contains(&t) {
+                    out.screens.push(t);
+                }
+            }
+        }
+    }
+    out.visible = changed
+        .iter()
+        .filter(|p| crate::preview::is_user_visible(p))
+        .cloned()
+        .collect();
+    out
+}
+
+/// The site paths to prove on: the screens' addresses first, then the
+/// pages the preview reads from the changed files.
+pub fn pages(reach: &Reach, routes: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in &reach.screens {
+        if t.url.starts_with('/') && !out.contains(&t.url) {
+            out.push(t.url.clone());
+        }
+    }
+    for r in routes {
+        if !out.contains(r) {
+            out.push(r.clone());
+        }
+    }
+    out
+}

@@ -8809,6 +8809,17 @@
             "$ref": "#/components/schemas/RunTrigger",
             "description": "How the run was started and by whom (as in the runs list)."
           },
+          "ui_proof": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunUiProof",
+                "description": "The UI proof of the pull request's head: each criterion's scenario\non the head and the base, its frames, video, GIF and trace, and\nwhat wasn't verified and why. Null before one ran."
+              }
+            ]
+          },
           "updated_at": {
             "description": "When it last changed (RFC 3339).",
             "examples": [
@@ -10722,6 +10733,381 @@
         "required": [
           "kind",
           "label"
+        ],
+        "type": "object"
+      },
+      "RunUiProof": {
+        "description": "The UI proof of the run's pull request head.",
+        "properties": {
+          "base_ref": {
+            "description": "The base branch.",
+            "examples": [
+              "main"
+            ],
+            "type": "string"
+          },
+          "base_side": {
+            "$ref": "#/components/schemas/RunUiProofSide",
+            "description": "Where the base ran."
+          },
+          "conclusion": {
+            "description": "The check's conclusion: `neutral`, `success` or `failure`.",
+            "examples": [
+              "neutral"
+            ],
+            "type": "string"
+          },
+          "criteria": {
+            "description": "Each criterion's proof.",
+            "items": {
+              "$ref": "#/components/schemas/RunUiProofCriterion"
+            },
+            "type": "array"
+          },
+          "head": {
+            "description": "The pull request's head.",
+            "examples": [
+              "abc1234def56"
+            ],
+            "type": "string"
+          },
+          "head_side": {
+            "$ref": "#/components/schemas/RunUiProofSide",
+            "description": "Where the head ran."
+          },
+          "required": {
+            "description": "The repository requires the proof (\"UI proof required\").",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
+          "screen": {
+            "description": "The change touches a screen; false: nothing ran, `why` says why.",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "title": {
+            "description": "The check's title on the pull request.\nThe check's title.",
+            "examples": [
+              "2 of 3 checked: both work on this pull request and were broken on `main`. 1 couldn't be checked."
+            ],
+            "type": "string"
+          },
+          "unverified": {
+            "description": "Everything not verified, always listed.",
+            "items": {
+              "$ref": "#/components/schemas/RunUiProofGap"
+            },
+            "type": "array"
+          },
+          "why": {
+            "description": "Why it didn't run or was cut, or why nothing ran; empty otherwise.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "head",
+          "base_ref",
+          "screen",
+          "why",
+          "head_side",
+          "base_side",
+          "criteria",
+          "unverified",
+          "title",
+          "conclusion",
+          "required"
+        ],
+        "type": "object"
+      },
+      "RunUiProofAssertion": {
+        "description": "One assertion of a scenario on one side.",
+        "properties": {
+          "desktop": {
+            "description": "The frame at 1280 wide; empty when none was kept.\nThe frame at 1280 wide.",
+            "examples": [
+              "https://github.com/acme/shop/blob/c0ffee/pr-7/abc1234def56/ui-proof/s0/head/a2-desktop.png?raw=true"
+            ],
+            "type": "string"
+          },
+          "desktop_full": {
+            "description": "The whole viewport at 1280 wide, the frame's context.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          },
+          "dropped": {
+            "description": "Why a frame of it was hidden by the redaction; empty when none was.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          },
+          "error": {
+            "description": "Why it failed or wasn't run.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          },
+          "passed": {
+            "description": "True passed, false failed, null not run.",
+            "examples": [
+              true
+            ],
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "phone": {
+            "description": "The frame at 390 wide; empty when none was kept.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          },
+          "phone_full": {
+            "description": "The whole viewport at 390 wide.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          },
+          "says": {
+            "description": "What a person sees, as the scenario says it.",
+            "examples": [
+              "The cart shows one total line"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "says",
+          "error",
+          "desktop",
+          "phone",
+          "desktop_full",
+          "phone_full",
+          "dropped"
+        ],
+        "type": "object"
+      },
+      "RunUiProofCriterion": {
+        "description": "One criterion's proof.",
+        "properties": {
+          "base": {
+            "$ref": "#/components/schemas/RunUiProofLeg",
+            "description": "The base branch."
+          },
+          "criterion": {
+            "description": "The acceptance criterion.",
+            "examples": [
+              "The cart shows one total line"
+            ],
+            "type": "string"
+          },
+          "head": {
+            "$ref": "#/components/schemas/RunUiProofLeg",
+            "description": "The pull request's head."
+          },
+          "page": {
+            "description": "The page it starts on.",
+            "examples": [
+              "/cart"
+            ],
+            "type": "string"
+          },
+          "steps": {
+            "description": "The scenario's steps in words.",
+            "examples": [
+              [
+                "Open `/cart`",
+                "Expect: The cart shows one total line"
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "verdict": {
+            "description": "`shown`, `already_true`, `head_only`, `fails` or `unverified`.",
+            "examples": [
+              "shown"
+            ],
+            "type": "string"
+          },
+          "verdict_text": {
+            "description": "The verdict in words.",
+            "examples": [
+              "Works now: broken on `main`, works on this pull request."
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "criterion",
+          "page",
+          "verdict",
+          "verdict_text",
+          "steps",
+          "head",
+          "base"
+        ],
+        "type": "object"
+      },
+      "RunUiProofGap": {
+        "description": "Something that wasn't verified, and why.",
+        "properties": {
+          "what": {
+            "description": "What wasn't verified.",
+            "examples": [
+              "Hidden for privacy"
+            ],
+            "type": "string"
+          },
+          "why": {
+            "description": "Why it didn't run or was cut, or why nothing ran; empty otherwise.\nWhy, one line.",
+            "examples": [
+              "the phone frame of \"The order is placed\": an email address still showed after masking"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "what",
+          "why"
+        ],
+        "type": "object"
+      },
+      "RunUiProofLeg": {
+        "description": "One scenario on one side.",
+        "properties": {
+          "assertions": {
+            "description": "Each assertion, in order.",
+            "items": {
+              "$ref": "#/components/schemas/RunUiProofAssertion"
+            },
+            "type": "array"
+          },
+          "console_errors": {
+            "description": "Errors the page printed to its console.",
+            "examples": [
+              [
+                "TypeError: stock is undefined"
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "failed_requests": {
+            "description": "Requests that failed or answered 400 or more, without their query.",
+            "examples": [
+              [
+                "GET https://pr-7.preview.shop.example/api/stock: 500"
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "gif": {
+            "description": "The decisive moment as a GIF (head only).",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          },
+          "ran": {
+            "description": "The scenario ran on this side.",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "secs": {
+            "description": "Seconds the scenario took on this side.",
+            "examples": [
+              12.5
+            ],
+            "format": "float",
+            "type": "number"
+          },
+          "trace": {
+            "description": "The Playwright trace (zip) to download.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          },
+          "video": {
+            "description": "The video (MP4); empty when none was kept.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          },
+          "why": {
+            "description": "Why it didn't run, or was cut.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "ran",
+          "why",
+          "assertions",
+          "video",
+          "gif",
+          "trace",
+          "console_errors",
+          "failed_requests",
+          "secs"
+        ],
+        "type": "object"
+      },
+      "RunUiProofSide": {
+        "description": "One side and how it was reached.",
+        "properties": {
+          "how": {
+            "description": "`preview`, `staging`, `base_preview`, `local_app`, `ci` or `none`.",
+            "examples": [
+              "preview"
+            ],
+            "type": "string"
+          },
+          "label": {
+            "description": "In words: \"the preview\", \"the app started in the sandbox (npm run dev, port 5173)\".",
+            "examples": [
+              "the preview"
+            ],
+            "type": "string"
+          },
+          "why": {
+            "description": "Why it didn't run or was cut, or why nothing ran; empty otherwise.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "how",
+          "label",
+          "why"
         ],
         "type": "object"
       },
