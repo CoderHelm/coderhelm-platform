@@ -294,6 +294,99 @@ async fn a_person_removed_while_watching_is_cut_off_and_sees_nothing_later() {
 }
 
 #[tokio::test]
+async fn a_changed_role_ends_an_open_stream() {
+    let w = world("running").await;
+    w.print(Kind::Start, "npm test", None).await;
+    let token = w.token(TEAM, "USER#ann", jwt::TERMINAL_AUDIENCE);
+    let res = w.watch(&token, json!({ "run_id": RUN })).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    // What changing a member's role writes: sessions from before it are over.
+    w.f.store.put(
+        "users",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!("USER#ann")),
+            ("email", json!("ann@fernway.example")),
+            ("role", json!("reader")),
+            ("status", json!("active")),
+            (
+                crate::routes::sign_in::VALID_AFTER,
+                json!(chrono::Utc::now().timestamp() + 60),
+            ),
+        ],
+    );
+    let body = tokio::time::timeout(
+        Duration::from_secs(30),
+        axum::body::to_bytes(res.into_body(), 1 << 20),
+    )
+    .await
+    .expect("the stream ends")
+    .unwrap();
+    let got = String::from_utf8_lossy(&body);
+    assert!(got.trim_end().contains("event: refused"), "{got}");
+    // The token they hold opens no new one.
+    let again = w.watch(&token, json!({ "run_id": RUN })).await;
+    assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn stop_ends_the_stream_with_everything_sent() {
+    let w = world("running").await;
+    w.print(Kind::Start, "npm test", None).await;
+    let token = w.token(TEAM, "USER#ann", jwt::TERMINAL_AUDIENCE);
+    let res = w.watch(&token, json!({ "run_id": RUN })).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    w.print(Kind::Out, "half way\n", None).await;
+    w.status(common::run_status::CANCELLED);
+    let body = tokio::time::timeout(
+        Duration::from_secs(30),
+        axum::body::to_bytes(res.into_body(), 1 << 20),
+    )
+    .await
+    .expect("the stream ends when a person stops the run")
+    .unwrap();
+    let got = String::from_utf8_lossy(&body);
+    assert_eq!(got.matches("half way").count(), 1, "{got}");
+    assert!(got.contains("event: end"), "{got}");
+    // The kept terminal says the run no longer works, so the page won't ask again.
+    let path = format!("/api/runs/{RUN}/terminal");
+    let (_, v) = w.get(TEAM, "USER#ann", &path).await;
+    assert_eq!(v["working"], json!(false));
+}
+
+#[tokio::test]
+async fn connecting_again_goes_on_from_the_last_piece() {
+    let w = world("completed").await;
+    // The page's last piece and the one before it, from longer ago than the
+    // overlap a reader is given.
+    let now = chrono::Utc::now().timestamp_millis();
+    let ids = [90_000, 60_000].map(|ago| format!("{:013}-000001-00aa", now - ago));
+    for (id, text) in ids.iter().zip(["long seen\n", "last seen\n"]) {
+        w.f.store.put(
+            "traces",
+            &[
+                ("team_id", json!(TEAM)),
+                ("sk", json!(common::terminal::sk(RUN, id))),
+                ("kind", json!("out")),
+                ("command", json!("c1")),
+                ("text", json!(text)),
+            ],
+        );
+    }
+    w.print(Kind::Out, "after the drop\n", None).await;
+    let token = w.token(TEAM, "USER#ann", jwt::TERMINAL_AUDIENCE);
+    let ask = json!({ "run_id": RUN, "after": ids[1] });
+    let res = w.watch(&token, ask).await;
+    let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let got = String::from_utf8_lossy(&body);
+    assert_eq!(got.matches("after the drop").count(), 1, "{got}");
+    assert!(!got.contains("long seen"), "{got}");
+    assert!(got.contains("event: end"), "{got}");
+}
+
+#[tokio::test]
 async fn an_old_link_opens_nothing() {
     let w = world("completed").await;
     w.print(Kind::Out, "3 passed\n", None).await;
