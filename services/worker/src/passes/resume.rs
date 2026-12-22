@@ -6245,7 +6245,36 @@ async fn run_pending_round(
         attempt = pending.attempt,
         "Running a parked fix round with its own budget"
     );
-    let round = pending.resumed(chrono::Utc::now());
+    let mut round = pending.resumed(chrono::Utc::now());
+    // Planned work that needs another change still open is not built now. A
+    // round with nothing else goes back to the checks, and the run waits for
+    // that change once they are green (`change_wait::hold_at_end`).
+    if round.kind == run_round::Kind::PlannedWork {
+        let told = super::finish_planned::told(&round.feedback);
+        let (now, held) =
+            super::change_wait::split_planned(state, &ctx.ticket_msg, &msg.run_id, &told).await;
+        if held.is_some() && now.is_empty() {
+            super::round::clear(state, &msg.team_id, &msg.run_id).await;
+            if set_run_awaiting_ci(
+                state,
+                &ctx.ticket_msg,
+                &msg.run_id,
+                &pr_url,
+                pr_number,
+                &branch,
+                &ctx.usage,
+                wall_clock_secs(created_at, start),
+            )
+            .await?
+            {
+                send_delayed_resume(state, msg, 5).await;
+            }
+            return Ok(());
+        }
+        if held.is_some() {
+            round.feedback = super::finish_planned::round_feedback(&now);
+        }
+    }
     let kind = round.kind;
     let number = round.number;
     let planned = (kind == run_round::Kind::PlannedWork).then(|| round.clone());
@@ -7041,8 +7070,9 @@ async fn start_planned_work(
             }
         }
     }
-    let Some(round) = super::finish_planned::first_round_of(&sorted.build, chrono::Utc::now())
-    else {
+    let (build, _) =
+        super::change_wait::split_planned(state, &ctx.ticket_msg, &msg.run_id, &sorted.build).await;
+    let Some(round) = super::finish_planned::first_round_of(&build, chrono::Utc::now()) else {
         return Ok(false);
     };
     super::round::record(state, &msg.team_id, &msg.run_id, &round).await;
@@ -7256,6 +7286,19 @@ async fn after_planned_round(
     let (settled, refused) = finish_planned::split_undone(refused);
     let after = after.map(|a| finish_planned::drop_settled(a, &settled));
     let refused = refused.as_slice();
+    // Work that needs a change still open is not this round's to finish:
+    // what is left to build now decides what follows, and the rest waits
+    // (`change_wait::hold_at_end`).
+    let (now, held) = super::change_wait::split_planned(
+        state,
+        &ctx.ticket_msg,
+        &msg.run_id,
+        after.as_deref().unwrap_or(&before),
+    )
+    .await;
+    let waits: Vec<String> = held.map(|d| d.planned).unwrap_or_default();
+    let before: Vec<String> = before.into_iter().filter(|i| !waits.contains(i)).collect();
+    let after = after.map(|_| now);
     if !settled.is_empty() {
         super::add_progress_note(
             state,
@@ -11222,6 +11265,31 @@ async fn complete_run_with_status(
                 .await;
             }
         }
+    }
+    if status == common::run_status::COMPLETED && pr_number > 0 {
+        if let Ok(gh) = GitHubClient::new(
+            &state.secrets.github_app_id,
+            &state.secrets.github_private_key,
+            msg.installation_id,
+            &state.http,
+        ) {
+            super::skipped_checks::say_not_run(
+                state,
+                &gh,
+                (&msg.team_id, run_id),
+                (&msg.repo_owner, &msg.repo_name),
+                pr_number,
+            )
+            .await;
+        }
+    }
+    // Everything is built except planned work that needs a change still
+    // open: the run waits for it, never complete and never failed.
+    if status == common::run_status::COMPLETED
+        && pr_number > 0
+        && super::change_wait::hold_at_end(state, msg, run_id, pr_number, usage).await
+    {
+        return Ok(());
     }
     end_run(
         state,
