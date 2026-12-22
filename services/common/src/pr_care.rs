@@ -1,6 +1,6 @@
 //! Keeping a pull request ready to merge, whoever or whatever opened it.
 //!
-//! Its author, or someone who may push to it, asks; CoderHelm then stays
+//! Someone who may push to the repository asks; CoderHelm then stays
 //! with the pull request until it merges or closes: conflicts with the base
 //! resolved, checks green, review comments answered. This module is the
 //! rules both the gateway and the worker decide with, and the one record
@@ -289,20 +289,20 @@ pub fn parse_command(text: &str) -> Option<Command> {
     }
 }
 
-/// Whether `login` may start or stop it: the author, or someone with write
-/// access. Anyone who can read a public repository can open a pull request
-/// from a branch already in it, so an author without write access counts
-/// only with `standing`: a member or collaborator of the repository, or a
-/// member of the team. A bot's pull request takes write access.
-pub fn may_ask(
-    login: &str,
-    author: &str,
-    author_is_bot: bool,
-    can_write: bool,
-    standing: bool,
-) -> bool {
+/// Whether `login` may ask for it: only someone who may push to the
+/// repository, as GitHub says now (`can_write`). Opening the pull request
+/// is not enough: anyone who can read a public repository can open one.
+pub fn may_ask(login: &str, can_write: bool) -> bool {
+    !login.is_empty() && can_write
+}
+
+/// Whether `login` may stop it: who asked for it, the pull request's
+/// author, or someone who may push.
+pub fn may_stop(login: &str, started_by: &str, author: &str, can_write: bool) -> bool {
     !login.is_empty()
-        && (can_write || (standing && !author_is_bot && login.eq_ignore_ascii_case(author)))
+        && (can_write
+            || login.eq_ignore_ascii_case(started_by)
+            || login.eq_ignore_ascii_case(author))
 }
 
 /// Why CoderHelm doesn't take a pull request.
@@ -347,7 +347,7 @@ impl Refusal {
 
     pub fn say(&self) -> String {
         match self {
-            Refusal::NotAllowed => "Only the author, or someone with write access to the repository, can ask CoderHelm to keep this pull request ready.".into(),
+            Refusal::NotAllowed => "Only someone with write access to the repository can ask CoderHelm to keep this pull request ready.".into(),
             Refusal::RepoOff => "An admin turned this off for the repository. Admins change it in the Reviewer settings.".into(),
             Refusal::Finished => "This pull request is already merged or closed.".into(),
             Refusal::Fork => "This branch lives in a fork. GitHub doesn't let CoderHelm push there, and running a fork's code beside this repository's secrets isn't safe. Push the branch to this repository and open the pull request from it.".into(),

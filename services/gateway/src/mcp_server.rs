@@ -574,7 +574,7 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "keep_pr_ready",
         title: "Keep a pull request ready",
-        description: "Asks CoderHelm to work on any pull request, whoever opened it, until it is ready to merge: checks green, review comments answered, conflicts with the base branch resolved. It only adds commits, never makes a check ask less and never merges. You must be its author or have write access to the repository. Pull requests from forks are refused.",
+        description: "Asks CoderHelm to work on any pull request, whoever opened it, until it is ready to merge: checks green, review comments answered, conflicts with the base branch resolved. It only adds commits, never makes a check ask less and never merges. You must have write access to the repository. Pull requests from forks are refused.",
         write: true,
         handlers: &["pr_care::set_care"],
         schema: || {

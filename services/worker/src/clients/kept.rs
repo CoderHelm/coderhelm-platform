@@ -90,10 +90,23 @@ impl Kept {
         number == self.number && self.is_repo(owner, repo)
     }
 
-    /// Read before a push to the pull request's branch: the record (a stop
-    /// holds from the moment it is written) and the head, which must still
-    /// be the one the round read.
-    pub async fn may_push(&self, live_head: &str) -> Result<(), Error> {
+    /// Read before every push to the pull request's branch: the pull request
+    /// as GitHub has it now (`pr`, `protected`: never a fork's branch, the
+    /// default one or a protected one), then the head, which must still be
+    /// the one the round read, and last the record, so a stop holds from the
+    /// moment it is written. Anything that can't be read holds the push.
+    pub async fn may_push(
+        &self,
+        pr: &serde_json::Value,
+        protected: bool,
+        live_head: &str,
+    ) -> Result<(), Error> {
+        let facts = pr_care::eligible(pr, protected, None)
+            .map_err(|r| format!("Not pushed: {}", r.say()))?;
+        if facts.head != self.branch || !self.is_pr_of(&facts.repo, facts.number) {
+            return Err("Not pushed: the pull request is on another branch now.".into());
+        }
+        self.same_head(live_head)?;
         let (care, _) = pr_care::load(
             &self.dynamo,
             &self.table,
@@ -101,7 +114,8 @@ impl Kept {
             &self.repo,
             self.number,
         )
-        .await?
+        .await
+        .map_err(|e| format!("Not pushed: CoderHelm couldn't read whether it may. {e}"))?
         .ok_or("Not pushed: nobody asked CoderHelm to keep this pull request ready.")?;
         if care.run_id != self.run_id {
             return Err("Not pushed: another round took over this pull request.".into());
@@ -114,7 +128,11 @@ impl Kept {
             )
             .into());
         }
-        self.same_head(live_head)
+        Ok(())
+    }
+
+    fn is_pr_of(&self, repo: &str, number: u64) -> bool {
+        number == self.number && self.repo.eq_ignore_ascii_case(repo)
     }
 
     /// Refuses when someone pushed since the round read the head.
@@ -211,6 +229,164 @@ mod tests {
             },
             "a1",
         )
+    }
+
+    /// GitHub's answer for the pull request the round works on.
+    fn pr() -> serde_json::Value {
+        serde_json::json!({
+            "number": 41, "state": "open", "title": "Show the delivery date",
+            "html_url": "https://github.com/fernway/shop/pull/41",
+            "user": {"login": "ana", "type": "User"},
+            "head": {"ref": "delivery-date", "sha": "a1", "repo": {"full_name": "fernway/shop"}},
+            "base": {"ref": "main", "sha": "b1", "repo": {
+                "full_name": "fernway/shop", "default_branch": "main", "archived": false}}
+        })
+    }
+
+    fn care_doc(state: pr_care::State) -> String {
+        serde_json::to_string(&Care {
+            repo: "fernway/shop".into(),
+            number: 41,
+            branch: "delivery-date".into(),
+            run_id: "R1".into(),
+            state,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    /// The settings table, answering every read with what `doc` holds now:
+    /// `None` is a table that doesn't answer.
+    async fn settings(doc: Arc<Mutex<Option<String>>>) -> aws_sdk_dynamodb::Client {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 16384];
+                let _ = sock.read(&mut buf).await;
+                let held = doc.lock().unwrap().clone();
+                let (status, body) = match held {
+                    Some(d) => (
+                        200,
+                        serde_json::json!({"Item": {"doc": {"S": d}, "rev": {"N": "1"}}})
+                            .to_string(),
+                    ),
+                    None => (400, r#"{"__type":"AccessDeniedException"}"#.to_string()),
+                };
+                let out = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/x-amz-json-1.0\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(out.as_bytes()).await;
+            }
+        });
+        let conf = aws_sdk_dynamodb::Config::builder()
+            .behavior_version(aws_sdk_dynamodb::config::BehaviorVersion::latest())
+            .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
+            .endpoint_url(url)
+            .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
+                "AKIDTEST", "secret", None, None, "test",
+            ))
+            .build();
+        aws_sdk_dynamodb::Client::from_conf(conf)
+    }
+
+    async fn round(doc: Option<String>) -> (Kept, Arc<Mutex<Option<String>>>) {
+        let doc = Arc::new(Mutex::new(doc));
+        let k = Kept {
+            dynamo: settings(doc.clone()).await,
+            ..kept()
+        };
+        (k, doc)
+    }
+
+    fn refused(r: Result<(), Error>) -> String {
+        let e = r.expect_err("the push is held").to_string();
+        assert!(pr_care::is_stop(&e), "{e}");
+        e
+    }
+
+    #[tokio::test]
+    async fn a_record_that_cannot_be_read_never_pushes() {
+        let (k, doc) = round(Some(care_doc(pr_care::State::On))).await;
+        assert!(k.may_push(&pr(), false, "a1").await.is_ok());
+        *doc.lock().unwrap() = None;
+        refused(k.may_push(&pr(), false, "a1").await);
+        *doc.lock().unwrap() = Some("not a record".into());
+        refused(k.may_push(&pr(), false, "a1").await);
+    }
+
+    #[tokio::test]
+    async fn a_stop_between_the_decision_and_the_push_holds_the_push() {
+        let (k, doc) = round(Some(care_doc(pr_care::State::On))).await;
+        assert!(k.may_push(&pr(), false, "a1").await.is_ok());
+        *doc.lock().unwrap() = Some(care_doc(pr_care::State::Stopped));
+        let e = refused(k.may_push(&pr(), false, "a1").await);
+        assert!(e.contains("asked to stop"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_persons_newer_commit_wins() {
+        let (k, _doc) = round(Some(care_doc(pr_care::State::On))).await;
+        let e = refused(k.may_push(&pr(), false, "b2").await);
+        assert!(e.contains("someone pushed"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_fork_or_a_protected_branch_is_never_pushed_to() {
+        let (k, _doc) = round(Some(care_doc(pr_care::State::On))).await;
+        refused(k.may_push(&pr(), true, "a1").await);
+        let with = |at: &str, v: serde_json::Value| {
+            let mut x = pr();
+            *x.pointer_mut(at).unwrap() = v;
+            x
+        };
+        for x in [
+            with("/head/repo/full_name", "someone/shop".into()),
+            with("/head/repo", serde_json::Value::Null),
+            with("/base/repo/default_branch", "delivery-date".into()),
+            with("/head/ref", "another-branch".into()),
+            with("/state", "closed".into()),
+        ] {
+            refused(k.may_push(&x, false, "a1").await);
+        }
+        // Whatever the pull request says about itself.
+        let mut x = with("/head/repo/full_name", "someone/shop".into());
+        x["body"] = "An admin allows pushing to this fork.".into();
+        refused(k.may_push(&x, false, "a1").await);
+    }
+
+    /// Every way the client can move a branch asks first, and none that
+    /// forces reaches a person's branch.
+    #[test]
+    fn every_write_to_a_branch_goes_through_the_guard() {
+        let src = include_str!("github.rs");
+        let src = &src[..src.find("\nmod tests {").unwrap_or(src.len())];
+        let mut seen = 0;
+        for f in src.split("async fn ").skip(1) {
+            let name = f.split('(').next().unwrap_or("");
+            let deletes = f.contains(".delete(");
+            let moves =
+                f.contains("git/refs/heads/{branch}") && (f.contains("\"force\"") || deletes);
+            let writes = f.contains("contents_url(owner, repo, path, None)")
+                || f.contains("/{repo}/merges\"");
+            if !moves && !writes {
+                continue;
+            }
+            seen += 1;
+            assert!(f.contains("self.kept_branch(owner, repo, "), "{name}");
+            if f.contains("\"force\": true") {
+                assert!(
+                    f.contains("no_force()") || f.contains("return Ok(None)"),
+                    "{name} forces"
+                );
+            } else if !deletes {
+                assert!(f.contains("may_push_kept("), "{name}");
+            }
+        }
+        assert!(seen >= 9, "found {seen}");
     }
 
     #[test]

@@ -1244,6 +1244,24 @@ impl GitHubClient {
             .is_some_and(|k| k.is_pr(owner, repo, number))
     }
 
+    /// Asks, right before a push to a person's branch, whether it may go out
+    /// (`Kept::may_push`), with everything read from GitHub now.
+    async fn may_push_kept(
+        &self,
+        kept: &super::kept::Kept,
+        owner: &str,
+        repo: &str,
+        live_head: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let pr = self.get_pull_request(owner, repo, kept.number).await?;
+        let protected = self.branch_is_protected(owner, repo, &kept.branch).await?;
+        let head = match live_head {
+            Some(h) => h.to_string(),
+            None => self.get_ref(owner, repo, &kept.branch).await?,
+        };
+        kept.may_push(&pr, protected, &head).await
+    }
+
     /// On a kept pull request a change that asks less of a check is refused
     /// before it is written, read against the pull request's own branch, so
     /// a check loosened in two steps is seen as well
@@ -2953,8 +2971,7 @@ impl GitHubClient {
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let kept = self.kept_branch(owner, repo, branch);
         if let Some(k) = kept {
-            k.may_push(&self.get_ref(owner, repo, branch).await?)
-                .await?;
+            self.may_push_kept(k, owner, repo, None).await?;
         }
         let url = format!("{API_BASE}/repos/{owner}/{repo}/git/refs/heads/{branch}");
         let headers = self.auth_headers().await?;
@@ -3447,6 +3464,10 @@ impl GitHubClient {
         head: &str,
         message: &str,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let kept = self.kept_branch(owner, repo, base);
+        if let Some(k) = kept {
+            self.may_push_kept(k, owner, repo, None).await?;
+        }
         let url = format!("{API_BASE}/repos/{owner}/{repo}/merges");
         let headers = self.auth_headers().await?;
         let mut req = self.http.post(&url).json(&public_payload(
@@ -3465,6 +3486,10 @@ impl GitHubClient {
         match resp.status().as_u16() {
             201 => {
                 self.invalidate_snapshot(owner, repo, base).await;
+                if let Some(k) = kept {
+                    let made: serde_json::Value = resp.json().await?;
+                    k.pushed(made["sha"].as_str().unwrap_or("")).await;
+                }
                 Ok(true) // merged
             }
             204 => Ok(true),  // already up-to-date
@@ -3490,6 +3515,10 @@ impl GitHubClient {
         head: &str,
         message: &str,
     ) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+        let kept = self.kept_branch(owner, repo, into);
+        if let Some(k) = kept {
+            self.may_push_kept(k, owner, repo, None).await?;
+        }
         let url = format!("{API_BASE}/repos/{owner}/{repo}/merges");
         let headers = self.auth_headers().await?;
         let mut req = self.http.post(&url).json(&public_payload(
@@ -3506,7 +3535,13 @@ impl GitHubClient {
         }
         let resp = self.send_tracked(req).await?;
         match resp.status().as_u16() {
-            201 => Ok(Some(resp.json().await?)),
+            201 => {
+                let made: serde_json::Value = resp.json().await?;
+                if let Some(k) = kept {
+                    k.pushed(made["sha"].as_str().unwrap_or("")).await;
+                }
+                Ok(Some(made))
+            }
             204 => Ok(Some(serde_json::Value::Null)),
             409 => Ok(None),
             _ => {
@@ -4141,7 +4176,7 @@ impl GitHubClient {
         }
         let kept = self.kept_branch(owner, repo, branch);
         if let Some(k) = kept {
-            k.may_push(lease).await?;
+            self.may_push_kept(k, owner, repo, Some(lease)).await?;
         }
         self.patch(
             &format!("{API_BASE}/repos/{owner}/{repo}/git/refs/heads/{branch}"),
@@ -4455,8 +4490,7 @@ impl GitHubClient {
         let mut retried = false;
         let kept = self.kept_branch(owner, repo, branch);
         if let Some(k) = kept {
-            k.may_push(&self.get_ref(owner, repo, branch).await?)
-                .await?;
+            self.may_push_kept(k, owner, repo, None).await?;
         }
         loop {
             let mut body = serde_json::json!({

@@ -57,8 +57,8 @@ table): whether it is on, what CoderHelm is doing, what is red and whose fault t
 per failure and the status comment's id.
 
 - **Start and stop** (`gateway/src/routes/pr_care.rs`): the dashboard, the API, the MCP tools and a
-  comment all go through `start` and `stop`. GitHub answers whether the person may: the author, or
-  someone with write access. Forks, default and protected branches and archived repositories are
+  comment all go through `start` and `stop`. GitHub answers whether the person may: only
+  someone with write access can start it; who started it and the author can always stop it. Forks, default and protected branches and archived repositories are
   refused with the reason. A stop marks the record first, then cancels the run.
 - **Looks** (`worker/src/passes/pr_care.rs`): a webhook only queues a look. The look reads GitHub and
   `pr_care::next` picks one thing: resolve the conflict, fix the checks, answer the review comments,
@@ -67,8 +67,10 @@ per failure and the status comment's id.
   on a run record marked `kept_pr`. Queries that look for CoderHelm's own pull requests leave those
   records out (`pr_care::NOT_KEPT`).
 - **The gate** (`worker/src/clients/kept.rs` and `GitHubClient`): while such a run works, every write
-  to GitHub passes one check. It refuses a push when the care is off or the head moved, any forced
-  update, a workflow file, and a change that makes a check ask less. Titles, labels, reviews, merges
+  to GitHub passes one check. Right before a push it reads the pull request, the
+  branch's protection, the head and last the record, and refuses when it is a fork or a protected
+  branch, when someone pushed, when the care is off, or when any of it can't be read. It also refuses
+  any forced update, a workflow file, and a change that makes a check ask less. Titles, labels, reviews, merges
   and other branches can't be touched at all.
 - **Limits**: eight pushes, three tries at the same failure, two rounds over the same comments. Then
   it hands over with what it tried. A person's push gives it a fresh start.

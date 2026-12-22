@@ -3,8 +3,8 @@
 //! the pull request (one path, [`start`] and [`stop`]); the two settings;
 //! and the webhooks that ask the worker for its next look.
 //!
-//! Whoever asks, GitHub says whether they may: the pull request's author, or
-//! someone with write access to the repository. A webhook only ever says
+//! Whoever asks, GitHub says whether they may: only someone with write access
+//! to the repository. A webhook only ever says
 //! that something happened. The worker reads what.
 
 use std::sync::Arc;
@@ -119,13 +119,6 @@ async fn ground(
     })
 }
 
-fn is_member_or_collaborator(asker: &Asker, pr: &Value) -> bool {
-    !asker.member_id.is_empty()
-        || common::standing::association_may_start_work(
-            pr["author_association"].as_str().unwrap_or(""),
-        )
-}
-
 /// Whether CoderHelm works on the repository for this team.
 async fn repo_on(state: &AppState, team: &str, repo: &str) -> Result<bool, StatusCode> {
     let item = state
@@ -200,14 +193,7 @@ pub(crate) async fn start(
         Ok(f) => f,
         Err(r) => return Ok(Asked::Refused(r)),
     };
-    let bot = facts.author_type.eq_ignore_ascii_case("bot");
-    if !care::may_ask(
-        &asker.login,
-        &facts.author,
-        bot,
-        g.can_write,
-        is_member_or_collaborator(asker, &g.pr),
-    ) {
+    if !care::may_ask(&asker.login, g.can_write) {
         return Ok(Asked::Refused(Refusal::NotAllowed));
     }
     let table = &state.config.settings_table_name;
@@ -301,8 +287,8 @@ pub(crate) async fn stop(
     if !matches!(was.state, CareState::On | CareState::HandedOver) {
         return Ok(Asked::Done(Box::new(was)));
     }
-    // Whoever asked for it may always stop it.
-    if !asker.login.eq_ignore_ascii_case(&was.started_by) {
+    // Whoever asked for it, and the author, may always stop it.
+    if !care::may_stop(&asker.login, &was.started_by, &was.author, false) {
         if !valid_login(&asker.login) {
             return Ok(Asked::Refused(Refusal::NotAllowed));
         }
@@ -310,14 +296,7 @@ pub(crate) async fn stop(
             Ok(g) => g,
             Err(r) => return Ok(Asked::Refused(r)),
         };
-        let bot = g.pr["user"]["type"].as_str() == Some("Bot");
-        if !care::may_ask(
-            &asker.login,
-            &was.author,
-            bot,
-            g.can_write,
-            is_member_or_collaborator(asker, &g.pr),
-        ) {
+        if !g.can_write {
             return Ok(Asked::Refused(Refusal::NotAllowed));
         }
     }
@@ -859,8 +838,8 @@ pub async fn get_care(
     description = "Asks CoderHelm to work on any pull request until it is ready to merge: checks \
         green, review comments answered, conflicts with the base branch resolved. It only adds \
         commits, never makes a check ask less, and never merges. `keep: false` stops it at once. \
-        The person asking (for an API key, the admin who made it) must be the pull request's \
-        author or have write access to the repository. Asking again while it is on changes \
+        The person asking (for an API key, the admin who made it) must have write access to \
+        the repository. Asking again while it is on changes \
         nothing. A refusal answers `200` with `state: refused` and why.",
     request_body = CareRequest,
     responses(

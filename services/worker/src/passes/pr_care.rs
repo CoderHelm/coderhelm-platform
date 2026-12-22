@@ -550,12 +550,7 @@ async fn no_longer(
     }
     // An unread answer ends this look; the sweep asks again.
     let writes = gh.write_access(owner, repo, &c.started_by).await?;
-    let author = c.started_by.eq_ignore_ascii_case(&c.author)
-        && (!c.member_id.is_empty()
-            || common::standing::association_may_start_work(
-                pr["author_association"].as_str().unwrap_or(""),
-            ));
-    Ok((!writes && !author).then(|| {
+    Ok((!writes).then(|| {
         format!(
             "{} no longer has write access here. Someone who does can ask again.",
             c.started_by

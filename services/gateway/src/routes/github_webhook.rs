@@ -1345,7 +1345,7 @@ async fn handle_issue_comment(
     }
 
     // `@coderhelm keep this ready` / `@coderhelm stop` on any PR
-    // (`common::pr_care`): its author or someone with write access.
+    // (`common::pr_care`): only from someone with write access.
     if payload["issue"]["pull_request"].is_object() {
         let body = payload["comment"]["body"].as_str().unwrap_or("");
         let said = match &ask {
