@@ -996,17 +996,37 @@ pub async fn put_repo(
         ),
     )
     .await;
-    // Turned off: the ones going on there stop at their next look.
+    // Turned off: the ones going on there stop now.
     if !body.allowed {
         let table = &state.config.settings_table_name;
+        let team = &claims.team_id;
         let prefix = care::repo_prefix(&body.repo);
-        for c in care::list(&state.dynamo, table, &claims.team_id, &prefix)
+        for c in care::list(&state.dynamo, table, team, &prefix)
             .await
             .map_err(db)?
             .iter()
             .filter(|c| c.is_on())
         {
-            look(&state, &claims.team_id, c, 0).await;
+            care::update(
+                &state.dynamo,
+                table,
+                team,
+                &c.repo,
+                c.number,
+                now(),
+                |r, exists| {
+                    let on = exists && r.is_on();
+                    if on {
+                        r.state = CareState::Stopped;
+                        r.needs = Refusal::RepoOff.say();
+                    }
+                    on
+                },
+            )
+            .await
+            .map_err(db)?;
+            cancel_run(&state, team, &c.run_id, &claims.email).await;
+            look(&state, team, c, 0).await;
         }
     }
     Ok(Json(json!({ "repo": body.repo, "allowed": body.allowed })))

@@ -59,6 +59,8 @@ pub enum Scope {
     None,
     /// The care ended: the round isn't started.
     Over,
+    /// Whose run it is couldn't be read: the message is tried again later.
+    Unread,
     On(Arc<Kept>),
 }
 
@@ -75,9 +77,12 @@ pub async fn scope_of(state: &WorkerState, message: &WorkerMessage) -> Scope {
     };
     let item = match run_item(state, team, run).await {
         Ok(Some(i)) => i,
-        // No record, or the read failed: the round reads it again itself
-        // and ends there the same way.
-        Ok(None) | Err(_) => return Scope::None,
+        // The round finds no record either and ends there.
+        Ok(None) => return Scope::None,
+        Err(e) => {
+            warn!(run_id = %run, error = %e, "Could not read whose run this is: tried again later");
+            return Scope::Unread;
+        }
     };
     if !item.contains_key(care::RUN_FIELD) {
         return Scope::None;
@@ -91,7 +96,8 @@ pub async fn scope_of(state: &WorkerState, message: &WorkerMessage) -> Scope {
     let table = &state.config.settings_table_name;
     let c = match care::load(&state.dynamo, table, team, &repo, number).await {
         Ok(Some((c, _))) => c,
-        Ok(None) | Err(_) => return Scope::Over,
+        Ok(None) => return Scope::Over,
+        Err(_) => return Scope::Unread,
     };
     if starts && (!c.is_on() || c.run_id != *run) {
         info!(run_id = %run, "The pull request is no longer kept by this run: round not started");
@@ -244,7 +250,12 @@ pub async fn after(state: &WorkerState, k: &Kept) {
 }
 
 async fn send(state: &WorkerState, msg: &PrCareMessage, delay: i32) -> bool {
-    let Ok(body) = serde_json::to_string(&WorkerMessage::PrCare(msg.clone())) else {
+    queue(state, &WorkerMessage::PrCare(msg.clone()), delay).await
+}
+
+/// Puts a message on the worker's queue.
+pub async fn queue(state: &WorkerState, msg: &WorkerMessage, delay: i32) -> bool {
+    let Ok(body) = serde_json::to_string(msg) else {
         return false;
     };
     state
@@ -255,7 +266,7 @@ async fn send(state: &WorkerState, msg: &PrCareMessage, delay: i32) -> bool {
         .delay_seconds(delay)
         .send()
         .await
-        .map_err(|e| warn!(repo = %msg.repo, pr = msg.number, error = %e, "Could not queue a look"))
+        .map_err(|e| warn!(error = %e, "Could not queue work on a kept pull request"))
         .is_ok()
 }
 
@@ -537,13 +548,13 @@ async fn no_longer(
     if let Err(r) = care::eligible(pr, protected, None) {
         return Ok(Some(r.say()));
     }
-    // An unread answer keeps what was allowed; the client asks again before
-    // the next look.
-    let writes = gh.has_write_access(owner, repo, &c.started_by).await;
+    // An unread answer ends this look; the sweep asks again.
+    let writes = gh.write_access(owner, repo, &c.started_by).await?;
     let author = c.started_by.eq_ignore_ascii_case(&c.author)
-        && common::standing::association_may_start_work(
-            pr["author_association"].as_str().unwrap_or(""),
-        );
+        && (!c.member_id.is_empty()
+            || common::standing::association_may_start_work(
+                pr["author_association"].as_str().unwrap_or(""),
+            ));
     Ok((!writes && !author).then(|| {
         format!(
             "{} no longer has write access here. Someone who does can ask again.",
@@ -955,14 +966,14 @@ async fn create_run(
             false,
         )
         .await;
-        if let (common::local_runs::api::Executor::Local, Some(device)) =
+        if let (common::local_runs::api::machines::Executor::Local, Some(device)) =
             (a.decision.executor, &a.decision.device)
         {
             super::local_run::tables(state)
                 .set_origin(
                     team,
                     &run_id,
-                    common::local_runs::api::Executor::Local,
+                    common::local_runs::api::machines::Executor::Local,
                     device,
                 )
                 .await?;
@@ -1032,8 +1043,7 @@ async fn say(state: &WorkerState, team: &str, gh: &GitHubClient, c: &mut Care, a
         gh.edit_issue_comment(owner, repo, old, &body).await.is_ok()
     };
     if !edited {
-        // The comment is gone, or never was. One whose number was lost is
-        // found by its first line.
+        // The comment is gone, or never was.
         match gh.create_issue_comment(owner, repo, c.number, &body).await {
             Ok(v) => c.comment_id = v["id"].as_u64().unwrap_or(0),
             Err(e) => {

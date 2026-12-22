@@ -507,6 +507,10 @@ async fn handle_kept(state: Arc<WorkerState>, message: models::WorkerMessage) {
     match pr_care::scope_of(&state, &message).await {
         Scope::None => handle_message_inner(state, message).await,
         Scope::Over => {}
+        // Never run as if the pull request were CoderHelm's own.
+        Scope::Unread => {
+            pr_care::queue(&state, &message, 60).await;
+        }
         Scope::On(kept) => {
             clients::kept::scoped(
                 Arc::clone(&kept),
