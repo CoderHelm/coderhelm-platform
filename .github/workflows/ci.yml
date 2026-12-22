@@ -528,6 +528,8 @@ jobs:
       # What a run can write, with real Claude Code clients. Its sandbox is
       # bubblewrap, which Ubuntu's AppArmor setting stops by default; its own
       # profile for bwrap, where there is one, stops the sandbox's inner step.
+      # Both are lifted on this throwaway machine only: Claude's sandbox, the
+      # runner's rules and the test stay as they are on a person's computer.
       - name: A run's sandbox with a real Claude Code
         if: steps.changes.outputs.run == 'true'
         timeout-minutes: 15
