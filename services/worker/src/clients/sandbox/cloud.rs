@@ -103,29 +103,31 @@ impl<'a> SandboxClient<'a> {
         &self,
         cmd: &str,
     ) -> Result<Option<(String, Vec<EnvironmentVariable>)>, Fault> {
-        if let Some(c) = &self.cloud {
-            return self
-                .launched(&c.env, cmd, &c.locks, c.archive.as_ref(), &c.sha)
-                .await
-                .map(Some);
-        }
-        // Nothing prepared: the services CI starts beside the same tests.
-        let services = self
-            .test_env
-            .as_ref()
-            .map(|(e, _)| e.services.clone())
-            .unwrap_or_default();
-        if services.is_empty() {
+        let Some(c) = &self.cloud else {
+            // Nothing saved for the repository: its commands run exactly as
+            // they do on an install without environments.
             return Ok(None);
-        }
-        let (inner, cache) = self.in_test_env(cmd).await?;
-        let env = CloudEnv {
-            services,
-            ..Default::default()
         };
-        let (cmd, mut vars) = self.launched(&env, &inner, &[], None, "").await?;
-        vars.extend(cache);
-        Ok(Some((cmd, vars)))
+        self.launched(&c.env, cmd, &c.locks, c.archive.as_ref(), &c.sha)
+            .await
+            .map(Some)
+    }
+
+    /// Whether what was prepared holds the repository's own install, so the
+    /// one CI does isn't needed around a check.
+    pub(super) fn is_prepared(&self) -> bool {
+        self.cloud.as_ref().is_some_and(|c| c.archive.is_some())
+    }
+
+    /// `env` without the values the team's environment sets itself.
+    pub(super) fn under_the_teams(
+        &self,
+        mut env: common::test_env::TestEnv,
+    ) -> common::test_env::TestEnv {
+        if let Some(c) = &self.cloud {
+            env.env.retain(|(name, _)| !c.env.env.contains_key(name));
+        }
+        env
     }
 
     async fn launched(
@@ -420,6 +422,93 @@ mod tests {
             compute(Some(Size::Large)),
             Some(ComputeType::BuildGeneral1Large)
         );
+    }
+
+    /// Clients that reach nothing.
+    fn offline() -> (
+        aws_sdk_codebuild::Client,
+        aws_sdk_s3::Client,
+        aws_sdk_cloudwatchlogs::Client,
+    ) {
+        use aws_sdk_s3::config::{retry::RetryConfig, BehaviorVersion, Credentials, Region};
+        let s3 = aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("a", "b", None, None, "test"))
+            .endpoint_url("http://127.0.0.1:1")
+            .force_path_style(true)
+            .retry_config(RetryConfig::disabled())
+            .build();
+        (
+            aws_sdk_codebuild::Client::from_conf(
+                aws_sdk_codebuild::Config::builder()
+                    .behavior_version(aws_sdk_codebuild::config::BehaviorVersion::latest())
+                    .build(),
+            ),
+            aws_sdk_s3::Client::from_conf(s3),
+            aws_sdk_cloudwatchlogs::Client::from_conf(
+                aws_sdk_cloudwatchlogs::Config::builder()
+                    .behavior_version(aws_sdk_cloudwatchlogs::config::BehaviorVersion::latest())
+                    .build(),
+            ),
+        )
+    }
+
+    fn ci() -> common::test_env::TestEnv {
+        common::test_env::TestEnv {
+            kind: common::test_env::Kind::Node,
+            env: vec![("DATABASE_URL".into(), "postgres://ci".into())],
+            install: vec!["npm ci".into()],
+            ..Default::default()
+        }
+    }
+
+    /// The names and values here are what a check build got before cloud
+    /// environments existed. A team that saved none sees no difference.
+    #[tokio::test]
+    async fn without_a_saved_environment_a_check_starts_as_it_always_did() {
+        let (builds, s3, logs) = offline();
+        let sb = SandboxClient::new(&builds, &s3, &logs, "b", "p")
+            .with_test_env(Some((ci(), "env-cache/x.tgz".into())));
+        let ask = sb
+            .check_request("sandbox/r/src-a.tgz", "npm test", Some("22"), None)
+            .await
+            .unwrap();
+        let ask = ask.as_input();
+        assert_eq!(ask.get_compute_type_override(), &None);
+        let vars = ask.get_environment_variables_override().clone().unwrap();
+        let names: Vec<&str> = vars.iter().map(|v| v.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "SANDBOX_GET_URL",
+                "CHECKS_CMD",
+                "ENV_CACHE_PUT_URL",
+                "QUIET_WATCH_B64",
+                "CHECK_QUIET_SECS",
+                "NODE_VERSION"
+            ]
+        );
+        assert_eq!(vars[1].value(), ci().wrap("npm test"));
+        assert_eq!(sb.in_cloud("npm run generate").await.unwrap(), None);
+    }
+
+    #[test]
+    fn the_teams_value_wins_over_the_ci_jobs() {
+        let (builds, s3, logs) = offline();
+        let mut sb = SandboxClient::new(&builds, &s3, &logs, "b", "p");
+        assert_eq!(sb.under_the_teams(ci()), ci());
+        sb.cloud = Some(Cloud {
+            env: CloudEnv {
+                env: [("DATABASE_URL".to_string(), "postgres://team".to_string())].into(),
+                ..Default::default()
+            },
+            archive: None,
+            locks: Vec::new(),
+            sha: String::new(),
+        });
+        assert!(sb.under_the_teams(ci()).env.is_empty());
+        assert!(!sb.is_prepared(), "CI's install still runs around a check");
     }
 
     #[test]

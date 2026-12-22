@@ -68,9 +68,6 @@ pub struct TestEnv {
     pub test: Vec<String>,
     /// Files whose content decides the install (requirements, locks).
     pub manifests: Vec<String>,
-    /// The databases and caches CI starts beside these tests, the ones the
-    /// sandbox can start too (`crate::cloud_env::propose::ci_services`).
-    pub services: Vec<crate::cloud_env::Service>,
 }
 
 const INSTALL_WORDS: &[&str] = &[
@@ -539,10 +536,7 @@ pub fn from_workflows_for(
             }
         }
     }
-    best.map(|(_, mut e)| {
-        e.services = crate::cloud_env::propose::ci_services(workflows, &e);
-        e
-    })
+    best.map(|(_, e)| e)
 }
 
 /// Whether an install line fills `node_modules`.
