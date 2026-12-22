@@ -4298,6 +4298,44 @@
           }
         }
       },
+      "CloudTokens": {
+        "type": "object",
+        "description": "A run's own tokens, in CoderHelm's cloud.",
+        "required": [
+          "input_tokens",
+          "cache_read_tokens",
+          "cache_write_tokens",
+          "output_tokens",
+          "total_tokens"
+        ],
+        "properties": {
+          "input_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "cache_read_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "cache_write_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "output_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "Column": {
         "type": "object",
         "description": "A column of a query's answer: its name and type, never a value.",
@@ -7023,6 +7061,32 @@
             "minimum": 0
           }
         }
+      },
+      "MachineUsage": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Tokens"
+          },
+          {
+            "type": "object",
+            "required": [
+              "split"
+            ],
+            "properties": {
+              "split": {
+                "type": "boolean",
+                "description": "Every round told new input and cache reads apart."
+              },
+              "steps": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/StepTokens"
+                }
+              }
+            }
+          }
+        ],
+        "description": "A run's tokens on the person's Claude plan: every round, and their sum."
       },
       "McpChoice": {
         "type": "object",
@@ -9983,6 +10047,17 @@
               }
             ]
           },
+          "usage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunUsage",
+                "description": "The run's tokens on the person's Claude plan and in the cloud, apart."
+              }
+            ]
+          },
           "team": {
             "oneOf": [
               {
@@ -10227,6 +10302,24 @@
             "items": {
               "$ref": "#/components/schemas/RunRow"
             }
+          }
+        }
+      },
+      "RunUsage": {
+        "type": "object",
+        "description": "`GET /api/runs/{run_id}/local`'s `usage`: the run's tokens in the two\nplaces, never added together.",
+        "required": [
+          "claude_plan",
+          "cloud"
+        ],
+        "properties": {
+          "claude_plan": {
+            "$ref": "#/components/schemas/MachineUsage",
+            "description": "On the person's Claude plan. They count toward none of the team's\nlimits."
+          },
+          "cloud": {
+            "$ref": "#/components/schemas/CloudTokens",
+            "description": "In CoderHelm's cloud, on the team's model key."
           }
         }
       },
@@ -11010,6 +11103,48 @@
           "skipped"
         ]
       },
+      "StepTokens": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Tokens"
+          },
+          {
+            "type": "object",
+            "required": [
+              "round",
+              "kind",
+              "split",
+              "sessions"
+            ],
+            "properties": {
+              "round": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "kind": {
+                "$ref": "#/components/schemas/RoundKind",
+                "description": "What the round did: `plan`, `initial` (the code), `ci_fix`..."
+              },
+              "model": {
+                "type": "string",
+                "description": "The model Claude Code ran, when the machine said it."
+              },
+              "split": {
+                "type": "boolean",
+                "description": "Whether the machine told new input and cache reads apart. A runner\nfrom before it did reports them together, as `input_tokens`."
+              },
+              "sessions": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Claude sessions counted in it.",
+                "minimum": 0
+              }
+            }
+          }
+        ],
+        "description": "One round's tokens on the machine."
+      },
       "StoredItem": {
         "type": "object",
         "description": "An item as the server keeps it: the trust tag it set, when it came,\nand the hash of what came.",
@@ -11336,6 +11471,7 @@
               "input_tokens": {
                 "type": "integer",
                 "format": "int64",
+                "description": "All input, cache reads included.",
                 "minimum": 0
               },
               "output_tokens": {
@@ -11351,6 +11487,15 @@
               "minutes": {
                 "type": "integer",
                 "format": "int32",
+                "minimum": 0
+              },
+              "cache_read_tokens": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "The part of `input_tokens` read again from the cache. Absent\nfrom a runner that doesn't tell them apart.",
                 "minimum": 0
               },
               "kind": {
@@ -11746,47 +11891,36 @@
       },
       "Tokens": {
         "type": "object",
-        "description": "A runner's tokens, from [`EnrolToken`] once allowed, or from [`Refresh`].",
+        "description": "Tokens by what they were.",
         "required": [
-          "access_token",
-          "expires_in",
-          "refresh_token",
-          "device_id",
-          "team_id",
-          "team_name",
-          "person_name",
-          "scope"
+          "input_tokens",
+          "cache_read_tokens",
+          "output_tokens",
+          "total_tokens"
         ],
         "properties": {
-          "access_token": {
-            "type": "string",
-            "description": "A bearer token for the runner routes."
+          "input_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input read for the first time. From a runner that doesn't split its\ninput this holds all of it, and `split` is false.",
+            "minimum": 0
           },
-          "expires_in": {
+          "cache_read_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input read again from the cache.",
+            "minimum": 0
+          },
+          "output_tokens": {
             "type": "integer",
             "format": "int64",
             "minimum": 0
           },
-          "refresh_token": {
-            "type": "string",
-            "description": "Kept in the OS keychain; replaced on every refresh."
-          },
-          "device_id": {
-            "type": "string"
-          },
-          "team_id": {
-            "type": "string"
-          },
-          "team_name": {
-            "type": "string"
-          },
-          "person_name": {
-            "type": "string",
-            "description": "The person's name, as the terminal greets them."
-          },
-          "scope": {
-            "type": "string",
-            "description": "Always [`crate::SCOPE`]."
+          "total_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "All of them.",
+            "minimum": 0
           }
         }
       },
