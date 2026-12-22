@@ -296,9 +296,12 @@ mod tests {
         assert!(!held.checks_owed);
         let pushed = owed.owe_push(w);
         assert!(!pushed.checks_owed && pushed.waiting.is_some());
-        let short = HeldFix::default()
-            .ran_out()
-            .begin("acme/shop", &[], "", &[], false);
+        let short = HeldFix {
+            repo: "acme/shop".into(),
+            ..HeldFix::default()
+        }
+        .ran_out()
+        .begin("acme/shop", &[], "", &[], false);
         assert!(short.out_of_time);
     }
 
