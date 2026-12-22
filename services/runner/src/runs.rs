@@ -725,7 +725,11 @@ pub fn rows(
         .iter()
         .enumerate()
         .map(|(i, e)| {
-            let held = live.iter().find(|r| r.run_id == e.run_id);
+            // A round that said how it ended is over, whatever the service
+            // last wrote: when it stops, its last report stays for a while.
+            let held = live
+                .iter()
+                .find(|r| r.run_id == e.run_id && e.ended_at.is_empty());
             let says = known.get(&e.run_id);
             let cloud = says.map(|s| s.status.clone()).unwrap_or_default();
             let state = match (held, e.state.as_str()) {
@@ -1281,6 +1285,20 @@ pub(crate) mod tests {
             assert_eq!(r.state, "stopped", "{s}");
             assert_eq!(r.group, Group::Recent, "{s}");
         }
+    }
+
+    #[test]
+    fn a_round_that_ended_is_over_while_the_last_report_still_names_it() {
+        let mut e = entry("r1", "FERN-12", "stopped");
+        e.ended_at = at(1);
+        let s = status(vec![held("r1", "FERN-12")]);
+        let r = rows(&[e.clone()], Some(&s), &Known::new(), SERVER, NOW).remove(0);
+        assert_eq!((r.since, r.state.as_str()), (0, "stopped"));
+        // The next round of the run is running again.
+        e.state = "running".into();
+        e.ended_at.clear();
+        let r = rows(&[e], Some(&s), &Known::new(), SERVER, NOW).remove(0);
+        assert!(r.since > 0);
     }
 
     #[test]

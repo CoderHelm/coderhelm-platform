@@ -24,9 +24,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use common::dynamo_projection::Projection;
 use common::steer::{self, Source};
 use runner_api::steer::{
-    CancelAnswer, Conversation, RetryPost, RunRow, RunRows, SayAnswer, SayPost, Taken,
+    CancelAnswer, Conversation, RetryAnswer, RetryPost, RunRow, RunRows, SayAnswer, SayPost, Taken,
 };
 use runner_api::ErrorCode;
 
@@ -77,17 +78,19 @@ fn refused(r: run_messages::Refusal) -> Response {
 const LOOK_THROUGH: i32 = 150;
 const MINE: usize = 20;
 
-/// `?ids=a,b&mine=1`.
+/// `?ids=a,b&mine=1`, or `?q=`.
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct Which {
     #[serde(default)]
     pub ids: Option<String>,
     #[serde(default)]
     pub mine: Option<String>,
+    #[serde(default)]
+    pub q: Option<String>,
 }
 
 /// The fields a [`RunRow`] is made of.
-const ROW_FIELDS: [&str; 31] = [
+pub(crate) const ROW_FIELDS: [&str; 31] = [
     "run_id",
     "status",
     "ticket_id",
@@ -191,24 +194,11 @@ fn row_of(i: &Item, person: &str) -> RunRow {
     }
 }
 
-/// The projection every read here uses.
-fn fields() -> (String, std::collections::HashMap<String, String>) {
-    let names = ROW_FIELDS
-        .iter()
-        .enumerate()
-        .map(|(n, f)| (format!("#f{n}"), f.to_string()));
-    let expr = (0..ROW_FIELDS.len())
-        .map(|n| format!("#f{n}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    (expr, names.collect())
-}
-
 /// These runs of the team, in the order asked; one it doesn't have is left
 /// out.
 async fn named(state: &crate::AppState, team: &str, ids: &[String]) -> Result<Vec<Item>, String> {
     use aws_sdk_dynamodb::types::AttributeValue as A;
-    let (expr, names) = fields();
+    let p = Projection::of(ROW_FIELDS);
     let reads = ids.iter().map(|id| {
         state
             .dynamo
@@ -216,8 +206,8 @@ async fn named(state: &crate::AppState, team: &str, ids: &[String]) -> Result<Ve
             .table_name(&state.config.runs_table_name)
             .key("team_id", A::S(team.to_string()))
             .key("run_id", A::S(id.clone()))
-            .projection_expression(&expr)
-            .set_expression_attribute_names(Some(names.clone()))
+            .projection_expression(&p.expression)
+            .set_expression_attribute_names(Some(p.names.clone()))
             .send()
     });
     let mut out = Vec::new();
@@ -232,7 +222,7 @@ async fn named(state: &crate::AppState, team: &str, ids: &[String]) -> Result<Ve
 
 /// The team's newest runs.
 async fn newest(state: &crate::AppState, team: &str) -> Result<Vec<Item>, String> {
-    let (expr, names) = fields();
+    let p = Projection::of(ROW_FIELDS);
     state
         .dynamo
         .query()
@@ -242,8 +232,8 @@ async fn newest(state: &crate::AppState, team: &str) -> Result<Vec<Item>, String
             ":t",
             aws_sdk_dynamodb::types::AttributeValue::S(team.to_string()),
         )
-        .projection_expression(expr)
-        .set_expression_attribute_names(Some(names))
+        .projection_expression(p.expression)
+        .set_expression_attribute_names(Some(p.names))
         .scan_index_forward(false)
         .limit(LOOK_THROUGH)
         .send()
@@ -255,7 +245,8 @@ async fn newest(state: &crate::AppState, team: &str) -> Result<Vec<Item>, String
 /// `GET /api/runner/team-runs`.
 #[utoipa::path(get, path = "/api/runner/team-runs", tag = "Runner",
     params(("ids" = Option<String>, Query, description = "Run ids, comma separated, at most 30: these runs."),
-        ("mine" = Option<String>, Query, description = "`1`: the person's own newest runs.")),
+        ("mine" = Option<String>, Query, description = "`1`: the person's own newest runs."),
+        ("q" = Option<String>, Query, description = "Search words, as on the runs page: a ticket key, title or status.")),
     responses((status = 200, body = RunRows)))]
 pub async fn team_runs(
     State(state): State<Shared>,
@@ -295,7 +286,8 @@ pub async fn team_runs(
     } else if ids.is_empty() {
         // As the runs page lists them, with its rules for what shows.
         let q: crate::routes::api::RunsQuery =
-            serde_json::from_value(serde_json::json!({ "limit": 20 })).unwrap_or_default();
+            serde_json::from_value(serde_json::json!({ "limit": 20, "q": which.q }))
+                .unwrap_or_default();
         match crate::routes::api::list_runs(
             State(state.clone()),
             Extension(c.member.clone()),
@@ -355,7 +347,7 @@ pub async fn cancel(
 /// the button on its page does and checked the same way.
 #[utoipa::path(post, path = "/api/runner/runs/{run_id}/retry", tag = "Runner", request_body = RetryPost,
     params(("run_id" = String, Path)),
-    responses((status = 200, body = CancelAnswer), (status = 403, body = runner_api::ErrorBody),
+    responses((status = 200, body = RetryAnswer), (status = 403, body = runner_api::ErrorBody),
         (status = 409, body = runner_api::ErrorBody), (status = 429, body = runner_api::ErrorBody)))]
 pub async fn retry(
     State(state): State<Shared>,
@@ -387,7 +379,7 @@ pub async fn retry(
         Query(crate::routes::api::RetryWhere { run_where }),
     );
     match done.await {
-        Ok(Json(r)) => ok(CancelAnswer { status: r.status }),
+        Ok(Json(r)) => ok(RetryAnswer { status: r.status }),
         Err(StatusCode::FORBIDDEN) => fail(
             StatusCode::FORBIDDEN,
             ErrorCode::AccessDenied,

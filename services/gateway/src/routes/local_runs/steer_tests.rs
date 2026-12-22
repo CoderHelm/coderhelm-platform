@@ -20,6 +20,7 @@ async fn rows(state: &AppState, tok: &str, ids: &str, mine: bool) -> Vec<Value> 
     let which = Which {
         ids: (!ids.is_empty()).then(|| ids.to_string()),
         mine: mine.then(|| "1".to_string()),
+        q: None,
     };
     let (s, v) =
         read(steer::team_runs(State(state.clone()), bearer(tok), Query(which)).await).await;
@@ -268,4 +269,29 @@ async fn an_ended_run_is_tried_again_from_the_terminal_once() {
         "retried"
     );
     assert_eq!(retry("").await.0, StatusCode::CONFLICT);
+}
+
+async fn found(state: &AppState, tok: &str, q: &str) -> Vec<Value> {
+    let which = Which {
+        q: (!q.is_empty()).then(|| q.to_string()),
+        ..Default::default()
+    };
+    let (s, v) =
+        read(steer::team_runs(State(state.clone()), bearer(tok), Query(which)).await).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v["runs"].as_array().unwrap().clone()
+}
+
+/// A failed ticket older than the newest twenty is found by its key.
+#[tokio::test]
+async fn an_older_run_is_found_by_its_ticket() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    put_run(&f, "RUN000", "failed", &[("ticket_id", json!("SHOP-77"))]);
+    for n in 100..130 {
+        put_run(&f, &format!("RUN{n}"), "completed", &[]);
+    }
+    let has = |rows: &[Value]| rows.iter().any(|r| r["run_id"] == "RUN000");
+    assert!(!has(&found(&state, &tok, "").await));
+    assert!(has(&found(&state, &tok, "SHOP-77").await));
 }
