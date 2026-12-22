@@ -84,7 +84,7 @@ pub enum RoundKind {
 }
 
 /// The first runner that settles a merge conflict.
-pub const CONFLICT_RUNNER: &str = "0.1.14";
+pub const CONFLICT_RUNNER: &str = "0.1.17";
 
 impl RoundKind {
     pub fn as_str(self) -> &'static str {
