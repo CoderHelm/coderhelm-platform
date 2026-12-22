@@ -363,7 +363,9 @@ pub async fn read(
         projects.to_vec(),
         sprint.map(str::to_string),
     );
-    let task = tokio::spawn(async move {
+    // The first read goes on behind the answer when it takes longer than
+    // the wait, inside the request (`behind`).
+    let task = crate::behind::start_for(async move {
         refresh_now(&st, &team_s, &app_s, &projects_s, sprint_s.as_deref()).await
     });
     match tokio::time::timeout(COLD_WAIT, task).await {

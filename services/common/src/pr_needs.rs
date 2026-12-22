@@ -1224,6 +1224,7 @@ fn from_standing(f: &Facts, own: &Own, s: Standing) -> Needs {
         "closed" => (State::Closed, vec![], None),
         "building_plan" | "reviewing" | "fixing_review" => (State::CoderHelmWorking, ch(), None),
         "conflict" => (State::Conflicts, ch(), None),
+        "conflict_refused" => (State::Conflicts, people(), None),
         "checks_failing" => (State::ChecksFailing, ch(), None),
         "review_changes_requested" => (State::ChangesRequested, ch(), None),
         "checks_running" => (State::ChecksRunning, vec![CI.to_string()], None),

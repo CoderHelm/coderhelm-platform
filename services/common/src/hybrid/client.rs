@@ -189,6 +189,18 @@ fn unsigned_error(status: u16, refused: CallError) -> CallError {
 }
 
 /// A signed request to the hosted platform. `path` starts with `/hybrid/`.
+/// How long one call to CoderHelm's servers may take.
+pub const CALL_TIMEOUT_SECS: i64 = 8;
+
+/// Whether a call that started at `started` and ended at `ended` (epoch
+/// seconds, the wall clock) outlived a frozen instance: far longer than any
+/// call can take. A Lambda frozen after its answer went out thaws on its
+/// next invocation with every call it left in flight failing (a timeout, a
+/// signature now too old); none of that says anything about the broker.
+pub fn thawed(started: i64, ended: i64) -> bool {
+    ended - started > 3 * CALL_TIMEOUT_SECS
+}
+
 pub async fn call(
     http: &reqwest::Client,
     creds: &Credentials,
@@ -206,7 +218,7 @@ pub async fn call(
     let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
     let mut req = http
         .request(m, &url)
-        .timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(CALL_TIMEOUT_SECS as u64))
         .header(sign::INSTALL_HEADER, &creds.install_id)
         .header(sign::TIMESTAMP_HEADER, ts.to_string())
         .header(sign::SIGNATURE_HEADER, sig)
@@ -486,7 +498,12 @@ pub async fn github_token(
         Some(&serde_json::json!({ "installation_id": installation_id })),
     )
     .await;
-    take_answer(installation_id, answer, now)
+    take_answer(
+        installation_id,
+        answer,
+        now,
+        thawed(now, chrono::Utc::now().timestamp()),
+    )
 }
 
 /// [`github_token`] at `now`, with the broker's part given: `ask` is called
@@ -502,10 +519,28 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<Value, CallError>>,
 {
+    github_token_timed(installation_id, now, || now, ask).await
+}
+
+/// [`github_token_with`], with the clock read again once the broker
+/// answered (`ended`): an answer that outlived a frozen instance
+/// ([`thawed`]) starts no wait.
+pub async fn github_token_timed<F, Fut, E>(
+    installation_id: u64,
+    now: i64,
+    ended: E,
+    ask: F,
+) -> Result<String, CallError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Value, CallError>>,
+    E: FnOnce() -> i64,
+{
     if let Some(known) = cached_or_held(installation_id, now) {
         return known;
     }
-    take_answer(installation_id, ask().await, now)
+    let answer = ask().await;
+    take_answer(installation_id, answer, now, thawed(now, ended()))
 }
 
 /// What is known without asking: the cached token while it serves, else the
@@ -524,11 +559,14 @@ fn cached_or_held(installation_id: u64, now: i64) -> Option<Result<String, CallE
 }
 
 /// Reads the broker's answer: a token is cached and ends any wait; a
-/// failure starts or extends the wait and carries when it ends.
+/// failure starts or extends the wait and carries when it ends. A failure
+/// of a call that outlived a frozen instance (`thawed`) starts none: the
+/// next call asks the broker again.
 fn take_answer(
     installation_id: u64,
     answer: Result<Value, CallError>,
     now: i64,
+    thawed: bool,
 ) -> Result<String, CallError> {
     let answer = answer.and_then(|v| {
         if v["token"].as_str().unwrap_or_default().is_empty() {
@@ -542,6 +580,14 @@ fn take_answer(
             Ok(v)
         }
     });
+    if let (Err(e), true) = (&answer, thawed) {
+        tracing::info!(
+            installation_id,
+            code = %e.code,
+            "hybrid: a token call outlived a frozen instance; the broker is asked again on the next call"
+        );
+        return Err(e.clone());
+    }
     let retry_at = note_token_answer(installation_id, answer.as_ref().map(|_| ()), now);
     let v = answer.map_err(|mut e| {
         e.retry_at = retry_at;
@@ -716,6 +762,45 @@ mod tests {
         // The cached token serves without an ask.
         assert_eq!(github_token_with(iid, 5_040, down).await.unwrap(), "t-1");
         assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    /// A call left in flight when the instance froze fails when it thaws,
+    /// long after it started: that starts no wait, so Chat and every other
+    /// caller get GitHub again on the very next call.
+    #[tokio::test]
+    async fn a_call_that_outlived_a_frozen_instance_starts_no_wait() {
+        let iid = 9_100_077;
+        assert!(!thawed(1_000, 1_000 + CALL_TIMEOUT_SECS));
+        assert!(!thawed(1_000, 1_000 + 3 * CALL_TIMEOUT_SECS));
+        assert!(thawed(1_000, 1_000 + 3 * CALL_TIMEOUT_SECS + 1));
+        let timed_out = || async {
+            Err::<Value, _>(CallError {
+                status: None,
+                code: UNREACHABLE.into(),
+                message: "CoderHelm's servers didn't answer: operation timed out".into(),
+                retry_at: None,
+            })
+        };
+        // Frozen for forty minutes between the ask and its failure.
+        let e = github_token_timed(iid, 10_000, || 12_400, timed_out)
+            .await
+            .unwrap_err();
+        assert_eq!(e.retry_at, None, "no wait was started");
+        assert!(token_backoff_at(iid, 10_001).is_none());
+        // A refusal read on a thawed instance (its signature now too old)
+        // starts none either.
+        let refused = || async { Err::<Value, _>(answer_error(401, &Value::Null)) };
+        github_token_timed(iid, 20_000, || 23_000, refused)
+            .await
+            .unwrap_err();
+        assert!(token_backoff_at(iid, 20_001).is_none());
+        // The same timeout inside the call's own time is an outage: waited.
+        let e = github_token_timed(iid, 30_000, || 30_008, timed_out)
+            .await
+            .unwrap_err();
+        assert_eq!(e.retry_at, Some(30_030));
+        assert!(token_backoff_at(iid, 30_001).is_some());
+        forget_token_backoff(iid);
     }
 
     /// One installation the broker can't serve is asked once, then again

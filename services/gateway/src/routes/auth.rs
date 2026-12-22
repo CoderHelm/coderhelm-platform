@@ -1114,8 +1114,10 @@ pub fn forgot_answer() -> Response {
 }
 
 /// Does `work` and answers [`forgot_answer`] no sooner than `floor` after `started`, whatever
-/// the work found or how long it took. Work still running at the floor carries on after the
-/// answer (dropping its handle doesn't stop it), so a slow send can't be timed either.
+/// the work found or how long it took. Work still running at the floor carries on behind the
+/// answer inside the request (`behind`): on Lambda a task left after the answer is frozen and
+/// its send lost, so a send slower than the floor is finished first, within the request's
+/// budget for work behind it.
 pub async fn answer_evenly<F>(
     started: tokio::time::Instant,
     floor: std::time::Duration,
@@ -1124,7 +1126,7 @@ pub async fn answer_evenly<F>(
 where
     F: std::future::Future<Output = Forgot> + Send + 'static,
 {
-    let task = tokio::spawn(async move {
+    let task = crate::behind::start_for(async move {
         let case = work.await;
         info!(
             outcome = case.key(),

@@ -7674,31 +7674,45 @@ pub async fn health(
     )
     .await
     {
+        // Crashed runs are marked timed out before the answer: nothing is
+        // left running once it is out (the process is frozen then).
+        let marks = items.iter().map(|item| {
+            let rid = item
+                .get("run_id")
+                .and_then(|v| v.as_s().ok())
+                .cloned()
+                .unwrap_or_default();
+            let (dynamo, table, tid) = (
+                state.dynamo.clone(),
+                state.config.runs_table_name.clone(),
+                claims.team_id.clone(),
+            );
+            async move {
+                // Only while still running (it may have finished since the
+                // read); the pass is the one the record names.
+                let failure = common::run_fail::RunFailure {
+                    cause: common::run_fail::Cause::Error(
+                        "Run timed out (worker process was terminated)",
+                    ),
+                    only_from: Some("running"),
+                    ..Default::default()
+                };
+                if let Err(e) =
+                    common::run_fail::fail_run(&dynamo, &table, &tid, &rid, &failure).await
+                {
+                    tracing::warn!(run_id = %rid, error = %e, "Could not mark a crashed run failed");
+                }
+            }
+        });
+        futures::future::join_all(marks).await;
         let crashed: Vec<Value> = items
             .iter()
             .map(|item| {
-                let run_id = item.get("run_id").and_then(|v| v.as_s().ok()).cloned().unwrap_or_default();
-                // Auto-mark crashed runs as timed_out
-                let dynamo = state.dynamo.clone();
-                let table = state.config.runs_table_name.clone();
-                let tid = claims.team_id.clone();
-                let rid = run_id.clone();
-                tokio::spawn(async move {
-                    // Only while still running (it may have finished since
-                    // the read); the pass is the one the record names.
-                    let failure = common::run_fail::RunFailure {
-                        cause: common::run_fail::Cause::Error(
-                            "Run timed out (worker process was terminated)",
-                        ),
-                        only_from: Some("running"),
-                        ..Default::default()
-                    };
-                    if let Err(e) =
-                        common::run_fail::fail_run(&dynamo, &table, &tid, &rid, &failure).await
-                    {
-                        tracing::warn!(run_id = %rid, error = %e, "Could not mark a crashed run failed");
-                    }
-                });
+                let run_id = item
+                    .get("run_id")
+                    .and_then(|v| v.as_s().ok())
+                    .cloned()
+                    .unwrap_or_default();
                 json!({
                     "run_id": &run_id,
                     "status": item.get("status").and_then(|v| v.as_s().ok()),

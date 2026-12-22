@@ -1849,11 +1849,19 @@ pub async fn overview_value(
                     key.clone(),
                     name.clone(),
                 );
-                tokio::spawn(async move {
-                    if let Ok(fresh) = build_answer(&state, &claims, &p).await {
-                        keep_answer(&state, &claims.team_id, key.clone(), name, &fresh).await;
+                // Renewed behind the answer, inside the request (`behind`);
+                // the claim goes back however it ends, finished or dropped.
+                struct Release(String);
+                impl Drop for Release {
+                    fn drop(&mut self) {
+                        kept_release(&self.0);
                     }
-                    kept_release(&key);
+                }
+                crate::behind::start(async move {
+                    let _release = Release(key.clone());
+                    if let Ok(fresh) = build_answer(&state, &claims, &p).await {
+                        keep_answer(&state, &claims.team_id, key, name, &fresh).await;
+                    }
                 });
             }
             let mut v = with_age(v, age);
