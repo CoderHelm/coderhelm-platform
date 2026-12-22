@@ -6464,45 +6464,83 @@ false,
 
             // A pull request for this ticket already open in any of the repos
             // (a person's, or an earlier run's): none is opened twice, unless
-            // a person said to open CoderHelm's own.
-            if msg.person_direction.is_none() {
-                for (repo_task, own) in plan_result.repo_tasks.iter().zip(&repo_branches) {
-                    let pair_heads = match msg.attempt.as_ref() {
-                        Some(_) => two_attempts_heads(
-                            &conventions,
-                            &tokens,
-                            &repo_task.name.to_lowercase(),
-                        ),
-                        None => Vec::new(),
-                    };
-                    if let Some(other) = open_pr_for_ticket(
-                        &github,
-                        &repo_task.owner,
-                        &repo_task.name,
-                        &msg.ticket_id,
-                        own,
-                        &pair_heads,
-                    )
-                    .await
-                    {
-                        let choice =
-                            open_pr_choice::decide(state, &provider, msg, &github, &other, usage)
-                                .await;
-                        if choice == open_pr_choice::Choice::Own {
-                            continue;
-                        }
-                        if !stop_for_open_pr(state, msg, &github, run_id, usage, start, &other)
-                            .await
-                        {
-                            continue;
-                        }
-                        close_memory(state, agent_memory.take()).await;
-                        return Ok(());
+            // a person said to open CoderHelm's own. A question about it
+            // holds that repository only: the rest of the plan is built, and
+            // the question is asked once nothing else is left.
+            let mut asked: Vec<AskedPr> = Vec::new();
+            let mut held_before: Option<Vec<String>> = None;
+            for (repo_task, branch) in plan_result.repo_tasks.iter().zip(&mut repo_branches) {
+                let pair_heads = match msg.attempt.as_ref() {
+                    Some(_) => {
+                        two_attempts_heads(&conventions, &tokens, &repo_task.name.to_lowercase())
                     }
+                    None => Vec::new(),
+                };
+                let Some(other) = open_pr_for_ticket(
+                    &github,
+                    &repo_task.owner,
+                    &repo_task.name,
+                    &msg.ticket_id,
+                    branch,
+                    &pair_heads,
+                )
+                .await
+                else {
+                    continue;
+                };
+                match open_pr_choice::decide(state, &provider, msg, &github, &other, usage).await {
+                    open_pr_choice::Choice::Own => continue,
+                    open_pr_choice::Choice::Existing if other.same_repo => {
+                        *branch = other.head.clone();
+                        add_progress_note(
+                            state,
+                            &msg.team_id,
+                            run_id,
+                            &format!(
+                                "Working on #{} in {}, as a person said.",
+                                other.number, other.repo
+                            ),
+                        )
+                        .await;
+                        continue;
+                    }
+                    _ if msg.person_direction.is_some() => continue,
+                    _ => {}
                 }
+                // An earlier step of this run judged it already.
+                if held_before.is_none() {
+                    held_before = Some(plan_continue::held(state, &msg.team_id, run_id).await);
+                }
+                let judged = if held_before.iter().flatten().any(|h| *h == other.key()) {
+                    None
+                } else {
+                    match judge_open_pr(state, msg, run_id, usage, &other).await {
+                        Some(j) => Some(j),
+                        None => continue,
+                    }
+                };
+                if let Some(part) =
+                    plan_repos.part_mut(&format!("{}/{}", repo_task.owner, repo_task.name))
+                {
+                    part.held = other.key();
+                }
+                asked.push(AskedPr { pr: other, judged });
             }
 
+            // The first error of a repository that didn't open its pull
+            // request: what the run says when none did.
+            let mut first_error: Option<Box<dyn std::error::Error + Send + Sync>> = None;
+            // An error that isn't about one repository: no other one is
+            // tried under it.
+            let mut whole_run: Option<Box<dyn std::error::Error + Send + Sync>> = None;
             for (repo_task, repo_branch) in plan_result.repo_tasks.iter().zip(repo_branches) {
+                let full = format!("{}/{}", repo_task.owner, repo_task.name);
+                if plan_repos
+                    .part_mut(&full)
+                    .is_some_and(|p| !p.held.is_empty())
+                {
+                    continue;
+                }
                 // Each repository's coder starts with a step's full time, as
                 // the single-repository coder does: planning (or the
                 // repositories before this one) can use most of a step, and
@@ -6526,7 +6564,6 @@ false,
                 }
                 // A pull request in a repository other than the ticket's asks
                 // the team's agent permissions first.
-                let full = format!("{}/{}", repo_task.owner, repo_task.name);
                 let own =
                     full.eq_ignore_ascii_case(&format!("{}/{}", msg.repo_owner, msg.repo_name));
                 if !own && !approved_repos.contains(&full.to_ascii_lowercase()) {
@@ -6628,6 +6665,15 @@ false,
                 }
                 match piped {
                     Ok(pr) => pr_results.push(pr),
+                    // GitHub or CoderHelm's servers not answering, a model
+                    // that is down, the token limit, a stop: every other
+                    // repository would meet it too. It goes to the run's one
+                    // error path as it is, which waits for it and goes on.
+                    Err(e) if stops_every_repository(&*e, msg.installation_id) => {
+                        info!(run_id, repo = %full, error = %e, "The run stops on this error in every repository");
+                        whole_run = Some(e);
+                        break;
+                    }
                     Err(e) => {
                         warn!(
                             run_id,
@@ -6642,6 +6688,7 @@ false,
                             &format!("Failed for {}/{}: {}", repo_task.owner, repo_task.name, e),
                         )
                         .await;
+                        first_error.get_or_insert(e);
                     }
                 }
             }
@@ -6649,7 +6696,7 @@ false,
             // A repository that didn't open its pull request (its plan check
             // said unfinished, its step ran out, an error) is still owed:
             // never "a failed repository" the run finishes without.
-            let plan_repos = plan_repos.with_prs(
+            let mut plan_repos = plan_repos.with_prs(
                 pr_results
                     .iter()
                     .map(|p| (format!("{}/{}", p.repo.0, p.repo.1), p.pr_number))
@@ -6658,6 +6705,11 @@ false,
                     .map(|(r, n)| (r.as_str(), *n)),
             );
             plan_continue::record(state, &msg.team_id, run_id, &plan_repos).await;
+            if let Some(e) = whole_run {
+                close_memory(state, agent_memory.take()).await;
+                return Err(e);
+            }
+            let mut no_step = String::new();
             if let common::plan_repos::Next::Build(owed) = plan_repos.next() {
                 let handoff = send_next_step(
                     state,
@@ -6680,11 +6732,73 @@ false,
                 // while it owes them (`run_ending::PLAN_GATE`); the plan
                 // sweep starts it again (`plan_continue::sweep`).
                 warn!(run_id, owed = ?owed, "The plan still owes repositories and no step could be queued");
+                if let Handoff::Stopped(why) = handoff {
+                    no_step = why;
+                }
+            }
+
+            // Everything that waits for nobody is built: now the question.
+            // The pull requests opened stay as they are, and the answer
+            // starts the run that finds them by their branches.
+            if plan_repos.owed().is_empty() {
+                if let Some(q) = asked.first() {
+                    if !pr_results.is_empty() {
+                        let opened: Vec<String> = pr_results
+                            .iter()
+                            .map(|p| format!("#{} in {}/{}", p.pr_number, p.repo.0, p.repo.1))
+                            .collect();
+                        add_progress_note(
+                            state,
+                            &msg.team_id,
+                            run_id,
+                            &format!(
+                                "The rest of the plan is built: {}. One question is left, about {}.",
+                                opened.join(" and "),
+                                q.pr.repo
+                            ),
+                        )
+                        .await;
+                    }
+                    let again = match &q.judged {
+                        Some(_) => None,
+                        None => judge_open_pr(state, msg, run_id, usage, &q.pr).await,
+                    };
+                    let judged = q.judged.as_ref().or(again.as_ref());
+                    match judged {
+                        Some(j) => {
+                            ask_about_open_pr(state, msg, &github, run_id, usage, start, &q.pr, j)
+                                .await;
+                            close_memory(state, agent_memory.take()).await;
+                            return Ok(());
+                        }
+                        // Judged again, it needs no answer: that repository
+                        // is the next step's to build.
+                        None => {
+                            if let Some(part) = plan_repos.part_mut(&q.pr.repo) {
+                                part.held.clear();
+                            }
+                            plan_continue::record(state, &msg.team_id, run_id, &plan_repos).await;
+                            let handoff = send_next_step(
+                                state,
+                                msg,
+                                run_id,
+                                &format!("The next step builds the plan's part in {}", q.pr.repo),
+                                run_guard::NextStep::Work,
+                                steps::STEP_DELAY_SECS,
+                            )
+                            .await;
+                            if handoff.continued() {
+                                close_memory(state, agent_memory.take()).await;
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
             }
 
             if pr_results.is_empty() {
                 close_memory(state, agent_memory.take()).await;
-                return Err("Multi-repo pipeline produced no PRs".into());
+                return Err(no_pull_request_error(first_error, &no_step, &plan_repos));
             }
 
             // Each PR names its siblings, which part of the plan it is
@@ -9181,6 +9295,68 @@ pub(crate) fn keeps_repo_branch(
     branch_there: bool,
 ) -> bool {
     same_run && own_pass.is_some_and(|p| !p.is_empty()) && branch_there
+}
+
+/// Whether an error one repository's work met stops the run in all of them:
+/// GitHub, CoderHelm's servers or the model not answering, the team's token
+/// limit, or a stop. A repository's own verdict (its tasks aren't done, its
+/// step's turns are used) never does, whatever words its tasks carry. Such
+/// errors were once kept as a repository's failure and counted as steps
+/// without progress, until the run guard ended the run.
+pub(crate) fn stops_every_repository(
+    e: &(dyn std::error::Error + Send + Sync + 'static),
+    installation_id: u64,
+) -> bool {
+    use common::run_recovery::Kind;
+    let err: &(dyn std::error::Error + 'static) = e;
+    if e.downcast_ref::<common::agent_policy::AgentStopped>()
+        .is_some()
+        || e.downcast_ref::<run_guard::LoopStopped>().is_some()
+        || e.to_string().contains("cancelled by user")
+        || common::local_runs::move_run::is_moved(&e.to_string())
+        || common::model_retry::is_transient_model_error(err)
+        || recover::unreachable(err, installation_id, chrono::Utc::now().timestamp()).is_some()
+        || github_pause_of(e, installation_id).is_some()
+    {
+        return true;
+    }
+    let text = common::run_fail::error_text(err);
+    if is_budget_exhausted(&text)
+        || text.contains("Stopped before opening a pull request")
+        || text.contains("Stopped without a pull request")
+        || text.contains("No files modified in")
+    {
+        return false;
+    }
+    matches!(
+        common::run_recovery::classify(&text).kind,
+        Kind::Transient | Kind::TokenLimit
+    )
+}
+
+/// Why no repository of the plan has its pull request: the token limit that
+/// kept the next step back, else the first repository's own error, else why
+/// no step could follow. Never a line that hides the cause: the recovery
+/// path reads it.
+pub(crate) fn no_pull_request_error(
+    first: Option<Box<dyn std::error::Error + Send + Sync>>,
+    no_step: &str,
+    plan: &common::plan_repos::PlanRepos,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    use common::run_recovery::{classify, Kind};
+    if !no_step.is_empty() && classify(no_step).kind == Kind::TokenLimit {
+        return no_step.into();
+    }
+    if let Some(e) = first {
+        return e;
+    }
+    if !no_step.is_empty() {
+        return no_step.into();
+    }
+    match plan.next() {
+        common::plan_repos::Next::Person(p) => p.line().into(),
+        _ => "No repository of the plan has a pull request".into(),
+    }
 }
 
 /// A repository a multi-repository plan names with no file to change.
@@ -13410,6 +13586,31 @@ async fn stop_for_open_pr(
     start: &std::time::Instant,
     pr: &open_pr_choice::OtherPr,
 ) -> bool {
+    let Some(judged) = judge_open_pr(state, msg, run_id, usage, pr).await else {
+        return false;
+    };
+    ask_about_open_pr(state, msg, github, run_id, usage, start, pr, &judged).await;
+    true
+}
+
+/// A pull request someone else has open in one of the plan's repositories,
+/// that a person hasn't said what to do about.
+struct AskedPr {
+    pr: open_pr_choice::OtherPr,
+    /// The stop judge's decision to ask; `None` when an earlier step of the
+    /// run made it.
+    judged: Option<stop_judge::Judged>,
+}
+
+/// Whether the pull request `pr` is a question for a person: the stop
+/// judge's decision, or `None` when CoderHelm opens its own beside it.
+async fn judge_open_pr(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    usage: &mut TokenUsage,
+    pr: &open_pr_choice::OtherPr,
+) -> Option<stop_judge::Judged> {
     let note = open_pr_choice::notice_text(&msg.ticket_id, pr);
     info!(
         run_id,
@@ -13451,9 +13652,27 @@ async fn stop_for_open_pr(
             ),
         )
         .await;
-        return false;
+        return None;
     }
-    let question = stop_judge::questions_for(&judged, std::slice::from_ref(&question))
+    Some(judged)
+}
+
+/// Asks about `pr` on the ticket and the run page, and leaves the run
+/// waiting for the answer.
+#[allow(clippy::too_many_arguments)]
+async fn ask_about_open_pr(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    github: &GitHubClient,
+    run_id: &str,
+    usage: &mut TokenUsage,
+    start: &std::time::Instant,
+    pr: &open_pr_choice::OtherPr,
+    judged: &stop_judge::Judged,
+) {
+    let note = open_pr_choice::notice_text(&msg.ticket_id, pr);
+    let question = open_pr_choice::notice_question(pr);
+    let question = stop_judge::questions_for(judged, std::slice::from_ref(&question))
         .into_iter()
         .next()
         .unwrap_or(question);
@@ -13467,7 +13686,7 @@ async fn stop_for_open_pr(
         &note,
         "A pull request is already open",
         &pr.key(),
-        &judged,
+        judged,
     )
     .await;
     let wait = wait_on_ticket(msg, std::slice::from_ref(&question), &note);
@@ -13479,11 +13698,10 @@ async fn stop_for_open_pr(
         start,
         &[],
         &wait,
-        &judged,
+        judged,
         supervisor::HumanOnly::HeldByAnother,
     )
     .await;
-    true
 }
 
 /// Posts a run's questions on the ticket it came from (`github_body` on a
