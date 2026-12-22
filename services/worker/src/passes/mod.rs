@@ -6426,24 +6426,9 @@ false,
             // branch of the PR already open there for this ticket.
             let mut repo_branches: Vec<String> = Vec::new();
             for repo_task in &plan_result.repo_tasks {
-                // The branch this run already works on there, whoever its
-                // commits name: what the person's machine wrote is theirs by
-                // author, and the run's own work all the same.
-                let worked_on = if msg.same_run() {
-                    load_repo_checkpoint(
-                        state,
-                        &msg.team_id,
-                        run_id,
-                        &repo_task.owner,
-                        &repo_task.name,
-                    )
-                    .await
-                    .map(|(_, b, _)| b)
-                    .filter(|b| !b.is_empty())
-                } else {
-                    None
-                };
-                if let Some(b) = worked_on {
+                if let Some(b) =
+                    repo_branch_of_run(state, msg, run_id, &repo_task.owner, &repo_task.name).await
+                {
                     repo_branches.push(b);
                     continue;
                 }
@@ -15377,6 +15362,25 @@ pub(crate) async fn load_repo_checkpoint(
     repo: &str,
 ) -> Option<(String, String, u8)> {
     load_checkpoint_at(state, team_id, &repo_checkpoint_key(run_id, owner, repo)).await
+}
+
+/// The branch this run already works on in one of its repositories, whoever
+/// its commits name: what the person's machine wrote is theirs by author,
+/// and the run's own work all the same. `None` in a run's first step there.
+pub(crate) async fn repo_branch_of_run(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    owner: &str,
+    repo: &str,
+) -> Option<String> {
+    if !msg.same_run() {
+        return None;
+    }
+    load_repo_checkpoint(state, &msg.team_id, run_id, owner, repo)
+        .await
+        .map(|(_, branch, _)| branch)
+        .filter(|b| !b.is_empty())
 }
 
 /// The run's checkpoint goes back to its plan (recovery): the next step
