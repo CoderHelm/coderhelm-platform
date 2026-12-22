@@ -808,6 +808,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "active",
+            "in": "query",
+            "description": "`1`: the person typed something since the last time.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -1036,6 +1045,15 @@
           {
             "name": "after",
             "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "active",
+            "in": "query",
+            "description": "`1`: the person typed something since the last time.",
             "required": false,
             "schema": {
               "type": "string"

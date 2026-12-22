@@ -30,6 +30,7 @@ pub mod lease;
 pub mod links;
 pub mod move_run;
 pub mod notify;
+pub mod place;
 pub mod proposals;
 pub mod push;
 pub mod repro;
