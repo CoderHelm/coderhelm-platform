@@ -1320,7 +1320,7 @@ impl GitHubClient {
     /// CODEOWNERS, a git hook) is refused, and a secret on a line the write
     /// adds stops it. Only a file with a hit is read again, to keep lines
     /// already on the branch out of it.
-    async fn check_outgoing(
+    pub(super) async fn check_outgoing(
         &self,
         owner: &str,
         repo: &str,

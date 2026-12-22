@@ -1447,6 +1447,20 @@ async fn handle_issue_comment(
         return Ok(StatusCode::OK);
     }
 
+    // One it handed over with a question: the words are the answer.
+    if payload["issue"]["pull_request"].is_object() {
+        if let Some(said) = ask
+            .as_ref()
+            .filter(|a| !a.rereview && !a.bare)
+            .and_then(|a| a.question.as_deref())
+        {
+            if super::pr_care::on_answer(state, team_id, installation_id, payload, said).await {
+                see_comment(state, installation_id, payload).await;
+                return Ok(StatusCode::OK);
+            }
+        }
+    }
+
     // On a pull request CoderHelm keeps ready, what a person says to it is
     // work for the round that is on it (`pr_care::on_webhook` asks for the
     // next look), never answered a second time here.

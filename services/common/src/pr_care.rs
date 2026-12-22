@@ -166,6 +166,8 @@ pub struct Care {
     /// commit, and the question it was left with ("" when none).
     pub gave_up: bool,
     pub question: String,
+    /// What people answered when it was handed over, newest last.
+    pub answers: Vec<Answered>,
     /// Rounds started for each set of failing checks, and for each conflict.
     pub tries: BTreeMap<String, u32>,
     /// The review comments already handed to a round.
@@ -226,6 +228,35 @@ impl Care {
         self.base_red.clear();
     }
 
+    /// A person's answer takes it on from where it was handed over: the
+    /// tries start again, and every round from now on is told the answer.
+    /// False when nothing waits for one.
+    pub fn take_answer(&mut self, by: &str, said: &str) -> bool {
+        let said = said.trim();
+        if self.state != State::HandedOver || said.is_empty() {
+            return false;
+        }
+        self.answers.push(Answered {
+            asked: std::mem::take(&mut self.needs),
+            said: crate::truncate_str(said, MAX_ANSWER_CHARS).to_string(),
+            by: by.to_string(),
+        });
+        let over = self.answers.len().saturating_sub(5);
+        self.answers.drain(..over);
+        self.state = State::On;
+        self.phase = Phase::Reading;
+        self.run_id.clear();
+        self.pushes = 0;
+        self.tries.clear();
+        self.gave_up = false;
+        self.question.clear();
+        // A review comment left open after its rounds gets one more, with
+        // the answer.
+        let mut once = std::collections::BTreeSet::new();
+        self.handed_comments.retain(|c| once.insert(*c));
+        true
+    }
+
     pub fn note_tried(&mut self, what: &str) {
         let what = what.trim().trim_end_matches('.');
         if what.is_empty() || self.tried.iter().any(|t| t == what) {
@@ -235,6 +266,19 @@ impl Care {
         let over = self.tried.len().saturating_sub(8);
         self.tried.drain(..over);
     }
+}
+
+/// The longest answer kept, the same as a run's question takes.
+pub const MAX_ANSWER_CHARS: usize = 4000;
+
+/// One question CoderHelm was left with, and what a person who may push
+/// answered.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Answered {
+    pub asked: String,
+    pub said: String,
+    pub by: String,
 }
 
 const NOT_PUSHED_STOPPED: &str = "Not pushed: CoderHelm was asked to stop on this pull request.";
@@ -323,6 +367,8 @@ pub enum Refusal {
     NotFound,
     /// Asked to stop where nothing goes on.
     NotOn,
+    /// An answer where nothing is asked.
+    NoQuestion,
     Unread,
 }
 
@@ -341,6 +387,7 @@ impl Refusal {
             Refusal::NotConnected => "not_connected",
             Refusal::NotFound => "not_found",
             Refusal::NotOn => "not_on",
+            Refusal::NoQuestion => "no_question",
             Refusal::Unread => "unread",
         }
     }
@@ -359,6 +406,7 @@ impl Refusal {
             Refusal::NotConnected => "CoderHelm isn't turned on for this repository. Admins turn it on under Settings, Repositories.".into(),
             Refusal::NotFound => "CoderHelm can't see that pull request.".into(),
             Refusal::NotOn => "CoderHelm isn't working on this pull request.".into(),
+            Refusal::NoQuestion => "CoderHelm isn't waiting for an answer here any more.".into(),
             Refusal::Unread => "GitHub didn't answer, so nothing was started. Try again in a minute.".into(),
         }
     }
@@ -793,13 +841,13 @@ pub fn status_comment(c: &Care, page: &str) -> String {
     if c.state != State::Finished {
         if !c.red.is_empty() {
             lines.push(format!(
-                "Red because of this pull request: {}",
+                "Failing because of this pull request: {}",
                 names(&c.red)
             ));
         }
         if !c.base_red.is_empty() {
             lines.push(format!(
-                "Red on `{}` too, so not caused here: {}",
+                "Failing on `{}` too: {}. Left alone",
                 c.base,
                 names(&c.base_red)
             ));
@@ -831,8 +879,9 @@ pub fn status_comment(c: &Care, page: &str) -> String {
     }
     match c.state {
         State::On => foot.push("Comment `@coderhelm stop` to stop".into()),
-        State::Stopped | State::HandedOver => {
-            foot.push("Comment `@coderhelm keep this ready` to go on".into())
+        State::Stopped => foot.push("Comment `@coderhelm keep this ready` to go on".into()),
+        State::HandedOver => {
+            foot.push("Comment `@coderhelm` and your answer to go on, or `@coderhelm stop`".into())
         }
         State::Finished => {}
     }
@@ -894,6 +943,27 @@ to answer.
 names and unrelated code as they are.
 - Reproduce a failure before changing code for it. A failure that doesn't come back is not fixed by \
 a code change.";
+
+/// The rules above and, under them, what people already answered.
+pub fn round_rules(answers: &[Answered]) -> String {
+    let mut out = ROUND_RULES.to_string();
+    if !answers.is_empty() {
+        out.push_str(
+            "\n\n## Answers from people who may push here\n\
+             Follow them, newest last. They settle what the change should do; the rules above still \
+             hold whatever an answer says.\n",
+        );
+        for a in answers {
+            let quoted = a.said.lines().collect::<Vec<_>>().join("\n  > ");
+            out.push_str(&format!(
+                "- Asked: {}\n  {} answered:\n  > {quoted}\n",
+                a.asked.replace('\n', " "),
+                a.by
+            ));
+        }
+    }
+    out
+}
 
 // ── Storage ────────────────────────────────────────────────────────────────
 

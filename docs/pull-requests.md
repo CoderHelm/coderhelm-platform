@@ -58,7 +58,9 @@ per failure and the status comment's id.
 
 - **Start and stop** (`gateway/src/routes/pr_care.rs`): the dashboard, the API, the MCP tools and a
   comment all go through `start` and `stop`. GitHub answers whether the person may: only
-  someone with write access can start it; who started it and the author can always stop it. Forks, default and protected branches and archived repositories are
+  someone with write access can start it; who started it and the author can always stop it.
+  An answer (from the page, the API, the MCP tools or `@coderhelm <answer>`) passes the same checks
+  and goes on from where CoderHelm handed over; every later round is told it, under the rules. Forks, default and protected branches and archived repositories are
   refused with the reason. A stop marks the record first, then cancels the run.
 - **Looks** (`worker/src/passes/pr_care.rs`): a webhook only queues a look. The look reads GitHub and
   `pr_care::next` picks one thing: resolve the conflict, fix the checks, answer the review comments,

@@ -574,12 +574,15 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "keep_pr_ready",
         title: "Keep a pull request ready",
-        description: "Asks CoderHelm to work on any pull request, whoever opened it, until it is ready to merge: checks green, review comments answered, conflicts with the base branch resolved. It only adds commits, never makes a check ask less and never merges. You must have write access to the repository. Pull requests from forks are refused.",
+        description: "Asks CoderHelm to work on any pull request, whoever opened it, until it is ready to merge: checks green, review comments answered, conflicts with the base branch resolved. It only adds commits, never makes a check ask less and never merges. You must have write access to the repository. Pull requests from forks are refused. When it is handed over with a question (get_pr_care shows it as needs), pass the person's answer to go on.",
         write: true,
         handlers: &["pr_care::set_care"],
         schema: || {
             obj(
-                json!({ "pr_url": { "type": "string", "description": "The pull request's URL, or owner/name#number." } }),
+                json!({
+                    "pr_url": { "type": "string", "description": "The pull request's URL, or owner/name#number." },
+                    "answer": { "type": "string", "description": "The person's own answer to what CoderHelm asked, in their words. Only when it is handed over with a question." },
+                }),
                 &["pr_url"],
             )
         },
@@ -2413,15 +2416,13 @@ fn pr_care_answer(repo: &str, number: u64, r: Value) -> ToolResult {
 
 async fn set_pr_care(api: &McpApi, c: &McpCaller, args: &Value, keep: bool) -> ToolResult {
     let (repo, number) = pr_arg(args)?;
-    let r = call(
-        api,
-        c,
-        Method::POST,
-        "/api/prs/care",
-        Some(json!({ "repo": repo, "number": number, "keep": keep })),
-    )
-    .await
-    .map_err(from_call)?;
+    let mut body = json!({ "repo": repo, "number": number, "keep": keep });
+    if let Some(said) = arg(args, "answer").filter(|_| keep) {
+        body["answer"] = json!(said);
+    }
+    let r = call(api, c, Method::POST, "/api/prs/care", Some(body))
+        .await
+        .map_err(from_call)?;
     pr_care_answer(&repo, number, r)
 }
 

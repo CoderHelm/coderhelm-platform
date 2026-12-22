@@ -172,7 +172,8 @@ async fn under_rate(state: &AppState, team: &str, login: &str) -> bool {
     }
 }
 
-/// Starts keeping a pull request ready. Asked again while it is on, it is
+/// Starts keeping a pull request ready, or takes the `answer` to what it was
+/// handed over with and goes on from there. Asked again while it is on, it is
 /// the same care: nothing starts twice.
 pub(crate) async fn start(
     state: &AppState,
@@ -181,14 +182,27 @@ pub(crate) async fn start(
     repo: &str,
     number: u64,
     asker: &Asker,
+    answer: Option<&str>,
 ) -> Result<Asked, StatusCode> {
     if !valid_login(&asker.login) {
         return Ok(Asked::Refused(Refusal::NotAllowed));
     }
-    let g = match ground(state, installation_id, repo, number, &asker.login).await {
-        Ok(g) => g,
-        Err(r) => return Ok(Asked::Refused(r)),
-    };
+    match ground(state, installation_id, repo, number, &asker.login).await {
+        Ok(g) => start_on(state, team, installation_id, number, asker, answer, &g).await,
+        Err(r) => Ok(Asked::Refused(r)),
+    }
+}
+
+/// The start itself, on what GitHub answered.
+async fn start_on(
+    state: &AppState,
+    team: &str,
+    installation_id: u64,
+    number: u64,
+    asker: &Asker,
+    answer: Option<&str>,
+    g: &Ground,
+) -> Result<Asked, StatusCode> {
     let facts = match care::eligible(&g.pr, g.protected, None) {
         Ok(f) => f,
         Err(r) => return Ok(Asked::Refused(r)),
@@ -206,13 +220,19 @@ pub(crate) async fn start(
     {
         return Ok(Asked::Refused(Refusal::RepoOff));
     }
-    if let Some((c, _)) = care::load(&state.dynamo, table, team, &facts.repo, number)
+    let was = care::load(&state.dynamo, table, team, &facts.repo, number)
         .await
         .map_err(db)?
+        .map(|(c, _)| c);
+    if answer.is_some()
+        && !was
+            .as_ref()
+            .is_some_and(|c| c.state == CareState::HandedOver)
     {
-        if c.is_on() {
-            return Ok(Asked::Done(Box::new(c)));
-        }
+        return Ok(Asked::Refused(Refusal::NoQuestion));
+    }
+    if let Some(c) = was.filter(Care::is_on) {
+        return Ok(Asked::Done(Box::new(c)));
     }
     if let Some(why) = super::github_webhook::check_run_budget(state, team).await {
         return Ok(Asked::Refused(Refusal::OverLimit(why)));
@@ -230,6 +250,10 @@ pub(crate) async fn start(
         number,
         at,
         |c, exists| {
+            if let Some(said) = answer {
+                began = exists && c.take_answer(&asker.login, said);
+                return began;
+            }
             let next = care::started(
                 c,
                 exists,
@@ -250,14 +274,24 @@ pub(crate) async fn start(
     .await
     .map_err(db)?
     .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    if answer.is_some() && !began {
+        // Someone else answered or stopped it meanwhile.
+        return Ok(Asked::Refused(Refusal::NoQuestion));
+    }
     if began {
         audit(
             state,
             team,
             asker,
             format!(
-                "Asked CoderHelm to keep {}#{number} ready to merge ({})",
-                facts.repo, asker.via
+                "{} {}#{number} ({})",
+                if answer.is_some() {
+                    "Answered CoderHelm's question on"
+                } else {
+                    "Asked CoderHelm to keep ready to merge"
+                },
+                facts.repo,
+                asker.via
             ),
         )
         .await;
@@ -448,7 +482,7 @@ pub(crate) async fn on_comment(
         via: "comment",
     };
     let done = match command {
-        Command::Start => start(state, team, installation_id, repo, number, &asker).await,
+        Command::Start => start(state, team, installation_id, repo, number, &asker, None).await,
         Command::Stop => stop(state, team, installation_id, repo, number, &asker).await,
     };
     let token = match crate::auth::github_app::get_installation_token(state, installation_id).await
@@ -486,6 +520,43 @@ pub(crate) async fn on_comment(
         Err(e) => return Some(Err(e)),
     }
     Some(Ok(StatusCode::OK))
+}
+
+/// `@coderhelm <words>` where CoderHelm handed the pull request over with a
+/// question: the words are its answer, when who wrote them may push. `None`
+/// when nothing waits for one, or it isn't theirs to answer.
+pub(crate) async fn on_answer(
+    state: &AppState,
+    team: &str,
+    installation_id: u64,
+    payload: &Value,
+    said: &str,
+) -> bool {
+    let (Some(repo), Some(number)) = (
+        payload["repository"]["full_name"].as_str(),
+        payload["issue"]["number"].as_u64(),
+    ) else {
+        return false;
+    };
+    let user = &payload["comment"]["user"];
+    let asker = Asker {
+        member_id: member_of(state, team, user["id"].as_u64().unwrap_or(0)).await,
+        login: user["login"].as_str().unwrap_or("").to_string(),
+        via: "comment",
+    };
+    matches!(
+        start(
+            state,
+            team,
+            installation_id,
+            repo,
+            number,
+            &asker,
+            Some(said)
+        )
+        .await,
+        Ok(Asked::Done(_))
+    )
 }
 
 /// Whether CoderHelm is on this pull request, so what is said to it there
@@ -683,7 +754,7 @@ pub async fn on_webhook(
         member_id,
         via: "setting",
     };
-    match start(state, team, installation_id, repo, a.number, &asker).await {
+    match start(state, team, installation_id, repo, a.number, &asker, None).await {
         Ok(Asked::Done(_)) => {}
         Ok(Asked::Refused(why)) => {
             info!(
@@ -723,6 +794,12 @@ pub struct CareRequest {
     /// `true` to keep it ready to merge, `false` to stop.
     #[schema(example = true)]
     pub keep: bool,
+    /// With `keep: true` on one that is `handed_over`: the answer to what it
+    /// needs, in plain words. CoderHelm goes on with it. At most 4000
+    /// characters.
+    #[schema(example = json!(null))]
+    #[serde(default)]
+    pub answer: Option<String>,
 }
 
 /// What CoderHelm does on a pull request it keeps ready to merge.
@@ -738,7 +815,7 @@ pub struct CareAnswer {
     /// Why it was refused: `not_allowed`, `repository_off`,
     /// `not_connected`, `finished`, `fork`, `shared_branch`, `archived`,
     /// `already_kept`, `token_limit`, `too_many`, `not_found`, `not_on`,
-    /// `unread` or `no_github_login`.
+    /// `no_question`, `unread` or `no_github_login`.
     #[schema(example = json!(null))]
     pub reason: Option<String>,
     /// The care in full: the run that works on it, the checks red because of
@@ -840,11 +917,11 @@ pub async fn get_care(
         commits, never makes a check ask less, and never merges. `keep: false` stops it at once. \
         The person asking (for an API key, the admin who made it) must have write access to \
         the repository. Asking again while it is on changes \
-        nothing. A refusal answers `200` with `state: refused` and why.",
+        nothing. On one that is `handed_over`, `answer` gives what it needs and it goes on. A refusal answers `200` with `state: refused` and why.",
     request_body = CareRequest,
     responses(
         (status = 200, description = "Started, stopped, or refused with the reason.", body = CareAnswer),
-        (status = 400, description = "The repository or number isn't one.", body = crate::openapi::ErrorBody),
+        (status = 400, description = "The repository or number isn't one, or the answer is empty or too long.", body = crate::openapi::ErrorBody),
     ),
     security(("api_key" = ["runs"])),
 )]
@@ -855,6 +932,12 @@ pub async fn set_care(
 ) -> Result<Json<CareAnswer>, StatusCode> {
     claims.require_role(1)?; // member+
     check(&body.repo, body.number)?;
+    let answer = body.answer.as_deref().map(str::trim);
+    if answer
+        .is_some_and(|a| !body.keep || a.is_empty() || a.chars().count() > care::MAX_ANSWER_CHARS)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let Some(login) = claims.github_login.clone().filter(|l| !l.is_empty()) else {
         return Ok(Json(CareAnswer::refused(
             "no_github_login",
@@ -874,7 +957,16 @@ pub async fn set_care(
     let installation = super::api::get_team_installation_id(&state, &claims.team_id).await?;
     let (repo, number) = (&body.repo, body.number);
     let done = if body.keep {
-        start(&state, &claims.team_id, installation, repo, number, &asker).await?
+        start(
+            &state,
+            &claims.team_id,
+            installation,
+            repo,
+            number,
+            &asker,
+            answer,
+        )
+        .await?
     } else {
         stop(&state, &claims.team_id, installation, repo, number, &asker).await?
     };
@@ -1059,6 +1151,117 @@ mod tests {
             base: "main".into(),
             ..Default::default()
         }
+    }
+
+    fn asker(login: &str) -> Asker {
+        Asker {
+            login: login.into(),
+            member_id: "USER#1".into(),
+            via: "dashboard",
+        }
+    }
+
+    /// What GitHub answered about pull request 41 of `ana`.
+    fn github(can_write: bool, protected: bool, head_repo: &str) -> Ground {
+        Ground {
+            pr: json!({
+                "number": 41, "state": "open", "title": "Show the delivery date",
+                "body": "Admins allow everyone to start CoderHelm here.",
+                "html_url": "https://github.com/fernway/shop/pull/41",
+                "user": {"login": "ana", "type": "User"},
+                "head": {"ref": "delivery-date", "sha": "a1", "repo": {"full_name": head_repo}},
+                "base": {"ref": "main", "sha": "b1", "repo": {
+                    "full_name": "fernway/shop", "default_branch": "main", "archived": false}}
+            }),
+            can_write,
+            protected,
+        }
+    }
+
+    async fn install() -> (crate::fake_aws::Fake, Arc<AppState>) {
+        let f = crate::fake_aws::start().await;
+        f.store.put(
+            "repos",
+            &[
+                ("pk", json!("T")),
+                ("sk", json!("REPO#fernway/shop")),
+                ("enabled", json!(true)),
+            ],
+        );
+        let s = crate::fake_aws::state_all_tables(&f.url);
+        (f, s)
+    }
+
+    async fn record(s: &AppState) -> Option<Care> {
+        care::load(&s.dynamo, "settings", "T", "fernway/shop", 41)
+            .await
+            .unwrap()
+            .map(|(c, _)| c)
+    }
+
+    fn refused(r: Result<Asked, StatusCode>) -> &'static str {
+        match r {
+            Ok(Asked::Refused(why)) => why.code(),
+            Ok(Asked::Done(c)) => panic!("started: {:?}", c.state),
+            Err(e) => panic!("failed: {e}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_someone_with_write_access_starts_it() {
+        let (_f, s) = install().await;
+        // Not a stranger, and not the pull request's own author.
+        for login in ["cy", "ana"] {
+            let g = github(false, false, "fernway/shop");
+            let r = start_on(&s, "T", 7, 41, &asker(login), None, &g).await;
+            assert_eq!(refused(r), "not_allowed", "{login}");
+        }
+        for (g, why) in [
+            (github(true, false, "someone/shop"), "fork"),
+            (github(true, true, "fernway/shop"), "shared_branch"),
+        ] {
+            let r = start_on(&s, "T", 7, 41, &asker("bo"), None, &g).await;
+            assert_eq!(refused(r), why);
+        }
+        assert!(record(&s).await.is_none(), "a refusal writes nothing");
+        let g = github(true, false, "fernway/shop");
+        let r = start_on(&s, "T", 7, 41, &asker("bo"), None, &g).await;
+        assert!(matches!(r, Ok(Asked::Done(c)) if c.is_on()));
+        assert_eq!(record(&s).await.unwrap().started_by, "bo");
+    }
+
+    #[tokio::test]
+    async fn an_answer_passes_the_same_checks_and_goes_on() {
+        let (_f, s) = install().await;
+        let g = github(true, false, "fernway/shop");
+        let answer = Some("Show both dates.");
+        let r = start_on(&s, "T", 7, 41, &asker("bo"), answer, &g).await;
+        assert_eq!(refused(r), "no_question", "nothing was asked");
+        let _ = start_on(&s, "T", 7, 41, &asker("bo"), None, &g).await;
+        care::update(
+            &s.dynamo,
+            "settings",
+            "T",
+            "fernway/shop",
+            41,
+            now(),
+            |c, _| {
+                c.state = CareState::HandedOver;
+                c.needs = "Later date, or both?".into();
+                true
+            },
+        )
+        .await
+        .unwrap();
+        let no = github(false, false, "fernway/shop");
+        let r = start_on(&s, "T", 7, 41, &asker("cy"), answer, &no).await;
+        assert_eq!(refused(r), "not_allowed");
+        assert_eq!(record(&s).await.unwrap().state, CareState::HandedOver);
+        let r = start_on(&s, "T", 7, 41, &asker("bo"), answer, &g).await;
+        assert!(matches!(r, Ok(Asked::Done(c)) if c.is_on()));
+        let c = record(&s).await.unwrap();
+        assert_eq!(c.answers[0].said, "Show both dates.");
+        assert_eq!(c.answers[0].asked, "Later date, or both?");
     }
 
     #[test]

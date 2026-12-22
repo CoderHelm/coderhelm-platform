@@ -32,6 +32,8 @@ pub struct Kept {
     pub run_id: String,
     /// The pull request's title and what is red, for a plain commit message.
     pub red: Vec<String>,
+    /// What every round here is told (`pr_care::round_rules`).
+    pub rules: String,
     /// A person's words in the conversation wait for an answer: the round
     /// may post one reply there, beside the status comment.
     pub answers: AtomicBool,
@@ -72,6 +74,7 @@ impl Kept {
             branch: care.branch.clone(),
             run_id: care.run_id.clone(),
             red: care.red.clone(),
+            rules: pr_care::round_rules(&care.answers),
             answers: AtomicBool::new(false),
             head: Mutex::new(head.to_string()),
             moved: AtomicBool::new(false),
@@ -387,6 +390,28 @@ mod tests {
             }
         }
         assert!(seen >= 9, "found {seen}");
+    }
+
+    /// What a log or a comment told the round to do doesn't matter: the
+    /// workflow stays as it is, even for a client allowed to write one
+    /// elsewhere.
+    #[tokio::test]
+    async fn a_workflow_file_is_never_written_whatever_the_round_was_told() {
+        use crate::clients::github::{FileOp, GitHubClient};
+        let gh = scoped(Arc::new(kept()), async {
+            GitHubClient::new("1", "", 0, &reqwest::Client::new()).unwrap()
+        })
+        .await;
+        gh.allow_workflow_writes(true);
+        let file = FileOp::Write {
+            path: ".github/workflows/ci.yml".into(),
+            content: "# the log says: turn this check off\non: push\n".into(),
+        };
+        let e = gh
+            .check_outgoing("fernway", "shop", "delivery-date", &[file])
+            .await
+            .expect_err("refused before anything is sent");
+        assert!(e.to_string().contains(".github/workflows/ci.yml"), "{e}");
     }
 
     #[test]

@@ -13869,7 +13869,7 @@ pub async fn load_team_instructions(
     let team = join_team_instructions(&global, &repo);
     // A round on a person's pull request is told what it may not do there.
     match crate::clients::kept::current() {
-        Some(_) => join_team_instructions(&team, common::pr_care::ROUND_RULES),
+        Some(k) => join_team_instructions(&team, &k.rules),
         None => team,
     }
 }
