@@ -229,7 +229,8 @@ fn the_pipeline_parks_the_round_and_the_resume_runs_it() {
     let src = include_str!("../mod.rs");
     let rp = run_passes_src();
     assert!(rp.contains("let unfinished = proof::unfinished_section(&gaps);"));
-    assert!(rp.contains("finish_planned::first_round(&unfinished, chrono::Utc::now())"));
+    assert!(rp.contains("&finish_planned::listed(&unfinished))"));
+    assert!(rp.contains("finish_planned::first_round_of(&build, chrono::Utc::now())"));
     assert!(rp.contains("round::record(state, &msg.team_id, run_id, round).await;"));
     // The multi-repository pipeline opens its drafts the same way.
     let multi = fn_src(src, "\nasync fn run_repo_pipeline(");

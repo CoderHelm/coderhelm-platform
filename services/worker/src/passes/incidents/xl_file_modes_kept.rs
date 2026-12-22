@@ -559,9 +559,10 @@ fn a_new_file_a_build_left_executable_is_committed_executable() {
     // modes: each caller of `run_codegen` is named here with how many
     // commits of build output it makes, each through `batch_write_from`
     // with `archive_sources`. A new caller fails until it is wired.
-    let callers: [(&str, &str, usize); 3] = [
+    let callers: [(&str, &str, usize); 4] = [
         ("implement.rs", implement, 1),
         ("generators.rs", generators, 2),
+        ("format_fix.rs", include_str!("../format_fix.rs"), 1),
         ("dep_fix.rs", include_str!("../dep_fix.rs"), 2),
     ];
     for (name, src, commits) in callers {

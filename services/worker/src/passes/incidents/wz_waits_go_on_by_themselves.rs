@@ -68,7 +68,10 @@ fn a_wait_says_the_run_goes_on_by_itself() {
     // An error nobody classified is CoderHelm's own: never a person's step.
     let line = own_problem_line(&odd);
     assert!(!line.contains("put it right"), "{line}");
-    assert!(line.contains("goes on by itself"), "{line}");
+    assert!(
+        line.contains("tries the run again after its next update"),
+        "{line}"
+    );
     for src in [RUN_RECOVERY, RUN_FAIL] {
         assert!(!src.contains("then press Retry\""));
         assert!(!src.contains("put it right, then"));

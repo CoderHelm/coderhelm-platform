@@ -713,7 +713,9 @@ async fn legacy_rules(
             if !dep.rule_id.is_empty() {
                 continue;
             }
-            out.extend(order_rules::from_dependency(st(r, "ticket_id"), &dep, t));
+            for part in dep.parts() {
+                out.extend(order_rules::from_dependency(st(r, "ticket_id"), &part, t));
+            }
         }
     }
     out.retain(|r| !stored.iter().any(|s| s.id == r.id));

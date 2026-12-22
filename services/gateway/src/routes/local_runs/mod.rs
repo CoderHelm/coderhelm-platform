@@ -51,6 +51,8 @@ pub mod session;
 mod session_tests;
 pub mod steer;
 #[cfg(test)]
+mod steer_tests;
+#[cfg(test)]
 mod team_work_tests;
 #[cfg(test)]
 mod tests;
@@ -98,6 +100,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/runner/runs/:run_id/handed", "handed::handed"),
     ("GET", "/runner/team-runs", "steer::team_runs"),
     ("POST", "/runner/runs/:run_id/say", "steer::say"),
+    ("POST", "/runner/runs/:run_id/retry", "steer::retry"),
     (
         "GET",
         "/runner/runs/:run_id/conversation",
@@ -730,47 +733,104 @@ pub fn route_override_for(owner: &str, route: &str, assignee: Option<&str>) -> O
     }
 }
 
-/// How long a manual start waits for Jira to say who the ticket is
-/// assigned to before it goes on from CoderHelm's records.
-pub const JIRA_ASSIGNEE_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
-
 /// A person's start of a ticket again from an earlier run's record (Retry,
-/// Start over, an answer, Start of a key CoderHelm has seen). For a Jira
-/// ticket the assignee is the one Jira names now (the ticket may have been
-/// reassigned since), resolved through [`ticket_route`] as the label's
-/// event is; when Jira can't be read in time, the run routes as the record
-/// says, and a record that kept nothing (a run started before the route was
-/// kept) takes the newest earlier run of the ticket that did. Then
-/// [`own_start`].
+/// Start over, an answer, Start of a key CoderHelm has seen): the one step
+/// every new run passes (`common::local_runs::assignee::settle`), taken
+/// here so the person's own ticket goes to their Mac at once. The tracker
+/// now first (Jira's assignee, a GitHub issue's assignees), then the
+/// record, then the ticket's newest earlier run that kept it, then nobody.
 pub async fn route_from_record(
     state: &AppState,
     by: &str,
     m: &mut common::messages::TicketMessage,
     item: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>,
 ) {
-    if matches!(m.source, common::messages::TicketSource::Github) && m.issue_number > 0 {
-        // A GitHub issue's assignees as they are now, as the label reads
-        // them; the record when GitHub can't be read.
-        if let Some(member) = github_assignee_now(state, m).await {
-            common::local_runs::route::carry_route(m, |k| {
-                item.get(k)
-                    .and_then(|v| v.as_s().ok())
-                    .cloned()
-                    .unwrap_or_default()
-            });
-            m.assignee_id = member;
-            m.assignee_link = None;
-            m.assignee_account = None;
-            own_start(m, by);
-            return;
+    use common::local_runs::assignee::Now;
+    let now = match m.source {
+        common::messages::TicketSource::Github if m.issue_number > 0 => {
+            match github_assignee_now(state, m).await {
+                Some(member) => Now::Github(member),
+                None => Now::Unread,
+            }
         }
-    }
-    let now = if matches!(m.source, common::messages::TicketSource::Jira) {
-        jira_assignee_now(state, &m.team_id, &m.ticket_id).await
-    } else {
-        None
+        common::messages::TicketSource::Jira if m.voyage_item.is_none() => {
+            match jira_assignee_now(state, &m.team_id, &m.ticket_id).await {
+                Some(account) => Now::Jira(account),
+                None => Now::Unread,
+            }
+        }
+        _ => Now::Unread,
     };
-    route_with_jira(state, by, m, item, now).await;
+    route_with(state, by, m, item, now).await;
+}
+
+/// [`route_from_record`] with the tracker's answer already read (`now`).
+pub async fn route_with(
+    state: &AppState,
+    by: &str,
+    m: &mut common::messages::TicketMessage,
+    item: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>,
+    now: common::local_runs::assignee::Now,
+) {
+    common::local_runs::route::carry_route(m, |k| {
+        item.get(k)
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_default()
+    });
+    m.route_from = None;
+    m.started_by = Some(by.trim().to_string()).filter(|b| !b.is_empty());
+    settle(state, m, now).await;
+}
+
+/// The one step (`common::local_runs::assignee::settle`) with this
+/// service's tables.
+pub async fn settle(
+    state: &AppState,
+    m: &mut common::messages::TicketMessage,
+    now: common::local_runs::assignee::Now,
+) -> common::local_runs::assignee::Settled {
+    let http = common::mcp_remote::http::GuardedHttps;
+    let l = lookup(state, &http);
+    common::local_runs::assignee::settle(&l, m, now).await
+}
+
+/// The step's tables, as this service names them.
+pub fn lookup<'a>(
+    state: &'a AppState,
+    http: &'a dyn common::mcp_remote::http::Http,
+) -> common::local_runs::assignee::Lookup<'a> {
+    common::local_runs::assignee::Lookup {
+        dynamo: &state.dynamo,
+        runs: &state.config.runs_table_name,
+        settings: &state.config.settings_table_name,
+        users: &state.config.users_table_name,
+        jira_config: &state.config.jira_config_table_name,
+        http,
+    }
+}
+
+/// The Jira account `key` is assigned to now (`Some("")`: nobody), through
+/// the team's Jira app as the ticket details read it (repairing the app's
+/// lookup first when it lacks one). `None` when it can't be read in time.
+pub async fn jira_assignee_now(state: &AppState, team: &str, key: &str) -> Option<String> {
+    let read = async {
+        let jira = crate::routes::chat_work_tickets::load(state, team).await;
+        let app = jira.app?;
+        let http = common::mcp_remote::http::GuardedHttps;
+        let issues =
+            crate::routes::chat_work_tickets::ask_jira(&http, &app, &[key.to_string()], None)
+                .await
+                .ok()?;
+        let issue = issues
+            .into_iter()
+            .find(|i| i["key"].as_str() == Some(key))?;
+        common::local_runs::assignee::assignee_of_issue(&issue)
+    };
+    tokio::time::timeout(common::local_runs::assignee::WAIT, read)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// The member a GitHub issue is assigned to now (`Some(None)`: nobody who
@@ -802,233 +862,13 @@ async fn github_assignee_now(
         let issue: serde_json::Value = res.json().await.ok()?;
         Some(member_of_github_issue(state, &m.team_id, &issue).await)
     };
-    tokio::time::timeout(JIRA_ASSIGNEE_WAIT, read)
+    tokio::time::timeout(common::local_runs::assignee::WAIT, read)
         .await
         .ok()
         .flatten()
-}
-
-/// The Jira account `key` is assigned to now (`Some("")`: nobody), through
-/// the team's Jira app, as the ticket details read it. `None` when the app
-/// can't be read within [`JIRA_ASSIGNEE_WAIT`] or doesn't say.
-pub async fn jira_assignee_now(state: &AppState, team: &str, key: &str) -> Option<String> {
-    let read = async {
-        let jira = crate::routes::chat_work_tickets::load(state, team).await;
-        let app = jira.app?;
-        let http = common::mcp_remote::http::GuardedHttps;
-        let issues =
-            crate::routes::chat_work_tickets::ask_jira(&http, &app, &[key.to_string()], None)
-                .await
-                .ok()?;
-        let issue = issues
-            .into_iter()
-            .find(|i| i["key"].as_str() == Some(key))?;
-        assignee_of_issue(&issue)
-    };
-    tokio::time::timeout(JIRA_ASSIGNEE_WAIT, read)
-        .await
-        .ok()
-        .flatten()
-}
-
-/// The account an issue from the Jira app's lookup is assigned to
-/// (`Some("")`: nobody); `None` for an app too old to say.
-pub fn assignee_of_issue(issue: &serde_json::Value) -> Option<String> {
-    match issue.get("assignee_id")? {
-        serde_json::Value::Null => Some(String::new()),
-        v => Some(v.as_str()?.trim().to_string()),
-    }
-}
-
-/// [`route_from_record`] with Jira's answer already read (`now`).
-pub async fn route_with_jira(
-    state: &AppState,
-    by: &str,
-    m: &mut common::messages::TicketMessage,
-    item: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>,
-    now: Option<String>,
-) {
-    common::local_runs::route::carry_route(m, |k| {
-        item.get(k)
-            .and_then(|v| v.as_s().ok())
-            .cloned()
-            .unwrap_or_default()
-    });
-    if !matches!(m.source, common::messages::TicketSource::Jira) {
-        own_start(m, by);
-        return;
-    }
-    let account = match now {
-        Some(now) => {
-            // A one-off route to the person the ticket was assigned to
-            // before is not this assignee's choice.
-            if m.assignee_account.as_deref().unwrap_or("") != now
-                && matches!(
-                    m.route_override.as_deref(),
-                    Some("local" | "wait_for_machine")
-                )
-            {
-                m.route_override = None;
-            }
-            m.assignee_id = None;
-            m.assignee_link = None;
-            now
-        }
-        None if m.assignee_id.is_some() || m.assignee_link.is_some() => {
-            own_start(m, by);
-            return;
-        }
-        None => match m.assignee_account.clone().filter(|a| !a.is_empty()) {
-            Some(a) => a,
-            None => {
-                // A record that kept nothing: the newest earlier run of the
-                // ticket that kept who it was assigned to.
-                match earlier_route(state, &m.team_id, &m.ticket_id).await {
-                    Some((member, account)) => {
-                        if account.is_empty() {
-                            m.assignee_id = Some(member);
-                            own_start(m, by);
-                            return;
-                        }
-                        account
-                    }
-                    None => String::new(),
-                }
-            }
-        },
-    };
-    m.assignee_account = Some(account.clone()).filter(|a| !a.is_empty());
-    if account.is_empty() {
-        own_start(m, by);
-        return;
-    }
-    let (standing, over, plan) = ticket_route(state, &m.team_id, &m.ticket_id, &account).await;
-    m.assignee_id = standing.member().map(str::to_string);
-    m.assignee_link = standing.problem().map(str::to_string);
-    if m.route_override.is_none() {
-        m.route_override = over;
-    }
-    if m.plan_on.is_none() {
-        m.plan_on = plan;
-    }
-    own_start(m, by);
-}
-
-/// The newest run of `ticket` whose record kept who it was assigned to:
-/// `(member, Jira account)`, either possibly empty but not both.
-async fn earlier_route(state: &AppState, team: &str, ticket: &str) -> Option<(String, String)> {
-    use common::local_runs::route::{FIELD_ASSIGNEE, FIELD_ASSIGNEE_ACCOUNT};
-    let mut runs = common::log_findings::runs_for_ticket(
-        &state.dynamo,
-        &state.config.runs_table_name,
-        team,
-        ticket,
-    )
-    .await
-    .ok()?;
-    runs.sort_by(|a, b| b.run_id.cmp(&a.run_id));
-    for r in runs.iter().take(10) {
-        let Ok(out) = state
-            .dynamo
-            .get_item()
-            .table_name(&state.config.runs_table_name)
-            .key(
-                "team_id",
-                aws_sdk_dynamodb::types::AttributeValue::S(team.to_string()),
-            )
-            .key(
-                "run_id",
-                aws_sdk_dynamodb::types::AttributeValue::S(r.run_id.clone()),
-            )
-            .send()
-            .await
-        else {
-            continue;
-        };
-        let Some(i) = out.item() else { continue };
-        let g = |k: &str| {
-            i.get(k)
-                .and_then(|v| v.as_s().ok())
-                .map(|v| v.trim().to_string())
-                .unwrap_or_default()
-        };
-        let member = Some(g(FIELD_ASSIGNEE))
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| g("assignee_id"));
-        let account = g(FIELD_ASSIGNEE_ACCOUNT);
-        if !member.is_empty() || !account.is_empty() {
-            return Some((member, account));
-        }
-    }
-    None
-}
-
-/// A person starting a ticket assigned to them, by hand, chose to run it on
-/// their own Mac: the run's one-off route is `local`, as Give with "Run on
-/// my machine" is. Any choice already made (the cloud, one machine, a give)
-/// stands.
-pub fn own_start(m: &mut common::messages::TicketMessage, by: &str) {
-    let by = by.trim();
-    if !by.is_empty() && m.route_override.is_none() && m.assignee_id.as_deref() == Some(by) {
-        m.route_override = Some("local".into());
-    }
 }
 
 pub type Shared = Arc<AppState>;
-
-#[cfg(test)]
-mod assignee_of_issue_tests {
-    use super::assignee_of_issue;
-    use serde_json::json;
-
-    #[test]
-    fn the_jira_apps_answer_says_who_or_nobody_or_nothing() {
-        assert_eq!(
-            assignee_of_issue(&json!({"key": "SHOP-1", "assignee_id": "712020:a"})),
-            Some("712020:a".into())
-        );
-        assert_eq!(
-            assignee_of_issue(&json!({"key": "SHOP-1", "assignee_id": null})),
-            Some(String::new())
-        );
-        // An app too old to say: the record decides.
-        assert_eq!(assignee_of_issue(&json!({"key": "SHOP-1"})), None);
-    }
-}
-
-#[cfg(test)]
-mod own_start_tests {
-    use super::own_start;
-    use common::messages::TicketMessage;
-
-    fn ticket(assignee: Option<&str>, route: Option<&str>) -> TicketMessage {
-        TicketMessage {
-            assignee_id: assignee.map(str::to_string),
-            route_override: route.map(str::to_string),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn the_assignees_own_start_is_their_mac_and_nobody_elses_is() {
-        let dana = "USER#dana";
-        let mut m = ticket(Some(dana), None);
-        own_start(&mut m, dana);
-        assert_eq!(m.route_override.as_deref(), Some("local"));
-        // Someone else's start never puts it on Dana's Mac.
-        let mut m = ticket(Some(dana), None);
-        own_start(&mut m, "USER#sam");
-        assert_eq!(m.route_override, None);
-        // No assignee, nothing chosen.
-        let mut m = ticket(None, None);
-        own_start(&mut m, dana);
-        assert_eq!(m.route_override, None);
-        // A choice already made stands.
-        let mut m = ticket(Some(dana), Some("cloud"));
-        own_start(&mut m, dana);
-        assert_eq!(m.route_override.as_deref(), Some("cloud"));
-    }
-}
 
 #[cfg(test)]
 mod plan_on_tests {

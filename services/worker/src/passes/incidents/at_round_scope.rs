@@ -318,8 +318,9 @@ fn a_planned_work_round_that_is_refused_its_file_says_so_once_and_stops() {
     assert!(end.draft);
     assert_eq!(end.words.len(), 1, "said once, not round after round");
 
-    // The same rounds with nothing refused go on as before (pushed files
-    // are progress), and a finished task is progress whatever was refused.
+    // With nothing refused, a round that pushed files and finished no task
+    // gets one more round, and a finished task is progress whatever was
+    // refused.
     assert_eq!(
         finish_planned::next(
             &before,
@@ -328,7 +329,7 @@ fn a_planned_work_round_that_is_refused_its_file_says_so_once_and_stops() {
             &[],
             &first
         ),
-        Next::Again { stalled: 0 }
+        Next::Again { stalled: 1 }
     );
     assert_eq!(
         finish_planned::next(

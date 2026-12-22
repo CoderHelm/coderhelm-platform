@@ -354,6 +354,9 @@ mod tests {
             merged_note: None,
             attempt: None,
             voyage_item: None,
+            // A new run: the one step settles who it is for.
+            route_from: None,
+            started_by: None,
         });
         let json = serde_json::to_string(&msg).unwrap();
         let parsed: WorkerMessage = serde_json::from_str(&json).unwrap();
