@@ -1243,6 +1243,10 @@ pub fn bare() -> i32 {
         println!("All commands: coderhelm help");
         return 0;
     }
+    // On a terminal: the one screen everything is done from.
+    if crate::runs::has_screen() {
+        return crate::watch::run(None);
+    }
     let code = crate::cli::status();
     let s = crate::daemon::read_status();
     println!("{}", next_step(true, s.as_ref(), cwd_ref));

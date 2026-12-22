@@ -51,6 +51,8 @@ pub mod session;
 mod session_tests;
 pub mod steer;
 #[cfg(test)]
+mod steer_tests;
+#[cfg(test)]
 mod team_work_tests;
 #[cfg(test)]
 mod tests;
@@ -98,6 +100,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/runner/runs/:run_id/handed", "handed::handed"),
     ("GET", "/runner/team-runs", "steer::team_runs"),
     ("POST", "/runner/runs/:run_id/say", "steer::say"),
+    ("POST", "/runner/runs/:run_id/cancel", "steer::cancel"),
     (
         "GET",
         "/runner/runs/:run_id/conversation",

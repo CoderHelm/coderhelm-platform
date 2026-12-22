@@ -20,6 +20,7 @@ pub fn wipe(reason: &str, everything: bool) {
         home::runs_state_dir(),
         home::claude_dir(),
         home::reports_dir(),
+        crate::kept::dir(),
         crate::runlog::dir(),
         home::state_dir().join("runs.json"),
     ] {

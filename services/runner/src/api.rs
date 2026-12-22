@@ -189,6 +189,12 @@ impl Api {
     }
 
     fn refresh(&self, device_id: &str) -> Result<String, ApiError> {
+        // One refresh at a time on this machine. The refresh token is
+        // spent by its use, and a spent one used again reads as stolen: the
+        // server then removes the machine. The service and a terminal left
+        // on `coderhelm watch` both refresh, so each reads the token only
+        // once the other has kept the new one.
+        let _one = home::lock("refresh");
         // A keychain that can't be read now (locked after a restart) isn't
         // "not enrolled": the poll fails and is tried again, and says why.
         let rt = match keystore::try_get(keystore::REFRESH) {

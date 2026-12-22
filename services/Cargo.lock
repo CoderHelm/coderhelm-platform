@@ -1987,7 +1987,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "coderhelm-runner"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -2007,6 +2007,7 @@ dependencies = [
  "sha2 0.10.9",
  "sqlparser",
  "tokio-postgres-rustls",
+ "unicode-width",
  "webpki-roots",
 ]
 
@@ -5873,6 +5874,12 @@ name = "unicode-properties"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
+
+[[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "universal-hash"

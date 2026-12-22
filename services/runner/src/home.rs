@@ -171,6 +171,29 @@ pub fn write_private(p: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::rename(&tmp, p)
 }
 
+/// A lock every CoderHelm process of this person shares, held until the
+/// answer is dropped. `None` when it couldn't be taken (no folder yet): the
+/// caller goes on, as before there was one.
+pub fn lock(name: &str) -> Option<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(state_dir().join(format!("{name}.lock")))
+        .ok()?;
+    // SAFETY: flock on a descriptor this function owns; it is released when
+    // the file closes, also when the process dies.
+    while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return None;
+        }
+    }
+    Some(f)
+}
+
 /// Makes the root and its fixed folders, all 0700.
 pub fn ensure() -> io::Result<()> {
     for d in [

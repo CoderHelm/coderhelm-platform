@@ -38,6 +38,7 @@ refresh token). Saves that carry a `version` take it back in `If-Match`. Errors 
         super::handed::handed,
         super::steer::team_runs,
         super::steer::say,
+        super::steer::cancel,
         super::steer::conversation,
         super::steer::taken,
         super::runner::signout,

@@ -414,6 +414,15 @@ pub fn list_cmd() -> i32 {
     }
 }
 
+/// What an answer did, in words.
+pub fn answered(a: AskAnswer) -> &'static str {
+    match a {
+        AskAnswer::Always => "Allowed, and added for this repository on this machine.",
+        AskAnswer::Once => "Allowed this once.",
+        _ => "Denied.",
+    }
+}
+
 /// `coderhelm allow <ask> once|always|deny`.
 pub fn allow_cmd(args: &[String]) -> i32 {
     let (Some(id), Some(choice)) = (args.first(), args.get(1)) else {
@@ -455,12 +464,7 @@ pub fn allow_cmd(args: &[String]) -> i32 {
     );
     match api.call::<_, Ask>(&cfg.device_id, &path, &AskAnswerBody { answer }) {
         Ok(done) => {
-            let said = match done.answer {
-                AskAnswer::Always => "Allowed, and added for this repository on this machine.",
-                AskAnswer::Once => "Allowed this once.",
-                _ => "Denied.",
-            };
-            println!("{said}");
+            println!("{}", answered(done.answer));
             if !done.note.is_empty() {
                 println!("{}", done.note);
             }

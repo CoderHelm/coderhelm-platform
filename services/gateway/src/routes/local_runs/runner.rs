@@ -676,6 +676,30 @@ pub fn services_grants(
         .collect()
 }
 
+/// Takes an ended run's round off the person's queue.
+async fn forget_work(t: &Tables, team: &str, person: &str, run: &str) {
+    if let Err(e) = t.delete_work(team, person, run).await {
+        warn!(error = %e, run, "Round of an ended run not removed");
+    }
+}
+
+/// A run its person ended: the machine's lease and its round go.
+async fn give_up(t: &Tables, c: &Caller, run: &str, epoch: u64) {
+    if let Err(e) = t
+        .release(&c.device.team_id, run, &c.holder(), epoch, &[])
+        .await
+    {
+        warn!(error = %e, run, "Lease of a cancelled run not released");
+    }
+    forget_work(t, &c.device.team_id, &c.device.person_id, run).await;
+}
+
+/// Whether a person ended the run (a run that can't be read isn't).
+async fn ended(t: &Tables, team: &str, run: &str) -> bool {
+    matches!(t.run_local(team, run).await,
+        Ok(Some(r)) if common::run_status::ended_by_person(&r.status))
+}
+
 async fn renew_held(
     state: &AppState,
     c: &Caller,
@@ -698,6 +722,17 @@ async fn renew_held(
                 continue;
             }
         };
+        // A person cancelled or closed the run: the machine stops and the
+        // round is over, or it would work on something nobody wants. Said
+        // before whose lease it is: an upload may have given it back.
+        if common::run_status::ended_by_person(&rec.status) {
+            give_up(&t, c, &h.run_id, h.epoch).await;
+            out.push(LeaseAnswer {
+                cancelled: true,
+                ..moved(h, "The run was cancelled.")
+            });
+            continue;
+        }
         if !rec.lease.is(&holder, h.epoch) {
             // The person took the run over: a runner that keeps the copy
             // for them is told so (`runner_api::handed`).
@@ -719,6 +754,7 @@ async fn renew_held(
                 lease_until: String::new(),
                 run_token: String::new(),
                 reason: "Your team paused runs on people's machines.".into(),
+                cancelled: false,
                 steer: Vec::new(),
             });
             continue;
@@ -747,6 +783,7 @@ async fn renew_held(
                     lease_until: rfc(until),
                     run_token: run_token(state, c, &rec, team, &data, until, &rec.repos),
                     reason: String::new(),
+                    cancelled: false,
                     // What people told the run since, for a runner that
                     // puts it into its session (`runner_api::steer`).
                     steer: if req.can.iter().any(|w| w == runner_api::steer::CAN_STEER) {
@@ -783,6 +820,7 @@ fn moved(h: &runner_api::poll::HeldRun, why: &str) -> LeaseAnswer {
         lease_until: String::new(),
         run_token: String::new(),
         reason: why.into(),
+        cancelled: false,
         steer: Vec::new(),
     }
 }
@@ -831,6 +869,15 @@ async fn make_offers(
             return Vec::new();
         }
     };
+    // A run cancelled while it waited isn't offered to anyone.
+    let mut gone = Vec::new();
+    for w in works.iter().filter(|w| w.state != "claimed") {
+        if ended(&t, &w.team_id, &w.run_id).await {
+            forget_work(&t, &w.team_id, &w.person_id, &w.run_id).await;
+            gone.push(w.run_id.clone());
+        }
+    }
+    works.retain(|w| !gone.contains(&w.run_id));
     // Follow-ups on open pull requests first, then new tickets, oldest
     // first in each (`follow::queue_order`).
     works.sort_by_key(|w| common::local_runs::follow::queue_order(w.follow_up, &w.created_at));
@@ -1217,6 +1264,14 @@ pub async fn claim(
         }
         Err(e) => return unavailable("Waiting round not read", e),
     };
+    if ended(&t, &team_id, &run_id).await {
+        forget_work(&t, &team_id, &c.device.person_id, &run_id).await;
+        return fail(
+            StatusCode::CONFLICT,
+            ErrorCode::OfferGone,
+            "That run was cancelled.",
+        );
+    }
     let t_now = now();
     match t
         .take_offer(&w, &c.device.device_id, &req.offer_id, t_now)
@@ -1533,13 +1588,25 @@ pub(crate) async fn held_run(
     round: u32,
     epoch: u64,
 ) -> Result<RunRecord, Response> {
-    match tables(state).run_local(&c.device.team_id, run_id).await {
-        Ok(Some(r)) if r.lease.is(&c.holder(), epoch) && r.round == round => Ok(r),
-        Ok(Some(_)) | Ok(None) => Err(fail(
-            StatusCode::CONFLICT,
-            ErrorCode::EpochMoved,
-            "This run moved on.",
-        )),
+    let t = tables(state);
+    match t.run_local(&c.device.team_id, run_id).await {
+        Ok(Some(r))
+            if r.lease.is(&c.holder(), epoch)
+                && r.round == round
+                && !common::run_status::ended_by_person(&r.status) =>
+        {
+            Ok(r)
+        }
+        Ok(r) => {
+            if r.is_some_and(|r| common::run_status::ended_by_person(&r.status)) {
+                give_up(&t, c, run_id, epoch).await;
+            }
+            Err(fail(
+                StatusCode::CONFLICT,
+                ErrorCode::EpochMoved,
+                "This run moved on.",
+            ))
+        }
         Err(e) => Err(unavailable("Run not read", e)),
     }
 }
