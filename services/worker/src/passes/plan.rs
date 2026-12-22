@@ -1165,7 +1165,16 @@ Then the ```fix_location.json block described above."#,
             .unwrap_or_default()
     };
     let mut answer = super::plan_sections::read(&response);
-    let draft = plan_of(&answer, intent);
+    let mut draft = plan_of(&answer, intent);
+    // A machine's planner read the ticket; here its kind was read by rule.
+    let intent = match (&from_machine, draft.fix.as_mut()) {
+        (Some(_), Some(d)) => {
+            d.intent = super::triage::as_planned(intent, msg, d.evidence.basis.trim());
+            d.intent
+        }
+        _ => intent,
+    };
+    let is_bug = intent == super::triage::TicketIntent::Bug;
     info!(
         ticket_id = %msg.ticket_id,
         consulted = ?executor.read_only.consulted.repos(),
