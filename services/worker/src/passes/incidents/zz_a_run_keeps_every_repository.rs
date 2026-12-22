@@ -123,7 +123,9 @@ async fn the_next_step_reads_the_plan_back_with_every_repository() {
         .map(|r| format!("{}/{}", r.owner, r.name))
         .collect();
     assert_eq!(repos, ["fernway/shop", "fernway/mail"]);
-    assert!(own.plan.repo_tasks[1].tasks.contains("src/order/receipt.ts"));
+    assert!(own.plan.repo_tasks[1]
+        .tasks
+        .contains("src/order/receipt.ts"));
 }
 
 #[tokio::test]
