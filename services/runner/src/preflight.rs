@@ -12,8 +12,9 @@ use crate::{claude, home, keystore};
 
 /// The oldest Claude Code this runner's profile works with
 /// (`permissions.denyInsteadOfPrompting` needs v2.1.319; the write block
-/// v2.1.314; `--permission-prompts` v2.1.259).
-pub const MIN_CLAUDE: &str = "2.1.319";
+/// v2.1.314; `--permission-prompts` v2.1.259). The run's sandbox is tested
+/// from v2.1.341 on.
+pub const MIN_CLAUDE: &str = "2.1.341";
 /// Free disk a machine needs, in MB.
 pub const MIN_DISK_MB: u64 = 5 * 1024;
 

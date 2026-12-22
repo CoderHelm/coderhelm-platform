@@ -136,7 +136,8 @@ fn every_folder_a_program_starts_in_is_listed() {
     let mut found: BTreeMap<(String, String), usize> = BTreeMap::new();
     for p in files {
         let file = p.strip_prefix(&src).unwrap().to_string_lossy().to_string();
-        if file == "started_in.rs" || file.ends_with("tests.rs") {
+        if matches!(file.as_str(), "started_in.rs" | "live_claude.rs") || file.ends_with("tests.rs")
+        {
             continue;
         }
         let text = std::fs::read_to_string(&p).unwrap();

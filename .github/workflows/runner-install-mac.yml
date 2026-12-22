@@ -207,6 +207,9 @@ jobs:
           cargo build -p coderhelm-runner --bin coderhelm
           cargo test -p coderhelm-runner --test setup_terminal
           sh ../scripts/runner/test_install.sh
+      - name: A run's sandbox with a real Claude Code
+        timeout-minutes: 15
+        run: sh ../scripts/runner/test_live_claude.sh "$RUNNER_TEMP"
       - name: The install command in a new terminal, against a local gateway
         timeout-minutes: 50
         env:

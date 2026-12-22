@@ -150,7 +150,7 @@ pub fn readiness_words(code: Readiness, os: Os) -> (&'static str, &'static str, 
             "coderhelm claude-login",
         ),
         R::ClaudeTooOld => (
-            "Claude Code is older than your team needs",
+            "Claude Code is too old for runs here",
             "Update Claude Code",
             "claude update",
         ),

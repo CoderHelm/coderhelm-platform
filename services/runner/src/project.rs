@@ -1456,7 +1456,8 @@ pub fn worktree_from_clone(
         .arg(worktree)
         .arg(base_sha);
     match run_for(c, 600) {
-        Some(o) if o.status.success() => Ok(()),
+        Some(o) if o.status.success() => crate::copies::remember(worktree, base_sha)
+            .map_err(|_| "The run's copy couldn't be written down.".to_string()),
         Some(o) => {
             let err = String::from_utf8_lossy(&o.stderr).to_ascii_lowercase();
             Err(if err.contains("operation not permitted") {
@@ -1472,6 +1473,7 @@ pub fn worktree_from_clone(
 /// Removes a worktree from the clone it belongs to (the person's or
 /// CoderHelm's), never the clone.
 pub fn remove_worktree_of(clone: &Path, worktree: &Path) {
+    crate::copies::forget(worktree);
     if !clone.join(".git").is_dir() {
         home::remove(worktree);
         return;
@@ -1489,6 +1491,12 @@ pub fn remove_worktree_of(clone: &Path, worktree: &Path) {
 /// The git folders a worktree of the person's clone writes to when it
 /// commits: the clone's objects, and its own folder under `worktrees/`.
 pub fn worktree_git_dirs(worktree: &Path) -> Vec<PathBuf> {
+    if crate::copies::in_work(worktree) {
+        // From the runner's record, never from what a run left there.
+        return crate::copies::of(worktree)
+            .map(|c| vec![c.own.clone(), c.common.join("objects")])
+            .unwrap_or_default();
+    }
     let gitfile = read(&worktree.join(".git"));
     let Some(own) = gitfile.trim().strip_prefix("gitdir: ").map(PathBuf::from) else {
         return Vec::new();
@@ -1791,6 +1799,7 @@ pub fn fetch_extras(
             Some(o) if o.status.success() => done.push("submodules".to_string()),
             _ => notes.push("Submodules couldn't be fetched with your git access.".to_string()),
         }
+        crate::copies::note_submodules(worktree);
     }
     let attrs = read(&worktree.join(".gitattributes"));
     if attrs.contains("filter=lfs") {
@@ -1990,12 +1999,9 @@ pub fn sweep_copies(held: &[String]) -> u32 {
     n
 }
 
-/// The clone a worktree belongs to, from its `.git` file.
+/// The clone a run's copy was made from ([`crate::copies`]).
 pub fn owner_clone(worktree: &Path) -> Option<PathBuf> {
-    let own = worktree_git_dirs(worktree).into_iter().next()?;
-    // `<clone>/.git/worktrees/<name>`
-    let git_dir = own.parent()?.parent()?;
-    Some(git_dir.parent()?.to_path_buf())
+    Some(crate::copies::of(worktree)?.common.parent()?.to_path_buf())
 }
 
 #[cfg(test)]

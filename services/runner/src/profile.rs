@@ -378,6 +378,16 @@ impl RunProfile {
             .map(|s| self.root.join(s).to_string_lossy().to_string())
             .collect();
 
+        // Git's own files, for Claude's tools and its commands alike.
+        let keep: Vec<String> = crate::copies::guarded(&self.worktree)
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        for k in &keep {
+            deny.push(abs_rule("Edit", Path::new(k), ""));
+            deny.push(abs_rule("Edit", Path::new(k), "/**"));
+        }
+
         let s = json!({
             "permissions": {
                 "defaultMode": "dontAsk",
@@ -408,6 +418,7 @@ impl RunProfile {
                 },
                 "filesystem": {
                     "denyRead": deny_read,
+                    "denyWrite": keep,
                 },
                 "credentials": {
                     "files": cred_files,
@@ -530,8 +541,9 @@ impl RunProfile {
             }
             d.push(json!(abs_rule("Edit", &self.worktree, "/**")));
         }
-        s["sandbox"]["filesystem"]["denyWrite"] =
-            json!([self.worktree.to_string_lossy().to_string()]);
+        if let Some(w) = s["sandbox"]["filesystem"]["denyWrite"].as_array_mut() {
+            w.insert(0, json!(self.worktree.to_string_lossy()));
+        }
         s
     }
 }
