@@ -205,7 +205,8 @@ fn the_ci_loop_reads_the_ticket_before_it_claims_a_round_and_never_retries_a_no_
     );
     // Every round is asked for the typed verdict.
     assert!(src.contains("feedback.push_str(common::red_reach::ASK);"));
-    assert_eq!(src.matches("+ common::red_reach::ASK").count(), 2);
+    // The third is the round whose fix our own write guard refused.
+    assert_eq!(src.matches("+ common::red_reach::ASK").count(), 3);
     // The no-change branch: classified, then ended, never asked again.
     let i = src
         .find("if result.files_modified.is_empty() {")

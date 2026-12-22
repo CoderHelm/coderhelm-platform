@@ -973,6 +973,9 @@ pub fn ticket_of_run(
         merged_note: None,
         attempt: None,
         voyage_item: common::voyage_run::voyage_item_of(item),
+        // A new run: the one step settles who it is for.
+        route_from: None,
+        started_by: None,
     })
 }
 

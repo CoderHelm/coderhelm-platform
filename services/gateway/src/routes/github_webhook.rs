@@ -637,6 +637,12 @@ async fn handle_issue_event(
         team_id: team_id.to_string(),
         installation_id,
         source: TicketSource::Github,
+        // The event carries the issue's assignees as they are now.
+        route_from: Some(if assignee_id.is_some() {
+            common::local_runs::assignee::Settled::Tracker
+        } else {
+            common::local_runs::assignee::Settled::Nobody
+        }),
         assignee_id,
         ticket_id: format!("GH-{}", issue["number"].as_u64().unwrap_or(0)),
         title: issue["title"].as_str().unwrap_or("").to_string(),
@@ -1667,11 +1673,19 @@ async fn handle_issue_comment(
     )
     .await;
     let (after_merge, person_direction) = command_after_merge(ended_on_merge, sender, body);
+    // The comment's event carries the issue's assignees as they are now.
+    let assignee_id = super::local_runs::member_of_github_issue(state, team_id, issue).await;
 
     let message = WorkerMessage::Ticket(TicketMessage {
         team_id: team_id.to_string(),
         installation_id,
         source: TicketSource::Github,
+        route_from: Some(if assignee_id.is_some() {
+            common::local_runs::assignee::Settled::Tracker
+        } else {
+            common::local_runs::assignee::Settled::Nobody
+        }),
+        assignee_id,
         ticket_id: format!("GH-{}", issue["number"].as_u64().unwrap_or(0)),
         title: issue["title"].as_str().unwrap_or("").to_string(),
         body: issue["body"].as_str().unwrap_or("").to_string(),

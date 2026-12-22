@@ -140,6 +140,9 @@ fn error_lines(output: &str) -> Vec<String> {
     output
         .lines()
         .filter(|l| !l.trim_start().starts_with("---") && re.is_match(l))
+        // A step's own script, echoed before it runs, reports nothing.
+        .filter(|l| !l.contains("[36;1m") && !l.contains("##[group]"))
+        .filter(|l| !crate::format_check::is_noise(l))
         .map(str::to_string)
         .collect()
 }
