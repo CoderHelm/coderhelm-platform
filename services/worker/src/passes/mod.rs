@@ -5426,6 +5426,7 @@ false,
         implement::ImplementResult {
             files_modified,
             timed_out: false,
+            ended_by_itself: true,
             conversation_log: vec![],
             writes: Default::default(),
             outside_plan: Vec::new(),
@@ -5861,8 +5862,18 @@ false,
                     .await
                     .and_then(|r| {
                         // Partial work never reaches the PR: it stays on the WIP
-                        // branch, and the run starts over below.
-                        if r.timed_out {
+                        // branch, and the run starts over below. A step that
+                        // finished in its wrap-up window, checked green on its
+                        // last edit, isn't partial (`round::time_up`).
+                        let finished = !r.files_modified.is_empty()
+                            && round::time_up(&round::Ended {
+                                files: r.files_modified.clone(),
+                                owed: r.owed.clone(),
+                                unchecked: r.evidence.sandbox.refused_for_time,
+                                by_itself: r.ended_by_itself,
+                                ..Default::default()
+                            }) == round::TimeUp::Gate;
+                        if r.timed_out && !finished {
                             Err(format!("ran out of time; its work is kept on `{fix_wip}`").into())
                         } else {
                             Ok(Some(r))
@@ -9628,6 +9639,7 @@ async fn run_repo_pipeline(
         implement::ImplementResult {
             files_modified,
             timed_out: false,
+            ended_by_itself: true,
             conversation_log: vec![],
             writes: Default::default(),
             outside_plan: Vec::new(),

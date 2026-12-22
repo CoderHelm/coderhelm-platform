@@ -34,6 +34,103 @@ pub(crate) fn may_start(invocation_start: Instant, now: Instant) -> bool {
     secs_left(invocation_start, now) >= run_round::MIN_START_SECS
 }
 
+/// What a push needs of the invocation: the push gate's reads, the one
+/// commit, and the run's record and status after it.
+pub(crate) const PUSH_SECS: u64 = 120;
+
+/// Whether the invocation begun at `invocation_start` still has time to
+/// push now. The round's own deadline keeps time after it for exactly this
+/// (`run_round::BUDGET_SECS`), so a step that ended at its deadline may
+/// still push.
+pub(crate) fn may_push(invocation_start: Instant, now: Instant) -> bool {
+    (invocation_start + Duration::from_secs(run_round::WORKER_LIMIT_SECS))
+        .saturating_duration_since(now)
+        .as_secs()
+        >= PUSH_SECS
+}
+
+/// How a round's step ended, as [`time_up`] reads it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Ended {
+    /// The files the round's WIP branch changes, whichever step wrote them.
+    pub files: Vec<String>,
+    /// What the step was too short to start (`ImplementResult::owed`).
+    pub owed: Vec<String>,
+    /// Its checks didn't run on its last edit: refused for time, or edits
+    /// after the last run (`SandboxRecord::refused_for_time`).
+    pub unchecked: bool,
+    /// The coder closed the step with its own account, not cut off by the
+    /// loop's deadline (`ImplementResult::ended_by_itself`).
+    pub by_itself: bool,
+    /// Another step of the round may run (`Round::may_continue`).
+    pub may_continue: bool,
+    /// The round may still take a step for the checks and the push alone,
+    /// with no model call (`held_fix::HeldFix::checks_owed`): it hasn't
+    /// had one for this fix yet.
+    pub check_left: bool,
+}
+
+/// What a round does with a step that ended at its time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TimeUp {
+    /// Its work is whole: it goes to the push gate now like any finished
+    /// step, and the gate's own rules decide (a red, held or stale-test fix
+    /// is still held there).
+    Gate,
+    /// Cut short mid-work with steps left: a fresh step goes on from the
+    /// WIP branch.
+    GoOn,
+    /// Written, its checks not run on its last edit, and no model step
+    /// left for it: one step runs the checks and the push alone, with no
+    /// new model attempt.
+    Check,
+    /// Written and not pushed, and why: kept on the WIP branch, and the
+    /// run says so; Retry goes on from it.
+    Keep(String),
+    /// Cut short before it had a fix, with no step left: nothing written.
+    Nothing,
+}
+
+/// Pure: the one decision every round makes about a step that ended in or
+/// past its wrap-up window. A step that finished its work is never dropped
+/// or called "nothing to change" because the clock ran down while it said
+/// so.
+pub(crate) fn time_up(e: &Ended) -> TimeUp {
+    let cut = !e.by_itself;
+    if e.files.is_empty() {
+        // Closed by itself with no edits: a finished step that found
+        // nothing to change, read as one (the gate has nothing to hold).
+        return match (cut, e.may_continue) {
+            (false, _) => TimeUp::Gate,
+            (true, true) => TimeUp::GoOn,
+            (true, false) => TimeUp::Nothing,
+        };
+    }
+    let checked = e.owed.is_empty() && !e.unchecked;
+    if cut && e.may_continue {
+        return TimeUp::GoOn;
+    }
+    if checked {
+        return TimeUp::Gate;
+    }
+    if e.check_left {
+        return TimeUp::Check;
+    }
+    let what = if e.owed.is_empty() {
+        "its checks hadn't run on its last edit".to_string()
+    } else {
+        format!(
+            "it ran out of time before {}",
+            e.owed
+                .iter()
+                .map(|c| format!("`{c}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    TimeUp::Keep(what)
+}
+
 /// The branch head, for what a round pushes after it ("" when unknown).
 pub(crate) async fn branch_head(
     github: &GitHubClient,
@@ -1081,39 +1178,6 @@ pub(crate) async fn land(pr: &Pr<'_>, wip: &str, base_sha: &str, message: &str) 
     }
 }
 
-/// What a round that used its time does with what it wrote.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TimeUp {
-    /// Its checks passed on its last edit and nothing is left to do: it is
-    /// pushed, never left behind because the time ended before the round
-    /// said it was done.
-    Push,
-    /// Written and not ready to push, and why: it stays on its WIP branch
-    /// for the next round.
-    Keep(String),
-    /// It wrote nothing.
-    Nothing,
-}
-
-/// Pure: the decision, from the files the round changed, what it said is
-/// left (`owed`) and the push gate every fix passes.
-pub(crate) fn time_up(files: &[String], owed: &str, gate: &super::push_checks::Gate) -> TimeUp {
-    use super::push_checks::Gate;
-    if files.is_empty() {
-        return TimeUp::Nothing;
-    }
-    let up = common::pr_care::TIME_UP;
-    match gate {
-        Gate::Hold(h) => TimeUp::Keep(format!("{up}: {}", h.said)),
-        _ if !owed.trim().is_empty() => TimeUp::Keep(format!("{up}: {}", owed.trim())),
-        // The line also says which suites ran on a checked fix.
-        Gate::Push(Some(line)) if line.starts_with("Unverified") => {
-            TimeUp::Keep(format!("{up} before its checks finished"))
-        }
-        Gate::Push(_) => TimeUp::Push,
-    }
-}
-
 /// The one commit message a round lands with, in the team's commit style.
 pub(crate) async fn round_message(
     state: &WorkerState,
@@ -1144,50 +1208,90 @@ pub(crate) async fn round_message(
 mod tests {
     use super::*;
 
+    fn ended(files: &[&str]) -> Ended {
+        Ended {
+            files: files.iter().map(|f| f.to_string()).collect(),
+            by_itself: true,
+            check_left: true,
+            ..Default::default()
+        }
+    }
+
+    /// A step that closed by itself in its wrap-up window with its checks
+    /// green on its last edit goes to the push gate, whether steps remain
+    /// or not; cut short mid-work with steps left, a fresh step goes on.
+    #[test]
+    fn a_finished_step_at_its_time_goes_to_the_push_gate() {
+        let done = ended(&["src/cart.ts"]);
+        assert_eq!(time_up(&done), TimeUp::Gate);
+        let left = Ended {
+            may_continue: true,
+            ..done.clone()
+        };
+        assert_eq!(time_up(&left), TimeUp::Gate);
+        let cut = Ended {
+            by_itself: false,
+            ..left.clone()
+        };
+        assert_eq!(time_up(&cut), TimeUp::GoOn);
+        // Cut short with no step left: a checked state still goes to the gate.
+        let last = Ended {
+            by_itself: false,
+            ..done
+        };
+        assert_eq!(time_up(&last), TimeUp::Gate);
+    }
+
+    /// Written but unchecked: one step for the checks and the push, with
+    /// no model call; once that is spent, the fix is kept and said as
+    /// what it is. Nothing written is never a kept fix.
+    #[test]
+    fn an_unchecked_fix_gets_a_check_step_then_is_kept() {
+        let unchecked = Ended {
+            unchecked: true,
+            ..ended(&["src/cart.ts"])
+        };
+        assert_eq!(time_up(&unchecked), TimeUp::Check);
+        let owed = Ended {
+            owed: vec!["run_checks (the repository's checks)".into()],
+            check_left: false,
+            ..ended(&["src/cart.ts"])
+        };
+        match time_up(&owed) {
+            TimeUp::Keep(why) => assert!(why.contains("ran out of time before"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        // Closed by itself with no edits: finished, found nothing to change.
+        assert_eq!(time_up(&ended(&[])), TimeUp::Gate);
+        let short = Ended {
+            by_itself: false,
+            ..ended(&[])
+        };
+        assert_eq!(time_up(&short), TimeUp::Nothing);
+        let cut = Ended {
+            by_itself: false,
+            may_continue: true,
+            ..ended(&[])
+        };
+        assert_eq!(time_up(&cut), TimeUp::GoOn);
+    }
+
+    #[test]
+    fn a_push_needs_time_left_in_the_invocation() {
+        let start = Instant::now();
+        assert!(may_push(
+            start,
+            start + Duration::from_secs(run_round::BUDGET_SECS)
+        ));
+        assert!(!may_push(
+            start,
+            start + Duration::from_secs(run_round::WORKER_LIMIT_SECS - 60)
+        ));
+    }
+
     /// GitHub's hourly limit, as every place words it, is GitHub being
     /// busy: the round's work is kept, and the round waits for the reset
     /// instead of spending an attempt.
-    /// The time ended after the checks passed and before the round said it
-    /// was done: the fix is pushed. Anything else is kept and said as what
-    /// it is, never as "found nothing to change".
-    #[test]
-    fn a_checked_fix_is_pushed_when_the_time_ends() {
-        use super::super::push_checks::{Gate, Hold};
-        let files = vec!["src/cart.ts".to_string()];
-        assert_eq!(time_up(&files, "", &Gate::Push(None)), TimeUp::Push);
-        assert_eq!(time_up(&[], "", &Gate::Push(None)), TimeUp::Nothing);
-        let kept = |t: TimeUp| match t {
-            TimeUp::Keep(why) => why,
-            other => panic!("{other:?}"),
-        };
-        let ran = Gate::Push(Some("Checked before this push:\nunit: 12 passed".into()));
-        assert_eq!(time_up(&files, "", &ran), TimeUp::Push);
-        let unchecked = Gate::Push(Some(common::push_gate::unverified_line("no tests ran")));
-        assert!(kept(time_up(&files, "", &unchecked)).contains("before its checks finished"));
-        let red = Gate::Hold(Hold {
-            said: "the unit tests fail".into(),
-            ..Default::default()
-        });
-        assert!(kept(time_up(&files, "", &red)).contains("the unit tests fail"));
-        let owed = kept(time_up(&files, "the email test", &Gate::Push(None)));
-        assert!(owed.contains("the email test"));
-    }
-
-    /// The endings of both rounds on a person's pull request ask before
-    /// they end.
-    #[test]
-    fn a_kept_round_out_of_time_never_drops_its_fix() {
-        let ci = include_str!("resume.rs");
-        let from = ci.find("if result.timed_out =>").unwrap();
-        let part = &ci[from..];
-        let asks = part.find("pr_care::at_time_up(").expect("asks");
-        assert!(asks < part.find("hand_off_red_ci(").unwrap());
-        let fb = include_str!("feedback.rs");
-        let from = fb.find("if feedback_round.may_continue() {").unwrap();
-        let end = &fb[from..from + fb[from..].find("return Ok(());\n    }\n").unwrap()];
-        assert!(end.contains("common::pr_care::TIME_UP"));
-    }
-
     #[test]
     fn githubs_limit_is_a_wait_that_keeps_the_rounds_work() {
         use common::github_wait::{waiting_text, Cause};

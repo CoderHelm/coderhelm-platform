@@ -1896,6 +1896,12 @@ pub struct FeedbackMessage {
     /// the next step (see `run_round`).
     #[serde(default)]
     pub round_attempt: u32,
+    /// The account of a feedback round's last step, which ended at its time
+    /// with no step left and its work on the WIP branch: this step checks
+    /// that work and lands it with these words, with no model call. Empty
+    /// for any other step.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub checks_only: String,
     /// Set when the round adds fixes to (or takes major bumps out of) a
     /// security bundle's pull request: its tokens count as that security
     /// ticket's fix run (`crate::security_fixes`).
