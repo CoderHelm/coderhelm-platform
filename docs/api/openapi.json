@@ -9612,7 +9612,7 @@
           "coded_with": {
             "description": "The model that wrote the code.",
             "examples": [
-              "claude-opus-5-5"
+              "claude-opus-5-6"
             ],
             "type": "string"
           },
@@ -9624,9 +9624,9 @@
             "type": "string"
           },
           "planned_with": {
-            "description": "The model that wrote the plan, such as `claude-opus-5-5`.",
+            "description": "The model that wrote the plan, such as `claude-opus-5-6`.",
             "examples": [
-              "claude-opus-5-5"
+              "claude-opus-5-6"
             ],
             "type": "string"
           }
@@ -13327,9 +13327,9 @@
             "type": "integer"
           },
           "model": {
-            "description": "The model, without a provider prefix or date, such as `claude-opus-5-5`.",
+            "description": "The model, without a provider prefix or date, such as `claude-opus-5-6`.",
             "examples": [
-              "claude-opus-5-5"
+              "claude-opus-5-6"
             ],
             "type": "string"
           },

@@ -1555,18 +1555,18 @@ mod tests {
     #[test]
     fn the_judge_is_another_claude_model_by_default() {
         assert_eq!(
-            judge_model("claude-opus-5-5").as_deref(),
-            Some("claude-sonnet-5-5")
+            judge_model("claude-opus-5-6").as_deref(),
+            Some("claude-sonnet-5-6")
         );
         assert_eq!(
-            judge_model("claude-sonnet-5-5").as_deref(),
-            Some("claude-opus-5-5")
+            judge_model("claude-sonnet-5-6").as_deref(),
+            Some("claude-opus-5-6")
         );
         assert_eq!(
             judge_model("claude-haiku-4-5").as_deref(),
-            Some("claude-opus-5-5")
+            Some("claude-opus-5-6")
         );
-        assert_eq!(judge_model("").as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(judge_model("").as_deref(), Some("claude-opus-5-6"));
     }
 
     #[test]

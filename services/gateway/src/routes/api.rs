@@ -6601,8 +6601,8 @@ pub struct UsageFeature {
 /// One model's share of the month's tokens.
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct UsageModel {
-    /// The model, without a provider prefix or date, such as `claude-opus-5-5`.
-    #[schema(example = "claude-opus-5-5")]
+    /// The model, without a provider prefix or date, such as `claude-opus-5-6`.
+    #[schema(example = "claude-opus-5-6")]
     pub model: String,
     /// All four parts together.
     #[schema(example = 15120400)]
@@ -7076,7 +7076,7 @@ mod review_route_tests {
         assert_eq!(review_model_route(Some("sonnet")), "measured_light");
         assert_eq!(review_model_route(Some("strongest")), "strongest");
         // A save without the field keeps what was saved.
-        let none = json!({"primary_model": "claude-sonnet-5-5"});
+        let none = json!({"primary_model": "claude-sonnet-5-6"});
         assert_eq!(review_route_to_save(&none, None), Ok("measured_light"));
         assert_eq!(
             review_route_to_save(&none, Some("measured_light")),
@@ -7348,7 +7348,7 @@ mod plan_model_setting_tests {
 
     #[test]
     fn the_planning_model_is_its_own_setting_and_kept_when_a_save_leaves_it_out() {
-        let none = json!({"primary_model": "claude-sonnet-5-5", "heavy_model": "claude-opus-5-5"});
+        let none = json!({"primary_model": "claude-sonnet-5-6", "heavy_model": "claude-opus-5-6"});
         assert_eq!(plan_model_to_save(&none, None), Ok(String::new()));
         assert_eq!(
             plan_model_to_save(&none, Some("claude-fable-5-1")),
@@ -7371,7 +7371,7 @@ mod plan_model_setting_tests {
     #[test]
     fn the_key_is_checked_against_the_planning_model_too() {
         let m = with_planning(
-            models_in_use("claude-sonnet-5-5", "claude-opus-5-5", "strongest"),
+            models_in_use("claude-sonnet-5-6", "claude-opus-5-6", "strongest"),
             "claude-fable-5-1",
         );
         assert_eq!(
@@ -7383,7 +7383,7 @@ mod plan_model_setting_tests {
         );
         // Unset: plans run on the strongest, already checked as the heavy.
         let m = with_planning(
-            models_in_use("claude-sonnet-5-5", "claude-opus-5-5", "strongest"),
+            models_in_use("claude-sonnet-5-6", "claude-opus-5-6", "strongest"),
             "",
         );
         assert_eq!(m.len(), 2);
@@ -7491,18 +7491,18 @@ mod key_check_tests {
     fn every_model_the_settings_call_is_listed_once_primary_first() {
         assert_eq!(
             names(&models_in_use(
-                "claude-sonnet-5-5",
-                "claude-opus-5-5",
+                "claude-sonnet-5-6",
+                "claude-opus-5-6",
                 "measured_light"
             )),
-            vec!["claude-sonnet-5-5", "claude-opus-5-5"]
+            vec!["claude-sonnet-5-6", "claude-opus-5-6"]
         );
-        let m = models_in_use("claude-haiku-4-5", "claude-opus-5-5", "measured_light");
+        let m = models_in_use("claude-haiku-4-5", "claude-opus-5-6", "measured_light");
         assert_eq!(
             names(&m),
             vec![
                 "claude-haiku-4-5",
-                "claude-opus-5-5",
+                "claude-opus-5-6",
                 common::rewards::models::MEASURED_LIGHT_MODEL
             ]
         );
@@ -7518,10 +7518,10 @@ mod key_check_tests {
         assert_eq!(
             names(&models_in_use(
                 "claude-sonnet-4-20250514",
-                "claude-opus-5-5",
+                "claude-opus-5-6",
                 "strongest"
             )),
-            vec!["claude-sonnet-5-5", "claude-opus-5-5"]
+            vec!["claude-sonnet-5-6", "claude-opus-5-6"]
         );
     }
 
@@ -8289,7 +8289,7 @@ mod tests {
             cache_write_1h: 0,
             output: 1_000_000,
         };
-        let (_, names, values) = common::usage::add_expression("run", "claude-opus-5-5", &call);
+        let (_, names, values) = common::usage::add_expression("run", "claude-opus-5-6", &call);
         let mut analytics: std::collections::HashMap<String, A> = names
             .iter()
             .map(|(ph, a)| (a.clone(), values[&ph.replace("#a", ":v")].clone()))
@@ -8331,7 +8331,7 @@ mod tests {
         assert_eq!(off["features"][0]["total_tokens"], 71_320_000u64);
         let rate = off["cache_hit_rate"].as_f64().unwrap();
         assert!((rate - 61_400_000.0 / 70_320_000.0).abs() < 1e-9);
-        assert_eq!(off["models"][0]["model"], "claude-opus-5-5");
+        assert_eq!(off["models"][0]["model"], "claude-opus-5-6");
         assert_eq!(off["models"][0]["total_tokens"], 71_320_000u64);
         assert_eq!(off["models"][0]["cache_read_tokens"], 61_400_000u64);
         assert_eq!(off["models"][0]["cache_write_tokens"], 8_800_000u64);

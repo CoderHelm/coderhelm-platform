@@ -3,7 +3,7 @@
 //! Two providers: the Anthropic API with each team's own key (stored in
 //! Settings, AI models), or Amazon Bedrock in the install's own AWS account
 //! (no key: the services' IAM roles call Bedrock, and the model names a team
-//! picks, `claude-opus-5-5`, are mapped to Bedrock ids here).
+//! picks, `claude-opus-5-6`, are mapped to Bedrock ids here).
 //!
 //! The deploy config sets the first-boot default (`MODEL_PROVIDER`,
 //! `BEDROCK_INFERENCE_PREFIX`, `BEDROCK_MODEL_IDS`). On a self-hosted
@@ -364,7 +364,9 @@ pub fn bedrock_model_id(model: &str) -> String {
 /// [`bedrock_model_id`]'s rule: an explicit mapping wins; an id that is
 /// already a Bedrock id (`anthropic.` in it, or an ARN) is used as given;
 /// anything else becomes `<prefix>anthropic.<model>`, with the manifest's
-/// Bedrock name for models whose id carries a date.
+/// Bedrock name for models whose id carries a date, and its stand in for a
+/// model Bedrock doesn't offer under `prefix`
+/// ([`crate::model_ids::bedrock_model_for_prefix`]).
 pub fn map_model_id(model: &str, prefix: &str, map: &HashMap<String, String>) -> String {
     if let Some(id) = map.get(model) {
         return id.clone();
@@ -372,6 +374,7 @@ pub fn map_model_id(model: &str, prefix: &str, map: &HashMap<String, String>) ->
     if model.contains("anthropic.") || model.starts_with("arn:") {
         return model.to_string();
     }
+    let model = crate::model_ids::bedrock_model_for_prefix(model, prefix);
     let name = crate::model_ids::manifest()
         .bedrock_names
         .get(model)
@@ -583,6 +586,35 @@ mod tests {
         );
         let arn = "arn:aws:bedrock:us-east-1:111122223333:application-inference-profile/abc";
         assert_eq!(map_model_id(arn, "us.", &map), arn);
+        // Opus 5.6 is offered under us. and global. only: an install on
+        // another prefix calls Opus 5.5, in its own geography.
+        let none = HashMap::new();
+        assert_eq!(
+            map_model_id("claude-opus-5-6", "us.", &none),
+            "us.anthropic.claude-opus-5-6"
+        );
+        assert_eq!(
+            map_model_id("claude-opus-5-6", "global.", &none),
+            "global.anthropic.claude-opus-5-6"
+        );
+        assert_eq!(
+            map_model_id("claude-opus-5-6", "eu.", &none),
+            "eu.anthropic.claude-opus-5-5"
+        );
+        assert_eq!(
+            map_model_id("claude-sonnet-5-6", "", &none),
+            "anthropic.claude-sonnet-5-5"
+        );
+        // An admin's own id still wins.
+        let mut own = HashMap::new();
+        own.insert(
+            "claude-opus-5-6".to_string(),
+            "global.anthropic.claude-opus-5-6".to_string(),
+        );
+        assert_eq!(
+            map_model_id("claude-opus-5-6", "eu.", &own),
+            "global.anthropic.claude-opus-5-6"
+        );
     }
 
     #[test]

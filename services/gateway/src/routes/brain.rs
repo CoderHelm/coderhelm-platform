@@ -3013,7 +3013,7 @@ pub(crate) async fn load_provider(
     let primary = field("primary_model");
     let model = field("heavy_model")
         .or_else(|| primary.clone())
-        .unwrap_or_else(|| "claude-sonnet-5-5".to_string());
+        .unwrap_or_else(|| "claude-sonnet-5-6".to_string());
     let check = primary.unwrap_or_else(|| model.clone());
     (key, model, check)
 }

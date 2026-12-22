@@ -861,6 +861,9 @@ mod tests {
 
     #[test]
     fn always_thinking_models() {
+        assert!(is_always_thinking_model("claude-opus-5-6"));
+        assert!(is_always_thinking_model("claude-sonnet-5-6"));
+        assert!(is_always_thinking_model("us.anthropic.claude-opus-5-6"));
         assert!(is_always_thinking_model("claude-opus-5-5"));
         assert!(is_always_thinking_model("claude-sonnet-5-5"));
         assert!(is_always_thinking_model("claude-fable-5-1"));

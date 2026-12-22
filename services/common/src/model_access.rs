@@ -19,7 +19,7 @@ use crate::model_provider::Provider;
 /// What one test call found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Access {
-    /// The model's name (`claude-opus-5-5`).
+    /// The model's name (`claude-opus-5-6`).
     pub model: String,
     /// What was called: the Bedrock id, or the name on the Anthropic API.
     pub id: String,
@@ -61,6 +61,10 @@ pub fn bedrock_access_url(region: &str) -> String {
 /// Where Bedrock lists which models each region offers.
 pub const BEDROCK_REGIONS_URL: &str =
     "https://docs.aws.amazon.com/bedrock/latest/userguide/models-regions.html";
+/// AWS's Anthropic model cards: how to turn on the data retention a Covered
+/// Model (Opus 5.6) needs on Bedrock.
+pub const BEDROCK_RETENTION_URL: &str =
+    "https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards-anthropic.html";
 pub const IAM_ROLES_URL: &str = "https://console.aws.amazon.com/iam/home#/roles";
 pub const AWS_HEALTH_URL: &str = "https://health.aws.amazon.com/health/status";
 pub const ANTHROPIC_KEYS_URL: &str = "https://console.anthropic.com/settings/keys";
@@ -69,7 +73,12 @@ pub const ANTHROPIC_STATUS_URL: &str = "https://status.anthropic.com";
 /// Bedrock's refusal as a code, one for each fix.
 pub fn refusal_code(status: u16, message: &str) -> &'static str {
     let m = message.to_ascii_lowercase();
-    if m.contains("use case") || m.contains("use-case") {
+    if m.contains("data retention") {
+        // "data retention mode 'default' is not available for this model":
+        // a model that needs 30-day retention (Opus 5.6) in an account whose
+        // Bedrock retention mode keeps nothing.
+        "retention_required"
+    } else if m.contains("use case") || m.contains("use-case") {
         "use_case_required"
     } else if m.contains("being processed") || m.contains("subscription") && m.contains("pending") {
         "subscription_pending"
@@ -209,6 +218,11 @@ pub fn explain(
                     format!("Have someone allowed to subscribe in AWS Marketplace accept the terms for {model} on the Bedrock console's Model access page, then check again. If your teams use their own Anthropic API keys, switch this install to Anthropic API keys in Settings, System instead: while it is on Bedrock every team's runs call Bedrock, keys or not."),
                     access,
                 ),
+                "retention_required" => (
+                    format!("Bedrock refused {id}: {model} runs only with 30-day data retention, and this AWS account's Bedrock data retention in {region} keeps nothing."),
+                    format!("An AWS admin turns on a Bedrock data retention mode that keeps prompts and responses (such as aws_review) for this account in {region}, as the model's card in the AWS docs says, then checks again. To keep zero retention, set the Bedrock id for {model} to a model that doesn't need it (such as {prefix}anthropic.claude-opus-5-5) under Advanced in Settings, System, Models."),
+                    BEDROCK_RETENTION_URL.into(),
+                ),
                 "iam_denied" => (
                     format!("The CoderHelm roles aren't allowed to call {id}."),
                     "Deploy the install again so its roles may call Bedrock models, or remove the policy that denies it, then check again.".into(),
@@ -260,6 +274,7 @@ mod tests {
             ("Model access agreement not accepted", 403, "marketplace_failed", "accept the terms", "#/modelaccess"),
             ("User: arn:aws:sts::111122223333:assumed-role/x is not authorized to perform: bedrock:Converse", 403, "iam_denied", "call Bedrock models", "iam/home"),
             ("The provided model identifier is invalid.", 400, "not_available", "inference profile prefix", "models-regions"),
+            ("data retention mode 'default' is not available for this model", 400, "retention_required", "data retention mode", "model-cards-anthropic"),
             ("Throttled", 429, "transient", "Check again", "health.aws"),
             ("boom", 400, "unknown", "Check again", "health.aws"),
         ];

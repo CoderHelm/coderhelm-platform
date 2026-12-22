@@ -657,12 +657,18 @@ export class WorkerStack extends cdk.Stack {
       );
       const evalModel = "anthropic.claude-haiku-4-5-20251001-v1:0";
       // The reviewer's model (the worker's MODEL_ID default above, which
-      // generate_review and the critic run on). Keep EVAL_REVIEW_MODEL in
-      // .github/workflows/reviewer-evals.yml in step with it.
-      const evalReviewModel = "anthropic.claude-opus-5-5";
-      // The candidate the evals compare against the reviewer's model
-      // (workflow_dispatch input review_model in reviewer-evals.yml).
-      const evalCandidateModel = "anthropic.claude-sonnet-5-5";
+      // generate_review and the critic run on). EVAL_REVIEW_MODEL in
+      // .github/workflows/reviewer-evals.yml follows it once the account's
+      // Bedrock data retention lets Opus 5.6 run.
+      const evalReviewModel = "anthropic.claude-opus-5-6";
+      // The candidates the evals compare against the reviewer's model
+      // (workflow_dispatch input review_model in reviewer-evals.yml): the
+      // Sonnet the light routes run on, and the models before them.
+      const evalCandidateModels = [
+        "anthropic.claude-sonnet-5-6",
+        "anthropic.claude-opus-5-5",
+        "anthropic.claude-sonnet-5-5",
+      ];
       const evalRole = new iam.Role(this, "ReviewerEvalsRole", {
         roleName: `${prefix}-reviewer-evals`,
         description:
@@ -681,7 +687,7 @@ export class WorkerStack extends cdk.Stack {
           actions: ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
           // For each model, the US cross-region inference profile and the
           // model it routes to (any of the profile's regions).
-          resources: [evalModel, evalReviewModel, evalCandidateModel].flatMap((model) => [
+          resources: [evalModel, evalReviewModel, ...evalCandidateModels].flatMap((model) => [
             `arn:aws:bedrock:${this.region}:${this.account}:inference-profile/us.${model}`,
             `arn:aws:bedrock:*::foundation-model/${model}`,
           ]),
