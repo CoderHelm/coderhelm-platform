@@ -1129,7 +1129,7 @@ pub(super) async fn live_review_in_repo(
         16,
         8192,
         None,
-        None,
+        super::effort_eval::effort(),
         None,
         None,
         crate::agent::llm::AnswerForm::Auto,
@@ -1164,9 +1164,10 @@ pub(super) async fn live_review_in_repo(
             lessons: "",
             evidence: &evidence,
         };
-        let critic = crate::agent::anthropic::converse_simple(
+        let critic = crate::agent::anthropic::converse_simple_at(
             client,
             critic_model,
+            super::effort_eval::effort(),
             &review_agent::critic_system_prompt(&ctx),
             &review_agent::critic_user_prompt(&lr.diff, &out.findings, &ctx),
             usage,

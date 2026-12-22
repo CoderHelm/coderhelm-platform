@@ -17,6 +17,11 @@
 //!   recorded too, and a call dropped by its caller (an outer timeout) records
 //!   itself on the way out ([`settle_dropped_calls`] waits for those writes).
 //!
+//! A reply the model stopped because it could not match the request's JSON
+//! schema ([`SCHEMA_FAILED`]) is never an answer: it is recorded, dropped
+//! and asked again here ([`SCHEMA_RETRIES`] times), so no caller sees it,
+//! runs its tool calls or keeps it in a conversation.
+//!
 //! [`Accumulator`] rebuilds the final message (every block verbatim, thinking
 //! signatures included), the same JSON the non-streaming API returns.
 
@@ -476,9 +481,64 @@ fn api_error_text(body: &str) -> String {
     }
 }
 
+/// The `stop_reason` of a reply that could not be made to match the
+/// request's JSON schema: HTTP 200, with content that may be empty or cut.
+pub const SCHEMA_FAILED: &str = "schema_enforcement_failed";
+
+/// How often a reply that failed its schema is asked for again before the
+/// call fails with a typed error. Each one is billed.
+pub const SCHEMA_RETRIES: usize = 2;
+
+/// What Bedrock says instead of [`SCHEMA_FAILED`], in a 400 or in an error
+/// that ends the stream.
+const BEDROCK_SCHEMA_FAILED: &str = "could not be completed to match the schema";
+
+/// The failure of a call whose every reply failed its schema.
+fn schema_error(model_id: &str) -> ModelCallError {
+    ModelCallError::new(
+        ModelErrorKind::BadOutput,
+        format!(
+            "the model's reply did not match the JSON schema it was asked for, {} times",
+            SCHEMA_RETRIES + 1
+        ),
+    )
+    .for_model(model_id)
+}
+
+/// What one round of attempts came to, for [`until_schema_holds`].
+enum Asked {
+    /// An answer.
+    Reply(Streamed),
+    /// It failed its schema: the usage of every attempt, to count.
+    SchemaFailed(Vec<CallUsage>),
+}
+
+fn asked(got: Result<Streamed, ModelCallError>) -> Result<Asked, ModelCallError> {
+    match got {
+        Ok(s) if s.message["stop_reason"] == SCHEMA_FAILED => {
+            let mut spent = s.retried;
+            spent.push(s.usage);
+            Ok(Asked::SchemaFailed(spent))
+        }
+        Ok(s) => Ok(Asked::Reply(s)),
+        Err(e) if e.message.contains(BEDROCK_SCHEMA_FAILED) => Ok(Asked::SchemaFailed(Vec::new())),
+        Err(e) => Err(e),
+    }
+}
+
 /// The failure an `error` event in the stream stands for.
 fn stream_error_kind(err: &Value) -> ModelCallError {
     let t = err["type"].as_str().unwrap_or("");
+    // Never sent again as a broken reply is: it has its own bounded retry.
+    if err["message"]
+        .as_str()
+        .is_some_and(|m| m.contains(BEDROCK_SCHEMA_FAILED))
+    {
+        return ModelCallError::new(
+            ModelErrorKind::BadOutput,
+            err["message"].as_str().unwrap_or(""),
+        );
+    }
     let status = match t {
         "overloaded_error" => 529,
         "rate_limit_error" => 429,
@@ -499,9 +559,42 @@ fn stream_error_kind(err: &Value) -> ModelCallError {
 /// `meter`. Transient failures are retried on `schedule` like
 /// [`crate::model_retry::send`], and so is a reply that broke off; each
 /// attempt that got a reply is its own recorded call. `request_bytes` is the
-/// body size, for the rare estimate when no `message_start` arrived.
+/// body size, for the rare estimate when no `message_start` arrived. A
+/// reply that failed its JSON schema is asked for again ([`SCHEMA_RETRIES`]).
 pub async fn send_metered<F>(
     build: F,
+    schedule: &[u64],
+    label: &str,
+    meter: &UsageMeter,
+    model_id: &str,
+    request_bytes: u64,
+) -> Result<Streamed, ModelCallError>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    let mut spent = Vec::new();
+    for ask in 0..=SCHEMA_RETRIES {
+        match asked(send_attempts(&build, schedule, label, meter, model_id, request_bytes).await)? {
+            Asked::Reply(mut s) => {
+                spent.append(&mut s.retried);
+                s.retried = spent;
+                return Ok(s);
+            }
+            Asked::SchemaFailed(mut used) => spent.append(&mut used),
+        }
+        warn!(
+            caller = label,
+            model = model_id,
+            ask = ask + 1,
+            "The reply did not match its JSON schema: dropped"
+        );
+    }
+    Err(schema_error(model_id))
+}
+
+/// [`send_metered`]'s attempts at one reply.
+async fn send_attempts<F>(
+    build: &F,
     schedule: &[u64],
     label: &str,
     meter: &UsageMeter,
@@ -751,7 +844,55 @@ pub async fn open_bedrock_metered(
 /// failures and broken replies. A non-streaming InvokeModel that died after
 /// Bedrock started work was billed and recorded as nothing; this path can't
 /// lose it.
+///
+/// Bedrock takes a request's whole output limit from the account's tokens
+/// per minute when it starts, whatever the reply comes to. An account with a
+/// small quota can refuse a request for a long reply however often it is
+/// sent, so after a 429 it is sent with [`REPLY_TOKENS`] instead.
+///
+/// [`REPLY_TOKENS`]: crate::model_caps::REPLY_TOKENS
 pub async fn send_bedrock_metered(
+    client: &aws_sdk_bedrockruntime::Client,
+    bedrock_id: &str,
+    body: &[u8],
+    schedule: &[u64],
+    meter: &UsageMeter,
+    model_id: &str,
+) -> Result<Streamed, ModelCallError> {
+    let mut spent = Vec::new();
+    for ask in 0..=SCHEMA_RETRIES {
+        let got = send_bedrock_attempts(client, bedrock_id, body, schedule, meter, model_id).await;
+        match asked(got)? {
+            Asked::Reply(mut s) => {
+                spent.append(&mut s.retried);
+                s.retried = spent;
+                return Ok(s);
+            }
+            Asked::SchemaFailed(mut used) => spent.append(&mut used),
+        }
+        warn!(
+            model = bedrock_id,
+            ask = ask + 1,
+            "The Bedrock reply did not match its JSON schema: dropped"
+        );
+    }
+    Err(schema_error(model_id))
+}
+
+/// `body` asking for no more than [`crate::model_caps::REPLY_TOKENS`] of
+/// output, or `None` when it already does.
+fn with_a_shorter_reply(body: &[u8]) -> Option<Vec<u8>> {
+    let mut v: Value = serde_json::from_slice(body).ok()?;
+    let limit = i64::from(crate::model_caps::REPLY_TOKENS);
+    if v["max_tokens"].as_i64()? <= limit {
+        return None;
+    }
+    v["max_tokens"] = json!(limit);
+    serde_json::to_vec(&v).ok()
+}
+
+/// [`send_bedrock_metered`]'s attempts at one reply.
+async fn send_bedrock_attempts(
     client: &aws_sdk_bedrockruntime::Client,
     bedrock_id: &str,
     body: &[u8],
@@ -761,10 +902,15 @@ pub async fn send_bedrock_metered(
 ) -> Result<Streamed, ModelCallError> {
     let attempts = schedule.len() + 1;
     let mut retried = Vec::new();
+    let mut shorter: Option<Vec<u8>> = None;
     for attempt in 0..attempts {
         let last = attempt + 1 == attempts;
         let (mut stream, mut flight) = match start_bedrock(
-            client, bedrock_id, body, meter, model_id,
+            client,
+            bedrock_id,
+            shorter.as_deref().unwrap_or(body),
+            meter,
+            model_id,
         )
         .await
         {
@@ -773,7 +919,10 @@ pub async fn send_bedrock_metered(
                 if last || !e.is_transient() || past(deadline()) {
                     return Err(e);
                 }
-                warn!(model = %bedrock_id, attempt, error = %e, "Bedrock call failed, retrying");
+                if e.status() == Some(429) && shorter.is_none() {
+                    shorter = with_a_shorter_reply(body);
+                }
+                warn!(model = %bedrock_id, attempt, shorter = shorter.is_some(), error = %e, "Bedrock call failed, retrying");
                 tokio::time::sleep(backoff(schedule, attempt, None)).await;
                 continue;
             }
@@ -1137,6 +1286,83 @@ mod tests {
         let err = call(&url, &[], &meter).await.unwrap_err();
         assert_eq!(err.kind, ModelErrorKind::Status(529));
         assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    fn schema_failed(text: &str, output: u64) -> String {
+        start(10, 0, 0)
+            + &text_block(text)
+            + &ev(json!({"type":"content_block_stop","index":0}))
+            + &ev(
+                json!({"type":"message_delta","delta":{"stop_reason":"schema_enforcement_failed","stop_details":null},"usage":{"output_tokens":output}}),
+            )
+            + &ev(json!({"type":"message_stop"}))
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_failed_its_schema_is_dropped_and_asked_again() {
+        let ok = start(10, 0, 0) + &text_block("{\"a\":1}") + &end(7);
+        let (url, hits) = server(vec![
+            Reply::Stream(schema_failed("{\"a\":", 90)),
+            Reply::Stream(ok),
+        ])
+        .await;
+        let (meter, calls) = UsageMeter::memory("t1");
+        // No schedule: this retry is its own, never the network's.
+        let out = call(&url, &[], &meter).await.unwrap();
+        assert_eq!(out.message["content"][0]["text"], "{\"a\":1}");
+        assert_eq!(out.message["stop_reason"], "end_turn");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        // The dropped reply was billed: the run and the team count it.
+        assert_eq!(out.retried.len(), 1);
+        assert_eq!(out.retried[0].output, 90);
+        let got = calls.lock().unwrap().clone();
+        assert_eq!(got.len(), 2);
+        assert!(!got[0].estimated);
+    }
+
+    #[tokio::test]
+    async fn a_schema_no_reply_matches_is_a_typed_error_after_a_bounded_number_of_asks() {
+        let (url, hits) = server(vec![Reply::Stream(schema_failed("", 5))]).await;
+        let (meter, calls) = UsageMeter::memory("t1");
+        let err = call(&url, &[0, 0, 0, 0, 0], &meter).await.unwrap_err();
+        assert_eq!(err.kind, ModelErrorKind::BadOutput);
+        assert!(!err.is_transient(), "no caller sends it round again");
+        assert_eq!(hits.load(Ordering::SeqCst), SCHEMA_RETRIES + 1);
+        assert_eq!(calls.lock().unwrap().len(), SCHEMA_RETRIES + 1);
+    }
+
+    #[test]
+    fn bedrocks_words_for_a_failed_schema_are_the_same_failure() {
+        let said = "The response could not be completed to match the schema. Try again.";
+        let refused = ModelCallError::new(ModelErrorKind::Status(400), said);
+        assert!(matches!(asked(Err(refused)), Ok(Asked::SchemaFailed(_))));
+        // In a stream's error event: not a broken reply to send five times.
+        let e = stream_error_kind(&json!({"type": "invalid_request_error", "message": said}));
+        assert!(!e.is_transient());
+        assert!(matches!(asked(Err(e)), Ok(Asked::SchemaFailed(_))));
+        // Any other 400 stays what it is.
+        let other = ModelCallError::new(ModelErrorKind::Status(400), "messages: too long");
+        assert!(asked(Err(other)).is_err());
+    }
+
+    #[test]
+    fn a_throttled_long_reply_is_asked_for_shorter_with_nothing_else_changed() {
+        let body = json!({"max_tokens": 128000, "messages": [{"role": "user", "content": "x"}],
+            "output_config": {"effort": "high"}});
+        let got: Value = serde_json::from_slice(
+            &with_a_shorter_reply(&serde_json::to_vec(&body).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(got["max_tokens"], 16384);
+        assert_eq!(got["messages"], body["messages"]);
+        assert_eq!(got["output_config"], body["output_config"]);
+        for small in [
+            json!({"max_tokens": 16384}),
+            json!({"max_tokens": 1}),
+            json!({}),
+        ] {
+            assert!(with_a_shorter_reply(&serde_json::to_vec(&small).unwrap()).is_none());
+        }
     }
 
     #[tokio::test]

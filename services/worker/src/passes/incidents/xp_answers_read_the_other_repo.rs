@@ -255,6 +255,7 @@ fn every_agent_context_reads_the_whole_installation() {
         "agent/anthropic.rs",
         "passes/review_eval.rs",
         "passes/model_route_eval.rs",
+        "passes/effort_eval.rs",
         "passes/app_map_trace.rs",
     ];
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

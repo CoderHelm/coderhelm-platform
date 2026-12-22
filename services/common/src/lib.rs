@@ -230,6 +230,7 @@ pub mod merged_ticket;
 pub mod messages;
 /// Retrying model API calls on transient failures, classified by status.
 pub mod model_retry;
+pub mod model_schema;
 /// A model provider that refused the team's key or stayed busy: a run's wait.
 pub mod provider_wait;
 /// The index of teams that have per-repository reviewer configs.

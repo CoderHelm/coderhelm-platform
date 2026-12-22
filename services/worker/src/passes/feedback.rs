@@ -1195,7 +1195,7 @@ Rules:
             &mut usage,
             llm::ConverseOptions {
                 max_turns: 40,
-                max_tokens: 16384,
+                max_tokens: common::model_caps::long_reply_tokens(model_id),
                 deadline: Some(super::round::deadline(start)),
                 effort: None,
             },
@@ -1408,7 +1408,7 @@ Rules:
                     &mut usage,
                     llm::ConverseOptions {
                         max_turns: 20,
-                        max_tokens: 16384,
+                        max_tokens: common::model_caps::long_reply_tokens(model_id),
                         deadline: Some(super::round::deadline(start)),
                         effort: None,
                     },

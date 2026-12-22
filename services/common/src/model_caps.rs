@@ -45,9 +45,44 @@ pub struct Caps {
     pub always_thinking: bool,
     /// The sampling parameters it takes at a non-default value.
     pub sampling: Vec<Sampling>,
+    /// The most output tokens a request may ask for, thinking included.
+    /// `None`: not known, the request is sent as its caller wrote it.
+    #[serde(default)]
+    pub max_output: Option<i32>,
+    /// Its prompting guide has the note about slow commands, sent as a
+    /// system message after the results of the slow one.
+    #[serde(default)]
+    pub slow_command_reminder: bool,
+}
+
+/// The output limit of a loop that writes code or a plan, on a model whose
+/// thinking counts toward it: 128,000, what Anthropic asks for agentic
+/// coding.
+pub const LONG_REPLY_TOKENS: i32 = 128_000;
+
+/// The output limit of the same loop on any other model.
+pub const REPLY_TOKENS: i32 = 16_384;
+
+/// The output limit of a loop that writes code, a fix or a plan on
+/// `model_id`: [`LONG_REPLY_TOKENS`] where the model thinks on every request
+/// and accepts that many, [`REPLY_TOKENS`] on every other model. A limit is
+/// not a target: a model that needs less writes less, and only what is
+/// written is billed.
+pub fn long_reply_tokens(model_id: &str) -> i32 {
+    let c = caps(model_id);
+    if c.always_thinking && c.max_output.is_some_and(|m| m >= LONG_REPLY_TOKENS) {
+        LONG_REPLY_TOKENS
+    } else {
+        REPLY_TOKENS
+    }
 }
 
 impl Caps {
+    /// `asked`, or the model's own maximum when that is less.
+    pub fn output_limit(&self, asked: i32) -> i32 {
+        self.max_output.map_or(asked, |m| asked.min(m))
+    }
+
     /// Whether a request may carry `s` at a non-default value.
     pub fn accepts(&self, s: Sampling) -> bool {
         self.sampling.contains(&s)
@@ -77,6 +112,8 @@ static UNKNOWN: Caps = Caps {
     prefix: String::new(),
     always_thinking: false,
     sampling: Vec::new(),
+    max_output: None,
+    slow_command_reminder: false,
 };
 
 /// Whether `prefix` starts `id` and ends at a word of it.
@@ -157,6 +194,55 @@ mod tests {
             let c = caps(m);
             assert!(!c.always_thinking, "{m}");
             assert!(Sampling::ALL.iter().all(|s| !c.accepts(*s)), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_long_reply_is_asked_only_of_a_model_that_accepts_it() {
+        for m in [
+            "claude-opus-5-6",
+            "claude-opus-5-5",
+            "claude-sonnet-5-6",
+            "claude-fable-5-2",
+            "us.anthropic.claude-opus-5-6",
+        ] {
+            assert_eq!(long_reply_tokens(m), 128_000, "{m}");
+        }
+        for m in [
+            "claude-haiku-5-5",
+            "claude-opus-4-8",
+            "claude-sonnet-4-5",
+            "claude-haiku-4-5",
+            "claude-opus-4-1",
+            "claude-3-5-haiku",
+            "claude-newmodel-1",
+        ] {
+            assert_eq!(long_reply_tokens(m), 16_384, "{m}");
+        }
+        // Whatever a caller asks for, no model is sent more than it takes.
+        for c in table() {
+            assert!(c.output_limit(256_000) <= c.max_output.unwrap_or(256_000));
+        }
+        assert_eq!(caps("claude-haiku-4-5").output_limit(128_000), 64_000);
+        assert_eq!(caps("claude-opus-4-1").output_limit(128_000), 32_000);
+        assert_eq!(caps("claude-opus-5-6").output_limit(256_000), 128_000);
+        assert_eq!(caps("claude-newmodel-1").output_limit(256_000), 256_000);
+    }
+
+    #[test]
+    fn the_slow_command_note_is_for_the_model_whose_guide_has_it() {
+        assert!(caps("claude-opus-5-6").slow_command_reminder);
+        assert!(caps("us.anthropic.claude-opus-5-6").slow_command_reminder);
+        for m in [
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-opus-4-8",
+            "claude-newmodel-1",
+        ] {
+            assert!(!caps(m).slow_command_reminder, "{m}");
         }
     }
 

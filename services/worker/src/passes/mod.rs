@@ -1477,6 +1477,8 @@ pub mod e2e_reads;
 pub mod e2e_screens;
 pub mod e2e_setup;
 pub mod earned;
+#[cfg(test)]
+mod effort_eval;
 pub mod email_events;
 mod explore_guard;
 pub mod feature;

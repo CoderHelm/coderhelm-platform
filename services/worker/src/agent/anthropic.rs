@@ -31,6 +31,24 @@ pub const WRAP_UP_NOTE: &str = "[SYSTEM NOTE — DEADLINE] You are almost out of
 
 static ANTHROPIC_VERSION: &str = "2023-06-01";
 
+/// How long a connection to the API may take to open.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a reply may be silent before it counts as broken off. The API
+/// sends a ping at least every 30 seconds while the model thinks. There is
+/// no limit on the whole reply here: it was once five minutes, which cut any
+/// longer reply off and paid for it again from the start. What bounds a
+/// reply is the step's own deadline (`common::model_stream`).
+const SILENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn http_client(connect: std::time::Duration, silence: std::time::Duration) -> Client {
+    Client::builder()
+        .connect_timeout(connect)
+        .read_timeout(silence)
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
 /// Reusable Anthropic client.
 pub struct AnthropicClient {
     http: Client,
@@ -51,10 +69,7 @@ pub struct AnthropicClient {
 impl AnthropicClient {
     pub fn new(api_key: String, meter: common::usage::UsageMeter) -> Self {
         Self {
-            http: Client::builder()
-                .timeout(std::time::Duration::from_secs(300))
-                .build()
-                .unwrap_or_else(|_| Client::new()),
+            http: http_client(CONNECT_TIMEOUT, SILENCE_TIMEOUT),
             #[cfg(test)]
             url: crate::replay_local::model_url(&api_key),
             #[cfg(not(test))]
@@ -169,13 +184,18 @@ fn apply_sampling(request: &mut MessagesRequest, wish: SamplingWish) {
 }
 
 /// The JSON body of a request: what it holds, less any sampling parameter
-/// the model doesn't take (`common::model_caps`). Both the Anthropic API and
+/// the model doesn't take, with an output limit the model accepts
+/// (`common::model_caps`). Both the Anthropic API and
 /// the Bedrock path serialize through here, so a field set directly can't
 /// reach a model that answers it with a 400.
 fn request_body(request: &MessagesRequest) -> Result<Value, serde_json::Error> {
     let mut body = serde_json::to_value(request)?;
     let caps = common::model_caps::caps(&request.model);
     if let Some(o) = body.as_object_mut() {
+        o.insert(
+            "max_tokens".into(),
+            json!(caps.output_limit(request.max_tokens)),
+        );
         for s in common::model_caps::Sampling::ALL {
             if !caps.accepts(s) {
                 o.remove(s.as_str());
@@ -253,11 +273,19 @@ fn clear_tool_uses_edit() -> Value {
 }
 
 /// The top-level (automatic) breakpoint for a tool loop turn: only when
-/// another turn may read it back. Five minutes: turns follow each other
-/// within seconds, and a 1-hour entry may never come after a 5-minute one.
-fn tail_cache(another_turn_may_follow: bool) -> Option<CacheControl> {
-    another_turn_may_follow.then(CacheControl::five_minutes)
+/// another turn may read it back. Five minutes, as turns follow each other
+/// within seconds, unless the loop asked for an hour
+/// ([`CONVERSATION_FOR_AN_HOUR`]): a 1-hour entry may never come after a
+/// 5-minute one, so then every breakpoint before it is an hour's too.
+fn tail_cache(another_turn_may_follow: bool, life: PrefixLife) -> Option<CacheControl> {
+    another_turn_may_follow.then(|| life.rest_cache())
 }
+
+/// In a system prompt, anywhere: this loop's whole conversation is cached
+/// for an hour, because the repository's checks are known to run longer than
+/// the five-minute cache lives (`super::loop_gaps`). Never reaches the
+/// model.
+pub(crate) const CONVERSATION_FOR_AN_HOUR: &str = "\u{1d}";
 
 /// Where a system prompt's shared prefix ends. A caller that builds the
 /// same opening for every pass of a run (the coder's rules, the repository's
@@ -287,12 +315,16 @@ pub(crate) enum PrefixLife {
     FiveMinutes,
     /// [`SHARED_PREFIX_END`]: an agent loop that resumes after a long wait.
     OneHour,
+    /// [`CONVERSATION_FOR_AN_HOUR`]: the prefix and everything after it.
+    AllAnHour,
 }
 
 impl PrefixLife {
     /// The prefix lifetime a system prompt asks for by its marker.
     pub(crate) fn of(system: &str) -> Self {
-        if system.contains(SHARED_PREFIX_END) {
+        if system.contains(CONVERSATION_FOR_AN_HOUR) {
+            PrefixLife::AllAnHour
+        } else if system.contains(SHARED_PREFIX_END) {
             PrefixLife::OneHour
         } else if system.contains(SHORT_PREFIX_END) {
             PrefixLife::FiveMinutes
@@ -303,7 +335,16 @@ impl PrefixLife {
 
     fn shared_cache(self) -> CacheControl {
         match self {
-            PrefixLife::OneHour => CacheControl::one_hour(),
+            PrefixLife::OneHour | PrefixLife::AllAnHour => CacheControl::one_hour(),
+            _ => CacheControl::five_minutes(),
+        }
+    }
+
+    /// What comes after the shared prefix: the pass's own sections and the
+    /// conversation.
+    fn rest_cache(self) -> CacheControl {
+        match self {
+            PrefixLife::AllAnHour => CacheControl::one_hour(),
             _ => CacheControl::five_minutes(),
         }
     }
@@ -314,13 +355,14 @@ impl PrefixLife {
 /// one, one block cached for five minutes, as before.
 fn system_blocks(system: &str) -> Vec<SystemBlock> {
     let life = PrefixLife::of(system);
-    let marker = match life {
+    let system = &system.replace(CONVERSATION_FOR_AN_HOUR, "");
+    let marker = match PrefixLife::of(system) {
         PrefixLife::OneHour => SHARED_PREFIX_END,
         PrefixLife::FiveMinutes => SHORT_PREFIX_END,
-        PrefixLife::None => {
+        PrefixLife::None | PrefixLife::AllAnHour => {
             return vec![SystemBlock::Text {
                 text: system.to_string(),
-                cache_control: Some(CacheControl::five_minutes()),
+                cache_control: Some(life.rest_cache()),
             }]
         }
     };
@@ -335,7 +377,7 @@ fn system_blocks(system: &str) -> Vec<SystemBlock> {
     if !rest.trim().is_empty() {
         blocks.push(SystemBlock::Text {
             text: rest,
-            cache_control: Some(CacheControl::five_minutes()),
+            cache_control: Some(life.rest_cache()),
         });
     }
     blocks
@@ -539,6 +581,11 @@ pub enum StopReason {
     /// It reached the model's context window
     /// (`model_context_window_exceeded`): the end of the reply is missing.
     ContextWindow,
+    /// The reply could not be made to match the request's JSON schema
+    /// (`schema_enforcement_failed`): nothing in it can be used, not its
+    /// text and not its tool calls. `common::model_stream` drops such a
+    /// reply and asks again, so a caller sees the typed error, never this.
+    SchemaFailed,
     /// None was given, or one this release doesn't name.
     Unknown,
 }
@@ -554,6 +601,7 @@ impl StopReason {
             Some("pause_turn") => StopReason::PauseTurn,
             Some("refusal") => StopReason::Refusal,
             Some("model_context_window_exceeded") => StopReason::ContextWindow,
+            Some(common::model_stream::SCHEMA_FAILED) => StopReason::SchemaFailed,
             _ => StopReason::Unknown,
         }
     }
@@ -599,6 +647,18 @@ pub async fn converse_simple(
     user_message: &str,
     usage: &mut crate::models::TokenUsage,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    converse_simple_at(client, model_id, None, system, user_message, usage).await
+}
+
+/// [`converse_simple`] at a named effort (`None`: the default, high).
+pub(crate) async fn converse_simple_at(
+    client: &AnthropicClient,
+    model_id: &str,
+    effort: Option<&str>,
+    system: &str,
+    user_message: &str,
+    usage: &mut crate::models::TokenUsage,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let mut request = MessagesRequest {
         model: model_id.to_string(),
         max_tokens: 16384,
@@ -624,7 +684,7 @@ pub async fn converse_simple(
         top_p: None,
         top_k: None,
     };
-    apply_model_family(&mut request, None, false);
+    apply_model_family(&mut request, effort, false);
 
     let resp = send_request(client, &request, usage).await?;
     if let Some(refusal) = resp.refusal() {
@@ -743,13 +803,13 @@ pub async fn converse_json_shared(
             refusal,
         )));
     }
-    if resp.stop_reason.as_deref() == Some("max_tokens") {
+    if resp.stop().cut() {
         return Err(Box::new(ModelCallError::new(
             ModelErrorKind::Truncated,
             "the answer was cut off before it finished",
         )));
     }
-    let text = extract_text(&resp.blocks())?;
+    let text = last_text(&resp.blocks());
     serde_json::from_str(json_object(&text)).map_err(|e| {
         Box::new(ModelCallError::new(
             ModelErrorKind::BadOutput,
@@ -818,6 +878,11 @@ fn json_request(
     if constrained {
         request.output_config = Some(json_output_config(request.output_config.take(), schema));
     }
+    debug_assert_eq!(
+        common::model_schema::problems(schema),
+        Vec::<String>::new(),
+        "the API answers this schema with a 400"
+    );
     // A decline is an error to see, not an answer from another model.
     request.fallbacks = None;
     request
@@ -848,6 +913,19 @@ pub(crate) fn json_request_body(
         max_tokens,
     );
     serde_json::to_string(&request).expect("a request serializes")
+}
+
+/// The last text block of a reply: where a structured answer is. Text the
+/// model wrote before it is not part of the answer.
+fn last_text(blocks: &[ContentBlock]) -> String {
+    blocks
+        .iter()
+        .rev()
+        .find_map(|b| match b {
+            ContentBlock::Text { text } if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// The JSON object in an answer: from its first `{` to its last `}`, so a
@@ -927,6 +1005,16 @@ pub async fn converse_tool_loop(
     // A document's text written before a cut: the answer is that text and
     // its continuation, never the continuation alone.
     let mut written = String::new();
+    // A command of the last turn was slow and the model is told so before
+    // its next one. A conversation that goes on in a second loop may have
+    // had the note a moment ago.
+    let mut slow = SlowNotes {
+        due: false,
+        told: messages
+            .iter()
+            .any(|(role, _)| role == "system")
+            .then(std::time::Instant::now),
+    };
 
     loop {
         turns += 1;
@@ -1049,6 +1137,24 @@ pub async fn converse_tool_loop(
             }
         }
 
+        // Last, right before the request: a system message goes after a
+        // user turn and nothing but the model's reply may follow it.
+        if slow.take(std::time::Instant::now()) && !answer_now {
+            log_note(
+                conversation_log.as_deref_mut(),
+                call,
+                turns,
+                common::agent_log::NoteKind::SlowCommand,
+                SLOW_COMMAND_NOTE,
+            );
+            messages.push((
+                "system".to_string(),
+                vec![json!({"type": "text", "text": SLOW_COMMAND_NOTE})],
+            ));
+        }
+
+        // A reply that can't end before the step does is lost whole.
+        let max_tokens = turn_limit(max_tokens, time_for_a_reply(deadline));
         let request = tool_loop_request(
             model_id,
             max_tokens,
@@ -1060,12 +1166,25 @@ pub async fn converse_tool_loop(
         );
 
         let asked_at = common::agent_log::now();
-        let response = send_request(client, &request, usage).await?;
+        let response = match send_request(client, &request, usage).await {
+            Ok(r) => match r.refusal() {
+                Some(refusal) => Err(refusal.into()),
+                None => Ok(r),
+            },
+            Err(e) => Err(e),
+        };
+        let response = match response {
+            Ok(r) => r,
+            Err(e) => {
+                // No reply follows the note, and a caller that goes on
+                // with this conversation adds a user turn: it goes.
+                if messages.last().is_some_and(|(role, _)| role == "system") {
+                    messages.pop();
+                }
+                return Err(e);
+            }
+        };
         let answered_at = common::agent_log::now();
-
-        if let Some(refusal) = response.refusal() {
-            return Err(refusal.into());
-        }
 
         // Context compaction — aggressively clear old tool results every turn.
         // The model has already consumed them; keeping them in history is pure token waste.
@@ -1171,9 +1290,10 @@ pub async fn converse_tool_loop(
                 // text or call can't be sent back. Dropping the last turn
                 // leaves the history before it untouched, so every earlier
                 // thinking block still round-trips. The note goes on the
-                // last user turn instead.
+                // last user turn instead (a system message may stand after
+                // it, and no user turn may follow that one).
                 messages.pop();
-                match messages.last_mut() {
+                match messages.iter_mut().rev().find(|(role, _)| role != "system") {
                     Some((role, content)) if role == "user" => {
                         content.push(json!({"type": "text", "text": note}));
                     }
@@ -1392,6 +1512,7 @@ pub async fn converse_tool_loop(
             };
             let duration_ms = tool_start.elapsed().as_millis() as u64;
             usage.record_tool_call(tool_name, duration_ms);
+            slow.due |= wants_slow_note(model_id, tool_name, duration_ms);
             let (content, is_error) = match ran {
                 Ok(result) => {
                     info!(tool = %tool_name, duration_ms, "Tool completed");
@@ -1524,6 +1645,112 @@ pub async fn converse_tool_loop(
     }
 }
 
+/// A command that runs longer than this is slow.
+const SLOW_COMMAND_MS: u64 = 15_000;
+
+/// The least time between two notes about slow commands.
+const SLOW_NOTE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The tools that run the repository's own commands.
+const COMMAND_TOOLS: &[&str] = &[
+    "bash",
+    "run_checks",
+    "run_codegen",
+    common::host_steps::RUN_SCRIPT,
+];
+
+/// Anthropic's note about slow commands, word for word (Prompting Claude
+/// Opus 5.6, "Speed up slow commands"). It asks for faster commands, never
+/// for fewer checks.
+pub(crate) const SLOW_COMMAND_NOTE: &str = "One of your commands was slow. From now on, make slow \
+    commands finish sooner. Still run every test and check you normally would, just as often, \
+    including the slow ones. Split slow commands, such as test suites, into parts that don't \
+    depend on each other and run them at the same time in one tool call. When you write a script \
+    to check or measure something, make it finish in about a minute, unless you need a longer run \
+    to get a reliable answer. Don't save time in a way that could overload the computer, damage \
+    the user's project, or make the results less reliable. Before deleting something you didn't \
+    create, look at what it contains, and ask first if it holds anything the user didn't mention. \
+    Still ask for authorization when you normally would, and keep working if the user asked you \
+    to.";
+
+/// Whether a tool call that took `ms` is a slow command the model is told
+/// about: only a model whose own guide has the note is (`common::model_caps`).
+fn wants_slow_note(model_id: &str, tool: &str, ms: u64) -> bool {
+    ms > slow_after_ms()
+        && COMMAND_TOOLS.contains(&tool)
+        && common::model_caps::caps(model_id).slow_command_reminder
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// What counts as slow in a test that can't wait fifteen seconds.
+    static SLOW_AFTER_MS: u64;
+}
+
+fn slow_after_ms() -> u64 {
+    #[cfg(test)]
+    if let Ok(ms) = SLOW_AFTER_MS.try_with(|v| *v) {
+        return ms;
+    }
+    SLOW_COMMAND_MS
+}
+
+/// When a loop's model is told about a slow command.
+#[derive(Default)]
+struct SlowNotes {
+    /// A command of the last turn was slow.
+    due: bool,
+    told: Option<std::time::Instant>,
+}
+
+impl SlowNotes {
+    /// Whether the note goes with the request sent `now`: a command was slow
+    /// and the last note is [`SLOW_NOTE_EVERY`] old. Within that time the
+    /// slow command goes without one.
+    fn take(&mut self, now: std::time::Instant) -> bool {
+        let go = std::mem::take(&mut self.due)
+            && self
+                .told
+                .is_none_or(|t| now.saturating_duration_since(t) >= SLOW_NOTE_EVERY);
+        if go {
+            self.told = Some(now);
+        }
+        go
+    }
+}
+
+/// The output a model can be counted on to write in a second. Measured
+/// replies ran at 90 to 100 with everything around them; a slower minute
+/// must still end in time.
+const TOKENS_PER_SECOND: u64 = 60;
+
+/// Kept free after a reply: its tool calls still run in this step.
+const AFTER_A_REPLY: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The time a reply may take: to the loop's deadline or the step's own end,
+/// whichever is first. `None` with neither.
+fn time_for_a_reply(deadline: Option<std::time::Instant>) -> Option<std::time::Duration> {
+    let own = deadline.map(|d| d.saturating_duration_since(std::time::Instant::now()));
+    match (own, common::model_stream::time_left()) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// One turn's output limit: the loop's, less what could not be written in
+/// the time left, and never under the limit every loop had before the long
+/// one ([`common::model_caps::REPLY_TOKENS`]). A reply still being written
+/// when the step ends is lost and billed; one that stops at its limit is
+/// kept and taken further.
+fn turn_limit(max_tokens: i32, left: Option<std::time::Duration>) -> i32 {
+    let Some(left) = left else {
+        return max_tokens;
+    };
+    let fits = left.saturating_sub(AFTER_A_REPLY).as_secs() * TOKENS_PER_SECOND;
+    let fits = i32::try_from(fits).unwrap_or(i32::MAX);
+    max_tokens.min(fits.max(common::model_caps::REPLY_TOKENS))
+}
+
 /// The note the loop sends when every tool step is used.
 pub(crate) const TOOLS_OFF_NOTE: &str =
     "[SYSTEM NOTE] You have used every tool step. Tools are now off. \
@@ -1653,7 +1880,10 @@ fn tool_loop_request(
         // (no tools, or the answer-now turn) the tail would be written
         // at 1.25x input and never read. The system and tool breakpoints
         // still cache what other calls share.
-        cache_control: tail_cache(!api_tools.is_empty() && !answer_now),
+        cache_control: tail_cache(
+            !api_tools.is_empty() && !answer_now,
+            PrefixLife::of(system_prompt),
+        ),
         thinking: None,
         output_config: None,
         context_management: None,
@@ -2544,6 +2774,7 @@ mod tests {
 #[cfg(test)]
 mod accounting_tests {
     use super::*;
+    use common::model_retry::{ModelCallError, ModelErrorKind};
     use common::usage::{
         record_expression, CallRecord, LimitCheck, RecordedCall, UsageMeter, UsageTotals,
     };
@@ -3147,6 +3378,7 @@ mod accounting_tests {
                 StopReason::ContextWindow,
                 true,
             ),
+            ("schema_enforcement_failed", StopReason::SchemaFailed, false),
             ("something_new", StopReason::Unknown, false),
         ] {
             assert_eq!(StopReason::of(Some(raw)), typed, "{raw}");
@@ -3529,6 +3761,375 @@ mod accounting_tests {
         assert!(b[0].get("cache_control").is_none(), "{}", b[0]);
         assert_eq!(b[0]["system"][0]["cache_control"]["type"], "ephemeral");
     }
+
+    /// Runs a command for a moment, and counts its calls.
+    #[derive(Default)]
+    struct Command(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl super::super::llm::ToolExecutor for Command {
+        async fn execute(
+            &self,
+            _name: &str,
+            _input: &Value,
+        ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            Ok(json!("all tests pass"))
+        }
+    }
+
+    /// One coder's loop with `run_checks`, where a command is slow after a
+    /// millisecond: what it came to, the conversation it left, and the
+    /// requests it sent.
+    async fn coder_loop(
+        model: &str,
+        max_tokens: i32,
+        replies: Vec<String>,
+        executor: &Command,
+    ) -> (
+        Result<String, Box<dyn std::error::Error + Send + Sync>>,
+        Vec<(String, Vec<Value>)>,
+        Vec<Value>,
+        TokenUsage,
+    ) {
+        let (url, bodies) = server(replies).await;
+        let (meter, _) = UsageMeter::memory("team-1");
+        let client = AnthropicClient::new("k".into(), meter).at(&url);
+        let tools = vec![ToolDefinition {
+            name: "run_checks".into(),
+            description: "Runs the checks.".into(),
+            input_schema: json!({"type": "object", "properties": {}}),
+        }];
+        let gate = common::agent_policy::Gate::new(
+            Arc::new(common::agent_policy::store::MemStore::new()),
+            common::agent_policy::GateCtx::new("t", common::agent_policy::Agent::Coder),
+        )
+        .offering(tools.iter().map(|t| t.name.clone()));
+        let mut messages = vec![(
+            "user".to_string(),
+            vec![json!({"type":"text","text":"build it"})],
+        )];
+        let mut usage = TokenUsage::default();
+        let out = SLOW_AFTER_MS
+            .scope(
+                1,
+                converse_tool_loop(
+                    &client,
+                    model,
+                    "You write code.",
+                    &mut messages,
+                    &tools,
+                    executor,
+                    &gate,
+                    &mut usage,
+                    10,
+                    max_tokens,
+                    None,
+                    None,
+                    None,
+                    None,
+                    super::super::llm::AnswerForm::Auto,
+                ),
+            )
+            .await
+            .map(|a| a.text);
+        let sent = bodies.lock().unwrap().clone();
+        (out, messages, sent, usage)
+    }
+
+    fn sent_roles(body: &Value) -> Vec<&str> {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect()
+    }
+
+    fn check_turn(id: &str) -> String {
+        named_turn(id, "run_checks", "{}")
+    }
+
+    /// The note goes right after the results of the slow command and before
+    /// the model's next turn, stays where it was put, and isn't said again
+    /// within the minute.
+    #[tokio::test]
+    async fn a_slow_command_is_answered_with_the_note_once_a_minute() {
+        let (out, _, sent, _) = coder_loop(
+            "claude-opus-5-6",
+            1024,
+            vec![
+                check_turn("a"),
+                check_turn("b"),
+                text_turn("done", "end_turn"),
+            ],
+            &Command::default(),
+        )
+        .await;
+        assert_eq!(out.unwrap(), "done");
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent_roles(&sent[0]), ["user"]);
+        assert_eq!(
+            sent_roles(&sent[1]),
+            ["user", "assistant", "user", "system"]
+        );
+        let results = sent[1]["messages"][2].to_string();
+        assert!(results.contains("tool_result"), "{results}");
+        let note = &sent[1]["messages"][3];
+        assert_eq!(note["content"][0]["text"], SLOW_COMMAND_NOTE);
+        // A second slow command in the same minute: the first note is still
+        // where it was, and there is no other.
+        assert_eq!(
+            sent_roles(&sent[2]),
+            ["user", "assistant", "user", "system", "assistant", "user"]
+        );
+        assert_eq!(&sent[2]["messages"][3], note);
+        // Everything sent before is sent again as it was: only added to.
+        assert_eq!(sent[1]["system"], sent[2]["system"]);
+    }
+
+    #[tokio::test]
+    async fn a_model_whose_guide_has_no_such_note_is_never_sent_it() {
+        for model in ["claude-opus-5-5", "claude-sonnet-5-6", "claude-haiku-4-5"] {
+            let (out, _, sent, _) = coder_loop(
+                model,
+                1024,
+                vec![check_turn("a"), text_turn("done", "end_turn")],
+                &Command::default(),
+            )
+            .await;
+            assert!(out.is_ok(), "{model}");
+            assert_eq!(
+                sent_roles(&sent[1]),
+                ["user", "assistant", "user"],
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_is_slow_after_fifteen_seconds_and_told_once_a_minute() {
+        let slow = |tool: &str, ms| wants_slow_note("claude-opus-5-6", tool, ms);
+        for tool in ["bash", "run_checks", "run_codegen"] {
+            assert!(!slow(tool, 15_000), "{tool}");
+            assert!(slow(tool, 15_001), "{tool}");
+        }
+        assert!(!slow("search_code", 60_000), "not a command");
+        let t0 = std::time::Instant::now();
+        let at = |s| t0 + std::time::Duration::from_secs(s);
+        let mut n = SlowNotes::default();
+        assert!(!n.take(at(0)), "nothing was slow");
+        n.due = true;
+        assert!(n.take(at(1)));
+        assert!(!n.take(at(90)), "one slow command, one note");
+        n.due = true;
+        assert!(n.take(at(91)));
+        n.due = true;
+        assert!(!n.take(at(150)), "within the minute");
+        assert!(!n.take(at(200)), "and not kept for later");
+        n.due = true;
+        assert!(n.take(at(201)));
+    }
+
+    /// A request that failed or was refused leaves no note at the end of the
+    /// conversation: the caller's next message is a user's, and the API
+    /// refuses one right after a system message.
+    #[tokio::test]
+    async fn a_failed_turn_leaves_a_conversation_that_can_go_on() {
+        let (out, messages, sent, _) = coder_loop(
+            "claude-opus-5-6",
+            1024,
+            vec![check_turn("a"), text_turn("", "refusal")],
+            &Command::default(),
+        )
+        .await;
+        assert!(out.is_err());
+        assert_eq!(sent_roles(&sent[1]).last(), Some(&"system"));
+        assert_eq!(messages.last().unwrap().0, "user");
+    }
+
+    /// A turn that only thought to its limit after a slow command: the note
+    /// that asks for less joins the results, before the system message.
+    #[tokio::test]
+    async fn a_cut_turn_after_the_note_adds_nothing_behind_it() {
+        let (out, _, sent, _) = coder_loop(
+            "claude-opus-5-6",
+            1024,
+            vec![
+                check_turn("a"),
+                text_turn("", "max_tokens"),
+                text_turn("done", "end_turn"),
+            ],
+            &Command::default(),
+        )
+        .await;
+        assert_eq!(out.unwrap(), "done");
+        assert_eq!(
+            sent_roles(&sent[2]),
+            ["user", "assistant", "user", "system"]
+        );
+    }
+
+    /// The API's own words for a reply that broke its schema: its tool call
+    /// never runs, it is in no later request, and its tokens are counted.
+    #[tokio::test]
+    async fn a_reply_that_failed_its_schema_runs_no_tool_and_leaves_no_trace() {
+        let broken =
+            check_turn("broken").replace("\"tool_use\"}", "\"schema_enforcement_failed\"}");
+        assert!(broken.contains("schema_enforcement_failed"));
+        let ran = Command::default();
+        let (out, messages, sent, usage) = coder_loop(
+            "claude-opus-5-5",
+            1024,
+            vec![broken.clone(), text_turn("done", "end_turn")],
+            &ran,
+        )
+        .await;
+        assert_eq!(out.unwrap(), "done");
+        assert_eq!(ran.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], sent[1], "asked again as it was");
+        assert!(!serde_json::to_string(&messages).unwrap().contains("broken"));
+        assert_eq!(usage.output_tokens, 40 + 64);
+
+        // Every time: an error with its kind, after a bounded number.
+        let (out, _, sent, _) = coder_loop("claude-opus-5-5", 1024, vec![broken], &ran).await;
+        let e = out.unwrap_err();
+        let e = e.downcast_ref::<ModelCallError>().expect("a typed error");
+        assert_eq!(e.kind, ModelErrorKind::BadOutput);
+        assert_eq!(sent.len(), common::model_stream::SCHEMA_RETRIES + 1);
+        assert_eq!(ran.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    async fn json_answer(replies: Vec<String>) -> Result<Value, ModelErrorKind> {
+        let (url, _) = server(replies).await;
+        let (meter, _) = UsageMeter::memory("team-1");
+        let client = AnthropicClient::new("k".into(), meter).at(&url);
+        let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"], "additionalProperties": false});
+        converse_json(
+            &client,
+            "claude-opus-5-6",
+            "Judge.",
+            "Is it?",
+            &schema,
+            true,
+            "high",
+            1024,
+            &mut TokenUsage::default(),
+        )
+        .await
+        .map_err(|e| e.downcast_ref::<ModelCallError>().expect("typed").kind)
+    }
+
+    /// A structured answer is read from the last text of a finished reply.
+    #[tokio::test]
+    async fn a_structured_answer_is_the_last_text_of_a_whole_reply() {
+        let block = |i: u8, t: &str| {
+            [
+                json!({"type":"content_block_start","index":i,"content_block":{"type":"text","text":""}}),
+                json!({"type":"content_block_delta","index":i,"delta":{"type":"text_delta","text":t}}),
+                json!({"type":"content_block_stop","index":i}),
+            ]
+        };
+        let mut events = vec![start(9, 0, 0, 0)];
+        events.extend(block(0, "First thought: {\"ok\": false}"));
+        events.extend(block(1, "{\"ok\": true}"));
+        events.extend([
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}),
+            json!({"type":"message_stop"}),
+        ]);
+        assert_eq!(
+            json_answer(vec![sse(&events)]).await,
+            Ok(json!({"ok": true}))
+        );
+        // Cut by either limit: an error, though what is there would parse.
+        for cut in ["max_tokens", "model_context_window_exceeded"] {
+            assert_eq!(
+                json_answer(vec![text_turn("{\"ok\": true}", cut)]).await,
+                Err(ModelErrorKind::Truncated),
+                "{cut}"
+            );
+        }
+        assert_eq!(
+            json_answer(vec![text_turn(
+                "{\"ok\": true}",
+                "schema_enforcement_failed"
+            )])
+            .await,
+            Err(ModelErrorKind::BadOutput)
+        );
+    }
+
+    /// The limit asked for is the one the model accepts, streamed.
+    #[tokio::test]
+    async fn a_long_reply_is_asked_for_up_to_what_the_model_accepts() {
+        for (model, sent) in [
+            ("claude-opus-5-6", 128_000),
+            ("claude-opus-5-5", 128_000),
+            ("claude-sonnet-4-5", 64_000),
+            ("claude-opus-4-1", 32_000),
+        ] {
+            let (_, _, bodies, _) = coder_loop(
+                model,
+                256_000,
+                vec![text_turn("done", "end_turn")],
+                &Command::default(),
+            )
+            .await;
+            assert_eq!(bodies[0]["max_tokens"], sent, "{model}");
+            assert_eq!(bodies[0]["stream"], true, "{model}");
+        }
+        // Bedrock's request is held to the same limit.
+        let mut r = tool_loop_request("claude-opus-4-1", 128_000, "s", &[], &[], false, None);
+        assert_eq!(request_body(&r).unwrap()["max_tokens"], 32_000);
+        r.max_tokens = 1_000;
+        assert_eq!(request_body(&r).unwrap()["max_tokens"], 1_000);
+    }
+
+    #[test]
+    fn a_turn_asks_for_what_can_be_written_before_the_step_ends() {
+        let left = |s| Some(std::time::Duration::from_secs(s));
+        assert_eq!(turn_limit(128_000, None), 128_000);
+        assert_eq!(turn_limit(128_000, left(3_600)), 128_000);
+        // A whole 15 minute step: 13 minutes of writing.
+        assert_eq!(turn_limit(128_000, left(900)), 46_800);
+        // Never under what every loop had.
+        assert_eq!(turn_limit(128_000, left(130)), 16_384);
+        assert_eq!(turn_limit(128_000, left(0)), 16_384);
+        // Nor over what the loop asked for.
+        assert_eq!(turn_limit(8_192, left(900)), 8_192);
+    }
+
+    /// A long reply is never cut for being long, only for going silent.
+    #[tokio::test]
+    async fn a_reply_may_take_long_but_not_be_silent() {
+        use tokio::io::AsyncWriteExt;
+        let ms = std::time::Duration::from_millis;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for pings in [8, 1] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\n")
+                        .await;
+                    for _ in 0..pings {
+                        let _ = sock.write_all(b"p").await;
+                        tokio::time::sleep(ms(150)).await;
+                    }
+                    tokio::time::sleep(ms(5_000)).await;
+                });
+            }
+        });
+        let http = http_client(ms(1_000), ms(600));
+        let long = http.get(&url).send().await.unwrap().text().await;
+        assert_eq!(long.unwrap(), "pppppppp", "twice the silence allowed");
+        let silent = http.get(&url).send().await.unwrap().text().await;
+        assert!(silent.is_err());
+    }
 }
 
 #[cfg(test)]
@@ -3629,6 +4230,43 @@ mod shared_prefix_tests {
             json!({"type": "ephemeral"})
         );
         assert_eq!(v["tools"][1]["cache_control"], json!({"type": "ephemeral"}));
+    }
+
+    /// A loop that waits on long checks: every breakpoint is an hour's, so
+    /// none of an hour's comes after a five-minute one, and the mark that
+    /// asked for it never reaches the model.
+    #[test]
+    fn a_conversation_for_an_hour_is_an_hour_from_the_first_breakpoint() {
+        let tools = vec![tool("read_file"), tool("run_checks")];
+        let messages = vec![(
+            "user".to_string(),
+            vec![json!({"type": "text", "text": "go"})],
+        )];
+        let hour = json!({"type": "ephemeral", "ttl": "1h"});
+        for (system, blocks) in [
+            (format!("core{SHARED_PREFIX_END}pass"), 2),
+            ("one prompt".to_string(), 1),
+        ] {
+            let system = format!("{system}{CONVERSATION_FOR_AN_HOUR}");
+            let life = PrefixLife::of(&system);
+            let r = tool_loop_request(
+                "claude-opus-5-6",
+                1024,
+                &system,
+                &messages,
+                &api_tools(&tools, life),
+                false,
+                None,
+            );
+            let v = serde_json::to_value(&r).unwrap();
+            assert_eq!(v["tools"][1]["cache_control"], hour);
+            assert_eq!(v["system"].as_array().unwrap().len(), blocks);
+            for b in v["system"].as_array().unwrap() {
+                assert_eq!(b["cache_control"], hour);
+                assert!(!b["text"].as_str().unwrap().contains('\u{1d}'));
+            }
+            assert_eq!(v["cache_control"], hour);
+        }
     }
 
     /// The texts of the system blocks a prompt is sent as.

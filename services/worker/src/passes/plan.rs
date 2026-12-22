@@ -190,7 +190,7 @@ fn revise(
 
 /// A repair's options: the planner's own, a few turns to finish the files
 /// (a cut file continues where it stopped); the second repair with twice
-/// the output budget and more effort.
+/// the output budget (up to what the model accepts) and more effort.
 fn repair_opts(plan_opts: llm::ConverseOptions, repair: u32) -> llm::ConverseOptions {
     if repair <= 1 {
         llm::ConverseOptions {
@@ -381,27 +381,18 @@ pub async fn run(
         &msg.ticket_id,
     )
     .await;
-    let system = format!(
-        "You are the planning engineer for the {owner}/{repo} repository. {stance}\
-         Research the codebase using the provided tools, then generate an implementation plan \
-         that CoderHelm carries out to the end, verification included.\n\n\
-         You have access to these repos:\n{repos_list}\n\n\
-         All tools default to {owner}/{repo} when the `repo` parameter is omitted. \
-         To explore another repo, pass `repo` as `owner/name` (e.g. `\"{default_repo}\"`).{cross_repo}{instructions_block}{code_map}{team_block}{tests_block}{feature_block}{smallest}{criteria_map}{nfr}{approach_block}",
-        nfr = common::nfr_check::planner_section(),
-        approach_block = starting_approach(given.as_ref()),
-        owner = msg.repo_owner,
-        repo = msg.repo_name,
-        stance = super::ownership::planner_stance(),
-        feature_block = super::feature::planner_block(intent),
-        smallest = super::plan_shape::PLANNER,
-        criteria_map = common::e2e_proof::PLANNER,
-        cross_repo = if team_repos.len() > 1 {
-            super::cross_repo::PLANNER_LINE
-        } else {
-            ""
-        },
-    );
+    let system = planner_system(&PlannerSystem {
+        owner: &msg.repo_owner,
+        repo: &msg.repo_name,
+        repos_list: &repos_list,
+        many_repos: team_repos.len() > 1,
+        instructions_block: &instructions_block,
+        code_map: &code_map,
+        team_block: &team_block,
+        tests_block: &tests_block,
+        approach_block: &starting_approach(given.as_ref()),
+        intent,
+    });
     // The planner's strategy (a prompt variant picked by settled value per
     // dollar) and its budget brief. A plan that continues or is redone keeps
     // the strategy it started with.
@@ -421,37 +412,6 @@ pub async fn run(
     );
     let system = format!("{system}{}", planner_pick.block(_planner_budget.is_some()));
 
-    let complexity_guidance = match triage.complexity.as_str() {
-        "simple" => {
-            r#"## Complexity: SIMPLE (1-3 files)
-
-This is a simple change. Be efficient, but read what the change extends:
-- Use `search_code` to locate the relevant file(s), and once more for the structure the change would add (an existing map, helper or config that already does part of it)
-- Use `read_file_lines` on that structure in full (the whole map, function or query) and on its writers
-- You should need 3-6 tool calls, then output the plan
-- The plan usually has 1-2 tasks; when the change needs more files, list every one"#
-        }
-        "medium" => {
-            r#"## Complexity: MEDIUM (4-10 files)
-
-This is a medium-sized change. Be efficient:
-- Start with `search_code` to find relevant files, symbols, and line numbers
-- Use `read_file_lines` for targeted reads (max 100 lines each)
-- You should need 4-8 tool calls total
-- One task per file the change needs"#
-        }
-        _ => {
-            r#"## Complexity: COMPLEX (10+ files)
-
-This is a complex change. Research thoroughly but stay focused:
-- Start with `search_code` to find relevant symbols and entry points
-- Use `list_directory` only if you need to understand a module's structure
-- Use `read_file_lines` for targeted reads (max 100 lines each)
-- Map out the affected code paths before planning
-- One task per file the change needs, however many that is"#
-        }
-    };
-
     let has_images = !msg.image_attachments.is_empty();
     let image_hint = if has_images {
         "\n\n**Note:** This issue includes image attachments (screenshots, mockups, or designs) below the text. \
@@ -461,117 +421,14 @@ This is a complex change. Research thoroughly but stay focused:
         ""
     };
 
-    let prompt = format!(
-        r#"Generate an implementation plan (openspec) for this issue.
-
-## Issue
-Title: {title}
-Summary: {summary}
-
-## Original Issue Body
-{body}{image_hint}
-
-## What the ticket asks for
-Triage read this ticket as: **{intent}** (bug: something is wrong; feature: something new to build; chore: upkeep; question: a request for information). Plan accordingly; the guidance below is for this kind of ticket.
-
-{complexity_guidance}
-
-## Research Instructions
-
-**Start with `search_code`** to find relevant files, symbols, and line numbers.
-Then use `read_file_lines` for targeted reads (max 100 lines per call).
-Do NOT read entire files. Do NOT browse the file tree unless you need module structure.
-Be surgical — search, read the exact lines you need, then output the plan.
-
-**Verify before planning:** Check if the requested change is ALREADY in place. If it is,
-set tasks.md to EXACTLY `NO_CHANGES_NEEDED: <reason>`.
-
-**Ambiguous values:** If the issue asks to change a value but does NOT include the new value:
-1. Check if the issue body contains URLs. If so, call the appropriate MCP tool to fetch them.
-2. Do NOT proactively search external tools unless a URL is present.
-3. If you cannot determine the value, set tasks.md to `CLARIFICATION_NEEDED:` followed by one
-   block per question a person must answer (a short plain question; why it blocks the change;
-   candidate answers you found in the code or the data, separated by `|`, when you have any):
-   ```
-   CLARIFICATION_NEEDED:
-   - question: Which environments get the new limit?
-     why: config/limits.yml holds one value per environment.
-     options: production only | every environment
-     evidence: config/limits.yml:12
-     checked: config/limits.yml:12 has one value per environment | the ticket names no environment
-     changes: production only edits one value; every environment edits all three
-   ```
-{asking_rules}
-   Ask only what blocks the change, at most a few questions, and never a question the ticket or
-   the resolved decisions below already settle. Never ask a person to decide what is CoderHelm's
-   own call: closing or replacing a pull request someone else opened is never asked; when told to
-   open its own, it leaves the other one open.
-   Never ask about CoderHelm's own tooling (missing modules or dependencies, a command not found,
-   an install, type-check or lint that can't run): the checks install and retry on their own.
-   Never ask about a difference between environments (production content differs from staging):
-   the tests run in their own environment with their own data, and that is not a contradiction.
-   When the ticket states the root cause, a fix plan and acceptance criteria, follow them; ask only
-   when the code or the data contradicts the ticket, with an `evidence:` line citing it
-   (`path/to/file.ts:42`, or the lookup id such as `L2`). A question without evidence that checks
-   out is dropped and the run follows the ticket's plan.
-
-Otherwise, generate four openspec files:
-
-1. **proposal.md** — Problem statement, proposed approach, scope boundaries, risks
-2. **design.md** — Technical design: which files to modify/create (use full paths from repo root e.g. `src/services/payments.ts`), patterns to follow, data flow
-3. **tasks.md** — Step-by-step implementation checklist. Each task MUST follow this format:
-   {task_format}
-   Tasks should be atomic and ordered. Include the full file path from the repo root in every task. \
-Only include tasks that can be accomplished by writing code (creating files, editing files, updating config). \
-Do NOT include manual verification tasks, post-deploy checks, browser testing, or anything requiring human interaction.
-
-   **Scope:** a task changes a file the ticket names or the change needs (including its tests, \
-migrations and generated output). Every file the ticket names gets its task, and there is no \
-limit on how many files a plan changes: never leave a needed file out to keep the plan small. \
-Leave out padding: refactors, renames, cleanups or optional follow-ups the ticket didn't ask for \
-and the change doesn't need.
-
-   **Multi-repo:** If the issue requires changes in MORE THAN ONE repo, group tasks under `## owner/repo` headers:
-   ```
-   ## owner/repo-a
-   - [ ] src/file.rs: Change something
-   ## owner/repo-b
-   - [ ] src/other.ts: Change something else
-   ```
-   Only use multi-repo headers when changes span 2+ repos. For single-repo issues, omit headers.
-   List the repo groups in the order their pull requests must merge: each PR names the others in that order.
-4. **spec.md** — Acceptance criteria as Given/When/Then scenarios
-
-{fix_guidance}
-
-After researching, output the four files using this exact format:
-
-```proposal.md
-(content)
-```
-
-```design.md
-(content)
-```
-
-```tasks.md
-(content)
-```
-
-```spec.md
-(content)
-```
-
-Then the ```fix_location.json block described above."#,
-        fix_guidance = super::fix_location::planner_guidance(intent),
-        asking_rules = ASKING_GUIDANCE,
-        task_format = super::feature::plan_files::PLANNER_FORMAT,
-        intent = intent.as_str(),
-        title = msg.title,
-        summary = triage.summary,
-        body = msg.body,
-        complexity_guidance = complexity_guidance,
-    );
+    let prompt = planner_prompt(&PlannerAsk {
+        title: &msg.title,
+        summary: &triage.summary,
+        body: &msg.body,
+        image_hint,
+        intent,
+        complexity: &triage.complexity,
+    });
     // The ticket's history comes right after the issue's own text, then
     // the answers people gave to an earlier run's questions, word for word.
     let prompt = match msg.ticket_history_note.as_deref() {
@@ -1051,7 +908,7 @@ Then the ```fix_location.json block described above."#,
             &triage.complexity,
             live.as_ref().is_some_and(|l| !l.tools().is_empty()),
         ),
-        max_tokens: 16384,
+        max_tokens: common::model_caps::long_reply_tokens(provider.plan_model_id()),
         deadline: None,
         effort: None,
     };
@@ -2140,6 +1997,209 @@ Then the ```fix_location.json block described above."#,
     keep(state, msg, run_id, &graphs, files).await
 }
 
+/// What the planner's system prompt is built from.
+pub(super) struct PlannerSystem<'a> {
+    pub owner: &'a str,
+    pub repo: &'a str,
+    pub repos_list: &'a str,
+    pub many_repos: bool,
+    pub instructions_block: &'a str,
+    pub code_map: &'a str,
+    pub team_block: &'a str,
+    pub tests_block: &'a str,
+    pub approach_block: &'a str,
+    pub intent: super::triage::TicketIntent,
+}
+
+/// The planner's system prompt, before the sections of the tools this team
+/// has. The planner's eval (`effort_eval`) sends the same one.
+pub(super) fn planner_system(p: &PlannerSystem) -> String {
+    format!(
+        "You are the planning engineer for the {owner}/{repo} repository. {stance}\
+         Research the codebase using the provided tools, then generate an implementation plan \
+         that CoderHelm carries out to the end, verification included.\n\n\
+         You have access to these repos:\n{repos_list}\n\n\
+         All tools default to {owner}/{repo} when the `repo` parameter is omitted. \
+         To explore another repo, pass `repo` as `owner/name` (e.g. `\"{default_repo}\"`).{cross_repo}{instructions_block}{code_map}{team_block}{tests_block}{feature_block}{smallest}{criteria_map}{nfr}{approach_block}",
+        nfr = common::nfr_check::planner_section(),
+        approach_block = p.approach_block,
+        owner = p.owner,
+        repo = p.repo,
+        stance = super::ownership::planner_stance(),
+        feature_block = super::feature::planner_block(p.intent),
+        smallest = super::plan_shape::PLANNER,
+        criteria_map = common::e2e_proof::PLANNER,
+        cross_repo = if p.many_repos {
+            super::cross_repo::PLANNER_LINE
+        } else {
+            ""
+        },
+        repos_list = p.repos_list,
+        default_repo = format!("{}/{}", p.owner, p.repo),
+        instructions_block = p.instructions_block,
+        code_map = p.code_map,
+        team_block = p.team_block,
+        tests_block = p.tests_block,
+    )
+}
+
+/// What the planner is asked: the ticket and what triage read it as.
+pub(super) struct PlannerAsk<'a> {
+    pub title: &'a str,
+    pub summary: &'a str,
+    pub body: &'a str,
+    pub image_hint: &'a str,
+    pub intent: super::triage::TicketIntent,
+    pub complexity: &'a str,
+}
+
+/// The planner's first message, before the ticket's history, answers and
+/// linked tickets.
+pub(super) fn planner_prompt(p: &PlannerAsk) -> String {
+    let complexity_guidance = match p.complexity {
+        "simple" => {
+            r#"## Complexity: SIMPLE (1-3 files)
+
+This is a simple change. Be efficient, but read what the change extends:
+- Use `search_code` to locate the relevant file(s), and once more for the structure the change would add (an existing map, helper or config that already does part of it)
+- Use `read_file_lines` on that structure in full (the whole map, function or query) and on its writers
+- You should need 3-6 tool calls, then output the plan
+- The plan usually has 1-2 tasks; when the change needs more files, list every one"#
+        }
+        "medium" => {
+            r#"## Complexity: MEDIUM (4-10 files)
+
+This is a medium-sized change. Be efficient:
+- Start with `search_code` to find relevant files, symbols, and line numbers
+- Use `read_file_lines` for targeted reads (max 100 lines each)
+- You should need 4-8 tool calls total
+- One task per file the change needs"#
+        }
+        _ => {
+            r#"## Complexity: COMPLEX (10+ files)
+
+This is a complex change. Research thoroughly but stay focused:
+- Start with `search_code` to find relevant symbols and entry points
+- Use `list_directory` only if you need to understand a module's structure
+- Use `read_file_lines` for targeted reads (max 100 lines each)
+- Map out the affected code paths before planning
+- One task per file the change needs, however many that is"#
+        }
+    };
+    format!(
+        r#"Generate an implementation plan (openspec) for this issue.
+
+## Issue
+Title: {title}
+Summary: {summary}
+
+## Original Issue Body
+{body}{image_hint}
+
+## What the ticket asks for
+Triage read this ticket as: **{intent}** (bug: something is wrong; feature: something new to build; chore: upkeep; question: a request for information). Plan accordingly; the guidance below is for this kind of ticket.
+
+{complexity_guidance}
+
+## Research Instructions
+
+**Start with `search_code`** to find relevant files, symbols, and line numbers.
+Then use `read_file_lines` for targeted reads (max 100 lines per call).
+Do NOT read entire files. Do NOT browse the file tree unless you need module structure.
+Be surgical — search, read the exact lines you need, then output the plan.
+
+**Verify before planning:** Check if the requested change is ALREADY in place. If it is,
+set tasks.md to EXACTLY `NO_CHANGES_NEEDED: <reason>`.
+
+**Ambiguous values:** If the issue asks to change a value but does NOT include the new value:
+1. Check if the issue body contains URLs. If so, call the appropriate MCP tool to fetch them.
+2. Do NOT proactively search external tools unless a URL is present.
+3. If you cannot determine the value, set tasks.md to `CLARIFICATION_NEEDED:` followed by one
+   block per question a person must answer (a short plain question; why it blocks the change;
+   candidate answers you found in the code or the data, separated by `|`, when you have any):
+   ```
+   CLARIFICATION_NEEDED:
+   - question: Which environments get the new limit?
+     why: config/limits.yml holds one value per environment.
+     options: production only | every environment
+     evidence: config/limits.yml:12
+     checked: config/limits.yml:12 has one value per environment | the ticket names no environment
+     changes: production only edits one value; every environment edits all three
+   ```
+{asking_rules}
+   Ask only what blocks the change, at most a few questions, and never a question the ticket or
+   the resolved decisions below already settle. Never ask a person to decide what is CoderHelm's
+   own call: closing or replacing a pull request someone else opened is never asked; when told to
+   open its own, it leaves the other one open.
+   Never ask about CoderHelm's own tooling (missing modules or dependencies, a command not found,
+   an install, type-check or lint that can't run): the checks install and retry on their own.
+   Never ask about a difference between environments (production content differs from staging):
+   the tests run in their own environment with their own data, and that is not a contradiction.
+   When the ticket states the root cause, a fix plan and acceptance criteria, follow them; ask only
+   when the code or the data contradicts the ticket, with an `evidence:` line citing it
+   (`path/to/file.ts:42`, or the lookup id such as `L2`). A question without evidence that checks
+   out is dropped and the run follows the ticket's plan.
+
+Otherwise, generate four openspec files:
+
+1. **proposal.md** — Problem statement, proposed approach, scope boundaries, risks
+2. **design.md** — Technical design: which files to modify/create (use full paths from repo root e.g. `src/services/payments.ts`), patterns to follow, data flow
+3. **tasks.md** — Step-by-step implementation checklist. Each task MUST follow this format:
+   {task_format}
+   Tasks should be atomic and ordered. Include the full file path from the repo root in every task. \
+Only include tasks that can be accomplished by writing code (creating files, editing files, updating config). \
+Do NOT include manual verification tasks, post-deploy checks, browser testing, or anything requiring human interaction.
+
+   **Scope:** a task changes a file the ticket names or the change needs (including its tests, \
+migrations and generated output). Every file the ticket names gets its task, and there is no \
+limit on how many files a plan changes: never leave a needed file out to keep the plan small. \
+Leave out padding: refactors, renames, cleanups or optional follow-ups the ticket didn't ask for \
+and the change doesn't need.
+
+   **Multi-repo:** If the issue requires changes in MORE THAN ONE repo, group tasks under `## owner/repo` headers:
+   ```
+   ## owner/repo-a
+   - [ ] src/file.rs: Change something
+   ## owner/repo-b
+   - [ ] src/other.ts: Change something else
+   ```
+   Only use multi-repo headers when changes span 2+ repos. For single-repo issues, omit headers.
+   List the repo groups in the order their pull requests must merge: each PR names the others in that order.
+4. **spec.md** — Acceptance criteria as Given/When/Then scenarios
+
+{fix_guidance}
+
+After researching, output the four files using this exact format:
+
+```proposal.md
+(content)
+```
+
+```design.md
+(content)
+```
+
+```tasks.md
+(content)
+```
+
+```spec.md
+(content)
+```
+
+Then the ```fix_location.json block described above."#,
+        fix_guidance = super::fix_location::planner_guidance(p.intent),
+        asking_rules = ASKING_GUIDANCE,
+        task_format = super::feature::plan_files::PLANNER_FORMAT,
+        intent = p.intent.as_str(),
+        title = p.title,
+        summary = p.summary,
+        body = p.body,
+        image_hint = p.image_hint,
+        complexity_guidance = complexity_guidance,
+    )
+}
+
 /// Keeps the final plan: its questions and dependents in the files people
 /// read, the files in storage, and what a continuation of the run needs to
 /// take it up again.
@@ -2563,7 +2623,10 @@ const QUESTIONS_HEADING: &str = "## Questions only a person can answer";
 /// file cut off before its fence closed reads as empty, never as complete;
 /// see `plan_sections`), and the decision block.
 #[cfg(test)]
-fn parse_openspec_files(response: &str, intent: super::triage::TicketIntent) -> PlanResult {
+pub(super) fn parse_openspec_files(
+    response: &str,
+    intent: super::triage::TicketIntent,
+) -> PlanResult {
     plan_of(&super::plan_sections::read(response), intent)
 }
 
@@ -2642,7 +2705,7 @@ fn parse_repo_tasks(tasks: &str) -> Vec<RepoTasks> {
 
 // ─── Read-only tools for plan pass ──────────────────────────
 
-fn read_only_tools() -> Vec<ToolDefinition> {
+pub(super) fn read_only_tools() -> Vec<ToolDefinition> {
     let repo_prop = json!({"type": "string", "description": "Repository as owner/name. Omit to use the default (issue) repo."});
     vec![
         ToolDefinition {
@@ -3129,7 +3192,7 @@ pub const TICKET_TEXT_FILE: &str = "ticket.md";
 /// Steps the planner may take. With live data to look up, a ticket triaged
 /// as simple can still be a data question that takes several lookups to
 /// trace, so it always gets room to follow the data.
-fn planner_turns(complexity: &str, can_look_up_data: bool) -> usize {
+pub(super) fn planner_turns(complexity: &str, can_look_up_data: bool) -> usize {
     let by_size = match complexity {
         "simple" => 8,
         "medium" => 15,
