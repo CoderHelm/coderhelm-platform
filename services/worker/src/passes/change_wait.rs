@@ -181,6 +181,9 @@ pub async fn dependency_for(
     let mut siblings = sibling_work(state, msg).await;
     let own_repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
     let mut pulls = cw::pull_refs(&format!("{listed}\n{cause}"), &own_repo);
+    // A run never waits for its own pull request.
+    let own_pr = n(&record, "pr_number");
+    pulls.retain(|(r, p)| !(*p == own_pr && r.eq_ignore_ascii_case(&own_repo)));
     // A change that merged or closed already is nothing to wait for: a run
     // whose record still says otherwise would plan again at once, over and
     // over.
@@ -314,6 +317,151 @@ pub async fn begin(
         tell_ticket(state, msg, &line, "Waiting for another change").await;
     }
     true
+}
+
+/// The planned work that can be built now, and the rest, which waits for a
+/// change that is still open: `None` when nothing waits. A task that says it
+/// waits ("import the hook once it merges") but whose change can't be found,
+/// or has merged, is work like any other.
+pub async fn split_planned(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    items: &[String],
+) -> (Vec<String>, Option<Dependency>) {
+    let (waiting, now): (Vec<String>, Vec<String>) =
+        items.iter().cloned().partition(|i| cw::task_waits(i));
+    if waiting.is_empty() {
+        return (now, None);
+    }
+    let listed = super::run_plan_files(state, msg)
+        .await
+        .and_then(|p| p.fix)
+        .map(|d| d.waits_for)
+        .unwrap_or_default();
+    match dependency_for(state, msg, run_id, &waiting.join("\n"), &listed).await {
+        Some(dep) => (now, Some(cw::for_planned(&dep, &waiting))),
+        None => (items.to_vec(), None),
+    }
+}
+
+/// A run about to complete whose pull request still lists planned work that
+/// needs another change: it waits for that change instead, and the pull
+/// request stays a draft. `true`: it waits.
+pub async fn hold_at_end(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    pr_number: u64,
+    usage: &TokenUsage,
+) -> bool {
+    let Ok(gh) = GitHubClient::new(
+        &state.secrets.github_app_id,
+        &state.secrets.github_private_key,
+        msg.installation_id,
+        &state.http,
+    ) else {
+        return false;
+    };
+    let body = match gh
+        .get_pull_request(&msg.repo_owner, &msg.repo_name, pr_number)
+        .await
+    {
+        Ok(p) => p["body"].as_str().unwrap_or("").to_string(),
+        Err(_) => return false,
+    };
+    let items = super::finish_planned::listed(&body);
+    match split_planned(state, msg, run_id, &items).await {
+        // Work left that waits for nothing is not this wait's to hide.
+        (now, Some(dep)) if now.is_empty() => begin(state, msg, run_id, dep, usage).await,
+        _ => false,
+    }
+}
+
+/// The changes the planned work of an open pull request waited for merged:
+/// the base branch goes into the pull request's, and a planned-work round
+/// starts with exactly that work.
+async fn resume_planned(
+    state: &WorkerState,
+    item: &HashMap<String, AttributeValue>,
+    dep: &Dependency,
+    gh: &GitHubClient,
+) -> Option<bool> {
+    let team_id = s(item, "team_id");
+    let run_id = s(item, "run_id");
+    let round = super::finish_planned::first_round_of(&dep.planned, chrono::Utc::now())?;
+    if !claim_release(state, team_id, run_id).await {
+        return None;
+    }
+    if let Some((o, r)) = s(item, "repo").split_once('/') {
+        let base = match s(item, "base_branch") {
+            "" => gh.get_default_branch(o, r).await.unwrap_or_default(),
+            b => b.to_string(),
+        };
+        let branch = s(item, "branch");
+        let merged = gh
+            .merge_branch(o, r, branch, &base, &format!("Merge {base} into {branch}"))
+            .await;
+        if !matches!(merged, Ok(true)) {
+            // The conflict pass takes it: the round still starts.
+            warn!(
+                run_id,
+                "The base branch couldn't be merged into the waiting pull request yet"
+            );
+        }
+    }
+    super::round::record(state, team_id, run_id, &round).await;
+    let res = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression(
+            "SET #s = :s, status_run_id = :sri, current_pass = :s, updated_at = :t \
+             REMOVE error_message",
+        )
+        .condition_expression("#s = :w")
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_values(":w", attr_s(AWAITING_CHANGE))
+        .expression_attribute_values(":s", attr_s(common::run_status::AWAITING_CI))
+        .expression_attribute_values(
+            ":sri",
+            common::run_ending::working(common::run_ending::Working::AwaitingCi, run_id).sri_attr(),
+        )
+        .expression_attribute_values(":t", attr_s(&chrono::Utc::now().to_rfc3339()))
+        .send()
+        .await;
+    if let Err(e) = res {
+        warn!(run_id, error = %e, "The waiting pull request couldn't go on; the next check tries again");
+        return None;
+    }
+    let body = serde_json::json!({
+        "type": "resume",
+        "team_id": team_id,
+        "run_id": run_id,
+        "installation_id": n(item, "installation_id"),
+    });
+    let sent = state
+        .sqs
+        .send_message()
+        .queue_url(&state.config.ticket_queue_url)
+        .message_body(body.to_string())
+        .delay_seconds(5)
+        .send()
+        .await
+        .is_ok();
+    add_progress_note(
+        state,
+        team_id,
+        run_id,
+        &format!(
+            "{} merged: building the planned work that needed it",
+            dep.label()
+        ),
+    )
+    .await;
+    Some(sent)
 }
 
 async fn tell_ticket(state: &WorkerState, msg: &TicketMessage, line: &str, title: &str) {
@@ -593,10 +741,7 @@ async fn check_one(state: &WorkerState, item: &HashMap<String, AttributeValue>) 
         }
         settled
     };
-    let resend = super::recover::resend_for(item)?;
-    let super::recover::Resend::Ticket(mut next) = resend else {
-        return None;
-    };
+    let mut next = super::recover::ticket_message_for(item)?;
     match settled {
         Settled::Waiting => None,
         Settled::DependencyStuck(why) => {
@@ -635,6 +780,7 @@ async fn check_one(state: &WorkerState, item: &HashMap<String, AttributeValue>) 
             .await;
             Some(false)
         }
+        Settled::Merged if !dep.planned.is_empty() => resume_planned(state, item, &dep, &gh).await,
         Settled::Merged => {
             if !claim_release(state, team_id, run_id).await {
                 return None;

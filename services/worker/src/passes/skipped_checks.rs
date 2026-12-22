@@ -361,6 +361,52 @@ pub async fn draft_gated_on_head(
     .draft_gated
 }
 
+/// Says once on the run page which of the pull request's checks didn't run
+/// and what starts them ([`Skipped::not_run_line`]): a team that saw no
+/// preview and no device test on a draft had to find out why by itself.
+pub async fn say_not_run(
+    state: &WorkerState,
+    gh: &GitHubClient,
+    (team_id, run_id): (&str, &str),
+    (owner, repo): (&str, &str),
+    pr_number: u64,
+) {
+    let Ok(pr) = gh.get_pull_request(owner, repo, pr_number).await else {
+        return;
+    };
+    let sha = pr["head"]["sha"].as_str().unwrap_or("");
+    if sha.is_empty() {
+        return;
+    }
+    let runs = gh
+        .list_check_runs_for_ref(owner, repo, sha)
+        .await
+        .ok()
+        .and_then(|v| v["check_runs"].as_array().cloned())
+        .unwrap_or_default();
+    let checks = check_gate::checks(&runs, &[]);
+    let names: Vec<String> = checks
+        .iter()
+        .filter(|c| c.conclusion == "skipped")
+        .map(|c| c.name.clone())
+        .collect();
+    let line = sort(
+        state,
+        gh,
+        team_id,
+        (owner, repo),
+        pr["head"]["ref"].as_str().unwrap_or(""),
+        &labels_of(&pr),
+        &checks,
+        &names,
+    )
+    .await
+    .not_run_line();
+    if let Some(line) = line {
+        super::add_progress_note_once(state, team_id, run_id, "checks_not_run", &line).await;
+    }
+}
+
 /// The labels on a pull request.
 pub fn labels_of(pr: &serde_json::Value) -> Vec<String> {
     pr["labels"]
