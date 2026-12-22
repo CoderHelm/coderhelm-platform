@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 
 use super::{CloudEnv, Service, ServiceKind, Step, LANGUAGES};
-use crate::test_env::{self, is_install, join, lines_of, own_steps, runs_checks, s, TestEnv};
+use crate::test_env::{self, is_install, join, lines_of, own_steps, runs_checks, s};
 
 /// One line of the proposal and the file it came from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
