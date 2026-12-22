@@ -336,15 +336,21 @@ async fn watch(
     team: &str,
     run_id: &str,
 ) -> Result<(), BoxError> {
-    let Due::End(why) = h.due(limits, now()) else {
-        local_run::send_tick(state, &next_tick(team, run_id), LOOK).await;
-        return Ok(());
+    let lost = lost_the_right(state, team, &h.by).await;
+    let why = match h.due(limits, now()) {
+        _ if lost => Ending::NotAllowed,
+        Due::End(why) => why,
+        _ => {
+            local_run::send_tick(state, &next_tick(team, run_id), LOOK).await;
+            return Ok(());
+        }
     };
     let id = h.id.clone();
     let ended = holds
         .change(team, run_id, |h| {
             // Read again: they may have typed since this tick read it.
-            h.id == id && matches!(h.due(limits, now()), Due::End(_)) && h.end(why, "", now())
+            let over = lost || matches!(h.due(limits, now()), Due::End(_));
+            h.id == id && over && h.end(why, "", now())
         })
         .await;
     match ended {
@@ -354,6 +360,38 @@ async fn watch(
             Ok(())
         }
     }
+}
+
+/// Whether the holder left the team or became someone who only reads. A
+/// record that can't be read changes nothing: it is read again in a minute,
+/// and the gateway checks the person on everything they type meanwhile.
+async fn lost_the_right(state: &WorkerState, team: &str, user: &str) -> bool {
+    let read = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.users_table_name)
+        .key("pk", crate::passes::attr_s(team))
+        .key("sk", crate::passes::attr_s(user))
+        .consistent_read(true)
+        .send()
+        .await;
+    match read {
+        Ok(r) => only_reads(r.item().map(|i| {
+            i.get("role")
+                .and_then(|v| v.as_s().ok())
+                .map(String::as_str)
+        })),
+        Err(e) => {
+            warn!(error = %aws_sdk_dynamodb::error::DisplayErrorContext(e), "Takeover: the holder's record wasn't read");
+            false
+        }
+    }
+}
+
+/// `None`: no such member. A record without a role is a member's, and what
+/// a role of the team's own may do is the gateway's to say.
+fn only_reads(member: Option<Option<&str>>) -> bool {
+    matches!(member, None | Some(Some("viewer" | "reader")))
 }
 
 /// `GET /changes` of the machine (`services/machine-live`).
@@ -771,6 +809,16 @@ mod tests {
             assert_eq!(next(&h), want);
         }
         assert_eq!(next(&Hold::default()), Next::Drop, "nobody took it");
+    }
+
+    #[test]
+    fn a_holder_who_left_or_only_reads_now_loses_the_machine() {
+        for gone in [None, Some(Some("viewer")), Some(Some("reader"))] {
+            assert!(only_reads(gone), "{gone:?}");
+        }
+        for stays in [Some(None), Some(Some("member")), Some(Some("custom:r1"))] {
+            assert!(!only_reads(stays), "{stays:?}");
+        }
     }
 
     #[test]

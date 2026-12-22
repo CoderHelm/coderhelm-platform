@@ -63,6 +63,8 @@ pub enum Ending {
     TooLong,
     /// An admin turned takeover off, or ended this one.
     Admin,
+    /// The person left the team, or their role no longer lets them.
+    NotAllowed,
     /// The machine couldn't start or stopped by itself.
     NoMachine,
 }
@@ -299,6 +301,9 @@ impl Hold {
                 "The run went back to CoderHelm after nobody used it for a while."
             }
             Some(Ending::TooLong) => "The run went back to CoderHelm at its time limit.",
+            Some(Ending::NotAllowed) => {
+                "The run went back to CoderHelm: the person who had it can't hold runs any more."
+            }
             Some(Ending::Admin) => "An admin gave the run back to CoderHelm.",
             Some(Ending::NoMachine) => {
                 return "The takeover didn't start: no machine came up. The run goes on.".into()
