@@ -109,12 +109,24 @@ impl Remote {
             .map_err(words)
     }
 
+    /// The newest runs a word finds, as on the runs page. A server from
+    /// before the search answers the team's newest.
+    pub fn matching(&self, word: &str) -> Result<Vec<RunRow>, String> {
+        self.api
+            .get::<RunRows>(
+                &self.dev,
+                &format!("/api/runner/team-runs?q={}", q(word.trim())),
+            )
+            .map(|r| r.runs)
+            .map_err(words)
+    }
+
     /// Tries a run again, as the button on its page does.
     pub fn retry(&self, run: &str, place: &str) -> Result<(), String> {
         let post = runner_api::steer::RetryPost {
             place: place.to_string(),
         };
-        match self.api.call::<_, runner_api::steer::CancelAnswer>(
+        match self.api.call::<_, runner_api::steer::RetryAnswer>(
             &self.dev,
             &format!("/api/runner/runs/{}/retry", clean(run)),
             &post,
@@ -498,17 +510,14 @@ pub fn cmd_retry(args: &[String]) -> i32 {
         Ok(r) => r,
         Err(c) => return c,
     };
-    // The person's own runs, then the team's newest, then this machine's.
-    let ids: Vec<String> = crate::runs::list()
-        .iter()
-        .filter(|e| e.ticket.eq_ignore_ascii_case(key.trim()))
-        .map(|e| e.run_id.clone())
-        .collect();
-    let rows = r.runs_of(&ids).and_then(|mut rows| {
-        if newest_of(&rows, key).is_none() {
-            rows.extend(r.runs()?);
-        }
-        Ok(rows)
+    let rows = r.matching(key).map(|mut rows| {
+        // The runs this machine worked on, whatever the search answers.
+        rows.extend(crate::runs::list().into_iter().map(|e| RunRow {
+            run_id: e.run_id,
+            ticket: e.ticket,
+            ..Default::default()
+        }));
+        rows
     });
     let (run, ticket) = match rows.as_ref().map(|rows| newest_of(rows, key)) {
         Ok(Some(x)) => (x.run_id, x.ticket),

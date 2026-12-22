@@ -93,6 +93,14 @@ pub struct StartAnswer {
     pub said: String,
 }
 
+/// The answer to [`RetryPost`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RetryAnswer {
+    /// `retrying`.
+    pub status: String,
+}
+
 /// The answer to [`SayPost`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

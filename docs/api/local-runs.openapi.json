@@ -799,6 +799,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Search words, as on the runs page: a ticket key, title or status.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -970,7 +979,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CancelAnswer"
+                  "$ref": "#/components/schemas/RetryAnswer"
                 }
               }
             }
@@ -9793,6 +9802,19 @@
           "partly",
           "no"
         ]
+      },
+      "RetryAnswer": {
+        "type": "object",
+        "description": "The answer to [`RetryPost`].",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "`retrying`."
+          }
+        }
       },
       "RetryPost": {
         "type": "object",
