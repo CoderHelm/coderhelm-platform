@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use serde_json::Value;
 
 /// The most records one landing looks up.
@@ -505,33 +505,39 @@ impl Need {
     }
 }
 
+/// Asks the public registry about one entry.
+async fn ask(http: &reqwest::Client, at: &Registries, n: &Need) -> Result<(), String> {
+    let read = async {
+        let r = http
+            .get(n.url(at))
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|_| "didn't answer".to_string())?;
+        if !r.status().is_success() {
+            return Err(format!("answered {}", r.status().as_u16()));
+        }
+        r.text().await.map_err(|_| "didn't answer".to_string())
+    }
+    .await;
+    match read {
+        Ok(body) if n.published(&body) => Ok(()),
+        Ok(_) => Err(format!(
+            "{} isn't what the public registry publishes",
+            n.label()
+        )),
+        Err(why) => Err(format!("the public registry {why} for {}", n.label())),
+    }
+}
+
 /// Looks every record up; `Err` names the first one the registry doesn't
 /// publish that way, or couldn't answer for.
 pub async fn verify(http: &reqwest::Client, at: &Registries, needs: &[Need]) -> Result<(), String> {
-    let mut answers = futures::stream::iter(needs.iter().map(|n| async move {
-        let read = async {
-            let r = http
-                .get(n.url(at))
-                .timeout(std::time::Duration::from_secs(15))
-                .send()
-                .await
-                .map_err(|_| "didn't answer".to_string())?;
-            if !r.status().is_success() {
-                return Err(format!("answered {}", r.status().as_u16()));
-            }
-            r.text().await.map_err(|_| "didn't answer".to_string())
-        }
-        .await;
-        match read {
-            Ok(body) if n.published(&body) => Ok(()),
-            Ok(_) => Err(format!(
-                "{} isn't what the public registry publishes",
-                n.label()
-            )),
-            Err(why) => Err(format!("the public registry {why} for {}", n.label())),
-        }
-    }))
-    .buffer_unordered(12);
+    // Boxed: a stream of borrowing closures isn't general enough for a
+    // future the worker spawns.
+    let asked: Vec<futures::future::BoxFuture<'_, Result<(), String>>> =
+        needs.iter().map(|n| ask(http, at, n).boxed()).collect();
+    let mut answers = futures::stream::iter(asked).buffer_unordered(12);
     while let Some(r) = answers.next().await {
         r?;
     }

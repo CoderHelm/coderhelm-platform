@@ -370,10 +370,12 @@ pub(crate) async fn route_round(
     if kind == conflict {
         // A runner from before these rounds is never offered one.
         devices.retain(|d| {
-            common::local_runs::api::at_least(
-                &d.runner_version,
-                common::local_runs::api::run::CONFLICT_RUNNER,
-            )
+            d.beat.as_ref().is_some_and(|b| {
+                common::local_runs::api::at_least(
+                    &b.runner_version,
+                    common::local_runs::api::run::CONFLICT_RUNNER,
+                )
+            })
         });
     }
     let works = t.team_works(team).await.unwrap_or_default();
