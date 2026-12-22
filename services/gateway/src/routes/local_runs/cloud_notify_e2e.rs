@@ -147,13 +147,23 @@ fn waits(action: &str) -> (&'static str, Value) {
     )
 }
 
+/// A run's id and status, what else its record says, the line's title, whether
+/// an email waits.
+type Case = (
+    &'static str,
+    &'static str,
+    Vec<(&'static str, Value)>,
+    &'static str,
+    bool,
+);
+
 /// One replay per event: the bell line, its link, whether an email waits,
 /// and the same message delivered again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_event_of_a_cloud_run_tells_the_person_who_started_it_once() {
     let w = World::new().await;
     let pr = ("pr_number", json!(18));
-    let cases: Vec<(&str, &str, Vec<(&str, Value)>, &str, bool)> = vec![
+    let cases: Vec<Case> = vec![
         (
             "ASK",
             "needs_input",
@@ -567,6 +577,56 @@ async fn quiet_hours_and_choices_apply_to_cloud_runs() {
     assert!(t[0].1.inbox && !t[0].1.email && !t[0].1.desktop, "{t:?}");
 }
 
+fn card(id: &str, status: &str) -> Approval {
+    serde_json::from_value(json!({
+        "id": id, "status": status, "agent": "coder", "kind": "command", "tool": "run_command",
+        "command": "npm publish", "run_id": "RUN", "args": {}, "args_hash": "h",
+        "asked_because": {"by": "unknown"}, "reason": "Publishing asks first.",
+        "created_at": "2026-12-14T10:00:00Z", "expires_at": "2099-12-14T10:12:00Z",
+    }))
+    .unwrap()
+}
+
+/// The check the run queues when it asks for an approval.
+fn queued(id: &str) -> NoticeMessage {
+    NoticeMessage {
+        team_id: TEAM.into(),
+        person: String::new(),
+        check: NoticeCheck::Approval {
+            approval: id.into(),
+        },
+    }
+}
+
+/// A person closed or cancelled the run while its approval still waited:
+/// nobody is told of it, and the email that waited isn't sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ended_run_asks_nobody_for_its_approval() {
+    use common::agent_policy::store::{DynamoStore, PolicyStore};
+    for ended in common::run_status::ENDED_BY_PERSON {
+        let w = World::new().await;
+        let store = DynamoStore::new(
+            w.state.dynamo.clone(),
+            w.state.config.settings_table_name.clone(),
+        );
+        let ctx = dash::send_ctx(&w.state);
+        for id in ["ap_1", "ap_2"] {
+            store
+                .put_approval(TEAM, &card(id, "pending"))
+                .await
+                .unwrap();
+        }
+        w.run("RUN", "running", &[]);
+        send::check(&ctx, &queued("ap_1")).await;
+        assert_eq!(w.inbox(PRIYA).await.items.len(), 1, "{ended}");
+        w.run("RUN", ended, &[]);
+        send::check(&ctx, &queued("ap_2")).await;
+        assert_eq!(w.inbox(PRIYA).await.items.len(), 1, "{ended}");
+        w.later(PRIYA).await;
+        assert!(w.subjects().is_empty(), "{ended}: {:?}", w.subjects());
+    }
+}
+
 /// An approval is told while the run waits for it, and not again when the
 /// run stops because nobody answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -577,22 +637,6 @@ async fn an_approval_is_told_while_the_run_works_and_once() {
         w.state.dynamo.clone(),
         w.state.config.settings_table_name.clone(),
     );
-    let card = |id: &str, status: &str| -> Approval {
-        serde_json::from_value(json!({
-            "id": id, "status": status, "agent": "coder", "kind": "command", "tool": "run_command",
-            "command": "npm publish", "run_id": "RUN", "args": {}, "args_hash": "h",
-            "asked_because": {"by": "unknown"}, "reason": "Publishing asks first.",
-            "created_at": "2026-12-14T10:00:00Z", "expires_at": "2099-12-14T10:12:00Z",
-        }))
-        .unwrap()
-    };
-    let queued = |id: &str| NoticeMessage {
-        team_id: TEAM.into(),
-        person: String::new(),
-        check: NoticeCheck::Approval {
-            approval: id.into(),
-        },
-    };
     w.run("RUN", "running", &[]);
     store
         .put_approval(TEAM, &card("ap_1", "pending"))

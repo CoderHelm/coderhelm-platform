@@ -294,8 +294,11 @@ pub async fn stands(ctx: &Ctx<'_>, team: &str, p: &Pending) -> bool {
             return true;
         }
     };
+    // A card outlives a run that was closed or cancelled; nobody needs to
+    // answer it then.
     let approval = p.moment == Moment::NeedsAnswer
         && p.kind == "needs_approval"
+        && !super::cloud::over(&run)
         && super::cloud::approval_open(ctx, team, &p.run_id).await;
     approval || run_stands(p.moment, &run)
 }
@@ -321,12 +324,13 @@ fn run_stands(moment: Moment, run: &HashMap<String, AttributeValue>) -> bool {
         Moment::AskStart => {
             machine(&["queued", "awaiting_start", "offered", "waiting_for_machine"])
         }
-        Moment::PrReady => !matches!(get("pr_outcome"), "merged" | "closed"),
+        Moment::PrReady => !over(status) && !matches!(get("pr_outcome"), "merged" | "closed"),
         _ => !over(status),
     }
 }
 
-fn over(status: &str) -> bool {
+/// Pure: the run is done with, by a person or because another took its place.
+pub(super) fn over(status: &str) -> bool {
     crate::run_status::OVER.contains(&status)
         || crate::run_status::ENDED_BY_PERSON.contains(&status)
 }
@@ -2132,6 +2136,12 @@ mod tests {
             ),
             (Moment::Failed, run("failed", &[]), true),
             (Moment::Failed, run("retried", &[]), false),
+            (Moment::PrReady, run("closed", &[]), false),
+            (
+                Moment::NeedsAnswer,
+                run("closed", &[("local_state", "needs_answer")]),
+                false,
+            ),
             (Moment::PrReady, run("completed", &[]), true),
             (
                 Moment::PrReady,

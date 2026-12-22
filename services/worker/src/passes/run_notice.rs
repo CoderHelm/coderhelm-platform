@@ -65,14 +65,11 @@ mod tests {
 
     #[test]
     fn only_a_status_that_may_need_a_person_reads_the_run() {
-        for s in [
-            "running",
-            "queued",
-            "awaiting_ci",
-            "retried",
-            "cancelled",
-            "no_change",
-        ] {
+        for s in [rs::RUNNING, rs::QUEUED, rs::AWAITING_CI, rs::NO_CHANGE] {
+            assert!(!may_tell(s), "{s}");
+        }
+        // Over, or ended by a person: closed and cancelled alike.
+        for s in rs::OVER.iter().chain(&rs::ENDED_BY_PERSON) {
             assert!(!may_tell(s), "{s}");
         }
         for s in ["needs_input", "failed", "completed", "success"] {

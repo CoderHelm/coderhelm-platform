@@ -300,6 +300,11 @@ pub async fn approval_asked(ctx: &Ctx<'_>, team: &str, id: &str) {
     }
 }
 
+/// Pure: the run is over, so nothing it asked needs an answer.
+pub(super) fn over(run: &Item) -> bool {
+    send::over(gs(run, "status"))
+}
+
 /// Whether a card of the run still waits for a yes or no.
 pub(super) async fn approval_open(ctx: &Ctx<'_>, team: &str, run_id: &str) -> bool {
     use crate::agent_policy::store::{DynamoStore, PolicyStore};
@@ -321,9 +326,7 @@ pub async fn on_approval(
         return Vec::new();
     }
     match read_run(ctx, team, &a.run_id).await {
-        Ok(run) if !rs::OVER.contains(&gs(&run, "status")) => {
-            tell_all(ctx, team, &a.run_id, &run, &approval(&a.id)).await
-        }
+        Ok(run) if !over(&run) => tell_all(ctx, team, &a.run_id, &run, &approval(&a.id)).await,
         Ok(_) => Vec::new(),
         Err(e) => {
             warn!(run_id = %a.run_id, error = %e, "The run wasn't read, so nobody was told about its approval");
