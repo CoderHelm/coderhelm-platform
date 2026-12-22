@@ -468,6 +468,7 @@ pub fn to_voyage(
         waits_on: Vec::new(),
         can: Vec::new(),
         viewer: String::new(),
+        run_places: Default::default(),
         created_at: if p.created_at.is_empty() {
             now.to_string()
         } else {

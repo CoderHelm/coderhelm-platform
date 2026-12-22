@@ -81,8 +81,13 @@ async fn an_ended_run_is_tried_again_from_the_terminal_once() {
             .await
         }
     };
+    let table = &state.config.settings_table_name;
+    let active = || common::local_runs::seen::active_at(&state.dynamo, table, TEAM, PRIYA);
+    assert_eq!(active().await, 0);
     let (s, v) = retry("").await;
     assert_eq!(s, StatusCode::CONFLICT, "still working: {v}");
+    // A person at the terminal needs no email about what waits.
+    assert!(active().await > 0);
     let (s, _) = retry("the moon").await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     set("failed");

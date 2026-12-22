@@ -102,9 +102,16 @@ pub fn run_event_of(item: &HashMap<String, AttributeValue>, status: &str) -> Opt
     run_event_for(status)
 }
 
+/// A run's status was just written: its `run.*` event goes out, and the
+/// person it is for hears about it (`run_notice`).
+pub async fn emit_run(state: &WorkerState, team_id: &str, run_id: &str, status: &str) {
+    emit_event(state, team_id, run_id, status).await;
+    super::run_notice::on_run(state, team_id, run_id, status).await;
+}
+
 /// Emits a `run.*` event for a run, read back from its record so every run
 /// event carries the same fields. `status` is what the work just wrote.
-pub async fn emit_run(state: &WorkerState, team_id: &str, run_id: &str, status: &str) {
+async fn emit_event(state: &WorkerState, team_id: &str, run_id: &str, status: &str) {
     // The run's plan task follows its status (`common::plan_state`).
     super::plan_sync::on_run(state, team_id, run_id).await;
     if run_event_for(status).is_none() {
@@ -187,7 +194,12 @@ pub async fn run_waiting(state: &WorkerState, msg: &common::messages::RunWaiting
     super::add_progress_note(state, &msg.team_id, &msg.run_id, &note).await;
     // The event for the wait it already has (no status is written here).
     let event_status = common::run_status::NEEDS_INPUT;
-    emit_run(state, &msg.team_id, &msg.run_id, event_status).await;
+    if msg.why == "named" {
+        emit_run(state, &msg.team_id, &msg.run_id, event_status).await;
+    } else {
+        // A reminder is no new wait: its person was told when it began.
+        emit_event(state, &msg.team_id, &msg.run_id, event_status).await;
+    }
 }
 
 /// `pull_request.opened`'s `data` (pure).

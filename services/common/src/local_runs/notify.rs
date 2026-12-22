@@ -7,9 +7,10 @@
 //! - `LOCAL_NOTICE#<person>#<key>`: a desktop notice for the person's
 //!   machines, offered until acknowledged ([`super::send`]).
 //! - `LOCAL_PENDING#<person>#<id>`: a moment held for the person's daily
-//!   digest (`channel` digest), or held by quiet hours with the digest off
-//!   (`channel` desktop or email, `release_at` the end of quiet hours).
-//!   `data` is a [`Pending`]; `ttl` drops it after 3 days.
+//!   digest (`channel` digest), by quiet hours (`channel` desktop or push,
+//!   `release_at` their end), or to be emailed if it still needs the person
+//!   then (`channel` email). `data` is a [`Pending`]; `ttl` drops it after 3
+//!   days.
 
 use aws_sdk_dynamodb::types::AttributeValue;
 use aws_sdk_dynamodb::Client;
@@ -31,7 +32,8 @@ pub struct Pending {
     /// `USER#...`.
     pub person_id: String,
     pub moment: Moment,
-    /// `digest`; `desktop` or `email` when held for the end of quiet hours.
+    /// `digest`; `desktop` or `push` when held for the end of quiet hours;
+    /// `email` while it waits to see whether the person needs one.
     pub channel: Channel,
     /// The fixed words' code (`needs_answer`, `limit`, `upload_refused`).
     pub kind: String,
@@ -45,8 +47,8 @@ pub struct Pending {
     /// The moment's key (`runner_api::notify::key`).
     #[serde(default)]
     pub key: String,
-    /// Held by quiet hours: shown or emailed at this time (epoch seconds);
-    /// 0 for the digest.
+    /// Shown, or emailed if it still needs the person, at this time (epoch
+    /// seconds); 0 for the digest.
     #[serde(default)]
     pub release_at: i64,
 }
@@ -66,6 +68,13 @@ fn zone(time_zone: &str) -> chrono_tz::Tz {
 pub fn local_minutes(time_zone: &str, now: DateTime<Utc>) -> u32 {
     let t = now.with_timezone(&zone(time_zone));
     t.hour() * 60 + t.minute()
+}
+
+/// The person's local date at `now` (`YYYY-MM-DD`).
+pub fn local_date(time_zone: &str, now: DateTime<Utc>) -> String {
+    now.with_timezone(&zone(time_zone))
+        .format("%Y-%m-%d")
+        .to_string()
 }
 
 /// The person's day at `now`, as people write it ("Dec 16"); UTC when the
@@ -134,32 +143,36 @@ pub fn quiet_end(n: &LocalNotify, now: DateTime<Utc>) -> DateTime<Utc> {
 pub struct Route {
     /// Sent at once.
     pub now: Vec<Channel>,
+    /// Emailed later, if it still needs the person then.
+    pub email: bool,
     /// A line in the next digest.
     pub digest: bool,
-    /// Held by quiet hours with the digest off: sent on these channels when
-    /// quiet hours end (never dropped).
+    /// Held by quiet hours: sent on these channels when they end.
     pub later: Vec<Channel>,
     /// When `later` goes.
     pub release_at: Option<DateTime<Utc>>,
 }
 
-/// Where moment `m` goes now. Quiet hours hold desktop, push and email (urgent
+/// Where moment `m` goes now. Quiet hours hold desktop and push (urgent
 /// moments still come through when the person lets them). What they hold
-/// goes to the digest when it is on, or waits for the end of quiet hours.
-/// The digest also takes what the person asked for it.
+/// waits for their end, or for the digest when it goes there anyway;
+/// progress ([`Moment::keeps`]) stays under the bell. An email always waits
+/// (`runner_api::notify::EMAIL_AFTER_SECS`), and quiet hours are looked at
+/// again when it is due.
 pub fn route(n: &LocalNotify, m: Moment, now: DateTime<Utc>) -> Route {
     let held = holds(n, m, now);
     let mut r = Route::default();
-    for c in [Channel::Desktop, Channel::Push, Channel::Email] {
+    for c in [Channel::Desktop, Channel::Push] {
         if n.wants(m, c) {
-            if held {
-                r.later.push(c);
-            } else {
+            if !held {
                 r.now.push(c);
+            } else if m.keeps() {
+                r.later.push(c);
             }
         }
     }
-    if n.digest.on && (n.wants(m, Channel::Digest) || !r.later.is_empty()) {
+    r.email = n.wants(m, Channel::Email);
+    if n.digest.on && n.wants(m, Channel::Digest) {
         r.digest = true;
         r.later.clear();
     }
@@ -235,12 +248,33 @@ pub fn choices_from(data: Option<&str>) -> Result<LocalNotify, String> {
     }
 }
 
-/// Keep a moment for the digest or the end of quiet hours.
+/// Keep a moment for the digest, an email or the end of quiet hours.
 pub async fn put_pending(
     dynamo: &Client,
     table: &str,
     team: &str,
     p: &Pending,
+) -> Result<(), String> {
+    write_pending(dynamo, table, team, p, false).await
+}
+
+/// Moves a kept moment to its new `release_at`, unless it is gone (sent or
+/// dropped meanwhile).
+pub async fn move_pending(
+    dynamo: &Client,
+    table: &str,
+    team: &str,
+    p: &Pending,
+) -> Result<(), String> {
+    write_pending(dynamo, table, team, p, true).await
+}
+
+async fn write_pending(
+    dynamo: &Client,
+    table: &str,
+    team: &str,
+    p: &Pending,
+    only_kept: bool,
 ) -> Result<(), String> {
     let data = serde_json::to_string(p).map_err(|e| e.to_string())?;
     dynamo
@@ -256,6 +290,7 @@ pub async fn put_pending(
             "ttl",
             AttributeValue::N((p.at.max(p.release_at) + PENDING_DAYS * 86_400).to_string()),
         )
+        .set_condition_expression(only_kept.then(|| "attribute_exists(sk)".to_string()))
         .send()
         .await
         .map(|_| ())
@@ -379,26 +414,35 @@ mod tests {
         let mut n = madrid();
         // 21:30 in Madrid (20:30 UTC in winter): quiet.
         let night = Utc.with_ymd_and_hms(2026, 12, 14, 20, 30, 0).unwrap();
+        n.digest.on = true;
         let r = route(&n, Moment::PrReady, night);
-        assert!(r.now.is_empty() && r.digest && r.later.is_empty());
-        // Urgent comes through.
+        assert!(r.now.is_empty() && r.digest && r.later.is_empty() && !r.email);
+        // Urgent comes through; its email waits at any hour.
         let r = route(&n, Moment::NeedsAnswer, night);
-        assert_eq!(r.now, vec![Channel::Desktop, Channel::Push, Channel::Email]);
+        assert_eq!(r.now, vec![Channel::Desktop, Channel::Push]);
+        assert!(r.email);
         n.quiet.urgent_through = false;
         let r = route(&n, Moment::NeedsAnswer, night);
-        assert!(r.now.is_empty() && r.digest);
+        assert!(r.now.is_empty() && r.digest && r.email);
+        // Progress someone asked to see stays under the bell at night, and
+        // out of the digest.
+        n.grid
+            .get_mut(&Moment::Started)
+            .unwrap()
+            .insert(Channel::Desktop, true);
+        assert_eq!(route(&n, Moment::Started, night), Route::default());
         // 11:00 in Madrid: as the grid says.
         let day = Utc.with_ymd_and_hms(2026, 12, 14, 10, 0, 0).unwrap();
         let r = route(&n, Moment::PrReady, day);
         assert_eq!(r.now, vec![Channel::Desktop]);
         assert!(r.digest);
+        assert_eq!(route(&n, Moment::Started, day).now, [Channel::Desktop]);
     }
 
     #[test]
     fn with_the_digest_off_quiet_hours_hold_until_they_end() {
         // Gap 16: held moments were dropped.
-        let mut n = madrid();
-        n.digest.on = false;
+        let n = madrid();
         let night = Utc.with_ymd_and_hms(2026, 12, 14, 20, 30, 0).unwrap();
         let r = route(&n, Moment::PrReady, night);
         assert!(r.now.is_empty() && !r.digest);
