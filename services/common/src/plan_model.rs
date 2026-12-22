@@ -84,21 +84,16 @@ pub fn refuses_model(text: &str) -> bool {
 
 /// The team's models a person's machine runs on, from the team's
 /// `SETTINGS#MODEL_PROVIDER` record: `(planning, coding)`. Coding is the
-/// "Writing code" model (the heavy one), [`BEST`] when unset.
+/// "Writing code" model (the heavy one). A role nobody picked follows the
+/// recommended model (`crate::team_models`).
 pub fn team_local_models(
     item: Option<&std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>>,
 ) -> (String, String) {
-    let get = |k: &str| {
-        item.and_then(|i| i.get(k))
-            .and_then(|v| v.as_s().ok())
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    };
-    let plan = chosen(get("plan_model").as_deref());
-    let code = get("heavy_model")
-        .map(|m| crate::model_ids::current(&m).to_string())
-        .unwrap_or_else(|| BEST.to_string());
-    (plan, code)
+    use crate::team_models as tm;
+    (
+        tm::resolve(item, tm::PLAN).model,
+        tm::resolve(item, tm::HEAVY).model,
+    )
 }
 
 /// What a person's machine tries after `asked` when their Claude plan
@@ -179,16 +174,28 @@ mod tests {
         );
         let item: std::collections::HashMap<String, A> = [
             ("plan_model".to_string(), A::S("claude-fable-5-1".into())),
-            ("heavy_model".to_string(), A::S("claude-opus-4-8".into())),
+            ("heavy_model".to_string(), A::S("claude-opus-5-5".into())),
+            (
+                "updated_at".to_string(),
+                A::S("2026-08-15T12:00:00Z".into()),
+            ),
         ]
         .into_iter()
         .collect();
+        // Opus 5.5 was not the default in August, so it was a pick and stays.
         assert_eq!(
             team_local_models(Some(&item)),
             (
                 "claude-fable-5-1".to_string(),
-                "claude-opus-4-8".to_string()
+                "claude-opus-5-5".to_string()
             )
+        );
+        // An old default saved by the form follows today's default.
+        let mut follows = item.clone();
+        follows.insert("heavy_model".to_string(), A::S("claude-opus-4-8".into()));
+        assert_eq!(
+            team_local_models(Some(&follows)).1,
+            crate::team_models::default_of(crate::team_models::HEAVY)
         );
         assert_eq!(local_fallbacks(BEST), vec![STEADY.to_string()]);
         assert_eq!(

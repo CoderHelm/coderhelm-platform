@@ -55,23 +55,17 @@ impl TeamModels {
     pub fn from_item(
         item: Option<&HashMap<String, aws_sdk_dynamodb::types::AttributeValue>>,
     ) -> Self {
-        let mut t = Self::default();
-        let Some(i) = item else { return t };
-        let s = |k: &str| {
-            i.get(k)
+        use crate::team_models as tm;
+        let heavy = tm::resolve(item, tm::HEAVY);
+        Self {
+            primary: tm::resolve(item, tm::PRIMARY).model,
+            heavy_chosen: !heavy.follows_default(),
+            heavy: heavy.model,
+            review_strongest: item
+                .and_then(|i| i.get("review_model_route"))
                 .and_then(|v| v.as_s().ok())
-                .map(|m| m.trim().to_string())
-                .filter(|m| !m.is_empty())
-        };
-        if let Some(p) = s("primary_model") {
-            t.primary = crate::model_ids::current(&p).to_string();
+                .is_some_and(|v| v.trim() == "strongest"),
         }
-        if let Some(h) = s("heavy_model") {
-            t.heavy = crate::model_ids::current(&h).to_string();
-            t.heavy_chosen = true;
-        }
-        t.review_strongest = s("review_model_route").as_deref() == Some("strongest");
-        t
     }
 }
 
