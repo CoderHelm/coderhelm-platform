@@ -616,7 +616,10 @@ pub(crate) async fn finish(run: Run<'_>, plan: &super::plan::PlanResult, usage: 
         if let Some(note) = &repo_note {
             body = format!("{body}\n\n{note}");
         }
-        let judge = super::conversation::ModelJudge::new(provider, usage);
+        // Said as the planner wrote it when the machine planned: no model
+        // here words it again for the thread.
+        let model = super::conversation::ModelJudge::new(provider, usage);
+        let judge = (!machine).then_some(&model as &dyn common::conversation::Judge);
         if matches!(msg.source, TicketSource::Github) {
             let _ = super::conversation::github_judged(
                 github,
@@ -624,7 +627,7 @@ pub(crate) async fn finish(run: Run<'_>, plan: &super::plan::PlanResult, usage: 
                 &msg.repo_name,
                 msg.issue_number,
                 common::conversation::Say::status("run", &body),
-                Some(&judge),
+                judge,
             )
             .await;
         } else {
@@ -635,7 +638,7 @@ pub(crate) async fn finish(run: Run<'_>, plan: &super::plan::PlanResult, usage: 
                 common::conversation::Say::status("run", &body),
                 "no_changes",
                 LABEL,
-                Some(&judge),
+                judge,
             )
             .await;
         }
