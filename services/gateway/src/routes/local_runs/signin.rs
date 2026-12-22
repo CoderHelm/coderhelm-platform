@@ -22,7 +22,13 @@
 //!   token. The audit log says so and the person is told, in the dashboard
 //!   and on their machines. Once: until the new token has been used, the old
 //!   one gives nothing more, and the machine has to be connected again.
-//! - **Anything else**: a copy. The machine is removed.
+//! - **Any other token CoderHelm gave this machine**: a copy. The machine is
+//!   removed. It is one when it is among the tokens replaced lately, or when
+//!   its signature is this machine's (`token::refresh_for`).
+//! - **Unknown**: refused, and only so many times an hour. It never removes
+//!   the machine: this route takes no sign-in, so anybody can send one. A
+//!   token from before tokens were signed is unknown once it has left the
+//!   list.
 //!
 //! "Used" is any call accepted with an access token given out together with
 //! the current refresh token. The first one is noted before it is answered
@@ -60,8 +66,10 @@ pub enum Given {
     JustReplaced,
     /// Its answer was lost, and so was the one given for it again.
     LostTwice,
-    /// Replaced and used again.
+    /// This machine's, replaced and used again.
     Reused,
+    /// Never this machine's, as far as can be proven.
+    Unknown,
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -69,7 +77,8 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 /// What the refresh token with this hash means for the machine now.
-pub fn judge(d: &Device, given: &str, now: i64) -> Given {
+/// `signed`: its signature is this machine's.
+pub fn judge(d: &Device, given: &str, signed: bool, now: i64) -> Given {
     if same(given, &d.refresh_hash) {
         return Given::Good {
             until: d.refresh_until,
@@ -84,7 +93,9 @@ pub fn judge(d: &Device, given: &str, now: i64) -> Given {
                 Given::Good { until: r.until }
             }
         }
-        _ => Given::Reused,
+        Some(_) => Given::Reused,
+        None if signed => Given::Reused,
+        None => Given::Unknown,
     }
 }
 
@@ -152,6 +163,10 @@ mod tests {
     const T: i64 = 1_800_000_000;
     const WEEK: i64 = 7 * 86_400;
 
+    fn judge(d: &Device, given: &str, now: i64) -> Given {
+        super::judge(d, given, false, now)
+    }
+
     fn h(n: &str) -> String {
         super::super::token::hash(n)
     }
@@ -201,10 +216,26 @@ mod tests {
         turn(&mut d, "one", "two", T);
         used(&mut d);
         assert_eq!(judge(&d, &h("one"), T + JUST_REPLACED_SECS), Given::Reused);
-        // An older one, and one that was never this machine's.
+        // An older one too.
         turn(&mut d, "two", "three", T + 100);
         assert_eq!(judge(&d, &h("one"), T + 101), Given::Reused);
-        assert_eq!(judge(&d, &h("made up"), T + 101), Given::Reused);
+    }
+
+    #[test]
+    fn only_a_token_given_to_the_machine_can_remove_it() {
+        let mut d = machine();
+        turn(&mut d, "one", "two", T);
+        used(&mut d);
+        assert_eq!(judge(&d, &h("made up"), T + 101), Given::Unknown);
+        assert_eq!(judge(&d, "", T + 101), Given::Unknown);
+        // Long after, the list no longer has it: its signature says so.
+        turn(&mut d, "two", "three", T + 86_400);
+        turn(&mut d, "three", "four", T + 2 * 86_400);
+        let later = T + 2 * 86_400 + 1;
+        assert_eq!(judge(&d, &h("one"), later), Given::Unknown);
+        assert_eq!(super::judge(&d, &h("one"), true, later), Given::Reused);
+        // A signature never makes a token good.
+        assert_eq!(super::judge(&d, &h("two"), true, later), Given::Reused);
     }
 
     #[test]

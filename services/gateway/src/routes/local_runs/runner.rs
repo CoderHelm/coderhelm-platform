@@ -397,9 +397,10 @@ pub async fn enrol_token(State(state): State<Shared>, Json(req): Json<EnrolToken
         }
     }
     // Hand out the tokens once.
-    let refresh = token::secret(token::REFRESH_PREFIX);
+    let device_id = ulid::Ulid::new().to_string();
+    let refresh = token::refresh_for(&device_id, &state.secrets.jwt_secret);
     let device = Device {
-        device_id: ulid::Ulid::new().to_string(),
+        device_id,
         team_id: e.team_id.clone(),
         person_id: e.person_id.clone(),
         person_name: e.person_name.clone(),
@@ -459,7 +460,7 @@ pub async fn enrol_token(State(state): State<Shared>, Json(req): Json<EnrolToken
 
 /// A new access token, and a new refresh token in place of the one given.
 /// One already replaced is refused, and removes the machine when it can only
-/// be a copy: the rule is in `signin.rs`.
+/// be a copy; an unknown one is only refused. The rule is in `signin.rs`.
 #[utoipa::path(post, path = "/api/runner/token/refresh", tag = "Runner", request_body = Refresh,
     responses((status = 200, body = Tokens), (status = 401, body = ErrorBody)))]
 pub async fn refresh(State(state): State<Shared>, Json(req): Json<Refresh>) -> Response {
@@ -476,11 +477,38 @@ pub async fn refresh(State(state): State<Shared>, Json(req): Json<Refresh>) -> R
     };
     let given = token::hash(&req.refresh_token);
     let t_now = now();
-    let until = match signin::judge(&d, &given, t_now) {
+    let signed = token::given_to(&req.refresh_token, &d.device_id, &state.secrets.jwt_secret);
+    let until = match signin::judge(&d, &given, signed, t_now) {
         signin::Given::Good { until } => until,
         signin::Given::JustReplaced => {
             info!(device = %d.device_id, "Two refreshes at once: the second was refused");
             return being_refreshed();
+        }
+        signin::Given::Unknown => {
+            // Counted per machine and only for tokens like this one, so the
+            // machine's own refreshes are never held up.
+            if crate::middleware::rate_limit::allow_shared(
+                &state,
+                "runner_unknown_token",
+                &d.device_id,
+                20,
+                3600,
+            )
+            .await
+            .is_err()
+            {
+                return fail(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    ErrorCode::RateLimited,
+                    "Too many tries with a sign-in CoderHelm doesn't know. Wait an hour.",
+                );
+            }
+            warn!(device = %d.device_id, "A refresh token that isn't known to be this machine's was refused");
+            return fail(
+                StatusCode::UNAUTHORIZED,
+                ErrorCode::Unauthorized,
+                "CoderHelm doesn't know this sign-in. Connect the machine again: coderhelm setup",
+            );
         }
         signin::Given::LostTwice => {
             return fail(
@@ -509,7 +537,7 @@ pub async fn refresh(State(state): State<Shared>, Json(req): Json<Refresh>) -> R
         }
         Err(r) => return r,
     }
-    let next = token::secret(token::REFRESH_PREFIX);
+    let next = token::refresh_for(&d.device_id, &state.secrets.jwt_secret);
     let next_hash = token::hash(&next);
     let lost_answer = given != d.refresh_hash;
     match t

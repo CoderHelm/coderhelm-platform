@@ -107,7 +107,7 @@
         "tags": [
           "Runner"
         ],
-        "summary": "A new access token, and a new refresh token in place of the one given.\nOne already replaced is refused, and removes the machine when it can only\nbe a copy: the rule is in `signin.rs`.",
+        "summary": "A new access token, and a new refresh token in place of the one given.\nOne already replaced is refused, and removes the machine when it can only\nbe a copy; an unknown one is only refused. The rule is in `signin.rs`.",
         "operationId": "refresh",
         "requestBody": {
           "content": {

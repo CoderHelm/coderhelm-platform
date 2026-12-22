@@ -1003,6 +1003,88 @@ async fn an_answer_that_never_arrived_leaves_the_machine_connected() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 }
 
+/// Only a token CoderHelm gave to the machine can remove it.
+#[tokio::test]
+async fn an_unknown_token_never_removes_a_machine() {
+    let (_f, state) = setup().await;
+    let (tok, token, device) = enrol(&state, "Priya's MacBook").await;
+    let (_, others, other) = enrol(&state, "Priya's Linux box").await;
+    for bad in ["chr_made-up", "", others.as_str()] {
+        let (s, v) = refreshed(&state, &device, bad).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (StatusCode::UNAUTHORIZED, Some("unauthorized")),
+            "{bad}"
+        );
+    }
+    // Many times: held back, and still nothing removed. (The hour can turn
+    // over in between, so not every one past the limit.)
+    let mut held_back = 0;
+    for i in 0..60 {
+        let (s, _) = refreshed(&state, &device, &format!("chr_guess-{i}")).await;
+        assert!(s == StatusCode::UNAUTHORIZED || s == StatusCode::TOO_MANY_REQUESTS);
+        held_back += usize::from(s == StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert!(held_back >= 20, "{held_back}");
+    for d in [&device, &other] {
+        let d = tables(&state).device(TEAM, d).await.unwrap().unwrap();
+        assert!(d.active());
+    }
+    // The machine's own refresh is never held up by them.
+    assert_eq!(poll(&state, &tok, beat()).await.0, StatusCode::OK);
+    let (s, next) = refreshed(&state, &device, &token).await;
+    assert_eq!(s, StatusCode::OK, "{next}");
+    // One it really had and replaced, long gone from the list: a copy.
+    let (s, _) = poll(&state, next["access_token"].as_str().unwrap(), beat()).await;
+    assert_eq!(s, StatusCode::OK);
+    minutes_pass(&state, &device, 60).await;
+    let (s, next) = refreshed(&state, &device, next["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(s, StatusCode::OK, "{next}");
+    let d = tables(&state).device(TEAM, &device).await.unwrap().unwrap();
+    assert!(d
+        .refresh_replaced
+        .iter()
+        .all(|r| r.hash != super::token::hash(&token)));
+    let (s, v) = refreshed(&state, &device, &token).await;
+    assert_eq!(
+        (s, v["reason"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("refresh_reused"))
+    );
+    let d = tables(&state).device(TEAM, &device).await.unwrap().unwrap();
+    assert!(!d.active());
+}
+
+/// A machine connected before tokens were signed goes on as it was.
+#[tokio::test]
+async fn an_unsigned_token_from_before_still_works() {
+    let (_f, state) = setup().await;
+    let (_, _, device) = enrol(&state, "Priya's MacBook").await;
+    let d = tables(&state).device(TEAM, &device).await.unwrap().unwrap();
+    let old = super::token::secret(super::token::REFRESH_PREFIX);
+    let w = tables(&state)
+        .rotate_refresh(
+            TEAM,
+            &device,
+            &d.refresh_hash,
+            &super::token::hash(&old),
+            super::now() + 86_400,
+            &[],
+            false,
+        )
+        .await;
+    assert_eq!(w, Ok(Write::Done));
+    let (s, next) = refreshed(&state, &device, &old).await;
+    assert_eq!(s, StatusCode::OK, "{next}");
+    let (s, _) = poll(&state, next["access_token"].as_str().unwrap(), beat()).await;
+    assert_eq!(s, StatusCode::OK);
+    minutes_pass(&state, &device, 2).await;
+    let (s, v) = refreshed(&state, &device, &old).await;
+    assert_eq!(
+        (s, v["reason"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("refresh_reused"))
+    );
+}
+
 /// A copy of a machine's refresh token: of the one it holds or of one it
 /// already replaced, used before the machine or after it.
 #[tokio::test]
