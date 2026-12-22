@@ -737,6 +737,20 @@ pub fn may_resume_kept(status: &str, pr_number: u64, inc: &Incomplete) -> bool {
             && matches!(status, "needs_input" | "failed"))
 }
 
+/// Set on a run when a person's Retry sends it back to its red check: the
+/// worker gives the fix loop a fresh count of cycles and stalls once, and
+/// removes it. What the earlier fixes learned (`held_fix`) stays.
+pub const RETRY_RED_CI_FIELD: &str = "ci_retry_fresh";
+
+/// Whether Retry goes straight back to the red check on the run's own pull
+/// request, instead of starting the ticket over: the run stopped on red CI
+/// (`run_ending::Stop::RedCi`, code `red_ci`) with its pull request open.
+/// The checks already run on the head are read, not run again, and nothing
+/// is planned, built or reviewed again: only what was red is fixed.
+pub fn may_retry_red_ci(status: &str, pr_number: u64, ending_reason: &str) -> bool {
+    pr_number > 0 && status == "failed" && ending_reason.trim() == "red_ci"
+}
+
 /// The commits a round pushed and the files they changed, from a GitHub
 /// compare (`base...head`) response.
 pub fn pushed_from_compare(compare: &serde_json::Value) -> (Vec<Pushed>, Vec<String>) {
@@ -930,6 +944,17 @@ fn settled_of(section: &str) -> (Vec<String>, Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+
+    /// Retry of a run that stopped on red CI goes back to that check on the
+    /// same run; any other stop starts the ticket over as before.
+    #[test]
+    fn retry_of_a_red_ci_stop_goes_back_to_the_red_check() {
+        assert!(may_retry_red_ci("failed", 12, "red_ci"));
+        assert!(!may_retry_red_ci("failed", 0, "red_ci"), "no pull request");
+        assert!(!may_retry_red_ci("failed", 12, "error:timeout"));
+        assert!(!may_retry_red_ci("cancelled", 12, "red_ci"));
+    }
+
     /// A fix a round made and kept on its WIP branch is gone on from by
     /// Retry, whether the run ended waiting on a person or failed; a run
     /// with nothing kept starts over as before.

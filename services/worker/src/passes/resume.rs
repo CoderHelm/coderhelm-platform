@@ -1819,6 +1819,12 @@ pub async fn run(
         .unwrap_or(&String::new())
         .clone();
 
+    // A person's Retry sent the run back to its red check: the fix loop
+    // counts its cycles afresh, once. What the earlier fixes learned stays.
+    if status == "awaiting_ci" && run_record.contains_key(run_round::RETRY_RED_CI_FIELD) {
+        fresh_ci_budget(state, &msg.team_id, &msg.run_id).await;
+    }
+
     // Only resume runs that are awaiting_ci
     if status != "awaiting_ci" {
         if status == "running" {
@@ -8435,6 +8441,42 @@ pub(crate) async fn count_ci_cycle(state: &WorkerState, team_id: &str, run_id: &
         .expression_attribute_values(":one", AttributeValue::N("1".into()))
         .send()
         .await;
+}
+
+/// A person's Retry of a run that stopped on red CI: the checkpoint's
+/// cycle count starts again and the marker goes, and the run page says the
+/// run went back to its red check.
+async fn fresh_ci_budget(state: &WorkerState, team_id: &str, run_id: &str) {
+    if !state.config.checkpoints_table_name.is_empty() {
+        let _ = state
+            .dynamo
+            .update_item()
+            .table_name(&state.config.checkpoints_table_name)
+            .key("team_id", attr_s(team_id))
+            .key("sk", attr_s(&format!("RUN#{run_id}")))
+            .update_expression("SET review_cycle = :zero")
+            .condition_expression("attribute_exists(sk)")
+            .expression_attribute_values(":zero", attr_n(0))
+            .send()
+            .await;
+    }
+    let _ = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression("REMOVE #fresh")
+        .expression_attribute_names("#fresh", run_round::RETRY_RED_CI_FIELD)
+        .send()
+        .await;
+    super::add_progress_note(
+        state,
+        team_id,
+        run_id,
+        "Retry: back to the failing check on the pull request, going on from what the earlier fixes learned",
+    )
+    .await;
 }
 
 async fn load_cycle_from_checkpoint(state: &WorkerState, team_id: &str, run_id: &str) -> usize {
