@@ -131,6 +131,10 @@ pub fn bin_dir() -> PathBuf {
 pub fn empty_gitconfig() -> PathBuf {
     state_dir().join("empty.gitconfig")
 }
+/// Where the runner asks programs about themselves: tools look for settings
+/// in the folder they start in and every folder above it, and here there is
+/// no repository and nothing above.
+pub const NO_REPO: &str = "/";
 /// The pause flag (`coderhelm pause`), read by the daemon every loop.
 pub fn pause_flag() -> PathBuf {
     state_dir().join("paused")
@@ -246,7 +250,14 @@ pub struct Config {
     /// Code's default (`~/.claude` and `~/.claude.json`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub claude_config_dir: String,
+    /// CoderHelm ended this machine's sign-in on its own (an old copy of it
+    /// was used again). Said until the machine is connected again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signin_ended: bool,
 }
+
+/// What a person reads when the server ended the sign-in on its own.
+pub const SIGNIN_ENDED: &str = "CoderHelm disconnected this machine because an old copy of its sign-in was used again, which can mean somebody else has it. CoderHelm's copies here were deleted, with any work not handed in yet.";
 
 impl Config {
     /// The settings, or empty ones when they can't be read. A gate (the
@@ -293,6 +304,16 @@ impl Config {
             DEFAULT_SERVER.to_string()
         } else {
             self.server.trim_end_matches('/').to_string()
+        }
+    }
+
+    /// Why nothing works before `coderhelm setup`: `first`, or what ended the
+    /// sign-in of a machine that was connected.
+    pub fn not_connected(&self, first: &str) -> String {
+        if self.signin_ended {
+            format!("{SIGNIN_ENDED} Connect it again: coderhelm setup")
+        } else {
+            first.to_string()
         }
     }
 

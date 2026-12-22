@@ -1177,26 +1177,33 @@ Rules:
     };
     // AWS reads refused from here on are this round's.
     let round_started_ms = chrono::Utc::now().timestamp_millis();
-    let mut response = provider::converse(
-        state,
-        &provider,
-        common::agent_policy::Agent::Coder,
-        model_id,
-        &full_system,
-        &mut messages,
-        &tools,
-        &executor,
-        &mut usage,
-        llm::ConverseOptions {
-            max_turns: 40,
-            max_tokens: 16384,
-            deadline: Some(super::round::deadline(start)),
-            effort: None,
-        },
-        None,
-        None,
-    )
-    .await?;
+    // A step for the checks and the landing alone: the round's work is on
+    // its WIP branch with its account, and no model is asked again.
+    let checks_only = !msg.checks_only.trim().is_empty();
+    let mut response = if checks_only {
+        msg.checks_only.clone()
+    } else {
+        provider::converse(
+            state,
+            &provider,
+            common::agent_policy::Agent::Coder,
+            model_id,
+            &full_system,
+            &mut messages,
+            &tools,
+            &executor,
+            &mut usage,
+            llm::ConverseOptions {
+                max_turns: 40,
+                max_tokens: 16384,
+                deadline: Some(super::round::deadline(start)),
+                effort: None,
+            },
+            None,
+            None,
+        )
+        .await?
+    };
     if let Some(s) = &skills {
         s.drain_usage_into(&mut usage);
     }
@@ -1205,11 +1212,13 @@ Rules:
     // The round continues in a fresh step (the comments are still
     // unanswered, so it picks them up), or the run says it didn't finish.
     // Nothing half-done is posted as a reply.
-    if super::implement::reached_deadline(
-        &response,
-        Some(super::round::deadline(start)),
-        std::time::Instant::now(),
-    ) {
+    if !checks_only
+        && super::implement::reached_deadline(
+            &response,
+            Some(super::round::deadline(start)),
+            std::time::Instant::now(),
+        )
+    {
         // Progress is what its checkpoints saved: the round goes on while
         // its steps move the WIP branch, never for a fixed count.
         feedback_round = feedback_round.stepped(
@@ -1234,16 +1243,55 @@ Rules:
                 return Ok(());
             }
         }
+        let land_pr = super::round::Pr {
+            github: &github,
+            owner: &msg.repo_owner,
+            repo: &msg.repo_name,
+            branch: &branch,
+        };
+        // No step left, and the round's work is on its WIP branch: it is
+        // checked and landed in a step of its own with no model call
+        // (`round::TimeUp::Check`), never left for a person because the
+        // clock ran down. The step's account is the round's reply.
+        let files = super::round::round_files(
+            &land_pr,
+            &feedback_round.wip_branch,
+            &feedback_round.base_sha,
+            &[],
+        )
+        .await;
+        let ended = super::round::Ended {
+            files,
+            unchecked: true,
+            by_itself: super::implement::ended_by_itself(&response),
+            check_left: true,
+            ..Default::default()
+        };
+        if super::round::time_up(&ended) == super::round::TimeUp::Check {
+            super::round::record(state, &msg.team_id, &msg.run_id, &feedback_round).await;
+            let mut next = msg.clone();
+            next.round_attempt = feedback_round.attempt;
+            next.checks_only = if ended.by_itself {
+                response.clone()
+            } else {
+                CUT_ACCOUNT.to_string()
+            };
+            if send_delayed_feedback(state, &next, 5).await {
+                super::add_progress_note(
+                    state,
+                    &msg.team_id,
+                    &msg.run_id,
+                    "The comment round's time ended with its changes written: CoderHelm checks them and pushes them next, without asking the model again.",
+                )
+                .await;
+                return Ok(());
+            }
+        }
         super::round::finish_incomplete(
             state,
             &msg.team_id,
             &msg.run_id,
-            &super::round::Pr {
-                github: &github,
-                owner: &msg.repo_owner,
-                repo: &msg.repo_name,
-                branch: &branch,
-            },
+            &land_pr,
             &feedback_round,
             &common::run_round::out_of_time(&feedback_round, ""),
         )
@@ -1292,7 +1340,7 @@ Rules:
     let mut evidence_lines: Vec<String> = Vec::new();
     let mut dismissed: Vec<String> = Vec::new();
     let mut commit_subject = String::new();
-    let wrote = *executor.files_modified.lock().unwrap();
+    let wrote = *executor.files_modified.lock().unwrap() || checks_only;
     // A round that changed nothing because AWS refused a read it needs
     // waits on the one plain question with a grant button, like the other
     // steps; it starts again by itself once the read is granted.
@@ -1341,7 +1389,7 @@ Rules:
             &staged,
         )
         .await;
-        let (staged, last) = match first.retry_prompt() {
+        let (staged, last) = match first.retry_prompt().filter(|_| !checks_only) {
             Some(fix_up) => {
                 info!(run_id = %msg.run_id, findings = first.findings.len(), "Review fix checks found problems — one fix-up turn");
                 messages.push((
@@ -4777,6 +4825,11 @@ mod write_schema_tests {
         assert!(w.input_schema["properties"].get("sha").is_none());
     }
 }
+
+/// The reply of a comment round whose last step was cut off before it gave
+/// its own account: what it changed is on the pull request's commit.
+const CUT_ACCOUNT: &str = "The changes for these comments are in the commit pushed to this pull \
+                           request; the step's time ended before it wrote its own summary.";
 
 /// A comment addressed to the person who asked, when one did.
 /// Work an earlier round left held or unfinished on the run's pull request

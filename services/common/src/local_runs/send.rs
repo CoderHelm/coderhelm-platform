@@ -1700,6 +1700,45 @@ pub async fn test(
     }
 }
 
+/// Tells the person one of their machines got its sign-in a second time,
+/// because the first answer never arrived: under the bell, which only the
+/// person signed in sees, and on their machines. No email.
+pub async fn signin_renewed(ctx: &Ctx<'_>, team: &str, person: &str, device: &str) {
+    const KIND: &str = "signin_renewed";
+    let at = now();
+    let id = format!("signin:{device}:{at}");
+    let line = super::inbox::Line {
+        key: id.clone(),
+        kind: KIND.into(),
+        moment: None,
+        ticket_key: String::new(),
+        run_id: String::new(),
+        link: Page::Machine.path(),
+        at,
+    };
+    if let Err(e) = super::inbox::keep(ctx.dynamo, ctx.table, team, person, &line).await {
+        warn!(device, error = %e, "Local runs: an inbox line wasn't kept");
+    }
+    let k = Kept {
+        notice: Notice {
+            id,
+            kind: KIND.into(),
+            ticket_key: String::new(),
+            run_id: String::new(),
+            link: Page::Machine.url_on(ctx.app_url),
+            moment: None,
+            also: vec![],
+        },
+        at,
+        acks: BTreeMap::new(),
+        state: "open".into(),
+        device: String::new(),
+    };
+    if let Err(e) = put_kept(ctx.dynamo, ctx.table, team, person, &k, 0).await {
+        warn!(device, error = %e, "Local runs: a notice wasn't kept");
+    }
+}
+
 /// Asks one Mac to open System Settings at CoderHelm's notifications: a
 /// notice only that machine takes ([`Kept::device`]), followed like a
 /// test. Only a runner that can ([`TestTarget::can_open_settings`]) is

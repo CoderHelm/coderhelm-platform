@@ -474,6 +474,43 @@ pub fn settle_intent(
     }
 }
 
+/// The triage of a run a person's machine plans: what the ticket says of
+/// itself, with no model. The planner there sizes the work and reads what the
+/// ticket means (`plan_here::BEFORE_PLANNING`).
+pub fn by_rule(msg: &TicketMessage) -> TriageResult {
+    let first = if asks_for_new_work(&msg.title, &msg.body) {
+        TicketIntent::Feature
+    } else {
+        TicketIntent::Bug
+    };
+    TriageResult {
+        complexity: "medium".into(),
+        summary: msg.title.trim().to_string(),
+        branch_slug: common::git_conventions::slug(&msg.title),
+        clarity: "clear".into(),
+        questions: Vec::new(),
+        intent: match msg.ticket_type.as_deref().and_then(intent_of_type) {
+            Some(typed) if first != TicketIntent::Feature => typed,
+            _ => settle_intent(first, &msg.title, &msg.body, msg.ticket_type.as_deref()),
+        },
+    }
+}
+
+/// The intent a machine's plan is held to. [`by_rule`] calls a ticket a bug
+/// when nothing in it says what it is; the planner read it, so its plan's
+/// own basis settles that case. A tracker's type, or words that say
+/// something is broken, stand.
+pub fn as_planned(read: TicketIntent, msg: &TicketMessage, basis: &str) -> TicketIntent {
+    let typed = msg.ticket_type.as_deref().and_then(intent_of_type);
+    let says_broken = lower_words(&format!("{} {}", msg.title, msg.body))
+        .iter()
+        .any(|w| DEFECT_WORDS.contains(&w.as_str()));
+    if read == TicketIntent::Bug && typed.is_none() && !says_broken && basis == "feature" {
+        return TicketIntent::Feature;
+    }
+    read
+}
+
 /// No-op tool executor for passes that don't need tools.
 pub(crate) struct NoOpExecutor;
 
@@ -1151,5 +1188,26 @@ mod intent_tests {
         assert!(!TicketIntent::Feature.is_bug());
         let json = serde_json::to_string(&r).unwrap();
         assert!(json.contains("\"intent\":\"feature\""), "{json}");
+    }
+
+    /// A ticket that says nothing of its kind is what the machine's plan
+    /// found it to be; a type or a defect in its words stands.
+    #[test]
+    fn a_machines_plan_settles_a_kind_the_ticket_doesnt_say() {
+        use super::{as_planned, by_rule, TicketMessage};
+        let ticket = |title: &str, kind: Option<&str>| TicketMessage {
+            title: title.into(),
+            ticket_type: kind.map(str::to_string),
+            ..Default::default()
+        };
+        let quiet = ticket("Add the gift note to the cart summary", None);
+        assert_eq!(by_rule(&quiet).intent, TicketIntent::Bug);
+        let read = |m: &TicketMessage, basis: &str| as_planned(by_rule(m).intent, m, basis);
+        assert_eq!(read(&quiet, "feature"), TicketIntent::Feature);
+        assert_eq!(read(&quiet, "code"), TicketIntent::Bug);
+        let typed = ticket("Add the gift note to the cart summary", Some("Bug"));
+        assert_eq!(read(&typed, "feature"), TicketIntent::Bug);
+        let broken = ticket("The gift note is wrong in the cart summary", None);
+        assert_eq!(read(&broken, "feature"), TicketIntent::Bug);
     }
 }
