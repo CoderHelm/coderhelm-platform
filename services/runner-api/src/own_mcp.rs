@@ -36,6 +36,13 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The first runner version that approves a repository's own MCP server
+/// only from the person's own files (never from one inside the checkout)
+/// and never starts a repository's program from a background listing.
+/// Older runners did both, so the server turns "Use my MCP servers" off for
+/// them until the machine updates.
+pub const MIN_SAFE_VERSION: &str = "0.1.14";
+
 /// The most servers a machine reports.
 pub const SERVERS_MAX: usize = 40;
 /// The most tools reported per server.

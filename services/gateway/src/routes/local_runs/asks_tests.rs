@@ -289,8 +289,12 @@ async fn a_tool_of_the_persons_own_mcp_server_is_asked_and_always_allows_it_here
     assert_eq!(s, StatusCode::OK, "{a}");
     assert_eq!(a["answer"], "always");
     // The next poll carries the tool for this machine and repository; the
-    // arguments of that one call are not part of it.
-    let (_, v) = poll(&state, &tok, beat()).await;
+    // arguments of that one call are not part of it. The machine runs a
+    // version that handles "Use my MCP servers" safely, so the server
+    // delivers it (older runners get the feature turned off).
+    let mut poll_beat = beat();
+    poll_beat.runner_version = runner_api::own_mcp::MIN_SAFE_VERSION.into();
+    let (_, v) = poll(&state, &tok, poll_beat).await;
     let t = &v["person"]["allowed_tools"][0];
     assert_eq!(t["server"], "aws-admin", "{v}");
     assert_eq!(t["tool"], "delete_stack");
