@@ -644,7 +644,28 @@ impl Round {
         {
             return ("The runner couldn't write the checked file.".into(), true);
         }
-        self.files = vec![checked_file, over_file];
+        // One file from the two, checked again, and the only one that runs.
+        let merged = self.run(
+            compose::final_args(
+                &self.project,
+                &self.cfg.worktree,
+                &[checked_file, over_file],
+                &self.env_file,
+            ),
+            60,
+        );
+        let last = serde_json::from_str::<Value>(&merged.stdout).ok();
+        let Some(last) = last.filter(|_| merged.ok()) else {
+            return self.answer_refused("The checked compose file couldn't be read back.".into());
+        };
+        if let Err(r) = compose::check_final(&last, &ctx, &self.project) {
+            return self.answer_refused(r.line());
+        }
+        let final_file = self.cfg.scratch.join("compose.final.json");
+        if crate::home::write_private(&final_file, last.to_string().as_bytes()).is_err() {
+            return ("The runner couldn't write the checked file.".into(), true);
+        }
+        self.files = vec![final_file];
         // The disk check.
         if let Some(info) = self.engine.clone() {
             let df = self.run(args(&["system", "df", "--format", "json"]), 60);
@@ -1390,6 +1411,48 @@ impl Round {
             && (job_has_container || self.src.read(".devcontainer/devcontainer.json").is_some())
     }
 
+    /// The repository's dev container file, checked, and its image here and
+    /// checked too.
+    fn dev_container(&self, text: &[u8]) -> Result<Value, String> {
+        let mut d = container::jsonc(&String::from_utf8_lossy(text))
+            .ok_or_else(|| "the dev container's file can't be read".to_string())?;
+        container::check_devcontainer(&d, &self.cfg.grant)?;
+        let image = d["image"].as_str().unwrap_or("");
+        let read = || {
+            self.run(
+                args(&[
+                    "image",
+                    "inspect",
+                    "--format",
+                    "{{json (index .Config.Labels \"devcontainer.metadata\")}}",
+                    image,
+                ]),
+                30,
+            )
+        };
+        let mut label = read();
+        if !label.ok() && self.cfg.grant.pull != PullChoice::Never {
+            self.run(args(&["pull", "--quiet", image]), 600);
+            label = read();
+        }
+        if !label.ok() {
+            return Err("the dev container's image couldn't be read".into());
+        }
+        // The label is text that holds JSON.
+        let text = serde_json::from_str::<Option<String>>(label.stdout.trim())
+            .map_err(|_| "the dev container's image couldn't be read".to_string())?
+            .unwrap_or_default();
+        container::check_metadata(&text)?;
+        let mut run_args = d["runArgs"].as_array().cloned().unwrap_or_default();
+        run_args.extend(
+            container::DROPPED
+                .iter()
+                .map(|c| json!(format!("--cap-drop={c}"))),
+        );
+        d["runArgs"] = Value::Array(run_args);
+        Ok(d)
+    }
+
     /// Step 17: the failing step in the job's own container (or the
     /// repository's dev container), on the services' network. The caller
     /// (`ci_reproduce`) executes `argv` with `env`, then calls
@@ -1411,10 +1474,17 @@ impl Round {
         // A dev container, when the repository has one and the CLI is here.
         let dev = self.src.read(".devcontainer/devcontainer.json");
         let dev_cli = docker::find_in(&docker::cli_dirs(&self.cfg.home), "devcontainer");
-        if let (Some(text), Some(dev_cli)) = (dev, dev_cli) {
-            let d = container::jsonc(&String::from_utf8_lossy(&text))
-                .ok_or_else(|| "the dev container's file can't be read".to_string())?;
-            container::check_devcontainer(&d, &self.cfg.grant)?;
+        let checked = dev
+            .zip(dev_cli)
+            .map(|(text, cli)| self.dev_container(&text).map(|d| (d, cli)));
+        // One the runner doesn't take leaves the job's own container, when
+        // it names one.
+        let checked = match checked {
+            Some(Err(why)) if req.container.is_none() => return Err(why),
+            Some(Ok(x)) => Some(x),
+            _ => None,
+        };
+        if let Some((d, dev_cli)) = checked {
             let conf = self.cfg.scratch.join("devcontainer.json");
             crate::home::private_dir(&self.cfg.scratch)
                 .map_err(|_| "the runner couldn't write its folder".to_string())?;
