@@ -352,7 +352,7 @@ impl RunProfile {
         deny.push("Read(**/.env*)".into());
         deny.push("Read(//**/.env*)".into());
         for sub in [
-            "state", "run", "kept", "logs", "reports", "bin", "repos", "claude",
+            "state", "run", "logs", "reports", "bin", "repos", "claude", "kept",
         ] {
             deny.push(abs_rule("Read", &self.root.join(sub), "/**"));
         }
@@ -375,10 +375,10 @@ impl RunProfile {
         for sub in [
             "state",
             "run",
-            "kept",
             "logs",
             "reports",
             "bin",
+            "kept",
             "config.json",
         ] {
             cred_files.push(json!({"path": self.root.join(sub).to_string_lossy(), "mode": "deny"}));
@@ -386,10 +386,10 @@ impl RunProfile {
         let deny_read: Vec<String> = [
             "state",
             "run",
-            "kept",
             "logs",
             "reports",
             "bin",
+            "kept",
             "config.json",
         ]
         .iter()
@@ -929,6 +929,14 @@ mod tests {
         let sb = &s["sandbox"];
         assert_eq!(sb["enabled"], true);
         assert_eq!(sb["failIfUnavailable"], true);
+        // Work kept from another run, for commands too.
+        let kept = "/Users/priya/.coderhelm/kept";
+        assert!(strings(&sb["filesystem"]["denyRead"]).contains(&kept.to_string()));
+        assert!(sb["credentials"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == kept && f["mode"] == "deny"));
         assert_eq!(sb["allowUnsandboxedCommands"], false);
         assert_eq!(sb["network"]["strictAllowlist"], true);
         assert!(sb["network"].get("allowUnixSockets").is_none());

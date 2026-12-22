@@ -84,7 +84,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Tokens"
+                  "$ref": "#/components/schemas/SignInTokens"
                 }
               }
             }
@@ -125,7 +125,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Tokens"
+                  "$ref": "#/components/schemas/SignInTokens"
                 }
               }
             }
@@ -783,9 +783,36 @@
         "operationId": "team_runs",
         "parameters": [
           {
+            "name": "ids",
+            "in": "query",
+            "description": "Run ids, comma separated, at most 30: these runs.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "mine",
+            "in": "query",
+            "description": "`1`: the person's own newest runs.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "q",
             "in": "query",
             "description": "Search words, as on the runs page: a ticket key, title or status.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "active",
+            "in": "query",
+            "description": "`1`: the person typed something since the last time.",
             "required": false,
             "schema": {
               "type": "string"
@@ -855,6 +882,57 @@
             }
           },
           "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/runs/{run_id}/cancel": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`POST /api/runner/runs/{run_id}/cancel`: cancels the run, as the button\non its page does and checked the same way. A machine working on it hears\nat its next poll (`runner::renew_held`).",
+        "operationId": "cancel",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelAnswer"
+                }
+              }
+            }
+          },
+          "403": {
             "description": "",
             "content": {
               "application/json": {
@@ -967,6 +1045,15 @@
           {
             "name": "after",
             "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "active",
+            "in": "query",
+            "description": "`1`: the person typed something since the last time.",
             "required": false,
             "schema": {
               "type": "string"
@@ -3866,6 +3953,19 @@
           }
         }
       },
+      "CancelAnswer": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/cancel`: what happened.",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "`cancelled`."
+          }
+        }
+      },
       "Capability": {
         "type": "string",
         "description": "A switch that lets runs do more. On unless an admin turns it off.",
@@ -6236,6 +6336,10 @@
           "reason": {
             "type": "string",
             "description": "Why, for `epoch_moved` and `stop`."
+          },
+          "cancelled": {
+            "type": "boolean",
+            "description": "With `epoch_moved`: a person cancelled the run, so nothing goes on\nwith it anywhere."
           },
           "steer": {
             "type": "array",
@@ -10311,12 +10415,42 @@
           },
           "pr_url": {
             "type": "string"
+          },
+          "pr_number": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The pull request's number, 0 while there is none.",
+            "minimum": 0
+          },
+          "step": {
+            "type": "string",
+            "description": "The step it is in (`implement`, `review`, ...)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "One line: why it failed, or what it waits for a person to do."
+          },
+          "started_at": {
+            "type": "string",
+            "description": "RFC 3339."
+          },
+          "mine": {
+            "type": "boolean",
+            "description": "Whether the run is this machine's person's own."
+          },
+          "machine": {
+            "type": "string",
+            "description": "The machine that works on it, empty for CoderHelm's cloud."
+          },
+          "can_move": {
+            "type": "boolean",
+            "description": "Whether it can still move to a machine of the person's (before its\ncoding starts)."
           }
         }
       },
       "RunRows": {
         "type": "object",
-        "description": "`GET /api/runner/team-runs`.",
+        "description": "`GET /api/runner/team-runs`: the team's newest runs; or, with `?mine=1`,\nthe person's own newest ones, and with `?ids=a,b` the ones named (at\nmost [`MAX_IDS`]; a run the team doesn't have is left out). Both\ntogether answer both. An older server answers the newest runs always.",
         "required": [
           "runs"
         ],
@@ -11003,6 +11137,56 @@
               "type": "string"
             },
             "description": "Tool versions as that shell sees them (`node 22.11.0`)."
+          }
+        }
+      },
+      "SignInTokens": {
+        "type": "object",
+        "description": "A runner's tokens, from [`EnrolToken`] once allowed, or from [`Refresh`].",
+        "required": [
+          "access_token",
+          "expires_in",
+          "refresh_token",
+          "device_id",
+          "team_id",
+          "team_name",
+          "person_name",
+          "scope"
+        ],
+        "properties": {
+          "access_token": {
+            "type": "string",
+            "description": "A bearer token for the runner routes."
+          },
+          "expires_in": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "refresh_token": {
+            "type": "string",
+            "description": "Kept in the OS keychain; replaced on every refresh."
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "team_id": {
+            "type": "string"
+          },
+          "team_name": {
+            "type": "string"
+          },
+          "person_name": {
+            "type": "string",
+            "description": "The person's name, as the terminal greets them."
+          },
+          "person_id": {
+            "type": "string",
+            "description": "Who that is, so the machine knows the same person later."
+          },
+          "scope": {
+            "type": "string",
+            "description": "Always [`crate::SCOPE`]."
           }
         }
       },

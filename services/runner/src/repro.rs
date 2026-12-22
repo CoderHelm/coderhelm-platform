@@ -189,10 +189,10 @@ pub fn macos_profile(
     for sub in [
         "state",
         "run",
-        "kept",
         "logs",
         "reports",
         "bin",
+        "kept",
         "config.json",
     ] {
         p.push_str(&format!("  (subpath \"{}\")\n", sbpl_str(&root.join(sub))));
@@ -271,7 +271,7 @@ pub fn wrap(
                     ]);
                 }
             }
-            for sub in ["state", "run", "kept", "logs", "reports", "bin"] {
+            for sub in ["state", "run", "logs", "reports", "bin", "kept"] {
                 let p = root.join(sub);
                 if p.is_dir() {
                     a.extend(["--tmpfs".into(), p.to_string_lossy().into()]);
@@ -1766,16 +1766,26 @@ mod tests {
     }
 
     #[test]
-    fn a_check_sees_no_kept_work() {
-        let root = std::env::temp_dir().join(format!("ch-root-{}", rand::random::<u32>()));
-        std::fs::create_dir_all(root.join("kept")).unwrap();
-        let kept = root.join("kept").to_string_lossy().to_string();
-        let w = Path::new("/w");
-        let bwrap = Sandbox::Bwrap("/usr/bin/bwrap".into());
-        let a = wrap(&bwrap, &["ls".into()], w, w, w, &root, &[], &[]).unwrap();
-        assert!(a.windows(2).any(|x| x[0] == "--tmpfs" && x[1] == kept));
-        let a = wrap(&Sandbox::Macos, &["ls".into()], w, w, w, &root, &[], &[]).unwrap();
-        assert!(a.iter().any(|x| x.contains(&format!("\"{kept}\""))));
-        let _ = std::fs::remove_dir_all(root);
+    fn work_kept_from_another_run_is_hidden_from_commands() {
+        let _h = crate::home::testenv::home("repro-kept");
+        // There from the start: Linux can only hide a folder that exists.
+        crate::home::ensure().unwrap();
+        let kept = crate::kept::dir().to_string_lossy().to_string();
+        let none = Path::new("/nowhere");
+        let mac = macos_profile(none, none, none, &crate::home::root(), &[], &[]);
+        let hidden = mac.split("(deny file-read*").nth(1).unwrap();
+        assert!(hidden.contains(&format!("(subpath \"{kept}\")")), "{mac}");
+        let linux = wrap(
+            &Sandbox::Bwrap("/usr/bin/bwrap".into()),
+            &["pnpm".into()],
+            none,
+            none,
+            none,
+            &crate::home::root(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(linux.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == kept));
     }
 }

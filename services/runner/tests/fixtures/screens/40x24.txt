@@ -1,0 +1,225 @@
+== busy
+ CoderHelm  ● Ready           2 running
+───────────────────────────────────────
+
+ Needs you  2
+ FERN-131  Load the brand font…  5m ago
+ ? Claude wants to reach
+   fonts.example.com · no by itself in
+   7m
+   y allow once
+
+ FERN-133  Sort sizes by their…  4m ago
+ ? waiting for your yes      y start it
+
+ Running  2
+▎FERN-128  Let shoppers save…   12m 00s
+▎⠋ Coding · editing src/cart/SavedIt…
+▎━━━━──────  3 of 7 tasks
+
+ FERN-130  Say when the shop…   21m 00s
+ ● Reviewing
+
+ … more below
+───────────────────────────────────────
+ enter look inside   ? help   q quit
+== asked
+ CoderHelm  ● Ready           2 running
+───────────────────────────────────────
+
+ Needs you  2
+▎FERN-131  Load the brand font…  5m ago
+▎? Claude wants to reach
+▎  fonts.example.com · no by itself in
+▎  7m
+▎  y allow once
+
+ FERN-133  Sort sizes by their…  4m ago
+ ? waiting for your yes      y start it
+
+ Running  2
+ FERN-128  Let shoppers save…   12m 00s
+ ⠋ Coding · editing src/cart/SavedIt…
+ ━━━━──────  3 of 7 tasks
+
+ FERN-130  Say when the shop…   21m 00s
+ ● Reviewing
+
+ … more below
+───────────────────────────────────────
+ y allow once   ? help   q quit
+== quiet
+ CoderHelm  ● Ready  Priya's MacBook
+───────────────────────────────────────
+
+ Nothing is running. The next ticket
+ shows up here as soon as it starts.
+
+ Recent
+ ○ FERN-126  Keep the gift…   planned
+▎✓ FERN-121  Show the…        PR #412
+ ✓ FERN-119  Round prices…    no change
+ ✗ FERN-117  Load the size…   failed
+ ✓ FERN-112  配送日を商品ペ…  merged
+
+
+
+
+
+
+
+
+
+
+───────────────────────────────────────
+ enter look inside   ? help   q quit
+== not ready
+ CoderHelm  ● Not ready
+───────────────────────────────────────
+ Not running tickets: Claude is signed
+ out for CoderHelm runs.
+ Sign in to Claude for CoderHelm.
+ Run coderhelm claude-login
+───────────────────────────────────────
+
+ Nothing is running. The next ticket
+ shows up here as soon as it starts.
+
+ Recent
+ ○ FERN-126  Keep the gift…   planned
+ ✓ FERN-121  Show the…        PR #412
+ ✓ FERN-119  Round prices…    no change
+▎✗ FERN-117  Load the size…   failed
+ ✓ FERN-112  配送日を商品ペ…  merged
+
+
+
+
+
+───────────────────────────────────────
+ enter look inside   ? help   q quit
+== nothing yet
+ CoderHelm  ● Ready  Priya's MacBook
+───────────────────────────────────────
+
+ No tickets have run here yet. Assign
+ one to yourself with the coderhelm
+ label, and it shows up here as soon
+ as it starts.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+───────────────────────────────────────
+ ? help   q quit
+== inside
+ FERN-128  Let shoppers save…   12m 00s
+ ⠋ Coding
+   editing src/cart/SavedItems.tsx
+   round 1 · fernway/shop · 416k tokens
+   on your Claude plan
+───────────────────────────────────────
+ Plan  3 of 7 done
+ ✓ Add a saved list to the cart store
+ ✓ Keep saved items after sign in
+ ✓ Add the save and move back buttons
+ ● Show saved items under the cart
+ ○ Say when a saved item is sold out
+ ○ Cover the list with tests
+ ○ Describe it in the help page
+───────────────────────────────────────
+ Log  live
+         have on the wish list
+ 00:00 ‹ Claude: I'll reuse the wish
+         list button for saving and
+         moving back.
+ 00:00 · Task 4 started: Show saved
+         items under the cart
+───────────────────────────────────────
+ s say   esc back   ? help
+== typing
+ FERN-128  Let shoppers save…   12m 00s
+ ⠋ Coding
+   editing src/cart/SavedItems.tsx
+   round 1 · fernway/shop · 416k tokens
+   on your Claude plan
+───────────────────────────────────────
+ Plan  3 of 7 done
+ ✓ Add a saved list to the cart store
+ ✓ Keep saved items after sign in
+ ✓ Add the save and move back buttons
+ ● Show saved items under the cart
+ ○ Say when a saved item is sold out
+ ○ Cover the list with tests
+───────────────────────────────────────
+ Log  live
+         have on the wish list
+ 00:00 ‹ Claude: I'll reuse the wish
+         list button for saving and
+         moving back.
+ 00:00 · Task 4 started: Show saved
+         items under the cart
+───────────────────────────────────────
+ To FERN-128 › Use the label from the
+ enter send   esc cancel
+== cancelling
+ CoderHelm  ● Ready           2 running
+───────────────────────────────────────
+
+ Needs you  2
+ FERN-131  Load the brand font…  5m ago
+ ? Claude wants to reach
+   fonts.example.com · no by itself in
+   7m
+   y allow once
+
+ FERN-133  Sort sizes by their…  4m ago
+ ? waiting for your yes      y start it
+
+ Running  2
+▎FERN-128  Let shoppers save…   12m 00s
+▎⠋ Coding · editing src/cart/SavedIt…
+▎━━━━──────  3 of 7 tasks
+
+ … more below
+───────────────────────────────────────
+ Cancel FERN-131? The run ends and
+ can't go on. Work it hasn't sent yet
+ is kept as a patch on this machine;
+ y cancel the run   n keep going
+== inside a failed run
+ FERN-117  Load the size chart…     40m
+ ✗ failed: the same test kept failing
+   round 1 · fernway/shop · 802k tokens
+   on your Claude plan · 5h ago
+───────────────────────────────────────
+ Log
+ No log is kept here for this run.…
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+───────────────────────────────────────
+ s say   o open   esc back   ? help

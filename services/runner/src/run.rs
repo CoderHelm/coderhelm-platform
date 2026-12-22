@@ -505,7 +505,12 @@ fn upload_work(
         UploadKind::Final => format!("{}: finish the round", c.brief.ticket_key),
         UploadKind::Checkpoint => format!("{}: checkpoint", c.brief.ticket_key),
     };
-    let _ = git::commit_all(worktree, &msg);
+    if let Err(e) = git::commit_all(worktree, &msg) {
+        log::event(
+            "work_not_committed",
+            &[("run", &c.run_id), ("error", e.class)],
+        );
+    }
     let commits = upload::commits_without(
         worktree,
         &c.brief.base_sha,
@@ -686,6 +691,17 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         if plan_round || multi {
             home::remove(&run_root);
         }
+    };
+    // What the round did, before its copies go for good.
+    let keep_unsent = |worktree: &Path| {
+        let mut copies = vec![(b.repo.as_str(), worktree, b.base_sha.as_str())];
+        let parts = part_copies.borrow();
+        copies.extend(
+            parts
+                .iter()
+                .map(|p| (p.repo.as_str(), p.worktree.as_path(), p.base_sha.as_str())),
+        );
+        crate::kept::keep(&c.run_id, &b.ticket_key, &copies);
     };
     if !git::url_ok(&c.clone.url, &b.repo)
         || b.repo.split('/').count() != 2
@@ -1528,6 +1544,8 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
 
     let mut parser = stream::Parser::new(&cwd, &home::user_home());
     let mut own_usage = setup::Usage::default();
+    // What `coderhelm watch` shows of the round, as it goes.
+    let mut live = crate::runs::Live::default();
     let started = Instant::now();
     let mut last_progress = Instant::now();
     let wall = Duration::from_secs(u64::from(b.limits.wall_minutes.max(1)) * 60);
@@ -1594,6 +1612,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                     crate::runs::seen(&c.run_id, &item.summary);
                     ob.push(item.summary, item.urgent);
                 }
+                live.tell(&c.run_id, &parser.doing, parser.tokens_so_far());
                 if journal.session_id.is_empty() && !parser.session_id.is_empty() {
                     journal.session_id = parser.session_id.clone();
                     write_journal(&journal);
@@ -1634,13 +1653,19 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 mcp::Seen::Waiting(w) => match w {
                     crate::asks::Waiting::Asked(line) => {
                         asks_waiting += 1;
-                        crate::runs::update(&c.run_id, |e| e.state = "asking".into());
+                        crate::runs::update(&c.run_id, |e| {
+                            e.state = "asking".into();
+                            e.action = crate::runlog::clean(&line);
+                        });
                         log::event("ask", &[("run", &c.run_id), ("line", &line)]);
                     }
                     crate::asks::Waiting::Settled(_) => {
                         asks_waiting = asks_waiting.saturating_sub(1);
                         if asks_waiting == 0 {
-                            crate::runs::update(&c.run_id, |e| e.state = "running".into());
+                            crate::runs::update(&c.run_id, |e| {
+                                e.state = "running".into();
+                                e.action.clear();
+                            });
                         }
                         last_progress = Instant::now();
                     }
@@ -1935,6 +1960,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     }
     if matches!(end.code, "R-EPOCH-MOVED" | "R-WIPE") {
         ob.buffer.delete();
+        if end.code == "R-EPOCH-MOVED" && !plan_round {
+            keep_unsent(&worktree);
+        }
         cleanup(&worktree);
         return end;
     }
@@ -2100,11 +2128,16 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 end = End::new(Outcome::Failed, "R-UPLOAD-REFUSED", None);
             }
             Ok(None) if kind == UploadKind::Final => {
+                // Changes that couldn't be committed are still changes.
+                if git::uncommitted(&worktree) {
+                    keep_unsent(&worktree);
+                }
                 end = End::new(Outcome::Failed, "R-NO-CHANGES", None);
             }
             Ok(_) => {}
             Err(ApiError::EpochMoved) | Err(ApiError::Wipe(_)) => {
                 ob.buffer.delete();
+                keep_unsent(&worktree);
                 cleanup(&worktree);
                 return End::new(Outcome::Stopped, "R-EPOCH-MOVED", None);
             }

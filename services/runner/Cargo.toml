@@ -1,6 +1,6 @@
 [package]
 name = "coderhelm-runner"
-version = "0.1.20"
+version = "0.1.22"
 edition = "2021"
 license.workspace = true
 description = "The CoderHelm runner: takes the tickets CoderHelm offers this machine and works them with the person's own Claude Code, under a locked profile."
@@ -28,6 +28,9 @@ rand = "0.9"
 libc = "0.2"
 aes-gcm = "0.10"
 serde_yaml = "0.9"
+# How many columns a character takes on a terminal (`style`). MIT or
+# Apache-2.0, no dependencies of its own: two small tables.
+unicode-width = "0.2"
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "blocking"], default-features = false }
 # The person's own dev database (`my_db_query`): the server's single-SELECT
 # parser (common/src/live/sql.rs and redact.rs, compiled in from there), and

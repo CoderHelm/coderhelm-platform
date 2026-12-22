@@ -14,21 +14,19 @@ use runner_api::enrol::Tokens;
 use crate::run::Journal;
 use crate::{checkpoint, daemon, home, kept, log, runlog, unit, wipe};
 
-/// What the machine learned for the last person, next to what every wipe
-/// deletes: their approvals, their repositories' setups, their status.
-const LEARNED: [&str; 12] = [
-    "copies",
-    "evidence",
-    "handed",
-    "mcp-bound.json",
-    "mcp-connectors.json",
-    "mcp-list",
-    "mcp-tools.json",
-    "projects.json",
-    "projects_state.json",
-    "setup-hashes.json",
-    "start",
-    "status.json",
+/// What the state folder holds of the machine itself. Everything else in it
+/// was learned for the last person (approvals, setups, answers, queries, a
+/// pause) and goes with them, so a new file does too unless it is named here.
+const MACHINES: [&str; 9] = [
+    "folder_access.json",
+    "locks",
+    "notifier.json",
+    "running",
+    "service-heal",
+    "signin.lock",
+    "starts",
+    "update",
+    "updated",
 ];
 
 /// Whether the sign-in `t` on `server` is for who `was` was connected as. A
@@ -120,10 +118,21 @@ fn leftover() -> bool {
         .any(|d| std::fs::read_dir(d).is_ok_and(|mut r| r.next().is_some()))
 }
 
+/// What the state folder holds of the last person's.
+fn learned() -> Vec<PathBuf> {
+    std::fs::read_dir(home::state_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| !MACHINES.iter().any(|m| e.file_name() == *m))
+        .map(|e| e.path())
+        .collect()
+}
+
 /// Deletes everything of the last person's, or says what is still there.
 fn clear() -> Result<(), String> {
     wipe::wipe("anotherowner", false);
-    let learned = LEARNED.map(|f| home::state_dir().join(f));
+    let learned = learned();
     learned.iter().for_each(|p| home::remove(p));
     match theirs().iter().chain(&learned).find(|p| p.exists()) {
         Some(p) => Err(format!(
@@ -256,6 +265,8 @@ mod tests {
             home::clone_dir("fernway/shop").join("cart.ts"),
             home::state_dir().join("mcp-bound.json"),
             home::state_dir().join("evidence/r1"),
+            home::state_dir().join("my-db-queries.jsonl"),
+            home::state_dir().join("notifier.json"),
         ] {
             home::write_private(&f, b"theirs").unwrap();
         }
@@ -329,11 +340,13 @@ mod tests {
                 home::runs_state_dir().join("r1"),
                 home::state_dir().join("mcp-bound.json"),
                 home::state_dir().join("evidence"),
+                home::state_dir().join("my-db-queries.jsonl"),
                 patch("old"),
                 patch("shop"),
             ] {
                 assert!(!left.exists(), "{now:?}: {}", left.display());
             }
+            assert!(home::state_dir().join("notifier.json").exists());
             assert!(keystore::get(keystore::REFRESH).is_none());
             assert!(!cfg.enrolled() && !home::Config::load().enrolled());
             assert!(cfg.repos.is_empty() && cfg.safe_env.is_empty());

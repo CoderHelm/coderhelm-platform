@@ -36,6 +36,12 @@ pub struct Status {
     pub paused: bool,
     pub team_paused: bool,
     pub runs: Vec<RunLine>,
+    /// How many runs this machine takes at once (0 from an older runner).
+    #[serde(default)]
+    pub slots: u32,
+    /// How Claude is signed in for runs here.
+    #[serde(default)]
+    pub auth: runner_api::AuthKind,
     pub connected: bool,
     /// The server's answer to "can this machine run tickets", from the
     /// last poll that went through (`runner_api::verdict`).
@@ -713,6 +719,7 @@ fn daemon_run(once: bool) -> i32 {
                     &picture,
                     paused,
                     &held,
+                    slots,
                     false,
                     verdict.as_ref(),
                 );
@@ -797,6 +804,10 @@ fn daemon_run(once: bool) -> i32 {
                 }
                 LeaseVerdict::EpochMoved => {
                     h.shared.signal(Signal::EpochMoved);
+                    if l.cancelled {
+                        // It ended; nobody goes on with it.
+                        continue;
+                    }
                     // The same key as the server's notice when the cloud
                     // takes the round: shown once.
                     let id = runner_api::notify::key(
@@ -992,6 +1003,7 @@ fn daemon_run(once: bool) -> i32 {
             &picture,
             paused,
             &held,
+            person.slots.clamp(1, 3),
             true,
             verdict.as_ref(),
         );
@@ -1187,6 +1199,7 @@ fn write_status(
     picture: &preflight::Picture,
     paused: bool,
     held: &HashMap<String, Held>,
+    slots: u32,
     connected: bool,
     verdict: Option<&runner_api::verdict::Verdict>,
 ) {
@@ -1215,6 +1228,8 @@ fn write_status(
                 round: h.shared.round,
             })
             .collect(),
+        slots,
+        auth: picture.claude.auth,
         connected,
         verdict: verdict.cloned(),
         team_state: team.clone(),

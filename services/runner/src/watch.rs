@@ -1,567 +1,1335 @@
-//! `coderhelm watch` on a terminal: the machine and its runs, live, with
-//! each run under "Running now" and "Waiting for your yes" picked with the
-//! arrow keys (or j and k) and acted on with one key, the same as the
-//! command each key names:
+//! `coderhelm watch` (and `coderhelm attach`) on a terminal: a full screen
+//! of this machine's runs, live, where the picked one is looked into and
+//! acted on with a key.
 //!
-//! - Enter or a: follow it live and talk to it (`coderhelm attach`)
-//! - s: tell it something (`coderhelm say`)
-//! - t: take it over (`coderhelm takeover`)
-//! - y: start a ticket that waits for your yes (`coderhelm start`)
-//! - l: its log (`coderhelm logs`)
-//! - o: its page in the browser
-//! - m: move it (`coderhelm move`)
-//! - q, Escape or Ctrl-C: leave
+//! - What it shows is [`crate::view`], how it gets on the terminal is
+//!   [`crate::screen`]; this is what the keys do ([`App::on_key`], no
+//!   terminal in it) and where the news comes from.
+//! - This machine's own files are read once a second. What only CoderHelm
+//!   knows (how a run ended, what it asks, a run's conversation) comes
+//!   from a thread beside the screen, so a slow network never holds a key.
+//! - Each key does what its command does: `coderhelm say`, `takeover`,
+//!   `start`, `allow`, `move`; cancelling asks the server as the run page's
+//!   button does.
 //!
 //! When stdout isn't a terminal, `coderhelm watch` prints one line per
-//! change instead (`crate::runs::cmd_watch`).
+//! change instead (`crate::runs::cmd_watch_plain`).
 
-use std::io::Write;
-use std::sync::mpsc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 
-use crate::form::{Key, Keys};
-use crate::runs::{machine_line, text, Row};
+use runner_api::asks::{Ask, AskAnswer};
+use runner_api::steer::Conversation;
 
-/// The runs a key acts on, in the order they show: running, then waiting.
-pub fn pickable(rows: &[Row]) -> Vec<Row> {
-    let running = rows
-        .iter()
-        .filter(|r| matches!(r.state.as_str(), "running" | "uploading"));
-    let waiting = rows.iter().filter(|r| r.state == "awaiting_start");
-    running.chain(waiting).cloned().collect()
+use crate::daemon::Status;
+use crate::form::Key;
+use crate::runs::{Group, Known, Row};
+use crate::screen::{Event, Screen, Waker};
+use crate::steer_cli::{Remote, Talk};
+use crate::style::{Line, Paint, Tone};
+use crate::view::{self, Entry, Foot, Log, Page};
+use crate::{home, runlog, runs};
+
+/// Seconds as the server writes a time.
+fn utc(secs: i64) -> String {
+    chrono::DateTime::from_timestamp(secs, 0)
+        .unwrap_or_default()
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-fn is_waiting(r: &Row) -> bool {
-    r.state == "awaiting_start"
-}
+/// How long a key's answer stays in the keys' place.
+const NOTE_FOR: Duration = Duration::from_secs(6);
 
-/// What a key asks for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Action {
-    /// Nothing to do but draw again (a move of the pick, a key that means
-    /// nothing here).
-    Redraw,
+/// What a key asks of the world outside the screen.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    None,
     Leave,
-    Attach(Row),
-    Say(Row),
-    Takeover(Row),
-    Start(Row),
+    Open(String),
+    Copy(String),
+    /// The run's whole log, in the person's pager.
     Log(Row),
-    Open(Row),
+    Say(String, String),
+    Cancel(Row),
+    Start(String),
+    Answer(Ask, AskAnswer),
+    Move(Row, &'static str),
+    Takeover(Row),
+    /// The run looked into changed.
+    Look,
+}
+
+/// A line being typed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Typed {
+    text: Vec<char>,
+    at: usize,
+}
+
+impl Typed {
+    fn put(&mut self, s: &str) {
+        for c in s.chars() {
+            let c = if c.is_control() { ' ' } else { c };
+            if self.text.len() < runner_api::steer::MAX_CHARS {
+                self.text.insert(self.at, c);
+                self.at += 1;
+            }
+        }
+    }
+    fn string(&self) -> String {
+        self.text.iter().collect()
+    }
+    fn on_key(&mut self, k: &Key) {
+        match k {
+            Key::Char(c) => self.put(&c.to_string()),
+            Key::Space => self.put(" "),
+            Key::Backspace if self.at > 0 => {
+                self.at -= 1;
+                self.text.remove(self.at);
+            }
+            Key::Left => self.at = self.at.saturating_sub(1),
+            Key::Right => self.at = (self.at + 1).min(self.text.len()),
+            Key::Home => self.at = 0,
+            Key::End => self.at = self.text.len(),
+            _ => {}
+        }
+    }
+}
+
+/// What the keys mean now.
+#[derive(Debug, Clone, Default)]
+enum Mode {
+    #[default]
+    Keys,
+    Say(Row, Typed),
+    Cancel(Row),
+    Takeover(Row),
     Move(Row),
-    /// A key that needs a run when there is none, or `y` on a run that
-    /// isn't waiting: said on the key line.
-    Note(String),
 }
 
-/// One key on the list: moves the pick (`sel`, kept inside the list) or
-/// names an action on the picked run.
-pub fn on_key(key: Key, sel: &mut usize, runs: &[Row]) -> Action {
-    if runs.is_empty() {
-        *sel = 0;
-    } else if *sel >= runs.len() {
-        *sel = runs.len() - 1;
-    }
-    match key {
-        Key::Char('q') | Key::Char('Q') | Key::Esc | Key::Quit => return Action::Leave,
-        Key::Up | Key::Char('k') => {
-            *sel = sel.saturating_sub(1);
-            return Action::Redraw;
+/// What the server told of the run looked into.
+#[derive(Debug, Clone, Default)]
+struct Talked {
+    run: String,
+    last: Conversation,
+    notes: Vec<Entry>,
+}
+
+impl Talked {
+    fn absorb(&mut self, run: &str, c: Conversation) {
+        if self.run != run {
+            *self = Talked {
+                run: run.to_string(),
+                ..Default::default()
+            };
         }
-        Key::Down | Key::Char('j') => {
-            if *sel + 1 < runs.len() {
-                *sel += 1;
+        for n in &c.notes {
+            if n.at > self.last.cursor {
+                self.notes.push(Entry {
+                    at: n.at.clone(),
+                    kind: "note".into(),
+                    text: n.text.clone(),
+                });
             }
-            return Action::Redraw;
         }
-        Key::Home => {
-            *sel = 0;
-            return Action::Redraw;
-        }
-        Key::End => {
-            *sel = runs.len().saturating_sub(1);
-            return Action::Redraw;
-        }
-        _ => {}
-    }
-    let acts = matches!(
-        key,
-        Key::Enter | Key::Char('a' | 's' | 't' | 'y' | 'l' | 'o' | 'm')
-    );
-    let Some(r) = runs.get(*sel).cloned() else {
-        return if acts {
-            Action::Note("No run to act on yet.".into())
-        } else {
-            Action::Redraw
-        };
-    };
-    match key {
-        Key::Enter | Key::Char('a') => Action::Attach(r),
-        Key::Char('s') => Action::Say(r),
-        Key::Char('t') => Action::Takeover(r),
-        Key::Char('y') if is_waiting(&r) => Action::Start(r),
-        Key::Char('y') => Action::Note(format!("{} is already running.", r.ticket)),
-        Key::Char('l') => Action::Log(r),
-        Key::Char('o') => Action::Open(r),
-        Key::Char('m') => Action::Move(r),
-        _ => Action::Redraw,
+        let cursor = c.cursor.clone().max(self.last.cursor.clone());
+        self.last = c;
+        self.last.cursor = cursor;
     }
 }
 
-/// The keys, on the screen's last line.
-pub const KEYS_LINE: &str = "Up/Down or j k: pick a run · Enter or a: follow live and talk · s: say · t: take over · y: start a waiting ticket · l: log · o: open the run page · m: move · q: leave";
-
-/// The words under an empty "Running now".
-pub const EMPTY_RUNNING: &str = "Nothing. A ticket shows up here as soon as it starts.";
-
-/// The keys when there is no run to pick yet.
-pub const EMPTY_KEYS: &str = "When a run starts: Enter follows it live, s tells it something, t takes it over, l shows its log, o opens its page, m moves it; y starts a ticket waiting for your yes. q leaves; CoderHelm keeps running in the background.";
-
-/// The screen: the machine, then each part with the picked run marked
-/// `>`, then the keys (and `note`, the last key's answer, when there is
-/// one).
-pub fn screen(
-    rows: &[Row],
-    status: Option<&crate::daemon::Status>,
-    now: i64,
-    sel: usize,
-    note: &str,
-) -> String {
-    let mut s = format!("{}\n", machine_line(status, now));
-    let runs = pickable(rows);
-    let sel = sel.min(runs.len().saturating_sub(1));
-    let done: Vec<&Row> = rows
+/// A run's lines: this machine's own log, and from CoderHelm what this
+/// machine didn't do itself (its steps elsewhere, messages not read yet).
+fn merge(log: &[runlog::Line], t: &Talked, here_now: bool) -> Vec<Entry> {
+    let mut out: Vec<Entry> = log
         .iter()
-        .filter(|r| !matches!(r.state.as_str(), "running" | "uploading" | "awaiting_start"))
-        .take(5)
+        .map(|l| Entry {
+            at: l.at.clone(),
+            kind: l.kind.clone(),
+            text: l.text.clone(),
+        })
         .collect();
-    let mut i = 0usize;
-    for (title, waiting, empty) in [
-        ("Running now", false, EMPTY_RUNNING),
-        ("Waiting for your yes", true, "Nothing."),
-    ] {
-        s.push_str(&format!("\n{title}\n"));
-        let part: Vec<&Row> = runs.iter().filter(|r| is_waiting(r) == waiting).collect();
-        if part.is_empty() {
-            s.push_str(&format!("  {empty}\n"));
-        }
-        for r in part {
-            let mark = if i == sel { "> " } else { "  " };
-            for (n, l) in text(std::slice::from_ref(r)).lines().take(3).enumerate() {
-                let lead = if n == 0 { mark } else { "  " };
-                s.push_str(&format!("{lead}{l}\n"));
-            }
-            i += 1;
-        }
-    }
-    s.push_str("\nLately\n");
-    if done.is_empty() {
-        s.push_str("  No runs on this machine yet.\n");
-    }
-    for r in done {
-        for l in text(std::slice::from_ref(r)).lines().take(3) {
-            s.push_str(&format!("  {l}\n"));
-        }
-    }
-    s.push('\n');
-    s.push_str(if runs.is_empty() {
-        EMPTY_KEYS
-    } else {
-        KEYS_LINE
-    });
-    s.push('\n');
-    if !note.is_empty() {
-        s.push_str(note);
-        s.push('\n');
-    }
-    s
-}
-
-/// What the actions run: the CLI's own commands, or stand-ins in tests.
-pub trait Act {
-    fn attach(&mut self, r: &Row) -> i32;
-    fn say(&mut self, r: &Row, words: &str) -> i32;
-    fn takeover(&mut self, r: &Row) -> i32;
-    fn start(&mut self, r: &Row) -> i32;
-    fn log(&mut self, r: &Row) -> i32;
-    fn open(&mut self, r: &Row);
-    fn moves(&mut self, r: &Row, to: &str) -> i32;
-}
-
-/// The real commands.
-pub struct Commands;
-
-fn key_of(r: &Row) -> String {
-    if r.run_id.is_empty() {
-        r.ticket.clone()
-    } else {
-        r.run_id.clone()
-    }
-}
-
-impl Act for Commands {
-    fn attach(&mut self, r: &Row) -> i32 {
-        crate::steer_cli::cmd_attach(&[key_of(r)])
-    }
-    fn say(&mut self, r: &Row, words: &str) -> i32 {
-        crate::steer_cli::cmd_say(&[key_of(r), words.to_string()])
-    }
-    fn takeover(&mut self, r: &Row) -> i32 {
-        crate::handover::cmd_takeover(std::slice::from_ref(&r.ticket))
-    }
-    fn start(&mut self, r: &Row) -> i32 {
-        crate::cli::start(std::slice::from_ref(&r.ticket))
-    }
-    fn log(&mut self, r: &Row) -> i32 {
-        crate::runs::cmd_logs(&r.ticket, &["--no-follow".to_string()])
-    }
-    fn open(&mut self, r: &Row) {
-        crate::notify::open(&r.link);
-    }
-    fn moves(&mut self, r: &Row, to: &str) -> i32 {
-        crate::moves::cmd_move(&[r.ticket.clone(), "--to".into(), to.to_string()])
-    }
-}
-
-/// Carries out `a`; `line` reads one typed line (the say and move
-/// prompts), `out` gets the prompts. Returns the note for the key line,
-/// and whether the list waits for a key before it is drawn again (a
-/// command printed something worth reading).
-pub fn carry_out(
-    a: &Action,
-    act: &mut dyn Act,
-    line: &mut dyn FnMut() -> Option<String>,
-    out: &mut dyn Write,
-) -> (String, bool) {
-    match a {
-        Action::Redraw | Action::Leave => (String::new(), false),
-        Action::Note(n) => (n.clone(), false),
-        Action::Attach(r) => {
-            act.attach(r);
-            (format!("Back from {}. The run goes on.", r.ticket), false)
-        }
-        Action::Say(r) => {
-            let _ = write!(out, "Say to {} (Enter sends, empty cancels): ", r.ticket);
-            let _ = out.flush();
-            match line()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-            {
-                Some(w) => {
-                    act.say(r, &w);
-                    (String::new(), true)
-                }
-                None => ("Nothing sent.".into(), false),
-            }
-        }
-        Action::Takeover(r) => {
-            act.takeover(r);
-            (String::new(), true)
-        }
-        Action::Start(r) => {
-            act.start(r);
-            (String::new(), true)
-        }
-        Action::Log(r) => {
-            act.log(r);
-            (String::new(), true)
-        }
-        Action::Open(r) => {
-            if r.link.is_empty() {
-                return (format!("{} has no page yet.", r.ticket), false);
-            }
-            act.open(r);
-            (format!("Opened {} in your browser.", r.ticket), false)
-        }
-        Action::Move(r) => {
-            let _ = write!(
-                out,
-                "Move {} to (here, mine, cloud or a machine's name; empty cancels): ",
-                r.ticket
-            );
-            let _ = out.flush();
-            match line()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-            {
-                Some(to) => {
-                    act.moves(r, &to);
-                    (String::new(), true)
-                }
-                None => ("Not moved.".into(), false),
-            }
-        }
-    }
-}
-
-/// The live, keyed watch on a terminal. Keys come from a thread that
-/// stops reading while an action has the terminal.
-pub fn run_tty() -> i32 {
-    let (tx, rx) = mpsc::channel::<Key>();
-    let (go_tx, go_rx) = mpsc::channel::<bool>();
-    let Some(mut k) = crate::form::Tty::open() else {
-        return crate::runs::cmd_watch_plain();
+    let first = log.first().map(|l| l.at.clone());
+    let last = log.last().map(|l| l.at.clone());
+    let elsewhere = |at: &str| match (&first, &last) {
+        (Some(a), Some(b)) => at < a.as_str() || (!here_now && at > b.as_str()),
+        _ => true,
     };
-    std::thread::spawn(move || loop {
-        k.begin();
-        let key = k.key().unwrap_or(Key::Quit);
-        k.end();
-        if tx.send(key).is_err() {
-            return;
-        }
-        // Wait until the action is done with the terminal.
-        if !go_rx.recv().unwrap_or(false) {
-            return;
-        }
-    });
-    let mut act = Commands;
-    let mut sel = 0usize;
-    let mut note = String::new();
-    let mut last = String::new();
-    let mut out = std::io::stdout();
-    loop {
-        let rows = crate::runs::current_rows();
-        let now = chrono::Utc::now().timestamp();
-        let status = crate::daemon::read_status();
-        let shown = screen(&rows, status.as_ref(), now, sel, &note);
-        if shown != last {
-            let _ = write!(out, "\x1b[2J\x1b[H{shown}");
-            let _ = out.flush();
-            last = shown;
-        }
-        let key = match rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(k) => k,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(_) => Key::Quit,
+    out.extend(t.notes.iter().filter(|n| elsewhere(&n.at)).cloned());
+    for m in &t.last.messages {
+        let who = if m.by_name.is_empty() {
+            "A teammate"
+        } else {
+            &m.by_name
         };
-        let runs = pickable(&rows);
-        let a = on_key(key, &mut sel, &runs);
-        if a == Action::Leave {
-            let _ = go_tx.send(false);
-            println!(
-                "\nLeft the watch. CoderHelm keeps running in the background: coderhelm status"
-            );
-            return 0;
+        let text = runlog::clean(&format!("{who}: {}", m.text));
+        let known = log.iter().any(|l| l.kind == "said" && l.text == text);
+        if !known {
+            out.push(Entry {
+                at: m.at.clone(),
+                kind: "said".into(),
+                text: if m.picked_at.is_empty() {
+                    format!("{text} (queued, not read yet)")
+                } else {
+                    format!("{text} (delivered)")
+                },
+            });
         }
-        if !matches!(a, Action::Redraw | Action::Note(_)) {
-            let _ = write!(out, "\x1b[2J\x1b[H");
-            let _ = out.flush();
-        }
-        let mut read_line = || {
-            let mut s = String::new();
-            match std::io::stdin().read_line(&mut s) {
-                Ok(0) | Err(_) => None,
-                Ok(_) => Some(s),
-            }
-        };
-        let (n, wait) = carry_out(&a, &mut act, &mut read_line, &mut out);
-        if wait {
-            let _ = write!(out, "\nPress Enter to go back to the list.");
-            let _ = out.flush();
-            let _ = read_line();
-        }
-        note = n;
-        last.clear();
-        if go_tx.send(true).is_err() {
-            return 0;
+        let reply = runlog::clean(&m.reply);
+        if !reply.is_empty() && !log.iter().any(|l| l.kind == "reply" && l.text == reply) {
+            out.push(Entry {
+                at: m.picked_at.clone(),
+                kind: "answer".into(),
+                text: reply,
+            });
         }
     }
+    out.sort_by(|a, b| a.at.cmp(&b.at));
+    out
+}
+
+/// The screen's state.
+#[derive(Default)]
+pub struct App {
+    pub rows: Vec<Row>,
+    pub status: Option<Status>,
+    pub asks: Vec<Ask>,
+    pub now: i64,
+    picked: String,
+    /// The run looked into.
+    inside: Option<String>,
+    help: bool,
+    mode: Mode,
+    note: Option<(Tone, String, Instant)>,
+    log: Vec<runlog::Line>,
+    log_at: u64,
+    talked: Talked,
+    /// Lines up from the newest, and the most that can be.
+    up: usize,
+    up_most: usize,
+    page: usize,
+    tick: usize,
+    server: String,
+    /// What was written to a run and not sent.
+    drafts: HashMap<String, Typed>,
+    /// The questions on the screen and since when ([`App::read`]).
+    seen: HashMap<String, Instant>,
+    /// When the pick last left its run by itself (the run went away).
+    slid: Option<Instant>,
+}
+
+/// How long a question is on the screen before a key answers it, so a key
+/// pressed for something else never does.
+const READ_FIRST: Duration = Duration::from_millis(400);
+
+impl App {
+    fn index(&self) -> Option<usize> {
+        self.rows.iter().position(|r| r.run_id == self.picked)
+    }
+
+    /// The run the keys act on: the one looked into, else the picked one.
+    fn row(&self) -> Option<Row> {
+        match &self.inside {
+            Some(id) => self
+                .rows
+                .iter()
+                .find(|r| r.run_id == *id)
+                .cloned()
+                .or_else(|| {
+                    // A run this machine never held: what the server says.
+                    (self.talked.run == *id && !self.talked.last.run_id.is_empty())
+                        .then(|| view::elsewhere(&self.talked.last, &self.server, self.now))
+                }),
+            None => self.index().map(|i| self.rows[i].clone()),
+        }
+    }
+
+    /// Keeps a message that didn't go, for the next `s`.
+    fn not_sent(&mut self, run: String, text: &str) {
+        let mut t = Typed::default();
+        t.put(text);
+        self.drafts.entry(run).or_insert(t);
+    }
+
+    fn say_note(&mut self, tone: Tone, text: impl Into<String>) {
+        self.note = Some((tone, text.into(), Instant::now()));
+    }
+
+    /// New rows: the pick stays on its run, or goes to its neighbour.
+    pub fn set_rows(&mut self, rows: Vec<Row>) {
+        let was = self.index().unwrap_or(0);
+        self.rows = rows;
+        if self.index().is_none() {
+            if !self.picked.is_empty() {
+                self.slid = Some(Instant::now());
+            }
+            let i = was.min(self.rows.len().saturating_sub(1));
+            self.picked = self
+                .rows
+                .get(i)
+                .map(|r| r.run_id.clone())
+                .unwrap_or_default();
+        }
+    }
+
+    fn pick(&mut self, i: usize) {
+        if let Some(r) = self.rows.get(i) {
+            self.picked = r.run_id.clone();
+        }
+    }
+
+    fn look(&mut self, run: Option<String>) -> Effect {
+        if self.inside != run {
+            self.log.clear();
+            self.log_at = 0;
+            self.up = 0;
+            self.talked = Talked::default();
+        }
+        self.inside = run;
+        Effect::Look
+    }
+
+    pub fn on_paste(&mut self, s: &str) {
+        if let Mode::Say(_, t) = &mut self.mode {
+            t.put(s.trim_end_matches(['\n', '\r']));
+        }
+    }
+
+    /// The questions the keys would answer now.
+    fn questions(&self) -> Vec<String> {
+        match &self.mode {
+            Mode::Cancel(r) => vec![format!("cancel {}", r.run_id)],
+            Mode::Takeover(r) => vec![format!("takeover {}", r.run_id)],
+            Mode::Move(r) => vec![format!("move {}", r.run_id)],
+            Mode::Say(..) => Vec::new(),
+            Mode::Keys => self
+                .asks
+                .iter()
+                .map(|a| format!("ask {}", a.ask_id))
+                .chain(
+                    self.rows
+                        .iter()
+                        .filter(|r| r.state == "awaiting_start")
+                        .map(|r| format!("start {}", r.run_id)),
+                )
+                .collect(),
+        }
+    }
+
+    /// Whether the person had the time to read `question`.
+    fn read(&self, question: &str) -> bool {
+        let long = |t: &Instant| t.elapsed() >= READ_FIRST;
+        self.seen.get(question).is_some_and(long) && self.slid.as_ref().is_none_or(long)
+    }
+
+    /// One key.
+    pub fn on_key(&mut self, k: Key) -> Effect {
+        // A key typed before a question could be read isn't its answer.
+        if !matches!(self.mode, Mode::Keys | Mode::Say(..))
+            && !matches!(k, Key::Esc | Key::Quit)
+            && !self.questions().iter().all(|q| self.read(q))
+        {
+            return Effect::None;
+        }
+        // A key answers the last note; the keys come back.
+        self.note = None;
+        if self.help {
+            self.help = false;
+            return if k == Key::Quit {
+                Effect::Leave
+            } else {
+                Effect::None
+            };
+        }
+        match std::mem::take(&mut self.mode) {
+            Mode::Keys => {}
+            Mode::Say(r, mut t) => {
+                match k {
+                    Key::Esc | Key::Quit if t.string().trim().is_empty() => {
+                        self.say_note(Tone::Dim, "Nothing sent.")
+                    }
+                    Key::Esc | Key::Quit => {
+                        self.say_note(Tone::Dim, "Not sent. s puts back what you wrote.");
+                        self.drafts.insert(r.run_id, t);
+                    }
+                    Key::Enter => match runner_api::steer::check(&t.string()) {
+                        Ok(text) => return Effect::Say(r.run_id, text),
+                        Err(_) if t.string().trim().is_empty() => {
+                            self.say_note(Tone::Dim, "Nothing sent.")
+                        }
+                        Err(e) => {
+                            self.say_note(Tone::Bad, e);
+                            self.mode = Mode::Say(r, t);
+                        }
+                    },
+                    k => {
+                        t.on_key(&k);
+                        self.mode = Mode::Say(r, t);
+                    }
+                }
+                return Effect::None;
+            }
+            Mode::Cancel(r) => {
+                return match k {
+                    Key::Char('y' | 'Y') => Effect::Cancel(r),
+                    _ => {
+                        self.say_note(Tone::Dim, "Not cancelled.");
+                        Effect::None
+                    }
+                }
+            }
+            Mode::Takeover(r) => {
+                return match k {
+                    Key::Char('y' | 'Y') => Effect::Takeover(r),
+                    _ => {
+                        self.say_note(Tone::Dim, "It goes on as it was.");
+                        Effect::None
+                    }
+                }
+            }
+            Mode::Move(r) => {
+                return match k {
+                    Key::Char('c' | 'C') if r.place != "cloud" => Effect::Move(r, "cloud"),
+                    Key::Char('h' | 'H') if r.place == "cloud" => Effect::Move(r, "here"),
+                    Key::Char('a' | 'A') => Effect::Move(r, "mine"),
+                    _ => {
+                        self.say_note(Tone::Dim, "Not moved.");
+                        Effect::None
+                    }
+                }
+            }
+        }
+        match (&k, self.inside.is_some()) {
+            (Key::Quit | Key::Char('q' | 'Q'), _) => return Effect::Leave,
+            // People press Esc more than once to get out of something: only
+            // q leaves.
+            (Key::Esc, false) => {
+                self.say_note(Tone::Dim, "Press q to leave. Your runs go on.");
+                return Effect::None;
+            }
+            (Key::Esc | Key::Left | Key::Backspace, true) => return self.look(None),
+            (Key::Char('?'), _) => {
+                self.help = true;
+                return Effect::None;
+            }
+            (Key::Up | Key::Char('k'), false) => {
+                let i = self.index().unwrap_or(0);
+                self.pick(i.saturating_sub(1));
+                return Effect::None;
+            }
+            (Key::Down | Key::Char('j'), false) => {
+                let i = self.index().map_or(0, |i| i + 1);
+                self.pick(i.min(self.rows.len().saturating_sub(1)));
+                return Effect::None;
+            }
+            (Key::Home, false) => {
+                self.pick(0);
+                return Effect::None;
+            }
+            (Key::End, false) => {
+                self.pick(self.rows.len().saturating_sub(1));
+                return Effect::None;
+            }
+            (Key::PageUp | Key::PageDown, false) => {
+                let i = self.index().unwrap_or(0);
+                let to = if k == Key::PageUp {
+                    i.saturating_sub(10)
+                } else {
+                    (i + 10).min(self.rows.len().saturating_sub(1))
+                };
+                self.pick(to);
+                return Effect::None;
+            }
+            (Key::Up | Key::Char('k'), true) => {
+                self.up = (self.up + 1).min(self.up_most);
+                return Effect::None;
+            }
+            (Key::Down | Key::Char('j'), true) => {
+                self.up = self.up.saturating_sub(1);
+                return Effect::None;
+            }
+            (Key::PageUp, true) => {
+                self.up = (self.up + self.page).min(self.up_most);
+                return Effect::None;
+            }
+            (Key::PageDown | Key::Space, true) => {
+                self.up = self.up.saturating_sub(self.page);
+                return Effect::None;
+            }
+            (Key::Home, true) => {
+                self.up = self.up_most;
+                return Effect::None;
+            }
+            (Key::End, true) => {
+                self.up = 0;
+                return Effect::None;
+            }
+            _ => {}
+        }
+        let Some(r) = self.row() else {
+            return Effect::None;
+        };
+        let key = match k {
+            Key::Enter | Key::Right => "enter",
+            Key::Char('s') => "s",
+            Key::Char('t') => "t",
+            Key::Char('x') => "x",
+            Key::Char('o') => "o",
+            Key::Char('p') => "p",
+            Key::Char('l') => "l",
+            Key::Char('L') => "L",
+            Key::Char('m') => "m",
+            Key::Char('y') => "y",
+            Key::Char('w') => "w",
+            Key::Char('n') => "n",
+            _ => return Effect::None,
+        };
+        // Only the keys the footer names do something.
+        if !view::keys_for(Some(&r), &self.asks)
+            .iter()
+            .any(|(n, _)| *n == key)
+        {
+            let why = match key {
+                "y" if r.group == Group::Working => format!("{} is already running.", r.ticket),
+                "t" => format!(
+                    "{} isn't working here, so there is nothing to take over.",
+                    r.ticket
+                ),
+                "x" => format!("{} isn't working.", r.ticket),
+                "m" => format!("{} can't move any more: its coding started.", r.ticket),
+                "p" => format!("{} has no pull request yet.", r.ticket),
+                "l" => format!("{} has no log on this machine.", r.ticket),
+                _ => format!("{} doesn't wait for an answer.", r.ticket),
+            };
+            self.say_note(Tone::Dim, why);
+            return Effect::None;
+        }
+        let ask = view::ask_of(&r, &self.asks).cloned();
+        if matches!(key, "y" | "w" | "n") {
+            let question = match &ask {
+                Some(a) => format!("ask {}", a.ask_id),
+                None => format!("start {}", r.run_id),
+            };
+            let over = ask
+                .as_ref()
+                .is_some_and(|a| a.answer_at(&utc(self.now)) != AskAnswer::Pending);
+            if over || !self.read(&question) {
+                self.say_note(
+                    Tone::Need,
+                    if over {
+                        "That question ran out of time, so it was denied."
+                    } else {
+                        "That question changed. Read it again."
+                    },
+                );
+                return Effect::None;
+            }
+        }
+        match (key, ask) {
+            ("enter", _) if self.inside.is_none() => return self.look(Some(r.run_id)),
+            ("s", _) => {
+                let t = self.drafts.remove(&r.run_id).unwrap_or_default();
+                self.mode = Mode::Say(r, t);
+            }
+            ("x", _) => self.mode = Mode::Cancel(r),
+            ("t", _) => self.mode = Mode::Takeover(r),
+            ("m", _) => self.mode = Mode::Move(r),
+            ("o", _) => return Effect::Open(r.link),
+            ("p", _) => return Effect::Open(r.pr_url),
+            ("l", _) => return Effect::Log(r),
+            ("L", _) => return Effect::Copy(r.link),
+            ("y", Some(a)) => return Effect::Answer(a, AskAnswer::Once),
+            ("w", Some(a)) => return Effect::Answer(a, AskAnswer::Always),
+            ("n", Some(a)) => return Effect::Answer(a, AskAnswer::Deny),
+            ("y", None) => return Effect::Start(r.ticket),
+            _ => {}
+        }
+        Effect::None
+    }
+
+    fn foot(&self) -> Foot {
+        if let Some((tone, t, _)) = &self.note {
+            return Foot::Note(*tone, t.clone());
+        }
+        match &self.mode {
+            Mode::Keys => Foot::Keys,
+            Mode::Say(r, t) => Foot::Input {
+                ask: format!("To {}", r.ticket),
+                text: t.string(),
+                at: t.at,
+                hints: vec![("enter", "send"), ("esc", "don't send")],
+            },
+            Mode::Cancel(r) => Foot::Confirm {
+                ask: runs::cancel_words(r),
+                hints: vec![("y", "cancel the run"), ("n", "keep going")],
+            },
+            Mode::Takeover(r) => Foot::Confirm {
+                ask: format!(
+                    "Take over {}? CoderHelm stops working on it and its copy is yours to edit here.",
+                    r.ticket
+                ),
+                hints: vec![("y", "take over"), ("n", "keep going")],
+            },
+            Mode::Move(r) => Foot::Confirm {
+                ask: format!("Where should {} run instead?", r.ticket),
+                hints: if r.place == "cloud" {
+                    vec![
+                        ("h", "this machine"),
+                        ("a", "any of your machines"),
+                        ("esc", "stay in the cloud"),
+                    ]
+                } else {
+                    vec![
+                        ("c", "CoderHelm's cloud"),
+                        ("a", "another of your machines"),
+                        ("esc", "stay here"),
+                    ]
+                },
+            },
+        }
+    }
+
+    /// The screen now, `w` by `h`.
+    pub fn page(&mut self, w: usize, h: usize, p: Paint) -> Vec<Line> {
+        if self
+            .note
+            .as_ref()
+            .is_some_and(|(_, _, at)| at.elapsed() > NOTE_FOR)
+        {
+            self.note = None;
+        }
+        if self.help {
+            self.seen.clear();
+        } else {
+            let now = self.questions();
+            self.seen.retain(|q, _| now.contains(q));
+            for q in now {
+                self.seen.entry(q).or_insert_with(Instant::now);
+            }
+        }
+        let foot = self.foot();
+        let g = Page {
+            status: self.status.as_ref(),
+            rows: &self.rows,
+            asks: &self.asks,
+            now: self.now,
+            picked: &self.picked,
+            foot: &foot,
+            tick: self.tick,
+            w,
+            h,
+            p,
+        };
+        if self.help {
+            return view::help_page(&g);
+        }
+        let Some(id) = &self.inside else {
+            return view::list_page(&g);
+        };
+        let r = self.row().unwrap_or_else(|| Row {
+            run_id: id.clone(),
+            ticket: id.clone(),
+            said: crate::runs::Said {
+                tone: Tone::Dim,
+                words: "Reading it from CoderHelm".into(),
+                short: String::new(),
+            },
+            link: runs::link(&self.server, id),
+            ..Default::default()
+        });
+        let entries = merge(&self.log, &self.talked, r.since > 0);
+        let (lines, most) = view::run_page(
+            &g,
+            &r,
+            &Log {
+                entries: &entries,
+                up: self.up,
+            },
+        );
+        self.up_most = most;
+        self.up = self.up.min(most);
+        self.page = (h / 2).max(1);
+        lines
+    }
+
+    /// Reads this machine's files again.
+    fn read_here(&mut self, known: &Known) {
+        self.now = chrono::Utc::now().timestamp();
+        self.status = crate::daemon::read_status();
+        self.set_rows(runs::rows_with(known));
+        if let Some(id) = &self.inside {
+            let (lines, at) = runlog::read_from(id, self.log_at);
+            self.log_at = at;
+            self.log.extend(lines);
+        }
+    }
+}
+
+// ── The news from CoderHelm ────────────────────────────────────────────
+
+/// From the thread beside the screen.
+enum News {
+    Known(Known),
+    Asks(Vec<Ask>),
+    Talk(String, Box<Conversation>),
+    /// A run that can't be read: why.
+    NoTalk(String, String),
+    /// A key's answer.
+    Did(Tone, String),
+    /// A message that wasn't sent: to which run, its words, and why.
+    NotSent(String, String, String),
+}
+
+/// To it.
+enum Want {
+    /// The run looked into.
+    Look(Option<String>),
+    /// Something here changed: ask again now.
+    Again,
+}
+
+/// How often the server is asked while something goes on, and otherwise.
+const BUSY: Duration = Duration::from_secs(20);
+const IDLE: Duration = Duration::from_secs(60);
+const ASKS: Duration = Duration::from_secs(4);
+const TALK: Duration = Duration::from_secs(2);
+
+#[derive(Clone)]
+struct Tell {
+    tx: Sender<News>,
+    waker: Waker,
+}
+
+impl Tell {
+    fn send(&self, n: News) -> bool {
+        let ok = self.tx.send(n).is_ok();
+        self.waker.wake();
+        ok
+    }
+}
+
+fn beside(r: Remote, rx: Receiver<Want>, tell: Tell) {
+    let mut look: Option<String> = None;
+    let mut cursor = String::new();
+    let long_ago = Instant::now().checked_sub(Duration::from_secs(3600));
+    let mut last_known: Option<Instant> = None;
+    let mut last_asks: Option<Instant> = long_ago;
+    let mut last_talk: Option<Instant> = None;
+    let mut had_asks = false;
+    let due = |at: Option<Instant>, every: Duration| at.is_none_or(|t| t.elapsed() >= every);
+    let mut elsewhere = false;
+    loop {
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(Want::Look(run)) => {
+                look = run;
+                cursor.clear();
+                last_talk = None;
+            }
+            Ok(Want::Again) => {
+                last_known = None;
+                last_asks = None;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        if let Some(run) = &look {
+            if due(last_talk, TALK) {
+                last_talk = Some(Instant::now());
+                match r.conversation(run, &cursor) {
+                    Ok(c) => {
+                        if c.cursor > cursor {
+                            cursor.clone_from(&c.cursor);
+                        }
+                        // A run that is over is read again now and then.
+                        if !c.working {
+                            last_talk = Instant::now().checked_add(TALK * 4);
+                        }
+                        tell.send(News::Talk(run.clone(), Box::new(c)));
+                    }
+                    Err(e) => {
+                        last_talk = Instant::now().checked_add(TALK * 4);
+                        tell.send(News::NoTalk(run.clone(), e));
+                    }
+                }
+            }
+        }
+        let here = runs::list();
+        let busy = here.iter().any(|e| {
+            matches!(
+                e.state.as_str(),
+                "running" | "uploading" | "asking" | "setting up" | "awaiting_start"
+            )
+        }) || elsewhere;
+        let asking = here.iter().any(|e| e.state == "asking");
+        if (asking || had_asks) && due(last_asks, ASKS) {
+            last_asks = Some(Instant::now());
+            if let Ok(a) = r.asks() {
+                had_asks = !a.is_empty();
+                tell.send(News::Asks(a));
+            }
+        }
+        if due(last_known, if busy { BUSY } else { IDLE }) {
+            last_known = Some(Instant::now());
+            let known = runs::known();
+            let ids: Vec<String> = here
+                .iter()
+                .filter(|e| {
+                    !known
+                        .get(&e.run_id)
+                        .is_some_and(|k| runs::settled(&k.status))
+                })
+                .map(|e| e.run_id.clone())
+                .collect();
+            if let Ok(rows) = r.runs_of(&ids) {
+                elsewhere = rows.iter().any(|r| r.mine && r.status == "running");
+                tell.send(News::Known(runs::learn(&rows, true)));
+            }
+        }
+    }
+}
+
+/// Does what a key asked, on its own thread; the answer comes back as a
+/// note.
+fn act(r: Option<Remote>, e: Effect, tell: Tell, again: Option<Sender<Want>>) {
+    std::thread::spawn(move || {
+        let (tone, said) = match &e {
+            Effect::Open(link) => {
+                crate::notify::open(link);
+                (Tone::Dim, "Opened in your browser.".to_string())
+            }
+            Effect::Copy(link) => match crate::notify::copy(link) {
+                true => (Tone::Good, format!("Copied {link}")),
+                // Nothing here copies: the link itself, to select.
+                false => (Tone::Text, link.clone()),
+            },
+            Effect::Start(ticket) => (Tone::Good, crate::cli::say_yes(ticket)),
+            _ => {
+                let Some(r) = &r else {
+                    tell.send(News::Did(
+                        Tone::Bad,
+                        "This machine isn't set up for CoderHelm. Run: coderhelm setup".into(),
+                    ));
+                    return;
+                };
+                let done = match &e {
+                    Effect::Say(run, text) => r.say(run, text).map(|a| a.said),
+                    Effect::Cancel(row) => r
+                        .cancel(&row.run_id)
+                        .map(|_| format!("Cancelling {}.", row.ticket)),
+                    Effect::Answer(ask, answer) => r.answer(ask, *answer),
+                    Effect::Move(row, to) => {
+                        crate::moves::move_run(r, &row.run_id, &row.ticket, to)
+                    }
+                    _ => return,
+                };
+                match done {
+                    Err(why) if matches!(e, Effect::Say(..)) => {
+                        if let Effect::Say(run, text) = e {
+                            tell.send(News::NotSent(run, text, why));
+                        }
+                        return;
+                    }
+                    Ok(t) => (Tone::Good, t),
+                    Err(t) => (Tone::Bad, t),
+                }
+            }
+        };
+        if let Some(a) = again {
+            let _ = a.send(Want::Again);
+        }
+        tell.send(News::Did(tone, said));
+    });
+}
+
+/// The run's whole log in `$PAGER` (or `less`), where it can be searched
+/// and copied; the screen comes back after.
+fn page_log(r: &Row) {
+    use std::io::Write;
+    let pager = std::env::var("PAGER").unwrap_or_default();
+    let pager = if pager.trim().is_empty() {
+        "less -R".to_string()
+    } else {
+        pager
+    };
+    let p = Paint::PLAIN;
+    let w = crate::style::columns(usize::MAX);
+    let (lines, _) = runlog::read_from(&r.run_id, 0);
+    let mut text = String::new();
+    for l in view::log_head(r, w, chrono::Utc::now().timestamp(), &p)
+        .into_iter()
+        .chain(lines.iter().flat_map(|l| view::log_line(l, &r.plan, w, &p)))
+    {
+        text.push_str(&l.plain());
+        text.push('\n');
+    }
+    let shown = std::process::Command::new("sh")
+        .args(["-c", &pager])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            if let Some(mut i) = c.stdin.take() {
+                // Closed early when the person leaves before the end.
+                let _ = i.write_all(text.as_bytes());
+            }
+            c.wait()
+        });
+    if !shown.is_ok_and(|s| s.success()) {
+        println!(
+            "Your pager ({pager}) couldn't show it. The log: coderhelm logs {}",
+            r.ticket
+        );
+        println!("Press Enter to go back.");
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+}
+
+/// The screen, on the list or inside `run`, until the person leaves.
+pub fn run(run: Option<String>) -> i32 {
+    let paint = Paint::stdout();
+    let Some(mut s) = Screen::open(paint) else {
+        return runs::cmd_watch_plain();
+    };
+    let cfg = home::Config::load();
+    let remote = crate::steer_cli::remote_of(&cfg);
+    let (tx, news) = mpsc::channel();
+    let tell = Tell {
+        tx,
+        waker: s.waker(),
+    };
+    let want = remote.clone().map(|r| {
+        let (wtx, wrx) = mpsc::channel();
+        let t = tell.clone();
+        std::thread::spawn(move || beside(r, wrx, t));
+        wtx
+    });
+    let ask = |w: Want| {
+        if let Some(t) = &want {
+            let _ = t.send(w);
+        }
+    };
+    let mut known = runs::known();
+    let mut app = App {
+        server: cfg.server(),
+        ..Default::default()
+    };
+    app.read_here(&known);
+    if let Some(id) = run {
+        app.picked.clone_from(&id);
+        app.look(Some(id.clone()));
+        app.read_here(&known);
+        ask(Want::Look(Some(id)));
+    }
+    let mut read = Instant::now();
+    let mut states: Vec<(String, String)> = Vec::new();
+    loop {
+        let (w, h) = s.size();
+        if !s.draw(&app.page(w, h, paint)) {
+            break;
+        }
+        // The mark turns five times a second while something works; else
+        // the screen sleeps until the next look at this machine's files.
+        let moving = app
+            .rows
+            .iter()
+            .any(|r| r.group == Group::Working && r.since > 0);
+        let step = Duration::from_millis(if moving { 200 } else { 1000 });
+        let event = s.wait(step);
+        if let (Event::Key(_) | Event::Paste(_), Some(r)) = (&event, &remote) {
+            r.typed.store(true, Ordering::Relaxed);
+        }
+        match event {
+            Event::Gone => break,
+            Event::Tick => {}
+            Event::Paste(t) => app.on_paste(&t),
+            Event::Key(k) => match app.on_key(k) {
+                Effect::None => {}
+                Effect::Leave => break,
+                Effect::Look => {
+                    ask(Want::Look(app.inside.clone()));
+                    app.read_here(&known);
+                }
+                Effect::Takeover(r) => {
+                    s.leave();
+                    crate::handover::cmd_takeover(std::slice::from_ref(&r.run_id));
+                    println!("\nPress Enter to go back to coderhelm watch.");
+                    let _ = std::io::stdin().read_line(&mut String::new());
+                    if !s.enter() {
+                        break;
+                    }
+                    ask(Want::Again);
+                    app.read_here(&known);
+                }
+                Effect::Log(r) => {
+                    s.leave();
+                    page_log(&r);
+                    if !s.enter() {
+                        break;
+                    }
+                }
+                e => {
+                    if !matches!(e, Effect::Open(_) | Effect::Copy(_) | Effect::Start(_)) {
+                        app.say_note(Tone::Dim, "Asking CoderHelm...");
+                    }
+                    act(remote.clone(), e, tell.clone(), want.clone());
+                }
+            },
+        }
+        app.tick = (chrono::Utc::now().timestamp_millis() / 200) as usize;
+        while let Ok(n) = news.try_recv() {
+            match n {
+                News::Known(k) => {
+                    known = k;
+                    app.set_rows(runs::rows_with(&known));
+                }
+                News::Asks(a) => app.asks = a,
+                News::Talk(run, c) => {
+                    if app.inside.as_deref() == Some(run.as_str()) {
+                        app.talked.absorb(&run, *c);
+                    }
+                }
+                News::NoTalk(run, why) => {
+                    // A run known here still shows its log.
+                    if app.inside.as_deref() == Some(run.as_str()) && app.row().is_none() {
+                        app.say_note(Tone::Bad, why);
+                    }
+                }
+                News::NotSent(run, text, why) => {
+                    app.not_sent(run, &text);
+                    app.say_note(Tone::Bad, format!("{why} s puts back what you wrote."));
+                }
+                News::Did(tone, t) => {
+                    app.say_note(tone, t);
+                    app.read_here(&known);
+                }
+            }
+        }
+        if read.elapsed() >= Duration::from_millis(950) {
+            read = Instant::now();
+            app.read_here(&known);
+            // A run that changed state here may have changed there.
+            let now: Vec<(String, String)> = app
+                .rows
+                .iter()
+                .map(|r| (r.run_id.clone(), r.state.clone()))
+                .collect();
+            if now != states && !states.is_empty() {
+                ask(Want::Again);
+            }
+            states = now;
+        }
+    }
+    let on = app.rows.iter().filter(|r| r.since > 0).count();
+    drop(s);
+    match on {
+        0 => {}
+        1 => println!("1 run goes on in the background. See it: coderhelm watch"),
+        n => println!("{n} runs go on in the background. See them: coderhelm watch"),
+    }
+    0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runs::tests::{answered, entry, held, status, NOW, SERVER};
 
-    fn row(run: &str, ticket: &str, state: &str) -> Row {
-        Row {
-            run_id: run.into(),
-            ticket: ticket.into(),
-            title: "Show the delivery date".into(),
-            repo: "fernway/shop".into(),
-            state: state.into(),
-            link: format!("https://app.fernway.example/runs/{run}"),
+    fn app() -> App {
+        let st = status(vec![held("r1", "FERN-12")]);
+        let rows = runs::rows(
+            &[
+                entry("r1", "FERN-12", "running"),
+                entry("r2", "FERN-15", "awaiting_start"),
+                entry("r3", "FERN-8", "done"),
+            ],
+            Some(&st),
+            &answered(&[("r3", "completed", 31)]),
+            SERVER,
+            NOW,
+        );
+        let mut a = App {
+            status: Some(st),
+            now: NOW,
+            server: SERVER.into(),
             ..Default::default()
+        };
+        a.set_rows(rows);
+        // What needs the person is first, and picked.
+        assert_eq!(a.picked, "r2");
+        a.pick(1);
+        a
+    }
+
+    /// The screen was drawn, and long enough ago to have been read.
+    fn drawn(a: &mut App) {
+        text(a);
+        let then = Instant::now() - READ_FIRST * 2;
+        a.seen.values_mut().for_each(|t| *t = then);
+        a.slid = None;
+    }
+
+    fn typed(a: &mut App, s: &str) {
+        for c in s.chars() {
+            a.on_key(if c == ' ' { Key::Space } else { Key::Char(c) });
         }
     }
 
-    #[derive(Default)]
-    struct Did(Vec<String>);
-
-    impl Act for Did {
-        fn attach(&mut self, r: &Row) -> i32 {
-            self.0.push(format!("attach {}", r.run_id));
-            0
-        }
-        fn say(&mut self, r: &Row, w: &str) -> i32 {
-            self.0.push(format!("say {} {w}", r.run_id));
-            0
-        }
-        fn takeover(&mut self, r: &Row) -> i32 {
-            self.0.push(format!("takeover {}", r.ticket));
-            0
-        }
-        fn start(&mut self, r: &Row) -> i32 {
-            self.0.push(format!("start {}", r.ticket));
-            0
-        }
-        fn log(&mut self, r: &Row) -> i32 {
-            self.0.push(format!("log {}", r.ticket));
-            0
-        }
-        fn open(&mut self, r: &Row) {
-            self.0.push(format!("open {}", r.link));
-        }
-        fn moves(&mut self, r: &Row, to: &str) -> i32 {
-            self.0.push(format!("move {} {to}", r.ticket));
-            0
-        }
+    fn text(a: &mut App) -> String {
+        a.page(100, 30, Paint::PLAIN)
+            .iter()
+            .map(|l| l.plain())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
-    /// Each key, run through `on_key` and `carry_out` as the watch does,
-    /// with `lines` as what is typed at a prompt.
-    fn press(keys: &[Key], runs: &[Row], lines: &[&str]) -> (Vec<String>, Vec<String>, usize) {
-        let mut sel = 0;
-        let mut did = Did::default();
-        let mut notes = Vec::new();
-        let mut typed: std::collections::VecDeque<String> =
-            lines.iter().map(|s| s.to_string()).collect();
-        for k in keys {
-            let a = on_key(*k, &mut sel, runs);
-            if a == Action::Leave {
-                notes.push("left".into());
-                break;
+    #[test]
+    fn the_pick_moves_and_stays_on_its_run() {
+        let _h = home::testenv::home("watch-pick");
+        let mut a = app();
+        assert_eq!(a.picked, "r1");
+        a.on_key(Key::Down);
+        a.on_key(Key::Char('j'));
+        assert_eq!(a.picked, "r3");
+        a.on_key(Key::Up);
+        assert_eq!(a.picked, "r1");
+        // The list changes under it.
+        let mut rows = a.rows.clone();
+        rows.rotate_left(1);
+        a.set_rows(rows);
+        assert_eq!(a.picked, "r1");
+        a.set_rows(vec![a.rows[1].clone()]);
+        assert_eq!(a.picked, "r3");
+    }
+
+    #[test]
+    fn every_key_the_footer_names_does_something() {
+        let _h = home::testenv::home("watch-keys");
+        for i in 0..3 {
+            let mut a = app();
+            a.pick(i);
+            let r = a.row().unwrap();
+            for (k, _) in view::keys_for(Some(&r), &a.asks) {
+                let mut a = app();
+                a.pick(i);
+                drawn(&mut a);
+                let key = match k {
+                    "enter" => Key::Enter,
+                    c => Key::Char(c.chars().next().unwrap()),
+                };
+                let e = a.on_key(key);
+                assert!(
+                    e != Effect::None || !matches!(a.mode, Mode::Keys),
+                    "{k} does nothing on {}",
+                    r.ticket
+                );
             }
-            let mut out = Vec::new();
-            let mut line = || typed.pop_front();
-            let (n, _) = carry_out(&a, &mut did, &mut line, &mut out);
-            if !n.is_empty() {
-                notes.push(n);
-            }
-        }
-        (did.0, notes, sel)
-    }
-
-    #[test]
-    fn keys_pick_a_run_and_act_on_it() {
-        let runs = vec![
-            row("r1", "FERN-12", "running"),
-            row("r2", "FERN-13", "running"),
-            row("r3", "FERN-14", "awaiting_start"),
-        ];
-        let (did, _, sel) = press(&[Key::Down, Key::Char('j'), Key::Down], &runs, &[]);
-        assert!(did.is_empty());
-        assert_eq!(sel, 2, "the pick stays on the last run");
-        let (_, _, sel) = press(&[Key::Down, Key::Up, Key::Char('k'), Key::Up], &runs, &[]);
-        assert_eq!(sel, 0);
-
-        let (did, notes, _) = press(&[Key::Enter], &runs, &[]);
-        assert_eq!(did, ["attach r1"]);
-        assert_eq!(notes, ["Back from FERN-12. The run goes on."]);
-        let (did, _, _) = press(&[Key::Down, Key::Char('a')], &runs, &[]);
-        assert_eq!(did, ["attach r2"]);
-        let (did, _, _) = press(
-            &[Key::Char('s')],
-            &runs,
-            &["Use the existing date helper\n"],
-        );
-        assert_eq!(did, ["say r1 Use the existing date helper"]);
-        let (did, notes, _) = press(&[Key::Char('s')], &runs, &["  \n"]);
-        assert!(did.is_empty());
-        assert_eq!(notes, ["Nothing sent."]);
-        let (did, _, _) = press(&[Key::Char('t')], &runs, &[]);
-        assert_eq!(did, ["takeover FERN-12"]);
-        let (did, _, _) = press(&[Key::Char('l')], &runs, &[]);
-        assert_eq!(did, ["log FERN-12"]);
-        let (did, notes, _) = press(&[Key::Char('o')], &runs, &[]);
-        assert_eq!(did, ["open https://app.fernway.example/runs/r1"]);
-        assert_eq!(notes, ["Opened FERN-12 in your browser."]);
-        let (did, _, _) = press(&[Key::Char('m')], &runs, &["cloud"]);
-        assert_eq!(did, ["move FERN-12 cloud"]);
-        let (did, notes, _) = press(&[Key::Char('m')], &runs, &[""]);
-        assert!(did.is_empty());
-        assert_eq!(notes, ["Not moved."]);
-
-        // y starts only a ticket that waits for a yes.
-        let (did, notes, _) = press(&[Key::Char('y')], &runs, &[]);
-        assert!(did.is_empty());
-        assert_eq!(notes, ["FERN-12 is already running."]);
-        let (did, _, _) = press(&[Key::End, Key::Char('y')], &runs, &[]);
-        assert_eq!(did, ["start FERN-14"]);
-
-        for k in [Key::Char('q'), Key::Esc, Key::Quit] {
-            let (did, notes, _) = press(&[k, Key::Enter], &runs, &[]);
-            assert!(did.is_empty());
-            assert_eq!(notes, ["left"]);
         }
     }
 
     #[test]
-    fn with_no_run_a_key_says_so_and_nothing_runs() {
-        let (did, notes, sel) = press(
-            &[Key::Down, Key::Enter, Key::Char('s'), Key::Char('x')],
-            &[],
-            &["hello"],
-        );
-        assert!(did.is_empty());
-        assert_eq!(sel, 0);
-        assert_eq!(notes, ["No run to act on yet.", "No run to act on yet."]);
-    }
-
-    const NOW: i64 = 1_800_000_000;
-
-    #[test]
-    fn the_empty_screen_lists_the_keys() {
-        let s = screen(&[], None, NOW, 0, "");
-        let expected = format!(
-            "{}\n\nRunning now\n  {EMPTY_RUNNING}\n\nWaiting for your yes\n  Nothing.\n\nLately\n  No runs on this machine yet.\n\n{EMPTY_KEYS}\n",
-            machine_line(None, NOW)
-        );
-        assert_eq!(s, expected);
-        assert!(s.contains(
-            "When a run starts: Enter follows it live, s tells it something, t takes it over"
-        ));
-        assert!(!s.contains('>'), "nothing picked: {s}");
-    }
-
-    #[test]
-    fn a_running_run_is_picked_and_the_keys_show() {
-        let rows = vec![row("r1", "FERN-12", "running")];
-        let s = screen(&rows, None, NOW, 0, "");
-        let one = text(&rows);
-        let first = one.lines().next().unwrap();
-        let mut expected = format!("{}\n\nRunning now\n> {first}\n", machine_line(None, NOW));
-        for l in one.lines().skip(1).take(2) {
-            expected.push_str(&format!("  {l}\n"));
-        }
-        expected.push_str(&format!(
-            "\nWaiting for your yes\n  Nothing.\n\nLately\n  No runs on this machine yet.\n\n{KEYS_LINE}\n"
-        ));
-        assert_eq!(s, expected);
-        assert!(s.contains("Enter or a: follow live and talk"));
-        // A note from the last key comes under the keys.
-        let s = screen(&rows, None, NOW, 5, "Back from FERN-12. The run goes on.");
-        assert!(s.ends_with(&format!(
-            "{KEYS_LINE}\nBack from FERN-12. The run goes on.\n"
-        )));
-        assert!(s.contains("> "), "the pick stays on the one run: {s}");
-    }
-
-    #[test]
-    fn the_pick_follows_running_then_waiting() {
-        let rows = vec![
-            row("r3", "FERN-14", "awaiting_start"),
-            row("r1", "FERN-12", "running"),
-            row("r9", "FERN-9", "done"),
-        ];
-        let p = pickable(&rows);
+    fn saying_something_types_a_line_and_sends_it() {
+        let _h = home::testenv::home("watch-say");
+        let mut a = app();
+        a.on_key(Key::Char('s'));
+        typed(&mut a, "use the old helpr");
+        a.on_key(Key::Left);
+        typed(&mut a, "e");
+        assert!(text(&mut a).contains("To FERN-12 › use the old helper"));
+        a.on_paste(" first\n");
+        // The letters are text here, not keys.
         assert_eq!(
-            p.iter().map(|r| r.ticket.as_str()).collect::<Vec<_>>(),
-            ["FERN-12", "FERN-14"]
+            a.on_key(Key::Enter),
+            Effect::Say("r1".into(), "use the old helpe firstr".into())
         );
-        let s = screen(&rows, None, NOW, 1, "");
-        let marked: Vec<&str> = s.lines().filter(|l| l.starts_with("> ")).collect();
-        assert_eq!(marked.len(), 1);
-        assert!(marked[0].contains("FERN-14"), "{s}");
-        assert!(!s.contains("> FERN-9"));
+        a.on_key(Key::Char('s'));
+        assert_eq!(a.on_key(Key::Esc), Effect::None);
+        assert!(text(&mut a).contains("Nothing sent."));
+        // What was written is never lost: closed by hand, or not sent.
+        a.on_key(Key::Char('s'));
+        typed(&mut a, "keep the icon");
+        a.on_key(Key::Quit);
+        assert!(text(&mut a).contains("s puts back what you wrote"));
+        a.on_key(Key::Down);
+        a.on_key(Key::Char('s'));
+        assert!(!text(&mut a).contains("keep the icon"), "another run");
+        a.on_key(Key::Esc);
+        a.on_key(Key::Up);
+        a.on_key(Key::Char('s'));
+        assert_eq!(
+            a.on_key(Key::Enter),
+            Effect::Say("r1".into(), "keep the icon".into())
+        );
+        a.not_sent("r1".into(), "keep the icon");
+        a.on_key(Key::Char('s'));
+        assert!(text(&mut a).contains("To FERN-12 › keep the icon"));
+    }
+
+    #[test]
+    fn cancelling_and_taking_over_ask_first() {
+        let _h = home::testenv::home("watch-stop");
+        let mut a = app();
+        a.on_key(Key::Char('x'));
+        assert!(text(&mut a).contains("Cancel FERN-12?"));
+        // A yes typed before the question was read is no yes.
+        assert_eq!(a.on_key(Key::Char('y')), Effect::None);
+        assert!(text(&mut a).contains("Cancel FERN-12?"));
+        drawn(&mut a);
+        assert_eq!(a.on_key(Key::Char('n')), Effect::None);
+        assert!(text(&mut a).contains("Not cancelled."));
+        a.on_key(Key::Char('x'));
+        drawn(&mut a);
+        assert!(matches!(a.on_key(Key::Char('y')), Effect::Cancel(r) if r.run_id == "r1"));
+        a.on_key(Key::Char('t'));
+        drawn(&mut a);
+        assert!(matches!(a.on_key(Key::Char('y')), Effect::Takeover(r) if r.run_id == "r1"));
+    }
+
+    #[test]
+    fn a_waiting_ticket_starts_or_moves_with_one_key() {
+        let _h = home::testenv::home("watch-yes");
+        let mut a = app();
+        // A key that means nothing for this run says so.
+        assert_eq!(a.on_key(Key::Char('y')), Effect::None);
+        assert!(text(&mut a).contains("FERN-12 is already running."));
+        a.on_key(Key::Up);
+        drawn(&mut a);
+        assert_eq!(a.on_key(Key::Char('y')), Effect::Start("FERN-15".into()));
+        a.on_key(Key::Char('m'));
+        drawn(&mut a);
+        assert!(matches!(a.on_key(Key::Char('c')), Effect::Move(r, "cloud") if r.run_id == "r2"));
+    }
+
+    #[test]
+    fn an_ask_is_answered_with_one_key() {
+        let _h = home::testenv::home("watch-ask");
+        let mut a = app();
+        let st = a.status.clone();
+        a.set_rows(runs::rows(
+            &[entry("r1", "FERN-12", "asking")],
+            st.as_ref(),
+            &Known::new(),
+            SERVER,
+            NOW,
+        ));
+        a.asks = vec![serde_json::from_value(serde_json::json!({
+            "ask_id": "a1", "run_id": "r1", "repo": "fernway/shop", "device_id": "d1",
+            "round": 1, "kind": "domain", "subject": "fonts.example.com",
+            "can_always": true, "asked_at": "", "deadline": utc(NOW + 400)
+        }))
+        .unwrap()];
+        let t = text(&mut a);
+        assert!(t.contains("Claude wants to reach fonts.example.com"), "{t}");
+        assert!(t.contains("y allow once"), "{t}");
+        assert!(t.contains("no by itself in 7m"), "{t}");
+        // Just drawn: the key was for something else.
+        assert_eq!(a.on_key(Key::Char('y')), Effect::None);
+        assert!(text(&mut a).contains("That question changed. Read it again."));
+        drawn(&mut a);
+        assert!(matches!(
+            a.on_key(Key::Char('y')),
+            Effect::Answer(_, AskAnswer::Once)
+        ));
+        assert!(matches!(
+            a.on_key(Key::Char('w')),
+            Effect::Answer(_, AskAnswer::Always)
+        ));
+        assert!(matches!(
+            a.on_key(Key::Char('n')),
+            Effect::Answer(_, AskAnswer::Deny)
+        ));
+        // A question for this once only has no "always".
+        a.asks[0].can_always = false;
+        assert!(!text(&mut a).contains("always allow"));
+        drawn(&mut a);
+        assert_eq!(a.on_key(Key::Char('w')), Effect::None);
+        assert!(matches!(
+            a.on_key(Key::Char('y')),
+            Effect::Answer(_, AskAnswer::Once)
+        ));
+        // Past its time there is nothing to answer.
+        a.now = NOW + 401;
+        assert_eq!(a.on_key(Key::Char('y')), Effect::None);
+        assert!(text(&mut a).contains("ran out of time"));
+    }
+
+    #[test]
+    fn enter_looks_inside_and_escape_comes_back() {
+        let _h = home::testenv::home("watch-inside");
+        let mut a = app();
+        assert_eq!(a.on_key(Key::Enter), Effect::Look);
+        assert!(text(&mut a).contains("esc back"));
+        assert_eq!(a.on_key(Key::Char('?')), Effect::None);
+        assert!(text(&mut a).contains("always allow it in this repository"));
+        a.on_key(Key::Char('z'));
+        assert_eq!(a.on_key(Key::Esc), Effect::Look);
+        assert!(a.inside.is_none());
+        assert_eq!(a.on_key(Key::Esc), Effect::None);
+        assert!(text(&mut a).contains("Press q to leave."));
+        assert_eq!(a.on_key(Key::Char('q')), Effect::Leave);
+        assert_eq!(a.on_key(Key::Quit), Effect::Leave);
+    }
+
+    fn conversation(cursor: &str) -> Conversation {
+        serde_json::from_value(serde_json::json!({
+            "run_id": "r9", "status": "running", "step": "implement",
+            "ticket": "FERN-20", "title": "Sort the size filter", "repo": "fernway/shop",
+            "working": true,
+            "messages": [
+                {"id": "m1", "at": "2027-01-15T08:00:05.000Z", "by_name": "Priya", "text": "Keep the label",
+                 "picked_at": "2027-01-15T08:00:09.000Z", "reply": "I'll keep it."},
+                {"id": "m2", "at": "2027-01-15T08:00:30.000Z", "by_name": "Priya", "text": "And the icon"}
+            ],
+            "notes": [
+                {"at": "2027-01-15T08:00:01.000Z", "text": "Working on the pull request"},
+                {"at": "2027-01-15T07:00:00.000Z", "text": "Wrote the plan"}
+            ],
+            "cursor": cursor
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_log_is_this_machines_and_what_happened_elsewhere_once() {
+        let mut t = Talked::default();
+        t.absorb("r9", conversation("2027-01-15T08:00:30.000Z"));
+        t.absorb("r9", conversation("2027-01-15T08:00:30.000Z"));
+        let l = |s: u32, kind: &str, text: &str| runlog::Line {
+            at: format!("2027-01-15T08:00:{s:02}Z"),
+            kind: kind.into(),
+            text: text.into(),
+        };
+        let log = [
+            l(0, "start", "Round 1 started"),
+            l(6, "said", "Priya: Keep the label"),
+            l(9, "reply", "I'll keep it."),
+            l(40, "step", "Edited a.ts"),
+        ];
+        let got: Vec<String> = merge(&log, &t, true).into_iter().map(|e| e.text).collect();
+        assert_eq!(
+            got,
+            [
+                "Wrote the plan",
+                "Round 1 started",
+                "Priya: Keep the label",
+                "I'll keep it.",
+                "Priya: And the icon (queued, not read yet)",
+                "Edited a.ts",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_run_this_machine_never_held_shows_what_the_server_says() {
+        let _h = home::testenv::home("watch-elsewhere");
+        let mut a = app();
+        a.look(Some("r9".into()));
+        assert!(text(&mut a).contains("Reading it from CoderHelm"));
+        a.talked
+            .absorb("r9", conversation("2027-01-15T08:00:30.000Z"));
+        let t = text(&mut a);
+        assert!(t.contains("FERN-20  Sort the size filter"), "{t}");
+        assert!(t.contains("CoderHelm: I'll keep it."), "{t}");
+        assert!(t.contains("Coding"), "{t}");
     }
 }
