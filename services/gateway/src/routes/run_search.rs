@@ -9,6 +9,7 @@
 //! from there.
 
 use aws_sdk_dynamodb::types::AttributeValue;
+use runner_api::machines::Executor;
 use std::collections::HashMap;
 
 pub type Item = HashMap<String, AttributeValue>;
@@ -47,6 +48,22 @@ pub const LIST_ATTRS: &[&str] = &[
     "plan_title",
     "plan_by",
     "plugin_id",
+    // Where it runs (`common::local_runs::place`; what it reads and isn't
+    // named above).
+    "plan_on",
+    "executor",
+    "route_reason",
+    "route_why",
+    "local_state",
+    "local_round_kind",
+    "origin_executor",
+    "cloud_code_started_at",
+    "move_ask",
+    "assignee_id",
+    "runner_device",
+    "runner_person",
+    "runner_person_name",
+    "runner_machine",
 ];
 
 #[derive(Debug, Default)]
@@ -60,6 +77,8 @@ pub struct RunFilter {
     repo: Option<String>,
     /// How the run started; empty keeps every kind.
     started_by: Vec<super::run_trigger::TriggerKind>,
+    /// Where it runs; none keeps every run, a run with no known place too.
+    place: Option<Executor>,
 }
 
 impl RunFilter {
@@ -87,7 +106,19 @@ impl RunFilter {
             source,
             repo: None,
             started_by: Vec::new(),
+            place: None,
         }
+    }
+
+    /// Keep only runs on people's machines (`local`) or in the cloud
+    /// (`cloud`), as their rows say it. Any other word keeps all.
+    pub fn with_place(mut self, place: Option<&str>) -> Self {
+        self.place = match place.map(str::trim) {
+            Some("local") => Some(Executor::Local),
+            Some("cloud") => Some(Executor::Cloud),
+            _ => None,
+        };
+        self
     }
 
     /// Keep only runs started one of these ways (comma-separated
@@ -133,6 +164,11 @@ impl RunFilter {
         if !self.started_by.is_empty() && !self.started_by.contains(&super::run_trigger::kind(item))
         {
             return false;
+        }
+        if let Some(place) = self.place {
+            if common::local_runs::place::facts(item).map(|f| f.place) != Some(place) {
+                return false;
+            }
         }
         if self.terms.is_empty() {
             return true;
@@ -236,6 +272,33 @@ mod tests {
 
     fn q(text: &str) -> RunFilter {
         RunFilter::new(Some(text), None, None)
+    }
+
+    #[test]
+    fn the_place_filter_keeps_what_the_rows_say() {
+        let with = |k: &str, v: &str| {
+            let mut r = run("1", "running", "WEB-1", "Sort the cart", "acme/web", None);
+            r.insert(k.into(), AttributeValue::S(v.into()));
+            r
+        };
+        let mac = with("executor", "local");
+        let cloud = with("route_reason", "no_runner");
+        let undecided = with("current_pass", "triage");
+        let kept = |word: &str| {
+            let f = q("").with_place(Some(word));
+            [&mac, &cloud, &undecided].map(|r| f.matches(r))
+        };
+        assert_eq!(kept("local"), [true, false, false]);
+        assert_eq!(kept("cloud"), [false, true, false]);
+        assert_eq!(kept(""), [true, true, true]);
+        assert_eq!(kept("moon"), [true, true, true]);
+    }
+
+    #[test]
+    fn the_list_reads_every_field_a_place_needs() {
+        for a in common::local_runs::place::ATTRS {
+            assert!(LIST_ATTRS.contains(a), "{a}");
+        }
     }
 
     #[test]
