@@ -62,7 +62,6 @@ impl AnthropicClient {
             api_key,
             bedrock: None,
             meter,
-            url: None,
             model_fallbacks: Vec::new(),
         }
     }
