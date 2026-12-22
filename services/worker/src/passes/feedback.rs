@@ -61,14 +61,23 @@ pub async fn run(
     // A person's comment that states a general rule ("from now on ...",
     // "we never ...") is proposed as a team rule: shown on the run and on
     // For you to keep with one click, never kept by itself.
-    propose_rules(state, &msg).await;
+    // On a person's pull request CoderHelm keeps ready (`pr_care`) a comment
+    // is about that change: it makes no rule or lesson, and never closes or
+    // reopens what is theirs.
+    let kept = crate::clients::kept::current().is_some();
+    if !kept {
+        propose_rules(state, &msg).await;
+    }
 
     // A person saying the fix belongs outside the code (a setting in another
     // system) is a lesson for the team, not a request to change this code.
     // Checked first: it also holds when they closed the PR.
-    if let Some(judgment) =
+    let judgment = if kept {
+        None
+    } else {
         super::lessons::check_comment(state, &provider, &github, &msg, &mut usage).await
-    {
+    };
+    if let Some(judgment) = judgment {
         // Part of the fix outside the code never undoes the code change: a
         // pull request that carries the plan's code stays open, with the
         // outside part attached (`fix_location::route_for_feedback`).
@@ -101,7 +110,7 @@ pub async fn run(
         }
     }
 
-    if !ensure_pr_open(state, &github, &mut msg).await {
+    if !kept && !ensure_pr_open(state, &github, &mut msg).await {
         // A human closed the PR — respect it and stop.
         return Ok(());
     }
@@ -350,7 +359,12 @@ pub async fn run(
     };
 
     let team_repos = plan::fetch_team_repos(state, &msg.team_id).await;
-    if let Some(target) = detect_wrong_repo(&all_text, &team_repos, &msg, state, &mut usage).await {
+    let wrong = if kept {
+        None
+    } else {
+        detect_wrong_repo(&all_text, &team_repos, &msg, state, &mut usage).await
+    };
+    if let Some(target) = wrong {
         info!(run_id = %msg.run_id, target = %target, "LLM confirmed wrong-repo signal");
         return handle_wrong_repo(state, &github, &msg, &target).await;
     }
@@ -1293,7 +1307,15 @@ Rules:
             &msg.run_id,
             &land_pr,
             &feedback_round,
-            &common::run_round::out_of_time(&feedback_round, ""),
+            &if kept {
+                // The next round goes on from what this one wrote.
+                format!(
+                    "{} before its changes were checked",
+                    common::pr_care::TIME_UP
+                )
+            } else {
+                common::run_round::out_of_time(&feedback_round, "")
+            },
         )
         .await;
         super::webhooks::emit_run(state, &msg.team_id, &msg.run_id, "completed").await;
@@ -1503,6 +1525,11 @@ Rules:
                     .await;
                 }
                 super::round::Landed::Nothing => {}
+                super::round::Landed::Refused(why) if kept && common::pr_care::is_stop(&why) => {
+                    super::pr_care::let_go(state, &msg.run_id, super::pr_care::End::Stopped(&why))
+                        .await;
+                    return Ok(());
+                }
                 super::round::Landed::Refused(why) => {
                     // The same classified decision as every fix round's
                     // (`round::plan_for_fault`): while the round may
@@ -1620,7 +1647,7 @@ Rules:
     let response = super::review_fix::held_replies(&response, &held);
     // What a person asked for and CoderHelm pushed teaches the repository's
     // memory the team's preference behind it (none for a one-off fix).
-    if fix_pushed && human_round {
+    if fix_pushed && human_round && !kept {
         let asks: Vec<String> = comments
             .iter()
             .filter(|c| !c.is_context)
@@ -1705,35 +1732,36 @@ Rules:
     if handed_off {
         warn!(run_id = %msg.run_id, "A feedback round handed the description to a person; rebuilding it from the branch");
     }
-    let description_note =
-        if fix_pushed || !asked.is_empty() || handed_off || executor.description.wants_rebuild() {
-            let changed = super::description::head_moved(
-                &super::description::Moved {
-                    state,
-                    github: &github,
-                    team_id: &msg.team_id,
-                    installation_id: msg.installation_id,
-                    owner: &msg.repo_owner,
-                    repo: &msg.repo_name,
-                    number: msg.pr_number,
-                    // A security follow-up names its ticket; any other round's
-                    // ticket is the run's.
-                    ticket_id: if msg.security_ticket.is_empty() {
-                        &ticket.0
-                    } else {
-                        &msg.security_ticket
-                    },
-                    team_instructions: &team_instructions,
-                    requests: &asked,
+    let description_note = if !kept
+        && (fix_pushed || !asked.is_empty() || handed_off || executor.description.wants_rebuild())
+    {
+        let changed = super::description::head_moved(
+            &super::description::Moved {
+                state,
+                github: &github,
+                team_id: &msg.team_id,
+                installation_id: msg.installation_id,
+                owner: &msg.repo_owner,
+                repo: &msg.repo_name,
+                number: msg.pr_number,
+                // A security follow-up names its ticket; any other round's
+                // ticket is the run's.
+                ticket_id: if msg.security_ticket.is_empty() {
+                    &ticket.0
+                } else {
+                    &msg.security_ticket
                 },
-                &provider,
-                &mut usage,
-            )
-            .await;
-            description_reply(&asked, changed.as_deref())
-        } else {
-            String::new()
-        };
+                team_instructions: &team_instructions,
+                requests: &asked,
+            },
+            &provider,
+            &mut usage,
+        )
+        .await;
+        description_reply(&asked, changed.as_deref())
+    } else {
+        String::new()
+    };
     // The files outside the plan's a CI-only round edited, with why, are on
     // the pull request.
     if fix_pushed {
@@ -1751,21 +1779,25 @@ Rules:
     // (or when the evidence is a day old) and the description's table
     // updated in the same round; replies point at it, and a bare "Done" is
     // replaced by where the evidence is.
-    let links = super::link_checks::refresh_pr(
-        state,
-        &github,
-        &msg.team_id,
-        &msg.repo_owner,
-        &msg.repo_name,
-        msg.pr_number,
-        &msg.run_id,
-        fix_pushed,
-    )
-    .await;
+    let links = if kept {
+        None
+    } else {
+        super::link_checks::refresh_pr(
+            state,
+            &github,
+            &msg.team_id,
+            &msg.repo_owner,
+            &msg.repo_name,
+            msg.pr_number,
+            &msg.run_id,
+            fix_pushed,
+        )
+        .await
+    };
     // What the failing-test rules refuse in the pushed change is said on
     // the PR (the ready check keeps it a draft), unless the requester asked
     // for no PR comments.
-    if fix_pushed && constraints.may_comment() {
+    if fix_pushed && !kept && constraints.may_comment() {
         super::test_fix::after_feedback(
             state,
             &github,
@@ -2295,7 +2327,11 @@ pub(crate) async fn wait_for_github(
 
 /// Sends this feedback message, as it is, to the feedback queue after
 /// `delay` seconds (at most one SQS delay).
-async fn send_feedback_message(state: &WorkerState, msg: &FeedbackMessage, delay: u64) -> bool {
+pub(super) async fn send_feedback_message(
+    state: &WorkerState,
+    msg: &FeedbackMessage,
+    delay: u64,
+) -> bool {
     if state.config.feedback_queue_url.is_empty() {
         return false;
     }

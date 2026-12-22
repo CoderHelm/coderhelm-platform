@@ -866,7 +866,7 @@ pub(crate) fn failing_check_names(checks: &Value) -> std::collections::BTreeSet<
 /// The head's failing checks split into this PR's own and those that also
 /// fail on the base branch's latest commit. A check failing on the base too
 /// was red before this PR: not CoderHelm's to fix, and not counted against it.
-fn split_base_failures(
+pub(super) fn split_base_failures(
     head: &std::collections::BTreeSet<String>,
     base: &std::collections::BTreeSet<String>,
 ) -> (Vec<String>, Vec<String>) {
@@ -2226,6 +2226,11 @@ pub async fn run(
             branch_head.as_deref(),
         )
         .await;
+        if matches!(verdict, CiVerdict::NoChecks | CiVerdict::Green)
+            && super::pr_care::let_go(state, &msg.run_id, super::pr_care::End::Done).await
+        {
+            return Ok(());
+        }
         match verdict {
             CiVerdict::NoChecks => {
                 // No CI workflows at all — mark PR ready and complete
@@ -4775,6 +4780,12 @@ pub async fn run(
                 if verdict == CiVerdict::Green {
                     super::push_checks::clear_ledger(state, &msg.team_id, &msg.run_id).await;
                 }
+                // A person's pull request ends its round here: its review,
+                // its description and its proof are theirs.
+                if super::pr_care::let_go(state, &msg.run_id, super::pr_care::End::Done).await {
+                    mark_events_processed(state, &msg.run_id, &events).await;
+                    return Ok(());
+                }
             }
         }
 
@@ -6820,6 +6831,16 @@ pub(crate) async fn start_conflict_round(
     else {
         return false;
     };
+    start_conflict_round_on(state, team_id, installation_id, &run_id).await
+}
+
+/// [`start_conflict_round`] on a run already known.
+pub(super) async fn start_conflict_round_on(
+    state: &WorkerState,
+    team_id: &str,
+    installation_id: u64,
+    run_id: &str,
+) -> bool {
     let round = run_round::Round::start(
         run_round::Kind::Conflict,
         1,
@@ -6834,7 +6855,7 @@ pub(crate) async fn start_conflict_round(
         .update_item()
         .table_name(&state.config.runs_table_name)
         .key("team_id", attr_s(team_id))
-        .key("run_id", attr_s(&run_id))
+        .key("run_id", attr_s(run_id))
         .update_expression(
             "SET #s = :ac, status_run_id = :sri, #round = :r, current_pass = :ac, updated_at = :t \
              REMOVE #inc",
@@ -6847,8 +6868,7 @@ pub(crate) async fn start_conflict_round(
         .expression_attribute_values(":completed", attr_s("completed"))
         .expression_attribute_values(
             ":sri",
-            common::run_ending::working(common::run_ending::Working::AwaitingCi, &run_id)
-                .sri_attr(),
+            common::run_ending::working(common::run_ending::Working::AwaitingCi, run_id).sri_attr(),
         )
         .expression_attribute_values(":r", round.to_attr())
         .expression_attribute_values(":t", attr_s(&chrono::Utc::now().to_rfc3339()))
@@ -6878,6 +6898,54 @@ pub(crate) async fn start_conflict_round(
         .send()
         .await
         .is_ok()
+}
+
+/// A round on the failing checks of a pull request whose run rests
+/// (`pr_care`): the run waits for CI with the failure on it, as when the
+/// check's own event arrives, and the resume takes it from there.
+pub(super) async fn start_ci_round(
+    state: &WorkerState,
+    msg: &ResumeMessage,
+    github: &GitHubClient,
+    (owner, repo): (&str, &str),
+    head: &str,
+) -> bool {
+    let claimed = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(&msg.team_id))
+        .key("run_id", attr_s(&msg.run_id))
+        .update_expression(
+            "SET #s = :ac, status_run_id = :sri, current_pass = :ac, updated_at = :t \
+             REMOVE #inc",
+        )
+        .condition_expression("#s IN (:completed, :ac)")
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_names("#inc", run_round::INCOMPLETE_FIELD)
+        .expression_attribute_values(":ac", attr_s("awaiting_ci"))
+        .expression_attribute_values(":completed", attr_s("completed"))
+        .expression_attribute_values(
+            ":sri",
+            common::run_ending::working(common::run_ending::Working::AwaitingCi, &msg.run_id)
+                .sri_attr(),
+        )
+        .expression_attribute_values(":t", attr_s(&chrono::Utc::now().to_rfc3339()))
+        .send()
+        .await;
+    if let Err(e) = claimed {
+        warn!(run_id = msg.run_id, error = %e, "Could not start the round on the failing checks");
+        return false;
+    }
+    record_synthetic_ci_failed(
+        state,
+        &msg.team_id,
+        &msg.run_id,
+        Some(head),
+        Some((github, owner, repo, head)),
+    )
+    .await;
+    send_resume_message(state, msg, 0).await
 }
 
 /// The conflict round: the base branch merged into the pull request's
@@ -6942,7 +7010,16 @@ async fn run_conflict_round(
         repo: pr.repo,
         branch: pr.branch,
     };
-    let Some(refused) = e.downcast_ref::<super::merge3::Refused>() else {
+    let refused = e.downcast_ref::<super::merge3::Refused>();
+    if refused.is_none() {
+        // A stop or a person's push held it, or it failed: on a person's
+        // pull request the next look says which and goes on from there.
+        let why = common::run_fail::error_text(&*e);
+        if super::pr_care::let_go(state, &msg.run_id, super::pr_care::End::Stopped(&why)).await {
+            return RoundEnd::Incomplete;
+        }
+    }
+    let Some(refused) = refused else {
         // Any other failure is CoderHelm's own: recorded, never a person's.
         let why = format!(
             "merging `{base}` into the branch failed: {}",
@@ -6996,6 +7073,14 @@ async fn run_conflict_round(
                 send_delayed_resume(state, msg, CONFLICT_RETRY_SECS).await;
             }
             RoundEnd::Parked
+        }
+        AfterRefused::Ask { question, .. } if crate::clients::kept::current().is_some() => {
+            let end = super::pr_care::End::GaveUp {
+                tried: vec![format!("merging `{base}` into the branch")],
+                question: question.line(),
+            };
+            super::pr_care::let_go(state, &msg.run_id, end).await;
+            RoundEnd::Incomplete
         }
         AfterRefused::Ask { question, comment } => {
             super::round::finish_incomplete(
@@ -9994,6 +10079,10 @@ async fn finish_awaits_content(
     events: &[RunEvent],
     (gap, step, check, head): (&common::content_gap::Gap, &str, &str, &str),
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if super::pr_care::let_go(state, run_id, super::pr_care::End::red(&[], "")).await {
+        mark_events_processed(state, run_id, events).await;
+        return Ok(());
+    }
     let team_id = &ticket_msg.team_id;
     super::record_ci_outcome(
         state,
@@ -10121,6 +10210,10 @@ async fn finish_reach(
         bool,
     ),
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if super::pr_care::let_go(state, run_id, super::pr_care::End::red(&[], "")).await {
+        mark_events_processed(state, run_id, events).await;
+        return Ok(());
+    }
     use common::red_reach::Reach;
     let team_id = &ticket_msg.team_id;
     let why = match reach {
@@ -10223,6 +10316,10 @@ async fn finish_unrelated(
     events: &[RunEvent],
     mut s: common::ci_unrelated::Standing,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if super::pr_care::let_go(state, run_id, super::pr_care::End::red(&[], "")).await {
+        mark_events_processed(state, run_id, events).await;
+        return Ok(());
+    }
     let team_id = &ticket_msg.team_id;
     if s.fix.is_empty() {
         if let Some(test) = s.tests.first().cloned() {
@@ -10296,6 +10393,11 @@ async fn hand_off_red_ci(
     tried: &[String],
     needed: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let end = super::pr_care::End::red(tried, needed);
+    if super::pr_care::let_go(state, &msg.run_id, end).await {
+        mark_events_processed(state, &msg.run_id, events).await;
+        return Ok(());
+    }
     // A dependency fix run's newest set of bumps comes out first, deferred
     // with why, and CI decides again. Nothing else ever comes out: a ticket
     // run's branch keeps its work, and the pull request says exactly what
@@ -10653,6 +10755,9 @@ async fn finish_red_on_base(
     usage: &TokenUsage,
     duration: u64,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if super::pr_care::let_go(state, run_id, super::pr_care::End::Done).await {
+        return Ok(());
+    }
     let team_id = &ticket_msg.team_id;
     super::record_ci_outcome(
         state,
@@ -10713,6 +10818,9 @@ async fn stop_red(
     usage: &TokenUsage,
     duration: u64,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if super::pr_care::let_go(state, run_id, super::pr_care::End::red(tried, context)).await {
+        return Ok(());
+    }
     let red = red_ci_now(
         state,
         &ticket_msg.team_id,
@@ -11151,6 +11259,9 @@ async fn wait_for_review(
     usage: &TokenUsage,
     duration: u64,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if super::pr_care::let_go(state, run_id, super::pr_care::End::Stopped(reason)).await {
+        return Ok(());
+    }
     // Handing the run to a person is the stop judge's call: a named blocker
     // for the person, or the draft carries the assumption it went on.
     let mut judge_usage = TokenUsage::default();
@@ -11184,6 +11295,9 @@ async fn wait_on_person(
     duration: u64,
     judged: &super::stop_judge::Judged,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if super::pr_care::let_go(state, run_id, super::pr_care::End::Stopped(reason)).await {
+        return Ok(());
+    }
     // The supervisor's rule: only a need on the human-only list waits on a
     // person. Everything else the run finishes: its pull request carries
     // what is left, named, and the run is completed (its own review's
@@ -11568,6 +11682,9 @@ async fn complete_run_with_status(
     usage: &TokenUsage,
     duration: u64,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if super::pr_care::let_go(state, run_id, super::pr_care::End::Done).await {
+        return Ok(());
+    }
     debug_assert_ne!(status, "needs_input", "use wait_for_review");
     // A run never completes on a description built for another head: it is
     // rebuilt for the head first, and when that cannot be done this step
@@ -11864,6 +11981,9 @@ async fn end_run(
     judged: Option<&super::stop_judge::Judged>,
     hand_back: Option<&super::supervisor::HandBack>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if super::pr_care::let_go(state, run_id, super::pr_care::End::Done).await {
+        return Ok(());
+    }
     let now = chrono::Utc::now().to_rfc3339();
     // The round's tokens first, in their own write: an ending that is
     // refused (a person ended the run meanwhile, its plan still owes a
@@ -13711,6 +13831,9 @@ async fn set_run_complete(
     run_id: &str,
     created_at: Option<chrono::DateTime<chrono::Utc>>,
 ) {
+    if super::pr_care::let_go(state, run_id, super::pr_care::End::Done).await {
+        return;
+    }
     let now = chrono::Utc::now();
     let duration = created_at
         .map(|t| now.signed_duration_since(t).num_seconds().max(0) as u64)

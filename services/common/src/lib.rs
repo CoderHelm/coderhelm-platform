@@ -327,6 +327,7 @@ pub mod plan_view;
 /// Every body CoderHelm sends GitHub fits GitHub's limit.
 pub mod pr_body;
 pub mod pr_body_fit;
+pub mod pr_care;
 pub mod pr_ci;
 /// A description checked against the recorded facts, sentence by sentence.
 pub mod pr_claims;

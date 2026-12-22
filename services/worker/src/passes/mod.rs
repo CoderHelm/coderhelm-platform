@@ -1565,6 +1565,7 @@ pub mod plan_sync;
 /// Plugin runs, publishing, source sync and results.
 pub mod plugins;
 mod pr;
+pub mod pr_care;
 mod pr_holder;
 pub mod pr_notify;
 pub mod pr_outcomes;
@@ -13988,7 +13989,12 @@ pub async fn load_team_instructions(
 ) -> String {
     let global = load_content(state, team_id, "INSTRUCTIONS#GLOBAL").await;
     let repo = load_content(state, team_id, &format!("INSTRUCTIONS#REPO#{owner}/{name}")).await;
-    join_team_instructions(&global, &repo)
+    let team = join_team_instructions(&global, &repo);
+    // A round on a person's pull request is told what it may not do there.
+    match crate::clients::kept::current() {
+        Some(k) => join_team_instructions(&team, &k.rules),
+        None => team,
+    }
 }
 
 fn join_team_instructions(global: &str, repo: &str) -> String {

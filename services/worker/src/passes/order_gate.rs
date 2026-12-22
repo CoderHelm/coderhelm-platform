@@ -180,7 +180,7 @@ async fn run_ticket_of_pr(
             .table_name(&state.config.runs_table_name)
             .index_name("repo-index")
             .key_condition_expression("team_repo = :tr")
-            .filter_expression("pr_number = :pn")
+            .filter_expression(format!("pr_number = :pn AND {}", common::pr_care::NOT_KEPT))
             .expression_attribute_values(":tr", A::S(format!("{team_id}#{repo}")))
             .expression_attribute_values(":pn", A::N(number.to_string()))
             .scan_index_forward(false)
