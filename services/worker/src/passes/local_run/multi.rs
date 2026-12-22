@@ -331,6 +331,7 @@ async fn offer(
         my_db: None,
         plan_prompt: None,
         parts: made,
+        recheck: None,
     };
     super::brain::fill(
         state,

@@ -157,6 +157,7 @@ mod tests {
             brain: Default::default(),
             my_db: None,
             plan_prompt: None,
+            recheck: None,
             parts: vec![RepoPart {
                 repo: "larkspur/payments".into(),
                 base_branch: "main".into(),

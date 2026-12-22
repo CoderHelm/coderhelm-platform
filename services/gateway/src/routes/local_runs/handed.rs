@@ -213,6 +213,7 @@ pub async fn handed(
             diff_hash: req.diff_hash.clone(),
             commits: req.commits.clone(),
             repo: String::new(),
+            recheck: None,
         };
         // The person's own changes: every file they touched is in scope.
         let scope: Vec<String> = changed.iter().cloned().collect();

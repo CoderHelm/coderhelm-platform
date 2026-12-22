@@ -799,6 +799,7 @@ impl World {
             my_db: None,
             plan_prompt: None,
             parts: Vec::new(),
+            recheck: None,
         };
         t.put_blob(&Tables::blob_key(TEAM, &self.run_id, 1, "brief"), &brief)
             .await
@@ -4075,6 +4076,7 @@ impl World {
                 repos: vec![REPO.into()],
             }),
             parts: Vec::new(),
+            recheck: None,
         };
         t.put_blob(
             &Tables::blob_key(TEAM, &self.run_id, PLAN_ROUND, "brief"),

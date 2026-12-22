@@ -454,6 +454,7 @@ mod tests {
             diff_hash: upload::diff_hash(&commits),
             commits,
             repo: String::new(),
+            recheck: None,
         }
     }
 
