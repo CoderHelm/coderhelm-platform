@@ -223,22 +223,34 @@ pub async fn recover(
             Recovered::NeedsYou(n)
         }
         Next::Park => {
-            store.note(&rr::own_problem_line(c)).await;
+            // The problem itself was said when it was first met.
+            let line = if ledger.repeats(&c.signature, at.mark) > 0 {
+                format!("The same problem again. {}", rr::OWN_PROBLEM_NEXT)
+            } else {
+                rr::own_problem_line(c)
+            };
+            store.note(&line).await;
             Recovered::Park
         }
         Next::Retry { delay_secs } => {
+            let again = ledger.repeats(&c.signature, at.mark) > 0;
             ledger.record(c, "retry", at.mark, at.now);
             store.save_ledger(&ledger).await;
             let delay_secs = delay_secs.max(at.not_before_secs);
+            // Each problem is said once; a repeat only says it is one.
+            let what = if again {
+                "The same problem again."
+            } else {
+                &c.plain
+            };
             let note = format!(
-                "{} Trying the same pass again from its checkpoint in {delay_secs} seconds.",
-                c.plain
+                "{what} Trying the same pass again from its checkpoint in {delay_secs} seconds."
             );
             store.note(&note).await;
             Recovered::Resume {
                 delay_secs,
                 base: None,
-                note,
+                note: "Trying the same pass again".into(),
             }
         }
         Next::Repair { repair, strategy } => {
@@ -1080,6 +1092,7 @@ async fn heal_one(
     let mut ledger = Ledger::from_json(item_s(item, FIELD_LEDGER));
     let before = ledger.to_json();
     ledger.mark_healed(version);
+    ledger.one_more_try();
     // The claim: one conditional write, so two sweeps never both resume it.
     let claimed = state
         .dynamo

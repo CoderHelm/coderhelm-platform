@@ -104,12 +104,6 @@ pub(crate) async fn run(state: &WorkerState, m: TickMessage) -> Result<(), BoxEr
     let Some(rec) = t.run_local(&m.team_id, &m.run_id).await? else {
         return Ok(());
     };
-    // A person cancelled or closed it: nothing takes it further, wherever
-    // its machine is, and its waiting round goes.
-    if common::run_status::ended_by_person(&rec.status) {
-        t.delete_work(&m.team_id, &rec.person, &m.run_id).await?;
-        return Ok(());
-    }
     match &m.tick {
         Tick::ToCloud { reason } => {
             if rec.executor == Executor::Local {

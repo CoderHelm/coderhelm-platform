@@ -20,10 +20,17 @@
 //!   kept as unprobed in the round's evidence, which the pull request
 //!   lists: never a dead end, never silent.
 //! - **A write that only reformats is not made, and a write's formatting
-//!   hunks are put back** ([`LiveGuard::shape`]). Where the repository's CI
-//!   checks that file's formatting, only the formatter's hunks next to the
-//!   change's own lines stay: a formatter runs on the lines the change
-//!   touches, never on the whole file.
+//!   hunks are put back** ([`LiveGuard::shape`]), where nothing checks the
+//!   file's formatting. Where the repository's CI checks it, CI checks the
+//!   whole file: the formatter's output of a file the change is in stays
+//!   whole.
+//! - **A guard never blocks the change that turns a red check green**
+//!   ([`LiveGuard::for_round`]). In a round that fixes a failing check, a
+//!   file the change is in, or one the round's instructions name, is
+//!   written as the formatter leaves it whatever this guard knows of CI:
+//!   what CI runs is read from its files and can be read wrong; the red
+//!   check can't. What a round was still refused is kept
+//!   ([`LiveGuard::refused`]), so its ending says the guard stopped it.
 
 use std::sync::Mutex;
 
@@ -61,7 +68,19 @@ pub struct LiveGuard {
     unprobed: Mutex<Vec<Kept>>,
     /// Formatting hunks put back: path, how many.
     dropped: Mutex<Vec<(String, usize)>>,
+    /// What a round that fixes a failing check was told. `None` in every
+    /// other round.
+    fixing: Option<String>,
+    /// Writes refused and not made since: path, why.
+    refused: Mutex<Vec<(String, String)>>,
+    /// Times a write waited for a probe, by path.
+    waited: Mutex<std::collections::HashMap<String, u32>>,
 }
+
+/// Times a write is refused until its page is probed. After them it goes
+/// ahead, its selectors kept as unprobed: a round that can't or won't probe
+/// is never held for good.
+const MAX_PROBE_WAITS: u32 = 2;
 
 /// Whether a path is end-to-end test code.
 pub fn is_e2e(path: &str) -> bool {
@@ -89,60 +108,71 @@ impl LiveGuard {
         }
     }
 
+    /// The guard of a round that fixes a failing check (`fixes`), told
+    /// `said`: a file the change is in, or one `said` names, may be
+    /// formatted.
+    pub fn for_round(mut self, fixes: bool, said: &str) -> Self {
+        self.fixing = fixes.then(|| said.to_string());
+        self
+    }
+
+    /// The writes this round was refused and never made since.
+    pub fn refused(&self) -> Vec<super::write_guard::Refusal> {
+        self.refused
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(path, why)| super::write_guard::Refusal {
+                path: path.clone(),
+                why: why.clone(),
+            })
+            .collect()
+    }
+
+    /// Keeps a refused write, or clears it once the path is written.
+    pub fn settle<T>(&self, path: &str, said: &Result<T, String>) {
+        let mut refused = self.refused.lock().unwrap();
+        refused.retain(|(p, _)| p != path);
+        if let Err(why) = said {
+            let why = why.trim_start_matches("Not written:").trim();
+            refused.push((path.to_string(), common::truncate_str(why, 200).to_string()));
+        }
+    }
+
     /// The text a write of `path` makes, from `old` (the branch's) to
     /// `new`. `base` is the file on the base branch (`None`: unread, or a
     /// file the change adds); the change already changes the file when it
     /// differs from `old`.
     ///
-    /// A formatter runs only on the lines the change touches: where CI
-    /// checks the file's formatting, the formatter's hunks within
-    /// [`diff_shape::NEAR_LINES`] of the change's own lines ride along and
-    /// every hunk away from them that only reformats is put back; where it
-    /// doesn't, every formatting hunk is put back. One rule with the
-    /// reviewer's (`diff_shape::about_formatting`): formatting is never the
-    /// change.
+    /// Where CI checks the file's formatting, or the round fixes a failing
+    /// check, a file the change is in (or the round's instructions name) is
+    /// written whole, formatting and all: CI reads the whole file, and
+    /// hunks put back once left wrong indentation that CI then failed.
+    /// Everywhere else formatting is never the change
+    /// (`diff_shape::about_formatting`): a write that only reformats is
+    /// refused and formatting hunks are put back.
     pub fn shape(&self, path: &str, base: Option<&str>, old: &str, new: &str) -> Shaped {
         if old == new {
             return Shaped::Write(new.to_string(), 0);
         }
         let touched = base.is_none_or(|b| b != old);
         let ci = diff_shape::ci_formats(&self.ci_formats, path);
-        // The change's own lines in `new`: every line when the base is
-        // unknown.
-        let near = || match base {
-            Some(b) => diff_shape::changed_lines(path, b, new),
-            None => std::iter::once(0..usize::MAX).collect(),
-        };
-        if diff_shape::format_only(path, old, new) {
-            if touched && ci {
-                // CI checks this file's formatting and the change is in it:
-                // the formatter's lines next to the change are the change's
-                // to carry, and only those.
-                let (kept, n) = diff_shape::drop_format_hunks_away(path, old, new, &near());
-                if kept == old {
-                    return Shaped::Refused(format!(
-                        "Not written: this write only reformats lines of `{path}` the change doesn't touch. Run the formatter only on the lines you changed, never on the whole file."
-                    ));
-                }
-                if n > 0 {
-                    self.dropped.lock().unwrap().push((path.to_string(), n));
-                }
-                return Shaped::Write(kept, n);
-            }
+        let named = self.fixing.as_deref().is_some_and(|s| s.contains(path));
+        let format_only = diff_shape::format_only(path, old, new);
+        if named || ((ci || self.fixing.is_some()) && (touched || !format_only)) {
+            return Shaped::Write(new.to_string(), 0);
+        }
+        if format_only {
             return Shaped::Refused(format!(
                 "Not written: this write only reformats `{path}` (whitespace, wrapping, quotes, trailing commas). {} Keep the file as it is and change only the lines the fix needs.",
                 if ci {
                     "The change doesn't otherwise touch it, so CI's format check already passes on it."
                 } else {
-                    "The repository's CI doesn't check its formatting, so a reformat is churn a reviewer has to read past."
+                    "CoderHelm found no format check for it in the repository's CI, so a reformat is churn a reviewer has to read past."
                 }
             ));
         }
-        let (kept, n) = if ci {
-            diff_shape::drop_format_hunks_away(path, old, new, &near())
-        } else {
-            diff_shape::drop_format_hunks(path, old, new)
-        };
+        let (kept, n) = diff_shape::drop_format_hunks(path, old, new);
         if n > 0 {
             self.dropped.lock().unwrap().push((path.to_string(), n));
         }
@@ -190,6 +220,7 @@ impl LiveGuard {
             &self.own,
         );
         let mut refuse = Vec::new();
+        let waited = self.waited.lock().unwrap().get(path).copied().unwrap_or(0);
         for g in gaps {
             let failed = self
                 .failed
@@ -197,7 +228,12 @@ impl LiveGuard {
                 .unwrap()
                 .iter()
                 .find(|(h, _)| g.origin == probe::FRAMED || h.eq_ignore_ascii_case(&g.origin))
-                .map(|(_, why)| why.clone());
+                .map(|(_, why)| why.clone())
+                .or_else(|| {
+                    (waited >= MAX_PROBE_WAITS).then(|| {
+                        format!("none was run after {MAX_PROBE_WAITS} writes waited for one")
+                    })
+                });
             match failed {
                 Some(why) => {
                     let mut u = self.unprobed.lock().unwrap();
@@ -210,6 +246,12 @@ impl LiveGuard {
         if refuse.is_empty() {
             return Ok(());
         }
+        *self
+            .waited
+            .lock()
+            .unwrap()
+            .entry(path.to_string())
+            .or_insert(0) += 1;
         Err(format!(
             "Not written: {} Then write again: the probe's record is committed for you and this write goes through once every test id it uses (added or kept) is one the probe saw.",
             refuse
@@ -279,13 +321,20 @@ pub async fn commit_record(
         .map_err(|e| e.to_string())
 }
 
-/// The CI formatter commands among a round's CI steps.
-pub fn format_cmds(steps: &[super::checks::Step]) -> Vec<String> {
-    steps
+/// The CI formatter commands among a repository's CI commands, each where
+/// CI runs it. `extra`: format steps the sandbox adds.
+pub fn format_cmds(ci: &[super::checks::CiCommand], extra: &[super::checks::Step]) -> Vec<String> {
+    use super::checks::CheckKind;
+    let own = ci
         .iter()
-        .filter(|s| s.kinds.contains(&super::checks::CheckKind::Format))
-        .map(|s| s.cmd.clone())
-        .collect()
+        // `biome check` and `biome ci` check formatting with the lint.
+        .filter(|c| c.kind == CheckKind::Format || c.cmd.contains("biome c"))
+        .map(|c| super::checks::placed(c).unwrap_or_else(|| c.cmd.clone()));
+    let extra = extra
+        .iter()
+        .filter(|s| s.kinds == [CheckKind::Format] && s.cmd == super::terraform::FMT_CHECK)
+        .map(|s| s.cmd.clone());
+    own.chain(extra).collect()
 }
 
 // ── After the build: what the pull request says and what goes back ─────────
@@ -729,6 +778,10 @@ mod tests {
         assert_eq!(
             ci.shape("web/a.ts", None, old, reformat),
             Shaped::Write(reformat.into(), 0)
+        );
+        assert_eq!(
+            ci.shape("web/a.ts", Some(old), old, mixed),
+            Shaped::Write(mixed.into(), 0)
         );
         assert!(matches!(
             ci.shape("web/a.ts", Some(old), old, reformat),

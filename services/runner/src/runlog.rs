@@ -225,10 +225,7 @@ pub fn summary_line(s: &Summary) -> Option<String> {
             if used.files.is_empty() {
                 String::new()
             } else {
-                match used.files.len() {
-                    1 => "; 1 local file brought along".to_string(),
-                    n => format!("; {n} local files brought along"),
-                }
+                format!("; {} local file(s) brought along", used.files.len())
             }
         ),
         Summary::ToolRunning { .. } | Summary::Usage { .. } => return None,

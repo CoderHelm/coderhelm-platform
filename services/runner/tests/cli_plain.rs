@@ -101,14 +101,14 @@ fn watch_without_a_terminal_prints_lines_and_no_keys() {
     let _ = child.kill();
     let o = child.wait_with_output().unwrap();
     let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("Running now"), "{out}");
     assert!(
-        out.contains("Nothing is running. A ticket shows up here as soon as it starts."),
+        out.contains("Nothing. A ticket shows up here as soon as it starts."),
         "{out}"
     );
     // Plain lines: no screen clearing, no key line, nothing picked.
     assert!(!out.contains('\u{1b}'), "{out:?}");
-    assert!(!out.contains("look inside"), "{out}");
-    // Each line once: nothing repeats while nothing changes.
-    assert_eq!(out.matches("Nothing is running").count(), 1, "{out}");
+    assert!(!out.contains("Enter follows it live"), "{out}");
+    assert!(!out.lines().any(|l| l.starts_with("> ")), "{out}");
     let _ = std::fs::remove_dir_all(&h);
 }

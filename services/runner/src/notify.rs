@@ -554,46 +554,6 @@ pub fn open(link: &str) {
         .status();
 }
 
-/// Puts `text` on the clipboard; false when nothing here can. Over SSH the
-/// person's own terminal is asked (OSC 52): this machine's clipboard isn't
-/// the one in front of them.
-pub fn copy(text: &str) -> bool {
-    use std::io::Write;
-    if std::env::var_os("SSH_CONNECTION").is_some() {
-        use base64::Engine;
-        let b = base64::engine::general_purpose::STANDARD.encode(text);
-        let mut o = std::io::stdout();
-        return write!(o, "\x1b]52;c;{b}\x07")
-            .and_then(|_| o.flush())
-            .is_ok();
-    }
-    let tools: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
-        &[("/usr/bin/pbcopy", &[])]
-    } else {
-        &[
-            ("wl-copy", &[]),
-            ("xclip", &["-selection", "clipboard"]),
-            ("xsel", &["--clipboard", "--input"]),
-        ]
-    };
-    tools.iter().any(|(bin, args)| {
-        let Ok(mut c) = Command::new(bin)
-            .args(*args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            return false;
-        };
-        let wrote = c
-            .stdin
-            .take()
-            .is_some_and(|mut i| i.write_all(text.as_bytes()).is_ok());
-        c.wait().is_ok_and(|s| s.success()) && wrote
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

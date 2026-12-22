@@ -41,9 +41,8 @@ Settings
 Runs
   coderhelm runs [--json] [--here]   what runs here, what waits for your yes, and your team's runs
   coderhelm say <run> \"...\"   tell a run what to do differently; it reads it at its next step
-  coderhelm attach [run]        look inside a run: its plan, its live log, and a word to it (q leaves; the run goes on)
+  coderhelm attach [run]        follow a run live and talk to it (Ctrl-C leaves; the run goes on)
   coderhelm retry <run> [--here|--cloud] [--json]   try a run again that failed or was cancelled
-  coderhelm cancel <run> [--yes] [--json]   end a run; it says first what that does
   coderhelm start <ticket>      say yes to a ticket waiting to start here
   coderhelm asks                what runs are asking you to allow
   coderhelm allow <ask> once|always|deny   answer one
@@ -52,7 +51,7 @@ Runs
   coderhelm giveback <ticket>   give it back: your changes go back and CoderHelm goes on
   coderhelm move <ticket> [--to here|mine|cloud|<machine>]   move a run before its coding starts
   coderhelm logs <ticket> [-f] [--full]   one run's log (followed while it runs)
-  coderhelm                     every run of yours, live, on one screen; ? lists the keys (coderhelm watch too)
+  coderhelm watch               every run here, live; keys follow, tell, take over, start, move
   coderhelm logs                the runner's own log
 
 Help
@@ -386,10 +385,13 @@ pub fn setup(args: &[String]) -> i32 {
             return 1;
         }
     };
-    show::say(&step(&format!(
-        "Connect this machine to CoderHelm ({})",
-        cfg.server()
-    )));
+    println!(
+        "{}",
+        step(&format!(
+            "Connect this machine to CoderHelm ({})",
+            cfg.server()
+        ))
+    );
     // A keychain that can't be read isn't "no sign-in": connecting again
     // would make a second machine.
     let signed_in = match keystore::try_get(keystore::REFRESH) {
@@ -409,7 +411,7 @@ pub fn setup(args: &[String]) -> i32 {
     } else {
         println!("Connected as {} ({}).", cfg.person_name, cfg.team_name);
     }
-    show::say(&step("Claude Code for runs"));
+    println!("{}", step("Claude Code for runs"));
     if let Err(e) = claude_setup(interactive) {
         eprintln!("{e}");
         return 1;
@@ -419,7 +421,7 @@ pub fn setup(args: &[String]) -> i32 {
     // ticked, and every choice with its default. Enter (or --yes, or no
     // terminal) takes them; saved to the person's record, the one Your
     // machine shows.
-    show::say(&step("What runs here"));
+    println!("{}", step("What runs here"));
     let picture = preflight::check(&TeamState::default(), &[]);
     let hello = PollRequest {
         protocol: PROTOCOL,
@@ -456,7 +458,7 @@ pub fn setup(args: &[String]) -> i32 {
         .as_ref()
         .map(|d| d.choices.repos.clone())
         .unwrap_or_else(|| cfg.repos.clone());
-    show::say(&step("Checks on this machine"));
+    println!("{}", step("Checks on this machine"));
     let mut tools = preflight::toolchain();
     // A tool that gave no answer isn't "needs": it is said below.
     tools.extend(
@@ -475,7 +477,7 @@ pub fn setup(args: &[String]) -> i32 {
         .collect();
     let p = preflight::check(&TeamState::default(), &repos);
     for l in show::check_lines(&p, &repo_needs) {
-        show::say(&l);
+        println!("{l}");
     }
     for l in crate::unknown::lines(&p.unchecked) {
         println!("Couldn't check: {l}");
@@ -485,7 +487,7 @@ pub fn setup(args: &[String]) -> i32 {
     let bin = service_bin();
     let since = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let service = std::env::var("CODERHELM_NO_UNIT").is_err();
-    show::say(&step("The background service"));
+    println!("{}", step("The background service"));
     let mut report = None;
     if service {
         for l in show::service_lines(preflight::os()) {
@@ -531,7 +533,7 @@ pub fn setup(args: &[String]) -> i32 {
         Vec::new()
     };
     if !folders.is_empty() {
-        show::say(&step("Folder access"));
+        println!("{}", step("Folder access"));
         folder_access_now(&folders, service);
     }
 
@@ -541,7 +543,7 @@ pub fn setup(args: &[String]) -> i32 {
         .as_ref()
         .is_none_or(|d| d.choices.notifications && !d.asked_os);
     if notify && std::env::var("CODERHELM_NOTIFY").as_deref() != Ok("off") {
-        show::say(&step("Notifications"));
+        println!("{}", step("Notifications"));
         if matches!(crate::notify::tool(), crate::notify::Tool::Helper(_)) {
             // macOS's own prompt, asked from this terminal while the
             // person looks, and its answer read back.
@@ -551,7 +553,7 @@ pub fn setup(args: &[String]) -> i32 {
             println!("{}", crate::notify::first_run());
         }
     }
-    show::say(&step("Summary"));
+    println!("{}", step("Summary"));
     if let Some(d) = &done {
         print!(
             "{}",
@@ -708,39 +710,33 @@ pub fn status() -> i32 {
             None
         }
     };
-    // Collected first: a terminal gets them in the runner's look, anything
-    // else as plain lines.
-    let mut out: Vec<String> = Vec::new();
-    macro_rules! say {
-        ($($t:tt)*) => { out.push(format!($($t)*)) };
-    }
     // The first line is the same answer Your machine gives, in its words.
     let v = crate::follow::machine_verdict(s.as_ref(), chrono::Utc::now().timestamp());
-    say!("{}", v.headline);
+    println!("{}", v.headline);
     if let Some(f) = fix_words(&v) {
-        say!("{f}");
+        println!("{f}");
     }
     if s.as_ref().is_some_and(|s| s.starting) {
-        say!("The CoderHelm service just started; this is its last report until its first checks finish, within a minute or two.");
+        println!("The CoderHelm service just started; this is its last report until its first checks finish, within a minute or two.");
     }
     // A report that is old, or whose time doesn't read, is said as such.
     let said = state_words(s.as_ref());
     if said != state_now(s.as_ref()) {
-        say!("{said}");
+        println!("{said}");
     }
-    say!("Machine: {} · {}", cfg.machine_name, cfg.team_name);
+    println!("Machine: {} · {}", cfg.machine_name, cfg.team_name);
     if let Some(bin) = claude::bin() {
         match claude::try_auth_status(&bin, Some(&home::claude_dir())) {
-            Ok(a) if a.signed_in => say!("Claude: runs use {}", plan_words(&a)),
-            Ok(_) => say!("Claude: signed out for runs. Run: coderhelm claude-login"),
-            Err(why) => say!(
+            Ok(a) if a.signed_in => println!("Claude: runs use {}", plan_words(&a)),
+            Ok(_) => println!("Claude: signed out for runs. Run: coderhelm claude-login"),
+            Err(why) => println!(
                 "Claude: couldn't check the sign-in for runs ({why}). Try again, or run: claude auth status"
             ),
         }
     }
     if let Some(s) = &s {
         for l in crate::unknown::lines(&s.unchecked) {
-            say!("Couldn't check: {l}");
+            println!("Couldn't check: {l}");
         }
     }
     if let Some(s) = s {
@@ -750,7 +746,7 @@ pub fn status() -> i32 {
             } else {
                 format!(" · plan task {}", r.task)
             };
-            say!("Now: {}{} · {} minutes", r.ticket_key, task, r.minutes);
+            println!("Now: {}{} · {} minutes", r.ticket_key, task, r.minutes);
         }
         if !s.repos.is_empty() {
             let parts: Vec<String> = s
@@ -765,25 +761,12 @@ pub fn status() -> i32 {
                     }
                 })
                 .collect();
-            say!("Repos: {}", parts.join(", "));
+            println!("Repos: {}", parts.join(", "));
         }
     }
-    say!("Runs: coderhelm runs · a run's log: coderhelm logs <ticket> · live: coderhelm watch");
+    println!("Runs: coderhelm runs · a run's log: coderhelm logs <ticket> · live: coderhelm watch");
     for l in &fixed {
-        say!("{l}");
-    }
-    let p = crate::style::Paint::stdout();
-    if p.attrs {
-        let (tone, _, _) = crate::view::machine_state(
-            daemon::read_status().as_ref(),
-            chrono::Utc::now().timestamp(),
-        );
-        let page = crate::view::status_page(tone, &out, crate::style::columns(100), &p);
-        crate::style::print(&page, &p);
-    } else {
-        for l in &out {
-            println!("{l}");
-        }
+        println!("{l}");
     }
     0
 }
@@ -818,35 +801,14 @@ pub fn start(args: &[String]) -> i32 {
             return ok;
         }
     }
-    println!("{}", say_yes(t));
+    let dir = home::state_dir().join("start");
+    let _ = home::private_dir(&dir);
+    let _ = home::write_private(&dir.join(crate::notify::key(t)), b"yes");
+    println!(
+        "Starting {} here when CoderHelm offers it again.",
+        crate::notify::key(t)
+    );
     0
-}
-
-fn yes_file(ticket: &str) -> std::path::PathBuf {
-    home::state_dir()
-        .join("start")
-        .join(crate::notify::key(ticket))
-}
-
-/// The person's yes to a ticket that waits to start here; answers what
-/// happens next.
-pub fn say_yes(ticket: &str) -> String {
-    let f = yes_file(ticket);
-    if let Some(dir) = f.parent() {
-        let _ = home::private_dir(dir);
-    }
-    match home::write_private(&f, b"yes") {
-        Ok(()) => format!(
-            "Starting {} here when CoderHelm offers it again.",
-            crate::notify::key(ticket)
-        ),
-        Err(e) => format!("The yes couldn't be kept on this machine: {e}"),
-    }
-}
-
-/// Whether the person said yes to it and it hasn't started yet.
-pub fn yes_given(ticket: &str) -> bool {
-    yes_file(ticket).exists()
 }
 
 pub fn logs() -> i32 {

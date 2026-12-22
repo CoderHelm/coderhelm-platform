@@ -33,8 +33,6 @@ pub enum Key {
     Right,
     Home,
     End,
-    PageUp,
-    PageDown,
     Enter,
     Space,
     Tab,
@@ -199,9 +197,33 @@ pub struct Ui<'a> {
     drawn: usize,
 }
 
-/// `text` in lines of at most `w` columns, broken between words.
+/// `text` in lines of at most `w` characters, broken between words.
 pub fn wrap(text: &str, w: usize) -> Vec<String> {
-    crate::style::wrap(text, w)
+    let mut out = Vec::new();
+    for para in text.lines() {
+        let mut line = String::new();
+        for word in para.split(' ') {
+            if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > w {
+                out.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// Cut `s` to `w` columns (characters), with an ellipsis.
+pub fn fit(s: &str, w: usize) -> String {
+    if s.chars().count() <= w {
+        return s.to_string();
+    }
+    let mut t: String = s.chars().take(w.saturating_sub(1)).collect();
+    t.push('~');
+    t
 }
 
 impl<'a> Ui<'a> {
@@ -224,16 +246,8 @@ impl<'a> Ui<'a> {
 
     /// A line under the bar, cut to the width.
     fn row(&self, text: &str) -> String {
-        format!("{}  {}", self.look.bar(), self.fit(text))
-    }
-
-    /// `text` cut at a word to what fits under the bar.
-    fn fit(&self, text: &str) -> String {
-        let p = crate::style::Paint {
-            unicode: self.look.unicode,
-            ..crate::style::Paint::PLAIN
-        };
-        crate::style::cut(text, self.look.width.saturating_sub(4), &p)
+        let w = self.look.width.saturating_sub(4);
+        format!("{}  {}", self.look.bar(), fit(text, w))
     }
 
     /// Lines under the bar, wrapped at the width (for notes).
@@ -340,7 +354,7 @@ impl<'a> Ui<'a> {
             format!(
                 "{}  {}",
                 self.look.paint("32", self.look.sym("◇", "o")),
-                self.fit(question)
+                fit(question, self.look.width.saturating_sub(4))
             ),
             self.row(&self.look.dim(answer)),
             self.look.bar(),
@@ -368,7 +382,7 @@ impl<'a> Ui<'a> {
                 format!(
                     "{}  {}",
                     self.look.paint("31", self.look.sym("■", "x")),
-                    self.fit(question)
+                    fit(question, self.look.width.saturating_sub(4))
                 ),
                 self.look.bar(),
             ];
@@ -384,7 +398,7 @@ impl<'a> Ui<'a> {
         let mut v = vec![format!(
             "{}  {}",
             self.look.paint("36", self.look.sym("◆", "*")),
-            self.fit(question)
+            fit(question, self.look.width.saturating_sub(4))
         )];
         if !help.is_empty() {
             for l in self.wrapped(help) {
@@ -600,7 +614,7 @@ impl<'a> Ui<'a> {
                 lines.push(format!(
                     "{}  {}",
                     self.look.paint("33", self.look.sym("▲", "!")),
-                    self.fit(&said)
+                    fit(&said, self.look.width.saturating_sub(4))
                 ));
             }
             lines.push(
@@ -750,7 +764,7 @@ impl<'a> Ui<'a> {
                 lines.push(format!(
                     "{}  {}",
                     self.look.paint("33", self.look.sym("▲", "!")),
-                    self.fit(&said)
+                    fit(&said, self.look.width.saturating_sub(4))
                 ));
             }
             lines.push(self.row(&self.look.dim("enter to accept, esc to leave")));
@@ -942,7 +956,7 @@ impl Tty {
     }
 }
 
-pub(crate) fn raw_of(saved: libc::termios) -> libc::termios {
+fn raw_of(saved: libc::termios) -> libc::termios {
     let mut raw = saved;
     raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN);
     raw.c_iflag &= !(libc::IXON | libc::ICRNL);
@@ -969,27 +983,17 @@ pub fn parse_key(first: u8, next: &mut dyn FnMut(bool) -> Option<u8>) -> Key {
                 Some(b'H') => Key::Home,
                 Some(b'F') => Key::End,
                 Some(d) if d.is_ascii_digit() => {
-                    // `ESC [ 1 ~`, or `ESC [ 1 ; 5 A` with a modifier: read
-                    // to the byte that ends it.
-                    let mut seq = vec![d];
-                    let last = loop {
+                    // `ESC [ 1 ~` and the like: read to the end.
+                    let mut last = d;
+                    while last != b'~' {
                         match next(false) {
-                            Some(b @ 0x40..=0x7e) => break b,
-                            Some(b) => seq.push(b),
-                            None => break 0,
+                            Some(b) => last = b,
+                            None => break,
                         }
-                    };
-                    match (seq.as_slice(), last) {
-                        (b"1" | b"7", b'~') => Key::Home,
-                        (b"4" | b"8", b'~') => Key::End,
-                        (b"5", b'~') => Key::PageUp,
-                        (b"6", b'~') => Key::PageDown,
-                        (_, b'A') => Key::Up,
-                        (_, b'B') => Key::Down,
-                        (_, b'C') => Key::Right,
-                        (_, b'D') => Key::Left,
-                        (_, b'H') => Key::Home,
-                        (_, b'F') => Key::End,
+                    }
+                    match d {
+                        b'1' | b'7' => Key::Home,
+                        b'4' | b'8' => Key::End,
                         _ => Key::Other,
                     }
                 }

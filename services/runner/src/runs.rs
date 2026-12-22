@@ -1,40 +1,22 @@
 //! The runs on this machine, for a person: `coderhelm runs` (what runs,
-//! what waits for them, what ran lately), `coderhelm logs <ticket|run>`
-//! (one run's own log, followed while it runs) and what `coderhelm watch`
-//! shows live.
+//! what waits for a yes, what ran lately), `coderhelm logs <ticket|run>`
+//! (one run's own log, followed while it runs) and `coderhelm watch` (all
+//! of it live).
 //!
-//! What this machine did is read from this machine: the daemon's status
-//! file (`daemon::read_status`), the run history it keeps
-//! (`state/runs.json`, the newest [`KEEP`] runs) and each run's log
-//! (`runlog`). How a run ended is CoderHelm's to say, because a round done
-//! here is one part of a run: the server's last answer for each run is kept
-//! in `state/run_answers.json` ([`Known`]), so the words are right from the
-//! first look and without a network.
+//! Everything here is read from this machine: the daemon's status file
+//! (`daemon::read_status`), the run history it keeps (`state/runs.json`,
+//! the newest [`KEEP`] runs) and each run's log (`runlog`). No network.
 
-use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use runner_api::run::RoundKind;
-use runner_api::steer::RunRow;
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::{read_status, Status};
-use crate::style::{self, Line, Paint, Tone};
 use crate::{home, runlog};
 
 /// How many runs the history keeps.
 pub const KEEP: usize = 30;
-
-/// A plan task, as the run page names it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Task {
-    pub id: String,
-    pub title: String,
-    #[serde(default)]
-    pub done: bool,
-}
 
 /// One run as this machine knows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,45 +29,22 @@ pub struct Entry {
     pub repo: String,
     #[serde(default)]
     pub round: u32,
-    /// What the round is for ([`RoundKind`]).
-    #[serde(default)]
-    pub kind: RoundKind,
-    /// `awaiting_start`, `running`, `setting up`, `asking`, `uploading`,
-    /// `done`, `failed`, `stopped` or `not_ready`.
+    /// `awaiting_start`, `running`, `uploading`, `done`, `failed`,
+    /// `stopped` or `not_ready`.
     pub state: String,
     #[serde(default)]
     pub tasks_done: u32,
     #[serde(default)]
     pub tasks_total: u32,
-    /// The plan's tasks, in order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub plan: Vec<Task>,
-    /// The plan task it works on (its id).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub task: String,
-    /// What it does now, or what it asks while the state is `asking`.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub action: String,
     #[serde(default)]
     pub started_at: String,
     #[serde(default)]
     pub ended_at: String,
-    /// Tokens of every round of the run on this machine.
     #[serde(default)]
     pub tokens: u64,
-    /// Of those, the ones earlier rounds used.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub tokens_before: u64,
-    /// Seconds earlier rounds worked here.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub secs_before: u64,
     /// How the round ended (`R-...`), when it did.
     #[serde(default)]
     pub code: String,
-}
-
-fn is_zero(n: &u64) -> bool {
-    *n == 0
 }
 
 fn path() -> std::path::PathBuf {
@@ -105,12 +64,8 @@ fn save(all: &[Entry]) {
     }
 }
 
-/// One change of the history at a time: each run has its own thread.
-static HISTORY: Mutex<()> = Mutex::new(());
-
 /// Records a run (newest first), replacing what was known of it.
 pub fn upsert(e: Entry) {
-    let _one = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = list();
     all.retain(|x| x.run_id != e.run_id);
     all.insert(0, e);
@@ -118,17 +73,12 @@ pub fn upsert(e: Entry) {
     save(&all);
 }
 
-/// Changes what is known of a run, if it is known. Nothing is written when
-/// nothing changed.
+/// Changes what is known of a run, if it is known.
 pub fn update(run_id: &str, f: impl FnOnce(&mut Entry)) {
-    let _one = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = list();
     if let Some(e) = all.iter_mut().find(|e| e.run_id == run_id) {
-        let was = e.clone();
         f(e);
-        if *e != was {
-            save(&all);
-        }
+        save(&all);
     }
 }
 
@@ -137,7 +87,7 @@ pub fn now() -> String {
 }
 
 /// What a summary means for a run's log and its row: a log line, a plan
-/// task that moved, the tokens so far.
+/// task done, the tokens so far.
 pub fn seen(run_id: &str, s: &runner_api::progress::Summary) {
     use runner_api::progress::{StepStatus, Summary};
     if let Some(t) = runlog::summary_line(s) {
@@ -145,111 +95,44 @@ pub fn seen(run_id: &str, s: &runner_api::progress::Summary) {
     }
     match s {
         Summary::PlanTask {
-            task_id, status, ..
-        } => update(run_id, |e| {
-            let done = *status == StepStatus::Done;
-            match e.plan.iter_mut().find(|t| t.id == *task_id) {
-                Some(t) => {
-                    t.done |= done;
-                    e.tasks_done = e.plan.iter().filter(|t| t.done).count() as u32;
-                }
-                None if done => e.tasks_done += 1,
-                None => {}
-            }
-            if *status == StepStatus::Started {
-                e.task.clone_from(task_id);
-            } else if done && e.task == *task_id {
-                e.task.clear();
-            }
-        }),
+            status: StepStatus::Done,
+            ..
+        } => update(run_id, |e| e.tasks_done += 1),
         Summary::Usage {
             input_tokens,
             output_tokens,
             ..
-        } => update(run_id, |e| {
-            e.tokens = e.tokens_before + input_tokens + output_tokens
-        }),
+        } => update(run_id, |e| e.tokens = input_tokens + output_tokens),
         _ => {}
-    }
-}
-
-/// How often what a run does now is written down.
-const LIVE_EVERY: Duration = Duration::from_secs(2);
-
-/// What the running round does now and its tokens so far, for the watch. A
-/// round changes both many times a second; this keeps the newest every
-/// [`LIVE_EVERY`].
-#[derive(Debug, Default)]
-pub struct Live {
-    written: Option<Instant>,
-    doing: String,
-    tokens: u64,
-}
-
-impl Live {
-    pub fn tell(&mut self, run_id: &str, doing: &str, tokens: u64) {
-        if self.doing == doing && self.tokens == tokens {
-            return;
-        }
-        if self.written.is_some_and(|t| t.elapsed() < LIVE_EVERY) {
-            return;
-        }
-        self.written = Some(Instant::now());
-        self.doing = doing.to_string();
-        self.tokens = tokens;
-        update(run_id, |e| {
-            if e.state != "asking" {
-                e.action = runlog::clean(doing);
-            }
-            e.tokens = e.tokens.max(e.tokens_before + tokens);
-        });
     }
 }
 
 /// A round starts on this machine.
 pub fn started(run_id: &str, b: &runner_api::run::Brief) {
-    let plan: Vec<Task> = b
-        .plan
-        .iter()
-        .chain(b.parts.iter().flat_map(|p| &p.plan))
-        .map(|t| Task {
-            id: t.id.clone(),
-            title: t.title.clone(),
-            done: t.done,
-        })
-        .collect();
-    let tasks = plan.len() as u32;
-    // What earlier rounds of the run used here stays counted.
-    let before = list()
-        .into_iter()
-        .find(|e| e.run_id == run_id && e.state != "awaiting_start")
-        .unwrap_or_default();
+    let tasks = b.plan.len() as u32;
     upsert(Entry {
         run_id: run_id.to_string(),
         ticket: b.ticket_key.clone(),
         title: b.ticket_title.clone(),
         repo: b.repo.clone(),
         round: b.round,
-        kind: b.kind,
         state: "running".into(),
-        tasks_done: plan.iter().filter(|t| t.done).count() as u32,
+        tasks_done: b.plan.iter().filter(|t| t.done).count() as u32,
         tasks_total: tasks,
-        plan,
         started_at: now(),
-        tokens: before.tokens,
-        tokens_before: before.tokens,
-        secs_before: before.secs_before + worked(&before.started_at, &before.ended_at),
         ..Default::default()
     });
-    runlog::write(run_id, "start", &{
-        let what = doing(b.kind).to_lowercase();
-        let n = match tasks {
-            0 => String::new(),
-            1 => ", 1 task".to_string(),
-            n => format!(", {n} tasks"),
-        };
-        format!("Round {} started on this machine: {what}{n}", b.round)
-    });
+    runlog::write(
+        run_id,
+        "start",
+        &format!(
+            "Round {} of {} started on this machine ({}), {} plan tasks",
+            b.round,
+            b.ticket_key,
+            format!("{:?}", b.kind).to_lowercase(),
+            tasks
+        ),
+    );
     runlog::rotate();
 }
 
@@ -267,39 +150,24 @@ pub fn end_state(outcome: runner_api::run::Outcome) -> &'static str {
 /// A round ended.
 pub fn ended(run_id: &str, outcome: runner_api::run::Outcome, code: &str) {
     let state = end_state(outcome);
-    let mut kind = RoundKind::default();
     update(run_id, |e| {
         e.state = state.into();
         e.code = code.into();
         e.ended_at = now();
-        e.action.clear();
-        e.task.clear();
-        kind = e.kind;
     });
-    let here = here_words(kind, state, code);
     runlog::write(
         run_id,
         "end",
-        &if code.is_empty() || state == "done" {
-            format!("The round ended: {}", here.words)
-        } else {
-            format!("The round ended: {} ({code})", here.words)
-        },
+        &format!("The round ended: {} ({code})", state_words(state)),
     );
 }
 
 /// An offer waits for the person's yes (they ask before each start).
 pub fn awaiting(o: &runner_api::poll::Offer) {
-    let known = list().into_iter().find(|e| e.run_id == o.run_id);
-    // This round is known already: it runs, or it ran.
-    if known
-        .as_ref()
-        .is_some_and(|e| e.round >= o.round && e.state != "awaiting_start")
+    if list()
+        .iter()
+        .any(|e| e.run_id == o.run_id && e.state != "awaiting_start")
     {
-        return;
-    }
-    let known = known.unwrap_or_default();
-    if known.state == "awaiting_start" && known.round == o.round {
         return;
     }
     upsert(Entry {
@@ -307,61 +175,10 @@ pub fn awaiting(o: &runner_api::poll::Offer) {
         ticket: o.ticket_key.clone(),
         repo: o.repo.clone(),
         round: o.round,
-        kind: o.round_kind,
         state: "awaiting_start".into(),
         started_at: now(),
-        ended_at: now(),
-        secs_before: known.secs_before + worked(&known.started_at, &known.ended_at),
-        title: known.title,
-        plan: known.plan,
-        tasks_done: known.tasks_done,
-        tasks_total: known.tasks_total,
-        tokens: known.tokens,
-        tokens_before: known.tokens,
         ..Default::default()
     });
-}
-
-// ── What CoderHelm says of them ────────────────────────────────────────
-
-/// The server's last word on each run, by run id.
-pub type Known = HashMap<String, RunRow>;
-
-fn known_path() -> std::path::PathBuf {
-    home::state_dir().join("run_answers.json")
-}
-
-pub fn known() -> Known {
-    std::fs::read(known_path())
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Vec<RunRow>>(&b).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| (r.run_id.clone(), r))
-        .collect()
-}
-
-/// Keeps new answers beside the old ones: of the runs this machine lists,
-/// and of the person's own runs elsewhere. `whole` when `answers` holds all
-/// of those, so one that is missing goes.
-pub fn learn(answers: &[RunRow], whole: bool) -> Known {
-    let mut all = known();
-    let before = all.clone();
-    let here: Vec<String> = list().into_iter().map(|e| e.run_id).collect();
-    all.retain(|id, r| here.contains(id) || (r.mine && !whole));
-    for r in answers {
-        if r.mine || here.contains(&r.run_id) {
-            all.insert(r.run_id.clone(), r.clone());
-        }
-    }
-    if all != before {
-        let mut v: Vec<&RunRow> = all.values().collect();
-        v.sort_by(|a, b| b.run_id.cmp(&a.run_id));
-        if let Ok(b) = serde_json::to_vec_pretty(&v) {
-            let _ = home::write_private(&known_path(), &b);
-        }
-    }
-    all
 }
 
 /// The dashboard's origin for an API server address: CoderHelm's cloud
@@ -385,43 +202,6 @@ pub fn link(server: &str, run_id: &str) -> String {
     format!("{}/runs/detail?id={id}", app_origin(server))
 }
 
-// ── Rows ───────────────────────────────────────────────────────────────
-
-/// Where a run belongs on the screen.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Group {
-    /// Waits until the person answers.
-    NeedsYou,
-    /// Working now.
-    Working,
-    #[default]
-    Recent,
-}
-
-/// A state or an ending in words.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Said {
-    pub tone: Tone,
-    pub words: String,
-    /// The same for a narrow terminal, when it is shorter.
-    pub short: String,
-}
-
-fn say(tone: Tone, words: impl Into<String>, short: impl Into<String>) -> Said {
-    let words = words.into();
-    let short: String = short.into();
-    Said {
-        tone,
-        short: if short.is_empty() {
-            words.clone()
-        } else {
-            short
-        },
-        words,
-    }
-}
-
 /// One row of `coderhelm runs`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Row {
@@ -430,516 +210,98 @@ pub struct Row {
     pub title: String,
     pub repo: String,
     pub state: String,
-    pub round: u32,
-    pub kind: RoundKind,
-    pub group: Group,
-    /// What happened, or what it does now, in words.
-    pub outcome: String,
-    #[serde(skip)]
-    pub said: Said,
-    /// What it does right now, or asks.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub action: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub plan: Vec<Task>,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub task: String,
     pub tasks_done: u32,
     pub tasks_total: u32,
     /// "3 of 7 tasks", or empty when the plan isn't known.
     pub progress: String,
-    /// The round's start, for a clock that ticks. Zero once it ended.
-    #[serde(skip)]
-    pub since: i64,
-    /// When it last did something here (a Unix time).
-    #[serde(skip)]
-    pub at: i64,
-    /// Every round on this machine, in seconds, up to when this was read.
-    pub seconds: u64,
     pub minutes: u64,
     pub tokens: u64,
     pub link: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub pr_url: String,
-    /// The status CoderHelm last gave for the run, empty when it hasn't.
-    pub status: String,
-    /// Where it works: `here`, `cloud`, or another machine's name.
-    pub place: String,
-    /// Whether it can still move to another place.
-    pub can_move: bool,
-    /// Whether this machine keeps a log of it.
-    pub logged: bool,
 }
 
-fn unix(at: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(at)
-        .ok()
+fn minutes_between(from: &str, to: &str, now: i64) -> u64 {
+    let start = chrono::DateTime::parse_from_rfc3339(from).map(|t| t.timestamp());
+    let end = chrono::DateTime::parse_from_rfc3339(to)
         .map(|t| t.timestamp())
-}
-
-fn worked(from: &str, to: &str) -> u64 {
-    match (unix(from), unix(to)) {
-        (Some(a), Some(b)) if b > a => (b - a) as u64,
+        .unwrap_or(now);
+    match start {
+        Ok(s) if end > s => ((end - s) / 60) as u64,
         _ => 0,
     }
 }
 
-/// What a round is for, as work going on.
-fn doing(kind: RoundKind) -> &'static str {
-    match kind {
-        RoundKind::Plan => "Planning",
-        RoundKind::Initial | RoundKind::Answer | RoundKind::Continue => "Coding",
-        RoundKind::ReviewFix => "Fixing what the review found",
-        RoundKind::HumanReview => "Answering the review",
-        RoundKind::CiFix => "Fixing the failing check",
-    }
-}
-
-/// A step of the run elsewhere, as work going on.
-pub fn step_words(step: &str) -> &'static str {
-    match step.trim().to_ascii_lowercase().as_str() {
-        s if s.starts_with("triage") || s.starts_with("plan") => "planning",
-        s if s.starts_with("implement") => "coding",
-        s if s.starts_with("test") => "testing",
-        s if s.starts_with("security") || s.starts_with("review") => "reviewing",
-        "pr" => "opening the pull request",
-        s if s.starts_with("feedback") => "answering the review",
-        s if s.starts_with("ci") => "fixing the failing check",
-        _ => "",
-    }
-}
-
-/// Why a round ended early, from its code.
-fn why(code: &str) -> &'static str {
-    match code {
-        "R-NO-CHANGES" => "nothing was changed",
-        "R-NO-PLAN" => "no plan came back",
-        "R-PLAN-NOT-SENT" | "R-UPLOAD-FAILED" => "the work couldn't be sent",
-        "R-PLAN-REFUSED" => "CoderHelm didn't take the plan",
-        "R-UPLOAD-REFUSED" => "CoderHelm didn't take the changes",
-        "R-SECRET-IN-CHANGE" => "a change held one of your local values",
-        "R-WORKTREE" => "the run's copy couldn't be made",
-        "R-CLONE-URL" | "R-CLONE-FAILED" => "the repository couldn't be fetched",
-        "R-DISK" | "R-DISK-LOW-MIDRUN" => "the disk is almost full",
-        "R-CLAUDE-MISSING" => "Claude Code isn't installed",
-        "R-CLAUDE-SIGNED-OUT" => "Claude is signed out",
-        "R-CLAUDE-CHANGED" => "Claude's sign-in changed",
-        "R-CLAUDE-ERROR" | "R-CLAUDE-EXITED" => "Claude Code stopped with an error",
-        "R-KEYSTORE" => "the keychain couldn't be read",
-        "R-PRODUCTION-ENV" => "a setting points at production",
-        "R-SANDBOX-UNAVAILABLE" => "the sandbox isn't available",
-        "R-DENIALS" => "it kept asking for what runs may not do",
-        "R-MAX-TURNS" | "R-WALL-TIME" => "it ran out of time",
-        "R-SAME-FAILURE" => "the same test kept failing",
-        "R-STALL" => "it stopped making progress",
-        "R-PLAN-LIMIT" => "your Claude plan reached its limit",
-        "R-RUNNER-RESTARTED" => "CoderHelm restarted here",
-        "R-PAUSED" => "this machine was paused",
-        "R-WIPE" => "this machine was removed",
-        "R-EPOCH-MOVED" => "the run went on elsewhere",
-        "R-MCP-SOCKET" => "the run's tools didn't start",
-        _ => "",
-    }
-}
-
-/// What this machine alone can say of a run that isn't working here.
-fn here_words(kind: RoundKind, state: &str, code: &str) -> Said {
-    let w = why(code);
-    let with = |what: &str| {
-        if w.is_empty() {
-            what.to_string()
-        } else {
-            format!("{what}: {w}")
-        }
-    };
-    match (state, code) {
-        (_, "R-HANDED-OVER") => say(Tone::Text, "you took it over", "yours now"),
-        ("done", _) if kind == RoundKind::Plan => say(Tone::Good, "planned", ""),
-        ("done", _) => say(Tone::Good, "changes sent", ""),
-        ("failed", "R-NO-CHANGES") => say(Tone::Text, "nothing was changed", "no change"),
-        ("failed", _) => say(Tone::Bad, with("failed"), "failed"),
-        ("not_ready", _) => say(Tone::Bad, with("couldn't start here"), "not started"),
-        ("stopped", _) => say(Tone::Dim, with("stopped"), "stopped"),
-        (other, _) => say(Tone::Dim, other.replace('_', " "), ""),
-    }
-}
-
-/// How a run that isn't working here went, with CoderHelm's word when it
-/// is known: a round done here is one part of the run.
-fn ending(e: &Entry, server: Option<&RunRow>) -> Said {
-    let here = here_words(e.kind, &e.state, &e.code);
-    let Some(s) = server else {
-        return here;
-    };
-    let pr = match s.pr_number {
-        0 if s.pr_url.is_empty() => String::new(),
-        0 => s
-            .pr_url
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .filter(|n| n.chars().all(|c| c.is_ascii_digit()) && !n.is_empty())
-            .map(|n| format!("#{n}"))
-            .unwrap_or_default(),
-        n => format!("#{n}"),
-    };
-    let has_pr = !pr.is_empty();
-    let pull = format!("pull request {pr}");
-    let short_pr = format!("PR {pr}");
-    match s.status.as_str() {
-        "merged" if has_pr => say(Tone::Good, format!("{pull} merged"), "merged"),
-        "merged" => say(Tone::Good, "merged", ""),
-        "completed" | "success" if has_pr => say(Tone::Good, pull, short_pr),
-        "completed" | "success" => say(Tone::Good, "done", ""),
-        "awaiting_ci" if has_pr => say(
-            Tone::Good,
-            format!("{pull}, waiting for its checks"),
-            short_pr,
-        ),
-        "no_change" => say(Tone::Good, "no change needed", "no change"),
-        "covered_by_pr" => say(
-            Tone::Good,
-            "an open pull request already does it",
-            "already done",
-        ),
-        "cancelled" => say(Tone::Dim, "cancelled", ""),
-        "closed" => say(Tone::Dim, "closed", ""),
-        "archived" => say(Tone::Dim, "archived", ""),
-        "retried" => say(Tone::Dim, "started again as a new run", "started again"),
-        "failed" => {
-            let reason = if s.reason.is_empty() {
-                why(&e.code).to_string()
-            } else {
-                s.reason.clone()
-            };
-            if reason.is_empty() {
-                say(Tone::Bad, "failed", "")
-            } else {
-                say(Tone::Bad, format!("failed: {reason}"), "failed")
-            }
-        }
-        "needs_input" | "needs_outside_change" => say(
-            Tone::Need,
-            if s.reason.is_empty() {
-                "waiting for your answer".to_string()
-            } else {
-                s.reason.clone()
-            },
-            "needs you",
-        ),
-        "paused" => say(
-            Tone::Dim,
-            if s.reason.is_empty() {
-                "paused".to_string()
-            } else {
-                s.reason.clone()
-            },
-            "paused",
-        ),
-        "awaiting_setup" => say(Tone::Dim, "waiting for access to be set up", "waiting"),
-        "awaiting_change" => say(Tone::Dim, "waiting for another change to merge", "waiting"),
-        // Still going, but not here: what this machine did, then where the
-        // run is now.
-        "running" | "pending" | "queued" | "awaiting_ci" => {
-            let step = step_words(&s.step);
-            let planned = e.kind == RoundKind::Plan && e.state == "done";
-            let did = if has_pr {
-                pull
-            } else if planned {
-                "planned".into()
-            } else if e.state == "done" {
-                "coded".into()
-            } else {
-                String::new()
-            };
-            let next = match step {
-                "" | "planning" if planned => "coding comes next".to_string(),
-                "" => "CoderHelm goes on".to_string(),
-                s => format!("now {s}"),
-            };
-            let short = if has_pr {
-                short_pr
-            } else if did.is_empty() {
-                "going on".into()
-            } else {
-                did.clone()
-            };
-            if did.is_empty() {
-                say(
-                    Tone::Run,
-                    if step.is_empty() {
-                        "CoderHelm carries on with it".to_string()
-                    } else {
-                        format!("CoderHelm is {step}")
-                    },
-                    short,
-                )
-            } else {
-                say(Tone::Run, format!("{did}, {next}"), short)
-            }
-        }
-        _ => here,
-    }
-}
-
-fn over(status: &str) -> bool {
-    matches!(
-        status,
-        "merged"
-            | "completed"
-            | "success"
-            | "no_change"
-            | "covered_by_pr"
-            | "cancelled"
-            | "closed"
-            | "archived"
-            | "retried"
-            | "failed"
-    )
-}
-
-/// Whether CoderHelm's word on a run can't change any more by itself.
-pub fn settled(status: &str) -> bool {
-    matches!(
-        status,
-        "merged" | "no_change" | "cancelled" | "closed" | "archived" | "retried"
-    )
-}
-
 /// The rows to show: the history, with what the daemon reports now for
 /// runs going on (a run the daemon holds is running whatever the history
-/// says) and what CoderHelm says of the others. Running first, then what
-/// waits for the person, then the rest, each newest first.
-pub fn rows(
-    history: &[Entry],
-    status: Option<&Status>,
-    known: &Known,
-    server: &str,
-    now: i64,
-) -> Vec<Row> {
+/// says), running and waiting first.
+pub fn rows(history: &[Entry], status: Option<&Status>, server: &str, now: i64) -> Vec<Row> {
     let live: Vec<&crate::daemon::RunLine> = status
         .filter(|s| !crate::follow::machine_state(Some(s), now).eq("not_running"))
         .map(|s| s.runs.iter().collect())
         .unwrap_or_default();
     let mut out: Vec<Row> = history
         .iter()
-        .enumerate()
-        .map(|(i, e)| {
+        .map(|e| {
             let held = live.iter().find(|r| r.run_id == e.run_id);
-            let says = known.get(&e.run_id);
-            let cloud = says.map(|s| s.status.clone()).unwrap_or_default();
             let state = match (held, e.state.as_str()) {
-                (Some(_), s @ ("uploading" | "asking" | "setting up")) => s.to_string(),
+                (Some(_), "uploading") => "uploading".to_string(),
                 (Some(_), _) => "running".to_string(),
                 // The machine stopped without saying how the round ended.
-                (None, "running" | "uploading" | "asking" | "setting up") => "stopped".to_string(),
+                (None, "running") => "stopped".to_string(),
                 (None, s) => s.to_string(),
             };
-            let e = &Entry {
-                state: state.clone(),
-                ..e.clone()
-            };
-            let yes_given = state == "awaiting_start" && crate::cli::yes_given(&e.ticket);
-            // A newer run of the ticket took over what this one waited for.
-            let newest = !history[..i]
-                .iter()
-                .any(|x| x.ticket.eq_ignore_ascii_case(&e.ticket));
-            let state_waits = state == "awaiting_start";
-            let (group, said) = if held.is_some() {
-                match state.as_str() {
-                    _ if cloud == "cancelled" => (Group::Working, say(Tone::Dim, "Cancelling", "")),
-                    "asking" => (
-                        Group::NeedsYou,
-                        say(
-                            Tone::Need,
-                            if e.action.is_empty() {
-                                "Claude asks for your permission".to_string()
-                            } else {
-                                e.action.clone()
-                            },
-                            "asks you",
-                        ),
-                    ),
-                    "uploading" => (Group::Working, say(Tone::Run, "Sending the changes", "")),
-                    "setting up" => (Group::Working, say(Tone::Run, "Setting up its copy", "")),
-                    _ => (Group::Working, say(Tone::Run, doing(e.kind), "")),
-                }
-            } else if state == "awaiting_start" && !over(&cloud) {
-                if yes_given {
-                    (Group::Working, say(Tone::Run, "Starting in a moment", ""))
-                } else {
-                    (
-                        Group::NeedsYou,
-                        say(Tone::Need, "waiting for your yes", "waits for you"),
-                    )
-                }
-            } else {
-                let s = ending(e, says);
-                let asks = cloud == "needs_input" && newest;
-                (if asks { Group::NeedsYou } else { Group::Recent }, s)
-            };
-            let total = if e.plan.is_empty() {
-                held.map(|r| r.total_tasks as u32)
-                    .filter(|t| *t > 0)
-                    .unwrap_or(e.tasks_total)
-            } else {
-                e.plan.len() as u32
-            };
+            let total = held
+                .map(|r| r.total_tasks as u32)
+                .filter(|t| *t > 0)
+                .unwrap_or(e.tasks_total);
             let progress = if total > 0 {
                 format!("{} of {total} tasks", e.tasks_done.min(total))
             } else {
                 String::new()
             };
-            let start = unix(&e.started_at);
-            let end = unix(&e.ended_at);
-            let running = held.is_some();
-            let round = match (start, end) {
-                (Some(s), _) if running => (now - s).max(0) as u64,
-                (Some(s), Some(x)) if x > s => (x - s) as u64,
-                _ => 0,
-            };
-            let seconds = e.secs_before + round;
-            let title = if e.title.is_empty() {
-                says.map(|s| s.title.clone()).unwrap_or_default()
-            } else {
-                e.title.clone()
-            };
             Row {
                 run_id: e.run_id.clone(),
                 ticket: e.ticket.clone(),
-                title,
+                title: e.title.clone(),
                 repo: e.repo.clone(),
-                round: e.round,
-                kind: e.kind,
-                group,
-                outcome: said.words.clone(),
-                said,
-                action: if running {
-                    e.action.clone()
-                } else {
-                    String::new()
-                },
-                plan: e.plan.clone(),
-                task: e.task.clone(),
+                minutes: held
+                    .map(|r| r.minutes)
+                    .unwrap_or_else(|| minutes_between(&e.started_at, &e.ended_at, now)),
                 state,
                 tasks_done: e.tasks_done,
                 tasks_total: total,
                 progress,
-                since: if running { start.unwrap_or(0) } else { 0 },
-                at: end.or(start).unwrap_or(0),
-                seconds,
-                minutes: seconds / 60,
                 tokens: e.tokens,
                 link: link(server, &e.run_id),
-                pr_url: says.map(|s| s.pr_url.clone()).unwrap_or_default(),
-                can_move: group == Group::NeedsYou && state_waits,
-                status: cloud,
-                place: "here".into(),
-                logged: true,
             }
         })
         .collect();
-    // The person's runs in CoderHelm's cloud and on their other machines.
-    let mut others: Vec<&RunRow> = known
-        .values()
-        .filter(|r| r.mine && !history.iter().any(|e| e.run_id == r.run_id))
-        .collect();
-    others.sort_by(|a, b| b.run_id.cmp(&a.run_id));
-    out.extend(others.into_iter().map(|r| elsewhere(r, server, now)));
-    // What waits longest is first, what ended last is first; runs that work
-    // keep their places.
-    out.sort_by_key(|r| match r.group {
-        Group::NeedsYou => (r.group, r.at),
-        Group::Working => (r.group, 0),
-        Group::Recent => (r.group, -r.at),
-    });
+    let rank = |s: &str| match s {
+        "running" | "uploading" => 0,
+        "awaiting_start" => 1,
+        _ => 2,
+    };
+    out.sort_by_key(|r| rank(&r.state));
     out
 }
 
-/// A run that isn't this machine's, from what CoderHelm says of it.
-pub fn elsewhere(r: &RunRow, server: &str, now: i64) -> Row {
-    let going = matches!(r.status.as_str(), "running" | "pending" | "queued");
-    let step = step_words(&r.step);
-    let said = if going {
-        let mut w = if step.is_empty() { "working" } else { step }.to_string();
-        if let Some(c) = w.get_mut(0..1) {
-            c.make_ascii_uppercase();
-        }
-        say(Tone::Run, w, "")
-    } else {
-        ending(&Entry::default(), Some(r))
-    };
-    let started = unix(&r.started_at);
-    let at = unix(&r.updated_at).or(started).unwrap_or(0);
-    let seconds = match started {
-        Some(s) if going => (now - s).max(0) as u64,
-        _ => 0,
-    };
-    Row {
-        run_id: r.run_id.clone(),
-        ticket: if r.ticket.is_empty() {
-            r.run_id.chars().take(10).collect()
-        } else {
-            r.ticket.clone()
-        },
-        title: r.title.clone(),
-        repo: r.repo.clone(),
-        state: r.status.clone(),
-        group: match r.status.as_str() {
-            _ if going => Group::Working,
-            "needs_input" if r.mine => Group::NeedsYou,
-            _ => Group::Recent,
-        },
-        outcome: said.words.clone(),
-        said,
-        at,
-        seconds,
-        minutes: seconds / 60,
-        link: link(server, &r.run_id),
-        pr_url: r.pr_url.clone(),
-        status: r.status.clone(),
-        place: if r.machine.is_empty() {
-            "cloud".into()
-        } else {
-            r.machine.clone()
-        },
-        can_move: r.can_move,
-        ..Default::default()
+fn state_words(s: &str) -> &str {
+    match s {
+        "awaiting_start" => "waiting for your yes",
+        "running" => "running",
+        "uploading" => "uploading",
+        "done" => "done, sent to CoderHelm",
+        "failed" => "failed",
+        "stopped" => "stopped",
+        "not_ready" => "couldn't start here",
+        other => other,
     }
 }
 
-/// Where a run works, in words.
-pub fn place_words(place: &str) -> String {
-    match place {
-        "" | "here" => "on this machine".into(),
-        "cloud" => "in CoderHelm's cloud".into(),
-        m => format!("on {m}"),
-    }
-}
-
-/// What cancelling a run does to its branch, pull request and ticket.
-pub fn cancel_words(r: &Row) -> String {
-    let pr = match r.pr_url.trim_end_matches('/').rsplit('/').next() {
-        Some(n) if !r.pr_url.is_empty() => format!("Pull request #{n} stays open"),
-        _ => "No pull request opens".to_string(),
-    };
-    let work = if r.since > 0 {
-        "Work it hasn't sent yet is kept as a patch on this machine; its log says where."
-    } else {
-        "It stops at its next step."
-    };
-    format!(
-        "Cancel {}? The run ends and can't go on. {work} {pr}, and its branch and ticket stay as they are.",
-        r.ticket
-    )
-}
-
-/// "416k tokens", empty for none.
-pub fn tokens_words(n: u64) -> String {
-    if n >= 999_500 {
+fn tokens_short(n: u64) -> String {
+    if n >= 1_000_000 {
         format!("{:.1}M tokens", n as f64 / 1_000_000.0)
     } else if n >= 1_000 {
-        format!("{}k tokens", (n + 500) / 1_000)
+        format!("{}k tokens", n / 1_000)
     } else if n > 0 {
         format!("{n} tokens")
     } else {
@@ -947,76 +309,55 @@ pub fn tokens_words(n: u64) -> String {
     }
 }
 
-/// "42s", "12m", "1h 05m".
-pub fn time_words(secs: u64) -> String {
-    match secs {
-        0 => String::new(),
-        s if s < 60 => format!("{s}s"),
-        s if s < 3600 => format!("{}m", s / 60),
-        s => format!("{}h {:02}m", s / 3600, (s % 3600) / 60),
+/// The plain text of `coderhelm runs`.
+pub fn text(rows: &[Row]) -> String {
+    if rows.is_empty() {
+        return "No runs on this machine yet.\n".into();
     }
-}
-
-/// "now", "4m ago", "3h ago", "2d ago".
-pub fn ago_words(at: i64, now: i64) -> String {
-    match now - at {
-        _ if at == 0 => String::new(),
-        s if s < 60 => "just now".into(),
-        s if s < 3600 => format!("{}m ago", s / 60),
-        s if s < 86_400 => format!("{}h ago", s / 3600),
-        s => format!("{}d ago", s / 86_400),
+    let mut s = String::new();
+    for r in rows {
+        let mut parts = vec![state_words(&r.state).to_string()];
+        if !r.progress.is_empty() {
+            parts.push(r.progress.clone());
+        }
+        if r.minutes > 0 {
+            parts.push(format!("{} min", r.minutes));
+        }
+        let t = tokens_short(r.tokens);
+        if !t.is_empty() {
+            parts.push(t);
+        }
+        let title = if r.title.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", r.title.chars().take(60).collect::<String>())
+        };
+        s.push_str(&format!("{}{}\n", r.ticket, title));
+        s.push_str(&format!("  {} · {}\n", r.repo, parts.join(" · ")));
+        s.push_str(&format!("  {}\n", r.link));
     }
-}
-
-/// The repository as a person here names it: without its owner while every
-/// run has the same one.
-pub fn repo_names(rows: &[Row]) -> impl Fn(&str) -> String {
-    let mut owners: Vec<String> = rows
-        .iter()
-        .filter_map(|r| r.repo.split_once('/').map(|(o, _)| o.to_lowercase()))
-        .collect();
-    owners.sort();
-    owners.dedup();
-    let one = owners.len() <= 1;
-    move |repo: &str| match repo.rsplit_once('/') {
-        Some((_, name)) if one => name.to_string(),
-        _ => repo.to_string(),
-    }
+    s.push_str("\nOne run's log: coderhelm logs <ticket>. All of them live: coderhelm watch\n");
+    s
 }
 
 pub fn current_rows() -> Vec<Row> {
-    rows_with(&known())
-}
-
-pub fn rows_with(known: &Known) -> Vec<Row> {
     let cfg = home::Config::load();
-    let mut out = rows(
+    rows(
         &list(),
         read_status().as_ref(),
-        known,
         &cfg.server(),
         chrono::Utc::now().timestamp(),
-    );
-    for r in &mut out {
-        r.logged = r.logged && runlog::path(&r.run_id).exists();
-    }
-    out
+    )
 }
 
-/// `coderhelm runs --here [--json]`: this machine's runs alone, with no
-/// network.
+/// `coderhelm runs [--json]`.
 pub fn cmd_runs(args: &[String]) -> i32 {
     let rows = current_rows();
     if args.iter().any(|a| a == "--json") {
         println!("{}", serde_json::json!({ "runs": rows }));
-        return 0;
+    } else {
+        print!("{}", text(&rows));
     }
-    let p = Paint::stdout();
-    let now = chrono::Utc::now().timestamp();
-    style::print(
-        &crate::view::runs_page(&rows, None, style::columns(120), now, &p),
-        &p,
-    );
     0
 }
 
@@ -1044,29 +385,31 @@ pub fn cmd_logs(key: &str, args: &[String]) -> i32 {
         }
         return 0;
     }
-    let row = || current_rows().into_iter().find(|r| r.run_id == e.run_id);
-    let running = || row().is_some_and(|r| r.since > 0);
+    let running = || {
+        current_rows()
+            .iter()
+            .any(|r| r.run_id == e.run_id && matches!(r.state.as_str(), "running" | "uploading"))
+    };
     let follow = args.iter().any(|a| a == "-f" || a == "--follow")
         || (!args.iter().any(|a| a == "--no-follow") && running());
-    let p = Paint::stdout();
-    let w = style::columns(usize::MAX);
-    if let Some(r) = row() {
-        let now = chrono::Utc::now().timestamp();
-        if !style::print(&crate::view::log_head(&r, w, now, &p), &p) {
-            return 0;
-        }
-    }
+    println!(
+        "{} {} · round {} · {}",
+        e.ticket,
+        e.title,
+        e.round,
+        link(&home::Config::load().server(), &e.run_id)
+    );
+    let mut out = std::io::stdout();
     let mut at = 0u64;
     loop {
         let (lines, next) = runlog::read_from(&e.run_id, at);
         at = next;
-        let shown: Vec<Line> = lines
-            .iter()
-            .flat_map(|l| crate::view::log_line(l, &e.plan, w, &p))
-            .collect();
-        if !shown.is_empty() && !style::print(&shown, &p) {
-            return 0;
+        for l in &lines {
+            if writeln!(out, "{}", runlog::render(l)).is_err() {
+                return 0;
+            }
         }
+        let _ = out.flush();
         if !follow || (!running() && lines.is_empty()) {
             return 0;
         }
@@ -1074,7 +417,47 @@ pub fn cmd_logs(key: &str, args: &[String]) -> i32 {
     }
 }
 
-/// The machine's state in one line, with the fix when there is one.
+/// What `coderhelm watch` shows: the machine's state first, then what
+/// runs now, what waits, and what ran lately.
+pub fn watch_text(rows: &[Row], status: Option<&Status>, now: i64) -> String {
+    let mut s = format!("{}\n", machine_line(status, now));
+    let running: Vec<&Row> = rows
+        .iter()
+        .filter(|r| matches!(r.state.as_str(), "running" | "uploading"))
+        .collect();
+    let waiting: Vec<&Row> = rows
+        .iter()
+        .filter(|r| r.state == "awaiting_start")
+        .collect();
+    let done: Vec<&Row> = rows
+        .iter()
+        .filter(|r| !matches!(r.state.as_str(), "running" | "uploading" | "awaiting_start"))
+        .take(5)
+        .collect();
+    let section = |s: &mut String, title: &str, rows: &[&Row], empty: &str| {
+        s.push_str(&format!("\n{title}\n"));
+        if rows.is_empty() {
+            s.push_str(&format!("  {empty}\n"));
+        }
+        for r in rows {
+            let one: Vec<Row> = vec![(*r).clone()];
+            for l in text(&one).lines().take(3) {
+                s.push_str(&format!("  {l}\n"));
+            }
+        }
+    };
+    section(
+        &mut s,
+        "Running now",
+        &running,
+        "Nothing. A ticket shows up here as soon as it starts.",
+    );
+    section(&mut s, "Waiting for your yes", &waiting, "Nothing.");
+    section(&mut s, "Lately", &done, "No runs on this machine yet.");
+    s
+}
+
+/// The machine's state, as the first line of `coderhelm watch`.
 pub fn machine_line(status: Option<&Status>, now: i64) -> String {
     // The same answer Your machine and `coderhelm status` give.
     let v = crate::follow::machine_verdict(status, now);
@@ -1084,97 +467,68 @@ pub fn machine_line(status: Option<&Status>, now: i64) -> String {
     }
 }
 
-/// Whether this is a terminal a full screen can be on.
-pub fn has_screen() -> bool {
-    !crate::form::Look::detect(false, None).plain
-        && std::io::stdout().is_terminal()
-        && std::io::stdin().is_terminal()
-}
-
-/// `coderhelm watch`: the machine and every run on it, live. On a terminal
-/// it is a full screen where each run is picked and acted on with a key
-/// (`crate::watch`); otherwise it prints one line per change.
-pub fn cmd_watch(args: &[String]) -> i32 {
-    if args.iter().any(|a| a == "--plain") || !has_screen() {
-        return cmd_watch_plain();
+/// `coderhelm watch`: the machine's state and every run on it, live. On a
+/// terminal it redraws in place and each run is picked and acted on with
+/// a key (`crate::watch`); otherwise it prints one line per change.
+pub fn cmd_watch(_args: &[String]) -> i32 {
+    if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
+        return crate::watch::run_tty();
     }
-    crate::watch::run(None)
+    cmd_watch_plain()
 }
 
 /// `coderhelm watch` for a reader that isn't a terminal: one line per
 /// change, until the reader goes.
 pub fn cmd_watch_plain() -> i32 {
-    let mut last: Vec<String> = Vec::new();
+    let mut last = String::new();
     loop {
-        let now = chrono::Utc::now();
-        let mut lines = vec![machine_line(read_status().as_ref(), now.timestamp())];
-        lines.extend(watch_lines(&current_rows()));
-        for l in lines.iter().filter(|l| !last.contains(l)) {
-            let at = now.with_timezone(&chrono::Local).format("%H:%M:%S");
-            if writeln!(std::io::stdout(), "{at}  {l}").is_err() {
-                return 0;
+        let rows = current_rows();
+        let now = watch_text(
+            &rows,
+            read_status().as_ref(),
+            chrono::Utc::now().timestamp(),
+        );
+        if now != last {
+            for line in changes(&last, &now) {
+                if writeln!(std::io::stdout(), "{line}").is_err() {
+                    return 0;
+                }
             }
+            let _ = std::io::stdout().flush();
+            last = now;
         }
-        if std::io::stdout().flush().is_err() {
-            return 0;
-        }
-        last = lines;
         std::thread::sleep(Duration::from_secs(2));
     }
 }
 
-/// Each run in one line that only changes when the run does (no clock and
-/// no token count in it).
-pub fn watch_lines(rows: &[Row]) -> Vec<String> {
-    if rows.is_empty() {
-        return vec!["Nothing is running. A ticket shows up here as soon as it starts.".into()];
-    }
-    let name = repo_names(rows);
-    rows.iter()
-        .filter(|r| r.group != Group::Recent)
-        .chain(rows.iter().filter(|r| r.group == Group::Recent).take(5))
-        .map(|r| {
-            let mut parts = vec![r.said.words.clone()];
-            if r.group == Group::Working && !r.progress.is_empty() {
-                parts.push(r.progress.clone());
-            }
-            if r.place != "here" {
-                parts.push(place_words(&r.place));
-            }
-            parts.push(name(&r.repo));
-            let title = if r.title.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "  {}",
-                    style::cut(&style::clean(&r.title), 60, &Paint::PLAIN)
-                )
-            };
-            style::clean(&format!("{}{title} · {}", r.ticket, parts.join(" · ")))
-        })
+/// The lines of `now` not in `before`, for a reader that isn't a terminal.
+pub fn changes(before: &str, now: &str) -> Vec<String> {
+    let old: std::collections::HashSet<&str> = before.lines().collect();
+    now.lines()
+        .filter(|l| !l.trim().is_empty() && !old.contains(l))
+        .map(str::to_string)
         .collect()
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::daemon::RunLine;
 
-    pub const NOW: i64 = 1_800_000_000;
-    pub const SERVER: &str = "https://api.coderhelm.com";
+    const NOW: i64 = 1_800_000_000;
 
-    pub fn at(mins_ago: i64) -> String {
+    fn at(mins_ago: i64) -> String {
         chrono::DateTime::from_timestamp(NOW - mins_ago * 60, 0)
             .unwrap()
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
     }
 
-    pub fn entry(run: &str, ticket: &str, state: &str) -> Entry {
+    fn entry(run: &str, ticket: &str, state: &str) -> Entry {
         Entry {
             run_id: run.into(),
             ticket: ticket.into(),
             title: "Let shoppers save a cart for later".into(),
-            repo: "fernway/shop".into(),
+            repo: "acme/web".into(),
             round: 1,
             state: state.into(),
             tasks_done: 3,
@@ -1182,62 +536,6 @@ pub(crate) mod tests {
             started_at: at(12),
             ..Default::default()
         }
-    }
-
-    pub fn held(run: &str, ticket: &str) -> RunLine {
-        RunLine {
-            ticket_key: ticket.into(),
-            minutes: 12,
-            total_tasks: 7,
-            run_id: run.into(),
-            repo: "fernway/shop".into(),
-            round: 1,
-            ..Default::default()
-        }
-    }
-
-    pub fn status(runs: Vec<RunLine>) -> Status {
-        Status {
-            at: at(0),
-            machine: "Priya's MacBook".into(),
-            team: "Fernway".into(),
-            connected: true,
-            runs,
-            ..Default::default()
-        }
-    }
-
-    fn answer(run: &str, status: &str) -> RunRow {
-        RunRow {
-            run_id: run.into(),
-            status: status.into(),
-            ..Default::default()
-        }
-    }
-
-    fn knows(rows: &[RunRow]) -> Known {
-        rows.iter().map(|r| (r.run_id.clone(), r.clone())).collect()
-    }
-
-    /// What CoderHelm says of some runs: id, status, pull request number.
-    pub fn answered(all: &[(&str, &str, u64)]) -> Known {
-        let rows: Vec<RunRow> = all
-            .iter()
-            .map(|(id, s, pr)| RunRow {
-                pr_number: *pr,
-                pr_url: if *pr > 0 {
-                    format!("https://github.com/fernway/shop/pull/{pr}")
-                } else {
-                    String::new()
-                },
-                ..answer(id, s)
-            })
-            .collect();
-        knows(&rows)
-    }
-
-    fn one(e: Entry, r: Option<RunRow>) -> Row {
-        rows(&[e], None, &knows(&Vec::from_iter(r)), SERVER, NOW).remove(0)
     }
 
     #[test]
@@ -1253,154 +551,73 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rows_put_what_waits_first_then_what_runs_then_the_rest() {
-        let _h = home::testenv::home("runs-rows");
-        let mut done = entry("r0", "FERN-8", "done");
+    fn rows_put_what_runs_first_with_progress_time_and_tokens() {
+        let mut done = entry("r0", "ACME-398", "done");
         done.ended_at = at(2);
         done.tokens = 41_000;
         let history = vec![
             done,
-            entry("r1", "FERN-12", "running"),
-            entry("r2", "FERN-15", "awaiting_start"),
+            entry("r1", "ACME-412", "running"),
+            entry("r2", "ACME-415", "awaiting_start"),
         ];
-        let st = status(vec![held("r1", "FERN-12")]);
-        let r = rows(&history, Some(&st), &Known::new(), SERVER, NOW);
-        let groups: Vec<Group> = r.iter().map(|x| x.group).collect();
-        assert_eq!(groups, [Group::NeedsYou, Group::Working, Group::Recent]);
-        assert_eq!(r[1].progress, "3 of 7 tasks");
-        assert_eq!((r[1].minutes, r[2].minutes), (12, 10));
-        assert_eq!(r[1].said.words, "Coding");
-        assert_eq!(r[0].said.words, "waiting for your yes");
-        assert_eq!(r[1].link, "https://app.coderhelm.com/runs/detail?id=r1");
+        let status = Status {
+            at: at(0),
+            machine: "Dana's MacBook".into(),
+            connected: true,
+            runs: vec![RunLine {
+                ticket_key: "ACME-412".into(),
+                task: "4".into(),
+                minutes: 12,
+                total_tasks: 7,
+                run_id: "r1".into(),
+                repo: "acme/web".into(),
+                round: 1,
+            }],
+            ..Default::default()
+        };
+        let r = rows(&history, Some(&status), "https://api.coderhelm.com", NOW);
+        let states: Vec<&str> = r.iter().map(|x| x.state.as_str()).collect();
+        assert_eq!(states, ["running", "awaiting_start", "done"]);
+        assert_eq!(r[0].progress, "3 of 7 tasks");
+        assert_eq!(r[0].minutes, 12);
+        assert_eq!(r[2].minutes, 10);
+        assert_eq!(r[0].link, "https://app.coderhelm.com/runs/detail?id=r1");
+        let t = text(&r);
+        assert!(
+            t.contains("ACME-412  Let shoppers save a cart for later"),
+            "{t}"
+        );
+        assert!(
+            t.contains("acme/web · running · 3 of 7 tasks · 12 min"),
+            "{t}"
+        );
+        assert!(t.contains("waiting for your yes"), "{t}");
+        assert!(
+            t.contains("done, sent to CoderHelm · 3 of 7 tasks · 10 min · 41k tokens"),
+            "{t}"
+        );
     }
 
     #[test]
     fn a_run_the_machine_no_longer_holds_is_not_shown_running() {
-        for s in ["running", "uploading", "asking", "setting up"] {
-            let r = one(entry("r1", "FERN-12", s), None);
-            assert_eq!(r.state, "stopped", "{s}");
-            assert_eq!(r.group, Group::Recent, "{s}");
-        }
-    }
-
-    #[test]
-    fn a_finished_round_is_not_a_finished_run() {
-        let mut plan = entry("r1", "FERN-12", "done");
-        plan.kind = RoundKind::Plan;
-        // This machine alone knows only its own part.
-        assert_eq!(one(plan.clone(), None).outcome, "planned");
-        let mut running = answer("r1", "running");
-        running.step = "plan".into();
-        assert_eq!(
-            one(plan.clone(), Some(running.clone())).outcome,
-            "planned, coding comes next"
+        let r = rows(
+            &[entry("r1", "ACME-412", "running")],
+            None,
+            "https://api.coderhelm.com",
+            NOW,
         );
-        running.step = "implement".into();
-        assert_eq!(
-            one(plan.clone(), Some(running.clone())).outcome,
-            "planned, now coding"
-        );
-        running.step = "review".into();
-        let coded = entry("r1", "FERN-12", "done");
-        assert_eq!(one(coded.clone(), None).outcome, "changes sent");
-        let r = one(coded, Some(running));
-        assert_eq!(r.outcome, "coded, now reviewing");
-        assert_eq!(r.said.tone, Tone::Run);
-    }
-
-    #[test]
-    fn the_outcome_is_what_coderhelm_says_happened() {
-        let e = || entry("r1", "FERN-12", "done");
-        let said = |status: &str, pr: u64, reason: &str| {
-            let mut a = answer("r1", status);
-            a.pr_number = pr;
-            a.reason = reason.into();
-            let r = one(e(), Some(a));
-            (r.outcome, r.said.short, r.said.tone, r.group)
-        };
-        let good = Tone::Good;
-        assert_eq!(
-            said("completed", 12, ""),
-            (
-                "pull request #12".into(),
-                "PR #12".into(),
-                good,
-                Group::Recent
-            )
-        );
-        assert_eq!(said("merged", 12, "").0, "pull request #12 merged");
-        assert_eq!(said("no_change", 0, "").0, "no change needed");
-        assert_eq!(said("cancelled", 0, "").0, "cancelled");
-        let f = said("failed", 0, "The build needs a newer Node");
-        assert_eq!(
-            (f.0.as_str(), f.1.as_str(), f.2),
-            ("failed: The build needs a newer Node", "failed", Tone::Bad)
-        );
-        let n = said("needs_input", 0, "Answer CoderHelm's question");
-        assert_eq!(
-            (n.0.as_str(), n.3),
-            ("Answer CoderHelm's question", Group::NeedsYou)
-        );
-        // A pull request known by its address only.
-        let mut a = answer("r1", "completed");
-        a.pr_url = "https://github.com/fernway/shop/pull/31".into();
-        assert_eq!(one(e(), Some(a)).outcome, "pull request #31");
-    }
-
-    #[test]
-    fn why_a_round_stopped_is_said_in_words() {
-        let mut e = entry("r1", "FERN-12", "failed");
-        e.code = "R-SAME-FAILURE".into();
-        assert_eq!(
-            one(e.clone(), None).outcome,
-            "failed: the same test kept failing"
-        );
-        e.state = "stopped".into();
-        e.code = "R-HANDED-OVER".into();
-        assert_eq!(one(e.clone(), None).outcome, "you took it over");
-        // Every code the runner ends a round with has words.
-        let src = include_str!("run.rs");
-        for code in src.split('"').filter(|s| {
-            s.starts_with("R-") && s[2..].chars().all(|c| c.is_ascii_uppercase() || c == '-')
-        }) {
-            // These three aren't a round's ending with a reason to name.
-            if matches!(code, "R-HANDED-OVER" | "R-STOPPED" | "R-REVIEW-OFF") {
-                continue;
-            }
-            assert!(!why(code).is_empty(), "no words for {code}");
-        }
-    }
-
-    #[test]
-    fn an_older_run_of_a_ticket_does_not_wait_for_the_person() {
-        let h = vec![
-            entry("r2", "FERN-12", "done"),
-            entry("r1", "FERN-12", "done"),
-        ];
-        let k = knows(&[answer("r1", "needs_input"), answer("r2", "completed")]);
-        let r = rows(&h, None, &k, SERVER, NOW);
-        assert!(r.iter().all(|x| x.group == Group::Recent), "{r:?}");
-    }
-
-    #[test]
-    fn a_ticket_that_waited_and_ended_elsewhere_stops_waiting() {
-        let _h = home::testenv::home("runs-waited");
-        let r = one(
-            entry("r1", "FERN-12", "awaiting_start"),
-            Some(answer("r1", "cancelled")),
-        );
-        assert_eq!((r.group, r.outcome.as_str()), (Group::Recent, "cancelled"));
+        assert_eq!(r[0].state, "stopped");
     }
 
     #[test]
     fn a_ticket_or_a_run_id_finds_the_newest_run() {
         let h = vec![
-            entry("r2", "FERN-12", "running"),
-            entry("r1", "FERN-12", "done"),
+            entry("r2", "ACME-412", "running"),
+            entry("r1", "ACME-412", "done"),
         ];
-        assert_eq!(find(&h, "fern-12").unwrap().run_id, "r2");
+        assert_eq!(find(&h, "acme-412").unwrap().run_id, "r2");
         assert_eq!(find(&h, "r1").unwrap().run_id, "r1");
-        assert!(find(&h, "FERN-9").is_none());
+        assert!(find(&h, "ACME-9").is_none());
     }
 
     #[test]
@@ -1408,7 +625,7 @@ pub(crate) mod tests {
         let _h = home::testenv::home("runs-history");
         home::ensure().unwrap();
         for i in 0..(KEEP + 5) {
-            upsert(entry(&format!("r{i}"), "FERN-1", "done"));
+            upsert(entry(&format!("r{i}"), "ACME-1", "done"));
         }
         let all = list();
         assert_eq!(all.len(), KEEP);
@@ -1416,219 +633,77 @@ pub(crate) mod tests {
         update(&all[0].run_id, |e| e.tasks_done = 5);
         assert_eq!(list()[0].tasks_done, 5);
         // The same run again replaces its row.
-        upsert(entry(&format!("r{}", KEEP + 4), "FERN-1", "running"));
+        upsert(entry(&format!("r{}", KEEP + 4), "ACME-1", "running"));
         assert_eq!(list().len(), KEEP);
         assert_eq!(list()[0].state, "running");
     }
 
-    fn offer(round: u32) -> runner_api::poll::Offer {
-        serde_json::from_value(serde_json::json!({
-            "offer_id": format!("o{round}"), "run_id": "r1", "round": round,
-            "round_kind": "ci_fix", "ticket_key": "FERN-12",
-            "repo": "fernway/shop", "expires_at": ""
-        }))
-        .unwrap()
+    #[test]
+    fn without_a_terminal_only_new_lines_are_printed() {
+        let a = "ACME-412\n  acme/web · running\n";
+        let b = "ACME-412\n  acme/web · uploading\n";
+        assert_eq!(changes(a, b), vec!["  acme/web · uploading"]);
+        assert!(changes(b, b).is_empty());
+    }
+
+    fn status(readiness: Vec<runner_api::Readiness>, paused: bool) -> Status {
+        Status {
+            at: at(0),
+            machine: "Priya's MacBook".into(),
+            team: "Larkspur".into(),
+            readiness,
+            repos: Vec::new(),
+            paused,
+            team_paused: false,
+            runs: Vec::new(),
+            connected: true,
+            ..Default::default()
+        }
     }
 
     #[test]
-    fn a_later_round_waits_for_a_yes_and_keeps_the_runs_totals() {
-        let _h = home::testenv::home("runs-later-round");
-        home::ensure().unwrap();
-        let mut e = entry("r1", "FERN-12", "done");
-        e.ended_at = at(2);
-        e.tokens = 41_000;
-        upsert(e);
-        // The round that ran isn't offered to the person again.
-        awaiting(&offer(1));
-        assert_eq!(list()[0].state, "done");
-        awaiting(&offer(2));
-        let e = &list()[0];
-        assert_eq!((e.state.as_str(), e.round), ("awaiting_start", 2));
-        assert_eq!((e.tokens, e.secs_before), (41_000, 600));
-        assert_eq!(e.title, "Let shoppers save a cart for later");
-    }
-
-    #[test]
-    fn tokens_and_plan_tasks_add_up_over_the_rounds_here() {
-        use runner_api::progress::{StepStatus, Summary};
-        let _h = home::testenv::home("runs-tokens");
-        home::ensure().unwrap();
-        let mut e = entry("r1", "FERN-12", "running");
-        e.tokens = 40_000;
-        e.tokens_before = 40_000;
-        e.plan = vec![
-            Task {
-                id: "1".into(),
-                title: "Add the endpoint".into(),
-                done: true,
-            },
-            Task {
-                id: "2".into(),
-                title: "Show the date".into(),
-                done: false,
-            },
-        ];
-        e.tasks_done = 1;
-        upsert(e);
-        let step = |id: &str, status| Summary::PlanTask {
-            task_id: id.into(),
-            status,
-            note: String::new(),
-        };
-        seen("r1", &step("2", StepStatus::Started));
-        assert_eq!(list()[0].task, "2");
-        // The same task told done twice counts once.
-        seen("r1", &step("2", StepStatus::Done));
-        seen("r1", &step("2", StepStatus::Done));
-        assert_eq!((list()[0].tasks_done, list()[0].task.as_str()), (2, ""));
-        let mut live = Live::default();
-        live.tell("r1", "Editing src/date.ts", 1_000);
-        assert_eq!(list()[0].tokens, 41_000);
-        assert_eq!(list()[0].action, "Editing src/date.ts");
-        // Within two seconds nothing more is written.
-        live.tell("r1", "Running the tests", 2_000);
-        assert_eq!(list()[0].action, "Editing src/date.ts");
-        seen(
-            "r1",
-            &Summary::Usage {
-                input_tokens: 9_000,
-                output_tokens: 1_000,
-                turns: 3,
-                minutes: 2,
-            },
-        );
-        assert_eq!(list()[0].tokens, 50_000);
-    }
-
-    #[test]
-    fn the_servers_words_are_kept_for_the_runs_listed_here() {
-        let _h = home::testenv::home("runs-known");
-        home::ensure().unwrap();
-        upsert(entry("r1", "FERN-12", "done"));
-        learn(
-            &[answer("r1", "completed"), answer("other", "failed")],
-            false,
-        );
-        assert_eq!(known().len(), 1);
-        assert_eq!(known()["r1"].status, "completed");
-        // The person's own runs elsewhere are kept too, until an answer with
-        // all of them leaves one out.
-        let mut cloud = answer("c1", "running");
-        cloud.mine = true;
-        learn(&[cloud], true);
-        assert_eq!(known().len(), 2);
-        learn(&[], false);
-        assert_eq!(known().len(), 2);
-        learn(&[], true);
-        assert_eq!(known().len(), 1);
-        assert_eq!(known()["r1"].status, "completed");
-    }
-
-    #[test]
-    fn the_persons_cloud_runs_stand_beside_this_machines_with_their_place() {
-        let _h = home::testenv::home("runs-cloud");
-        let mine = |id: &str, status: &str, machine: &str| RunRow {
-            mine: true,
-            machine: machine.into(),
-            step: "implement".into(),
-            ticket: format!("FERN-{id}"),
-            started_at: at(6),
-            updated_at: at(1),
-            ..answer(id, status)
-        };
-        let k = knows(&[
-            mine("c1", "running", ""),
-            mine("c2", "needs_input", ""),
-            mine("c3", "running", "Priya's desktop"),
-            answer("c4", "running"),
-        ]);
-        let r = rows(&[entry("r1", "FERN-12", "done")], None, &k, SERVER, NOW);
-        let got: Vec<(&str, Group, &str, u64)> = r
-            .iter()
-            .map(|x| (x.run_id.as_str(), x.group, x.place.as_str(), x.minutes))
-            .collect();
-        assert_eq!(
-            got,
-            [
-                ("c2", Group::NeedsYou, "cloud", 0),
-                ("c3", Group::Working, "Priya's desktop", 6),
-                ("c1", Group::Working, "cloud", 6),
-                ("r1", Group::Recent, "here", 0),
-            ]
-        );
-        assert_eq!(r[2].said.words, "Coding");
-    }
-
-    #[test]
-    fn cancelling_says_what_happens_to_the_branch_the_pull_request_and_the_ticket() {
-        let mut r = one(
-            entry("r1", "FERN-12", "done"),
-            answered(&[("r1", "running", 31)]).remove("r1"),
-        );
-        let t = cancel_words(&r);
-        assert!(t.contains("Pull request #31 stays open"), "{t}");
-        assert!(t.contains("branch and ticket stay as they are"), "{t}");
-        r.pr_url.clear();
-        r.since = NOW;
-        let t = cancel_words(&r);
-        assert!(t.contains("No pull request opens"), "{t}");
-        assert!(t.contains("Work it hasn't sent yet is kept"), "{t}");
-    }
-
-    #[test]
-    fn numbers_and_times_read_well() {
-        assert_eq!(tokens_words(0), "");
-        assert_eq!(tokens_words(950), "950 tokens");
-        assert_eq!(tokens_words(416_200), "416k tokens");
-        assert_eq!(tokens_words(999_700), "1.0M tokens");
-        assert_eq!(tokens_words(2_340_000), "2.3M tokens");
-        assert_eq!(time_words(42), "42s");
-        assert_eq!(time_words(3_900), "1h 05m");
-        assert_eq!(ago_words(NOW - 240, NOW), "4m ago");
-        assert_eq!(ago_words(NOW, NOW), "just now");
-    }
-
-    #[test]
-    fn the_owner_shows_only_when_there_are_two() {
-        let a = one(entry("r1", "FERN-12", "done"), None);
-        let mut b = a.clone();
-        assert_eq!(repo_names(&[a.clone(), b.clone()])("fernway/shop"), "shop");
-        b.repo = "oakline/shop".into();
-        assert_eq!(repo_names(&[a, b])("fernway/shop"), "fernway/shop");
-    }
-
-    #[test]
-    fn without_a_terminal_each_run_is_one_line() {
-        let _h = home::testenv::home("runs-lines");
-        let st = status(vec![held("r1", "FERN-12")]);
-        let r = rows(
-            &[
-                entry("r1", "FERN-12", "running"),
-                entry("r0", "FERN-8", "done"),
-            ],
-            Some(&st),
-            &Known::new(),
-            SERVER,
+    fn watch_starts_with_the_machine_then_running_waiting_and_lately() {
+        let mut waiting = entry("r2", "ACME-402", "awaiting_start");
+        waiting.title = "Show the delivery date".into();
+        let history = vec![entry("r1", "ACME-401", "running"), waiting];
+        let mut st = status(Vec::new(), false);
+        st.runs = vec![RunLine {
+            ticket_key: "ACME-401".into(),
+            run_id: "r1".into(),
+            minutes: 4,
+            total_tasks: 7,
+            ..Default::default()
+        }];
+        let rows = rows(&history, Some(&st), "https://api.coderhelm.com", NOW);
+        let t = watch_text(&rows, Some(&st), NOW);
+        let lines: Vec<&str> = t.lines().collect();
+        assert!(lines[0].starts_with("Ready: tickets run on this "), "{t}");
+        let run = t.find("Running now").unwrap();
+        let wait = t.find("Waiting for your yes").unwrap();
+        let late = t.find("Lately").unwrap();
+        assert!(run < wait && wait < late, "{t}");
+        assert!(t[run..wait].contains("ACME-401"), "{t}");
+        assert!(t[wait..late].contains("ACME-402"), "{t}");
+        // Nothing yet: each part says so, and the machine line says why
+        // nothing would come.
+        let none = watch_text(
+            &[],
+            Some(&status(vec![runner_api::Readiness::ClaudeSignedOut], false)),
             NOW,
         );
-        assert_eq!(
-            watch_lines(&r),
-            [
-                "FERN-12  Let shoppers save a cart for later · Coding · 3 of 7 tasks · shop",
-                "FERN-8  Let shoppers save a cart for later · changes sent · shop"
-            ]
-        );
-        assert!(watch_lines(&[])[0].contains("as soon as it starts"));
-    }
-
-    #[test]
-    fn the_machine_line_says_why_nothing_would_come() {
-        let mut out = status(Vec::new());
-        assert!(machine_line(Some(&out), NOW).starts_with("Ready: tickets run on this "));
-        out.readiness = vec![runner_api::Readiness::ClaudeSignedOut];
         assert!(
-            machine_line(Some(&out), NOW).starts_with("Not running tickets: Claude is signed out")
+            none.starts_with("Not running tickets: Claude is signed out"),
+            "{none}"
         );
-        assert!(machine_line(None, NOW).contains("service isn't running"));
+        assert!(
+            none.contains("Nothing. A ticket shows up here as soon as it starts."),
+            "{none}"
+        );
+        let paused = watch_text(&[], Some(&status(Vec::new(), true)), NOW);
+        assert!(
+            paused.starts_with("Paused: new tickets run in CoderHelm's cloud."),
+            "{paused}"
+        );
+        assert!(watch_text(&[], None, NOW).contains("service isn't running"));
     }
 }

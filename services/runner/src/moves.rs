@@ -88,48 +88,24 @@ pub fn cmd_move(args: &[String]) -> i32 {
     let run_id = crate::runs::find(&crate::runs::list(), key)
         .map(|e| e.run_id)
         .unwrap_or_else(|| key.trim().to_string());
-    match ask(&api, &cfg.device_id, &run_id, key, &req) {
-        Ok(t) => {
-            println!("{t}");
-            0
-        }
-        Err(t) => {
-            eprintln!("{t}");
-            1
-        }
-    }
-}
-
-/// Asks the server for the move; answers what happens next, or why not.
-fn ask(
-    api: &Api,
-    dev: &str,
-    run_id: &str,
-    key: &str,
-    req: &WhereRequest,
-) -> Result<String, String> {
     let id: String = run_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         .collect();
-    match api.call::<_, Value>(dev, &format!("/api/runner/runs/{id}/move"), req) {
-        Ok(a) => Ok(said(key, req, &a)),
-        Err(ApiError::Refused { body, .. }) => Err(body.message),
-        Err(e) => Err(format!(
-            "CoderHelm couldn't be reached ({}). Try again.",
-            e.code()
-        )),
+    match api.call::<_, Value>(&cfg.device_id, &format!("/api/runner/runs/{id}/move"), &req) {
+        Ok(a) => {
+            println!("{}", said(key, &req, &a));
+            0
+        }
+        Err(ApiError::Refused { body, .. }) => {
+            eprintln!("{}", body.message);
+            1
+        }
+        Err(e) => {
+            eprintln!("CoderHelm couldn't be reached ({}). Try again.", e.code());
+            1
+        }
     }
-}
-
-/// The same from `coderhelm watch`, for the run a key was pressed on.
-pub fn move_run(
-    r: &crate::steer_cli::Remote,
-    run_id: &str,
-    ticket: &str,
-    to: &str,
-) -> Result<String, String> {
-    ask(&r.api, &r.dev, run_id, ticket, &request_for(to, &r.dev)?)
 }
 
 #[cfg(test)]

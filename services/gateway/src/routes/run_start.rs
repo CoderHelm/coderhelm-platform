@@ -266,7 +266,11 @@ async fn github_ticket(
         assignee_id,
         ..Default::default()
     };
-    super::local_runs::own_start(&mut message, &claims.sub);
+    // The issue's assignees were read just now: settled by the tracker,
+    // and the person's own issue goes to their Mac.
+    message.started_by = Some(claims.sub.clone());
+    let now = common::local_runs::assignee::Now::Github(message.assignee_id.clone());
+    super::local_runs::settle(state, &mut message, now).await;
     Ok((message, ticket_id))
 }
 

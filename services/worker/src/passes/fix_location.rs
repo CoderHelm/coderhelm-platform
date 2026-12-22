@@ -387,6 +387,15 @@ pub struct FixDecision {
     /// them itself (`followups`), never a person.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub followup_tickets: Vec<common::followup_tickets::Draft>,
+    /// The tickets and pull requests that build what this ticket needs and
+    /// haven't merged yet, one each: the run waits for all of them
+    /// (`change_wait`).
+    #[serde(
+        default,
+        deserialize_with = "string_or_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub waits_for: Vec<String>,
 }
 
 /// One step of the whole job, and who does it.
@@ -1255,6 +1264,7 @@ A run does everything the ticket needs; work outside the code is the exception. 
 Give every step a `kind` and a `target`: the run picks each step's action from them, not from its wording.
 Each step says who does it: `this_pr` (this change), `other_repo` (a pull request in another repository, named in `repo`), `person` (a person or team, named in `owner`) or `vendor` (an outside company, named in `owner`). When the plan spans several repositories, order the `## owner/repo` groups in tasks.md in the order they must merge.
 When the ticket's deliverable includes follow-up tickets (an audit or a scoping ticket that ends in tickets for the fixes), write each one in `followup_tickets`. CoderHelm files them itself once the plan is written, through the team's ticket tracker (the source ticket's Jira project, linked to it; GitHub issues for a team without Jira), and posts the new keys on the ticket. Filing them is never a `person` step, an `outside_change` step or a question, and never a reason to ask for access.
+When what this ticket changes, tests or releases is being built by other tickets or open pull requests and isn't on the base branch yet, list each of them in `waits_for`, by ticket key or `owner/repo#number`. When nothing can be built before they merge, use `outside_code` with no step for a person: the run waits for all of them and plans again by itself once they merge. When part of it can be built now, plan that part as `code` and still list them. Never ask a person whether to wait.
 
 After the four openspec files, output this block (JSON, all fields required; `outside_change` is null for `code`):
 
@@ -1288,6 +1298,7 @@ After the four openspec files, output this block (JSON, all fields required; `ou
   "history_check": "only when the prompt has a ticket history: each earlier pull request by number, what you reuse from it, what changes this time and why (and for one closed without a reason in its comments: who closed it and when); otherwise empty",
   "questions": ["each question only a person can answer, one decision each; [] when there are none"],
   "followup_tickets": [{"summary": "one line: the ticket's title", "description": "what to do and where (files, lines, records), and how to tell it is done"}],
+  "waits_for": ["each ticket key or owner/repo#number whose unmerged change this ticket needs first; [] when there is none"],
   "next_step": {"action": "only when `fix_location` is `unknown` because the next step is one you can't take: that ONE action for a person", "why_person": "the access or tool you lack", "outcomes": [{"if": "what the person sees", "means": "what that means for the fix"}]},
   "end_to_end": [
     {"step": "each step the ticket needs to work in production", "by": "this_pr | other_repo | person | vendor", "owner": "who does it (a team, a role, the vendor); empty for this_pr", "repo": "owner/repo for this_pr and other_repo steps"}

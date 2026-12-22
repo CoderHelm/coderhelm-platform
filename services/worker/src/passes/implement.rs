@@ -157,6 +157,10 @@ pub struct ImplementResult {
     pub outside_plan: Vec<(String, String)>,
     /// Edits the round was refused and never made.
     pub refused: Vec<super::write_guard::Refusal>,
+    /// Writes CoderHelm's own live guard refused (`live_guard`: a reformat,
+    /// a selector no probe saw) and the round never made. A round that
+    /// changed no file but has some didn't find nothing to change.
+    pub guarded: Vec<super::write_guard::Refusal>,
     /// Commands (and `run_checks`) the coder asked for that this step had
     /// too little time left to start: owed, never dropped. The pass then
     /// counts as cut short, and the round continues in a fresh step that
@@ -618,10 +622,13 @@ pub async fn run(
     // Selectors on another company's page come from a probe of it, and a
     // write carries only the lines the change needs (`live_guard`).
     let live_guard = super::live_guard::LiveGuard::new(
-        super::live_guard::format_cmds(&ci_steps),
+        super::live_guard::format_cmds(&ci, &ci_steps),
         super::web_check::team_domains(state, &msg.team_id).await,
         super::live_guard::branch_records(github, &msg.repo_owner, &msg.repo_name, branch).await,
-    );
+    )
+    // A round that turns a red check green is never refused the change that
+    // does it.
+    .for_round(round_for.is_ci_fix(), review_feedback.unwrap_or_default());
 
     // A bounded round's write tools take the reason for an edit outside
     // its files.
@@ -985,6 +992,7 @@ pub async fn run(
             checks_on,
             setup_install,
             ci_steps,
+            ci_commands: ci.clone(),
             own_told: std::sync::Mutex::new(Vec::new()),
             check_results: std::sync::Mutex::new(Vec::new()),
             sandbox_record: std::sync::Mutex::new(Default::default()),
@@ -1071,6 +1079,7 @@ pub async fn run(
                         writes: Default::default(),
                         outside_plan: Vec::new(),
                         refused: Vec::new(),
+                        guarded: Vec::new(),
                         owed: Vec::new(),
                         description_rebuild: false,
                     });
@@ -1565,6 +1574,7 @@ pub async fn run(
         writes,
         outside_plan,
         refused,
+        guarded: executor.write_executor.live.refused(),
         owed,
         evidence: super::proof::RunEvidence {
             sources,
@@ -2331,6 +2341,9 @@ struct WriteToolExecutor<'a> {
     /// run_checks runs each as its own step. Empty when there are none / no
     /// sandbox.
     ci_steps: Vec<super::checks::Step>,
+    /// Every check command CI runs: a failed format step is written by the
+    /// formatter CI checks with (`format_fix`).
+    ci_commands: Vec<super::checks::CiCommand>,
     /// What the most recent run_checks came to, one line per step (which
     /// command, which kind of check, PASS or FAIL). The run's evidence, so
     /// the proof check reads facts instead of the coder's account.
@@ -3316,6 +3329,12 @@ impl<'a> WriteToolExecutor<'a> {
     /// The live guard's say on a write of `path` from `old` (`None`: a new
     /// file) to `new`: the text to write, or the refusal the coder reads.
     async fn live_write(&self, path: &str, old: Option<&str>, new: &str) -> Result<String, String> {
+        let said = self.live_shape(path, old, new).await;
+        self.live.settle(path, &said);
+        said
+    }
+
+    async fn live_shape(&self, path: &str, old: Option<&str>, new: &str) -> Result<String, String> {
         let text = match old {
             Some(old) => {
                 // Whether the change already changes the file: a reformat
@@ -3889,10 +3908,11 @@ impl<'a> WriteToolExecutor<'a> {
             &changed,
         )
         .await;
+        // CI's own command on the files CI gives it: the branch's.
+        let ci_steps = super::checks::with_changed_files(&self.ci_steps, &changed);
         // What a browser suite covers is CI's, whatever else runs here.
         let browser = package.browser.clone();
-        let steps =
-            super::push_checks::merge_steps(check_steps(&plan, &self.ci_steps), package.steps);
+        let steps = super::push_checks::merge_steps(check_steps(&plan, &ci_steps), package.steps);
         if steps.is_empty() {
             note(LogOutcome::soft_fail(
                 "not run: nothing the branch changes is in a package to check",
@@ -4113,6 +4133,16 @@ impl<'a> WriteToolExecutor<'a> {
                              that is not a problem in the code. {locks} Call run_checks again \
                              before reading the results below.\n\n{report}"
                         );
+                    }
+                }
+                // Formatting is the formatter's to write, never the coder's:
+                // a red format step gets it here, in one commit.
+                let unformatted = steps.iter().zip(&codes).any(|(s, c)| {
+                    s.kinds.contains(&CheckKind::Format) && c.is_some_and(|c| c != 0)
+                });
+                if unformatted {
+                    if let Some(said) = self.format_changes().await? {
+                        report = format!("{said}\n\n{report}");
                     }
                 }
                 note(checks_outcome(passed, &codes));
@@ -4432,6 +4462,84 @@ impl<'a> WriteToolExecutor<'a> {
         Ok(Some(format!(
             "Lockfiles: {}.{advice} Never write a lockfile by hand.",
             repair.note()
+        )))
+    }
+
+    /// Runs the formatter CI checks with on the files the branch changes and
+    /// commits what it wrote (`format_fix`). `None` when CI checks none of
+    /// them, or there is no sandbox.
+    async fn format_changes(
+        &self,
+    ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+        use std::sync::atomic::Ordering;
+        let (Some(sandbox), Some(run_id)) = (&self.sandbox, &self.run_id) else {
+            return Ok(None);
+        };
+        let Some(plan) = super::format_fix::plan_on(
+            self.github,
+            (&self.owner, &self.repo),
+            &self.base_branch,
+            &self.branch,
+            &self.ci_commands,
+        )
+        .await
+        else {
+            return Ok(None);
+        };
+        if let Some(gate) = &self.policy {
+            match gate
+                .check_command(
+                    &plan.cmd,
+                    "Format the changed files with the repository's formatter",
+                )
+                .await
+            {
+                common::agent_policy::Outcome::Run { .. } => {}
+                common::agent_policy::Outcome::Stop(stop) => {
+                    crate::agent::policy::record_stop(&stop);
+                    return Err(Box::new(common::agent_policy::AgentStopped(stop)));
+                }
+                _ => return Ok(None),
+            }
+        }
+        let attempt = self.check_budget.fetch_add(1, Ordering::SeqCst);
+        if attempt >= MAX_CHECKS_PER_RUN {
+            return Ok(None);
+        }
+        let message =
+            self.commit_message("style: format the changed files with the repository's formatter");
+        let done = super::format_fix::run(
+            &super::generators::LockJob {
+                github: self.github,
+                owner: &self.owner,
+                repo: &self.repo,
+                branch: &self.branch,
+                run_id,
+                sandbox,
+                node: self.node_version.as_deref(),
+                deadline: self.deadline,
+                nonce: 850 + attempt,
+                message: &message,
+            },
+            &plan,
+        )
+        .await;
+        for p in &done.written {
+            self.mark_written(p.clone());
+            self.file_cache
+                .remove(&format!("{}:{}", self.branch, p))
+                .await;
+            self.scope_guard.allow(p);
+        }
+        Ok(Some(format!(
+            "Formatting: CoderHelm {}. {}",
+            done.note(),
+            if done.written.is_empty() {
+                "Fix what its step below names."
+            } else {
+                "Read those files again before you edit them, and never format by hand. The \
+                 format step below ran before this."
+            }
         )))
     }
 

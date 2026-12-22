@@ -1693,6 +1693,17 @@ pub struct TicketMessage {
     /// (`voyage_item`) and carried by every rebuild of the message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voyage_item: Option<String>,
+    /// How this run's assignee was settled
+    /// (`local_runs::assignee::settle`, the one step every new run of a
+    /// ticket passes). Kept on every re-send of the message, so a
+    /// continuation or a re-queue keeps its placement; `None` only on a
+    /// message no step settled yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_from: Option<crate::local_runs::assignee::Settled>,
+    /// The member who started this run by hand (their user id), when a
+    /// person did: their own ticket is their choice of their Mac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<String>,
 }
 
 fn is_blank(s: &Option<String>) -> bool {
@@ -1816,6 +1827,8 @@ impl Default for TicketMessage {
             merged_note: None,
             attempt: None,
             voyage_item: None,
+            route_from: None,
+            started_by: None,
         }
     }
 }
