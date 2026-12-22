@@ -25,7 +25,7 @@ use common::messages::{AwaitMergeMessage, WorkerMessage};
 
 use crate::models::{TicketMessage, TicketSource};
 use crate::passes::local_run::plan_here::{after_round, Draft, BEFORE_PLANNING};
-use crate::replay_git::{Git, BASE};
+use crate::replay_git::Git;
 use crate::WorkerState;
 
 const TEAM: &str = "TEAM#fernway";
@@ -233,6 +233,25 @@ async fn github(git: Arc<Mutex<Git>>) -> reqwest::Client {
         .unwrap()
 }
 
+/// Runs a replay on a thread with a deep stack: a whole step is one future,
+/// too deep unoptimised for a test's own thread.
+fn deep<F: std::future::Future<Output = ()>>(replay: impl FnOnce() -> F + Send + 'static) {
+    let ran = std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(replay())
+        })
+        .unwrap()
+        .join();
+    if let Err(why) = ran {
+        std::panic::resume_unwind(why);
+    }
+}
+
 // ── The replay ─────────────────────────────────────────────────────────
 
 struct Replay {
@@ -282,6 +301,7 @@ impl Replay {
             &[
                 ("pk", json!(TEAM)),
                 ("sk", json!("REPO#fernway/shop")),
+                ("repo_name", json!("fernway/shop")),
                 ("enabled", json!(true)),
             ],
         );
@@ -670,214 +690,232 @@ Given an item with a gift note, when the summary shows, then the note is under i
     .to_string()
 }
 
-#[tokio::test]
-async fn a_ready_machine_plans_and_the_cloud_calls_no_model() {
-    let mut r = Replay::new().await;
-    r.ready_machine().await;
-    r.step(r.ticket(Some(ANA))).await;
-    assert_eq!(r.row()["plan_on"], "mac", "{}", r.story());
-    assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
-    // What the cloud would have read is asked of the machine, with the
-    // ticket and the planner's own instructions.
-    let p = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap();
-    assert!(p
-        .system
-        .contains("You are the planning engineer for the fernway/shop"));
-    assert!(p.ask.contains("Add the gift note to the cart summary"));
-    assert!(p.ask.contains("shows the gift note under"));
-    assert!(p.ask.contains(BEFORE_PLANNING));
+#[test]
+fn a_ready_machine_plans_and_the_cloud_calls_no_model() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.ready_machine().await;
+        r.step(r.ticket(Some(ANA))).await;
+        assert_eq!(r.row()["plan_on"], "mac", "{}", r.story());
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
+        // What the cloud would have read is asked of the machine, with the
+        // ticket and the planner's own instructions.
+        let p = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap();
+        assert!(p
+            .system
+            .contains("You are the planning engineer for the fernway/shop"));
+        assert!(p.ask.contains("Add the gift note to the cart summary"));
+        assert!(p.ask.contains("shows the gift note under"));
+        assert!(p.ask.contains(BEFORE_PLANNING));
 
-    // A plan without its tasks goes back to the machine, not to a model here.
-    let whole = good_plan();
-    let cut = whole.replace("```tasks.md", "```notes.md");
-    let next = r.machine_ends_plan(&cut, RouteReason::AssigneeRunner).await;
-    r.step(next).await;
-    let again = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap().ask;
-    assert!(again.contains("## Your plan, sent back"), "{}", r.story());
-    assert!(again.contains("`tasks.md` is missing"), "{again}");
-    assert!(again.contains(BEFORE_PLANNING));
-    assert!(again.contains("The summary never read the note."));
-    assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
+        // A plan without its tasks goes back to the machine, not to a model here.
+        let whole = good_plan();
+        let cut = whole.replace("```tasks.md", "```notes.md");
+        let next = r.machine_ends_plan(&cut, RouteReason::AssigneeRunner).await;
+        r.step(next).await;
+        let again = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap().ask;
+        assert!(again.contains("## Your plan, sent back"), "{}", r.story());
+        assert!(again.contains("`tasks.md` is missing"), "{again}");
+        assert!(again.contains(BEFORE_PLANNING));
+        assert!(again.contains("The summary never read the note."));
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
 
-    // The whole plan stands, and the code goes to the machine too.
-    let next = r
-        .machine_ends_plan(&whole, RouteReason::AssigneeRunner)
-        .await;
-    r.step(next).await;
-    let code = r.brief(1).await.unwrap_or_else(|| panic!("{}", r.story()));
-    assert_eq!(code.kind, RoundKind::Initial);
-    assert_eq!(code.plan.len(), 2);
-    assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
-    assert_eq!(r.sandbox_jobs(), 0);
-    assert_eq!(r.row()["cost_usd"].as_f64().unwrap_or(0.0), 0.0);
+        // The whole plan stands, and the code goes to the machine too.
+        let next = r
+            .machine_ends_plan(&whole, RouteReason::AssigneeRunner)
+            .await;
+        r.step(next).await;
+        let code = r.brief(1).await.unwrap_or_else(|| panic!("{}", r.story()));
+        assert_eq!(code.kind, RoundKind::Initial);
+        assert_eq!(code.plan.len(), 2);
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
+        assert_eq!(r.sandbox_jobs(), 0);
+        assert_eq!(r.row()["cost_usd"].as_f64().unwrap_or(0.0), 0.0);
+    });
 }
 
-#[tokio::test]
-async fn a_second_plan_that_still_lacks_something_stands_with_its_gaps() {
-    let mut r = Replay::new().await;
-    r.ready_machine().await;
-    r.step(r.ticket(Some(ANA))).await;
-    let thin = good_plan().replace("## Smallest change", "## Change");
-    let next = r
-        .machine_ends_plan(&thin, RouteReason::AssigneeRunner)
-        .await;
-    r.step(next).await;
-    assert_eq!(r.row()["plan_asked_again"], "1", "{}", r.story());
-    let next = r
-        .machine_ends_plan(&thin, RouteReason::AssigneeRunner)
-        .await;
-    r.step(next).await;
-    assert!(r.brief(1).await.is_some(), "{}", r.story());
-    assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
+#[test]
+fn a_second_plan_that_still_lacks_something_stands_with_its_gaps() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.ready_machine().await;
+        r.step(r.ticket(Some(ANA))).await;
+        let thin = good_plan().replace("## Smallest change", "## Change");
+        let next = r
+            .machine_ends_plan(&thin, RouteReason::AssigneeRunner)
+            .await;
+        r.step(next).await;
+        assert_eq!(r.row()["plan_asked_again"], "1", "{}", r.story());
+        let next = r
+            .machine_ends_plan(&thin, RouteReason::AssigneeRunner)
+            .await;
+        r.step(next).await;
+        assert!(r.brief(1).await.is_some(), "{}", r.story());
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
+    });
 }
 
-#[tokio::test]
-async fn a_machine_that_goes_away_before_planning_leaves_the_reading_to_the_cloud() {
-    let mut r = Replay::new().await;
-    r.ready_machine().await;
-    r.step(r.ticket(Some(ANA))).await;
-    assert!(r.steps().is_empty());
-    let next = r
-        .machine_ends_plan("", RouteReason::AssigneeOfflineWaited)
-        .await;
-    assert_eq!(next.plan_on.as_deref(), Some("cloud:mac_busy"));
-    r.step(next).await;
-    let steps = r.steps();
-    // The ticket is read properly before the cloud plans it.
-    let at = |s: &str| steps.iter().position(|x| *x == s);
-    assert!(at("triage").is_some(), "{}", r.story());
-    assert!(at("triage") < at("plan"), "{}", r.story());
+#[test]
+fn a_machine_that_goes_away_before_planning_leaves_the_reading_to_the_cloud() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.ready_machine().await;
+        r.step(r.ticket(Some(ANA))).await;
+        assert!(r.steps().is_empty());
+        let next = r
+            .machine_ends_plan("", RouteReason::AssigneeOfflineWaited)
+            .await;
+        assert_eq!(next.plan_on.as_deref(), Some("cloud:mac_busy"));
+        r.step(next).await;
+        let steps = r.steps();
+        // The ticket is read properly before the cloud plans it.
+        let at = |s: &str| steps.iter().position(|x| *x == s);
+        assert!(at("triage").is_some(), "{}", r.story());
+        assert!(at("triage") < at("plan"), "{}", r.story());
+    });
 }
 
-#[tokio::test]
-async fn a_machine_asked_again_that_goes_away_keeps_its_first_plan() {
-    let mut r = Replay::new().await;
-    r.ready_machine().await;
-    r.step(r.ticket(Some(ANA))).await;
-    let thin = good_plan().replace("## Smallest change", "## Change");
-    let next = r
-        .machine_ends_plan(&thin, RouteReason::AssigneeRunner)
-        .await;
-    r.step(next).await;
-    let next = r
-        .machine_ends_plan("", RouteReason::AssigneeOfflineWaited)
-        .await;
-    assert_eq!(next.plan_on.as_deref(), Some("draft"));
-    r.step(next).await;
-    assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
+#[test]
+fn a_machine_asked_again_that_goes_away_keeps_its_first_plan() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.ready_machine().await;
+        r.step(r.ticket(Some(ANA))).await;
+        let thin = good_plan().replace("## Smallest change", "## Change");
+        let next = r
+            .machine_ends_plan(&thin, RouteReason::AssigneeRunner)
+            .await;
+        r.step(next).await;
+        let next = r
+            .machine_ends_plan("", RouteReason::AssigneeOfflineWaited)
+            .await;
+        assert_eq!(next.plan_on.as_deref(), Some("draft"));
+        r.step(next).await;
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.story());
+    });
 }
 
-#[tokio::test]
-async fn a_cloud_run_reads_and_plans_as_before() {
-    let r = Replay::new().await;
-    r.step(r.ticket(None)).await;
-    let steps = r.steps();
-    assert_eq!(steps.first(), Some(&"triage"), "{}", r.story());
-    assert!(steps.contains(&"plan"), "{}", r.story());
+#[test]
+fn a_cloud_run_reads_and_plans_as_before() {
+    deep(|| async {
+        let r = Replay::new().await;
+        r.step(r.ticket(None)).await;
+        let steps = r.steps();
+        assert_eq!(steps.first(), Some(&"triage"), "{}", r.story());
+        assert!(steps.contains(&"plan"), "{}", r.story());
+    });
 }
 
-#[tokio::test]
-async fn planning_in_the_cloud_and_coding_on_the_machine_is_as_before() {
-    let r = Replay::new().await;
-    r.ready_machine().await;
-    r.aws.store.put(
-        "settings",
-        &[
-            ("pk", json!(TEAM)),
-            ("sk", json!(format!("LOCAL_PERSON#{ANA}"))),
-            ("data", json!("{\"plan_here\":false}")),
-        ],
-    );
-    r.step(r.ticket(Some(ANA))).await;
-    let steps = r.steps();
-    assert_eq!(steps.first(), Some(&"triage"), "{}", r.story());
-    assert!(steps.contains(&"plan"), "{}", r.story());
-    assert_eq!(r.row()["plan_reason"], "setting_off", "{}", r.story());
-    assert_eq!(
-        r.brief(1).await.map(|b| b.kind),
-        Some(RoundKind::Initial),
-        "{}",
-        r.story()
-    );
+#[test]
+fn planning_in_the_cloud_and_coding_on_the_machine_is_as_before() {
+    deep(|| async {
+        let r = Replay::new().await;
+        r.ready_machine().await;
+        r.aws.store.put(
+            "settings",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!(format!("LOCAL_PERSON#{ANA}"))),
+                ("data", json!("{\"plan_here\":false}")),
+            ],
+        );
+        r.step(r.ticket(Some(ANA))).await;
+        let steps = r.steps();
+        assert_eq!(steps.first(), Some(&"triage"), "{}", r.story());
+        assert!(steps.contains(&"plan"), "{}", r.story());
+        assert_eq!(r.row()["plan_reason"], "setting_off", "{}", r.story());
+        assert_eq!(
+            r.brief(1).await.map(|b| b.kind),
+            Some(RoundKind::Initial),
+            "{}",
+            r.story()
+        );
+    });
 }
 
 /// The whole way, from the ticket to the merged pull request: the machine
 /// plans, codes, checks and reviews. The cloud asks no model and starts no
 /// sandbox; the repository's CI and a person's approval decide the merge.
-#[tokio::test]
-async fn a_whole_run_on_a_machine_uses_no_model_and_no_sandbox_in_the_cloud() {
-    let mut r = Replay::new().await;
-    r.to_the_code().await;
-    assert!(r.brief(1).await.unwrap().recheck.is_some());
-    r.machine_sends(1, NOTED, Some(all_passed())).await;
-    r.go_on().await;
-    let (head, pull) = {
-        let g = r.git.lock().unwrap();
-        (g.head(), g.pull.clone())
-    };
-    let pull = pull.unwrap_or_else(|| panic!("no pull request\n{}", r.whole_story()));
-    assert_eq!(r.git.lock().unwrap().author(&head), "Ana Moreau");
-    assert!(
-        pull.body.contains("shows an item's gift note"),
-        "{}",
-        pull.body
-    );
-    assert!(
-        pull.body
-            .contains("On Ana Moreau's machine, in a fresh copy"),
-        "{}",
-        pull.body
-    );
-    assert!(
-        !pull.body.contains("checked again by CoderHelm"),
-        "{}",
-        pull.body
-    );
+#[test]
+fn a_whole_run_on_a_machine_uses_no_model_and_no_sandbox_in_the_cloud() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.to_the_code().await;
+        assert!(r.brief(1).await.unwrap().recheck.is_some());
+        r.machine_sends(1, NOTED, Some(all_passed())).await;
+        r.go_on().await;
+        let (head, pull) = {
+            let g = r.git.lock().unwrap();
+            (g.head(), g.pull.clone())
+        };
+        let pull = pull.unwrap_or_else(|| panic!("no pull request\n{}", r.whole_story()));
+        assert_eq!(r.git.lock().unwrap().author(&head), "Ana Moreau");
+        assert!(
+            pull.body.contains("shows an item's gift note"),
+            "{}",
+            pull.body
+        );
+        assert!(
+            pull.body
+                .contains("On Ana Moreau's machine, in a fresh copy"),
+            "{}",
+            pull.body
+        );
+        assert!(
+            !pull.body.contains("checked again by CoderHelm"),
+            "{}",
+            pull.body
+        );
 
-    // CI passes, someone else approves: it merges, and not before.
-    r.git.lock().unwrap().approved_by = vec!["devon-li"];
-    r.merge_gate().await;
-    assert!(!r.merged(), "CI is still running\n{}", r.whole_story());
-    r.git.lock().unwrap().ci = Some("success");
-    r.go_on().await;
-    r.git.lock().unwrap().pull.as_mut().unwrap().draft = false;
-    r.merge_gate().await;
-    assert!(r.merged(), "{}", r.whole_story());
+        // CI passes, someone else approves: it merges, and not before.
+        r.git.lock().unwrap().approved_by = vec!["devon-li"];
+        r.merge_gate().await;
+        assert!(!r.merged(), "CI is still running\n{}", r.whole_story());
+        r.git.lock().unwrap().ci = Some("success");
+        r.go_on().await;
+        r.git.lock().unwrap().pull.as_mut().unwrap().draft = false;
+        r.merge_gate().await;
+        assert!(r.merged(), "{}", r.whole_story());
 
-    assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.whole_story());
-    assert_eq!(r.sandbox_jobs(), 0, "{}", r.whole_story());
-    assert_eq!(r.row()["cost_usd"].as_f64().unwrap_or(0.0), 0.0);
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.whole_story());
+        assert_eq!(r.sandbox_jobs(), 0, "{}", r.whole_story());
+        assert_eq!(r.row()["cost_usd"].as_f64().unwrap_or(0.0), 0.0);
+    });
 }
 
 /// A runner from before the fresh copy sends no re-check: the cloud's
 /// sandbox checks the work, as it did.
-#[tokio::test]
-async fn an_older_runners_work_is_checked_in_the_cloud() {
-    let mut r = Replay::new().await;
-    r.to_the_code().await;
-    r.machine_sends(1, NOTED, None).await;
-    assert!(r.sandbox_jobs() > 0, "{}", r.whole_story());
-    assert!(r.row()["progress_notes"]
-        .to_string()
-        .contains("an update does it on the machine"));
+#[test]
+fn an_older_runners_work_is_checked_in_the_cloud() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.to_the_code().await;
+        r.machine_sends(1, NOTED, None).await;
+        assert!(r.sandbox_jobs() > 0, "{}", r.whole_story());
+        assert!(r.row()["progress_notes"]
+            .to_string()
+            .contains("an update does it on the machine"));
+    });
 }
 
 /// "Check again in the cloud": the team's switch brings the sandbox back.
-#[tokio::test]
-async fn the_teams_switch_checks_again_in_the_cloud() {
-    let mut r = Replay::new().await;
-    r.to_the_code().await;
-    let store = common::agent_policy::store::DynamoStore::new(
-        r.state.dynamo.clone(),
-        r.state.config.settings_table_name.clone(),
-    );
-    let mut p = common::agent_policy::TeamPolicy::starting();
-    p.local_runs.cloud_recheck = true;
-    common::agent_policy::store::PolicyStore::save(&store, TEAM, &p, 0)
-        .await
-        .unwrap();
-    r.machine_sends(1, NOTED, Some(all_passed())).await;
-    assert!(r.sandbox_jobs() > 0, "{}", r.whole_story());
+#[test]
+fn the_teams_switch_checks_again_in_the_cloud() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.to_the_code().await;
+        let store = common::agent_policy::store::DynamoStore::new(
+            r.state.dynamo.clone(),
+            r.state.config.settings_table_name.clone(),
+        );
+        let mut p = common::agent_policy::TeamPolicy::starting();
+        p.local_runs.cloud_recheck = true;
+        common::agent_policy::store::PolicyStore::save(&store, TEAM, &p, 0)
+            .await
+            .unwrap();
+        r.machine_sends(1, NOTED, Some(all_passed())).await;
+        assert!(r.sandbox_jobs() > 0, "{}", r.whole_story());
+    });
 }
 
 const WITH_ZOD: &str =
@@ -897,52 +935,56 @@ fn zod_lock(hash: &str) -> String {
 
 /// A new dependency: the machine writes the lockfile, code finds each new
 /// package in the public registry, and no sandbox runs.
-#[tokio::test]
-async fn a_machines_lockfile_is_checked_against_the_registry_and_taken() {
-    let mut r = Replay::new().await;
-    r.git
-        .lock()
-        .unwrap()
-        .published
-        .insert("zod/3.0.0", "sha512-real==");
-    r.to_the_code().await;
-    let lock = zod_lock("sha512-real==");
-    r.machine_sends_with(1, NOTED, Some(all_passed()), Some((WITH_ZOD, lock.clone())))
-        .await;
-    assert_eq!(r.sandbox_jobs(), 0, "{}", r.whole_story());
-    r.go_on().await;
-    let g = r.git.lock().unwrap();
-    let branch = g.pull.as_ref().expect("a pull request").branch.clone();
-    assert_eq!(g.read(&branch, "package-lock.json"), Some(lock));
-    drop(g);
-    assert_eq!(r.sandbox_jobs(), 0, "{}", r.whole_story());
-    assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.whole_story());
+#[test]
+fn a_machines_lockfile_is_checked_against_the_registry_and_taken() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.git
+            .lock()
+            .unwrap()
+            .published
+            .insert("zod/3.0.0", "sha512-real==");
+        r.to_the_code().await;
+        let lock = zod_lock("sha512-real==");
+        r.machine_sends_with(1, NOTED, Some(all_passed()), Some((WITH_ZOD, lock.clone())))
+            .await;
+        assert_eq!(r.sandbox_jobs(), 0, "{}", r.whole_story());
+        r.go_on().await;
+        let g = r.git.lock().unwrap();
+        let branch = g.pull.as_ref().expect("a pull request").branch.clone();
+        assert_eq!(g.read(&branch, "package-lock.json"), Some(lock));
+        drop(g);
+        assert_eq!(r.sandbox_jobs(), 0, "{}", r.whole_story());
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.whole_story());
+    });
 }
 
 /// A hash the registry doesn't publish is never taken: the lockfile is
 /// written again in the sandbox, and the log says why.
-#[tokio::test]
-async fn a_lockfile_the_registry_doesnt_publish_is_never_taken() {
-    let mut r = Replay::new().await;
-    r.git
-        .lock()
-        .unwrap()
-        .published
-        .insert("zod/3.0.0", "sha512-real==");
-    r.to_the_code().await;
-    let lock = zod_lock("sha512-forged==");
-    r.machine_sends_with(1, NOTED, Some(all_passed()), Some((WITH_ZOD, lock.clone())))
-        .await;
-    assert!(r.sandbox_jobs() > 0, "{}", r.whole_story());
-    assert!(
-        r.row()["progress_notes"]
-            .to_string()
-            .contains("isn't what the public registry publishes"),
-        "{}",
-        r.whole_story()
-    );
-    let g = r.git.lock().unwrap();
-    assert!(g.every_text("package-lock.json").iter().all(|t| *t != lock));
+#[test]
+fn a_lockfile_the_registry_doesnt_publish_is_never_taken() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.git
+            .lock()
+            .unwrap()
+            .published
+            .insert("zod/3.0.0", "sha512-real==");
+        r.to_the_code().await;
+        let lock = zod_lock("sha512-forged==");
+        r.machine_sends_with(1, NOTED, Some(all_passed()), Some((WITH_ZOD, lock.clone())))
+            .await;
+        assert!(r.sandbox_jobs() > 0, "{}", r.whole_story());
+        assert!(
+            r.row()["progress_notes"]
+                .to_string()
+                .contains("isn't what the public registry publishes"),
+            "{}",
+            r.whole_story()
+        );
+        let g = r.git.lock().unwrap();
+        assert!(g.every_text("package-lock.json").iter().all(|t| *t != lock));
+    });
 }
 
 /// The base's change of the line the run's change is on.
@@ -1021,74 +1063,80 @@ impl Replay {
 
 /// Both sides changed one line: the machine settles it, CoderHelm makes the
 /// merge commit from both sides, and no model or sandbox runs in the cloud.
-#[tokio::test]
-async fn a_conflict_with_the_base_is_settled_on_the_machine() {
-    let mut r = Replay::new().await;
-    let base = r.conflicting().await;
-    let before = r.git.lock().unwrap().head();
-    r.go_on().await;
-    let brief = r
-        .brief(2)
-        .await
-        .unwrap_or_else(|| panic!("no conflict round\n{}", r.whole_story()));
-    assert_eq!(
-        brief.kind,
-        common::local_runs::api::run::RoundKind::Conflict
-    );
-    let ask = brief.fix.unwrap().merge.unwrap();
-    assert_eq!(ask.base_sha, base);
-    assert_eq!(ask.files, vec!["src/cart/summary.ts"]);
-    assert_eq!(
-        r.git.lock().unwrap().head(),
-        before,
-        "nothing is pushed before the machine settles it"
-    );
-
-    r.machine_settles(2, BOTH)
-        .await
-        .unwrap_or_else(|e| panic!("{e}\n{}", r.whole_story()));
-    {
-        let g = r.git.lock().unwrap();
-        let branch = g.pull.as_ref().unwrap().branch.clone();
+#[test]
+fn a_conflict_with_the_base_is_settled_on_the_machine() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let base = r.conflicting().await;
+        let before = r.git.lock().unwrap().head();
+        r.go_on().await;
+        let brief = r
+            .brief(2)
+            .await
+            .unwrap_or_else(|| panic!("no conflict round\n{}", r.whole_story()));
         assert_eq!(
-            g.read(&branch, "src/cart/summary.ts").as_deref(),
-            Some(BOTH)
+            brief.kind,
+            common::local_runs::api::run::RoundKind::Conflict
         );
-        assert_eq!(g.parents(&g.head()), vec![before, base]);
-    }
-    assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.whole_story());
-    assert_eq!(r.sandbox_jobs(), 0, "{}", r.whole_story());
+        let ask = brief.fix.unwrap().merge.unwrap();
+        assert_eq!(ask.base_sha, base);
+        assert_eq!(ask.files, vec!["src/cart/summary.ts"]);
+        assert_eq!(
+            r.git.lock().unwrap().head(),
+            before,
+            "nothing is pushed before the machine settles it"
+        );
+
+        r.machine_settles(2, BOTH)
+            .await
+            .unwrap_or_else(|e| panic!("{e}\n{}", r.whole_story()));
+        {
+            let g = r.git.lock().unwrap();
+            let branch = g.pull.as_ref().unwrap().branch.clone();
+            assert_eq!(
+                g.read(&branch, "src/cart/summary.ts").as_deref(),
+                Some(BOTH)
+            );
+            assert_eq!(g.parents(&g.head()), vec![before, base]);
+        }
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.whole_story());
+        assert_eq!(r.sandbox_jobs(), 0, "{}", r.whole_story());
+    });
 }
 
 /// Text that still has a conflict marker is never merged.
-#[tokio::test]
-async fn a_merge_the_machine_left_open_is_never_pushed() {
-    let mut r = Replay::new().await;
-    r.conflicting().await;
-    r.go_on().await;
-    let before = r.git.lock().unwrap().head();
-    let open = format!("<<<<<<< HEAD\n{NOTED}=======\n{TRIMMED}>>>>>>> base\n");
-    let _ = r.machine_settles(2, &open).await;
-    let head = r.git.lock().unwrap().head();
-    assert_eq!(head, before, "{}", r.whole_story());
+#[test]
+fn a_merge_the_machine_left_open_is_never_pushed() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.conflicting().await;
+        r.go_on().await;
+        let before = r.git.lock().unwrap().head();
+        let open = format!("<<<<<<< HEAD\n{NOTED}=======\n{TRIMMED}>>>>>>> base\n");
+        let _ = r.machine_settles(2, &open).await;
+        let head = r.git.lock().unwrap().head();
+        assert_eq!(head, before, "{}", r.whole_story());
+    });
 }
 
 /// A runner from before these rounds is never offered one: the cloud
 /// settles the conflict, and the log says so.
-#[tokio::test]
-async fn an_older_runners_conflict_is_settled_in_the_cloud() {
-    let mut r = Replay::new().await;
-    r.conflicting().await;
-    r.ready_with("0.1.13").await;
-    r.go_on().await;
-    assert!(r.brief(2).await.is_none(), "{}", r.whole_story());
-    assert!(
-        r.row()["progress_notes"]
-            .to_string()
-            .contains("settling the conflict with the base branch"),
-        "{}",
-        r.whole_story()
-    );
+#[test]
+fn an_older_runners_conflict_is_settled_in_the_cloud() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.conflicting().await;
+        r.ready_with("0.1.13").await;
+        r.go_on().await;
+        assert!(r.brief(2).await.is_none(), "{}", r.whole_story());
+        assert!(
+            r.row()["progress_notes"]
+                .to_string()
+                .contains("settling the conflict with the base branch"),
+            "{}",
+            r.whole_story()
+        );
+    });
 }
 
 /// The same plan, its tasks in two repositories.
@@ -1103,43 +1151,45 @@ fn plan_of_two() -> String {
 /// A ticket across two repositories: each was checked in its own fresh copy
 /// on the machine, so the cloud opens both pull requests with no model and
 /// no sandbox.
-#[tokio::test]
-async fn a_ticket_across_two_repositories_is_checked_on_the_machine_in_each() {
-    use base64::Engine;
-    use common::local_runs::store::PartUpload;
-    let mut r = Replay::new().await;
-    r.git.lock().unwrap().mail = Some(Box::new(Git::named("mail")));
-    r.aws.store.put(
-        "repos",
-        &[
-            ("pk", json!(TEAM)),
-            ("sk", json!("REPO#fernway/mail")),
-            ("enabled", json!(true)),
-        ],
-    );
-    r.ready_machine().await;
-    r.step(r.ticket(Some(ANA))).await;
-    let next = r
-        .machine_ends_plan(&plan_of_two(), RouteReason::AssigneeRunner)
-        .await;
-    r.step(next).await;
-    let brief = r
-        .brief(1)
-        .await
-        .unwrap_or_else(|| panic!("no code round\n{}", r.whole_story()));
-    assert_eq!(brief.repo, "fernway/shop");
-    assert_eq!(brief.parts.len(), 1);
-    assert!(brief.recheck.is_some() && brief.parts[0].recheck.is_some());
+#[test]
+fn a_ticket_across_two_repositories_is_checked_on_the_machine_in_each() {
+    deep(|| async {
+        use base64::Engine;
+        use common::local_runs::store::PartUpload;
+        let mut r = Replay::new().await;
+        r.git.lock().unwrap().mail = Some(Box::new(Git::named("mail")));
+        r.aws.store.put(
+            "repos",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!("REPO#fernway/mail")),
+                ("repo_name", json!("fernway/mail")),
+                ("enabled", json!(true)),
+            ],
+        );
+        r.ready_machine().await;
+        r.step(r.ticket(Some(ANA))).await;
+        let next = r
+            .machine_ends_plan(&plan_of_two(), RouteReason::AssigneeRunner)
+            .await;
+        r.step(next).await;
+        let brief = r
+            .brief(1)
+            .await
+            .unwrap_or_else(|| panic!("no code round\n{}", r.whole_story()));
+        assert_eq!(brief.repo, "fernway/shop");
+        assert_eq!(brief.parts.len(), 1);
+        assert!(brief.recheck.is_some() && brief.parts[0].recheck.is_some());
 
-    let t = r.tables();
-    let now = chrono::Utc::now().timestamp();
-    let lease = t
-        .claim_lease(TEAM, &r.run, "device:mbp", 1, brief.kind, now, &[])
-        .await
-        .unwrap()
-        .expect("the machine takes the round");
-    let work = |repo: &str, base: &str| {
-        Accepted {
+        let t = r.tables();
+        let now = chrono::Utc::now().timestamp();
+        let lease = t
+            .claim_lease(TEAM, &r.run, "device:mbp", 1, brief.kind, now, &[])
+            .await
+            .unwrap()
+            .expect("the machine takes the round");
+        let work = |repo: &str, base: &str| {
+            Accepted {
         base_sha: base.into(),
         repo: repo.into(),
         installation_id: 7,
@@ -1164,53 +1214,54 @@ async fn a_ticket_across_two_repositories_is_checked_on_the_machine_in_each() {
         recheck: Some(all_passed()),
         lockfiles: Default::default(),
     }
-    };
-    let part = &brief.parts[0];
-    t.put_blob(
-        &Tables::part_key(TEAM, &r.run, 1, &part.repo),
-        &PartUpload {
-            accepted: work(&part.repo, &part.base_sha),
-            regenerate: vec![],
-            flags: vec![],
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let key = Tables::blob_key(TEAM, &r.run, 1, "upload-1");
-    t.put_blob(&key, &work("fernway/shop", &brief.base_sha))
+        };
+        let part = &brief.parts[0];
+        t.put_blob(
+            &Tables::part_key(TEAM, &r.run, 1, &part.repo),
+            &PartUpload {
+                accepted: work(&part.repo, &part.base_sha),
+                regenerate: vec![],
+                flags: vec![],
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
-    crate::passes::local_run::land::run(
-        &r.state,
-        LandMessage {
-            team_id: TEAM.into(),
-            run_id: r.run.clone(),
-            round: 1,
-            epoch: lease.epoch,
-            upload_key: key,
-            regenerate: vec![],
-            flags: vec![],
-        },
-    )
-    .await
-    .unwrap();
-    r.go_on().await;
-    let story = r.whole_story();
-    {
-        let g = r.git.lock().unwrap();
-        let mail = g.mail.as_ref().unwrap();
-        for (name, of) in [("shop", &*g), ("mail", &**mail)] {
-            let pull = of
-                .pull
-                .as_ref()
-                .unwrap_or_else(|| panic!("no pull request in {name}\n{story}"));
-            assert_eq!(
-                of.read(&pull.branch, "src/cart/summary.ts").as_deref(),
-                Some(NOTED)
-            );
+        let key = Tables::blob_key(TEAM, &r.run, 1, "upload-1");
+        t.put_blob(&key, &work("fernway/shop", &brief.base_sha))
+            .await
+            .unwrap();
+        crate::passes::local_run::land::run(
+            &r.state,
+            LandMessage {
+                team_id: TEAM.into(),
+                run_id: r.run.clone(),
+                round: 1,
+                epoch: lease.epoch,
+                upload_key: key,
+                regenerate: vec![],
+                flags: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        r.go_on().await;
+        let story = r.whole_story();
+        {
+            let g = r.git.lock().unwrap();
+            let mail = g.mail.as_ref().unwrap();
+            for (name, of) in [("shop", &*g), ("mail", &**mail)] {
+                let pull = of
+                    .pull
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("no pull request in {name}\n{story}"));
+                assert_eq!(
+                    of.read(&pull.branch, "src/cart/summary.ts").as_deref(),
+                    Some(NOTED)
+                );
+            }
         }
-    }
-    assert_eq!(r.sandbox_jobs(), 0, "{}", r.whole_story());
-    assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.whole_story());
+        assert_eq!(r.sandbox_jobs(), 0, "{}", r.whole_story());
+        assert_eq!(r.steps(), Vec::<&str>::new(), "{}", r.whole_story());
+    });
 }
