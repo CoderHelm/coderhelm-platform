@@ -764,7 +764,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             let dir = Some(t.join(&p.workdir))
                 .filter(|d| !p.workdir.is_empty() && d.is_dir())
                 .unwrap_or_else(|| t.clone());
-            match crate::project::capture(&dir) {
+            match crate::project::capture(&dir, Some(t)) {
                 Ok((env, _)) => {
                     ready.used.shell = runner_api::project::ShellChoice::Login;
                     ready.used.managers =
