@@ -2167,6 +2167,9 @@ fn ticket_on(
         merged_note: None,
         attempt: None,
         voyage_item: None,
+        // A new run: the one step settles who it is for.
+        route_from: None,
+        started_by: None,
     }
 }
 
@@ -2531,6 +2534,9 @@ pub async fn act(state: &WorkerState, a: TestAction) -> Result<(), Err> {
                 merged_note: None,
                 attempt: None,
                 voyage_item: None,
+                // A new run: the one step settles who it is for.
+                route_from: None,
+                started_by: None,
             };
             enqueue(state, crate::models::WorkerMessage::Ticket(ticket)).await?;
             rec.status = "generating".into();
