@@ -44,7 +44,6 @@ pub struct RunUiProofAssertion {
     /// The frame at 1280 wide, by name (see `/ui-proof/media`); empty when
     /// none was kept.
     #[schema(example = "s0/head/a2-desktop.png")]
-    /// The frame at 1280 wide.
     pub desktop: String,
     /// The frame at 390 wide; empty when none was kept.
     #[schema(example = "")]
@@ -176,7 +175,6 @@ pub struct RunUiProof {
     #[schema(
         example = "2 of 3 checked: both work on this pull request and were broken on `main`. 1 couldn't be checked."
     )]
-    /// The check's title.
     pub title: String,
     /// The check's conclusion: `neutral`, `success` or `failure`.
     #[schema(example = "neutral")]
@@ -187,12 +185,13 @@ pub struct RunUiProof {
     /// It is being recorded now; the steps are what will be done.
     #[schema(example = false)]
     pub recording: bool,
-    /// What it cost: seconds in the sandbox, model tokens (already in the
-    /// run's own) and bytes kept.
+    /// Seconds it took in the sandbox.
     #[schema(example = 210)]
     pub build_secs: u64,
+    /// Model tokens it used, already counted in the run's own.
     #[schema(example = 9200)]
     pub tokens: u64,
+    /// Bytes kept.
     #[schema(example = 640000)]
     pub bytes: u64,
     /// The day the videos and pictures are deleted.
@@ -600,12 +599,16 @@ mod tests {
         assert_eq!(no_video(&item("completed", None)), None);
         assert_eq!(no_video(&item("completed", Some(off.clone()))), None);
         assert!(no_video(&item("merged", None)).is_some());
-        assert!(no_video(&Default::default()).unwrap().contains("no pull request"));
+        assert!(no_video(&Default::default())
+            .unwrap()
+            .contains("no pull request"));
         let used = ui::State {
             made: ui::MAX_PER_PR,
             ..off.clone()
         };
-        assert!(no_video(&item("completed", Some(used))).unwrap().contains("used all"));
+        assert!(no_video(&item("completed", Some(used)))
+            .unwrap()
+            .contains("used all"));
         // Off shows nothing; asked, the page says one is coming.
         let mut i = item("completed", Some(off));
         assert!(of_item(&i).is_none());

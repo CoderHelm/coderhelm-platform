@@ -222,7 +222,10 @@ fn a_criterion_the_model_left_out_gets_the_plans_own_scenario() {
 fn budgets_cut_steps_scenarios_and_name_what_they_cut() {
     assert_eq!(BUDGET.side_ms, 90_000);
     assert_eq!(BUDGET.total_ms, 360_000);
-    assert!(BUDGET.wall_ms < 12 * 60_000, "inside the sandbox's own wait");
+    assert!(
+        BUDGET.wall_ms < 12 * 60_000,
+        "inside the sandbox's own wait"
+    );
     // Fourteen steps: the last two are cut and the cut is said.
     let mut steps = vec![Step::Goto {
         path: "/cart".into(),
@@ -367,7 +370,10 @@ fn the_recorded_run_reads_as_each_criterions_two_sides() {
     assert!(!order.base.video.is_empty());
     // What a masked password field gets is said without it.
     let does = &order.head.assertions[0].does;
-    assert!(does.iter().any(|d| d.starts_with("Type a made-up value")), "{does:?}");
+    assert!(
+        does.iter().any(|d| d.starts_with("Type a made-up value")),
+        "{does:?}"
+    );
     assert!(!does.concat().contains("made-up-pass"));
     // The password typed into a masked field is in the trace: it never
     // leaves, and that is said.
@@ -399,8 +405,14 @@ fn the_pr_block_says_what_was_checked_and_links_the_video_with_no_picture_of_the
         b.contains("Checked on `abc1234`: this pull request on the preview, `main` on staging."),
         "{b}"
     );
-    assert!(b.contains("**[Watch it before and after the change ("), "{b}");
-    assert!(b.contains("](https://app.coderhelm.example/runs/detail?id=r1#ui-proof)**"), "{b}");
+    assert!(
+        b.contains("**[Watch it before and after the change ("),
+        "{b}"
+    );
+    assert!(
+        b.contains("](https://app.coderhelm.example/runs/detail?id=r1#ui-proof)**"),
+        "{b}"
+    );
     assert!(b.contains("Works now: broken on `main`, works on this pull request."));
     assert!(b.contains("\n   - Passed: The order is placed"), "{b}");
     assert!(b.contains("**Couldn't check:**"));
@@ -416,7 +428,10 @@ fn the_pr_block_says_what_was_checked_and_links_the_video_with_no_picture_of_the
     let mut still = state(false);
     driver::only_kept(&mut still.criteria, &|n| !n.ends_with(".mp4"));
     let b = present::block(&still, "https://app.coderhelm.example/r").unwrap();
-    assert!(b.contains("The pictures are on the [run page]") && !b.contains("Watch"), "{b}");
+    assert!(
+        b.contains("The pictures are on the [run page]") && !b.contains("Watch"),
+        "{b}"
+    );
     // No screen: no block.
     let none = State {
         head: "abc".into(),
@@ -542,7 +557,9 @@ fn ocr_text_drops_a_frame_for_a_held_value_a_real_email_or_a_phone() {
 
 #[test]
 fn it_runs_once_per_head_after_the_preview_settles_on_a_visible_change() {
-    let due = |stored: &str, head: &str, settled, visible| super::due(stored, head, settled, visible, false);
+    let due = |stored: &str, head: &str, settled, visible| {
+        super::due(stored, head, settled, visible, false)
+    };
     assert!(due("", "abc", true, true));
     assert!(!due("", "abc", false, true));
     assert!(!due("", "abc", true, false));
@@ -586,9 +603,15 @@ fn nothing_is_wanted_until_an_admin_picks_a_level_or_a_person_asks_for_one_video
         proof: Proof::Screenshots,
         ..Default::default()
     };
-    assert_eq!(allowed(Some(&pictures), None), Some(Allowed { video: false }));
+    assert_eq!(
+        allowed(Some(&pictures), None),
+        Some(Allowed { video: false })
+    );
     let ask = Ask::default();
-    assert_eq!(allowed(Some(&pictures), Some(&ask)), Some(Allowed { video: true }));
+    assert_eq!(
+        allowed(Some(&pictures), Some(&ask)),
+        Some(Allowed { video: true })
+    );
     assert_eq!(allowed(None, Some(&ask)), Some(Allowed { video: true }));
     // Off reads as nothing at all, and never holds a merge.
     let off = State {
@@ -638,7 +661,10 @@ fn a_push_that_leaves_the_screens_alone_keeps_the_proof() {
         ..before
     };
     let b = present::block(&next, "").unwrap();
-    assert!(b.contains("Checked on `abc1234` (the screens are the same on `def5678`)"), "{b}");
+    assert!(
+        b.contains("Checked on `abc1234` (the screens are the same on `def5678`)"),
+        "{b}"
+    );
 }
 
 #[test]
@@ -651,7 +677,9 @@ fn a_limit_stops_it_and_says_so_and_never_holds_a_merge() {
         ..Default::default()
     };
     assert_eq!(present::conclusion(&st), "neutral");
-    assert!(present::block(&st, "").unwrap().contains("Nothing was made: the team has used its 10"));
+    assert!(present::block(&st, "")
+        .unwrap()
+        .contains("Nothing was made: the team has used its 10"));
     assert!(present::summary(&st, "").contains("10 UI proofs for today"));
 }
 

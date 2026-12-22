@@ -563,13 +563,6 @@ async fn prove_wanted(
         save(state, p.team_id, p.run_id, &same).await;
         return (Some(same), true);
     }
-    // The limits, before anything is spent.
-    if let Some(limit) = limit_reached(state, p.team_id, made).await {
-        st.limit = limit;
-        save(state, p.team_id, p.run_id, &st).await;
-        return (Some(st), true);
-    }
-    st.made = made + 1;
     let tree: Vec<String> = github
         .get_tree(p.owner, p.repo, &head)
         .await
@@ -587,6 +580,13 @@ async fn prove_wanted(
         save(state, p.team_id, p.run_id, &st).await;
         return (Some(st), true);
     }
+    // The limits, before anything is spent.
+    if let Some(limit) = limit_reached(state, p.team_id, made).await {
+        st.limit = limit;
+        save(state, p.team_id, p.run_id, &st).await;
+        return (Some(st), true);
+    }
+    st.made = made + 1;
     let diff: String = changed
         .iter()
         .filter(|(path, _, _)| {
@@ -607,7 +607,8 @@ async fn prove_wanted(
     let signed_in = sign_in.is_some() && account.is_some();
     let prompt = scenario::prompt(&criteria, &map, &routes, signed_in, &code);
     let mut usage = crate::models::TokenUsage::default();
-    let mut answer = match write_scenarios(&go, state, p.team_id, &prompt, false, &mut usage).await {
+    let mut answer = match write_scenarios(&go, state, p.team_id, &prompt, false, &mut usage).await
+    {
         Ok(v) => v,
         Err(why) => {
             warn!(run_id = p.run_id, %why, "UI proof: no scenarios");
@@ -925,7 +926,8 @@ async fn prove_wanted(
         .into_iter()
         .filter(|(path, _)| wanted.contains(path) && ui::media::name_ok(path))
         .collect();
-    let (count, bytes) = (files.len(), files.iter().map(|(_, b)| b.len() as u64).sum());
+    let count = files.len();
+    let bytes: u64 = files.iter().map(|(_, b)| b.len() as u64).sum();
     let there = keep_media(&go, state, &p, &head, files).await;
     if there.len() < count {
         st.cut.push(format!(
@@ -1075,9 +1077,146 @@ mod tests {
             let name = p.file_name().unwrap().to_string_lossy().to_string();
             if name.starts_with("ui_proof") && name.ends_with(".rs") {
                 let text = std::fs::read_to_string(&p).unwrap();
-                assert!(text.contains("ui::Allowed"), "{name} makes a proof without leave");
+                assert!(
+                    text.contains("ui::Allowed"),
+                    "{name} makes a proof without leave"
+                );
             }
         }
+    }
+
+    /// An AWS stand-in that writes down each call. The settings row is the
+    /// one given; every other read finds nothing.
+    async fn recorder(
+        settings: serde_json::Value,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let log = calls.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut got = Vec::new();
+                let mut buf = [0u8; 8192];
+                let (head, body) = loop {
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got).to_string();
+                    if let Some((h, b)) = text.split_once("\r\n\r\n") {
+                        let len = h
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if b.len() >= len || n == 0 {
+                            break (h.to_string(), b.to_string());
+                        }
+                    }
+                    if n == 0 {
+                        break (text, String::new());
+                    }
+                };
+                let what = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .split_once("x-amz-target:")
+                            .map(|x| x.1.trim().to_string())
+                    })
+                    .unwrap_or_else(|| head.lines().next().unwrap_or("").to_string());
+                let table = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v["TableName"].as_str().map(str::to_string))
+                    .unwrap_or_default();
+                let answer = if what.ends_with("getitem") && table == "settings" {
+                    settings.to_string()
+                } else {
+                    "{}".to_string()
+                };
+                log.lock().unwrap().push(format!("{what} {table}"));
+                let _ = s
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/x-amz-json-1.0\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                            answer.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        (url, calls)
+    }
+
+    /// What one look at a settled, visible pull request does with a
+    /// settings row.
+    async fn one_look(settings: serde_json::Value) -> (Option<State>, bool, Vec<String>) {
+        let (url, calls) = recorder(settings).await;
+        let state = crate::fake_aws_state::state(&url);
+        let gh = GitHubClient::new("1", "test-key", 0, &reqwest::Client::new()).unwrap();
+        let p = super::super::preview::Pr {
+            team_id: "TEAM#1",
+            run_id: "run-1",
+            owner: "fernway",
+            repo: "shop",
+            number: 7,
+        };
+        let pv = PreviewState {
+            head: "abc1234def56".into(),
+            stage: common::preview::Stage::Checked,
+            url: "https://pr-7.preview.fernway.example".into(),
+            ..Default::default()
+        };
+        let (st, fresh) = prove(&state, &gh, p, &pv, &serde_json::json!({})).await;
+        let calls = calls.lock().unwrap().clone();
+        (st, fresh, calls)
+    }
+
+    /// Off is what a new team, an existing one and an updated install have.
+    /// It reads the setting, writes down that it is off, and that is all:
+    /// no model, no sandbox, no storage.
+    #[tokio::test]
+    async fn off_spends_nothing_for_new_and_existing_teams() {
+        let row = |level: Option<&str>| {
+            let mut item =
+                serde_json::json!({"repo": {"S": "fernway/shop"}, "kind": {"S": "none"}});
+            if let Some(l) = level {
+                item["ui_proof"] = serde_json::json!({ "S": l });
+            }
+            serde_json::json!({ "Item": item })
+        };
+        for (who, settings) in [
+            ("a new team", serde_json::json!({})),
+            ("a row from before the switch", row(None)),
+            ("a row that says off", row(Some("off"))),
+            ("a row this version can't read", row(Some("always"))),
+        ] {
+            let (st, fresh, calls) = one_look(settings).await;
+            let st = st.unwrap_or_else(|| panic!("{who}: nothing was written down"));
+            assert!(st.off && !fresh, "{who}");
+            assert_eq!(
+                (st.tokens, st.bytes, st.build_secs, st.made),
+                (0, 0, 0, 0),
+                "{who}"
+            );
+            assert_eq!(
+                calls,
+                [
+                    "dynamodb_20120810.getitem runs",
+                    "dynamodb_20120810.getitem runs",
+                    "dynamodb_20120810.getitem settings",
+                    "dynamodb_20120810.updateitem runs",
+                ],
+                "{who}"
+            );
+        }
+        // Turned on, the same look goes on to the head's CI instead.
+        let (st, _, _) = one_look(row(Some("screenshots"))).await;
+        assert!(st.is_none(), "on is not written down as off");
     }
 
     #[test]

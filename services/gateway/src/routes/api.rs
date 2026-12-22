@@ -1670,7 +1670,7 @@ pub struct Run {
     #[schema(example = json!(null))]
     pub preview: Option<RunPreview>,
     /// The UI proof of the pull request's head: each criterion's scenario
-    /// on the head and the base, its frames, video, GIF and trace, and
+    /// on the head and the base, its frames, video and trace, and
     /// what wasn't verified and why. Null before one ran.
     #[schema(example = json!(null))]
     pub ui_proof: Option<super::run_ui_proof::RunUiProof>,

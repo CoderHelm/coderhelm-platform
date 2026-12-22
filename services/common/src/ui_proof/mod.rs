@@ -635,7 +635,7 @@ pub fn fingerprint(changes: &[(&str, &str)]) -> Option<String> {
             return None;
         }
         h.update(path.as_bytes());
-        h.update([0]);
+        h.update([0u8]);
         for l in patch
             .lines()
             .filter(|l| l.starts_with('+') || l.starts_with('-'))

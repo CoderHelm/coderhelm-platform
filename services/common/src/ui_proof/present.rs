@@ -235,7 +235,7 @@ pub fn block(st: &State, run_url: &str) -> Option<String> {
         ));
     }
     if !st.criteria.is_empty() {
-        out.push_str("\n");
+        out.push('\n');
     }
     for (i, c) in st.criteria.iter().enumerate() {
         out.push_str(&format!("\n{}", criterion_block(i, c, st)));

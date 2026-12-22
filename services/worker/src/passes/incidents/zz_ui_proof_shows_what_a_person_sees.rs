@@ -137,8 +137,14 @@ fn the_description_says_what_was_checked_and_shows_no_picture_of_the_app() {
     let b = present::block(&st, "https://app.shop.example/runs/detail?id=r7").unwrap();
     assert!(b.contains("Passed: The cart shows one total line"), "{b}");
     assert!(b.contains("Failed: The order is placed"), "{b}");
-    assert!(b.contains("https://app.shop.example/runs/detail?id=r7#ui-proof"), "{b}");
-    assert!(!b.contains(".png") && !b.contains(".mp4") && !b.contains("<img"), "{b}");
+    assert!(
+        b.contains("https://app.shop.example/runs/detail?id=r7#ui-proof"),
+        "{b}"
+    );
+    assert!(
+        !b.contains(".png") && !b.contains(".mp4") && !b.contains("<img"),
+        "{b}"
+    );
     assert!(!b.contains("preview checked"));
     // Through the description builder, under the screenshots.
     let body = common::pr_body::render(&common::pr_body::Body {
@@ -168,7 +174,11 @@ fn a_failure_on_the_head_goes_to_the_coder_with_its_steps_and_never_reads_as_ci(
     let st = proof(false);
     let items = present::coder_items(&st);
     assert_eq!(items.len(), 1);
-    assert!(items[0].contains("Click the button \"Place order\""), "{}", items[0]);
+    assert!(
+        items[0].contains("Click the button \"Place order\""),
+        "{}",
+        items[0]
+    );
     assert!(items[0].contains("submit is not a function"));
     // CoderHelm's own red check on the head is not a failing CI check.
     let listing = json!({"check_runs": [

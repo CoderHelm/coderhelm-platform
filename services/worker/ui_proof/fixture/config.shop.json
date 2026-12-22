@@ -239,7 +239,7 @@
     "total_ms": 360000,
     "step_ms": 10000,
     "ocr_ms": 240000,
-    "wall_ms": 600000
+    "wall_ms": 540000
   },
   "trace_max": 26214400,
   "desktop": [

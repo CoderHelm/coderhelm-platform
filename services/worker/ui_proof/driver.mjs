@@ -601,7 +601,9 @@ async function notTheChange(page, sc, side, blocked, sentTo) {
   // A flow that types a password of its own still counts as asked to sign in
   // when opening its page led somewhere else and it is still there.
   const sent = sentTo !== '' && page.url().split(/[?#]/)[0] === sentTo;
-  if ((!fills || sent) && (await page.locator('input[type="password"]').first().isVisible().catch(() => false))) {
+  // Some ask for the name first and the password on the next page.
+  const named = sent && /(^|[/_-])(sign-?in|log-?in|auth|sso)([/_-]|$)/i.test(new URL(sentTo).pathname);
+  if (named || ((!fills || sent) && (await page.locator('input[type="password"]').first().isVisible().catch(() => false)))) {
     return 'the page asked to sign in; save a test account in Preview access';
   }
   return '';

@@ -8866,7 +8866,7 @@
               },
               {
                 "$ref": "#/components/schemas/RunUiProof",
-                "description": "The UI proof of the pull request's head: each criterion's scenario\non the head and the base, its frames, video, GIF and trace, and\nwhat wasn't verified and why. Null before one ran."
+                "description": "The UI proof of the pull request's head: each criterion's scenario\non the head and the base, its frames, video and trace, and\nwhat wasn't verified and why. Null before one ran."
               }
             ]
           },
@@ -10867,6 +10867,13 @@
       "RunUiProof": {
         "description": "The UI proof of the run's pull request head.",
         "properties": {
+          "asked_by": {
+            "description": "Who asked for it on this pull request alone; empty when the\nrepository's setting did.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          },
           "base_ref": {
             "description": "The base branch.",
             "examples": [
@@ -10877,6 +10884,24 @@
           "base_side": {
             "$ref": "#/components/schemas/RunUiProofSide",
             "description": "Where the base ran."
+          },
+          "build_secs": {
+            "description": "Seconds it took in the sandbox.",
+            "examples": [
+              210
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bytes": {
+            "description": "Bytes kept.",
+            "examples": [
+              640000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
           },
           "conclusion": {
             "description": "The check's conclusion: `neutral`, `success` or `failure`.",
@@ -10903,6 +10928,41 @@
             "$ref": "#/components/schemas/RunUiProofSide",
             "description": "Where the head ran."
           },
+          "kept_until": {
+            "description": "The day the videos and pictures are deleted.",
+            "examples": [
+              "2027-01-21"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "description": "Why nothing was made: a limit was reached. Empty otherwise.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          },
+          "made_on": {
+            "description": "The commit it was made on, when the screens haven't changed since.",
+            "examples": [
+              "abc1234def56"
+            ],
+            "type": "string"
+          },
+          "media_gone": {
+            "description": "They are deleted already.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
+          "recording": {
+            "description": "It is being recorded now; the steps are what will be done.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
           "required": {
             "description": "The repository requires the proof (\"UI proof required\").",
             "examples": [
@@ -10918,11 +10978,20 @@
             "type": "boolean"
           },
           "title": {
-            "description": "The check's title on the pull request.\nThe check's title.",
+            "description": "The check's title on the pull request.",
             "examples": [
               "2 of 3 checked: both work on this pull request and were broken on `main`. 1 couldn't be checked."
             ],
             "type": "string"
+          },
+          "tokens": {
+            "description": "Model tokens it used, already counted in the run's own.",
+            "examples": [
+              9200
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
           },
           "unverified": {
             "description": "Everything not verified, always listed.",
@@ -10930,6 +10999,20 @@
               "$ref": "#/components/schemas/RunUiProofGap"
             },
             "type": "array"
+          },
+          "video": {
+            "description": "A video was made, or is being made; false: pictures only.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
+          "video_asked": {
+            "description": "A person asked for a video that isn't made yet.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
           },
           "why": {
             "description": "Why it didn't run or was cut, or why nothing ran; empty otherwise.",
@@ -10950,7 +11033,18 @@
           "unverified",
           "title",
           "conclusion",
-          "required"
+          "required",
+          "recording",
+          "build_secs",
+          "tokens",
+          "bytes",
+          "kept_until",
+          "video",
+          "asked_by",
+          "video_asked",
+          "limit",
+          "made_on",
+          "media_gone"
         ],
         "type": "object"
       },
@@ -10958,9 +11052,9 @@
         "description": "One assertion of a scenario on one side.",
         "properties": {
           "desktop": {
-            "description": "The frame at 1280 wide; empty when none was kept.\nThe frame at 1280 wide.",
+            "description": "The frame at 1280 wide, by name (see `/ui-proof/media`); empty when\nnone was kept.",
             "examples": [
-              "https://github.com/acme/shop/blob/c0ffee/pr-7/abc1234def56/ui-proof/s0/head/a2-desktop.png?raw=true"
+              "s0/head/a2-desktop.png"
             ],
             "type": "string"
           },
@@ -10970,6 +11064,18 @@
               ""
             ],
             "type": "string"
+          },
+          "does": {
+            "description": "What is done right before it, in words.",
+            "examples": [
+              [
+                "Open `/cart`"
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "dropped": {
             "description": "Why a frame of it was hidden by the redaction; empty when none was.",
@@ -10985,8 +11091,24 @@
             ],
             "type": "string"
           },
+          "film_at": {
+            "description": "Where its result shows in the video, in seconds.",
+            "examples": [
+              6.4
+            ],
+            "format": "float",
+            "type": "number"
+          },
+          "film_from": {
+            "description": "Where its chapter starts in the video, in seconds.",
+            "examples": [
+              3.2
+            ],
+            "format": "float",
+            "type": "number"
+          },
           "passed": {
-            "description": "True passed, false failed, null not run.",
+            "description": "True passed, false failed, null couldn't check.",
             "examples": [
               true
             ],
@@ -11019,12 +11141,15 @@
         },
         "required": [
           "says",
+          "does",
           "error",
           "desktop",
           "phone",
           "desktop_full",
           "phone_full",
-          "dropped"
+          "dropped",
+          "film_from",
+          "film_at"
         ],
         "type": "object"
       },
@@ -11150,12 +11275,13 @@
             },
             "type": "array"
           },
-          "gif": {
-            "description": "The decisive moment as a GIF (head only).",
+          "film_secs": {
+            "description": "The video's length in seconds.",
             "examples": [
-              ""
+              14.0
             ],
-            "type": "string"
+            "format": "float",
+            "type": "number"
           },
           "ran": {
             "description": "The scenario ran on this side.",
@@ -11199,7 +11325,7 @@
           "why",
           "assertions",
           "video",
-          "gif",
+          "film_secs",
           "trace",
           "console_errors",
           "failed_requests",
