@@ -6426,6 +6426,27 @@ false,
             // branch of the PR already open there for this ticket.
             let mut repo_branches: Vec<String> = Vec::new();
             for repo_task in &plan_result.repo_tasks {
+                // The branch this run already works on there, whoever its
+                // commits name: what the person's machine wrote is theirs by
+                // author, and the run's own work all the same.
+                let worked_on = if msg.same_run() {
+                    load_repo_checkpoint(
+                        state,
+                        &msg.team_id,
+                        run_id,
+                        &repo_task.owner,
+                        &repo_task.name,
+                    )
+                    .await
+                    .map(|(_, b, _)| b)
+                    .filter(|b| !b.is_empty())
+                } else {
+                    None
+                };
+                if let Some(b) = worked_on {
+                    repo_branches.push(b);
+                    continue;
+                }
                 let (b, left) = resolve_run_branch(
                     &github,
                     &repo_task.owner,
@@ -16274,12 +16295,15 @@ async fn load_cached_plan_files(state: &WorkerState, prefix: &str) -> Option<pla
         }
     }
 
+    let tasks = files.remove("tasks.md").unwrap_or_default();
     Some(plan::PlanResult {
         proposal: files.remove("proposal.md").unwrap_or_default(),
         design: files.remove("design.md").unwrap_or_default(),
-        tasks: files.remove("tasks.md").unwrap_or_default(),
+        // A plan across repositories is one after it is read back too: a
+        // later step that lost them worked in one repository only.
+        repo_tasks: plan::repo_tasks_of(&tasks),
+        tasks,
         spec: files.remove("spec.md").unwrap_or_default(),
-        repo_tasks: vec![],
         fix: read_s3_text(state, &format!("{prefix}/{}", fix_location::FILE))
             .await
             .and_then(|t| serde_json::from_str(&t).ok()),

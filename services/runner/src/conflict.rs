@@ -135,8 +135,15 @@ mod tests {
         write("cart.ts", "const max = 3; // was 2 here\n");
         git::commit_all(&repo, "settle the limit").unwrap();
         let c = crate::upload::commits(&repo, &head).unwrap();
-        assert_eq!(c.len(), 1);
-        let paths: Vec<&str> = c[0].files.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(paths, vec!["cart.ts"], "the base's own files never upload");
+        // The settled files as they stand, then the round's own commits.
+        assert_eq!(c.len(), 2);
+        assert!(
+            c.iter().flat_map(|c| &c.files).all(|f| f.path == "cart.ts"),
+            "the base's own files never upload"
+        );
+        assert_eq!(
+            c[0].files[0].content_b64, c[1].files[0].content_b64,
+            "both carry the settled text, never the markers"
+        );
     }
 }

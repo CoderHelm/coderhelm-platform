@@ -257,6 +257,8 @@ impl Git {
     /// The files of `from` brought into `into`, and those both changed.
     fn merged_files(&self, into: &str, from: &str) -> (Files, Vec<String>) {
         let none = Files::new();
+        let sha = |r: &str| self.commit_of(r).unwrap_or_default();
+        let (into, from) = (&sha(into), &sha(from));
         let base = self.meet(into, from);
         let old = self.files(&base).unwrap_or(&none);
         let (ours, theirs) = (
@@ -308,7 +310,7 @@ impl Git {
         let at = self.refs["heads/main"].clone();
         let mut files = self.files(&at).cloned().unwrap_or_default();
         let blob = self.blob(text.as_bytes().to_vec());
-        files.insert(path.into(), ("100644".into(), blob));
+        files.insert(path.into(), (crate::clients::git_mode::FILE.into(), blob));
         let sha = self.commit_files(files, vec![at], "Move main on", "Devon Li");
         self.refs.insert("heads/main".into(), sha.clone());
         sha
@@ -511,10 +513,31 @@ impl Git {
             }
             ("GET", ["git", "trees", name @ ..]) => {
                 let name = name.join("/");
+                // A folder's tree is named by its root tree and its path.
+                let (name, folder) = match name.split_once('~') {
+                    Some((root, dir)) => (root.to_string(), format!("{}/", dir.replace('~', "/"))),
+                    None => (name, String::new()),
+                };
                 let sha = match self.trees.contains_key(&name) {
                     true => name,
                     false => self.commits.get(&self.commit_of(&name)?)?.tree.clone(),
                 };
+                if !query.contains("recursive") {
+                    let mut level = BTreeMap::new();
+                    for (p, (mode, b)) in &self.trees[&sha] {
+                        let Some(rest) = p.strip_prefix(&folder) else {
+                            continue;
+                        };
+                        let entry = match rest.split_once('/') {
+                            Some((dir, _)) => json!({"path": dir, "type": "tree", "mode": "040000",
+                                "sha": format!("{sha}~{}", format!("{folder}{dir}").replace('/', "~"))}),
+                            None => json!({"path": rest, "type": "blob", "mode": mode, "sha": b}),
+                        };
+                        level.insert(entry["path"].to_string(), entry);
+                    }
+                    let tree: Vec<Value> = level.into_values().collect();
+                    return Some((200, json!({"sha": sha, "tree": tree, "truncated": false})));
+                }
                 let tree: Vec<Value> = self.trees[&sha]
                     .iter()
                     .map(|(p, (mode, b))| {

@@ -238,6 +238,13 @@ async fn github(git: Arc<Mutex<Git>>) -> reqwest::Client {
 /// Runs a replay on a thread with a deep stack: a whole step is one future,
 /// too deep unoptimised for a test's own thread.
 fn deep<F: std::future::Future<Output = ()>>(replay: impl FnOnce() -> F + Send + 'static) {
+    // `RUST_LOG=worker=info` shows what the worker logs in a replay.
+    if std::env::var_os("RUST_LOG").is_some() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init();
+    }
     let ran = std::thread::Builder::new()
         .stack_size(64 << 20)
         .spawn(move || {
@@ -323,25 +330,27 @@ impl Replay {
 
     /// Ana's machine: on, idle and ready for the shop.
     async fn ready_machine(&self) {
-        self.ready_with("0.1.14").await;
+        self.ready_with(common::local_runs::api::run::CONFLICT_RUNNER)
+            .await;
     }
 
     async fn ready_with(&self, runner: &str) {
         let t = self.tables();
         let now = chrono::Utc::now().timestamp();
-        t.put_device(&Device {
-            device_id: "mbp".into(),
-            team_id: TEAM.into(),
-            person_id: ANA.into(),
-            person_name: "Ana Moreau".into(),
-            machine_name: "Ana's laptop".into(),
-            state: "active".into(),
-            refresh_until: now + 7 * 24 * 3600,
-            last_seen: now,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+        // Connected once; an updated or older runner is only its next beat.
+        let _ = t
+            .put_device(&Device {
+                device_id: "mbp".into(),
+                team_id: TEAM.into(),
+                person_id: ANA.into(),
+                person_name: "Ana Moreau".into(),
+                machine_name: "Ana's laptop".into(),
+                state: "active".into(),
+                refresh_until: now + 7 * 24 * 3600,
+                last_seen: now,
+                ..Default::default()
+            })
+            .await;
         let beat = PollRequest {
             protocol: common::local_runs::api::PROTOCOL,
             runner_version: runner.into(),
@@ -525,6 +534,15 @@ impl Replay {
             .await
             .unwrap()
             .expect("the machine takes the round");
+        // As the gateway's claim records it.
+        t.set_origin(
+            TEAM,
+            &self.run,
+            common::local_runs::api::machines::Executor::Local,
+            "mbp",
+        )
+        .await
+        .unwrap();
         let file = |path: &str, text: &str| FileChange {
             path: path.into(),
             mode: crate::clients::git_mode::FILE.into(),
@@ -1082,7 +1100,7 @@ impl Replay {
                 message: "Merge the base branch".into(),
                 files: vec![FileChange {
                     path: "src/cart/summary.ts".into(),
-                    mode: "100644".into(),
+                    mode: crate::clients::git_mode::FILE.into(),
                     content_b64: Some(base64::engine::general_purpose::STANDARD.encode(text)),
                 }],
             }],
@@ -1172,7 +1190,7 @@ fn an_older_runners_conflict_is_settled_in_the_cloud() {
     deep(|| async {
         let mut r = Replay::new().await;
         r.conflicting().await;
-        r.ready_with("0.1.13").await;
+        r.ready_with("0.1.12").await;
         r.go_on().await;
         assert!(r.brief(2).await.is_none(), "{}", r.whole_story());
         assert!(
@@ -1191,7 +1209,11 @@ fn plan_of_two() -> String {
     let p = good_plan();
     let from = p.find("```tasks.md").unwrap();
     let to = from + p[from + 3..].find("```").unwrap() + 6;
-    format!("{}{both}{}", &p[..from], &p[to..])
+    // The team has other repositories: the plan says who else uses the change.
+    format!("{}{both}{}", &p[..from], &p[to..]).replace(
+        "\"evidence\": {\"basis\": \"feature\"}}",
+        "\"evidence\": {\"basis\": \"feature\"}, \"habits\": {\"no_outside_use\": \"`summary` is called only inside its own repository.\"}}",
+    )
 }
 
 /// A ticket across two repositories: each was checked in its own fresh copy
@@ -1219,6 +1241,9 @@ fn a_ticket_across_two_repositories_is_checked_on_the_machine_in_each() {
             .machine_ends_plan(&plan_of_two(), RouteReason::AssigneeRunner)
             .await;
         r.step(next).await;
+        let asked = r.brief(PLAN_ROUND).await.unwrap().plan_prompt.unwrap().ask;
+        let gaps = asked.split_once("## Your plan, sent back");
+        assert!(gaps.is_none(), "{}", gaps.unwrap().1);
         let brief = r
             .brief(1)
             .await
@@ -1252,7 +1277,7 @@ fn a_ticket_across_two_repositories_is_checked_on_the_machine_in_each() {
             .into_iter()
             .map(|(path, text)| FileChange {
                 path: path.into(),
-                mode: "100644".into(),
+                mode: crate::clients::git_mode::FILE.into(),
                 content_b64: Some(base64::engine::general_purpose::STANDARD.encode(text)),
             })
             .collect(),
