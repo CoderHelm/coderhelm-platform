@@ -343,6 +343,78 @@ pub fn final_args(
     a
 }
 
+/// Compose's answer to [`final_args`], or a line saying what it stopped at:
+/// the keys it named, never a value or its own words.
+pub fn read_back(o: &super::docker::Out) -> Result<Value, String> {
+    let no = "The checked compose file couldn't be read back";
+    #[cfg(test)]
+    if !o.ok() {
+        println!("compose config: {}", o.stderr);
+    }
+    if !o.ok() {
+        let at = keys_in(&o.stderr);
+        return Err(if at.is_empty() {
+            format!("{no}: Docker Compose ended with code {}.", o.code)
+        } else {
+            format!("{no}: Docker Compose stopped at {}.", at.join(", "))
+        });
+    }
+    serde_json::from_str(&o.stdout).map_err(|e| {
+        format!(
+            "{no}: Docker Compose's answer isn't JSON from line {}, column {}.",
+            e.line(),
+            e.column()
+        )
+    })
+}
+
+/// The places in a compose file an error names (`services.db.ports`), at
+/// most three. Only keys the runner knows are said; any other word is `*`,
+/// since it could be a value.
+fn keys_in(text: &str) -> Vec<String> {
+    let known = |w: &str| {
+        [
+            SERVICE_KEYS,
+            BUILD_KEYS,
+            TOP_KEYS,
+            VOLUME_KEYS,
+            NETWORK_KEYS,
+            FILE_KEYS,
+            DEPLOY_KEYS,
+            RESOURCE_KEYS,
+        ]
+        .iter()
+        .any(|k| k.contains(&w))
+            || [
+                "resources",
+                "limits",
+                "reservations",
+                "cpus",
+                "memory",
+                "pids",
+            ]
+            .contains(&w)
+    };
+    let mut out: Vec<String> = Vec::new();
+    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || "._-[]".contains(c))) {
+        let word = word.trim_matches('.');
+        let mut parts = word.split(['.', '[', ']']).filter(|p| !p.is_empty());
+        let Some(top) = parts.next().filter(|t| TOP_KEYS.contains(t)) else {
+            continue;
+        };
+        let rest: Vec<&str> = parts.collect();
+        if rest.is_empty() {
+            continue;
+        }
+        let said = rest.iter().map(|p| if known(p) { p } else { "*" });
+        let line = [top].into_iter().chain(said).collect::<Vec<_>>().join(".");
+        if !out.contains(&line) && out.len() < 3 {
+            out.push(line);
+        }
+    }
+    out
+}
+
 /// Resolves `$VAR`, `${VAR}`, `${VAR:-d}`, `${VAR-d}`, `${VAR:+x}`,
 /// `${VAR:?e}` and `$$` against `env`, as Compose would with that
 /// environment and an empty `.env`. `Err` when a required variable is
@@ -1411,6 +1483,34 @@ mod tests {
 
     fn refused(extra: Value) -> String {
         check(&one(extra), &ctx()).unwrap_err().line()
+    }
+
+    #[test]
+    fn what_compose_stopped_at_is_said_without_values() {
+        let out = |code, stdout: &str, stderr: &str| super::super::docker::Out {
+            code,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        };
+        assert_eq!(
+            read_back(&out(0, "{\"a\": 1}", "")).unwrap(),
+            json!({"a": 1})
+        );
+        let e = read_back(&out(
+            15,
+            "",
+            "validating /x/s3cret/f.json: services.hunter2.deploy.resources.limits.cpus must be a number, not hunter2",
+        ))
+        .unwrap_err();
+        assert!(
+            e.ends_with("stopped at services.*.deploy.resources.limits.cpus."),
+            "{e}"
+        );
+        assert!(!e.contains("hunter2") && !e.contains("s3cret"), "{e}");
+        let e = read_back(&out(1, "", "it went wrong: hunter2")).unwrap_err();
+        assert!(e.ends_with("ended with code 1."), "{e}");
+        let e = read_back(&out(0, "hunter2 {}", "")).unwrap_err();
+        assert!(e.contains("line 1") && !e.contains("hunter2"), "{e}");
     }
 
     #[test]

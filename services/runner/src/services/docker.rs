@@ -294,6 +294,9 @@ pub mod fake {
         /// match answers; unmatched calls answer code 0 with no output.
         pub script: Script,
         pub calls: Arc<Mutex<Vec<Vec<String>>>>,
+        /// A real `docker` that answers `compose config` (which needs no
+        /// engine, and is given none); nothing else reaches it.
+        pub compose: Option<PathBuf>,
     }
 
     impl FakeCli {
@@ -368,8 +371,24 @@ pub mod fake {
     }
 
     impl DockerCli for FakeCli {
-        fn run(&self, args: &[String], _timeout: Duration) -> Out {
+        fn run(&self, args: &[String], timeout: Duration) -> Out {
             self.calls.lock().unwrap().push(args.to_vec());
+            if let Some(bin) = &self.compose {
+                let at = args.iter().position(|a| a == "compose");
+                if let Some(at) = at.filter(|_| args.iter().any(|a| a == "config")) {
+                    return RealCli {
+                        bin: bin.clone(),
+                        env: [
+                            ("PATH", "/usr/bin:/bin"),
+                            ("HOME", &std::env::temp_dir().to_string_lossy()),
+                            ("DOCKER_HOST", "unix:///nonexistent"),
+                        ]
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .to_vec(),
+                    }
+                    .run(&args[at..], timeout);
+                }
+            }
             if let Some(out) = merged(args) {
                 return out;
             }

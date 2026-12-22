@@ -748,6 +748,29 @@ fn docker_says(args: &[&str]) -> String {
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
+/// Good files, each read twice by a real Compose and given to `up`. Starts
+/// nothing: Compose gets no engine. `CODERHELM_REAL_COMPOSE=<docker>`.
+#[test]
+#[ignore]
+fn real_compose_reads_the_checked_file_back() {
+    let Ok(bin) = std::env::var("CODERHELM_REAL_COMPOSE") else {
+        return;
+    };
+    let db = "services:\n  db:\n    image: postgres:16-alpine\n    environment: {POSTGRES_PASSWORD: \"a$$b\"}\n    ports: [\"5432:5432\"]\n";
+    let more = "    healthcheck: {test: [\"CMD-SHELL\", \"pg_isready\"], interval: 2s, retries: 30}\n    volumes: [\"data:/var/lib/postgresql/data\"]\n    networks: [back]\n    cpus: 1\n    mem_limit: 512m\n    ulimits: {nofile: 1024}\n    shm_size: 128m\n    tmpfs: [/tmp]\n    stop_grace_period: 5s\n  web:\n    image: node:22\n    command: [\"node\", \"x.js\"]\n    depends_on: {db: {condition: service_healthy}}\n    networks: [back]\n    deploy: {resources: {limits: {cpus: \"0.5\", memory: 256M}}}\nvolumes:\n  data: {name: theirs}\nnetworks:\n  back: {}\n";
+    for file in [db.to_string(), format!("{db}{more}")] {
+        let mut cli = ready_cli(Path::new("/unused"));
+        cli.compose = Some(PathBuf::from(&bin));
+        let (mut r, _) = round(Some(cli.clone()), &[("compose.yaml", &file)], vec![]);
+        let (text, _) = r.call("services_up", &json!({}));
+        println!("{text}");
+        assert!(
+            !cli.calls_with(&["compose", "up"]).is_empty(),
+            "{file}\n{text}"
+        );
+    }
+}
+
 /// The databases repositories use most, healthy with the reduced rights,
 /// each with a volume of the round's own whatever name the file gives it.
 /// CI only: `CODERHELM_REAL_DOCKER=1` (scripts/runner/test_services.sh).
