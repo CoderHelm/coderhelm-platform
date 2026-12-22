@@ -1453,6 +1453,15 @@ mod tests {
             a.on_key(Key::Char('n')),
             Effect::Answer(_, AskAnswer::Deny)
         ));
+        // A question for this once only has no "always".
+        a.asks[0].can_always = false;
+        assert!(!text(&mut a).contains("always allow"));
+        drawn(&mut a);
+        assert_eq!(a.on_key(Key::Char('w')), Effect::None);
+        assert!(matches!(
+            a.on_key(Key::Char('y')),
+            Effect::Answer(_, AskAnswer::Once)
+        ));
         // Past its time there is nothing to answer.
         a.now = NOW + 401;
         assert_eq!(a.on_key(Key::Char('y')), Effect::None);

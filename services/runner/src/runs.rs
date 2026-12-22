@@ -1583,6 +1583,7 @@ pub(crate) mod tests {
                 output_tokens: 1_000,
                 turns: 3,
                 minutes: 2,
+                cache_read_tokens: None,
             },
         );
         assert_eq!(list()[0].tokens, 50_000);
