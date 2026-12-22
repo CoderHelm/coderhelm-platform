@@ -232,26 +232,46 @@ fn a_missing_second_repo_pull_request_keeps_the_first_a_draft_and_says_so_first(
     assert!(crate::passes::ready::body_holds_on(&cleared, true).is_empty());
 }
 
-#[test]
-fn a_whole_file_reformat_keeps_only_the_hunks_next_to_the_change() {
-    let ci = LiveGuard::new(vec!["npx prettier --check .".into()], vec![], vec![]);
+fn list_page() -> (&'static str, String, String, String) {
     let pad = "const gap = 1;\n".repeat(12);
-    let base = format!("const title = 'Products';\n{pad}export const size = 10;\n");
-    // The coder changed one line and ran the formatter on the whole file,
-    // in one write.
-    let edited = format!("const title = 'Products';\n{pad}export const size = 12;\n");
-    let formatted = format!("const title = \"Products\";\n{pad}export const size = 12;\n");
-    let path = "web/src/pages/products/list.tsx";
-    let Shaped::Write(kept, n) = ci.shape(path, Some(&base), &base, &formatted) else {
+    (
+        "web/src/pages/products/list.tsx",
+        format!("const title = 'Products';\n{pad}export const size = 10;\n"),
+        // The coder changed one line, then ran the formatter.
+        format!("const title = 'Products';\n{pad}export const size = 12;\n"),
+        format!("const title = \"Products\";\n{pad}export const size = 12;\n"),
+    )
+}
+
+#[test]
+fn a_whole_file_reformat_is_churn_where_ci_checks_no_formatting() {
+    let (path, base, edited, formatted) = list_page();
+    let g = LiveGuard::new(vec![], vec![], vec![]);
+    let Shaped::Write(kept, n) = g.shape(path, Some(&base), &base, &formatted) else {
         panic!("the change's line is written");
     };
-    assert_eq!(n, 1);
-    assert_eq!(kept, edited);
-    // A later write that only reformats lines the change doesn't touch is
-    // refused, even where CI checks the file's formatting.
+    assert_eq!((kept, n), (edited.clone(), 1));
     assert!(matches!(
-        ci.shape(path, Some(&base), &edited, &formatted),
+        g.shape(path, Some(&base), &edited, &formatted),
         Shaped::Refused(m) if m.contains("only reformats")
+    ));
+}
+
+#[test]
+fn a_file_ci_checks_whole_is_written_as_its_formatter_leaves_it() {
+    let (path, base, edited, formatted) = list_page();
+    let ci = LiveGuard::new(vec!["npx prettier --check .".into()], vec![], vec![]);
+    for old in [&base, &edited] {
+        assert_eq!(
+            ci.shape(path, Some(&base), old, &formatted),
+            Shaped::Write(formatted.clone(), 0)
+        );
+    }
+    // A file the change isn't in stays out of it.
+    let only_quotes = base.replace('\'', "\"");
+    assert!(matches!(
+        ci.shape(path, Some(&base), &base, &only_quotes),
+        Shaped::Refused(_)
     ));
 }
 

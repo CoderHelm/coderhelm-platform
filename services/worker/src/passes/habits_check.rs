@@ -50,8 +50,9 @@ use super::proof::Finding;
 use common::e2e::test_package::{self, Step};
 
 pub const MAX_FIX_ROUNDS: u32 = 2;
-/// Test files run on their own; the rest are named as not run.
-pub const MAX_TEST_FILES: usize = 8;
+/// Test files run on their own; the rest are named as not run. The install
+/// is most of the time, and is paid once whatever the count.
+pub const MAX_TEST_FILES: usize = 24;
 /// What the two sandbox runs need of a step: the sandbox's longest wait and
 /// room to record the result.
 pub const SANDBOX_STEP_SECS: u64 = 760;
@@ -2337,7 +2338,8 @@ mod tests {
         assert!(blocking(&f, &p).is_empty());
         assert!(section(&p, &f).contains("not run both ways here (no step of the run had the time"));
         // More files than are run on their own: the rest are named.
-        let many: Vec<String> = (0..10).map(|i| format!("src/t{i}.test.ts")).collect();
+        let count = MAX_TEST_FILES + 2;
+        let many: Vec<String> = (0..count).map(|i| format!("src/t{i}.test.ts")).collect();
         let mut paths: Vec<&str> = many.iter().map(String::as_str).collect();
         paths.push("src/cart/total.ts");
         let runs = Runs {
@@ -2345,7 +2347,7 @@ mod tests {
             without: vec![run(1, "expected"); MAX_TEST_FILES],
         };
         let f = check_once(&Fake(Ok(runs)), &diff(&paths), &p, "acme/shop-api", &[], "").await;
-        assert_eq!(f.tests.len(), 10);
+        assert_eq!(f.tests.len(), count);
         assert_eq!(
             f.tests
                 .iter()
