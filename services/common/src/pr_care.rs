@@ -595,6 +595,14 @@ pub fn next(care: &Care, seen: &Seen) -> Next {
         if !new.is_empty() {
             return Next::Answer(new);
         }
+        if !left.is_empty() && !care.unpushed.is_empty() {
+            return Next::HandOver {
+                needs: format!(
+                    "CoderHelm wrote a change for the open review comments that isn't pushed yet: {}. Say whether it should go on with it, or resolve them.",
+                    care.unpushed
+                ),
+            };
+        }
         if !left.is_empty() {
             return Next::HandOver {
                 needs: format!(

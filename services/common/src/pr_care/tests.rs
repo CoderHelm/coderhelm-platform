@@ -419,6 +419,11 @@ fn a_comment_that_stays_open_goes_to_two_rounds_and_then_to_a_person() {
     assert!(matches!(next(&c, &s), Next::Answer(_)));
     c.handed_comments = vec![5, 5];
     assert!(matches!(next(&c, &s), Next::HandOver { .. }));
+    c.note_unfinished("ran out of time before its changes were checked", true);
+    let Next::HandOver { needs } = next(&c, &s) else {
+        panic!("handed over");
+    };
+    assert!(needs.contains("isn't pushed yet"), "{needs}");
 }
 
 #[test]
