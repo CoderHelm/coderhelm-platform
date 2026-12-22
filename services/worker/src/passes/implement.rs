@@ -3800,15 +3800,21 @@ impl<'a> WriteToolExecutor<'a> {
         };
         let script = command_script_with(setup.as_deref(), command, dir);
         let started = std::time::Instant::now();
-        let ran = sandbox
-            .run_checks(
+        let shown = match dir {
+            Some(d) => format!("cd {d} && {command}"),
+            None => command.to_string(),
+        };
+        let ran = common::terminal::shown_as(
+            &shown,
+            sandbox.run_checks(
                 &source,
                 &script,
                 self.node_version.as_deref(),
                 self.terraform_version.as_deref(),
                 crate::clients::sandbox::step_deadline(self.deadline),
-            )
-            .await;
+            ),
+        )
+        .await;
         let secs = started.elapsed().as_secs();
         match ran {
             Ok(o) if o.ran => {

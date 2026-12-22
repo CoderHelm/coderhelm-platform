@@ -4,7 +4,7 @@
  * One CloudFront distribution serves the dashboard from S3 and forwards the
  * service paths to their backends, all on one hostname:
  *
- *   /api/plans/chat/stream /api/brain/stream   → the streaming function URL (SSE),
+ *   /api/plans/chat/stream /api/brain/stream /api/runs/terminal/stream   → the streaming function URL (SSE),
  *       signed by CloudFront (origin access control; the URL takes only signed calls)
  *   /api/* /auth/* /webhooks/* /email/* /integrations/* /mcp /oauth/*   → the HTTP API
  *   everything else          → the dashboard (static export in S3)
@@ -72,6 +72,8 @@ export const API_PATHS = [
 export const STREAM_PATH = "/api/plans/chat/stream";
 /** Chat's answer stream: answers that read code run past the HTTP API's 30-second limit. */
 export const BRAIN_STREAM_PATH = "/api/brain/stream";
+/** A run's terminal while it works (SSE, services/gateway/src/routes/run_terminal.rs). */
+export const TERMINAL_STREAM_PATH = "/api/runs/terminal/stream";
 
 /**
  * The lowest TLS version and ciphers viewers may use: CloudFront's newest
@@ -275,6 +277,7 @@ export class WebStack extends cdk.Stack {
       // Most specific first: CloudFront matches behaviors in order.
       [STREAM_PATH]: { origin: streamOrigin, ...passThrough },
       [BRAIN_STREAM_PATH]: { origin: streamOrigin, ...passThrough },
+      [TERMINAL_STREAM_PATH]: { origin: streamOrigin, ...passThrough },
     };
     for (const p of API_PATHS) {
       additionalBehaviors[p] = { origin: apiOrigin, ...passThrough };

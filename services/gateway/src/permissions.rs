@@ -130,6 +130,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "run_messages::get_messages",
             "api::get_run_traces",
             "run_activity::activity",
+            "run_terminal::terminal",
+            "run_terminal::stream_token",
             "api::get_agent_log",
             "api::list_repos",
             "api::get_stats",
