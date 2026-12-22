@@ -262,7 +262,7 @@ fn pty(size: (u16, u16)) -> (OwnedFd, OwnedFd) {
                 &mut b,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut ws
+                std::ptr::addr_of_mut!(ws)
             ),
             0
         );
