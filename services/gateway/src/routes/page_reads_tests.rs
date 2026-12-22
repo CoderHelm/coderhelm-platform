@@ -176,12 +176,15 @@ async fn the_runs_list_says_where_each_run_runs_without_a_read_per_row() {
         .await
         .expect("the machine");
     let put = |id: &str, more: &[(&str, &str)]| {
-        let index = format!("running#{id}");
+        use common::run_ending::{self, Working::Running};
         let mut row = vec![
             ("team_id", json!(team)),
             ("run_id", json!(id)),
-            ("status", json!("running")),
-            ("status_run_id", json!(index)),
+            ("status", json!(Running.status())),
+            (
+                "status_run_id",
+                json!(run_ending::working(Running, id).sri()),
+            ),
         ];
         row.extend(more.iter().map(|(k, v)| (*k, json!(v))));
         f.store.put("runs", &row);
